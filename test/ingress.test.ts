@@ -10,15 +10,21 @@ import { DEFAULT_MAX_REQUEST_BODY_SIZE } from '@modelcontextprotocol/server';
 import {
   BATCH_REFUSED_BODY,
   DEFAULT_MAX_MESSAGE_BYTES,
+  EMPTY_REQUEST_BODY,
   FORBIDDEN_BODY,
-  INVALID_REQUEST_BODY,
+  INGRESS_TEXTS,
   PARSE_ERROR_BODY,
   TOO_LARGE_BODY,
+  UNREADABLE_REQUEST_BODY,
+  answerDecisionId,
   decodeUtf8Strict,
   noopScan,
+  notJsonRpcBody,
   readLimitedBody,
+  scanRefusedBody,
 } from '../src/transport/ingress.js';
 import type { ReadBodyResult } from '../src/transport/ingress.js';
+import { DECISION_ID, SCAN_REASONS, SIGNED_TEXTS, signedBody } from './support/ingress-answers.js';
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
 
@@ -191,11 +197,12 @@ function orHung<T>(pending: Promise<T>, ms: number): Promise<T | 'hung'> {
 
 describe('fixed JSON-RPC error bodies', () => {
   it.each([
-    ['PARSE_ERROR_BODY', PARSE_ERROR_BODY, -32700, 'Parse error'],
-    ['INVALID_REQUEST_BODY', INVALID_REQUEST_BODY, -32600, 'Invalid Request'],
-    ['TOO_LARGE_BODY', TOO_LARGE_BODY, -32600, 'Message too large'],
-    ['BATCH_REFUSED_BODY', BATCH_REFUSED_BODY, -32600, 'Batch requests are not supported'],
-    ['FORBIDDEN_BODY', FORBIDDEN_BODY, -32600, 'Forbidden'],
+    ['PARSE_ERROR_BODY', PARSE_ERROR_BODY, -32700, 'Parse error: the message is not valid JSON in UTF-8.'],
+    ['EMPTY_REQUEST_BODY', EMPTY_REQUEST_BODY, -32600, 'Invalid Request: the request body is empty.'],
+    ['UNREADABLE_REQUEST_BODY', UNREADABLE_REQUEST_BODY, -32600, 'Invalid Request: the request body could not be read.'],
+    ['TOO_LARGE_BODY', TOO_LARGE_BODY, -32600, "Message too large: the message is over this server's size limit."],
+    ['BATCH_REFUSED_BODY', BATCH_REFUSED_BODY, -32600, 'Batch requests are not supported: send one JSON-RPC message at a time.'],
+    ['FORBIDDEN_BODY', FORBIDDEN_BODY, -32600, "Forbidden: this request's Host or Origin is not allowed."],
   ])('%s is a JSON-RPC error with id null, code %i and message %s', (_name, body, code, message) => {
     const parsed = parseBody(body);
     expect(parsed).toEqual({ jsonrpc: '2.0', id: null, error: { code, message } });
@@ -204,9 +211,62 @@ describe('fixed JSON-RPC error bodies', () => {
   });
 
   it('every fixed body is a distinct constant string', () => {
-    const all = [PARSE_ERROR_BODY, INVALID_REQUEST_BODY, TOO_LARGE_BODY, BATCH_REFUSED_BODY, FORBIDDEN_BODY];
+    const all = [PARSE_ERROR_BODY, EMPTY_REQUEST_BODY, UNREADABLE_REQUEST_BODY, TOO_LARGE_BODY, BATCH_REFUSED_BODY, FORBIDDEN_BODY];
     expect(new Set(all).size).toBe(all.length);
     for (const body of all) expect(typeof body).toBe('string');
+  });
+});
+
+// ─── IG-10: the signed texts and the answer builder (draft §6.1, D-20-17) ──────
+
+describe('IG-10: the ingress texts are the signed ones, and each answer is built in the signed shape', () => {
+  it('IG-10: the texts are exactly §6.1\'s, one per row', () => {
+    expect(INGRESS_TEXTS).toEqual(SIGNED_TEXTS);
+    expect(Object.isFrozen(INGRESS_TEXTS)).toBe(true);
+  });
+
+  it('IG-10: no text names a number or a limit: its only digits are in UTF-8, UTF-16 and JSON-RPC 2.0', () => {
+    for (const text of Object.values(INGRESS_TEXTS)) expect(text.replace(/UTF-8|UTF-16|JSON-RPC 2\.0/g, '')).not.toMatch(/[0-9]/);
+  });
+
+  it('IG-10: the fixed answers are the signed bodies with id null and no decision ID', () => {
+    expect(PARSE_ERROR_BODY).toBe(signedBody(-32700, SIGNED_TEXTS.parse_error));
+    expect(EMPTY_REQUEST_BODY).toBe(signedBody(-32600, SIGNED_TEXTS.empty_body));
+    expect(UNREADABLE_REQUEST_BODY).toBe(signedBody(-32600, SIGNED_TEXTS.unreadable_body));
+    expect(TOO_LARGE_BODY).toBe(signedBody(-32600, SIGNED_TEXTS.too_large));
+    expect(BATCH_REFUSED_BODY).toBe(signedBody(-32600, SIGNED_TEXTS.batch));
+    expect(FORBIDDEN_BODY).toBe(signedBody(-32600, SIGNED_TEXTS.forbidden));
+  });
+
+  it('IG-10: a scan or hook refusal carries the echoed id bytes as they are and the decision suffix', () => {
+    const decision = 'dec_AAAAAAAAAAAAAAAAAAAAAA';
+    for (const reason of SCAN_REASONS) {
+      for (const id of ['7', '"req-12"', '-42', null]) {
+        const body = scanRefusedBody(reason, id, decision);
+        expect(body).toBe(
+          `{"jsonrpc":"2.0","id":${id ?? 'null'},"error":{"code":-32600,"message":${JSON.stringify(`${SIGNED_TEXTS[reason]} (decision ${decision})`)}}}`,
+        );
+        const parsed = JSON.parse(body) as Record<string, Record<string, unknown>>;
+        expect(Object.keys(parsed)).toEqual(['jsonrpc', 'id', 'error']);
+        expect(Object.keys(parsed.error!)).toEqual(['code', 'message']);
+      }
+    }
+  });
+
+  it('IG-10: a not-JSON-RPC refusal carries the echoed id and no decision ID', () => {
+    expect(notJsonRpcBody(null)).toBe('{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: the message is not a JSON-RPC 2.0 message."}}');
+    expect(notJsonRpcBody('"a b"')).toBe(
+      '{"jsonrpc":"2.0","id":"a b","error":{"code":-32600,"message":"Invalid Request: the message is not a JSON-RPC 2.0 message."}}',
+    );
+  });
+
+  it('IG-10: answerDecisionId keeps a well-formed decision ID and replaces anything else with a fresh one', () => {
+    const good = 'dec_0123456789abcdefABCD-_';
+    expect(answerDecisionId(good)).toBe(good);
+    const others: unknown[] = [undefined, null, '', 'dec_', `${good}x`, 'dec_0123456789abcdefABCD"_', ' dec_0123456789abcdefABCD-_', 42, {}];
+    const fresh = others.map((value) => answerDecisionId(value));
+    for (const id of fresh) expect(id).toMatch(DECISION_ID);
+    expect(new Set(fresh).size).toBe(fresh.length);
   });
 });
 

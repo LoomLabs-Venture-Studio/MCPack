@@ -643,7 +643,7 @@ describe('declare_intent: the configured engine and the store', () => {
           seen.push(ctx.caps);
           return {
             outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {},
-            rulesFired: [{ id: 'engine.rule' }], ...(outcome === 'hold' ? { hold: { reason: 'r', ...(approverRole ? { approverRole } : {}) } } : {}),
+            rulesFired: [{ id: 'risk.rule' }], ...(outcome === 'hold' ? { hold: { reason: 'r', ...(approverRole ? { approverRole } : {}) } } : {}),
           };
         },
       },
@@ -770,7 +770,7 @@ describe('review round 1 (R1-B)', () => {
     const reply = await long.declare(AGENT, { goal: 'g', tools: ['delete_rows'] });
     expect(reply.status).toBe('approved');
     expect(Date.parse(reply.expires_at as string) - before).toBe(DEFAULT_PLAN_EXPIRES_SECONDS * 1000);
-    // A role maximum below the default: the default is over it, so the plan is held (the above-cap budget).
+    // A role maximum below the default: the default is over it, so the plan is held (the above-cap limit).
     const short = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(1800) });
     expect((await short.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('held');
     expect((await short.declare(AGENT, { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 1800 })).status).toBe('approved');
@@ -786,7 +786,7 @@ describe('review round 1 (R1-B)', () => {
     }
   });
 
-  it('R1-B-6: plan and plan-hold records keep keyed digests of the budget and person keys, never the raw keys', async () => {
+  it('R1-B-6: plan and plan-hold records keep keyed digests of the quota and person keys, never the raw keys', async () => {
     const { declare, call, store } = fixture();
     const handle = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
     await declare(AGENT, { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 6 } } });
@@ -794,7 +794,7 @@ describe('review round 1 (R1-B)', () => {
     expect(stored).toHaveLength(3);
     for (const record of stored) {
       const json = JSON.stringify(record);
-      for (const raw of [AGENT.budgetKey, AGENT.userKey]) expect(json).not.toContain(JSON.stringify(raw).slice(1, -1));
+      for (const raw of [AGENT.quotaKey, AGENT.userKey]) expect(json).not.toContain(JSON.stringify(raw).slice(1, -1));
       expect(json).not.toContain(AGENT.subject);
       expect(record.principalKey).toMatch(/^hmac-sha384:/);
       expect(record.userKey).toMatch(/^hmac-sha384:/);

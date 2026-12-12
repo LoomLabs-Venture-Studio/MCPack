@@ -59,6 +59,7 @@ import { MCPackStdioTransport } from '../src/transport/stdio.js';
 import type { MCPackConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
+import { DECISION_ID, decisionIdOf, scanRefusal } from './support/ingress-answers.js';
 import { createStdioPair } from './support/line-transport.js';
 
 type Json = Record<string, unknown>;
@@ -376,7 +377,7 @@ describe('EVD-4: every refusal writes exactly one denied record before it is ans
     const cases: { readonly who: Principal; readonly tool: string; readonly args: Json; readonly rules: readonly string[]; readonly text: string; readonly known?: boolean }[] = [
       // Role: a tool outside the role, and a name outside the snapshot.
       { who: ALICE, tool: 'audit_log', args: {}, rules: ['role.not_visible'], text: 'Unknown tool: audit_log' },
-      { who: ALICE, tool: 'no_such_tool', args: {}, rules: ['role.unknown_tool'], text: 'Unknown tool: no_such_tool', known: false },
+      { who: ALICE, tool: 'no_such_tool', args: {}, rules: ['tool.unknown'], text: 'Unknown tool: no_such_tool', known: false },
       // 3: the check-back of an unknown hold.
       { who: ALICE, tool: 'issue_refund', args: { hold_id: 'hold_unknown' }, rules: ['hold.check_back'], text: GENERIC_REFUSAL_TEXT },
       // 4: a hard rule.
@@ -568,7 +569,7 @@ describe('EVD-5: a message the raw scan refuses leaves a tool-less denied record
     expect(lines).toEqual([]);
     paused.release();
     await vi.waitFor(() => expect(lines).toHaveLength(1));
-    expect(lines[0]).toBe('{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}');
+    expect(lines[0]).toMatch(scanRefusal('duplicate_key', '7'));
     const records = await d.denied();
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
@@ -604,7 +605,7 @@ describe('EVD-5: a message the raw scan refuses leaves a tool-less denied record
     paused.release();
     const res = await response;
     expect(res.status).toBe(400);
-    expect(await res.text()).toBe('{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}');
+    expect(await res.text()).toMatch(scanRefusal('duplicate_key', '7'));
     const caller = await d.assembled.runtime.authenticate('mcp', `Bearer ${token}`);
     const records = await d.denied();
     expect(records).toHaveLength(1);
@@ -622,6 +623,68 @@ describe('EVD-5: a message the raw scan refuses leaves a tool-less denied record
     expect(again.status).toBe(400);
     expect((await d.denied()).map((e) => e.rulesFired[0]).sort()).toEqual(['raw_scan.duplicate_key', 'raw_scan.forbidden_key']);
   });
+  it('IG-18 (stdio and http): the answer carries the decision ID of the denied record written for it', async () => {
+    const d = await served();
+    const pair = createStdioPair();
+    const conn = await d.surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    cleanups.push(() => conn.close());
+    const lines: string[] = [];
+    pair.serverOutput.on('data', (chunk: Buffer) => lines.push(...chunk.toString('utf8').split('\n').filter((l) => l !== '')));
+    pair.serverInput.write(`${DUPLICATE}\n{"jsonrpc":"2.0","id":"s2","method":"x","params":{"__proto__":1}}\n`);
+    await vi.waitFor(() => expect(lines).toHaveLength(2));
+    const listener = await d.surface.createHttpListener({ allowedHosts: ['127.0.0.1'] });
+    await new Promise<void>((resolve) => listener.server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => listener.close());
+    const url = `http://127.0.0.1:${(listener.server.address() as AddressInfo).port}/mcp`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${d.token()}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: '{"jsonrpc":"2.0","id":"h1","method":"x","params":{"deep":' + '['.repeat(70) + ']'.repeat(70) + '}}',
+    });
+    const answers = [...lines, await res.text()];
+    expect(answers).toEqual([
+      expect.stringMatching(scanRefusal('duplicate_key', '7')),
+      expect.stringMatching(scanRefusal('forbidden_key', '"s2"')),
+      expect.stringMatching(scanRefusal('too_deep', '"h1"')),
+    ]);
+    const records = await d.denied();
+    const byRule = new Map(records.map((e) => [e.rulesFired[0], e.decisionId]));
+    expect(answers.map((a) => decisionIdOf(a))).toEqual([
+      byRule.get('raw_scan.duplicate_key'),
+      byRule.get('raw_scan.forbidden_key'),
+      byRule.get('raw_scan.too_deep'),
+    ]);
+    expect(new Set(answers.map((a) => decisionIdOf(a))).size).toBe(3);
+  });
+});
+
+describe('IG-18: gate.scanRefused resolves to the decision ID it used, always a fresh one', () => {
+  it('IG-18: with evidence the record carries the returned ID; with no usable principal or a failing store, an ID still comes back', async () => {
+    let fail = false;
+    const f = fixture({
+      wrap: (inner) => ({
+        ...inner,
+        commit: async (batch: CommitBatch, opts) => {
+          if (fail) throw new Error('disk full');
+          return inner.commit(batch, opts);
+        },
+        get: (k, o) => inner.get(k, o),
+        scan: (p, o) => inner.scan(p, o),
+      }),
+    });
+    const n = (await f.callers()).length;
+    const recorded = await f.gate.scanRefused(ALICE, 'hook');
+    expect(recorded).toMatch(DECISION_ID);
+    const records = (await f.callers()).slice(n);
+    expect(records.map((e) => [e.rulesFired, e.decisionId])).toEqual([[['raw_scan.hook'], recorded]]);
+    const nobody = await f.gate.scanRefused(undefined, 'too_deep');
+    expect(nobody).toMatch(DECISION_ID);
+    fail = true;
+    const failed = await f.gate.scanRefused(ALICE, 'duplicate_key');
+    expect(failed).toMatch(DECISION_ID);
+    expect((await f.callers()).slice(n)).toHaveLength(1);
+    expect(new Set([recorded, nobody, failed]).size).toBe(3);
+  });
 });
 
 describe('EVD-5: the transports answer a scan refusal even when its record fails', () => {
@@ -635,7 +698,7 @@ describe('EVD-5: the transports answer a scan refusal even when its record fails
         throw new Error('sync');
       },
       () => Promise.reject(new Error('async')),
-      () => new Promise<void>((resolve) => (later = resolve)),
+      () => new Promise<string>((resolve) => (later = () => resolve('dec_AAAAAAAAAAAAAAAAAAAAAA'))),
     ];
     let n = 0;
     const transport = new MCPackStdioTransport(input, output, { onScanRefused: () => answers[n++]!() });

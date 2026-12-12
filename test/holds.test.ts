@@ -38,7 +38,7 @@ import {
   truncateResult,
   TRUNCATED_RESULT_TEXT,
 } from '../src/holds/hold-store.js';
-import type { CallHoldRecord, ExecutionRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
+import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredExecution, StoredRequest } from '../src/holds/hold-store.js';
 import { dutyKey } from '../src/journal/duties.js';
 import type { DutyHandle } from '../src/journal/duties.js';
 import { nodeRawFs } from '../src/journal/fileops.js';
@@ -1049,7 +1049,7 @@ describe('holds through the gate, and the hold sweep', () => {
 // ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
 
 describe('review round 1 (R1-C)', () => {
-  it('R1-C-4: a call hold stores keyed digests of the caller\'s keys, never the raw budgetKey or userKey; the check-back compares digests', async () => {
+  it('R1-C-4: a call hold stores keyed digests of the caller\'s keys, never the raw quotaKey or userKey; the check-back compares digests', async () => {
     const f = holdFixture();
     const plan = await f.plan(ALICE, ['push']);
     const held = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result);
@@ -1063,7 +1063,7 @@ describe('review round 1 (R1-C)', () => {
     const holds = await f.records('hold/');
     expect(holds.length).toBeGreaterThanOrEqual(1);
     for (const [, value] of holds) {
-      for (const raw of [ALICE.budgetKey, ALICE.userKey]) expect(deepContains(value, raw)).toBeUndefined();
+      for (const raw of [ALICE.quotaKey, ALICE.userKey]) expect(deepContains(value, raw)).toBeUndefined();
     }
     // The check-back finds the caller's own hold by its digest; another principal's check-back gets the unknown-hold answer.
     expect(heldOf((await f.call(ALICE, 'push', { hold_id: held.hold_id })).result)).toMatchObject({ status: 'held', hold_id: held.hold_id });
@@ -1117,7 +1117,7 @@ describe('the sweep and an execution past its deadline (19-FIX-duties I-2)', () 
     const hold = (await f.holdStore.read(holdId))!;
     const now = f.now();
     const opKey = `op/${branch}`;
-    const execution: ExecutionRecord = { id: `exe_${branch}`, attempt: 1, startedAt: now, reservedAt: now, deadline: now + 1000, outcome: 'running', opKey };
+    const execution: StoredExecution = { id: `exe_${branch}`, attempt: 1, startedAt: now, reservedAt: now, deadline: now + 1000, outcome: 'running', opKey };
     const op: OperationRecord = {
       v: 1,
       status: 'running',

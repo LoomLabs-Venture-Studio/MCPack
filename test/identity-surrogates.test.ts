@@ -35,7 +35,6 @@ import type { PersonSource, StaticPrincipalConfig } from '../src/identity/config
 import { mapVerifiedToken } from '../src/identity/principal.js';
 import { createIdentityRuntime } from '../src/identity/resolver.js';
 import { createRoleMapping } from '../src/identity/role-mapping.js';
-import { canonicalJson } from '../src/journal/format.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -133,7 +132,7 @@ describe('mapVerifiedToken: a lone surrogate in any identity string refuses the 
     for (const [field, put] of TOKEN_FIELDS.filter(([field]) => field !== 'the issuer')) {
       const principal = await mapVerifiedToken(toVerifiedToken(issuer, put(EMOJI, DEFAULT_ISSUER)), 'mcp', IDENTITY);
       expect(principal, field).not.toBeNull();
-      expect(canonicalJson(principal), field).toContain(EMOJI);
+      expect(canonicalise(principal, { undefinedMembers: 'omit' }), field).toContain(EMOJI);
     }
     const all = await mapVerifiedToken(
       toVerifiedToken(issuer, { sub: `user${EMOJI}`, tid: `t${EMOJI}`, act: { sub: `a${EMOJI}`, iss: `i${EMOJI}` }, scope: `mcp r${EMOJI}`, client_id: `app${EMOJI}`, oid: `p${EMOJI}`, dept: `f${EMOJI}` }),
@@ -146,7 +145,7 @@ describe('mapVerifiedToken: a lone surrogate in any identity string refuses the 
       delegation: [{ subject: `a${EMOJI}`, issuer: `i${EMOJI}` }],
       scopes: ['mcp', `r${EMOJI}`],
       clientId: `app${EMOJI}`,
-      budgetKey: JSON.stringify([DEFAULT_ISSUER, `corp/t${EMOJI}`, `user${EMOJI}`, `app${EMOJI}`]),
+      quotaKey: JSON.stringify([DEFAULT_ISSUER, `corp/t${EMOJI}`, `user${EMOJI}`, `app${EMOJI}`]),
       userKey: JSON.stringify([DEFAULT_ISSUER, `p${EMOJI}`]),
       claims: { dept: `f${EMOJI}` },
     });
@@ -192,7 +191,7 @@ const CUSTOM: Principal = {
   tenant: 'corp/acme',
   delegation: [{ subject: 'agent', issuer: 'https://agent.test.invalid' }],
   scopes: ['mcp', 'read'],
-  budgetKey: '["bk"]',
+  quotaKey: '["bk"]',
   userKey: '["uk"]',
   claims: { dept: 'finance' },
 };
@@ -203,7 +202,7 @@ const PRINCIPAL_FIELDS: ReadonlyArray<readonly [string, (v: string) => Principal
   ['subject', (v) => ({ ...CUSTOM, subject: `alice${v}` })],
   ['clientId', (v) => ({ ...CUSTOM, clientId: `app${v}` })],
   ['tenant', (v) => ({ ...CUSTOM, tenant: `corp/${v}` })],
-  ['budgetKey', (v) => ({ ...CUSTOM, budgetKey: `bk${v}` })],
+  ['quotaKey', (v) => ({ ...CUSTOM, quotaKey: `bk${v}` })],
   ['userKey', (v) => ({ ...CUSTOM, userKey: `uk${v}` })],
   ['a delegation hop subject', (v) => ({ ...CUSTOM, delegation: [{ subject: `agent${v}` }] })],
   ['a delegation hop issuer', (v) => ({ ...CUSTOM, delegation: [{ subject: 'agent', issuer: `https://agent.test.invalid/${v}` }] })],
@@ -228,10 +227,11 @@ function customRuntime(principal: Principal) {
 describe('a custom identity.resolver: a principal with a lone surrogate in any string is refused', () => {
   it('the baseline principal is handed on', async () => {
     const ok = Object.freeze({ ...CUSTOM });
-    expect(await customRuntime(ok).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBe(ok);
+    // Handed on as a checked copy (draft §7), equal to what the resolver gave.
+    expect(await customRuntime(ok).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toEqual(ok);
   });
 
-  it.each(PRINCIPAL_FIELDS)('%s', async (_field, put) => {
+  it.each(PRINCIPAL_FIELDS)('%s', async (field, put) => {
     for (const lone of LONES) {
       const runtime = customRuntime(Object.freeze(put(lone)));
       expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
@@ -244,9 +244,14 @@ describe('a custom identity.resolver: a principal with a lone surrogate in any s
       expect(refusal).toBeInstanceOf(OAuthError);
       expect(refusal).toMatchObject({ code: 'invalid_token', message: 'The access token is invalid.' });
     }
-    // With a valid pair in the same place, the principal is handed on unchanged.
     const ok = Object.freeze(put(EMOJI));
-    expect(await customRuntime(ok).authenticate('mcp', 'Bearer opaque')).toBe(ok);
+    if (field === 'a hop given as a bare string') {
+      // Draft §7: a hop is an object { subject, issuer? }; a bare string is refused whatever it holds.
+      expect(await customRuntime(ok).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
+      return;
+    }
+    // With a valid pair in the same place, the principal is handed on unchanged (as a checked copy, draft §7).
+    expect(await customRuntime(ok).authenticate('mcp', 'Bearer opaque')).toEqual(ok);
   });
 });
 
@@ -323,7 +328,7 @@ async function callEcho(url: string, token: string): Promise<CallToolResult> {
 /** Every record encodes as canonical JSON and holds no lone surrogate. */
 function expectWritable(records: CallerEvidenceRecord[]): void {
   for (const record of records) {
-    expect(() => canonicalJson(record)).not.toThrow();
+    expect(() => canonicalise(record, { undefinedMembers: 'omit' })).not.toThrow();
     expect(holdsLone(record)).toBe(false);
   }
 }
@@ -453,12 +458,15 @@ describe('startup: a configured identity string or role name with a lone surroga
     }
   });
 
-  it("a role-mapping rule's role, whether or not config.roles defines it", () => {
+  it("a role-mapping rule's role; when config.roles defines it, the role name there first (D-20-16)", () => {
     for (const lone of LONES) {
       const name = `finance${lone}`;
       const where = 'config.roleMapping[1].role';
       const rules = [{ when: { subject: 'x' }, role: 'agent' }, { when: {}, role: name }];
-      expect(startupError({ roles: { ...roles, [name]: { tools: ['echo'] } }, roleMapping: rules })).toBe(refusal(where, ' Rename the role.'));
+      // config.roles is read before the role mapping, and refuses the name by its place.
+      expect(startupError({ roles: { ...roles, [name]: { tools: ['echo'] } }, roleMapping: rules })).toBe(
+        refusal('a role name in config.roles', ' Rename the role.'),
+      );
       expect(startupError({ roles, roleMapping: rules })).toBe(refusal(where, ' Rename the role.'));
     }
   });
@@ -482,7 +490,7 @@ describe('startup: a configured identity string or role name with a lone surroga
     for await (const [, entry] of store.scan('evidence/')) records.push(entry.value as CallerEvidenceRecord);
     expect(records.filter((e) => e.phase === 'authorized').map((e) => e.role)).toEqual([role]);
     expectWritable(records);
-    expect(canonicalJson(records[0])).toContain(EMOJI);
+    expect(canonicalise(records[0], { undefinedMembers: 'omit' })).toContain(EMOJI);
     // A rule may map to a role named with a valid pair, too.
     assemble({ roles: { [role]: { tools: ['echo'] } }, roleMapping: [{ when: {}, role }] }, startupInput()).handle.destroy();
   });

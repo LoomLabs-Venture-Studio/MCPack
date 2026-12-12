@@ -255,14 +255,15 @@ function parseObject(schema: StrictSchema, value: Record<string, unknown>, depth
   return out;
 }
 
+// ─── Canonical JSON: RFC 8785 (JCS), the one canonicaliser (D-20-16) ───────────
+
 /** A lone UTF-16 surrogate: with the `u` flag, a valid pair is one code point and doesn't match. */
 const LONE_SURROGATE = /\p{Cs}/u;
 
 /**
  * Whether `value` holds a lone (unpaired) UTF-16 surrogate, which canonical JSON
  * (RFC 8785 §3.2.2.2) refuses. A valid pair, such as an emoji, is not one.
- * `canonicalise` and the identity layer's checks share it; the journal's
- * `canonicalJson` keeps its own until the two canonicalisers merge (Phase 20).
+ * {@link canonicalise} and the identity layer's checks share it.
  *
  * @since v2.0 (Phase 19)
  */
@@ -270,39 +271,171 @@ export function hasLoneSurrogate(value: string): boolean {
   return LONE_SURROGATE.test(value);
 }
 
+/**
+ * Options of {@link canonicalise}.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface CanonicalOptions {
+  /**
+   * An object member whose value is `undefined`: `'refuse'` (the default) or
+   * `'omit'`, which leaves the member out as `JSON.stringify` does. A value
+   * without such a member has the same canonical form either way. The journal
+   * omits them (its records carry optional fields as `undefined`); every other
+   * caller refuses them.
+   */
+  readonly undefinedMembers?: 'refuse' | 'omit';
+}
+
+/** Fixed texts: a refusal never carries the input, which may be a caller's. */
+function refuse(what: string): never {
+  throw new TypeError(`MCPack: canonical JSON (RFC 8785) refuses ${what}.`);
+}
+
 /** A string's JSON text; a lone surrogate is refused, never escaped (RFC 8785 §3.2.2.2). */
 function canonicalString(value: string): string {
-  // Fixed text: the message never carries the string, which may be a caller's.
-  if (hasLoneSurrogate(value)) {
-    throw new TypeError('MCPack: canonicalise refuses a string with a lone (unpaired) UTF-16 surrogate.');
-  }
+  if (LONE_SURROGATE.test(value)) refuse('a string with a lone (unpaired) UTF-16 surrogate');
   return JSON.stringify(value);
 }
 
+function canonicalValue(value: unknown, omit: boolean): string {
+  switch (typeof value) {
+    case 'string':
+      return canonicalString(value);
+    case 'number':
+      // §3.2.2.3: ECMAScript's Number serialisation; NaN and the infinities MUST stop it.
+      if (!Number.isFinite(value)) refuse('a non-finite number');
+      return JSON.stringify(value);
+    case 'boolean':
+      return value ? 'true' : 'false';
+    case 'object': {
+      if (value === null) return 'null';
+      if (Array.isArray(value)) {
+        const parts: string[] = [];
+        // An index loop, so a hole is seen and refused, never skipped.
+        for (let i = 0; i < value.length; i += 1) {
+          const item: unknown = value[i];
+          if (item === undefined && !(i in value)) refuse('an array with a hole');
+          parts.push(canonicalValue(item, omit));
+        }
+        return `[${parts.join(',')}]`;
+      }
+      // Plain data only: a class instance, a Date, a Map or a boxed primitive has no one JSON form.
+      const proto: unknown = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) refuse('an object that is not plain JSON data');
+      const record = value as Record<string, unknown>;
+      const parts: string[] = [];
+      // Default sort: UTF-16 code units, as §3.2.3 requires.
+      for (const key of Object.keys(record).sort()) {
+        // The name first: a lone surrogate in it is refused even when the member is left out.
+        const name = canonicalString(key);
+        const member = record[key];
+        if (member === undefined) {
+          if (omit) continue;
+          refuse('an object member whose value is undefined');
+        }
+        parts.push(`${name}:${canonicalValue(member, omit)}`);
+      }
+      return `{${parts.join(',')}}`;
+    }
+    default:
+      // undefined (outside an object member), functions, symbols and bigints are not JSON values.
+      return refuse(`a value of type ${typeof value}`);
+  }
+}
+
 /**
- * The one canonical serialisation of validated arguments: object keys sorted by
- * UTF-16 code unit, no whitespace, arrays in order. Two argument objects with the same
- * content give the same string whatever their key order.
+ * The one canonical JSON of MCPack (RFC 8785, JCS; 19-FORMAT-DRAFT §2.4):
+ * object members sorted by the UTF-16 code units of their names at every
+ * depth, no whitespace, numbers in ECMAScript form, strings escaped as
+ * `JSON.stringify` does. Arguments, keyed argument digests, the policy hash,
+ * the manifest hash, the configuration fingerprint and the journal's frames
+ * and hash chains all use it (D-20-16), so one value has one form everywhere.
  *
- * A string, value or key, holding a lone (unpaired) UTF-16 surrogate is refused with a
- * `TypeError`, as RFC 8785 §3.2.2.2 and the journal's canonical JSON require: a
- * rulebook or manifest with one is refused at startup, and ingress refuses one in a
- * request before it parses.
+ * Refused with a `TypeError` whose fixed text carries none of the input:
+ * a string, value or member name, with a lone (unpaired) UTF-16 surrogate
+ * (RFC 8785 §3.2.2.2); a non-finite number; an array with a hole; an object
+ * that is not plain data (only `Object.prototype` or a null prototype);
+ * `undefined`, a function, a symbol or a bigint; and an object member whose
+ * value is `undefined`, unless `options.undefinedMembers` is `'omit'`. A
+ * rulebook or manifest with a lone surrogate is refused at startup by the
+ * field's path, and ingress refuses one in a request before it parses.
  *
- * @since v2.0 (Phase 18)
+ * Its UTF-8 encoding is what is hashed and framed.
+ *
+ * @since v2.0 (Phase 18); also the journal's, with `{ undefinedMembers: 'omit' }`, since Phase 20
  */
-export function canonicalise(args: unknown): string {
-  if (typeof args === 'string') return canonicalString(args);
-  if (Array.isArray(args)) return `[${args.map(canonicalise).join(',')}]`;
-  if (isRecord(args)) {
-    const keys = Object.keys(args).sort();
-    return `{${keys.map((key) => `${canonicalString(key)}:${canonicalise(args[key])}`).join(',')}}`;
+export function canonicalise(value: unknown, options?: CanonicalOptions): string {
+  return canonicalValue(value, options?.undefinedMembers === 'omit');
+}
+
+/**
+ * Where a lone surrogate is (see {@link findLoneSurrogate}): the member names
+ * and array indexes from the root; `inName` when it is in a member's name,
+ * which the path then leaves out (it ends at the object holding the member).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface LoneSurrogateAt {
+  readonly path: readonly (string | number)[];
+  readonly inName: boolean;
+}
+
+/**
+ * The first lone (unpaired) UTF-16 surrogate in a JSON value, in canonical
+ * order (members by name, each name before its value), or undefined. Walks
+ * plain objects and arrays only, once each. For startup refusals that name
+ * the field (D-20-16): never on a call's path.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function findLoneSurrogate(value: unknown): LoneSurrogateAt | undefined {
+  const path: (string | number)[] = [];
+  const seen = new Set<object>();
+  const walk = (node: unknown): boolean | undefined => {
+    if (typeof node === 'string') return LONE_SURROGATE.test(node) ? false : undefined;
+    if (typeof node !== 'object' || node === null || seen.has(node)) return undefined;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        path.push(i);
+        const found = walk(node[i]);
+        if (found !== undefined) return found;
+        path.pop();
+      }
+      return undefined;
+    }
+    const proto: unknown = Object.getPrototypeOf(node);
+    if (proto !== Object.prototype && proto !== null) return undefined;
+    for (const key of Object.keys(node).sort()) {
+      if (LONE_SURROGATE.test(key)) return true;
+      path.push(key);
+      const found = walk((node as Record<string, unknown>)[key]);
+      if (found !== undefined) return found;
+      path.pop();
+    }
+    return undefined;
+  };
+  const inName = walk(value);
+  return inName === undefined ? undefined : { path: Object.freeze([...path]), inName };
+}
+
+/** A member name that reads as itself after a dot. */
+const PLAIN_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/**
+ * A field path for a refusal: `root`, then `.name` for a plain member name,
+ * `["name"]` for any other, and `[i]` for an array index; for example
+ * `manifest.rulebook.tools.issue_refund.target.pattern`.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function fieldPath(root: string, path: readonly (string | number)[]): string {
+  let out = root;
+  for (const part of path) {
+    out += typeof part === 'number' ? `[${part}]` : PLAIN_NAME.test(part) ? `.${part}` : `[${JSON.stringify(part)}]`;
   }
-  const text = JSON.stringify(args) as string | undefined;
-  if (text === undefined || (typeof args === 'number' && !Number.isFinite(args))) {
-    throw new TypeError('MCPack: canonicalise accepts only JSON values.');
-  }
-  return text;
+  return out;
 }
 
 /**

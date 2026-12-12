@@ -133,7 +133,7 @@ describe('usageEventOf: what each evidence record is', () => {
     expect(usageEventOf(caller({ phase: 'denied', outcome: 'deny', rulesFired: ['role.not_visible'] }))).toEqual({
       type: 'denial', tool: 'refund_payment', role: 'support-agent', ts: 1_765_270_000_123,
     });
-    expect(usageEventOf(caller({ phase: 'denied', outcome: 'deny', rulesFired: ['role.unknown_tool'], tool: HASHED, toolBytes: 22 } as never))).toEqual({
+    expect(usageEventOf(caller({ phase: 'denied', outcome: 'deny', rulesFired: ['tool.unknown'], tool: HASHED, toolBytes: 22 } as never))).toEqual({
       type: 'denial', tool: HASHED, role: 'support-agent', ts: 1_765_270_000_123,
     });
     // Every other refusal of a named tool is a denial too: plans, quotas, the clock, the journal.
@@ -669,7 +669,7 @@ describe('AN-1: through the journal', () => {
     const d = await deployment();
     const started = await d.start();
 
-    await started.engine.searchTools({ query: 'payments' }, { role: 'agent', owner: started.stdioPrincipal!.budgetKey });
+    await started.engine.searchTools({ query: 'payments' }, { role: 'agent', owner: started.stdioPrincipal!.quotaKey });
     expect(textOf(await call(started, 'list_payments'))).toBe('payments');
     expect(await call(started, 'export_report')).toMatchObject({ isError: true }); // a completed allowed call all the same
     expect(await call(started, 'check_status')).toMatchObject({ isError: true }); // side-effect free: a failed call, no call
@@ -745,7 +745,7 @@ describe('AN-4: hashed names, and no query text in evidence', () => {
     const query = 'qq-marker-query-19-11';
     const unknown = 'zz-marker-unknown-19-11';
 
-    const found = await started.engine.searchTools({ query }, { role: 'agent', owner: started.stdioPrincipal!.budgetKey });
+    const found = await started.engine.searchTools({ query }, { role: 'agent', owner: started.stdioPrincipal!.quotaKey });
     expect(found).toBeDefined();
     expect(textOf(await call(started, unknown))).toBe(`Unknown tool: ${unknown}`);
     expect(textOf(await call(started, 'call_tool', { name: unknown, arguments: {} }))).toBe(`Unknown tool: ${unknown}`);

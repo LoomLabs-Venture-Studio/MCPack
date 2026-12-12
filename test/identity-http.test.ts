@@ -7,7 +7,7 @@
  *   challenge naming the resource metadata URL (SC2 refusals, RT-19, FU-18, FU-19).
  * - IA-2: a token for the approver endpoint is refused at the agent endpoint.
  * - Key rotation and delegation are accepted; a refreshed token keeps the same
- *   budget key and person key (R-8, TM-04).
+ *   quota key and person key (R-8, TM-04).
  * - IE-3: every HTTP request needs a token, in both protocol eras, and no
  *   session ID is ever minted (R-21, TM-58).
  *
@@ -18,13 +18,18 @@
  * WSL2 the wall clock steps back about 2.6 s every 32 s, which once let IV-14's
  * retired key through a 1 s margin (fix/19-iv14).
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { request } from 'node:http';
+import type { IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createMCPackServer } from '../src/index.js';
-import type { MCPackHttpListener } from '../src/types.js';
+import type { MCPackApproverListener, MCPackHttpListener } from '../src/types.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, actChain, startIssuerServer } from './support/identity-kit.js';
 import type { IssuerServer, MintOptions, TestIssuer } from './support/identity-kit.js';
 
@@ -41,6 +46,9 @@ let b: TestIssuer;
 let stranger: TestIssuer;
 let listener: MCPackHttpListener;
 let url: URL;
+/** The approver endpoint, on a Unix socket in a temp directory (draft §7's refusals reach it too). */
+let approver: MCPackApproverListener;
+let socketDir: string;
 const clients: Client[] = [];
 
 interface WhoAmI {
@@ -48,7 +56,7 @@ interface WhoAmI {
   subject: string;
   clientId?: string;
   tenant?: string;
-  budgetKey: string;
+  quotaKey: string;
   userKey: string;
   delegation: Array<{ subject: string; issuer?: string }>;
 }
@@ -84,7 +92,7 @@ beforeAll(async () => {
             subject: p.subject,
             ...(p.clientId === undefined ? {} : { clientId: p.clientId }),
             ...(p.tenant === undefined ? {} : { tenant: p.tenant }),
-            budgetKey: p.budgetKey,
+            quotaKey: p.quotaKey,
             userKey: p.userKey,
             delegation: p.delegation.map((hop) => ({ ...hop })),
           };
@@ -109,10 +117,14 @@ beforeAll(async () => {
   listener = await server.createHttpListener({ allowedHosts: ['127.0.0.1'] });
   await new Promise<void>((resolve) => listener.server.listen(0, '127.0.0.1', () => resolve()));
   url = new URL(`http://127.0.0.1:${(listener.server.address() as AddressInfo).port}/mcp`);
+  socketDir = await mkdtemp(join(tmpdir(), 'mcpack-idh-'));
+  approver = await server.createApproverListener({ socketPath: join(socketDir, 'approver.sock') });
 });
 
 afterAll(async () => {
   for (const client of clients) await client.close().catch(() => undefined);
+  await approver?.close();
+  if (socketDir !== undefined) await rm(socketDir, { recursive: true, force: true });
   await listener?.close();
   await issuers?.close();
 });
@@ -176,6 +188,22 @@ async function whoami(token: string, opts: { era?: 'modern' | 'legacy'; sessionI
   const text = (result.content as Array<{ type: string; text: string }>)[0]?.text;
   if (result.isError || text === undefined) throw new Error(`whoami was refused: ${JSON.stringify(result)}`);
   return JSON.parse(text) as WhoAmI;
+}
+
+/** GET /v0/holds at the approver endpoint with `token`. */
+function approverGet(token: string): Promise<{ status: number; headers: IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      { socketPath: join(socketDir, 'approver.sock'), method: 'GET', path: '/v0/holds', headers: { authorization: `Bearer ${token}` }, agent: false },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 // ─── IV-14: refusals over HTTP ─────────────────────────────────────────────────
@@ -284,16 +312,16 @@ describe('SC2: rotation, delegation and refreshed tokens are accepted', () => {
     expect(who.delegation[0]!.issuer).toBe('https://issuer.test.invalid');
   });
 
-  it('SC2: a refreshed token (new jti, iat and exp) keeps the budget key and the person key (R-8, TM-04)', async () => {
+  it('SC2: a refreshed token (new jti, iat and exp) keeps the quota key and the person key (R-8, TM-04)', async () => {
     const first = await whoami(mint(b, { sub: 'user-9', oid: 'person-9', client_id: 'agent-x' }, { ttlSeconds: 120 }));
     clockOffsetMs += 5_000;
     const refreshed = await whoami(mint(b, { sub: 'user-9', oid: 'person-9', client_id: 'agent-x' }, { ttlSeconds: 900 }));
-    expect(refreshed.budgetKey).toBe(first.budgetKey);
+    expect(refreshed.quotaKey).toBe(first.quotaKey);
     expect(refreshed.userKey).toBe(first.userKey);
-    // Another client of the same person: same person key, its own budget key.
+    // Another client of the same person: same person key, its own quota key.
     const otherClient = await whoami(mint(b, { sub: 'user-9', oid: 'person-9', client_id: 'agent-y' }));
     expect(otherClient.userKey).toBe(first.userKey);
-    expect(otherClient.budgetKey).not.toBe(first.budgetKey);
+    expect(otherClient.quotaKey).not.toBe(first.quotaKey);
   });
 });
 
@@ -352,5 +380,46 @@ describe('SC2: the protected resource metadata document', () => {
       authorization_servers: [a.issuer, b.issuer],
       bearer_methods_supported: ['header'],
     });
+  });
+});
+
+// ─── Draft §7: the identity limits at both endpoints (20-07a) ──────────────────
+
+describe('§7: a token whose principal is over the scope limits gets 401 invalid_token at both endpoints', () => {
+  const numbered = (n: number): string[] => Array.from({ length: n }, (_, i) => `s${i}`);
+  /** 20 scopes whose JSON is exactly `bytes` long. */
+  const jsonOf = (bytes: number): string[] => {
+    const head = Array.from({ length: 19 }, () => 'x'.repeat(200));
+    return [...head, 'y'.repeat(bytes - Buffer.byteLength(JSON.stringify([...head, '']), 'utf8'))];
+  };
+  const OVER = [numbered(129), ['mcp', `${'a'.repeat(255)}\u00e9`], jsonOf(4097)];
+  const AT = [numbered(128), ['mcp', `${'a'.repeat(254)}\u00e9`], jsonOf(4096)];
+
+  const lineFor = (issuer: string): string =>
+    `MCPack: a token from issuer "${issuer}" was refused: its principal is over MCPack's identity limits ` +
+    '(PERSISTED_LIMITS; most often its scopes: more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON; ' +
+    "or a long issuer URL, with which the token's tenant, subject and client ID take quotaKey over 2,048 bytes). " +
+    "Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).";
+
+  it('129 scopes, a 257-byte scope or 4,097 bytes of scopes are refused at the MCP and the approver endpoint; at the limits both serve; one line per issuer', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      for (const issuer of [a, b]) {
+        for (const scopes of AT) {
+          expect(await whoami(mint(issuer, { scope: scopes.join(' ') }))).toMatchObject({ issuer: issuer.issuer });
+          expect((await approverGet(mint(issuer, { scope: scopes.join(' ') }, { aud: AUDIENCE_APPROVER }))).status).toBe(200);
+        }
+        for (const scopes of OVER) {
+          await expectChallenge(mint(issuer, { scope: scopes.join(' ') }));
+          const refused = await approverGet(mint(issuer, { scope: scopes.join(' ') }, { aud: AUDIENCE_APPROVER }));
+          expect(refused.status).toBe(401);
+          expect(refused.headers['www-authenticate']).toBe('Bearer error="invalid_token", error_description="The access token is invalid."');
+          expect(JSON.parse(refused.body)).toEqual({ error: 'invalid_token' });
+        }
+      }
+      expect(warn.mock.calls.map((call) => call[0])).toEqual([lineFor(a.issuer), lineFor(b.issuer)]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

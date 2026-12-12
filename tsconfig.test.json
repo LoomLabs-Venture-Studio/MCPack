@@ -4,7 +4,14 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
-    "rootDir": "."
+    "rootDir": ".",
+    // The examples import the package by its own name (D-20-08). Typecheck them
+    // against src/, so this passes on a clean checkout before npm run build (CI's
+    // order). Exact entries only, as vitest.config.ts's aliases (plan check m3).
+    "paths": {
+      "@llvs/mcpack": ["./src/index.ts"],
+      "@llvs/mcpack/conformance": ["./src/conformance/index.ts"]
+    }
   },
   "include": ["src", "test", "examples"],
   "exclude": [

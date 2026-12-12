@@ -36,6 +36,7 @@
  */
 import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
+import { canonicalise } from '../canonical.js';
 import type { Digest } from '../crypto/digest.js';
 import type { HashSetting } from '../state/store.js';
 import { JournalChain, type BatchProblem, type ChainOptions, type SettingChange } from './chain.js';
@@ -43,7 +44,6 @@ import { createFileDurably } from './dir.js';
 import type { FileOps } from './fileops.js';
 import {
   BATCH_MAGIC,
-  canonicalJson,
   decodeHeader,
   decodePayload,
   decodeRecord,
@@ -267,7 +267,7 @@ export class JournalDamagedError extends Error {
  * @since v2.0 (Phase 19)
  */
 export function discardListDigest(list: DiscardList): Digest {
-  return `sha384:${createHash('sha384').update(canonicalJson(list), 'utf8').digest('hex')}`;
+  return `sha384:${createHash('sha384').update(canonicalise(list, { undefinedMembers: 'omit' }), 'utf8').digest('hex')}`;
 }
 
 /** A path as one shell word: as is when plain, else single-quoted. */
@@ -471,8 +471,8 @@ const HOLD_PHASES: ReadonlySet<string> = new Set(['held', 'expired']);
 const APPROVAL_PHASES: ReadonlySet<string> = new Set(['approval', 'dead_letter']);
 
 /**
- * State key prefixes of quota and budget records (Phase 18's state view:
- * usage and rolling windows, admission counters, plans and their budgets,
+ * State key prefixes of quota records (Phase 18's state view: usage and
+ * rolling windows, admission counters, plans and what they have used,
  * operations and their reservations). **[INTERNAL]**
  *
  * @since v2.0 (Phase 19)

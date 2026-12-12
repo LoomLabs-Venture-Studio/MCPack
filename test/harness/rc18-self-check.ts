@@ -241,7 +241,7 @@ async function open(name: string, options: SessionOptions): Promise<Session> {
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
   const transport = new StdioClientTransport({
     command: 'npx',
-    args: ['tsx', SERVER, ...(options.flags ?? [])],
+    args: ['--no-install', 'tsx', SERVER, ...(options.flags ?? [])],
     cwd: REPO,
     env,
     stderr: 'pipe',

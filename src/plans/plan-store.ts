@@ -25,7 +25,7 @@
  *   identifiers) and its statement digest; its stored request (the caller
  *   and the requester salt) is sealed under the request key (ADR-003 §5.3).
  * - Plans and plan holds name their principal and person only by keyed
- *   digests under the content key, never the raw `budgetKey` or `userKey`
+ *   digests under the content key, never the raw `quotaKey` or `userKey`
  *   (ADR-001 §4.4; L-14).
  * - Targets are canonicalised by the tool's target rule before they are
  *   stored or compared; a composite target arrives as `string[]` and is
@@ -37,6 +37,7 @@ import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf } from '../approvals/statement.js';
 import { canonicalise } from '../canonical.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
@@ -44,7 +45,7 @@ import type { SealedBlob } from '../crypto/seal.js';
 import { callerKeysOf, requestKeyOf } from '../holds/hold-store.js';
 import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
 import { runEngine } from '../engine/risk-engine.js';
-import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine } from '../engine/risk-engine.js';
+import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { ephemeralKeyRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
@@ -53,7 +54,7 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, takesEvidence, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, evidenceKey, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
@@ -105,7 +106,7 @@ const MAX_USED_TRACKED = 100_000;
 
 /**
  * A stored plan (ADR-004 `Plan`, per tool after G1). `principalKey` is the
- * keyed digest of the budget key ({@link principalDigest}); `userKey` that of
+ * keyed digest of the quota key ({@link principalDigest}); `userKey` that of
  * the person key ({@link personDigest}).
  *
  * @since v2.0 (Phase 18)
@@ -245,6 +246,12 @@ export interface PlanMetrics {
   readonly unusedBursts: number;
   readonly plansApproved: number;
   readonly plansHeld: number;
+  /**
+   * Of `refusals.record_too_large`, the plans refused for the plan's own
+   * record (a decision-time refusal, 20-RV-5); the others were refused for
+   * their hold's records (hold time, 20-RV-2).
+   */
+  readonly recordTooLargeAtDecision: number;
 }
 
 /**
@@ -267,6 +274,8 @@ export interface PlanStoreOptions {
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
   readonly riskEngine?: RiskEngine | undefined;
+  /** How the configured engine runs: the configured role names its hold may name (20-05a). Default none given. */
+  readonly engineOptions?: RunEngineOptions | undefined;
   /** Whether the role sees the tool (the gate's stage-2 check), and the startup name snapshot. */
   isVisible(tool: string, role: string | undefined): boolean;
   readonly toolNames: ReadonlySet<string>;
@@ -425,7 +434,7 @@ export function personDigest(ring: LoadedKeyRing, userKey: string): KeyedDigest 
 export const PRINCIPAL_DIGESTS_KEPT = 4096;
 
 /**
- * Principal digests by the principal key's check value and ID and the budget
+ * Principal digests by the principal key's check value and ID and the quota
  * key: the only keyed digests kept across calls (P1-3). One principal's
  * digest is the same on every call under one key, and each of its calls
  * needs it for the plan check and every evidence record. Bounded, least
@@ -434,7 +443,7 @@ export const PRINCIPAL_DIGESTS_KEPT = 4096;
 const principalDigests = new Map<string, KeyedDigest>();
 
 /**
- * The keyed digest of a principal's `budgetKey` that evidence records carry,
+ * The keyed digest of a principal's `quotaKey` that evidence records carry,
  * under the principal key (board Q6b; 19-FORMAT-DRAFT §4): pass the
  * principal ring. Plans and holds store the same digest, so a check compares
  * it under the same ring. Kept across calls in a bounded cache
@@ -442,15 +451,15 @@ const principalDigests = new Map<string, KeyedDigest>();
  *
  * @since v2.0 (Phase 18)
  */
-export function principalDigest(ring: LoadedKeyRing, principal: Principal): KeyedDigest {
+export function principalDigest(ring: LoadedKeyRing, principal: Pick<Principal, 'quotaKey'>): KeyedDigest {
   const { id, checkValue } = ring.active;
-  // The check value and ID name the key (the digest names its ID); the budget key comes last, so the entry is unambiguous.
-  const entry = `${checkValue}\n${id}\n${principal.budgetKey}`;
+  // The check value and ID name the key (the digest names its ID); the quota key comes last, so the entry is unambiguous.
+  const entry = `${checkValue}\n${id}\n${principal.quotaKey}`;
   let digest = principalDigests.get(entry);
   if (digest !== undefined) {
     principalDigests.delete(entry);
   } else {
-    digest = keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey));
+    digest = keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.quotaKey));
     if (principalDigests.size >= PRINCIPAL_DIGESTS_KEPT) principalDigests.delete(principalDigests.keys().next().value!);
   }
   principalDigests.set(entry, digest);
@@ -467,7 +476,7 @@ export function principalDigest(ring: LoadedKeyRing, principal: Principal): Keye
  */
 export function samePrincipal(ring: LoadedKeyRing, principal: Principal, stored: string): boolean {
   if (stored === principalDigest(ring, principal)) return true;
-  return ring.retired.length > 0 && verifyKeyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey), stored);
+  return ring.retired.length > 0 && verifyKeyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.quotaKey), stored);
 }
 
 /** What a declare decides before admission. */
@@ -521,6 +530,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   let unusedBursts = 0;
   let plansApproved = 0;
   let plansHeld = 0;
+  /** Plans refused `record_too_large` for the plan's own record (20-RV-5); the rest of the rule's refusals are its hold's. */
+  let planRecordTooLarge = 0;
 
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
@@ -696,7 +707,10 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
     const limits = limitsFor(rulebook, base.role);
     const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
-    const record = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
+    const full = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
+    // A record its arguments (the raw profile) would push past the record limit is written without them, so the refusal
+    // still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
+    const record = full !== undefined && !fitsRecord(full) ? withoutArgs(full) : full;
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
@@ -752,7 +766,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         mode: 'enforce' as const,
         now,
       });
-      const decision = await runEngine(opts.riskEngine, ctx);
+      const decision = await runEngine(opts.riskEngine, ctx, opts.engineOptions);
       for (const hit of decision.rulesFired) fired.push(hit.id);
       if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
       if (decision.outcome === 'hold' && !held) {
@@ -789,12 +803,34 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       goal: request.goal,
       ...(holdKey === undefined ? {} : { holdKey }),
     };
+    // Draft §7 (20-RV-5): the plan's own records, measured as the writer measures them, with their keys, and refused
+    // here, never by the writer. A plan within every request limit can still be over `recordBytes`: its plan record (ten
+    // 128-byte tool names, each with ten 128-byte targets), at the largest it can become; and, under the raw profile,
+    // its evidence record or an unused burst's, which carry the request as sent (whitespace a target's `trim` drops
+    // included). Both are measured, as either may be written with the plan.
+    const admitted = recording
+      ? evidence({ ...base, outcome: held ? 'hold' : 'allow', rulesFired: fired, planId, ...(holdId === undefined ? {} : { holdId }) })
+      : undefined;
+    // An unused burst's record (20-RV-12) is an alert written beside the plan's own, in the same batch and under the same
+    // decision ID, only when a burst applies, which the state at commit decides, not the request. So it is never measured
+    // to admit the plan: it takes the request's arguments when they fit and is written without them when they don't, as a
+    // refusal's record is (`deny`). The `raw` profile's arguments stay on the records that decide the plan (`admitted`,
+    // measured above), and a plan within its own limits is never refused for an alert.
+    const burstRecord = (): CallerEvidenceRecord => {
+      const full = evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' });
+      return fitsRecord(full) ? full : withoutArgs(full);
+    };
+    if (recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes || (admitted !== undefined && !fitsRecord(admitted))) {
+      planRecordTooLarge += 1;
+      return deny(ring, base, 'record_too_large');
+    }
 
-    // A plan hold's statement and sealed request (18-11): made once, before the batch.
+    // A plan hold's statement, sealed request and record (18-11): made once, before the batch; the record takes the
+    // admission's `countsUntil` in the batch.
     let holdParts:
-      | { readonly statementDigest: Digest; readonly sealed: SealedBlob | undefined; readonly sealedId: SealedBlob | undefined }
+      | { readonly sealed: SealedBlob | undefined; readonly record: (countsUntil: number) => PlanHoldRecord }
       | undefined;
-    if (holdId !== undefined) {
+    if (holdKey !== undefined && holdId !== undefined) {
       const requesterSalt = randomBytes(16).toString('base64url');
       const requesterDigest = jsonDigest({ salt: requesterSalt, requester: requesterOf(principal) });
       const tenant = principal.tenant;
@@ -817,11 +853,45 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       try {
         sealed = await opts.holds?.sealRequest(holdId, argHash!, Buffer.from(JSON.stringify(request), 'utf8'));
         // The hold ID too, as call holds keep it, under the associated data `id:<hold key>`.
-        sealedId = await opts.holds?.sealRequest(`id:${holdKey!}`, argHash!, Buffer.from(holdId, 'utf8'));
+        sealedId = await opts.holds?.sealRequest(`id:${holdKey}`, argHash!, Buffer.from(holdId, 'utf8'));
       } catch {
         return deny(ring, base, 'plan.seal_limit');
       }
-      holdParts = { statementDigest, sealed, sealedId };
+      const callerKeys = callerKeysOf(ring, principal);
+      const record = (countsUntil: number): PlanHoldRecord => ({
+        v: 1,
+        kind: 'plan',
+        status: 'pending',
+        planKey,
+        planId,
+        principalKey: plan.principalKey,
+        userKey: plan.userKey,
+        callerRole: role ?? null,
+        tool: 'declare_intent',
+        contentHash: argHash!,
+        policyHash: policy,
+        approverRole: planned.approvers[0]!,
+        approverRoles: [...planned.approvers],
+        ...(tenant === undefined ? {} : { tenant }),
+        callerKeys,
+        statementDigest,
+        ...(sealedId === undefined ? {} : { sealedId }),
+        decisions: [],
+        createdAt: now,
+        expiresAt: planned.expiresAt,
+        countsUntil,
+        planScope: { tools: plan.tools, limits: plan.limits, targets: plan.targets, expiresAt: plan.expiresAt },
+      });
+      // Draft §7 (20-RV-2, as 20-07b for call holds): the sealed request at its real size and the hold record at the
+      // largest it can become, each measured as the writer measures it, with its key. Over the limit, the plan is refused
+      // here, never by the writer.
+      if (
+        recordBytesOf(holdKey, worstPlanHold(record(Number.MAX_SAFE_INTEGER))) > PERSISTED_LIMITS.recordBytes ||
+        (sealed !== undefined && recordBytesOf(requestKeyOf(holdKey), sealed) > PERSISTED_LIMITS.recordBytes)
+      ) {
+        return deny(ring, base, 'record_too_large');
+      }
+      holdParts = { sealed, record };
     }
 
     const userKey = userAdmissionKeyOf(ring, principal.userKey);
@@ -834,18 +904,14 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const unusedBurst = isUnusedBurst(user, burst);
       if (unusedBurst) {
         unusedBursts += 1;
-        if (recording) {
-          extra.push(
-            evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }),
-          );
-        }
+        if (recording) extra.push(burstRecord());
         user = { ...user, unused: [] };
       }
       const result = admit(user, pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now), limits, {
         key: planKey,
         expiresAt: planned.expiresAt,
         held,
-        // Only a plan above its caps uses the above-cap budget, never an engine hold within them (R1-B-10).
+        // Only a plan above its caps counts toward the above-cap limit, never an engine hold within them (R1-B-10).
         aboveCap: planned.held,
         now,
       });
@@ -872,35 +938,18 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         forgetPruned(userRec?.value, now);
         return planDenied(decisionId);
       }
+      // The person's record, measured as the writer measures it (20-RV-12): the lists the limits don't bound (above-cap
+      // instants, unused plans) can grow it past `recordBytes`, and the writer would refuse the batch.
+      if (recordBytesOf(userKey, result.user) > PERSISTED_LIMITS.recordBytes) {
+        if (unusedBurst) unusedBursts -= 1;
+        if (!held) planRecordTooLarge += 1;
+        return deny(ring, base, 'record_too_large');
+      }
       const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
       const batchExpect: Record<string, number> = { ...expect, [planKey]: 0 };
       const events: HoldEvent[] = [];
       if (holdKey !== undefined && holdId !== undefined && holdParts !== undefined) {
-        const tenant = principal.tenant;
-        const hold: PlanHoldRecord = {
-          v: 1,
-          kind: 'plan',
-          status: 'pending',
-          planKey,
-          planId,
-          principalKey: plan.principalKey,
-          userKey: plan.userKey,
-          callerRole: role ?? null,
-          tool: 'declare_intent',
-          contentHash: argHash!,
-          policyHash: policy,
-          approverRole: planned.approvers[0]!,
-          approverRoles: [...planned.approvers],
-          ...(tenant === undefined ? {} : { tenant }),
-          callerKeys: callerKeysOf(ring, principal),
-          statementDigest: holdParts.statementDigest,
-          ...(holdParts.sealedId === undefined ? {} : { sealedId: holdParts.sealedId }),
-          decisions: [],
-          createdAt: now,
-          expiresAt: planned.expiresAt,
-          countsUntil: result.user.holds[result.user.holds.length - 1]!,
-          planScope: { tools: plan.tools, limits: plan.limits, targets: plan.targets, expiresAt: plan.expiresAt },
-        };
+        const hold = holdParts.record(result.user.holds[result.user.holds.length - 1]!);
         put[holdKey] = hold;
         batchExpect[holdKey] = 0;
         if (holdParts.sealed !== undefined) {
@@ -921,21 +970,17 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           ),
         );
       }
-      const record = recording
-        ? evidence({
-            ...base,
-            outcome: held ? 'hold' : 'allow',
-            rulesFired: fired,
-            planId,
-            ...(holdId === undefined ? {} : { holdId }),
-          })
-        : undefined;
       const committed = await store
-        .commit(withRecords({ expect: batchExpect, put }, { evidence: record === undefined ? extra : [...extra, record], events }))
+        .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }))
         .catch(() => ({ ok: false as const, conflict: 'error' }));
       if (!committed.ok) {
         if (unusedBurst) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
+        // The writer's own refusal of a record (a measure here that fell short) is the rule's, as a hold's is.
+        if (committed.conflict === 'record_too_large') {
+          if (!held) planRecordTooLarge += 1;
+          return deny(ring, base, 'record_too_large');
+        }
         return deny(ring, base, 'plan.store_refused');
       }
       forgetPruned(userRec?.value, now);
@@ -953,7 +998,50 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     check,
     declare,
     metrics: () =>
-      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld }),
+      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, recordTooLargeAtDecision: planRecordTooLarge }),
+  };
+}
+
+/** The largest keyed digest the records can hold (sha512, a 32-character key ID), as hold admission's estimates use. */
+const MAX_KEYED: KeyedDigest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
+
+/** Whether an evidence record is within `recordBytes`, measured as the writer measures it, its key included. */
+function fitsRecord(record: CallerEvidenceRecord): boolean {
+  return recordBytesOf(evidenceKey(record), record) <= PERSISTED_LIMITS.recordBytes;
+}
+
+/** The record without its arguments (the raw profile's `args`). */
+function withoutArgs(record: CallerEvidenceRecord): CallerEvidenceRecord {
+  const { args: _args, ...rest } = record;
+  return Object.freeze(rest) as CallerEvidenceRecord;
+}
+
+/**
+ * The largest record a plan can become (20-RV-5): `approved` (the longest
+ * status; `pending` and `closed` are shorter), and each tool's usage at its
+ * widest, calls and measure as safe integers of 16 digits. Nothing else in
+ * a plan changes after it is written: a decision on its hold, the hold's
+ * expiry and a key switch change only its status, and a call only its usage.
+ */
+function worstPlan(plan: PlanRecord): PlanRecord {
+  const used: Record<string, Required<Limits>> = {};
+  for (const tool of plan.tools) used[tool] = { calls: Number.MAX_SAFE_INTEGER, measure: Number.MAX_SAFE_INTEGER };
+  return { ...plan, status: 'approved', used };
+}
+
+/**
+ * The largest record a plan hold can become (20-RV-2): final (`approved`,
+ * the longest status), a decision by each required role (one each, rule
+ * AR), and its final times. Its other fields never change.
+ */
+function worstPlanHold(record: PlanHoldRecord): PlanHoldRecord {
+  return {
+    ...record,
+    status: 'approved',
+    decisions: record.approverRoles.map((approverRole) => ({ decision: 'approve' as const, approverKey: MAX_KEYED, approverRole, at: Number.MAX_SAFE_INTEGER })),
+    countsUntil: Number.MAX_SAFE_INTEGER,
+    finishedAt: Number.MAX_SAFE_INTEGER,
+    tombstoneUntil: Number.MAX_SAFE_INTEGER,
   };
 }
 

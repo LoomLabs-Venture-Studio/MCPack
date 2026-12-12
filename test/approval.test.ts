@@ -55,7 +55,7 @@ import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CallerEvidenceRecord, EvidenceRecord, GateEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext } from '../src/types.js';
 import { testRing, textOf } from './support/counting-upstream.js';
-import { testPrincipal } from './support/gate-harness.js';
+import { testPrincipal, unreadablePrincipals } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, TestIssuer, toVerifiedToken } from './support/identity-kit.js';
 
 const ISS = 'https://issuer.example.com';
@@ -333,7 +333,8 @@ describe('rule AR: who may decide', () => {
       ['approval.unknown_hold', null, ''],
       ['approval.unknown_hold', null, ''],
     ]);
-    const unusable = { ...BOB } as Principal;
+    // Unusable: malformed (an empty subject). An unfrozen copy of BOB is usable since 20-RV-2 (m8).
+    const unusable = { ...BOB, subject: '' } as Principal;
     expect(await f.gate.approvals.decide(unusable, 'hold_x', { decision: 'approve', statementDigest: 'sha384:00' })).toEqual({
       ok: false,
       reason: 'not_found',
@@ -392,9 +393,9 @@ describe('rule AR: who may decide', () => {
     expect((await g.evidence()).filter((e) => e.phase === 'approval').map((e) => e.approval!.selfApproval).sort()).toEqual([false, true]);
   });
 
-  it('AP-4: the same person through another OAuth client (another budgetKey, the same userKey) → self_approval', async () => {
+  it('AP-4: the same person through another OAuth client (another quotaKey, the same userKey) → self_approval', async () => {
     const otherClient = person('person-a', { clientId: 'second-app' });
-    expect(otherClient.budgetKey).not.toBe(ALICE.budgetKey);
+    expect(otherClient.quotaKey).not.toBe(ALICE.quotaKey);
     expect(otherClient.userKey).toBe(ALICE.userKey);
     const f = fixture({ roleOf: (p) => (p.clientId === 'second-app' ? 'finance' : p.subject === 'person-a' ? 'agent' : undefined) });
     const holdId = await f.held(await f.planHandle());
@@ -534,7 +535,7 @@ describe('rule AR: who may decide', () => {
     expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: false, reason: 'caller_check_unavailable' });
     expect((await f.record(holdId)).status).toBe('pending');
     expect(await f.memory.get(grantKeyOf(holdKeyOf(f.content, holdId), 0))).toBeUndefined();
-    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_failed']);
+    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_unavailable']);
     expect(f.calls).toHaveLength(0);
     hang = false;
     expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
@@ -1586,5 +1587,93 @@ describe('D-18-51: the gate clock alarm', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+// ─── Principals from outside (draft §7; 20-07b) ─────────────────────────────────
+
+describe('handle.approvals: an approver from outside goes through the identity check (draft §7)', () => {
+  const APPROVALS_LINE = "MCPack: a caller of handle.approvals gave a principal over MCPack's identity limits; it was refused.";
+  const limitLines = (warn: { mock: { calls: unknown[][] } }): unknown[] =>
+    warn.mock.calls.map((call) => call[0]).filter((line) => typeof line === 'string' && line.includes('identity limits'));
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('an approver over the scope limit is answered by list, get and decide as an unusable one: nothing seen, nothing decided, nothing recorded; the handle.approvals line is printed once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const holdId = await f.held(await f.planHandle());
+    const over = Object.freeze({ ...BOB, scopes: Object.freeze(Array.from({ length: 129 }, (_, i) => `scope-${i}`)) }) as Principal;
+    // BOB, within the limits, sees the hold.
+    expect(await f.gate.approvals.get(BOB, holdId)).toBeDefined();
+    expect((await f.gate.approvals.list(BOB)).holds).toHaveLength(1);
+    const recorded = (await f.evidence()).length;
+    expect(await f.gate.approvals.list(over)).toEqual({ holds: [] });
+    expect(await f.gate.approvals.list(over, { status: 'pending' })).toEqual({ holds: [] });
+    expect(await f.gate.approvals.get(over, holdId)).toBeUndefined();
+    expect(await f.decide(over, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    expect(await f.decide(over, holdId, 'deny')).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.evidence()).length).toBe(recorded);
+    expect((await f.record(holdId)).status).toBe('pending');
+    expect(limitLines(warn)).toEqual([APPROVALS_LINE]);
+    // The hold is still BOB's to decide.
+    expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await f.idle();
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it('an approver with a lone surrogate, or of another kind, is refused silently; an approver whose scopes change after a decision can\'t change what was recorded', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const holdId = await f.held(await f.planHandle());
+    for (const bad of [{ tenant: `${TENANT}\uD800` }, { kind: 'admin' }]) {
+      const approver = Object.freeze({ ...BOB, ...bad }) as Principal;
+      expect(await f.gate.approvals.get(approver, holdId)).toBeUndefined();
+      expect(await f.decide(approver, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    }
+    expect(limitLines(warn)).toEqual([]);
+    const mutable = ['approvals'];
+    const shallow = Object.freeze({ ...BOB, scopes: mutable }) as Principal;
+    expect(await f.decide(shallow, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    mutable.push(...Array.from({ length: 200 }, (_, i) => `later-${i}`));
+    await f.idle();
+    expect(f.calls).toHaveLength(1);
+    expect((await f.record(holdId)).status).toBe('completed');
+  });
+
+  it.each(unreadablePrincipals(BOB))(
+    '20-RV-5 (#4): %s is answered by list, get and decide as an unusable approver, never thrown; nothing is decided or recorded',
+    async (_label, make) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const f = fixture();
+      const holdId = await f.held(await f.planHandle());
+      const recorded = (await f.evidence()).length;
+      expect(await f.gate.approvals.list(make() as Principal)).toEqual({ holds: [] });
+      expect(await f.gate.approvals.get(make() as Principal, holdId)).toBeUndefined();
+      expect(await f.decide(make() as Principal, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+      expect((await f.evidence()).length).toBe(recorded);
+      expect((await f.record(holdId)).status).toBe('pending');
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('20-RV-2 (m8): a plain, unfrozen approver within every limit is answered as its checked copy by list, get and decide; changing it afterwards changes nothing; over a limit, it is still refused', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const holdId = await f.held(await f.planHandle());
+    const over = { ...BOB, scopes: Array.from({ length: 129 }, (_, i) => `scope-${i}`) } as Principal;
+    expect(await f.gate.approvals.list(over)).toEqual({ holds: [] });
+    expect(await f.decide(over, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    const plain = { ...BOB, scopes: ['approvals'] } as { -readonly [K in keyof Principal]: Principal[K] };
+    expect(Object.isFrozen(plain)).toBe(false);
+    expect((await f.gate.approvals.list(plain)).holds.map((hold) => hold.holdId)).toEqual([holdId]);
+    expect((await f.gate.approvals.get(plain, holdId))?.holdId).toBe(holdId);
+    expect(await f.decide(plain, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    plain.subject = 'person-x';
+    (plain.scopes as string[]).push(...Array.from({ length: 200 }, (_, i) => `later-${i}`));
+    await f.idle();
+    expect(f.calls).toHaveLength(1);
+    expect((await f.record(holdId)).status).toBe('completed');
   });
 });

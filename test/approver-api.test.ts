@@ -18,11 +18,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { lstatSync, promises as fsp } from 'node:fs';
-import { request } from 'node:http';
+import { createServer as createHttpServer, request } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import { createConnection, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
@@ -51,6 +51,7 @@ import type { ApproverListenerOptions, MCPackApproverListener, MCPackConfig, MCP
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer, TestIssuer } from './support/identity-kit.js';
 import type { IssuerServer } from './support/identity-kit.js';
 import { textOf } from './support/counting-upstream.js';
+import { unreadablePrincipals } from './support/gate-harness.js';
 
 // ─── The deployment ────────────────────────────────────────────────────────────
 
@@ -1088,7 +1089,7 @@ function heldHost(): ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle }
   const host: ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle } = {
     register(work) {
       host.work = work;
-      host.handle = Object.freeze({ name: 'listener' as const, held: true, lockHeld: true, epoch: 1, takeovers: 0, fence: () => null });
+      host.handle = Object.freeze({ name: 'listener' as const, held: true, lockHeld: true, epoch: 1, takeovers: 0, fenceRefusals: 0, fence: () => null, fenceRefused: () => undefined });
       return host.handle;
     },
     unregister: async () => undefined,
@@ -1136,6 +1137,231 @@ describe('I-7: two listener duty holders binding at once (several copies)', () =
     expect(lstatSync(path, { throwIfNoEntry: false })?.ino).toBe(renamed[1]!.ino);
     expect(await probeApproverSocket(path, 500)).toBe('alive');
     expect(listeners[winner!]!.active).toBe(true);
+  });
+});
+
+// ─── listener.whenActive(signal?) (draft §5.6) ─────────────────────────────────
+
+const CLOSED_BEFORE_LISTENING = 'MCPack: the approver listener closed before this copy listened.';
+
+/** A listener duty host whose duty this copy holds or not as the test says; it calls the work's hooks on demand. */
+function switchableHost() {
+  const state = { held: false, unregistered: 0, work: undefined as DutyWork | undefined };
+  const handle: DutyHandle = {
+    name: 'listener',
+    get held() {
+      return state.held;
+    },
+    lockHeld: true,
+    epoch: 1,
+    takeovers: 0,
+    fenceRefusals: 0,
+    fence: () => null,
+    fenceRefused: () => undefined,
+  };
+  const host: ApproverDutyHost = {
+    register(work) {
+      state.work = work;
+      return handle;
+    },
+    unregister: async () => {
+      state.unregistered += 1;
+      if (state.held) await state.work!.stop('stopped');
+      state.held = false;
+    },
+  };
+  return {
+    host,
+    state,
+    /** This copy takes the duty: the work starts (and binds when it can). */
+    take: async () => {
+      state.held = true;
+      await state.work!.start(handle);
+    },
+    /** A heartbeat while held (the listener binds again, or for the first time, when the path is free). */
+    beat: () => state.work!.beat!(handle),
+    /** This copy loses the duty: the work stops (and unbinds). */
+    lose: async () => {
+      state.held = false;
+      await state.work!.stop('lost');
+    },
+  };
+}
+
+/** A duty-backed listener at `<root>/approver/approver.sock` on a switchable host: a standby until the test takes the duty. */
+async function standbyListener(): Promise<{ readonly listener: MCPackApproverListener; readonly path: string } & ReturnType<typeof switchableHost>> {
+  const root = await tempDir();
+  const path = join(root, 'approver', 'approver.sock');
+  const env = { platform: 'linux' as const, uid: process.getuid!(), tmpdir: root };
+  const input = { queue: {} as ApprovalQueue, authenticate: () => Promise.reject(new Error('no')), defaultSocketPath: path };
+  const host = switchableHost();
+  const listener = await startApproverListenerDuty(input, host.host, env, { healthTimeoutMs: 200, log: () => undefined });
+  cleanups.push(() => listener.close());
+  return { listener, path, ...host };
+}
+
+/** An AbortSignal whose abort listeners are counted as added and removed (the wrapped addEventListener/removeEventListener). */
+function countedSignal(): { readonly controller: AbortController; readonly signal: AbortSignal; listeners(): number } {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const live = new Set<unknown>();
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: AddEventListenerOptions | boolean) => {
+    if (type === 'abort') live.add(listener);
+    add(type, listener, options);
+  }) as typeof signal.addEventListener;
+  signal.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: EventListenerOptions | boolean) => {
+    if (type === 'abort') live.delete(listener);
+    remove(type, listener, options);
+  }) as typeof signal.removeEventListener;
+  return { controller, signal, listeners: () => live.size };
+}
+
+/** Whether `promise` has settled after the queued work runs out (a few turns of the event loop). */
+async function settledYet(promise: Promise<unknown>): Promise<boolean> {
+  let settled = false;
+  promise.then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  for (let i = 0; i < 5; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+  return settled;
+}
+
+describe.skipIf(process.platform === 'win32')('listener.whenActive(signal?): settles when this copy listens, or when it closes or the signal aborts first (draft §5.6)', () => {
+  it('without a journal: resolves at once, whatever the signal (the listener is active until closed); after close() it rejects with the close error', async () => {
+    const root = await tempDir();
+    const listener = await startApproverListener(
+      { queue: {} as ApprovalQueue, authenticate: () => Promise.reject(new Error('no')), options: { socketPath: join(root, 'run', 'approver.sock') } },
+      { platform: 'linux', uid: process.getuid!(), tmpdir: root },
+    );
+    const signal = countedSignal();
+    signal.controller.abort(new Error('aborted'));
+    await expect(listener.whenActive()).resolves.toBeUndefined();
+    // Already active: the listener's state decides at the call, before the signal is looked at.
+    await expect(listener.whenActive(signal.signal)).resolves.toBeUndefined();
+    expect(signal.listeners()).toBe(0);
+    await listener.close();
+    for (const call of [() => listener.whenActive(), () => listener.whenActive(signal.signal)]) {
+      const error = await call().then(() => undefined, (e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(CLOSED_BEFORE_LISTENING);
+    }
+    // The deployment's own listener (serve.ts) without a journal: the same.
+    const d = await deployment();
+    await expect(d.listener.whenActive()).resolves.toBeUndefined();
+    await d.listener.close();
+    await expect(d.listener.whenActive()).rejects.toThrow(CLOSED_BEFORE_LISTENING);
+  });
+
+  it('with a journal: a standby waits until this copy takes the listener duty and binds; a resolved promise stays resolved; after a duty loss a new call waits again', async () => {
+    const s = await standbyListener();
+    expect(s.listener.active).toBe(false);
+    const first = s.listener.whenActive();
+    expect(await settledYet(first)).toBe(false);
+    await s.take();
+    await expect(first).resolves.toBeUndefined();
+    expect(s.listener.active).toBe(true);
+    expect(await probeApproverSocket(s.path, 2_000)).toBe('alive');
+    // Already active: at once.
+    await expect(s.listener.whenActive()).resolves.toBeUndefined();
+    await s.lose();
+    expect(s.listener.active).toBe(false);
+    await expect(first).resolves.toBeUndefined();
+    const second = s.listener.whenActive();
+    expect(await settledYet(second)).toBe(false);
+    await s.take();
+    await expect(second).resolves.toBeUndefined();
+  });
+
+  it('holding the duty is not enough: while a live socket keeps the path, it waits; the beat that binds wakes it', async () => {
+    const s = await standbyListener();
+    // Another listener answers at the path (the last holder, still closing), in the directory the listener prepared.
+    expect((await fsp.stat(dirname(s.path))).mode & 0o777).toBe(0o700);
+    const other = createHttpServer((req, res) => res.end('{}'));
+    await new Promise<void>((resolve) => other.listen(s.path, resolve));
+    const waiting = s.listener.whenActive();
+    await s.take();
+    expect(s.listener.active).toBe(false);
+    expect(await settledYet(waiting)).toBe(false);
+    // It closes (its socket file goes with it); this copy's next beat binds.
+    other.closeAllConnections();
+    await new Promise((resolve) => other.close(resolve));
+    await s.beat();
+    await expect(waiting).resolves.toBeUndefined();
+    expect(s.listener.active).toBe(true);
+  });
+
+  it('close() rejects pending and later calls with the close error; at the call, a closed listener wins over an already-aborted signal', async () => {
+    const s = await standbyListener();
+    const signal = countedSignal();
+    const pending = [s.listener.whenActive(), s.listener.whenActive(signal.signal)];
+    expect(signal.listeners()).toBe(1);
+    const closing = s.listener.close();
+    for (const promise of pending) await expect(promise).rejects.toThrow(CLOSED_BEFORE_LISTENING);
+    expect(signal.listeners()).toBe(0);
+    await closing;
+    expect(s.state.unregistered).toBe(1);
+    signal.controller.abort(new Error('aborted'));
+    for (const call of [() => s.listener.whenActive(), () => s.listener.whenActive(signal.signal), () => s.listener.whenActive(AbortSignal.abort('why'))]) {
+      const error = await call().then(() => undefined, (e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(CLOSED_BEFORE_LISTENING);
+    }
+    expect(signal.listeners()).toBe(0);
+    // Taking the duty after close() changes nothing: the listener is closed.
+    expect(s.listener.active).toBe(false);
+  });
+
+  it('an aborted signal rejects with its reason, aborted before the call or after it; after the call, the first event decides; the abort listener is removed when the promise settles', async () => {
+    // Aborted before the call, on a standby: its reason, and no listener added.
+    const s = await standbyListener();
+    const reason = new Error('the operator gave up');
+    const before = countedSignal();
+    before.controller.abort(reason);
+    await expect(s.listener.whenActive(before.signal)).rejects.toBe(reason);
+    expect(before.listeners()).toBe(0);
+
+    // Aborted after the call: its reason (the default one when none is given); activation later changes nothing.
+    const after = countedSignal();
+    const waiting = s.listener.whenActive(after.signal);
+    expect(after.listeners()).toBe(1);
+    after.controller.abort();
+    await expect(waiting).rejects.toBe(after.signal.reason);
+    expect((after.signal.reason as Error).name).toBe('AbortError');
+    expect(after.listeners()).toBe(0);
+
+    // Activation first: it resolves, the listener is removed, and a later abort changes nothing.
+    const won = countedSignal();
+    const resolving = s.listener.whenActive(won.signal);
+    expect(won.listeners()).toBe(1);
+    await s.take();
+    await expect(resolving).resolves.toBeUndefined();
+    expect(won.listeners()).toBe(0);
+    won.controller.abort(new Error('late'));
+    await expect(resolving).resolves.toBeUndefined();
+    // Already active: at once, without adding a listener, even with an aborted signal.
+    await expect(s.listener.whenActive(won.signal)).resolves.toBeUndefined();
+    expect(won.listeners()).toBe(0);
+
+    // Abort, then close: the abort decided.
+    const t = await standbyListener();
+    const first = countedSignal();
+    const aborted = t.listener.whenActive(first.signal);
+    first.controller.abort(reason);
+    await t.listener.close();
+    await expect(aborted).rejects.toBe(reason);
+    expect(first.listeners()).toBe(0);
+
+    // Close, then abort: the close decided.
+    const u = await standbyListener();
+    const second = countedSignal();
+    const closed = u.listener.whenActive(second.signal);
+    await u.listener.close();
+    second.controller.abort(reason);
+    await expect(closed).rejects.toThrow(CLOSED_BEFORE_LISTENING);
+    expect(second.listeners()).toBe(0);
   });
 });
 
@@ -1218,3 +1444,146 @@ describe('the served deployment: the queue on the handle, the hooks, the approve
 async function holdKey(d: Awaited<ReturnType<typeof deployment>>, holdId: string): Promise<string> {
   return holdKeyOf(d.assembled.keys!.content, holdId);
 }
+
+// ─── Principals over the identity limits (draft §7; 20-07b) ───────────────────
+
+describe('the approver endpoint: a principal over the identity limits gets 401 invalid_token (draft §7)', () => {
+  const scopes = (n: number): readonly string[] => Object.freeze(Array.from({ length: n }, (_, i) => `scope-${i}`));
+  /** BOB as a principal a resolver hands over: well formed, frozen, never checked by MCPack. */
+  const resolvedBob = (n: number): Principal =>
+    Object.freeze({
+      kind: 'verified',
+      issuer: issuer.issuer,
+      subject: BOB,
+      tenant: 'a/t1',
+      delegation: Object.freeze([]),
+      scopes: scopes(n),
+      quotaKey: JSON.stringify([issuer.issuer, 'a/t1', BOB, '']),
+      userKey: JSON.stringify([issuer.issuer, BOB]),
+    }) as Principal;
+  const expectUnauthorized = (reply: { status: number; headers: IncomingHttpHeaders; body: unknown }): void => {
+    expect(reply.status).toBe(ANSWERS.unauthorized.status);
+    expect(reply.headers['www-authenticate']).toBe('Bearer error="invalid_token", error_description="The access token is invalid."');
+    expect(reply.body).toEqual({ error: 'invalid_token' });
+  };
+
+  it('a custom resolver that gives an approver over the scope limit: 401 invalid_token; at the limit, served', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let answer = resolvedBob(129);
+      const d = await deployment({
+        identity: {
+          issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+          resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+          verifier,
+          resolver: (input) => (input.endpoint === 'approver' ? answer : null),
+        },
+      });
+      expectUnauthorized(await d.api('GET', '/v0/holds', { token: token(BOB) }));
+      answer = resolvedBob(128);
+      expect((await d.api('GET', '/v0/holds', { token: token(BOB) })).status).toBe(200);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a listener whose authenticate hook gives a principal over a limit answers 401; within the limits, the hook\'s principal is checked and served', async () => {
+    const d = await deployment({ listener: false });
+    const holdId = await d.held();
+    // BOB as the token mapping makes him, copied by a hook that isn't MCPack's: frozen, never checked.
+    const bob = await d.assembled.runtime.authenticate('approver', `Bearer ${token(BOB)}`);
+    let answer = Object.freeze({ ...bob, scopes: scopes(129) }) as Principal;
+    const listener = await startApproverListener({
+      queue: d.surface.handle.approvals,
+      authenticate: () => Promise.resolve(answer),
+      options: { socketPath: join(await tempDir(), 'a.sock') },
+    });
+    cleanups.push(() => listener.close());
+    expectUnauthorized(await api(listener.address, 'GET', '/v0/holds', { token: 'any' }));
+    expectUnauthorized(await api(listener.address, 'GET', `/v0/holds/${holdId}`, { token: 'any' }));
+    answer = Object.freeze({ ...bob, scopes: scopes(128) }) as Principal;
+    const listed = await api(listener.address, 'GET', '/v0/holds', { token: 'any' });
+    expect(listed.status).toBe(200);
+    expect((listed.body as { holds: HoldView[] }).holds.map((hold) => hold.holdId)).toEqual([holdId]);
+  });
+
+  it('20-RV-5 (#4): a custom resolver or an authenticate hook that gives a principal that can\'t be read gets 401 invalid_token, never a thrown error; a readable one is served', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const unreadable = unreadablePrincipals(resolvedBob(1));
+      let answer: () => unknown = () => resolvedBob(1);
+      const d = await deployment({
+        identity: {
+          issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+          resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+          verifier,
+          resolver: (input) => (input.endpoint === 'approver' ? (answer() as Principal) : null),
+        },
+      });
+      for (const [, make] of unreadable) {
+        answer = make;
+        expectUnauthorized(await d.api('GET', '/v0/holds', { token: token(BOB) }));
+      }
+      answer = () => resolvedBob(1);
+      expect((await d.api('GET', '/v0/holds', { token: token(BOB) })).status).toBe(200);
+
+      const e = await deployment({ listener: false });
+      const bob = await e.assembled.runtime.authenticate('approver', `Bearer ${token(BOB)}`);
+      let hooked: () => unknown = () => bob;
+      const listener = await startApproverListener({
+        queue: e.surface.handle.approvals,
+        authenticate: () => Promise.resolve(hooked() as Principal),
+        options: { socketPath: join(await tempDir(), 'a.sock') },
+      });
+      cleanups.push(() => listener.close());
+      for (const [, make] of unreadablePrincipals(bob)) {
+        hooked = make;
+        expectUnauthorized(await api(listener.address, 'GET', '/v0/holds', { token: 'any' }));
+      }
+      hooked = () => bob;
+      expect((await api(listener.address, 'GET', '/v0/holds', { token: 'any' })).status).toBe(200);
+      // Refused silently: no identity-limit line (the deployment's own startup lines aside).
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('identity limits'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('20-RV-2 (m8): a custom resolver or an authenticate hook that gives a plain, unfrozen principal within every limit is served; over a limit, 401', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const plainBob = (n: number): Principal => ({ ...resolvedBob(n), delegation: [], scopes: [...scopes(n)] }) as Principal;
+      let answer = plainBob(129);
+      const d = await deployment({
+        identity: {
+          issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+          resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+          verifier,
+          resolver: (input) => (input.endpoint === 'approver' ? answer : null),
+        },
+      });
+      expectUnauthorized(await d.api('GET', '/v0/holds', { token: token(BOB) }));
+      answer = plainBob(128);
+      expect(Object.isFrozen(answer)).toBe(false);
+      expect((await d.api('GET', '/v0/holds', { token: token(BOB) })).status).toBe(200);
+
+      const e = await deployment({ listener: false });
+      const holdId = await e.held();
+      const bob = await e.assembled.runtime.authenticate('approver', `Bearer ${token(BOB)}`);
+      let hooked = { ...bob, scopes: [...scopes(129)] } as Principal;
+      const listener = await startApproverListener({
+        queue: e.surface.handle.approvals,
+        authenticate: () => Promise.resolve(hooked),
+        options: { socketPath: join(await tempDir(), 'a.sock') },
+      });
+      cleanups.push(() => listener.close());
+      expectUnauthorized(await api(listener.address, 'GET', '/v0/holds', { token: 'any' }));
+      hooked = { ...bob, scopes: [...scopes(128)] } as Principal;
+      const listed = await api(listener.address, 'GET', '/v0/holds', { token: 'any' });
+      expect(listed.status).toBe(200);
+      expect((listed.body as { holds: HoldView[] }).holds.map((hold) => hold.holdId)).toEqual([holdId]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

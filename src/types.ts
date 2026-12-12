@@ -571,7 +571,35 @@ export interface ToolCallResult {
  * createMCPackServer() return.
  */
 export interface MCPackHandle {
-  destroy(): void;
+  /**
+   * Stop this copy, in a fixed order within one bound (docs/contracts.md
+   * §15.1). Await it before the process exits.
+   *
+   * - **At once:** every new tool call, `search_tools` and `declare_intent`
+   *   included, gets the generic refusal (rule `gate.closing`, recorded when
+   *   evidence is on); `approvals.decide` and `approvals.act` answer
+   *   `journal_unavailable`; the approver listener closes; hold-event
+   *   delivery and the timers stop; with a journal, the listener, events,
+   *   sweep and compaction duties start stopping.
+   * - **Then, in order:** runs on approval and dispatched calls are awaited
+   *   until ⌊D/2⌋; with a journal, queued records are flushed and the final
+   *   drain sends the evidence up to the journal's head until ⌊7D/8⌋ (when
+   *   this copy holds the drain duty and a sink is configured); at most one
+   *   checkpoint append, then the drain duty is released and the sink closed,
+   *   until D; the duty stops are awaited until D (a compaction already
+   *   running to its end); then the journal and the backend close together,
+   *   each within its own bound.
+   *
+   * D is `options.timeoutMs`: a whole number of milliseconds from 0 to
+   * 600,000, 5,000 by default; 0 means no final drain and no waiting for runs.
+   * An invalid value logs `MCPack: destroy() was given an invalid timeoutMs;
+   * it used 5000 ms.` and uses 5,000. Every call returns the first call's
+   * promise (later options are ignored). It never rejects: a step that fails
+   * is logged and the next one runs. `metrics()` stays readable afterwards.
+   *
+   * @since v1.0; returns a promise and takes `options` since v2.0 (Phase 20)
+   */
+  destroy(options?: { readonly timeoutMs?: number }): Promise<void>;
   stats(): { sessions: number; tools: number };
   /**
    * Operator-only analytics snapshot (Phase 9 — REQ-v11-analytics-api).
@@ -657,17 +685,28 @@ export interface MCPackServer {
 
 /**
  * A single captured analytics event. Discriminated union by `type`.
- * Stored in-memory only; resets on process restart (REQ-v11-analytics-storage).
+ * Kept in memory only, never persisted; a copy's events start empty when it
+ * starts (REQ-v11-analytics-storage).
+ *
+ * Since v2.0 (Phase 19), `call` and `denial` events are read from evidence
+ * records: those this copy commits, and those other copies wrote as this copy
+ * reads them from the journal, not the journal's history
+ * (`src/evidence/analytics-view.ts`). A deployment without evidence (roles
+ * only, no journal) takes them at the decision, with the same mapping.
+ * Searches and misses are not decisions and have no record.
  *
  * - `search`: a `search_tools` invocation (carries query, role, returned tool names, ts).
- * - `call`: a successful `tools/call` for a non-search tool (carries tool, role, ts).
- * - `denial`: a `tools/call` rejected by RBAC or missing handler — opaque "Unknown tool"
- *   was returned to the caller (carries tool, role, ts).
+ * - `call`: a call that ran: a `completed` record with outcome `allow`, whatever
+ *   the tool answered (carries tool, role, ts).
+ * - `denial`: a refused call: a `denied` record, whatever refused it. A check-back
+ *   on a held call, a malformed `call_tool` and a raw-scan refusal are not denials
+ *   (carries tool, role, ts). `tool` is the name as recorded: a name outside the
+ *   gate's snapshot, or over 128 bytes, is its keyed hash.
  * - `miss`: a `search_tools` call whose ranked-and-filtered results were empty
  *   (carries query, role, ts). Coexists with a `search` event for the same call.
  *
  * `role` is always a string — empty string `''` represents "undefined role"
- * (the gate records `role ?? ''`).
+ * (the record's role, `?? ''`).
  *
  * @since v1.1 (Phase 9)
  */
@@ -834,7 +873,27 @@ export interface MCPackApproverListener {
    * @since v2.0 (Phase 19)
    */
   readonly active: boolean;
-  /** Stop listening and drop open connections; the socket file is removed. With a journal, the listener duty is given up. */
+  /**
+   * Resolves once `active` is true. Rejects when the listener closes first, or when `signal` aborts first.
+   *
+   * - With a journal, `active` means this copy holds the listener duty and its socket is bound; a standby copy may
+   *   never get there. Without a journal, the listener is active until closed.
+   * - Already active: it resolves at once. A resolved promise stays resolved; a new call after this copy lost the
+   *   duty waits again.
+   * - `close()` (including through `destroy()`) rejects pending and later calls with
+   *   `Error('MCPack: the approver listener closed before this copy listened.')`. An aborted `signal` rejects with
+   *   the signal's `reason`.
+   * - At the call, the listener's state comes first: a closed listener rejects with the close error, and an active
+   *   one resolves, before an already-aborted signal is looked at. After the call, whichever happens first decides.
+   *   The abort listener is removed when the promise settles.
+   *
+   * @since v2.0 (Phase 20)
+   */
+  whenActive(signal?: AbortSignal): Promise<void>;
+  /**
+   * Stop listening and drop open connections; the socket file is removed. With a journal, the listener duty is given
+   * up. Pending and later `whenActive()` calls reject.
+   */
   close(): Promise<void>;
 }
 
@@ -865,7 +924,7 @@ export type ToolDefinition = {
  *
  * - `role`: the caller's role from the role mapping; `undefined` sees no tools
  *   when roles are configured.
- * - `owner`: the principal's budget key; session handles are bound to it.
+ * - `owner`: the principal's quota key; session handles are bound to it.
  * - `implicitHandle`: stdio's per-connection session handle, used when the
  *   caller passes no `session_handle`.
  *

@@ -5,12 +5,21 @@
  * approver API's audience: an event carries no authority, so seeing a hold
  * and deciding it always take this token (TM-65).
  *
- * **Where it connects.**
+ * **Where it connects:** exactly one of `socketPath`, `url` and `journal`.
  * - `socketPath`: the listener's Unix socket (POSIX only). Before each
  *   request, and so before any token is sent, the socket is checked: a socket
  *   (not a symlink or another file) owned by this user, in a directory that
  *   is not a symlink, is owned by this user and has no group or other
- *   permission bits (mode 700). Otherwise nothing is sent.
+ *   permission bits (mode 700). Otherwise nothing is sent. A socket that
+ *   isn't there yet is a `network` error with one fixed message (B-20-13).
+ * - `journal`: the deployment's `journal.dir` (20-CONTRACTS-DRAFT §5.5; POSIX
+ *   only). The socket is found as `mcpack-approve --journal` finds it
+ *   ({@link journalSocketFor}): `<journal>/approver/approver.sock` when that
+ *   path is at most 103 bytes, otherwise the socket the listener duty's record
+ *   names, read from the journal. It is looked for before each request until
+ *   found, then kept for the client's life; the lookup counts against the
+ *   request's `timeoutMs`. Construction stays synchronous and does no I/O.
+ *   Then the socket is checked as for `socketPath`.
  * - `url`: the API's base URL, `https:` (for example a TLS-terminating proxy
  *   in front of a loopback listener), or `http:` to a loopback host only (the
  *   listener's opt-in TCP), so a token never crosses a network in clear. No
@@ -36,7 +45,7 @@
  */
 import { promises as fs } from 'node:fs';
 import { request as httpRequest } from 'node:http';
-import type { IncomingMessage } from 'node:http';
+import type { ClientRequest, IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { dirname, isAbsolute } from 'node:path';
 import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView } from '../approvals/dead-letter.js';
@@ -45,12 +54,13 @@ import type { ApprovalDecisionRequest } from '../approvals/rule-ar.js';
 import type { HoldStatus } from '../state/store.js';
 import type { HoldView } from './hold-view.js';
 import { POSIX_ONLY_MESSAGE } from './listener.js';
+import { journalSocketFor } from './socket-lookup.js';
 
 // ─── Public types ───────────────────────────────────────────────────────────────
 
 /**
- * Options for {@link createApproverClient}: exactly one of `socketPath` and
- * `url`, and the client's own token.
+ * Options for {@link createApproverClient}: exactly one of `socketPath`,
+ * `url` and `journal`, and the client's own token.
  *
  * @since v2.0 (Phase 18)
  */
@@ -59,6 +69,12 @@ export interface ApproverClientOptions {
   readonly socketPath?: string;
   /** The approver API's base URL: `https:`, or `http:` to a loopback host. */
   readonly url?: string | URL;
+  /**
+   * The deployment's journal.dir, an absolute path; the client finds the approver socket as `mcpack-approve --journal` does.
+   *
+   * @since v2.0 (Phase 20)
+   */
+  readonly journal?: string;
   /** A bearer token for the approver API's audience, or a function giving one before each request. */
   readonly token: string | (() => string | Promise<string>);
   /** Per request, in milliseconds; default 30,000. */
@@ -97,9 +113,10 @@ export interface ApproverClient {
  * `invalid_request`, `forbidden`, `not_found`, `method_not_allowed`,
  * `unsupported_media_type`, `too_large`, `unavailable`); `http_error` for
  * any other status; `bad_response` for an answer that isn't the route's JSON
- * (or is over 16 MiB); `timeout`; `network`; `unsafe_socket` (nothing was
- * sent); `token_unavailable` (the token function failed or gave no bearer
- * token).
+ * (or is over 16 MiB); `timeout`; `network` (including a socket that isn't
+ * there yet, or a journal that names none: nothing was sent); `unsafe_socket`
+ * (nothing was sent); `token_unavailable` (the token function failed or gave
+ * no bearer token).
  *
  * @since v2.0 (Phase 18)
  */
@@ -144,6 +161,8 @@ export class ApproverClientError extends Error {
 export const DEFAULT_APPROVER_CLIENT_TIMEOUT_MS = 30_000;
 /** The largest answer read: a page of 100 views, each with an 8 KiB request and its display form. */
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** The longest delay a timer keeps (2^31 − 1 ms, about 24.8 days); past it, Node fires after 1 ms (20-RV-4). */
+const MAX_TIMER_MS = 2_147_483_647;
 /** RFC 6750 `b64token`. */
 const BEARER = /^[A-Za-z0-9\-._~+/]+=*$/;
 /**
@@ -155,7 +174,9 @@ const BEARER = /^[A-Za-z0-9\-._~+/]+=*$/;
 export const MAX_TOKEN_CHARS = 8_192;
 const HOLD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
-const OPTION_KEYS: readonly string[] = ['socketPath', 'url', 'token', 'timeoutMs'];
+const OPTION_KEYS: readonly string[] = ['socketPath', 'url', 'journal', 'token', 'timeoutMs'];
+/** No socket at the path yet, or a journal that names none (20-CONTRACTS-DRAFT §5.5; B-20-13): one fixed text, in every mode. */
+const NO_LISTENER = 'MCPack: no approver listener is listening at this socket yet; no token was sent.';
 /** The listener's fixed error bodies (`src/approver/routes.ts`). */
 const API_ERRORS: ReadonlySet<string> = new Set([
   'invalid_token',
@@ -205,6 +226,7 @@ export function isBearer(value: unknown): value is string {
 
 type Place =
   | { readonly kind: 'socket'; readonly path: string }
+  | { readonly kind: 'journal'; readonly dir: string }
   | { readonly kind: 'url'; readonly origin: string; readonly base: string; readonly tls: boolean };
 
 /** The base URL, checked; no refusal repeats it. */
@@ -262,9 +284,10 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
  * Refuse to send a token to a socket that isn't this user's own: a socket,
  * not a symlink, owned by `uid`, in a real directory owned by `uid` with no
  * group or other bits (ADR-004 decision 10). Throws an
- * {@link ApproverClientError} with code `unsafe_socket`. The client runs it
- * before every request; `mcpack-approve` also runs it before it reads its
- * token file.
+ * {@link ApproverClientError} with code `unsafe_socket`, or `network` with a
+ * fixed message when nothing is at the path yet (`ENOENT`: no listener has
+ * bound it; 20-CONTRACTS-DRAFT §5.5, B-20-13). The client runs it before
+ * every request; `mcpack-approve` also runs it before it reads its token file.
  *
  * @since v2.0 (Phase 18)
  */
@@ -272,12 +295,14 @@ export async function checkSocket(path: string, uid: number | undefined): Promis
   const unsafe = (what: string): never => {
     throw new ApproverClientError('unsafe_socket', `MCPack: the approver socket ${what}; no token was sent.`);
   };
-  let socket: Awaited<ReturnType<typeof fs.lstat>>;
+  let socket: Awaited<ReturnType<typeof fs.lstat>> | undefined;
   let dir: Awaited<ReturnType<typeof fs.lstat>>;
   try {
     socket = await fs.lstat(path);
     dir = await fs.lstat(dirname(path));
   } catch (error: unknown) {
+    // A socket that isn't there yet is not an unsafe one (open item 5); any other failure is.
+    if (socket === undefined && codeOf(error) === 'ENOENT') throw new ApproverClientError('network', NO_LISTENER);
     return unsafe(`could not be checked (${codeOf(error)})`);
   }
   if (!socket.isSocket()) unsafe('is not a socket (a symlink or another kind of file)');
@@ -298,7 +323,7 @@ export function createApproverClient(
   /** @internal Tests replace the platform and user ID. */
   env: ApproverClientEnvironment = currentEnvironment(),
 ): ApproverClient {
-  if (!isObject(options)) throw new Error('MCPack: createApproverClient needs an options object { socketPath | url, token }.');
+  if (!isObject(options)) throw new Error('MCPack: createApproverClient needs an options object { socketPath | url | journal, token }.');
   for (const key of Object.keys(options)) {
     if (!OPTION_KEYS.includes(key)) {
       throw new Error(
@@ -307,19 +332,21 @@ export function createApproverClient(
       );
     }
   }
-  const { socketPath, url, token, timeoutMs: timeoutOption } = options;
-  if ((socketPath === undefined) === (url === undefined)) {
-    throw new Error('MCPack: createApproverClient needs exactly one of socketPath and url.');
+  const { socketPath, url, journal, token, timeoutMs: timeoutOption } = options;
+  if ([socketPath, url, journal].filter((value) => value !== undefined).length !== 1) {
+    throw new Error('MCPack: createApproverClient needs exactly one of socketPath, url and journal.');
   }
   let place: Place;
-  if (socketPath !== undefined) {
-    if (env.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
-    if (typeof socketPath !== 'string' || !isAbsolute(socketPath)) {
-      throw new Error('MCPack: the approver client socketPath must be an absolute path.');
-    }
-    place = { kind: 'socket', path: socketPath };
-  } else {
+  if (url !== undefined) {
     place = placeOfUrl(url);
+  } else {
+    if (env.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
+    // Checked only: construction does no I/O (§5.5; D-20-23 (7)). The journal is read by the first request.
+    const [path, name] = socketPath !== undefined ? [socketPath, 'socketPath'] : [journal, 'journal'];
+    if (typeof path !== 'string' || !isAbsolute(path)) {
+      throw new Error(`MCPack: the approver client ${name} must be an absolute path.`);
+    }
+    place = socketPath !== undefined ? { kind: 'socket', path } : { kind: 'journal', dir: path };
   }
   // The token is checked now when given as a string, and before each request when it is a function.
   if (typeof token !== 'function' && !isBearer(token)) {
@@ -344,10 +371,33 @@ export function createApproverClient(
     return value;
   };
 
-  /** One request: the token, the socket check, then HTTP; resolves with the status and the parsed JSON body. */
+  /** With `journal`: the socket once found, kept for the client's life; and a lookup in progress, shared by the requests that wait for it. */
+  let found: string | undefined;
+  let finding: Promise<string | undefined> | undefined;
+
+  /**
+   * The socket to send to: `socketPath`; with `journal`, the one found by `mcpack-approve --journal`'s rule, looked
+   * for before each request until found (§5.5). A journal that names no socket is `network`.
+   */
+  const socketOf = async (at: Exclude<Place, { readonly kind: 'url' }>): Promise<string> => {
+    if (at.kind === 'socket') return at.path;
+    if (found === undefined) {
+      finding ??= journalSocketFor(at.dir).finally(() => {
+        finding = undefined;
+      });
+      const path = await finding;
+      if (path === undefined) throw new ApproverClientError('network', NO_LISTENER);
+      found = path;
+    }
+    return found;
+  };
+
+  /**
+   * One request: the token; then, within `timeoutMs`, the socket (found, then checked) and HTTP. Resolves with the
+   * status and the parsed JSON body. Once the time has passed, nothing is sent.
+   */
   const send = async (method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ status: number; json: unknown }> => {
     const bearer = await tokenNow();
-    if (place.kind === 'socket') await checkSocket(place.path, env.uid);
     const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), 'utf8');
     const headers: Record<string, string> = { authorization: `Bearer ${bearer}`, accept: 'application/json' };
     if (payload !== undefined) {
@@ -363,10 +413,11 @@ export function createApproverClient(
         clearTimeout(timer);
         fn();
       };
+      // A timeoutMs past what a timer keeps waits that long at most (20-RV-4: never 1 ms).
       const timer = setTimeout(() => {
         settle(() => reject(new ApproverClientError('timeout', `MCPack: the approver API did not answer within ${timeoutMs} ms.`)));
         controller.abort();
-      }, timeoutMs);
+      }, Math.min(timeoutMs, MAX_TIMER_MS));
       timer.unref?.();
       const onAnswer = (res: IncomingMessage): void => {
         const chunks: Buffer[] = [];
@@ -395,15 +446,27 @@ export function createApproverClient(
           settle(() => resolve({ status, json }));
         });
       };
-      const common = { method, headers, agent: false as const, signal: controller.signal };
-      const req =
-        place.kind === 'socket'
-          ? httpRequest({ ...common, socketPath: place.path, path }, onAnswer)
-          : (place.tls ? httpsRequest : httpRequest)(new URL(`${place.base}${path}`, place.origin), common, onAnswer);
-      req.on('error', (error: unknown) => {
-        settle(() => reject(new ApproverClientError('network', `MCPack: the approver API could not be reached (${codeOf(error)}).`)));
-      });
-      req.end(payload);
+      const start = async (): Promise<void> => {
+        const common = { method, headers, agent: false as const, signal: controller.signal };
+        let open: () => ClientRequest;
+        if (place.kind === 'url') {
+          const at = place;
+          open = () => (at.tls ? httpsRequest : httpRequest)(new URL(`${at.base}${path}`, at.origin), common, onAnswer);
+        } else {
+          // The journal lookup and the socket check count against timeoutMs (§5.5).
+          const socketPath = await socketOf(place);
+          if (!settled) await checkSocket(socketPath, env.uid);
+          open = () => httpRequest({ ...common, socketPath, path }, onAnswer);
+        }
+        // The time passed meanwhile: the timeout has answered, and nothing is sent.
+        if (settled) return;
+        const req = open();
+        req.on('error', (error: unknown) => {
+          settle(() => reject(new ApproverClientError('network', `MCPack: the approver API could not be reached (${codeOf(error)}).`)));
+        });
+        req.end(payload);
+      };
+      start().catch((error: unknown) => settle(() => reject(error)));
     });
   };
 

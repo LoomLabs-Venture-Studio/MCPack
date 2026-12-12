@@ -42,13 +42,19 @@ export type {
   EvidenceConfig,
 } from './types.js';
 
+// Phase 20 — tool pins for build and wrap mode's manifest (20-12a; 20-CONTRACTS-DRAFT §5.2, D-20-23 (6))
+export { manifestToolPins } from './manifest/manifest.js';
+export type { ManifestToolEntry } from './manifest/manifest.js';
+
 // Phase 19 — handle.metrics() (19-07; board Q9 (a), 19-FORMAT-DRAFT §8)
 export type { MCPackMetrics } from './metrics.js';
 
 // Phase 19 — evidence: sinks, the record union, verifying a sink's records (19-09; 19-FORMAT-DRAFT §3, §6.3, §10)
 export { fileEvidenceSink } from './evidence/file-sink.js';
 export type { FileEvidenceSinkOptions } from './evidence/file-sink.js';
-export type { EvidenceSink, CheckpointStore, Checkpoint } from './evidence/sink.js';
+// Phase 20 — a file sink's records, in order, for verifyEvidenceChain (20-12b; 20-CONTRACTS-DRAFT §5.4)
+export { readFileSinkRecords } from './evidence/file-sink-reader.js';
+export type { EvidenceSink, CheckpointStore, Checkpoint } from './contracts.js';
 export { verifyEvidenceChain } from './evidence/verify.js';
 export type { EvidenceChainOptions, EvidenceChainResult, EvidenceChainProblem } from './evidence/verify.js';
 export type { EvidenceProfile } from './evidence/profile.js';
@@ -57,6 +63,9 @@ export type {
   CallerEvidenceRecord,
   GateEvidenceRecord,
   EvidencePhase,
+  // Phase 20 — the two halves of EvidencePhase, as docs/contracts.md's contract map lists them (20-RV-5)
+  CallerEvidencePhase,
+  GateEvidencePhase,
   Facts,
   TruncatedFact,
   ApprovalEvidence,
@@ -65,7 +74,7 @@ export type {
   HashAlg,
   Digest,
   KeyedDigest,
-} from './state/store.js';
+} from './contracts.js';
 
 // Phase 18 — deployment keys (18-03, D-18-03)
 export { configKeyProvider, fileKeyProvider } from './keys/index.js';
@@ -106,7 +115,7 @@ export type {
   PlanContext,
   PlanRequest,
   PlanView,
-} from './engine/risk-engine.js';
+} from './contracts.js';
 
 // Phase 18 — approvals and the run on approval (18-11; ADR-004 ApprovalQueue, HoldStatement, SignedAction, CallerStatusCheck)
 export type { ApprovalQueue, ApprovalDecisionResponse } from './approvals/queue.js';
@@ -155,6 +164,9 @@ export type {
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
 export type { RoleMappingRule } from './identity/role-mapping.js';
+
+// Phase 20 — MCPack's own rule IDs, which engines and rulebooks may not use (20-05a; contracts draft §2.1 rule 8)
+export { RESERVED_RULE_PREFIXES, RESERVED_RULE_IDS } from './contracts.js';
 
 // Phase 17 — ADR-004 identity contracts (D-17-12)
 export type {

@@ -27,9 +27,10 @@
  *    issuer and subject, and the OAuth client ID. Any common member is a
  *    self-approval. When the two tokens' issuers differ and an issuer-less
  *    hop on one side has the subject of a member on the other, the identity
- *    is ambiguous and refused alike (`approval.identity_ambiguous`). The
- *    rulebook may allow self-approval for a role; the evidence then says
- *    `selfApproval: true`.
+ *    is ambiguous and refused alike (`approval.identity_ambiguous`).
+ *    `selfApproval` is always `false` in 2.0. Self-approval is refused
+ *    (ADR-003 §5.2); the field stays so a later release can record an
+ *    allowed one.
  * 5. **Pending, unexpired, and what the approver saw.** `expired` once past
  *    the hold's expiry; `stale_statement` when the decision's
  *    `statementDigest` is not the hold's (`src/approvals/statement.ts`).
@@ -175,8 +176,9 @@ export interface DecidableHold {
 }
 
 /**
- * Rule AR's verdict: go on (with whether the rulebook allowed a
- * self-approval), refuse with a reason and an evidence rule, or `repeat`
+ * Rule AR's verdict: go on (with `selfApproval`, always `false` in 2.0:
+ * self-approval is refused, ADR-003 §5.2), refuse with a reason and an
+ * evidence rule, or `repeat`
  * (the same decision by the same approver: answer the current status).
  *
  * @since v2.0 (Phase 18)
@@ -224,7 +226,8 @@ export function actorRules(input: {
   }
   // 3. One of the roles that may act; no inheritance.
   if (role === undefined || !input.roles.includes(role)) return { ok: false, reason: 'not_found', rule: `${prefix}.role` };
-  // 4. No self-approval or self-action, unless the rulebook allows it for the role.
+  // 4. No self-approval or self-action (ADR-003 §5.2). selfApprovalRoles is internal, empty by default and not
+  // configurable, so selfApproval stays false in 2.0.
   let selfApproval = false;
   if (input.self) {
     // 19-15: under the key the hold's keys were made with; a key no longer loaded fails closed as ambiguous.
@@ -257,7 +260,7 @@ export function ruleAR(input: {
   readonly now: number;
   /** The deployment enabled the developer approver (a static approver principal). */
   readonly developerApprover: boolean;
-  /** Roles the rulebook allows to approve their own calls. */
+  /** Internal, for MCPack's own tests: roles exempt from rule AR's rule 4 (no self-approval; ADR-003 §5.2). Empty by default and not configurable, so self-approval is refused in 2.0. */
   readonly selfApprovalRoles: ReadonlySet<string>;
 }): RuleArVerdict {
   const { approver, hold } = input;

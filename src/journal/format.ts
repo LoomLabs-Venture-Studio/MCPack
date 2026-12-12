@@ -11,8 +11,10 @@
  *   0–39). Both checksums are CRC-32 through {@link batchChecksum} (§2.5, the
  *   board's choice).
  * - **Payload**: `count` frames, each a 4-byte length then that many bytes of
- *   UTF-8 JSON in canonical form (RFC 8785, {@link canonicalJson}). Frame *i*
- *   has sequence number `firstSeq + i`.
+ *   UTF-8 JSON in canonical form (RFC 8785, 19-FORMAT-DRAFT §2.4):
+ *   {@link canonicalise} with `{ undefinedMembers: 'omit' }`, since records
+ *   carry optional fields as `undefined`, which are left out. Frame *i* has
+ *   sequence number `firstSeq + i`.
  * - **Limits**: at most 4 MiB of payload (`PERSISTED_LIMITS.batchBytes`),
  *   65,535 records, 17,408 bytes per frame (the 16 KiB record limit plus room
  *   for the chain fields), and every seq at most 2^53 − 1.
@@ -26,6 +28,7 @@
  *
  * @since v2.0 (Phase 19)
  */
+import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import { HASH_ALGS, type Digest, type HashAlg } from '../crypto/digest.js';
 import { CALLER_PHASES, GATE_PHASES, type EvidencePhase, type HashSetting } from '../state/store.js';
@@ -221,72 +224,6 @@ export class JournalLimitError extends Error {
 }
 
 // ── Canonical JSON: RFC 8785 (JCS) ───────────────────────────────────────────
-
-/** A lone UTF-16 surrogate: with the `u` flag, a surrogate pair is one code point and doesn't match. */
-const LONE_SURROGATE = /\p{Cs}/u;
-
-function refuseCanonical(what: string): never {
-  throw new TypeError(`MCPack: canonical JSON (RFC 8785) refuses ${what}.`);
-}
-
-function canonicalString(value: string): string {
-  // RFC 8785 §3.2.2.2: lone surrogates MUST stop the serialiser.
-  if (LONE_SURROGATE.test(value)) refuseCanonical('a string with a lone surrogate');
-  return JSON.stringify(value);
-}
-
-function canonicalValue(value: unknown): string {
-  switch (typeof value) {
-    case 'string':
-      return canonicalString(value);
-    case 'number':
-      // §3.2.2.3: ECMAScript's Number serialisation; NaN and the infinities MUST stop it.
-      if (!Number.isFinite(value)) refuseCanonical('a non-finite number');
-      return JSON.stringify(value);
-    case 'boolean':
-      return value ? 'true' : 'false';
-    case 'object': {
-      if (value === null) return 'null';
-      if (Array.isArray(value)) {
-        const parts: string[] = [];
-        // An index loop, so a hole is `undefined` and refused, never skipped.
-        for (let i = 0; i < value.length; i += 1) parts.push(canonicalValue(value[i]));
-        return `[${parts.join(',')}]`;
-      }
-      const proto: unknown = Object.getPrototypeOf(value);
-      if (proto !== Object.prototype && proto !== null) refuseCanonical('an object that is not plain JSON data');
-      const record = value as Record<string, unknown>;
-      const parts: string[] = [];
-      // Default sort: UTF-16 code units, as §3.2.3 requires.
-      for (const key of Object.keys(record).sort()) {
-        const member = record[key];
-        // Like JSON.stringify, a property whose value is undefined is absent from the JSON.
-        if (member === undefined) continue;
-        parts.push(`${canonicalString(key)}:${canonicalValue(member)}`);
-      }
-      return `{${parts.join(',')}}`;
-    }
-    default:
-      return refuseCanonical(`a value of type ${typeof value}`);
-  }
-}
-
-/**
- * The RFC 8785 (JCS) form of a JSON value (19-FORMAT-DRAFT §2.4): object keys
- * sorted by UTF-16 code unit at every depth, no whitespace, numbers in
- * ECMAScript form, strings escaped as `JSON.stringify` does. Refuses, with a
- * `TypeError`: non-finite numbers, lone surrogates (RFC 8785 §3.2.2.2),
- * `undefined` outside an object, functions, symbols, bigints and objects that
- * are not plain data. An object property whose value is `undefined` is left
- * out, as `JSON.stringify` does.
- *
- * Its UTF-8 encoding is what is framed and hashed.
- *
- * @since v2.0 (Phase 19)
- */
-export function canonicalJson(value: unknown): string {
-  return canonicalValue(value);
-}
 
 /**
  * Whether valid JSON text has an object with the same key twice, compared
@@ -678,7 +615,7 @@ export function decodeRecord(frame: Uint8Array): DecodedRecord {
   if (hasDuplicateKey(text)) return { ok: false, problem: 'duplicate_key', detail: 'the record has duplicate JSON keys' };
   let canonical: string;
   try {
-    canonical = canonicalJson(parsed);
+    canonical = canonicalise(parsed, { undefinedMembers: 'omit' });
   } catch {
     canonical = '';
   }
@@ -693,7 +630,7 @@ export function decodeRecord(frame: Uint8Array): DecodedRecord {
  * @since v2.0 (Phase 19)
  */
 export function encodeRecord(record: JournalRecord): Uint8Array {
-  const bytes = Buffer.from(canonicalJson(record), 'utf8');
+  const bytes = Buffer.from(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8');
   if (bytes.length > MAX_FRAME_BYTES) {
     throw new JournalLimitError('frame', `a journal record is ${bytes.length} bytes; the limit is ${MAX_FRAME_BYTES}.`);
   }

@@ -19,7 +19,9 @@
  *   "measure plus the window's sum" sees every element's own total.
  * - **After the result:** `completed`, without waiting for `fsync`. No answer
  *   within the tool's `handlerTimeoutMs`, or a thrown error: `uncertain`, still
- *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. A
+ *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. So is
+ *   MCPack's own abort failure when the caller cancels (20-FIX-2,
+ *   `isNoAnswer`): a failure without an answer, never the tool's result. A
  *   tool error result of a `sideEffects: 'none'` tool is `failed` and
  *   released too. A result that arrives after the timeout settles the
  *   operation as `completed`; the settlements of one operation run in order,
@@ -61,6 +63,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
@@ -350,7 +353,7 @@ const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved'
  * @since v2.0 (Phase 18)
  */
 export function idempotencyKeyOf(ring: LoadedKeyRing, principal: Principal, operationId: string): string {
-  const hex = keyedDigest(ring, IDEMPOTENCY_LABEL, utf8(canonicalise([principal.budgetKey, operationId]))).split(':')[2]!;
+  const hex = keyedDigest(ring, IDEMPOTENCY_LABEL, utf8(canonicalise([principal.quotaKey, operationId]))).split(':')[2]!;
   return `mcpack-idk1-${Buffer.from(hex.slice(0, 32), 'hex').toString('base64url')}`;
 }
 
@@ -368,13 +371,13 @@ export function callArgHash(ring: LoadedKeyRing, call: StagedCall): KeyedDigest 
 
 /**
  * The store key of an operation record: a keyed digest of the principal's
- * budget key and the operation ID under the content key. A hold's execution
+ * quota key and the operation ID under the content key. A hold's execution
  * is the operation named by its execution ID (18-11).
  *
  * @since v2.0 (Phase 18)
  */
 export function operationKeyOf(ring: LoadedKeyRing, principal: Principal, operationId: string): string {
-  return `op/${keyedDigest(ring, OPERATION_LABEL, utf8(canonicalise([principal.budgetKey, operationId])))}`;
+  return `op/${keyedDigest(ring, OPERATION_LABEL, utf8(canonicalise([principal.quotaKey, operationId])))}`;
 }
 
 /**
@@ -407,7 +410,12 @@ const fitsRecord = (key: string, value: unknown): boolean =>
  * The rules of a refusal that D9 covers (19-FORMAT-DRAFT §11.2): the
  * journal didn't get the batch onto the disk within the durable-wait timeout
  * (D-19-11), or it is in the failed state. The caller gets the generic
- * refusal; the gate counts them in `metrics().decisions.refusedD9`.
+ * refusal; the gate counts them in `metrics().decisions.refusedD9`. The
+ * evidence buffer's own rules, decided before stage 9 (the buffer at its
+ * limit, the disk nearly full), are `D9_CAUSE_RULES` in
+ * `src/evidence/buffer.ts`; they stay there because the buffer importing
+ * this module would close an import cycle through `journal/compaction.ts`.
+ * The gate counts both in the same counter (carry 12).
  *
  * @since v2.0 (Phase 19)
  */
@@ -829,7 +837,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         );
         return undefined;
       }
-      if (settlement.kind === 'result') {
+      // MCPack's own abort failure (20-FIX-2: the caller cancelled) is no answer from the tool: it settles below as a
+      // dispatch that failed without an answer, never as the tool's result.
+      if (settlement.kind === 'result' && !isNoAnswer(settlement.result)) {
         const failed = sideEffects === 'none' && settlement.result.isError === true;
         const result = await kept(settlement.result);
         await update(
@@ -844,7 +854,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         );
         return settlement.result;
       }
-      // No answer in time, or a thrown error.
+      // No answer in time, a thrown error, or MCPack's own abort failure.
       const rule = settlement.kind === 'timeout' ? 'timeout' : 'error';
       if (sideEffects === 'none') {
         await update(
@@ -1051,11 +1061,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           }
         : undefined;
     // Durable before dispatch (ADR-003 §4): an approved hold's run waits for the disk here; the pipeline's
-    // call waits outside the person's turn (D-19-09).
+    // call waits outside the person's turn (D-19-09). A run's own records come first: the approval that starts it,
+    // or a re-dispatch's dead_letter record, then its authorized record, in this one batch (20-08; 19-FORMAT-DRAFT §3.5).
     const committed = commitInTwo(
       store,
       withRecords(batch, {
-        evidence: authorized === undefined ? [] : run === undefined ? [authorized] : [authorized, ...run.parts.evidence],
+        evidence: authorized === undefined ? [] : run === undefined ? [authorized] : [...run.parts.evidence, authorized],
         events: run?.parts.events ?? [],
       }),
       onLate,

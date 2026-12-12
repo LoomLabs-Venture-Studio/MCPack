@@ -11,6 +11,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
+import { canonicalise } from '../src/canonical.js';
 import { batchChecksum } from '../src/journal/checksum.js';
 import type { Digest } from '../src/crypto/digest.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
@@ -33,7 +34,6 @@ import {
   type UnchainedRecord,
 } from '../src/journal/chain.js';
 import {
-  canonicalJson,
   checkRecordShape,
   decodeHeader,
   decodePayload,
@@ -250,25 +250,25 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
     expect(problem('{"kind":"other","v":0}')).toBe('shape: the record has an unknown kind');
     const z = zeroDigest('sha384');
     const state = { v: 0, kind: 'state', seq: 1, key: 'k', value: 1, prev: z, hash: z };
-    expect(problem(canonicalJson(state))).toBe('ok');
-    expect(problem(canonicalJson({ ...state, extra: 1 }))).toBe('shape: a state record has other keys than §2.3 lists');
-    expect(problem(canonicalJson({ ...state, seq: 0 }))).toBe('shape: a state record has an invalid field');
-    expect(problem(canonicalJson({ ...state, key: 1 }))).toBe('shape: a state record has an invalid field');
-    expect(problem(canonicalJson({ ...state, prev: 'md5:00' }))).toMatch(/^shape/);
-    expect(problem(canonicalJson({ ...state, hash: `sha384:${'0'.repeat(95)}` }))).toMatch(/^shape/);
+    expect(problem(canonicalise(state, { undefinedMembers: 'omit' }))).toBe('ok');
+    expect(problem(canonicalise({ ...state, extra: 1 }, { undefinedMembers: 'omit' }))).toBe('shape: a state record has other keys than §2.3 lists');
+    expect(problem(canonicalise({ ...state, seq: 0 }, { undefinedMembers: 'omit' }))).toBe('shape: a state record has an invalid field');
+    expect(problem(canonicalise({ ...state, key: 1 }, { undefinedMembers: 'omit' }))).toBe('shape: a state record has an invalid field');
+    expect(problem(canonicalise({ ...state, prev: 'md5:00' }, { undefinedMembers: 'omit' }))).toMatch(/^shape/);
+    expect(problem(canonicalise({ ...state, hash: `sha384:${'0'.repeat(95)}` }, { undefinedMembers: 'omit' }))).toMatch(/^shape/);
     const event = { v: 0, kind: 'event', seq: 2, event: { seq: 2 }, prev: z, hash: z };
-    expect(problem(canonicalJson(event))).toBe('ok');
-    expect(problem(canonicalJson({ ...event, event: { seq: 3 } }))).toMatch(/event's seq isn't the record's/);
-    expect(problem(canonicalJson({ ...event, more: 1 }))).toMatch(/an event record has other keys/);
+    expect(problem(canonicalise(event, { undefinedMembers: 'omit' }))).toBe('ok');
+    expect(problem(canonicalise({ ...event, event: { seq: 3 } }, { undefinedMembers: 'omit' }))).toMatch(/event's seq isn't the record's/);
+    expect(problem(canonicalise({ ...event, more: 1 }, { undefinedMembers: 'omit' }))).toMatch(/an event record has other keys/);
     const writer = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'm', mcpack: 'x', node: 'n', prev: z, hash: z };
-    expect(problem(canonicalJson(writer))).toBe('ok');
+    expect(problem(canonicalise(writer, { undefinedMembers: 'omit' }))).toBe('ok');
     for (const bad of [{ writer: 2 ** 32 }, { writer: 1.5 }, { ts: -1 }, { generation: '7' }, { manifest: 1 }, { writerId: 1 }, { fingerprint: 1 }, { mode: 1 }, { mcpack: 1 }, { node: 1 }]) {
-      expect(problem(canonicalJson({ ...writer, ...bad }))).toBe('shape: a writer record has an invalid field');
+      expect(problem(canonicalise({ ...writer, ...bad }, { undefinedMembers: 'omit' }))).toBe('shape: a writer record has an invalid field');
     }
-    expect(problem(canonicalJson({ ...writer, extra: 1 }))).toMatch(/a writer record has other keys/);
-    expect(problem(canonicalJson({ ...writer, writer: 0 }))).toBe('shape: a writer record names writer 0, which is reserved for offline operator tools');
+    expect(problem(canonicalise({ ...writer, extra: 1 }, { undefinedMembers: 'omit' }))).toMatch(/a writer record has other keys/);
+    expect(problem(canonicalise({ ...writer, writer: 0 }, { undefinedMembers: 'omit' }))).toBe('shape: a writer record names writer 0, which is reserved for offline operator tools');
     const ev = { v: 0, seq: 1, ts: T0, phase: 'gap', decisionId: 'gap_1', policyHash: POLICY_HASH, cause: 'torn_tail', prev: z, evidenceSeq: 1, evidencePrev: z, hash: z };
-    const envelope = (record: unknown, more: object = {}) => canonicalJson({ v: 0, kind: 'evidence', record, ...more });
+    const envelope = (record: unknown, more: object = {}) => canonicalise({ v: 0, kind: 'evidence', record, ...more }, { undefinedMembers: 'omit' });
     expect(problem(envelope(ev))).toBe('ok');
     expect(problem(envelope(ev, { seq: 1 }))).toMatch(/an evidence envelope has other keys/);
     expect(problem(envelope([]))).toBe('shape: its evidence record is not an object');
@@ -386,7 +386,7 @@ describe('JR-3: §2.4 hash input [PUBLIC, STABLE]', () => {
         V.v5BD, `["mcpack-journal",1,"evidence",1,"${Z256}",1,"${Z256}","${V.v5BD}"]`, V.v5H],
     ];
     for (const [record, alg, body, bodyDigest, input, hash] of cases) {
-      expect(canonicalJson(recordBody(record))).toBe(body);
+      expect(canonicalise(recordBody(record), { undefinedMembers: 'omit' })).toBe(body);
       expect(`${alg}:${createHash(alg).update(body).digest('hex')}`).toBe(bodyDigest);
       expect(bodyDigestOf(record, alg)).toBe(bodyDigest);
       const l = record.kind === 'evidence' ? record.record : { ...record, evidenceSeq: null, evidencePrev: null };
@@ -694,7 +694,7 @@ describe('JR-5: RFC 8785 (JCS) examples canonicalise exactly', () => {
       "string": "\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/",
       "literals": [null, true, false]
     }`;
-    const out = canonicalJson(JSON.parse(input));
+    const out = canonicalise(JSON.parse(input), { undefinedMembers: 'omit' });
     // §3.2.3's result (line wrap removed).
     expect(out).toBe(String.raw`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`);
     // §3.2.4's bytes.
@@ -718,7 +718,7 @@ describe('JR-5: RFC 8785 (JCS) examples canonicalise exactly', () => {
       "\u00f6": "Latin Small Letter O With Diaeresis"
     }`;
     // Values in the order the canonical text holds them (a parsed object would put "1" first).
-    const out = [...canonicalJson(JSON.parse(input)).matchAll(/:"([^"]*)"/g)].map((m) => m[1]);
+    const out = [...canonicalise(JSON.parse(input), { undefinedMembers: 'omit' }).matchAll(/:"([^"]*)"/g)].map((m) => m[1]);
     expect(out).toEqual([
       'Carriage Return',
       'One',
@@ -728,7 +728,7 @@ describe('JR-5: RFC 8785 (JCS) examples canonicalise exactly', () => {
       'Emoji: Grinning Face',
       'Hebrew Letter Dalet With Dagesh',
     ]);
-    expect(canonicalJson({ ab: 1, a: 2, '': 3, aa: 4 })).toBe('{"":3,"a":2,"aa":4,"ab":1}');
+    expect(canonicalise({ ab: 1, a: 2, '': 3, aa: 4 }, { undefinedMembers: 'omit' })).toBe('{"":3,"a":2,"aa":4,"ab":1}');
   });
 
   it('JR-5: Appendix B: every number sample serialises as the RFC gives it, and NaN and Infinity are refused', () => {
@@ -762,26 +762,39 @@ describe('JR-5: RFC 8785 (JCS) examples canonicalise exactly', () => {
     ];
     for (const [ieee, json] of samples) {
       const value = Buffer.from(ieee, 'hex').readDoubleBE(0);
-      if (json === null) expect(() => canonicalJson(value)).toThrow('MCPack: canonical JSON (RFC 8785) refuses a non-finite number.');
-      else expect(canonicalJson(value)).toBe(json);
+      if (json === null) expect(() => canonicalise(value, { undefinedMembers: 'omit' })).toThrow('MCPack: canonical JSON (RFC 8785) refuses a non-finite number.');
+      else expect(canonicalise(value, { undefinedMembers: 'omit' })).toBe(json);
     }
   });
 
   it('JR-5: §3.2.2.2: a lone surrogate stops the serialiser, in a value and in a name; pairs are fine', () => {
-    expect(() => canonicalJson('\udead')).toThrow('MCPack: canonical JSON (RFC 8785) refuses a string with a lone surrogate.');
-    expect(() => canonicalJson({ ['a\ud800']: 1 })).toThrow(/lone surrogate/);
-    expect(() => canonicalJson(['\udc00x'])).toThrow(/lone surrogate/);
-    expect(canonicalJson('\ud83d\ude00')).toBe('"😀"');
+    const LONE_REFUSED = 'MCPack: canonical JSON (RFC 8785) refuses a string with a lone (unpaired) UTF-16 surrogate.';
+    expect(() => canonicalise('\udead', { undefinedMembers: 'omit' })).toThrow(LONE_REFUSED);
+    expect(() => canonicalise({ ['a\ud800']: 1 }, { undefinedMembers: 'omit' })).toThrow(LONE_REFUSED);
+    expect(() => canonicalise(['\udc00x'], { undefinedMembers: 'omit' })).toThrow(LONE_REFUSED);
+    // In the name of a member that is left out too: the name is read first (D-20-16).
+    expect(() => canonicalise({ ['a\ud800']: undefined }, { undefinedMembers: 'omit' })).toThrow(LONE_REFUSED);
+    expect(canonicalise('\ud83d\ude00', { undefinedMembers: 'omit' })).toBe('"😀"');
   });
 
   it('JR-5: anything that is not JSON data is refused; an undefined property is left out', () => {
-    for (const value of [undefined, () => 1, Symbol('s'), 1n, new Date(0), new Map(), [1, , 2], [undefined]]) {
-      expect(() => canonicalJson(value)).toThrow(/^MCPack: canonical JSON \(RFC 8785\) refuses/);
+    const refused: readonly (readonly [unknown, string])[] = [
+      [undefined, 'a value of type undefined'],
+      [() => 1, 'a value of type function'],
+      [Symbol('s'), 'a value of type symbol'],
+      [1n, 'a value of type bigint'],
+      [new Date(0), 'an object that is not plain JSON data'],
+      [new Map(), 'an object that is not plain JSON data'],
+      [[1, , 2], 'an array with a hole'],
+      [[undefined], 'a value of type undefined'],
+    ];
+    for (const [value, what] of refused) {
+      expect(() => canonicalise(value, { undefinedMembers: 'omit' })).toThrow(`MCPack: canonical JSON (RFC 8785) refuses ${what}.`);
     }
-    expect(canonicalJson({ a: undefined, b: 1 })).toBe('{"b":1}');
-    expect(canonicalJson(Object.assign(Object.create(null) as object, { z: true, y: false }))).toBe('{"y":false,"z":true}');
-    expect(canonicalJson(JSON.parse('{"__proto__":{"a":1}}'))).toBe('{"__proto__":{"a":1}}');
-    expect(canonicalJson(-0)).toBe('0');
+    expect(canonicalise({ a: undefined, b: 1 }, { undefinedMembers: 'omit' })).toBe('{"b":1}');
+    expect(canonicalise(Object.assign(Object.create(null) as object, { z: true, y: false }), { undefinedMembers: 'omit' })).toBe('{"y":false,"z":true}');
+    expect(canonicalise(JSON.parse('{"__proto__":{"a":1}}'), { undefinedMembers: 'omit' })).toBe('{"__proto__":{"a":1}}');
+    expect(canonicalise(-0, { undefinedMembers: 'omit' })).toBe('0');
   });
 
   it('JR-5: §3.1: duplicate property names are found by the raw scan, after unescaping', () => {
@@ -896,11 +909,11 @@ describe('batches: seq continuity, header time, record numbering, atomicity', ()
     const record = { v: 0, kind: 'state', seq: 1, key: 'k', value: 1, prev: z, hash: z } as StateRecord;
     const bytes = encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [encodeRecord(rehash(record, 'sha384'))] });
     expect(verifyBytes(bytes).problem).toMatchObject({ kind: 'first_record', seq: 1 });
-    const dup = Buffer.from(canonicalJson(record).replace('"key":"k",', '"key":"k","key":"k",'));
+    const dup = Buffer.from(canonicalise(record, { undefinedMembers: 'omit' }).replace('"key":"k",', '"key":"k","key":"k",'));
     expect(verifyBytes(encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [dup] })).problem).toEqual({
       kind: 'duplicate_key', seq: 1, detail: 'has duplicate JSON keys in the record at seq 1',
     });
-    const shape = Buffer.from(canonicalJson({ ...record, v: 2 }));
+    const shape = Buffer.from(canonicalise({ ...record, v: 2 }, { undefinedMembers: 'omit' }));
     expect(verifyBytes(encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [shape] })).problem).toEqual({
       kind: 'shape', seq: 1, detail: 'has an invalid record at seq 1 (the record has an unknown v)',
     });

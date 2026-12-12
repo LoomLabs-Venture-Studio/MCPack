@@ -179,8 +179,8 @@ function runCommand(command: string, args: readonly string[], timeoutMs = 120_00
   });
 }
 
-/** `npx tsx test/harness/rc19-server.ts --dir <root> <args>`: the board's terminal commands. */
-const serverCommand = (d: Deployment, ...args: string[]): Promise<CliRun> => runCommand('npx', ['tsx', SERVER, '--dir', d.root, ...args]);
+/** `npx --no-install tsx test/harness/rc19-server.ts --dir <root> <args>`: the board's terminal commands. */
+const serverCommand = (d: Deployment, ...args: string[]): Promise<CliRun> => runCommand('npx', ['--no-install', 'tsx', SERVER, '--dir', d.root, ...args]);
 const show = (run: CliRun): string => `exit ${run.code}\n${run.stdout}${run.stderr}`.trim();
 
 /** `--check` until it passes (the drain sends within about 5 s); the last run. */
@@ -349,7 +349,7 @@ const sessions: Session[] = [];
  */
 async function open(name: string, d: Deployment, era: 'legacy' | 'modern'): Promise<Session> {
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-  const transport = new StdioClientTransport({ command: 'npx', args: ['tsx', SERVER, '--dir', d.root], cwd: REPO, env, stderr: 'pipe' });
+  const transport = new StdioClientTransport({ command: 'npx', args: ['--no-install', 'tsx', SERVER, '--dir', d.root], cwd: REPO, env, stderr: 'pipe' });
   const stderr: string[] = [];
   const ready = new Promise<void>((done, fail) => {
     let partial = '';
@@ -508,8 +508,14 @@ async function runA(d: Deployment): Promise<readonly [Session, Session]> {
   check(
     'A3',
     (await logShows(d, new RegExp(`${escapeRe(tagOf(holder))}\\s+duty\\s+listener ACTIVE: this copy \\(writer ${holder.writer}, pid ${holder.pid}\\)`), 5_000)) &&
-      (await logShows(d, new RegExp(`${escapeRe(tagOf(standby))}\\s+duty\\s+listener standby: this copy \\(writer ${standby.writer}, pid ${standby.pid}\\)`), 5_000)),
-    "the log: each copy's writer number, and whether it holds the listener duty",
+      (await logShows(d, new RegExp(`${escapeRe(tagOf(standby))}\\s+duty\\s+listener standby: this copy \\(writer ${standby.writer}, pid ${standby.pid}\\)`), 5_000)) &&
+      // Carry 17: while its own claim ran, the holder said nothing about standing by.
+      count(logOf(d), new RegExp(`${escapeRe(tagOf(holder))}\\s+duty\\s+listener standby`)) === 0,
+    "the log: each copy's writer number, and whether it holds the listener duty; the holder never logged a standby line",
+    logOf(d)
+      .split('\n')
+      .filter((line) => /\sduty\s+listener /.test(line))
+      .join('\n'),
   );
   const token = readFileSync(d.token, 'utf8').trim();
   const socketLine = (s: Session): string | undefined => s.stderr.find((line) => line.startsWith('rc19-server: socket: '))?.slice('rc19-server: socket: '.length);

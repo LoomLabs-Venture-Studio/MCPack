@@ -12,10 +12,11 @@
  * @since v2.0 (Phase 18)
  */
 import { createHash } from 'node:crypto';
-import { canonicalise } from '../canonical.js';
-import { PERSISTED_LIMITS } from '../contracts.js';
+import { canonicalise, fieldPath, findLoneSurrogate } from '../canonical.js';
+import { PERSISTED_LIMITS, RESERVED_RULE_IDS } from '../contracts.js';
 import type { GateMode } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
+import { isReservedRuleId } from '../engine/risk-engine.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig, ToolDefinition } from '../types.js';
 import { compileRegex, groupCount, MAX_ROLLING_CAPS_PER_TOOL, orderSteps, pointerTokens, toPointer } from './target.js';
@@ -57,6 +58,15 @@ const OPS: readonly ConditionOp[] = ['gt', 'lt', 'eq', 'in', 'notIn', 'matches',
 const OF = ['value', 'length', 'bytes'] as const;
 const SIDE_EFFECTS = ['none', 'retryable', 'once'] as const;
 const ON_VARIANT = ['refuse', 'forward'] as const;
+/**
+ * The most open plans or pending holds one person may be allowed (20-RV-12). A person's admission record lists one
+ * entry for each (a plan's keyed digest, about 250 bytes; a hold's instant, 14) and must stay within
+ * `PERSISTED_LIMITS.recordBytes`: at 50 of each, with the unused-plan instants a burst can leave, it is about 13.3 KB of
+ * the 16 KiB, so the lists the limits don't bound (above-cap, unused) have about 3 KB of room. Plan admission measures the record
+ * too, and refuses `record_too_large` past it, never the writer.
+ */
+export const MAX_ADMISSION_ENTRIES = 50;
+
 const ADMISSION_KEYS = ['openPlans', 'pendingHolds', 'perMinute', 'burst', 'deploymentWide'] as const;
 
 /** A JSON Schema node, as far as validation reads one. */
@@ -146,13 +156,25 @@ function readEnum<T extends string>(value: unknown, path: string, allowed: reado
   return value as T;
 }
 
-/** An ID: non-empty, at most 64 bytes, not an Object.prototype name. */
+/**
+ * An ID: non-empty, at most 64 bytes, not an Object.prototype name, and not
+ * one of MCPack's own rule IDs (ADR-004 v1, risk engine rule 8; 20-05a):
+ * a condition ID fires as a rule ID, and a rolling cap ID is held to the
+ * same rule so every rulebook ID follows one.
+ */
 function readId(value: unknown, path: string): string {
   const id = readString(value, path);
   if (isPrototypeMemberName(id)) fail(path, `is ${q(id)}, an Object.prototype member name; rename it.`);
   const bytes = Buffer.byteLength(id, 'utf8');
   if (bytes > PERSISTED_LIMITS.ruleIdBytes) {
     fail(path, `is ${bytes} bytes long; IDs are at most ${PERSISTED_LIMITS.ruleIdBytes} bytes (UTF-8).`);
+  }
+  if (isReservedRuleId(id)) {
+    const rename = 'rename it, for example under a prefix of your own.';
+    if ((RESERVED_RULE_IDS as readonly string[]).includes(id)) fail(path, `is ${q(id)}, which is a rule ID MCPack reserves; ${rename}`);
+    const dot = id.indexOf('.');
+    if (dot === -1) fail(path, `is ${q(id)}, which is MCPack's reserved prefix ${q(id)}; ${rename}`);
+    fail(path, `is ${q(id)}, which is under MCPack's reserved prefix ${q(id.slice(0, dot + 1))}; ${rename}`);
   }
   return id;
 }
@@ -701,11 +723,23 @@ function readRollingCaps(
   });
 }
 
+/** The settings that bound the entries of a person's admission record. */
+const ENTRY_LIMITED: ReadonlySet<string> = new Set(['openPlans', 'pendingHolds']);
+
+/** An admission setting: a safe integer, and for the entry-limited ones at most {@link MAX_ADMISSION_ENTRIES}. */
+function readEntries(value: unknown, path: string, name: string): number {
+  const n = readInt(value, path);
+  if (ENTRY_LIMITED.has(name) && n > MAX_ADMISSION_ENTRIES) {
+    fail(path, `must be an integer from 0 to ${MAX_ADMISSION_ENTRIES}, but it is ${describeValue(n)}. A person's admission record lists each open plan and pending hold and must fit the ${PERSISTED_LIMITS.recordBytes}-byte record limit.`);
+  }
+  return n;
+}
+
 function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook['admission'] {
   if (raw === undefined) return rec({ ...DEFAULT_ADMISSION, perRole: Object.freeze(Object.create(null)) });
   const a = readObject(raw, path, [...ADMISSION_KEYS, 'perRole']);
   const limits: Record<string, number> = Object.create(null);
-  for (const name of ADMISSION_KEYS) limits[name] = readInt(a[name], `${path}.${name}`);
+  for (const name of ADMISSION_KEYS) limits[name] = readEntries(a[name], `${path}.${name}`, name);
   const perRole: Record<string, Partial<AdmissionLimits>> = Object.create(null);
   if (a.perRole !== undefined) {
     for (const [role, value] of readRecord(a.perRole, `${path}.perRole`, 'a role name')) {
@@ -713,7 +747,9 @@ function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook
       readRole(role, rpath, ctx);
       const p = readObject(value, rpath, ADMISSION_KEYS);
       const out: Record<string, number> = {};
-      for (const name of ADMISSION_KEYS) if (p[name] !== undefined) out[name] = readInt(p[name], `${rpath}.${name}`);
+      for (const name of ADMISSION_KEYS) {
+        if (p[name] !== undefined) out[name] = readEntries(p[name], `${rpath}.${name}`, name);
+      }
       perRole[role] = rec(out);
     }
   }
@@ -733,6 +769,14 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
   const path = context.path ?? 'config.rulebook';
   const ctx: Ctx = { roles: context.roles, warn: context.warn ?? ((message) => console.warn(message)), path };
   const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
+  // Canonical JSON refuses a lone surrogate, so the policy hash would: name the field, never the string (D-20-16).
+  const lone = findLoneSurrogate(top);
+  if (lone !== undefined) {
+    fail(
+      fieldPath(path, lone.path),
+      `has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.`,
+    );
+  }
   if (top.version !== 1) fail(`${path}.version`, `must be 1, but it is ${describeValue(top.version)}.`);
 
   const defs = new Map(context.tools.map((def) => [def.name, def]));

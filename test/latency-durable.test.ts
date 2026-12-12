@@ -7,7 +7,7 @@
  * (19-18) and with the CI ceilings in the `latency` job.
  *
  * One harness run is spawned, alone and never beside another spawn, through
- * `npx tsx` (as LC-3; tsx is not a local dependency): a quick durable run with
+ * the pinned tsx (`npx --no-install tsx`, as LC-3): a quick durable run with
  * the copies (LD-3, T-M9). A refusal its journal confirms (the harness exits
  * ENVIRONMENT_EXIT_CODE with an `invalid: environment` line; CTO decision,
  * Option B) skips those two tests with that reason, and nothing else does;
@@ -80,10 +80,10 @@ interface Spawned {
   readonly stderr: string;
 }
 
-/** The harness through `npx tsx`, as LC-3 runs it (tsx is not a local dependency). */
+/** The harness through the pinned tsx (`npx --no-install tsx`), as LC-3 runs it. */
 function harness(args: readonly string[]): Promise<Spawned> {
   return new Promise((done) => {
-    const child = spawn('npx', ['--yes', 'tsx', 'test/harness/latency-v2.ts', ...args], { cwd: ROOT });
+    const child = spawn('npx', ['--no-install', 'tsx', 'test/harness/latency-v2.ts', ...args], { cwd: ROOT });
     let stdout = '';
     let stderr = '';
     let error: string | null = null;
@@ -233,7 +233,7 @@ describe('LD-2: what cannot give a judged verdict', () => {
   });
 
   it.skipIf(!shmIsTmpfs)('LD-2: the harness refuses a tmpfs --dir before any run', () => {
-    const run = spawnSync('npx', ['--yes', 'tsx', 'test/harness/latency-v2.ts', '--durable', '--quick', '--dir', '/dev/shm'], {
+    const run = spawnSync('npx', ['--no-install', 'tsx', 'test/harness/latency-v2.ts', '--durable', '--quick', '--dir', '/dev/shm'], {
       cwd: ROOT,
       encoding: 'utf8',
       timeout: 120_000,

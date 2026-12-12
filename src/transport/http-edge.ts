@@ -11,21 +11,27 @@ import {
   isJsonContentType,
   localhostAllowedHostnames,
   localhostAllowedOrigins,
+  parseJSONRPCMessage,
   validateHostHeader,
   validateOriginHeader,
 } from '@modelcontextprotocol/server';
 import type { AuthInfo, McpHandlerRequestOptions, McpServerFactory } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
 import { principalFromAuthInfo, tokenFreeAuthInfo } from './auth-info.js';
+import { echoRequestId } from './id-echo.js';
 import {
   BATCH_REFUSED_BODY,
+  EMPTY_REQUEST_BODY,
   FORBIDDEN_BODY,
-  INVALID_REQUEST_BODY,
   PARSE_ERROR_BODY,
   TOO_LARGE_BODY,
+  UNREADABLE_REQUEST_BODY,
+  answerDecisionId,
   decodeUtf8Strict,
   noopScan,
+  notJsonRpcBody,
   readLimitedBody,
+  scanRefusedBody,
 } from './ingress.js';
 import type { IngressScan, ReadBodyResult } from './ingress.js';
 import { scanRawJson } from './raw-scan.js';
@@ -105,10 +111,13 @@ export interface HttpEdgeOptions {
   /**
    * Internal (19-05; carry C6): called once per body the scan refused, with the
    * authenticated caller and the raw scan's reason or `'hook'`, never with the
-   * bytes. The 400 is written once it settles, so the `denied` evidence record
-   * is committed before the refusal is sent. Default: none.
+   * bytes. It resolves to the decision ID the refusal was recorded under, which
+   * the answer carries (20-06). The 400 is written once it settles, so the
+   * `denied` evidence record is committed before the refusal is sent. A callback
+   * that is absent, throws, rejects or gives anything but a decision ID gets a
+   * fresh one. Default: none.
    */
-  onScanRefused?: (principal: Principal, reason: RawScanReason | 'hook') => void | Promise<void>;
+  onScanRefused?: (principal: Principal, reason: RawScanReason | 'hook') => string | Promise<string>;
   /** Loads `@modelcontextprotocol/node`. Injectable so a missing package can be tested. */
   importNode?: () => Promise<NodeAdapterModule>;
 }
@@ -143,7 +152,10 @@ export interface HttpServerOptions {
 
 // ─── Fixed answers ─────────────────────────────────────────────────────────────
 //
-// Every refusal is a constant. None of them contains any part of the request.
+// Every refusal is built from a fixed text (`ingress.ts`, draft §6.1). Only a scan,
+// hook or not-JSON-RPC refusal holds a part of the request: the `id` the top-level
+// pass echoes (`id-echo.ts`, draft §6.2). The answers that aren't ingress refusals
+// (the 401 challenge, 404, 405, 415 and 500) are as they were before Phase 20.
 
 /** A complete HTTP answer: status, headers, body. */
 interface Answer {
@@ -210,9 +222,11 @@ const METADATA_PREFLIGHT: Answer = Object.freeze({
 });
 const UNSUPPORTED_MEDIA_TYPE = jsonAnswer(415, UNSUPPORTED_MEDIA_TYPE_BODY, true);
 const TOO_LARGE = jsonAnswer(413, TOO_LARGE_BODY, true);
-const INVALID_REQUEST = jsonAnswer(400, INVALID_REQUEST_BODY, false);
+const EMPTY_REQUEST = jsonAnswer(400, EMPTY_REQUEST_BODY, false);
+const UNREADABLE_REQUEST = jsonAnswer(400, UNREADABLE_REQUEST_BODY, false);
 const PARSE_ERROR = jsonAnswer(400, PARSE_ERROR_BODY, false);
 const BATCH_REFUSED = jsonAnswer(400, BATCH_REFUSED_BODY, false);
+const NOT_JSON_RPC_NO_ID = jsonAnswer(400, notJsonRpcBody(null), false);
 const INTERNAL_ERROR = jsonAnswer(500, INTERNAL_ERROR_BODY, false);
 
 function writeAnswer(res: ServerResponse, answer: Answer): void {
@@ -387,8 +401,18 @@ interface Refusal {
   readonly answer: Answer;
 }
 
-/** A parsed body; a refusal by the scan names its reason. */
-type Parsed = { readonly ok: true; readonly parsed: object } | (Refusal & { readonly scan?: RawScanReason | 'hook' });
+/**
+ * A scan refusal: its answer is built once its record gives the decision ID. `id`
+ * is the echoed `id`, read while the bytes are at hand.
+ */
+interface ScanRefusal {
+  readonly ok: false;
+  readonly scan: RawScanReason | 'hook';
+  readonly id: string | null;
+}
+
+/** A parsed body, a refusal with its answer, or a scan refusal. */
+type Parsed = { readonly ok: true; readonly parsed: object } | Refusal | ScanRefusal;
 
 /** What the checks before authentication need: no body byte is read for them. */
 interface RequestHead {
@@ -429,8 +453,10 @@ function originFormPath(target: string | undefined): string | undefined {
  *    (over the limit → 413 with `Connection: close`; the request stays paused and the
  *    connection lingers, then closes);
  *    then empty → 400 `-32600`; scan refusal (anything but `{ ok: true }`, or a throw)
- *    → 400 `-32600`, once `onScanRefused` has recorded it (19-05); invalid UTF-8 or JSON → 400 `-32700`; a JSON array → 400
- *    `-32600` (batch); any other non-object → 400 `-32600`.
+ *    → 400 `-32600` with the echoed `id` and a decision ID, once `onScanRefused` has
+ *    recorded it (19-05, 20-06); invalid UTF-8 or JSON → 400 `-32700`; a JSON array
+ *    → 400 `-32600` (batch); anything else that isn't a JSON-RPC 2.0 message (the
+ *    SDK's `parseJSONRPCMessage`, as on stdio) → 400 `-32600` with the echoed `id`.
  *
  * So a caller without a valid token never has its body read, buffered or parsed.
  * Every answer sent before the body is read (steps 1 to 5) carries
@@ -554,11 +580,14 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
     return typeof result === 'object' && result !== null && (result as { ok?: unknown }).ok === true ? undefined : 'hook';
   };
 
-  /** Step 6 after the read: empty, scan, then UTF-8, JSON, batch and object checks. */
+  /**
+   * Step 6 after the read: empty, scan, then UTF-8, JSON, batch, object and
+   * JSON-RPC checks. The `id` pass runs only on a refusal that echoes the `id`.
+   */
   const checkBody = (bytes: Uint8Array): Parsed => {
-    if (bytes.length === 0) return { ok: false, answer: INVALID_REQUEST };
+    if (bytes.length === 0) return { ok: false, answer: EMPTY_REQUEST };
     const refused = scanRefusal(bytes);
-    if (refused !== undefined) return { ok: false, answer: INVALID_REQUEST, scan: refused };
+    if (refused !== undefined) return { ok: false, scan: refused, id: echoRequestId(bytes) };
     const text = decodeUtf8Strict(bytes);
     if (text === undefined) return { ok: false, answer: PARSE_ERROR };
     let parsed: unknown;
@@ -568,18 +597,32 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       return { ok: false, answer: PARSE_ERROR };
     }
     if (Array.isArray(parsed)) return { ok: false, answer: BATCH_REFUSED };
-    if (typeof parsed !== 'object' || parsed === null) return { ok: false, answer: INVALID_REQUEST };
+    if (typeof parsed !== 'object' || parsed === null) return { ok: false, answer: NOT_JSON_RPC_NO_ID };
+    // The SDK checks `parsedBody` again itself: it takes no message already checked.
+    try {
+      parseJSONRPCMessage(parsed);
+    } catch {
+      return { ok: false, answer: jsonAnswer(400, notJsonRpcBody(echoRequestId(bytes)), false) };
+    }
     return { ok: true, parsed };
   };
 
-  /** A scan refusal's `denied` record (19-05), before its answer; a callback that fails changes nothing about the answer. */
-  const recordScanRefusal = async (auth: AuthInfo, body: Parsed): Promise<void> => {
-    if (body.ok || body.scan === undefined || onScanRefused === undefined) return;
-    try {
-      await onScanRefused(principalFromAuthInfo(auth)!, body.scan);
-    } catch {
-      warnOnce('scan-record', 'MCPack: a scan refusal could not be recorded; the request was refused.');
+  /**
+   * A refused body's answer. A scan refusal's `denied` record (19-05) is written
+   * first, and the answer carries its decision ID; a callback that fails changes
+   * nothing but that the ID is a fresh one.
+   */
+  const refusalAnswer = async (auth: AuthInfo, body: Refusal | ScanRefusal): Promise<Answer> => {
+    if (!('scan' in body)) return body.answer;
+    let decisionId: unknown;
+    if (onScanRefused !== undefined) {
+      try {
+        decisionId = await onScanRefused(principalFromAuthInfo(auth)!, body.scan);
+      } catch {
+        warnOnce('scan-record', 'MCPack: a scan refusal could not be recorded; the request was refused.');
+      }
     }
+    return jsonAnswer(400, scanRefusedBody(body.scan, body.id, answerDecisionId(decisionId)), false);
   };
 
   /** Step 5: the token-free AuthInfo for the caller, or undefined (answer 401). */
@@ -630,8 +673,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
     }
     const body = checkBody(read.bytes);
     if (!body.ok) {
-      await recordScanRefusal(auth, body);
-      writeAnswer(res, body.answer);
+      writeAnswer(res, await refusalAnswer(auth, body));
       return undefined;
     }
     return body.parsed;
@@ -703,7 +745,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
   /** Step 6 on the fetch face; as on the Node face, the raw bytes stay in this frame. */
   const readFetchFaceBody = async (request: Request): Promise<Parsed> => {
     const read = await readFetchBody(request, maxBodyBytes);
-    if (!read.ok) return { ok: false, answer: read.reason === 'too_large' ? TOO_LARGE : INVALID_REQUEST };
+    if (!read.ok) return { ok: false, answer: read.reason === 'too_large' ? TOO_LARGE : UNREADABLE_REQUEST };
     return checkBody(read.bytes);
   };
 
@@ -722,10 +764,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       const auth = await authenticateCaller(request.headers.get('authorization') ?? undefined);
       if (auth === undefined) return answerFetchBeforeBody(request, CHALLENGE);
       const body = await readFetchFaceBody(request);
-      if (!body.ok) {
-        await recordScanRefusal(auth, body);
-        return toResponse(body.answer);
-      }
+      if (!body.ok) return toResponse(await refusalAnswer(auth, body));
       // The SDK takes the body from `parsedBody` and never reads the Request's own
       // (on the Node face the stream refuses to be read). So the forwarded Request
       // carries no body: nothing is serialized again or wrapped in a stream per

@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult, JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
 import { createMCPackProxy } from '../src/index.js';
-import { connectClientBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY } from '../src/backend.js';
+import { connectClientBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY, INVALID_RESULT_REASON, isNoAnswer } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { createProxyBackend, HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, readUpstreams, upstreamEnv } from '../src/proxy.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -95,12 +95,13 @@ interface Upstream {
 }
 
 /** An upstream entry running the fixture, logging to its own file. */
-function upstream(opts: { mode?: string; failFirst?: string; env?: string[]; id?: string } = {}): Upstream {
+function upstream(opts: { mode?: string; failFirst?: string; invalid?: string; env?: string[]; id?: string } = {}): Upstream {
   const log = join(dir, `${randomBytes(6).toString('hex')}.log`);
   upstreamLogs.push(log);
   const args = [FIXTURE, `--log=${log}`];
   if (opts.mode !== undefined) args.push(`--mode=${opts.mode}`);
   if (opts.failFirst !== undefined) args.push(`--fail-first=${opts.failFirst}`);
+  if (opts.invalid !== undefined) args.push(`--invalid=${opts.invalid}`);
   return {
     log,
     config: {
@@ -628,6 +629,37 @@ describe('RD-11 (_meta), proxy form', () => {
     expect(view.idempotencyKey).toMatch(/^mcpack-idk2-/);
     expect(seen.map((call) => call.argumentsJson)).toEqual([canonical('inv-42', 20_000), canonical('inv-42', 20_000)]);
     expect(seen[0]!.argumentsJson).not.toContain(view.idempotencyKey!);
+  }, SPAWN_TIMEOUT);
+});
+
+// ─── An invalid result from the upstream (20-RV-5, #3) ─────────────────────────
+
+describe('20-RV-5 (#3): a result the upstream sends that the client SDK finds invalid', () => {
+  const fixed = (name: string): CallToolResult => ({ content: [{ type: 'text', text: `Tool "${name}" failed: ${INVALID_RESULT_REASON}` }], isError: true });
+
+  it("gets MCPack's fixed invalid-result error, directly and through call_tool, never the client's validator output", async () => {
+    const up = upstream({ invalid: 'echo' });
+    const session = await connect(await proxy(config(up)));
+    const direct = await session.call('echo', { text: 'a' });
+    const via = await session.call('call_tool', { name: 'echo', arguments: { text: 'b' } });
+    expect([direct, via]).toEqual([fixed('echo'), fixed('echo')]);
+    expect(JSON.stringify([direct, via])).not.toContain('CANARY_RV5_PROXY');
+    expect(callsTo(up.log, 'echo')).toHaveLength(2);
+  }, SPAWN_TIMEOUT);
+
+  it("is the upstream's answer: the backend doesn't mark it as no answer, and a direct call of a tool with a rulebook entry is completed, not uncertain", async () => {
+    const up = upstream({ invalid: 'issue_refund' });
+    const proxied = await createProxyBackend(readUpstreams([up.config]));
+    cleanups.push(() => proxied.backend.close?.());
+    const ctx = Object.freeze({ toolName: 'issue_refund', principal: testPrincipal(), role: 'agent', signal: new AbortController().signal });
+    const answered = await proxied.backend.call('issue_refund', { invoice_id: 'inv-1', amount: 1 }, ctx);
+    expect(answered).toEqual(fixed('issue_refund'));
+    expect(isNoAnswer(answered)).toBe(false);
+
+    const d = await enforced(up);
+    expect(await d.session.call('issue_refund', { invoice_id: 'inv-2', amount: 100 })).toEqual(fixed('issue_refund'));
+    const phases = (await d.evidence()).filter((record) => record.tool === 'issue_refund').map((record) => record.phase);
+    expect(phases.sort()).toEqual(['authorized', 'completed']);
   }, SPAWN_TIMEOUT);
 });
 

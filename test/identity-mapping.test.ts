@@ -16,12 +16,14 @@ import type {
   IssuerMetadata,
   TrustedIssuerConfig,
 } from '../src/identity/config.js';
+import { admitPrincipal, isAdmittedPrincipal } from '../src/identity/limits.js';
 import { mapVerifiedToken } from '../src/identity/principal.js';
 import { createRoleMapping } from '../src/identity/role-mapping.js';
 import type { RoleMappingRule } from '../src/identity/role-mapping.js';
 import { createStaticPrincipal } from '../src/identity/static.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { RoleConfig } from '../src/types.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { PersonResolver, Principal, RoleMapping, VerifiedToken } from '../src/contracts.js';
 import {
   AUDIENCE_APPROVER,
@@ -334,6 +336,58 @@ describe('IM-8: identity configuration startup refusals', () => {
     refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), 'claims');
   });
 
+  it('IM-8 (§7): a claims allowlist of 64 names starts, and of 65 is refused, naming the issuer\'s field', () => {
+    const names = (n: number) => Array.from({ length: n }, (_, i) => `claim_${i}`);
+    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: names(64) })] }), ENFORCE).issuers.get(DEFAULT_ISSUER)!.claims).toHaveLength(64);
+    const message = refusal(
+      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: names(65) })] }), ENFORCE),
+      'identity.issuers[0].claims',
+      q(DEFAULT_ISSUER),
+      '65',
+      '64',
+    );
+    expect(message).toBe(
+      `MCPack: identity.issuers[0].claims of issuer ${q(DEFAULT_ISSUER)} names 65 claims; a principal holds at most 64 ` +
+        '(PERSISTED_LIMITS.principalClaims), so every token carrying them would be refused.',
+    );
+    // Duplicates are one name: 65 entries naming 64 claims start.
+    const withDuplicate = [...names(64), 'claim_0'];
+    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: withDuplicate })] }), ENFORCE).issuers.get(DEFAULT_ISSUER)!.claims).toHaveLength(64);
+  });
+
+  it('IM-8 (§7): a claim name of 256 UTF-8 bytes starts, and of 257 is refused, naming its place and not its value', () => {
+    const at = 'a'.repeat(254) + '\u00e9';
+    const over = 'a'.repeat(255) + '\u00e9';
+    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['dept', at] })] }), ENFORCE).issuers.get(DEFAULT_ISSUER)!.claims).toEqual(['dept', at]);
+    const message = refusal(
+      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['dept', over] })] }), ENFORCE),
+      'identity.issuers[0].claims[1]',
+      q(DEFAULT_ISSUER),
+    );
+    expect(message).toBe(
+      `MCPack: identity.issuers[0].claims[1] of issuer ${q(DEFAULT_ISSUER)} is 257 bytes long; claim names are at most 256 ` +
+        'bytes (UTF-8, PERSISTED_LIMITS.claimNameBytes).',
+    );
+    expect(message).not.toContain(over);
+  });
+
+  it('IM-8 (§7): a claim name with a lone surrogate is refused, naming its place', () => {
+    for (const name of ['dept\ud800', '\udfff']) {
+      const message = refusal(
+        () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['level', name] })] }), ENFORCE),
+        'identity.issuers[0].claims[1]',
+        'lone (unpaired) UTF-16 surrogate',
+      );
+      expect(message).not.toContain(name);
+    }
+  });
+
+  it('IM-8 (§7): the person and tenant claim names are not held to the allowlist\'s limits (they never enter the principal)', () => {
+    const long = 'p'.repeat(300);
+    const snapshot = snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ person: { claim: long }, tenant: { claim: long } })] }), ENFORCE);
+    expect(snapshot.issuers.get(DEFAULT_ISSUER)!.person).toEqual({ claim: long });
+  });
+
   it.each([
     ['a string', 'yes'],
     ['a number', 1],
@@ -606,20 +660,20 @@ describe('IM-1: principal fields (D-17-14)', () => {
       scopes: ['mcp', 'read'],
       tenant: 'corp/tenant-1',
       delegation: [{ subject: 'agent-1', issuer: DEFAULT_ISSUER }, { subject: 'agent-2' }],
-      budgetKey: JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', 'app-a']),
+      quotaKey: JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', 'app-a']),
       userKey: JSON.stringify([DEFAULT_ISSUER, 'person-1']),
       tokenExpiresAt: 1_800_000_300,
       claims: { dept: 'finance' },
     });
     expect(Object.keys(principal!).sort()).toEqual(
-      ['budgetKey', 'claims', 'clientId', 'delegation', 'issuer', 'kind', 'scopes', 'subject', 'tenant', 'tokenExpiresAt', 'userKey'],
+      ['claims', 'clientId', 'delegation', 'issuer', 'kind', 'quotaKey', 'scopes', 'subject', 'tenant', 'tokenExpiresAt', 'userKey'],
     );
   });
 
-  it('IM-1: an empty client ID leaves clientId absent and keys the budget on ""', async () => {
+  it('IM-1: an empty client ID leaves clientId absent and keys the quota on ""', async () => {
     const principal = await map(toVerifiedToken(issuerA, {}, { clientId: '' }));
     expect(Object.hasOwn(principal!, 'clientId')).toBe(false);
-    expect(principal!.budgetKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', '']));
+    expect(principal!.quotaKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', '']));
   });
 
   it('IM-1: a token without expiresAt leaves tokenExpiresAt absent', async () => {
@@ -747,7 +801,7 @@ describe('IM-3: delegation chain (FU-18, T-S2)', () => {
 });
 
 describe('IM-4: refreshed tokens (TM-04)', () => {
-  it('IM-4: a refreshed token (new jti, iat, exp) keeps the budget key and the person key', async () => {
+  it('IM-4: a refreshed token (new jti, iat, exp) keeps the quota key and the person key', async () => {
     const first = toVerifiedToken(issuerA, {}, { nowSeconds: 1_800_000_000, ttlSeconds: 300 });
     issuerA.rotate();
     const refreshed = toVerifiedToken(issuerA, {}, { nowSeconds: 1_800_003_600, ttlSeconds: 3600 });
@@ -756,7 +810,7 @@ describe('IM-4: refreshed tokens (TM-04)', () => {
     }
     const before = await map(first);
     const after = await map(refreshed);
-    expect(after!.budgetKey).toBe(before!.budgetKey);
+    expect(after!.quotaKey).toBe(before!.quotaKey);
     expect(after!.userKey).toBe(before!.userKey);
     expect(after!.tokenExpiresAt).not.toBe(before!.tokenExpiresAt);
   });
@@ -769,7 +823,7 @@ describe('IM-5: person key (RT-03, AP-16 identity part)', () => {
     expect(principal!.userKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'E-7']));
   });
 
-  it('IM-5: two clients of one person at a pairwise issuer get the same person key and different budget keys', async () => {
+  it('IM-5: two clients of one person at a pairwise issuer get the same person key and different quota keys', async () => {
     const pairwise = (clientId: string): KitVerifiedToken => {
       const { payload } = decodeJwt(issuerA.mintPairwise('person-42', clientId));
       return toVerifiedToken(issuerA, { sub: payload.sub, client_id: payload.client_id, oid: payload.oid });
@@ -779,7 +833,7 @@ describe('IM-5: person key (RT-03, AP-16 identity part)', () => {
     expect(first!.subject).not.toBe(second!.subject);
     expect(first!.userKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'person-42']));
     expect(second!.userKey).toBe(first!.userKey);
-    expect(second!.budgetKey).not.toBe(first!.budgetKey);
+    expect(second!.quotaKey).not.toBe(first!.quotaKey);
   });
 
   it('IM-5: a missing person claim refuses the token at the mcp and the approver endpoint', async () => {
@@ -903,7 +957,7 @@ describe('IM-6: canonical tenant (FU-18, RT-24, AP-15 identity part)', () => {
     const fromB = await map(toVerifiedToken(issuerB), 'mcp', identity);
     expect(fromA!.tenant).toBe('shared/tenant-1');
     expect(fromB!.tenant).toBe(fromA!.tenant);
-    expect(fromB!.budgetKey).not.toBe(fromA!.budgetKey);
+    expect(fromB!.quotaKey).not.toBe(fromA!.quotaKey);
     expect(fromB!.userKey).not.toBe(fromA!.userKey);
   });
 
@@ -1501,5 +1555,146 @@ describe('IM-9: configured role mapping', () => {
       'allowlistedClaims',
     );
     refusal(() => createRoleMapping([], { roles: 'admin' as unknown as RoleConfig, allowlistedClaims: ALLOWLIST }), 'roles');
+  });
+});
+
+// ─── IM-10: the identity limits on the token mapping (draft §7, 20-07a) ───
+
+describe('IM-10: a token whose principal would be over an identity limit is refused (draft §7)', () => {
+  /** n scopes named s0, s1, …. */
+  const numbered = (n: number): string[] => Array.from({ length: n }, (_, i) => `s${i}`);
+  /** 20 scopes whose JSON is exactly `bytes` long: 19 of 200 bytes, and the last padded. */
+  const jsonOf = (bytes: number): string[] => {
+    const head = Array.from({ length: 19 }, () => 'x'.repeat(200));
+    const last = 'y'.repeat(bytes - Buffer.byteLength(JSON.stringify([...head, '']), 'utf8'));
+    return [...head, last];
+  };
+  const OVER: ReadonlyArray<readonly [string, string[]]> = [
+    ['129 scopes', numbered(129)],
+    ['a 257-byte scope', ['mcp', 'a'.repeat(255) + '\u00e9']],
+    ['4,097 bytes of scopes as JSON', jsonOf(4097)],
+  ];
+  const AT: ReadonlyArray<readonly [string, string[]]> = [
+    ['128 scopes', numbered(128)],
+    ['a 256-byte scope', ['mcp', 'a'.repeat(254) + '\u00e9']],
+    ['4,096 bytes of scopes as JSON', jsonOf(4096)],
+  ];
+
+  /** The signed operator line for `issuer` (display-escaped). */
+  const lineFor = (issuer: string): string =>
+    `MCPack: a token from issuer "${issuer.replace(/\\/g, '\\\\')}" was refused: its principal is over MCPack's identity limits ` +
+    '(PERSISTED_LIMITS; most often its scopes: more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON; ' +
+    "or a long issuer URL, with which the token's tenant, subject and client ID take quotaKey over 2,048 bytes). " +
+    "Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).";
+
+  /** Every operator line this test printed. */
+  const quietWarn = () => vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+  it('IM-10: at each scope limit a token maps, at both endpoints; one over, it is refused at both', async () => {
+    quietWarn();
+    expect(JSON.stringify(jsonOf(4096))).toHaveLength(4096);
+    for (const [label, scopes] of AT) {
+      for (const endpoint of ['mcp', 'approver'] as const) {
+        const aud = endpoint === 'mcp' ? AUDIENCE_MCP : AUDIENCE_APPROVER;
+        const principal = await map(toVerifiedToken(issuerA, {}, { scopes, aud }), endpoint);
+        expect(principal?.scopes, `${label} at ${endpoint}`).toEqual(scopes);
+      }
+    }
+    for (const [label, scopes] of OVER) {
+      for (const endpoint of ['mcp', 'approver'] as const) {
+        const aud = endpoint === 'mcp' ? AUDIENCE_MCP : AUDIENCE_APPROVER;
+        expect(await map(toVerifiedToken(issuerA, {}, { scopes, aud }), endpoint), `${label} at ${endpoint}`).toBeNull();
+      }
+    }
+  });
+
+  it('IM-10: the operator line is printed once per issuer, over three such tokens at both endpoints together', async () => {
+    const warn = quietWarn();
+    const d = 'https://issuer-d.test.invalid';
+    const e = 'https://issuer-e.test.invalid';
+    const identity = mappingIdentity([issuerConfig({ issuer: d }), issuerConfig({ issuer: e, namespace: 'other' })]);
+    for (const kitIssuer of [new TestIssuer({ issuer: d }), new TestIssuer({ issuer: e })]) {
+      for (const [i, [, scopes]] of OVER.entries()) {
+        const endpoint = i === 1 ? 'approver' : 'mcp';
+        const aud = endpoint === 'mcp' ? AUDIENCE_MCP : AUDIENCE_APPROVER;
+        expect(await map(toVerifiedToken(kitIssuer, {}, { scopes, aud }), endpoint, identity)).toBeNull();
+      }
+    }
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([lineFor(d), lineFor(e)]);
+  });
+
+  it('IM-10: the PersonResolver is never asked about a token over the scope limits', async () => {
+    quietWarn();
+    const resolver = vi.fn<PersonResolver>(() => 'person-1');
+    const identity = mappingIdentity([issuerConfig({ person: { resolver, version: 'v1' } })]);
+    for (const [, scopes] of OVER) expect(await map(toVerifiedToken(issuerA, {}, { scopes }), 'mcp', identity)).toBeNull();
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it('IM-10: a configured issuer of 2,049 bytes has every token refused, and the line names it, display-escaped', async () => {
+    const warn = quietWarn();
+    const prefix = 'https://issuer-long.test.invalid/a\\b/';
+    const long = prefix + 'p'.repeat(2049 - prefix.length);
+    expect(Buffer.byteLength(long, 'utf8')).toBe(2049);
+    const identity = mappingIdentity([issuerConfig({ issuer: long })]);
+    const kitIssuer = new TestIssuer({ issuer: long });
+    expect(await map(toVerifiedToken(kitIssuer), 'mcp', identity)).toBeNull();
+    expect(await map(toVerifiedToken(kitIssuer, {}, { aud: AUDIENCE_APPROVER }), 'approver', identity)).toBeNull();
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([lineFor(long)]);
+    expect(String(warn.mock.calls[0]![0])).toContain('a\\\\b');
+    // A long issuer within the limits still maps: its keys stay within principalKeyBytes.
+    const fine = prefix + 'p'.repeat(1500 - prefix.length);
+    const principal = await map(toVerifiedToken(new TestIssuer({ issuer: fine })), 'mcp', mappingIdentity([issuerConfig({ issuer: fine })]));
+    expect(principal?.issuer).toBe(fine);
+  });
+
+  it('IM-10: a quotaKey or userKey that JSON escaping grows past 2,048 bytes refuses the token, with the line', async () => {
+    const warn = quietWarn();
+    // 256 control characters are 256 bytes in the subject and the client ID, and 1,536 each in the JSON quotaKey.
+    const controls = '\u0001'.repeat(256);
+    const f = 'https://issuer-f.test.invalid';
+    const fIssuer = new TestIssuer({ issuer: f });
+    const fIdentity = mappingIdentity([issuerConfig({ issuer: f })]);
+    expect(await map(toVerifiedToken(fIssuer, { sub: controls }, { clientId: controls }), 'mcp', fIdentity)).toBeNull();
+    // Each alone stays within: 1,536 + the rest.
+    expect((await map(toVerifiedToken(fIssuer, { sub: controls }), 'mcp', fIdentity))?.quotaKey.length).toBeLessThanOrEqual(2048);
+    // The person key: a 600-byte issuer and a person value of 256 control characters.
+    const g = `https://issuer-g.test.invalid/${'q'.repeat(570)}`;
+    const gIdentity = mappingIdentity([issuerConfig({ issuer: g })]);
+    expect(await map(toVerifiedToken(new TestIssuer({ issuer: g }), { oid: controls }), 'mcp', gIdentity)).toBeNull();
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([lineFor(f), lineFor(g)]);
+  });
+
+  it('IM-10 (20-RV-2, n1): with the longest tenant (a 32-byte namespace and a 256-byte label), subject and client ID, none escaped, an issuer of 1,234 bytes maps and one of 1,235 has the token refused (1,491 and 1,492 with a single tenant): its quotaKey would be 2,049 bytes', async () => {
+    const warn = quietWarn();
+    const namespace = 'n'.repeat(32);
+    const prefix = 'https://issuer-n1.test.invalid/';
+    const issuerOf = (bytes: number): string => prefix + 'p'.repeat(bytes - prefix.length);
+    const longest = { tid: 't'.repeat(256), sub: 's'.repeat(256) };
+    const clientId = 'c'.repeat(256);
+    const mapWith = (issuer: string, claims: Record<string, unknown> = longest) =>
+      map(toVerifiedToken(new TestIssuer({ issuer }), claims, { clientId }), 'mcp', mappingIdentity([issuerConfig({ issuer, namespace })]));
+    // quotaKey = JSON.stringify([issuer, tenant, subject, clientId]): the issuer, 289 + 256 + 256 bytes, and 13 of JSON.
+    const at = await mapWith(issuerOf(1_234));
+    expect(Buffer.byteLength(at!.issuer, 'utf8')).toBe(1_234);
+    expect(Buffer.byteLength(at!.quotaKey, 'utf8')).toBe(1_234 + 289 + 256 + 256 + 13);
+    expect(Buffer.byteLength(at!.quotaKey, 'utf8')).toBe(PERSISTED_LIMITS.principalKeyBytes);
+    const over = issuerOf(1_235);
+    expect(await mapWith(over)).toBeNull();
+    // A subject one byte shorter leaves room for the longer issuer.
+    expect(Buffer.byteLength((await mapWith(over, { ...longest, sub: 's'.repeat(255) }))!.quotaKey, 'utf8')).toBe(2_048);
+    // An issuer whose tenant is its namespace (at most 32 bytes): 1,491 bytes map, 1,492 don't.
+    const single = (issuer: string) =>
+      map(toVerifiedToken(new TestIssuer({ issuer }), longest, { clientId }), 'mcp', mappingIdentity([issuerConfig({ issuer, namespace, tenant: 'single' })]));
+    expect(Buffer.byteLength((await single(issuerOf(1_491)))!.quotaKey, 'utf8')).toBe(2_048);
+    const overSingle = issuerOf(1_492);
+    expect(await single(overSingle)).toBeNull();
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([lineFor(over), lineFor(overSingle)]);
+  });
+
+  it('IM-10: the mapped principal is admitted when it is made, and passes the check again as it is', async () => {
+    const principal = await map(toVerifiedToken(issuerA, { act: actChain(2) }));
+    expect(isAdmittedPrincipal(principal)).toBe(true);
+    expect(admitPrincipal(principal)).toBe(principal);
   });
 });

@@ -8,23 +8,17 @@
  * - `Digest`: `<alg>:<lowercase hex>`, unkeyed. `saltedDigest` prefixes a
  *   fresh 128-bit salt so equal inputs give unequal digests.
  *
- * The types mirror ADR-004's `HashAlg`, `Digest` and `KeyedDigest`; they move
- * into `contracts.ts` with the ADR-004 v1 revision (Phase 20).
+ * The types are ADR-004's `HashAlg`, `Digest` and `KeyedDigest`, declared
+ * with `HASH_ALGS` in `contracts.ts` (20-14b) and re-exported here.
  *
  * @since v2.0 (Phase 18)
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { Digest, HashAlg, KeyedDigest } from '../contracts.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 
-/** Hash methods, weakest first (ADR-004 `HASH_ALGS`). */
-export const HASH_ALGS = ['sha256', 'sha384', 'sha512'] as const;
-export type HashAlg = (typeof HASH_ALGS)[number];
-
-/** Unkeyed hash naming its method: `<alg>:<hex>`. */
-export type Digest = `${HashAlg}:${string}`;
-
-/** Keyed hash naming its method and key: `hmac-<alg>:<keyId>:<hex>`. */
-export type KeyedDigest = `hmac-${HashAlg}:${string}:${string}`;
+export { HASH_ALGS } from '../contracts.js';
+export type { HashAlg, Digest, KeyedDigest } from '../contracts.js';
 
 /** Default hash method (ADR-004 decision 9). */
 export const DEFAULT_HASH_ALG: HashAlg = 'sha384';

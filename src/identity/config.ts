@@ -11,6 +11,8 @@
  * @since v2.0 (Phase 17)
  */
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/server';
+import { hasLoneSurrogate } from '../canonical.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
 import type { IdentityResolver, PersonResolver } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 
@@ -355,9 +357,19 @@ function nonEmptyString(value: unknown, where: string): string {
   throw new Error(`MCPack: ${where} must be a non-empty string, but it is ${describeValue(value)}.`);
 }
 
-/** A claim name: a non-empty string that is not an Object.prototype member name. */
+/**
+ * The refusal of a configured string with a lone (unpaired) UTF-16 surrogate,
+ * which canonical JSON refuses in the configuration fingerprint: it names the
+ * field, never the value (D-20-16).
+ */
+function loneSurrogateError(where: string): Error {
+  return new Error(`MCPack: ${where} has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.`);
+}
+
+/** A claim name: a non-empty string that is not an Object.prototype member name and has no lone surrogate. */
 function claimName(value: unknown, where: string): string {
   const name = nonEmptyString(value, where);
+  if (hasLoneSurrogate(name)) throw loneSurrogateError(where);
   if (isPrototypeMemberName(name)) {
     throw new Error(
       `MCPack: ${where} is ${JSON.stringify(name)}, the name of an Object.prototype member, ` +
@@ -511,6 +523,7 @@ function snapshotPerson(value: unknown, field: string, q: string): PersonSource 
           `string that changes whenever the resolver's answers change. It is ${describeValue(version)}.`,
       );
     }
+    if (hasLoneSurrogate(version)) throw loneSurrogateError(`${field}.version of issuer ${q}`);
     return Object.freeze({ resolver: resolver as PersonResolver, version });
   }
   if (hasClaim) {
@@ -519,14 +532,38 @@ function snapshotPerson(value: unknown, field: string, q: string): PersonSource 
   throw missing;
 }
 
+/**
+ * The claims allowlist: claim names (see {@link claimName}) of at most
+ * `claimNameBytes` UTF-8 bytes each, at most `principalClaims` of them once
+ * duplicates are dropped (draft §7). A principal holds no more, so a larger
+ * allowlist would have every token that carries its claims refused.
+ */
 function snapshotClaims(value: unknown, field: string, q: string): readonly string[] {
   if (value === undefined) return Object.freeze([]);
   if (!Array.isArray(value)) {
     throw new Error(`MCPack: ${field} of issuer ${q} must be an array of claim names, but it is ${describeValue(value)}.`);
   }
   const list = ownItems(value);
-  const names = list.map((name, i) => claimName(name, `${field}[${i}] of issuer ${q}`));
-  return Object.freeze([...new Set(names)]);
+  const names = list.map((name, i) => {
+    const where = `${field}[${i}] of issuer ${q}`;
+    const checked = claimName(name, where);
+    const bytes = Buffer.byteLength(checked, 'utf8');
+    if (bytes > PERSISTED_LIMITS.claimNameBytes) {
+      throw new Error(
+        `MCPack: ${where} is ${bytes} bytes long; claim names are at most ${PERSISTED_LIMITS.claimNameBytes} bytes ` +
+          '(UTF-8, PERSISTED_LIMITS.claimNameBytes).',
+      );
+    }
+    return checked;
+  });
+  const unique = [...new Set(names)];
+  if (unique.length > PERSISTED_LIMITS.principalClaims) {
+    throw new Error(
+      `MCPack: ${field} of issuer ${q} names ${unique.length} claims; a principal holds at most ` +
+        `${PERSISTED_LIMITS.principalClaims} (PERSISTED_LIMITS.principalClaims), so every token carrying them would be refused.`,
+    );
+  }
+  return Object.freeze(unique);
 }
 
 /**

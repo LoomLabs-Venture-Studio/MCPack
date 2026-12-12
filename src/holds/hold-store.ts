@@ -18,7 +18,7 @@
  * until `deadLetterUntil` (the tool's `deadLetter.retentionDays`, default 7
  * days from when its latest execution became uncertain). Then the sweep
  * deletes the request and any error result kept for the operator, writes a
- * `dead_letter` evidence record (`dead_letter.expired`), and leaves the hold
+ * `dead_letter` evidence record (`dead_letter.retention_ended`), and leaves the hold
  * `uncertain` as a tombstone that can still be settled, until the later of 24
  * hours after that and its plan's expiry plus the margin. No event: the
  * hold's status doesn't change. The operation records of a hold's executions
@@ -58,13 +58,14 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
+import { admitPrincipal } from '../identity/limits.js';
 import { ephemeralKeyRing, retiredRing } from '../keys/provider.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
-import { buildCallerEvidence, buildHoldEvent, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, evidenceKey, toolRefOf, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
@@ -147,8 +148,8 @@ export function matchesContentHash(ring: LoadedKeyRing, tool: string, canonicalA
 }
 
 /** The dedupe index key: principal, plan and content hash (ADR-003 §5.1). */
-export function dedupeKeyOf(ring: LoadedKeyRing, budgetKey: string, planId: string | null, contentHash: string): string {
-  return `hold-dedupe/${keyedDigest(ring, DEDUPE_LABEL, utf8(JSON.stringify([budgetKey, planId, contentHash])))}`;
+export function dedupeKeyOf(ring: LoadedKeyRing, quotaKey: string, planId: string | null, contentHash: string): string {
+  return `hold-dedupe/${keyedDigest(ring, DEDUPE_LABEL, utf8(JSON.stringify([quotaKey, planId, contentHash])))}`;
 }
 
 /**
@@ -231,15 +232,16 @@ export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest): KeyedDig
 export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
 
 /**
- * One run of a call hold (ADR-004 `ExecutionRecord`); written by the run on
- * approval (18-11). `opKey` names the execution's own operation record, whose
+ * One run of a call hold as stored (ADR-004 `ExecutionRecord`, which is the
+ * operator's view of it, `src/approvals/dead-letter.ts`); written by the run
+ * on approval (18-11). `opKey` names the execution's own operation record, whose
  * charges a settlement releases or commits and a re-dispatch's cumulative
  * re-check leaves out (FU-11); it is kept on the hold so it outlives the
  * sealed request (the principal it is keyed with).
  *
  * @since v2.0 (Phase 18)
  */
-export interface ExecutionRecord {
+export interface StoredExecution {
   readonly id: string;
   readonly attempt: number;
   readonly startedAt: number;
@@ -287,7 +289,7 @@ export interface CallHoldRecord {
   readonly v: 1;
   readonly kind: 'call';
   readonly status: HoldStatus;
-  /** The keyed digest of the caller's `budgetKey` ({@link principalDigest}); never the raw key (R1-C-4). */
+  /** The keyed digest of the caller's `quotaKey` ({@link principalDigest}); never the raw key (R1-C-4). */
   readonly principalKey: KeyedDigest;
   /** The keyed digest of the caller's `userKey` (`personDigest`); never the raw key (R1-C-4). */
   readonly userKey: KeyedDigest;
@@ -308,7 +310,7 @@ export interface CallHoldRecord {
   readonly facts: Facts;
   /** The digest of the hold's statement, persisted at creation (QA LOW-7; ADR-004 `Hold.statementDigest`). */
   readonly statementDigest: Digest;
-  readonly executions: readonly ExecutionRecord[];
+  readonly executions: readonly StoredExecution[];
   /** The decision recorded on the hold, once there is one (rule AR rule 6). */
   readonly decided?: RecordedDecision;
   /** While the hold is a dead letter: when its sealed request is deleted if no operator settles it (ADR-003 §5.10). */
@@ -361,6 +363,45 @@ export interface StoredRequest {
   readonly requestDigest: Digest;
   readonly requesterSalt: string;
   readonly requesterDigest: Digest;
+}
+
+/**
+ * A sealed request's principal, its quota key under the current name
+ * (contracts draft §8.1, B-20-1). A request sealed before 20-14a names the
+ * key `budgetKey`: a stored principal with a string `budgetKey` and no
+ * `quotaKey` is read with `quotaKey` set to that value, and without
+ * `budgetKey`. The value is the same, so no digest, pseudonym, MAC or state
+ * key changes. Writers write `quotaKey` only. Anything else comes back as it
+ * is. Every reader of a sealed principal goes through it:
+ * {@link readStoredPrincipal} (`openStoredRequest`, and the plan hold's
+ * `openPlanRequest`) and the principal-key switch's `callerOf`. Nothing else
+ * reads the old name: a custom resolver's principal with `budgetKey` fails
+ * draft §7's check like any malformed principal.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function storedPrincipalFields(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.hasOwn(value, 'quotaKey')) return value;
+  // The read fallback: sealed before the rename, the same key under its old name.
+  const { budgetKey, ...rest } = value as Record<string, unknown>;
+  return typeof budgetKey === 'string' ? { ...rest, quotaKey: budgetKey } : value;
+}
+
+/**
+ * A principal read back from a sealed request: a call hold's
+ * {@link StoredRequest} or a plan hold's `PlanHoldRequest` (contracts draft
+ * §8.1). Read as {@link storedPrincipalFields} says, then, since it comes
+ * from storage and not from the principals MCPack made or admitted, put
+ * through draft §7's check again (`admitPrincipal`: copy, check,
+ * deep-freeze). The checked copy, or undefined when it fails: a principal
+ * sealed before 20-07 can be over the identity limits, and its reader then
+ * treats the request as unreadable, which fails closed. No operator line:
+ * the hold's own refusal (`hold.request_unreadable`) records it.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function readStoredPrincipal(value: unknown): Principal | undefined {
+  return admitPrincipal(Object.freeze(storedPrincipalFields(value)));
 }
 
 /** A stored result: sealed, with whether it was cut to `heldResultBytes` and its full length. */
@@ -573,6 +614,12 @@ export interface SweepOptions {
    * start).
    */
   readonly fence?: () => Readonly<Record<string, number>> | null;
+  /**
+   * Told when a commit is refused on the fence's key (carry 27, D-20-18;
+   * `DutyHandle.fenceRefused`): the duty re-reads its epoch record at once,
+   * so the next sweep carries a renewed fence, or the duty is given up.
+   */
+  readonly fenceRefused?: (fence: Readonly<Record<string, number>>) => void;
 }
 
 /**
@@ -589,22 +636,31 @@ export interface SweepOptions {
  * request; a late result of an earlier one settles that execution alone
  * (red team RT-21).
  *
- * **Marked uncertain once** (19-FIX-duties I-2). Only a late result (a
- * tool error after the timeout) marks an execution that is `uncertain`
- * already. When the sweep marked it `copy_died` before the run's own timeout
- * settled (that commit delayed past the deadline), or two sweeping copies
- * met it, the second settlement writes nothing: no second record or event.
- * Its operation record then stays as the run left it, as a copy that died
- * leaves it; the dead letter's operator settles both.
+ * **At most one `hold.uncertain` event per execution** (contracts draft
+ * §4.3, [PUBLIC, STABLE]; 19-FIX-duties I-2). An execution is marked
+ * `uncertain` once. After that (the sweep's `copy_died`, or the run's own
+ * timeout), a tool error, late or not, is §4.3 (a): `errorClass` becomes
+ * `tool_error`, the result is stored only for the hold's latest execution
+ * whose dead letter hasn't expired (no `tombstoneUntil`), and one `uncertain`
+ * record `<id>.late.uncertain` carries `hold.after_uncertain`; the hold's
+ * status, its `deadLetterUntil` and the operation stay, and no event is
+ * raised. Any other `uncertain` outcome (a handler timeout, a lost reply, a
+ * second `copy_died`) writes nothing. A success, or a `sideEffects: 'none'`
+ * tool's `failed`, settles the dead letter as before.
  *
- * **A late result after an operator settled the execution** (ADR-003 §5.4;
- * 18-12). After `settled_done`, or a late error after `settled_not_done`, it
- * goes to evidence only: a `completed` record marked late, the hold
- * unchanged. A late success after `settled_not_done` contradicts the
- * settlement: the execution becomes `completed`, and the hold too with its
- * result stored if the execution is the latest; the evidence carries
+ * **A result after an operator settled the execution** (§4.3 (b); ADR-003
+ * §5.4; 18-12), late or not, under the decision ID `<id>.late`: evidence
+ * only, a `completed` record with `hold.after_settled_done` or
+ * `hold.after_settled_not_done`, the hold unchanged. A success after
+ * `settled_not_done` contradicts the settlement: the execution becomes
+ * `completed`, and for the hold's latest execution the hold too, its result
+ * stored and its final times taken again; the evidence carries
  * `settlement.contradicted`, and the operation is charged again in the
- * windows it was first charged to (the runner's settlement).
+ * windows it was first charged to (the runner's settlement). A non-answer
+ * ({@link ExecutionSettlement.noAnswer}) writes nothing.
+ *
+ * A record under `<id>.late` whose evidence key is already written makes the
+ * settlement a no-op.
  *
  * @since v2.0 (Phase 18)
  */
@@ -617,6 +673,12 @@ export interface ExecutionSettlement {
   readonly decisionId: string;
   /** A result after the execution was marked uncertain. */
   readonly late: boolean;
+  /**
+   * The tool never answered (a handler timeout or a lost reply): any
+   * `result` is MCPack's own text (a `sideEffects: 'none'` tool's failure).
+   * After an operator's settlement such a settlement writes nothing (§4.3 (b)).
+   */
+  readonly noAnswer?: boolean;
   readonly now: number;
   /** Dead-letter retention for an uncertain outcome (default: the store's `deadLetterMs` for the tool, else 7 days). */
   readonly deadLetterMs?: number;
@@ -827,30 +889,53 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     const execution = record.executions[at];
     if (execution === undefined) return undefined;
     const latest = at === record.executions.length - 1;
-    const evidenceId = input.late ? `${input.decisionId}.late` : input.decisionId;
     const errorRule = input.errorClass === undefined ? [] : [`hold.${input.errorClass}`];
     const earlier = latest ? [] : ['hold.earlier_execution'];
+    const settledFirst = execution.outcome === 'settled_done' || execution.outcome === 'settled_not_done';
+    const afterUncertain = execution.outcome === 'uncertain' && outcome === 'uncertain';
+    // §4.3: a result after an operator's settlement, or after uncertain, is recorded under `<id>.late` whether or
+    // not it came after the run's own timeout, so never under the first record's `<id>.<phase>`.
+    const evidenceId = input.late || settledFirst || afterUncertain ? `${input.decisionId}.late` : input.decisionId;
+    /**
+     * A record under `<id>.late` already written (the hold was just read fresh): this settlement is a no-op, not an
+     * error. Each execution gets one tool answer, so this is a retry after a conflict on the record's key.
+     */
+    const written = async (evidence: CallerEvidenceRecord): Promise<boolean> => (await store.get(evidenceKey(evidence))) !== undefined;
     let contradicted = false;
-    if (execution.outcome === 'settled_done' || execution.outcome === 'settled_not_done') {
-      // An operator settled it first (18-12): only a late result can arrive now.
-      if (!input.late) return undefined;
+    if (settledFirst) {
+      // §4.3 (b): an operator settled it first (18-12). The same whether it came late or not; only a
+      // non-answer (a handler timeout or a lost reply) writes nothing.
+      if (input.noAnswer === true || input.result === undefined) return undefined;
       contradicted = execution.outcome === 'settled_not_done' && outcome === 'completed';
       if (!contradicted) {
-        // Evidence only: a completed record marked late; the execution and the hold stay as settled.
-        return {
-          expect: { [key]: version },
-          put: {},
-          evidence: [evidenceFor(holdId, record, 'completed', evidenceId, now, `hold.${outcome}`, [...errorRule, `hold.after_${execution.outcome}`, ...earlier])],
-          events: [],
-        };
+        // Evidence only: one completed record; the execution, the hold and the operation stay as settled.
+        const evidence = evidenceFor(holdId, record, 'completed', evidenceId, now, `hold.${outcome}`, [...errorRule, `hold.after_${execution.outcome}`, ...earlier]);
+        if (await written(evidence)) return undefined;
+        return { expect: { [key]: version }, put: {}, evidence: [evidence], events: [] };
       }
+      // A success after "not done" contradicts it: the full settlement below (RD-13).
     } else if (execution.outcome !== 'running' && execution.outcome !== 'uncertain') {
       return undefined;
-    } else if (execution.outcome === 'uncertain' && outcome === 'uncertain' && !input.late) {
-      // Marked uncertain once (I-2): the run's own timeout after the sweep's copy_died, or a second sweeping copy.
-      return undefined;
+    } else if (afterUncertain) {
+      // At most one hold.uncertain event per execution (§4.3; I-2). A handler timeout, a lost reply or a second
+      // sweeping copy adds nothing.
+      if (input.errorClass !== 'tool_error') return undefined;
+      // §4.3 (a), late or not: the tool's error is kept on the execution, and the result stored only for the
+      // latest execution whose dead letter hasn't expired (the sweep deleted the request and result then). The
+      // hold's status, its deadLetterUntil and the operation stay; no event; one uncertain record.
+      const evidence = evidenceFor(holdId, record, 'uncertain', evidenceId, now, 'hold.uncertain', [...errorRule, 'hold.after_uncertain', ...earlier]);
+      if (await written(evidence)) return undefined;
+      let next: CallHoldRecord = { ...record, executions: record.executions.map((e, i) => (i === at ? { ...e, errorClass: 'tool_error' } : e)) };
+      const put: Record<string, unknown> = {};
+      if (latest && record.tombstoneUntil === undefined && input.result !== undefined) {
+        const sealed = await sealResult(holdId, record, input.result);
+        next = { ...next, resultSeals: sealed.resultSeals };
+        put[resultKeyOf(key)] = sealed.stored;
+      }
+      put[key] = next;
+      return { expect: { [key]: version }, put, evidence: [evidence], events: [] };
     }
-    const settled: ExecutionRecord = {
+    const settled: StoredExecution = {
       ...execution,
       outcome,
       ...(input.errorClass === undefined ? {} : { errorClass: input.errorClass }),
@@ -869,6 +954,9 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
         next = { ...next, status: outcome, ...finalTimes(record, now, retention, margin) };
         put[requestKeyOf(key)] = null;
       }
+      // The result write is the latest execution's alone, so an earlier one's never overwrites it (§4.3). A
+      // contradicted success (§4.3 (b)) finalises the hold again just above, so its result gets a fresh resultUntil
+      // and the sweep deletes it on time; once the hold is past its tombstone there is no hold to write to.
       if (input.result !== undefined) {
         const sealed = await sealResult(holdId, record, input.result);
         next = { ...next, resultSeals: sealed.resultSeals };
@@ -1044,7 +1132,10 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           return false;
         }
         const done = await store.commit({ ...batch, expect: { ...fence, ...batch.expect } });
-        if (!done.ok && Object.keys(fence).some((key) => done.conflict === `version:${key}`)) lost = true;
+        if (!done.ok && Object.keys(fence).some((key) => done.conflict === `version:${key}`)) {
+          lost = true;
+          sweepOpts.fenceRefused?.(fence);
+        }
         return done.ok;
       };
       /** Each item in turn, until the duty is lost; a failure (an unreadable sealed ID, a store error) skips the item and is counted. */
@@ -1109,7 +1200,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           const ok = await commit(
             withRecords(
               { expect: { [key]: version }, put: { [key]: next, [requestKeyOf(key)]: null, [resultKeyOf(key)]: null } },
-              { evidence: [evidenceFor(holdId, record, 'dead_letter', `swp_${randomBytes(16).toString('base64url')}`, now, 'dead_letter.expired')] },
+              { evidence: [evidenceFor(holdId, record, 'dead_letter', `swp_${randomBytes(16).toString('base64url')}`, now, 'dead_letter.retention_ended')] },
             ),
           );
           if (ok) deadLetters += 1;

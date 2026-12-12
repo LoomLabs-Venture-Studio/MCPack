@@ -1,4 +1,4 @@
-import { INVALID_PARAMS, InMemoryTransport, isCallToolResult } from '@modelcontextprotocol/server';
+import { INVALID_PARAMS, InMemoryTransport, isCallToolResult, ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
 import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
@@ -243,6 +243,35 @@ export function toolFailure(name: string, error: unknown): CallToolResult {
   return { content: [{ type: 'text', text: `Tool "${name}" failed: ${message}` }], isError: true };
 }
 
+/** The failures a backend made from the gate's own abort: no answer from the tool. */
+const NO_ANSWER = new WeakSet<CallToolResult>();
+
+/**
+ * True for a failure a backend made itself, which is never the tool's answer:
+ * - wrap and proxy mode (20-FIX-2): the SDK client cancelled the request
+ *   (`notifications/cancelled`) at the gate's abort and rejected at once,
+ *   and it ignores whatever the upstream sends after that;
+ * - wrap and proxy mode (20-FIX-3): the connection to the tool was lost
+ *   mid-call, or wasn't there, or a send failed: no answer came;
+ * - build mode: the handler threw the gate's abort reason itself (as
+ *   `ctx.signal.throwIfAborted()` or a `fetch` given the signal does), so it
+ *   passed MCPack's abort on and gave no answer of its own. Any other error
+ *   it throws is its answer.
+ *
+ * After a handler timeout such a result settles nothing: the call stays
+ * uncertain (ADR-003 §5.4; contracts draft §4.3, "a handler timeout or a
+ * lost reply after `uncertain` stays dropped"). On time it is a failure
+ * without an answer: a run's lost reply, a direct call's
+ * `quota.uncertain_error` (or `quota.failed_error` for a tool without side
+ * effects). The mark is kept off the result itself, so nothing of it reaches
+ * the wire.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function isNoAnswer(result: CallToolResult): boolean {
+  return NO_ANSWER.has(result);
+}
+
 /**
  * The fixed reason for a result that is not a valid tool result (QA O1). It
  * names no value from the result.
@@ -268,16 +297,42 @@ function checkedResult(name: string, result: unknown): CallToolResult {
 }
 
 /**
- * True for the SDK's rejection of an invalid tools/call result: a protocol
- * error with code `-32602` whose message starts `Invalid tools/call result`.
- * Other `-32602` errors (an unknown tool, invalid arguments) are the wrapped
- * server's own and keep their message. Read without trusting the value.
+ * True for the SDK's rejection of an invalid tools/call result, in either of
+ * its two forms:
+ * - the server SDK's: a protocol error with code `-32602` whose message
+ *   starts `Invalid tools/call result` (the wrapped server's own SDK refused
+ *   to send it). Other `-32602` errors (an unknown tool, invalid arguments)
+ *   are the wrapped server's own and keep their message;
+ * - the client SDK's: an `SdkError` with code `INVALID_RESULT`, for a result
+ *   that reached MCPack's client invalid (a proxy upstream's, 20-RV-5). Its
+ *   message is the validator's output, which can quote the result.
+ *
+ * Either is the upstream's answer, given the fixed reason. Read without
+ * trusting the value.
  */
 function isInvalidResultRejection(error: unknown): boolean {
   try {
     if (typeof error !== 'object' || error === null) return false;
+    if (SdkError.isInstance(error)) return error.code === SdkErrorCode.InvalidResult;
     const { code, message } = error as { code?: unknown; message?: unknown };
     return code === INVALID_PARAMS && typeof message === 'string' && message.startsWith('Invalid tools/call result');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True for a rejection that carries the upstream's own answer (20-FIX-3): a
+ * JSON-RPC error response it sent (the SDK's `ProtocolError`), or a result
+ * it sent that the client found invalid (`SdkError` `INVALID_RESULT`). The
+ * SDK brands its errors with a registered symbol, so `isInstance` knows the
+ * client package's copies too. Any other rejection the client made itself:
+ * the connection closed or wasn't there, a send failed, its own timeout.
+ * Read without trusting the value.
+ */
+function isUpstreamAnswer(error: unknown): boolean {
+  try {
+    return ProtocolError.isInstance(error) || (SdkError.isInstance(error) && error.code === SdkErrorCode.InvalidResult);
   } catch {
     return false;
   }
@@ -298,9 +353,10 @@ function isInvalidResultRejection(error: unknown): boolean {
  * A handler is called with `this` undefined, the arguments copy and the
  * gate's frozen context. Its return value goes through `normalizeResult`,
  * and anything that is then not a valid tool result becomes the fixed
- * invalid-result failure (QA O1); a throw becomes `toolFailure`. A string,
- * `null` or `undefined` becomes a single text block, valid by construction,
- * so only other values are checked against the schema.
+ * invalid-result failure (QA O1); a throw becomes `toolFailure`, marked as
+ * no answer ({@link isNoAnswer}) when the handler threw the gate's own abort
+ * reason. A string, `null` or `undefined` becomes a single text block, valid
+ * by construction, so only other values are checked against the schema.
  *
  * @since v2.0 (Phase 17)
  */
@@ -335,7 +391,11 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
         // a valid tool result by construction, so the schema check is skipped.
         return typeof value === 'string' || value === null || value === undefined ? result : checkedResult(name, result);
       } catch (error: unknown) {
-        return toolFailure(name, error);
+        const failure = toolFailure(name, error);
+        // The handler threw the gate's own abort reason, that very value: it passed MCPack's abort on and gave no
+        // answer of its own (20-FIX-2). Any other error is its answer.
+        if (ctx.signal.aborted && error === ctx.signal.reason) NO_ANSWER.add(failure);
+        return failure;
       }
     },
   };
@@ -486,7 +546,10 @@ export async function loadClientClass(importClient: (() => Promise<unknown>) | u
  *    A valid result is returned unchanged (`isError` and `structuredContent`
  *    included). An invalid one, whether the server's SDK refused it or the
  *    client returned it, becomes the fixed invalid-result failure (QA O1);
- *    any other rejection becomes `Tool "<name>" failed: <message>`.
+ *    any other rejection becomes `Tool "<name>" failed: <message>`. That
+ *    failure is marked as no answer ({@link isNoAnswer}) unless the rejection
+ *    carries the upstream's own answer, a JSON-RPC error or a result it sent
+ *    that isn't valid, and the gate's signal hadn't aborted.
  *
  * Any failure during setup closes `inner` (and so its transport). The
  * backend's `close` closes `inner`.
@@ -541,7 +604,13 @@ export async function connectClientBackend(
             { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
           );
         } catch (error: unknown) {
-          return isInvalidResultRejection(error) ? invalidResult(name) : toolFailure(name, error);
+          if (isInvalidResultRejection(error)) return invalidResult(name);
+          const failure = toolFailure(name, error);
+          // A failure the client made itself is no answer from the tool: the gate aborted the call (its handler timeout,
+          // or the caller's cancellation; 20-FIX-2), or the connection was lost, wasn't there or failed to send
+          // (20-FIX-3). The upstream's own error answer is its answer.
+          if (ctx.signal.aborted || !isUpstreamAnswer(error)) NO_ANSWER.add(failure);
+          return failure;
         }
         return checkedResult(name, result);
       },

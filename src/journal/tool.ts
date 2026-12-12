@@ -47,6 +47,20 @@
  * record. Copies number themselves from 1.
  * - `manifest hash <file>` and `manifest check <file> [--json]`
  *   (`src/manifest/cli.ts`).
+ * - `manifest pins` (20-12a; 20-CONTRACTS-DRAFT §5.2; `src/manifest/pins.ts`):
+ *   the manifest's `tools` array, from a stdio command started as proxy mode
+ *   starts an upstream (`--upstream <id> [--env NAME]... [--timeout-ms N]
+ *   [--json] -- <command> [args...]`), or from a JSON array of tools
+ *   (`--tools <file> --upstream <local|wrap|id> [--json]`). It is the only
+ *   command with no operand, the only one where an option (`--env`) may
+ *   repeat, and the only one where `--` ends the options: everything after it
+ *   is the command and its arguments. Every other command's parsing is as it
+ *   was.
+ * - `keys init <file> [--json]` (20-12b; 20-CONTRACTS-DRAFT §5.3;
+ *   `src/keys/init.ts`): a new deployment key file with the five purposes,
+ *   key IDs `r1`, `s1`, `c1`, `w1` and `p1`, mode 0600. It prints the key IDs,
+ *   never a key; never overwrites (exit 1, as on Windows); a missing
+ *   directory is exit 4.
  *
  * **Every copy stopped.** `restore`, `accept-truncation` and `clock-reset` check the journal
  * directory as the gate does (this user's, mode 0700), take the presence lock
@@ -75,6 +89,10 @@ import { escapeForDisplay } from '../display.js';
 import { CheckpointMatcher, CheckpointsFileReader, divergenceDescription, type Divergence, type DivergenceKind } from '../evidence/checkpoint.js';
 import type { Checkpoint } from '../evidence/sink.js';
 import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/cli.js';
+import { isManifestUpstream } from '../manifest/manifest.js';
+import { isEnvName, pinsFromFile, pinsFromUpstream, PINS_DEFAULT_TIMEOUT_MS, PINS_MAX_TIMEOUT_MS, type PinsOutcome } from '../manifest/pins.js';
+import { initKeyFile } from '../keys/init.js';
+import { KEY_PURPOSES } from '../keys/provider.js';
 import { buildGateEvidence } from '../state/records.js';
 import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from './chain.js';
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
@@ -104,8 +122,9 @@ export const MCPACK_EXIT = Object.freeze({ ok: 0, refused: 1, usage: 2, invalid:
  */
 export const MCPACK_USAGE = `Usage: mcpack <command> [options]
 
-Offline tools for an MCPack deployment's journal and manifest (see
-docs/journal.md and docs/manifest.md). <dir> is the deployment's journal.dir.
+Offline tools for an MCPack deployment's journal, manifest and key file
+(see docs/journal.md and docs/manifest.md). <dir> is the deployment's
+journal.dir.
 
 Commands:
   journal verify <dir> [--json] [--checkpoints <file>]
@@ -135,20 +154,45 @@ Commands:
   manifest check <file> [--json]
       As hash, plus the rulebook's checks that need no tool schemas; prints
       the hash, the deployment ID and generation, and the counts.
+  manifest pins --upstream <id> [--env NAME]... [--timeout-ms N] [--json] -- <command> [args...]
+      Start <command> as proxy mode starts an upstream (PATH plus each --env
+      variable), list its tools over every page of tools/list, print the
+      manifest's tools array for them, pinned under <id>, and stop the
+      command. Everything after -- is the command and its arguments.
+  manifest pins --tools <file> --upstream <local|wrap|id> [--json]
+      Print the tools array for a JSON array of tools as tools/list lists
+      them ({ name, description?, inputSchema? }): build mode's tools under
+      local, a wrapped server's under wrap.
+  keys init <file> [--json]
+      Write a new key file for fileKeyProvider: the five purposes, key IDs
+      r1, s1, c1, w1 and p1, 32 random bytes each, mode 600. Prints the key
+      IDs, never a key. Never overwrites a file; <file>'s directory must
+      exist. POSIX only.
 
 Options:
-  --json        verify, manifest check: print JSON
+  --json        verify, manifest check, manifest pins, keys init: print JSON
   --checkpoints <file>
                 verify: the checkpoints.jsonl to compare the journal with
   --yes         restore, accept-truncation, clock-reset: don't ask for
                 confirmation
+  --upstream <id>
+                pins: the upstream the tools are pinned under
+  --env NAME    pins: a variable the command gets from this environment,
+                besides PATH; repeat it for each
+  --timeout-ms N
+                pins: how long to wait for each answer of the command, in
+                ms (default ${PINS_DEFAULT_TIMEOUT_MS}; 1 to ${PINS_MAX_TIMEOUT_MS})
+  --tools <file>
+                pins: the JSON array of tools to pin, instead of a command
   -h, --help    Print this help
   --version     Print the version
 
 Exit status: 0 done or clean; 1 refused (a copy is running, the digest
-doesn't match, nothing to reset, or no confirmation); 2 usage error; 3 damage, mismatch
-(a checkpoint the journal diverges from) or invalid input; 4 I/O or
-permission error.
+doesn't match, nothing to reset, no confirmation, the key file exists, or
+keys init on Windows); 2 usage error; 3 damage, mismatch (a checkpoint the
+journal diverges from) or invalid input (a tool that can't be pinned); 4 I/O
+or permission error (also: the command couldn't start or didn't answer, or
+the key file's directory is missing).
 `;
 
 /**
@@ -166,6 +210,8 @@ export interface McpackCliIo {
   readonly fileOps?: FileOps;
   /** @internal Unix ms, for file names and the gap record's time. Default `Date.now`. */
   readonly now?: () => number;
+  /** @internal The platform, for keys init's POSIX check. Default `process.platform`. */
+  readonly platform?: NodeJS.Platform;
 }
 
 // ── Output ───────────────────────────────────────────────────────────────────
@@ -190,8 +236,8 @@ export function forTerminal(value: string): string {
  *
  * @internal
  */
-export function asciiJson(value: unknown): string {
-  return JSON.stringify(value, null, 2).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+export function asciiJson(value: unknown, indent = 2): string {
+  return JSON.stringify(value, null, indent).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 /** The package's version, from its package.json (two levels up from `src/journal/` and `dist/journal/`). */
@@ -234,11 +280,24 @@ const OPTIONS = {
   'after-seq': { type: 'string' },
   'discard-digest': { type: 'string' },
   checkpoints: { type: 'string' },
+  upstream: { type: 'string' },
+  env: { type: 'string', multiple: true },
+  'timeout-ms': { type: 'string' },
+  tools: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
 } as const;
 
-type Values = { readonly [K in keyof typeof OPTIONS]?: (typeof OPTIONS)[K]['type'] extends 'string' ? string : boolean };
+type Values = {
+  readonly [K in keyof typeof OPTIONS]?: (typeof OPTIONS)[K] extends { readonly multiple: true }
+    ? readonly string[]
+    : (typeof OPTIONS)[K]['type'] extends 'string'
+      ? string
+      : boolean;
+};
+
+/** The one option that may be given more than once (`manifest pins`; every other command refuses it). */
+const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env']);
 
 /** What every command gets: where to print, the file operations, the clock. */
 interface Ctx {
@@ -252,11 +311,12 @@ interface Ctx {
 }
 
 interface CommandSpec {
-  /** What the one operand is, for the usage error. */
-  readonly operand: string;
+  /** What the one operand is, for the usage error; null for `manifest pins`, which takes none and reads a command after `--`. */
+  readonly operand: string | null;
   readonly options: readonly (keyof typeof OPTIONS)[];
   readonly required: ReadonlyMap<keyof typeof OPTIONS, string>;
-  readonly run: (operand: string, values: Values, ctx: Ctx) => Promise<number>;
+  /** `command`: what follows `--`, for `manifest pins` only (undefined without `--`). */
+  readonly run: (operand: string, values: Values, ctx: Ctx, command: readonly string[] | undefined) => Promise<number>;
 }
 
 const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>([
@@ -288,11 +348,22 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
   ['journal clock-reset', { operand: 'journal directory', options: ['yes'], required: new Map(), run: (dir, v, ctx) => journalClockReset(dir, v.yes === true, ctx) }],
   ['manifest hash', { operand: 'manifest file', options: [], required: new Map(), run: async (file, values, ctx) => manifestOutput(manifestHash(file), values.json === true, ctx) }],
   ['manifest check', { operand: 'manifest file', options: ['json'], required: new Map(), run: async (file, v, ctx) => manifestOutput(manifestCheck(file), v.json === true, ctx) }],
+  [
+    'manifest pins',
+    {
+      operand: null,
+      options: ['upstream', 'env', 'timeout-ms', 'tools', 'json'],
+      required: new Map([['upstream', 'the upstream the tools are pinned under (local, wrap or the proxy upstream\'s ID)']]),
+      run: (_operand, v, ctx, command) => manifestPins(v, command, ctx),
+    },
+  ],
+  ['keys init', { operand: 'key file', options: ['json'], required: new Map(), run: (file, v, ctx) => keysInit(file, v.json === true, ctx) }],
 ]);
 
 const GROUPS: ReadonlyMap<string, string> = new Map([
   ['journal', 'verify, restore, accept-truncation or clock-reset'],
-  ['manifest', 'hash or check'],
+  ['manifest', 'hash, check or pins'],
+  ['keys', 'init'],
 ]);
 
 /**
@@ -348,21 +419,31 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
   for (const token of parsed.tokens) {
     if (token.kind !== 'option') continue;
     const name = token.name as keyof typeof OPTIONS;
-    if (given.has(name)) return usage(`--${name} is given more than once`);
+    if (given.has(name) && !REPEATABLE.has(name)) return usage(`--${name} is given more than once`);
     if (token.value === '') return usage(`--${name} must not be empty`);
     given.add(name);
   }
   const [group, command, ...operands] = parsed.positionals;
-  if (group === undefined) return usage('a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash or check');
+  if (group === undefined) return usage('a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins; keys init');
   const commands = GROUPS.get(group);
-  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal and manifest`);
+  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal, manifest and keys`);
   if (command === undefined) return usage(`${group} needs a command: ${commands}`);
   const name = `${group} ${command}`;
   const spec = COMMANDS.get(name);
-  if (spec === undefined) return usage(`unknown command "${name}"; ${group}'s commands are ${commands}`);
-  if (operands.length !== 1) return usage(`${name} takes one ${spec.operand}`);
-  const operand = operands[0]!;
-  if (operand === '') return usage(`the ${spec.operand} must not be empty`);
+  if (spec === undefined) return usage(`unknown command "${name}"; ${group === 'keys' ? "keys' command is" : `${group}'s commands are`} ${commands}`);
+  let operand = '';
+  let upstreamCommand: readonly string[] | undefined;
+  if (spec.operand === null) {
+    // manifest pins: nothing between the command's name and `--`; after `--`, the upstream's command line.
+    const terminator = parsed.tokens.find((token) => token.kind === 'option-terminator');
+    const before = parsed.tokens.filter((token) => token.kind === 'positional' && (terminator === undefined || token.index < terminator.index));
+    if (before.length !== 2) return usage(`${name} takes no operand: the upstream's command and its arguments go after --`);
+    upstreamCommand = terminator === undefined ? undefined : operands;
+  } else {
+    if (operands.length !== 1) return usage(`${name} takes one ${spec.operand}`);
+    operand = operands[0]!;
+    if (operand === '') return usage(`the ${spec.operand} must not be empty`);
+  }
   for (const option of given) {
     if (!spec.options.includes(option)) return usage(`--${option} does not apply to ${name}`);
   }
@@ -376,7 +457,71 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
   if (digest !== undefined && parseDigest(digest)?.alg !== 'sha384') {
     return usage('--discard-digest must be the digest the refusal printed: sha384: and 96 lowercase hex digits');
   }
-  return spec.run(operand, values, ctx);
+  if (spec.operand === null) {
+    const problem = pinsUsage(values, upstreamCommand);
+    if (problem !== undefined) return usage(problem);
+  }
+  return spec.run(operand, values, ctx, upstreamCommand);
+}
+
+/** `manifest pins`'s own usage rules: one form, then each value's (none is repeated in a message). */
+function pinsUsage(values: Values, command: readonly string[] | undefined): string | undefined {
+  if (values.tools !== undefined) {
+    if (command !== undefined) return '--tools and a command after -- are the two forms of manifest pins; give one of them';
+    for (const option of ['env', 'timeout-ms'] as const) {
+      if (values[option] !== undefined) return `--${option} applies to a command after --, not to --tools`;
+    }
+    if (!isManifestUpstream(values.upstream)) {
+      return '--upstream must be local (build mode), wrap (wrap mode) or a proxy upstream\'s ID: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
+    }
+    return undefined;
+  }
+  if (command === undefined) return 'manifest pins needs the upstream\'s command after --, or --tools <file>';
+  if (command.length === 0) return 'the upstream\'s command must follow --';
+  if (command[0] === '') return 'the upstream\'s command must not be empty';
+  if (!isManifestUpstream(values.upstream)) {
+    return '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
+  }
+  if (!(values.env ?? []).every(isEnvName)) {
+    return '--env takes the name of a variable to copy from this environment ([A-Z_][A-Z0-9_]*), never its value';
+  }
+  const timeout = values['timeout-ms'];
+  if (timeout !== undefined && !(/^[1-9][0-9]*$/.test(timeout) && Number(timeout) <= PINS_MAX_TIMEOUT_MS)) {
+    return `--timeout-ms must be a whole number of milliseconds from 1 to ${PINS_MAX_TIMEOUT_MS}`;
+  }
+  return undefined;
+}
+
+/**
+ * `manifest pins`: the pins, printed. Plain, a JSON array sorted by name with
+ * one entry per line, ready to paste into the manifest's `tools`; `--json`,
+ * `{ "upstream", "tools" }`. Both are ASCII: a name's other characters are
+ * JSON `\u` escapes, exact for the manifest's parser. `invalid` is 3 and `io`
+ * is 4.
+ */
+async function manifestPins(values: Values, command: readonly string[] | undefined, ctx: Ctx): Promise<number> {
+  const upstream = values.upstream!;
+  const outcome: PinsOutcome =
+    command === undefined
+      ? pinsFromFile(values.tools!, upstream)
+      : await pinsFromUpstream({
+          upstream,
+          command: command[0]!,
+          args: command.slice(1),
+          env: [...new Set(values.env ?? [])],
+          timeoutMs: values['timeout-ms'] === undefined ? PINS_DEFAULT_TIMEOUT_MS : Number(values['timeout-ms']),
+        });
+  if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'invalid' ? MCPACK_EXIT.invalid : MCPACK_EXIT.io);
+  if (values.json === true) {
+    ctx.io.stdout.write(`${asciiJson({ upstream: outcome.upstream, tools: outcome.tools })}\n`);
+  } else if (outcome.tools.length === 0) {
+    ctx.out('[]');
+  } else {
+    ctx.out('[');
+    outcome.tools.forEach((entry, i) => ctx.out(`  ${asciiJson(entry, 0)}${i < outcome.tools.length - 1 ? ',' : ''}`));
+    ctx.out(']');
+  }
+  return MCPACK_EXIT.ok;
 }
 
 /** A manifest command's outcome, printed; `invalid` is 3 and `io` is 4. */
@@ -384,6 +529,22 @@ function manifestOutput(outcome: ManifestOutcome, json: boolean, ctx: Ctx): numb
   if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'invalid' ? MCPACK_EXIT.invalid : MCPACK_EXIT.io);
   if (json) ctx.io.stdout.write(`${asciiJson(outcome.json)}\n`);
   else for (const line of outcome.text) ctx.out(line);
+  return MCPACK_EXIT.ok;
+}
+
+/**
+ * `keys init` (§5.3): the file and its key IDs, never a key. Plain, `wrote
+ * <file> (mode 600): request r1, …`; `--json`, `{ "file", "keyIds" }`.
+ * Refused (the file exists, or Windows) is 1 and `io` is 4.
+ */
+async function keysInit(file: string, json: boolean, ctx: Ctx): Promise<number> {
+  const outcome = await initKeyFile(file, ctx.io.platform === undefined ? {} : { platform: ctx.io.platform });
+  if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'refused' ? MCPACK_EXIT.refused : MCPACK_EXIT.io);
+  if (json) {
+    ctx.io.stdout.write(`${asciiJson({ file: outcome.file, keyIds: outcome.keyIds })}\n`);
+  } else {
+    ctx.out(`wrote ${outcome.file} (mode 600): ${KEY_PURPOSES.map((purpose) => `${purpose} ${outcome.keyIds[purpose]}`).join(', ')}`);
+  }
   return MCPACK_EXIT.ok;
 }
 

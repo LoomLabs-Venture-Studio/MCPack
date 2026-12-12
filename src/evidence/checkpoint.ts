@@ -36,8 +36,11 @@
  * journal: `config.evidence.enableCheckpointsAtSeq` set to the journal's last
  * seq, which the refusal prints. It then writes the state record
  * `mcpack/checkpoints-enabled` ({@link CHECKPOINTS_ENABLED_KEY}) and anchors
- * the journal's checkpoint records. Bound to the journal's last seq, a value
- * left in the configuration confirms nothing later.
+ * the journal's checkpoint records. A copy that verified it but skipped the
+ * extend, because another copy held the drain duty, writes the record once
+ * it takes that duty over ({@link writeCheckpointConfirmation}, 20-04).
+ * Bound to the journal's last seq, a value left in the configuration
+ * confirms nothing later.
  *
  * **While serving**, the drain anchors acknowledged evidence
  * ({@link createCheckpointer}): after the sink acknowledged a batch, at most
@@ -53,12 +56,14 @@
  * @since v2.0 (Phase 19)
  */
 import { createHash } from 'node:crypto';
+import { canonicalise } from '../canonical.js';
 import type { Digest } from '../crypto/digest.js';
+import { refusedOnFence } from '../journal/duties.js';
 import type { FileOps } from '../journal/fileops.js';
-import { canonicalJson, isHashSetting, parseDigest, type JournalRecord } from '../journal/format.js';
+import { isHashSetting, parseDigest, type JournalRecord } from '../journal/format.js';
 import { inspectJournal } from '../journal/recover.js';
 import { describeValue } from '../roles.js';
-import type { EvidenceRecord, HashSetting } from '../state/store.js';
+import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, HashSetting, Versioned } from '../state/store.js';
 import type { Checkpoint, CheckpointStore } from './sink.js';
 
 // ─── Constants ──────────────────────────────────────────────────────────────────
@@ -75,6 +80,24 @@ export const CHECKPOINT_READ_TIMEOUT_MS = 10_000;
  */
 export const CHECKPOINTS_ENABLED_KEY = 'mcpack/checkpoints-enabled';
 
+/**
+ * The deployment's last known anchor **[INTERNAL]** (20-04; carry 21):
+ * `{ v: 0, seq }`, the highest seq of a checkpoint the store is known to
+ * hold. Whichever copy learns of a higher one records it
+ * ({@link recordAnchor}): startup, the drain's checkpoints, the compaction
+ * duty when it reads the store. A compaction made while the store is away
+ * carries it, so the `alarm_gap` its kept file may need at the raw-data
+ * deadline names the stretch after it, not one from seq 1 (which a restart
+ * refuses). The one-time confirmation clears it: the store it named was
+ * replaced by an empty one.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const ANCHOR_KEY = 'mcpack/anchor';
+
+/** How many times {@link recordAnchor} tries after a conflict. */
+const ANCHOR_RECORD_TRIES = 3;
+
 /** How many conflicts startup's extend step accepts before it refuses. @since v2.0 (Phase 19) */
 export const MAX_STARTUP_CONFLICTS = 3;
 
@@ -84,6 +107,89 @@ const DEPLOYMENT_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const CHECKPOINT_KEYS: readonly string[] = Object.freeze(
   ['v', 'deployment', 'seq', 'head', 'evidenceSeq', 'evidenceHead', 'policyHash', 'setting', 'ts', 'prev'].sort(),
 );
+
+// ─── The last known anchor (20-04) ──────────────────────────────────────────────
+
+/** The seq an {@link ANCHOR_KEY} record names, or null for anything else. @since v2.0 (Phase 20) */
+export function readAnchorRecord(value: unknown): number | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const { v, seq } = value as Record<string, unknown>;
+  return v === 0 && typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+}
+
+/** What {@link recordAnchor} needs of the journal: a store's `get` and `commit`. @since v2.0 (Phase 20) */
+export interface AnchorJournal {
+  get(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<unknown> | undefined>;
+  commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
+}
+
+/**
+ * Records `seq` as the deployment's last known anchor ({@link ANCHOR_KEY}),
+ * unless the record already names it or a later one: a compare-and-set,
+ * tried again (reading afresh) after a conflict, `durable: false` (it rides
+ * the next flush; a crash before it lands leaves an older anchor, and a
+ * restart after a long outage is then refused, as before 20-04). Never
+ * throws: a journal that refuses or fails leaves the record as it was.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export async function recordAnchor(journal: AnchorJournal, seq: number): Promise<void> {
+  for (let attempt = 0; attempt < ANCHOR_RECORD_TRIES; attempt += 1) {
+    try {
+      const found = await journal.get(ANCHOR_KEY, attempt === 0 ? undefined : { fresh: true });
+      if ((readAnchorRecord(found?.value) ?? -1) >= seq) return;
+      const written = await journal.commit({ expect: { [ANCHOR_KEY]: found?.version ?? 0 }, put: { [ANCHOR_KEY]: { v: 0, seq } } }, { durable: false });
+      if (written.ok) return;
+    } catch {
+      return;
+    }
+  }
+}
+
+/**
+ * The one-time confirmation's batch: its {@link CHECKPOINTS_ENABLED_KEY}
+ * record, and the last known anchor cleared (it named the store this empty
+ * one replaced; 20-04).
+ */
+function confirmationPut(enable: { readonly seq: number; readonly evidenceSeq: number }, ts: number): Record<string, unknown> {
+  return { [CHECKPOINTS_ENABLED_KEY]: { v: 0, ...enable, ts }, [ANCHOR_KEY]: null };
+}
+
+/**
+ * 20-04 (carry 11): writes the one-time confirmation's record for a copy
+ * that verified it at startup but skipped the extend (another copy held the
+ * drain duty), once this copy holds that duty: exactly once across copies.
+ * The record is read afresh, and nothing is written when it already names
+ * `enable.seq`; otherwise a compare-and-set, with `fence` (the drain duty's),
+ * read again after a conflict on the record, at most three times. A commit
+ * refused on the fence's key is reported to `fenceRefused` (carry 27: the
+ * duty re-reads its epoch record at once) and not tried again with that
+ * fence. Resolves true once the record names `enable.seq`, false when it
+ * couldn't be written (this copy tries again before its drain's next send,
+ * and whenever it takes the duty).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export async function writeCheckpointConfirmation(
+  journal: AnchorJournal,
+  enable: { readonly seq: number; readonly evidenceSeq: number },
+  ts: number,
+  fence: Readonly<Record<string, number>>,
+  fenceRefused?: (fence: Readonly<Record<string, number>>) => void,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < ANCHOR_RECORD_TRIES; attempt += 1) {
+    const found = await journal.get(CHECKPOINTS_ENABLED_KEY, { fresh: true });
+    const value = found?.value;
+    if (typeof value === 'object' && value !== null && (value as { seq?: unknown }).seq === enable.seq) return true;
+    const written = await journal.commit({ expect: { ...fence, [CHECKPOINTS_ENABLED_KEY]: found?.version ?? 0 }, put: confirmationPut(enable, ts) });
+    if (written.ok) return true;
+    if (refusedOnFence(fence, written)) {
+      fenceRefused?.(fence);
+      return false;
+    }
+  }
+  return false;
+}
 
 // ─── The checkpoint chain ───────────────────────────────────────────────────────
 
@@ -96,7 +202,7 @@ const CHECKPOINT_KEYS: readonly string[] = Object.freeze(
  */
 export function checkpointDigest(cp: Checkpoint): Digest {
   const alg = cp.setting.alg;
-  return `${alg}:${createHash(alg).update(canonicalJson(cp), 'utf8').digest('hex')}`;
+  return `${alg}:${createHash(alg).update(canonicalise(cp, { undefinedMembers: 'omit' }), 'utf8').digest('hex')}`;
 }
 
 /**
@@ -111,7 +217,7 @@ export function checkpointDigest(cp: Checkpoint): Digest {
  */
 export function appendVerdict(top: Checkpoint | null, cp: Checkpoint): 'append' | 'equal' | 'conflict' {
   if (top === null) return cp.prev === null ? 'append' : 'conflict';
-  if (canonicalJson(top) === canonicalJson(cp)) return 'equal';
+  if (canonicalise(top, { undefinedMembers: 'omit' }) === canonicalise(cp, { undefinedMembers: 'omit' })) return 'equal';
   return cp.prev === checkpointDigest(top) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq ? 'append' : 'conflict';
 }
 
@@ -124,16 +230,20 @@ const isSeq = (value: unknown): value is number => typeof value === 'number' && 
  * (the policy hash in SHA-384, §7), a `HashSetting`, a whole `ts`, and `prev`
  * a digest or null.
  *
+ * Every answer is a fixed text: none quotes a key or value of `value`
+ * (B-20-7), so a store may pass it on in its refusal.
+ *
  * @since v2.0 (Phase 19)
  */
 export function checkpointProblem(value: unknown): string | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return `it is ${describeValue(value)}, not an object`;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'it is not an object';
   const cp = value as Record<string, unknown>;
   const keys = Object.keys(cp).sort();
-  if (keys.join(',') !== CHECKPOINT_KEYS.join(',')) {
-    return `its fields are ${keys.map((k) => JSON.stringify(k)).join(', ') || 'none'}, not exactly ${CHECKPOINT_KEYS.map((k) => JSON.stringify(k)).join(', ')}`;
+  // Name by name: joined, one name holding a comma could stand in for two (20-RV-5).
+  if (keys.length !== CHECKPOINT_KEYS.length || keys.some((key, i) => key !== CHECKPOINT_KEYS[i])) {
+    return 'its fields are not exactly the ten Checkpoint fields';
   }
-  if (cp['v'] !== 0) return `v is ${describeValue(cp['v'])}, not 0`;
+  if (cp['v'] !== 0) return 'v is not 0';
   if (typeof cp['deployment'] !== 'string' || !DEPLOYMENT_ID.test(cp['deployment'])) return 'deployment is not a deployment ID';
   if (!isSeq(cp['seq'])) return 'seq is not a whole number from 1';
   if (!isSeq(cp['evidenceSeq']) || cp['evidenceSeq'] > cp['seq']) return 'evidenceSeq is not a whole number from 1 to seq';
@@ -169,6 +279,16 @@ export function checkpointStoreFailed(error: unknown): string {
 /** The store answered something that isn't a checkpoint. @since v2.0 (Phase 19) */
 export function checkpointStoreInvalid(problem: string): string {
   return `MCPack: the checkpoint store's latest checkpoint isn't a valid checkpoint (${problem}); ${WONT_START}`;
+}
+
+/**
+ * The store's latest is a later format (draft §2.4): its `v`, a whole number
+ * other than 0, is named; it is a number the store returned, never text.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function checkpointVersionUnknown(version: number): string {
+  return `MCPack: the checkpoint store's latest checkpoint has version ${version}, which this gate can't read (it reads version 0); ${WONT_START}`;
 }
 
 /** The store's latest names another deployment. @since v2.0 (Phase 19) */
@@ -315,21 +435,36 @@ const realTimer: CheckpointTimer = (ms, fire) => {
   return () => clearTimeout(timer);
 };
 
-/** Runs `call` with a signal aborted after `ms`; rejects with `timedOut()` then. */
-async function withDeadline<T>(call: (signal: AbortSignal) => Promise<T>, ms: number, timer: CheckpointTimer, timedOut: () => Error): Promise<T> {
+/**
+ * Runs `call` with a signal aborted after `ms`; rejects with `timedOut()`
+ * then, or as soon as `outer` aborts (20-11a: a shutdown's deadline), even
+ * when the call ignores its signal.
+ */
+async function withDeadline<T>(call: (signal: AbortSignal) => Promise<T>, ms: number, timer: CheckpointTimer, timedOut: () => Error, outer?: AbortSignal): Promise<T> {
   const controller = new AbortController();
   let cancel: (() => void) | undefined;
+  let aborted: (() => void) | undefined;
   const deadline = new Promise<never>((_, reject) => {
     cancel = timer(ms, () => {
       const error = timedOut();
       controller.abort(error);
       reject(error);
     });
+    if (outer !== undefined) {
+      aborted = () => {
+        const error = new Error('aborted at the shutdown deadline');
+        controller.abort(error);
+        reject(error);
+      };
+      if (outer.aborted) aborted();
+      else outer.addEventListener('abort', aborted, { once: true });
+    }
   });
   try {
     return await Promise.race([Promise.resolve().then(() => call(controller.signal)), deadline]);
   } finally {
     cancel!();
+    if (aborted !== undefined) outer?.removeEventListener('abort', aborted);
   }
 }
 
@@ -339,6 +474,19 @@ export interface ReadLatestOptions {
   /** Default {@link CHECKPOINT_READ_TIMEOUT_MS}. */
   readonly timeoutMs?: number;
   readonly timer?: CheckpointTimer;
+}
+
+/**
+ * The `v` of an object whose `v` is a whole number from 1: a checkpoint of a
+ * later format (§2.4), whatever its other fields. Startup refuses it by name;
+ * the file store's `latest` passes such a line on as it is, so it can.
+ *
+ * @internal
+ */
+export function laterCheckpointVersion(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const v = (value as { readonly v?: unknown }).v;
+  return Number.isSafeInteger(v) && (v as number) >= 1 ? (v as number) : undefined;
 }
 
 /**
@@ -359,6 +507,9 @@ export async function readLatestCheckpoint(store: CheckpointStore, options: Read
     throw new Error(checkpointStoreFailed(error));
   }
   if (latest === null) return null;
+  // §2.4: a later format is refused by name; anything else that isn't a checkpoint, by checkpointProblem's fixed texts.
+  const version = laterCheckpointVersion(latest);
+  if (version !== undefined) throw new Error(checkpointVersionUnknown(version));
   const problem = checkpointProblem(latest);
   if (problem !== null) throw new Error(checkpointStoreInvalid(problem));
   const cp = latest as Checkpoint;
@@ -468,7 +619,7 @@ export class CheckpointMatcher {
       return at('evidence_head', seen.evidenceHead, rewrittenAtCheckpoint('evidence', checkpoint.evidenceSeq, seen.evidenceHead, checkpoint));
     }
     const setting = seen.setting ?? null;
-    if (setting === null || canonicalJson(setting) !== canonicalJson(checkpoint.setting)) return at('setting', setting, settingDiffersAtCheckpoint(setting, checkpoint));
+    if (setting === null || canonicalise(setting, { undefinedMembers: 'omit' }) !== canonicalise(checkpoint.setting, { undefinedMembers: 'omit' })) return at('setting', setting, settingDiffersAtCheckpoint(setting, checkpoint));
     return null;
   }
 }
@@ -513,9 +664,15 @@ function checkpointAt(deployment: string, record: EvidenceRecord, setting: HashS
 }
 
 /** Appends `cp` within `timeoutMs`: the store's answer, or the failure's text. */
-async function appendWithin(store: CheckpointStore, cp: Checkpoint, timeoutMs: number, timer: CheckpointTimer): Promise<'ok' | 'conflict' | { readonly failed: string }> {
+async function appendWithin(
+  store: CheckpointStore,
+  cp: Checkpoint,
+  timeoutMs: number,
+  timer: CheckpointTimer,
+  outer?: AbortSignal,
+): Promise<'ok' | 'conflict' | { readonly failed: string }> {
   try {
-    const answer = await withDeadline((signal) => store.append(cp, signal), timeoutMs, timer, () => new Error(`no answer within ${timeoutMs / 1000} s`));
+    const answer = await withDeadline((signal) => store.append(cp, signal), timeoutMs, timer, () => new Error(`no answer within ${timeoutMs / 1000} s`), outer);
     if (answer?.ok === true) return 'ok';
     if (answer?.ok === false && answer.reason === 'conflict') return 'conflict';
     return { failed: `it answered ${describeValue(answer)}` };
@@ -590,6 +747,8 @@ export class StartupAnchor {
   /** `checkpoint` records after the latest's seq, in order, with the setting after each. */
   readonly #pending: { readonly record: EvidenceRecord; readonly setting: HashSetting }[] = [];
   #enable: { readonly seq: number; readonly evidenceSeq: number } | null = null;
+  /** Whether {@link extend} wrote the confirmation's record. */
+  #confirmed = false;
   #verified = false;
   #appended = 0;
   #lastAppendedSeq: number | null = null;
@@ -603,6 +762,16 @@ export class StartupAnchor {
   /** The store's latest checkpoint as this copy last read or extended it. */
   get latest(): Checkpoint | null {
     return this.#latest;
+  }
+
+  /**
+   * 20-04 (carry 11): the confirmation this copy verified and {@link extend}
+   * didn't write (this copy skipped it: another copy held the drain duty),
+   * or null. {@link writeCheckpointConfirmation} writes it once this copy
+   * holds that duty.
+   */
+  get unwrittenConfirmation(): { readonly seq: number; readonly evidenceSeq: number } | null {
+    return this.#confirmed ? null : this.#enable;
   }
 
   /** How many checkpoints {@link extend} appended, and the last one's seq (null for none): §8's counts start there. */
@@ -657,9 +826,9 @@ export class StartupAnchor {
     const timeoutMs = this.#options.timeoutMs ?? CHECKPOINT_READ_TIMEOUT_MS;
     const timer = this.#options.timer ?? realTimer;
     if (this.#enable !== null) {
-      const put = { [CHECKPOINTS_ENABLED_KEY]: { v: 0, ...this.#enable, ts: context.gateNow() } };
-      const written = await context.commit(put);
+      const written = await context.commit(confirmationPut(this.#enable, context.gateNow()));
       if (!written.ok) throw new Error('MCPack: internal: the journal refused the checkpoints-enabled record.');
+      this.#confirmed = true;
     }
     let conflicts = 0;
     let next = 0;
@@ -716,6 +885,12 @@ export interface CheckpointerOptions {
   readonly verify: (cp: Checkpoint) => Promise<Divergence | null>;
   /** The operator log; default `console.error`. */
   readonly log?: (line: string) => void;
+  /**
+   * 20-04: the store holds `cp` (appended, or adopted after a conflict): the
+   * deployment's last known anchor ({@link recordAnchor}). Awaited; a throw
+   * is ignored.
+   */
+  readonly onAnchored?: (cp: Checkpoint) => void | Promise<void>;
   /** A monotonic millisecond clock for the interval; default `performance.now`. */
   readonly now?: () => number;
   readonly timer?: CheckpointTimer;
@@ -729,8 +904,16 @@ export interface CheckpointerOptions {
 export interface Checkpointer {
   /** The sink acknowledged evidence through `record`, and the position is recorded. */
   acked(record: EvidenceRecord): void;
-  /** A clean shutdown: the last acknowledged record anchored now (a second try after a conflict or failure), then nothing more. Idempotent. */
-  close(): Promise<void>;
+  /**
+   * A clean shutdown (20-11a; draft §5.1 step 6): the interval's timer
+   * cancelled; an append in flight waited for until `deadline` (the
+   * checkpointer's `now()`), and aborted then; then at most one attempt at
+   * the newest acknowledged record, only with time left (its timeout the
+   * smaller of `timeoutMs` and the time left; aborted at `deadline`), and
+   * after a conflict nothing is read or tried again. Then nothing more.
+   * Every call returns the first call's promise.
+   */
+  close(options?: { readonly deadline?: number }): Promise<void>;
   /**
    * §8's checkpoint fields, this copy's: the checkpoints it appended (startup's
    * included), the appends that failed or met a conflict, and the seq of the
@@ -760,29 +943,52 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
   let lastAppendAt = Number.NEGATIVE_INFINITY;
   let cancel: (() => void) | undefined;
   let running: Promise<void> | undefined;
+  /** The append in flight's abort (20-11a: the shutdown's deadline aborts it). */
+  let attempt: AbortController | undefined;
   let failed = false;
   let closed = false;
+  let closing: Promise<void> | undefined;
   const counts = { checkpoints: options.appended?.count ?? 0, checkpointFailures: 0 };
   /** The seq of the last checkpoint this copy appended (§8 `lastCheckpointSeq`, like `lastAckAt`: this copy's). */
   let lastAppendedSeq = options.appended?.lastSeq ?? null;
 
   const newer = (record: EvidenceRecord): boolean => record.seq > (anchored?.seq ?? 0) && record.evidenceSeq >= (anchored?.evidenceSeq ?? 0);
 
-  /** One append of the candidate; on a conflict, read the store again and compare. */
-  const appendOnce = async (): Promise<void> => {
+  /** 20-04: tell the journal the store holds `cp`. */
+  const learned = async (cp: Checkpoint): Promise<void> => {
+    try {
+      await options.onAnchored?.(cp);
+    } catch {
+      // Ignored: the anchor recorded stays the older one (see recordAnchor).
+    }
+  };
+
+  /**
+   * One append of the candidate; on a conflict, read the store again and compare. The shutdown's attempt
+   * (`last`, 20-11a) has the time left as its timeout, and reads nothing again after a conflict.
+   */
+  const appendOnce = async (last?: { readonly timeoutMs: number }): Promise<void> => {
     const pending = candidate!;
     pending.built ??= checkpointAt(options.deployment, pending.record, options.setting, options.gateNow(), anchored);
-    const answer = await appendWithin(options.store, pending.built, options.timeoutMs, timer);
+    const controller = new AbortController();
+    attempt = controller;
+    let answer: Awaited<ReturnType<typeof appendWithin>>;
+    try {
+      answer = await appendWithin(options.store, pending.built, last?.timeoutMs ?? options.timeoutMs, timer, controller.signal);
+    } finally {
+      if (attempt === controller) attempt = undefined;
+    }
     lastAppendAt = now();
     if (answer === 'ok') {
       anchored = pending.built;
       counts.checkpoints += 1;
       lastAppendedSeq = anchored.seq;
       if (candidate === pending) candidate = null;
+      await learned(anchored);
       return;
     }
     counts.checkpointFailures += 1;
-    if (answer !== 'conflict') return;
+    if (answer !== 'conflict' || last !== undefined) return;
     let latest: Checkpoint | null;
     try {
       latest = await readLatestCheckpoint(options.store, { deployment: options.deployment, timeoutMs: options.timeoutMs, timer });
@@ -798,6 +1004,7 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
     anchored = latest;
     // The next attempt names the new latest; a candidate it already covers is dropped.
     if (candidate !== null) candidate = newer(candidate.record) ? { record: candidate.record } : null;
+    await learned(latest);
   };
 
   const run = (): void => {
@@ -813,20 +1020,44 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
     cancel = timer(Math.max(0, lastAppendAt + options.intervalMs - now()), run);
   };
 
+  /** Whether `work` settles by `deadline` (`now()`), timed with the checkpointer's timer; never rejects. */
+  const settlesBy = (work: Promise<unknown>, deadline: number): Promise<boolean> => {
+    const settled = work.then(
+      () => true,
+      () => true,
+    );
+    if (deadline === Number.POSITIVE_INFINITY) return settled;
+    return new Promise<boolean>((resolve) => {
+      const stop = timer(Math.max(0, deadline - now()), () => resolve(false));
+      void settled.then(() => {
+        stop();
+        resolve(true);
+      });
+    });
+  };
+
   return {
     acked(record: EvidenceRecord): void {
       if (failed || closed || !newer(record) || (candidate !== null && record.seq <= candidate.record.seq)) return;
       candidate = { record };
       schedule();
     },
-    async close(): Promise<void> {
-      if (closed) return;
-      closed = true;
-      cancel?.();
-      cancel = undefined;
-      await running;
-      // One more try when the first met a conflict and adopted the store's new latest.
-      for (let attempt = 0; attempt < 2 && candidate !== null && !failed; attempt += 1) await appendOnce();
+    close(closeOptions: { readonly deadline?: number } = {}): Promise<void> {
+      closing ??= (async () => {
+        closed = true;
+        cancel?.();
+        cancel = undefined;
+        const deadline = closeOptions.deadline ?? Number.POSITIVE_INFINITY;
+        // An append in flight, until the deadline; aborted then, with nothing tried after it.
+        if (running !== undefined && !(await settlesBy(running, deadline))) {
+          attempt?.abort();
+          return;
+        }
+        const left = deadline - now();
+        if (candidate === null || failed || left <= 0) return;
+        await appendOnce({ timeoutMs: Math.min(options.timeoutMs, left) });
+      })();
+      return closing;
     },
     metrics() {
       return { ...counts, lastCheckpointSeq: lastAppendedSeq };
@@ -878,7 +1109,7 @@ export class CheckpointsFileReader {
     const problem = checkpointProblem(value);
     if (problem !== null) return at(problem);
     const cp = value as Checkpoint;
-    if (canonicalJson(cp) !== text) return at('not in canonical JSON (RFC 8785)');
+    if (canonicalise(cp, { undefinedMembers: 'omit' }) !== text) return at('not in canonical JSON (RFC 8785)');
     const before = this.#previous;
     if (appendVerdict(before, cp) !== 'append') {
       return at(before === null ? 'the first checkpoint names a predecessor' : "it doesn't extend the line before (prev, seq or evidenceSeq)");

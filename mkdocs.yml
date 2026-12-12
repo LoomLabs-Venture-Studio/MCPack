@@ -52,8 +52,11 @@ extra_css:
 nav:
   - Home: index.md
   - Documentation: docs.md
+  - Walkthrough: walkthrough.md
   - Approvals: approvals.md
   - Proxy mode: proxy.md
   - The manifest: manifest.md
   - The journal: journal.md
   - Evidence: evidence.md
+  - Evidence vocabulary: evidence-rules.md
+  - Adapter contracts: contracts.md

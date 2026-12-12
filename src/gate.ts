@@ -5,18 +5,19 @@ import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
 import type { CallToolArguments, Principal } from './contracts.js';
 import type { MCPackEngine } from './core.js';
-import { isUsablePrincipal } from './identity/resolver.js';
+import { isUsablePrincipal, principalAtEntry } from './identity/resolver.js';
 import { isToolAllowed } from './roles.js';
 import type { RoleConfig, ToolCallResult, ToolDefinition } from './types.js';
 import type { StrictSchema } from './canonical.js';
 import type { Digest } from './crypto/digest.js';
-import type { RiskEngine } from './engine/risk-engine.js';
+import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { genericRefusal, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
 import type { LoadedKeyRing } from './keys/provider.js';
+import { D9_CAUSE_RULES } from './evidence/buffer.js';
 import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
@@ -26,8 +27,8 @@ import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
 import type { SweepReport } from './holds/hold-store.js';
-import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
-import type { HoldPromptCall } from './holds/mrtr.js';
+import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState, servedRevision } from './holds/mrtr.js';
+import type { HoldPromptCall, ServedProtocol } from './holds/mrtr.js';
 import { createApprovalQueue } from './approvals/queue.js';
 import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
@@ -268,7 +269,7 @@ export interface GateOptions {
   readonly callerStatusTimeoutMs?: number | undefined;
   /** Accept a static approver principal (the developer approver, ADR-004 decision 10; 18-16). Default false. */
   readonly developerApprover?: boolean | undefined;
-  /** Internal: roles the rulebook allows to approve their own calls (ADR-003 §5.2 rule 4). Default none. */
+  /** Internal, for MCPack's own tests: roles exempt from rule AR's rule 4 (no self-approval; ADR-003 §5.2). Empty by default and not configurable, so self-approval is refused in 2.0. */
   readonly selfApprovalRoles?: ReadonlySet<string> | undefined;
   /**
    * A `ProofVerifier` per tool name (ADR-004; 18-12): confirms an operator's
@@ -303,6 +304,12 @@ export interface GateOptions {
    */
   readonly sweepFence?: (() => Readonly<Record<string, number>> | null) | undefined;
   /**
+   * Internal (carry 27, D-20-18): told when a sweep commit is refused on the
+   * sweep duty's fence (`SweepOptions.fenceRefused`), so the duty re-reads its
+   * epoch record at once. Only with `sweepFence`.
+   */
+  readonly sweepFenceRefused?: ((fence: Readonly<Record<string, number>>) => void) | undefined;
+  /**
    * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
    * that carries authority, `search_tools` and the check-back. It catches up
    * on other copies first, and answers false when this copy must not answer
@@ -317,15 +324,30 @@ export interface GateOptions {
  *
  * - `newServer`: a fresh low-level `Server` for one connection or request,
  *   with only `tools/list` and `tools/call`. The principal is an argument;
- *   nothing is read from `initialize`, client info, session IDs or headers.
+ *   nothing is read from `initialize`, client info, session IDs or headers,
+ *   except the protocol revision the MRTR guard reads, which the transport
+ *   reports (`opts.protocol`, 20-06).
  * - `callTool`: exactly what the `tools/call` handler does, for a name and
  *   its raw arguments.
  * - `listTools`: the standard surface, the same for every caller.
  *
+ * A principal handed to `callTool` (and so to `newServer`'s handlers) or
+ * `scanRefused` goes through the identity check (draft §7): only its checked,
+ * deep-frozen copy is used, one MCPack made or admitted is used as it is, and
+ * one that fails is refused as an unusable principal, with an operator line
+ * once per process when it is over a limit.
+ *
  * @since v2.0 (Phase 17)
  */
 export interface Gate {
-  newServer(principal: Principal | null | undefined, opts?: { readonly implicitHandle?: string }): Server;
+  newServer(
+    principal: Principal | null | undefined,
+    opts?: {
+      readonly implicitHandle?: string;
+      /** The protocol the instance serves, from its transport (20-06): the MRTR guard reads it. */
+      readonly protocol?: ServedProtocol;
+    },
+  ): Server;
   callTool(
     principal: Principal | null | undefined,
     name: string,
@@ -416,15 +438,89 @@ export interface Gate {
    * Internal (19-05; carry C6): record a message the ingress scan refused
    * before it was parsed (`reason`: the raw scan's, or `'hook'` for the
    * deployment's scan hook) as a tool-less `denied` record of `principal`,
-   * the static or verified caller. Resolves once it is committed or failed;
-   * never rejects. Nothing for a caller that is no usable principal; without
-   * evidence (D-19-04), no record, and a tool-less refusal is no analytics
-   * event.
+   * the static or verified caller. Resolves, once it is committed or failed,
+   * to the decision ID the refusal's answer carries: always a fresh one, and
+   * the record's (20-06). Never rejects. Nothing is recorded for a caller that
+   * is no usable principal; without evidence (D-19-04), no record, and a
+   * tool-less refusal is no analytics event.
    */
-  scanRefused(principal: Principal | null | undefined, reason: string): Promise<void>;
+  scanRefused(principal: Principal | null | undefined, reason: string): Promise<string>;
   /** Stop the gate's timers (the hold sweep). Idempotent. */
   destroy(): void;
+  /**
+   * Internal (20-11a; draft §5.1 step 1): the closing flag. From now on
+   * `callTool` refuses every call before it looks at the caller or the name
+   * (the generic refusal, rule {@link CLOSING_RULE}, recorded while evidence
+   * is on and the principal is usable), and `approvals.decide` and
+   * `approvals.act` answer `journal_unavailable`. Idempotent; never undone.
+   */
+  startClosing(): void;
+  /** Internal (20-11a; §5.1 step 8): from now on a closing refusal, or a refused scan, is no longer recorded. */
+  stopRecording(): void;
+  /** Internal (20-11a): whether {@link Gate.startClosing} was called. */
+  isClosing(): boolean;
+  /**
+   * Internal (20-11a; §5.1 step 2): resolves once nothing the gate took
+   * before it started closing is in flight: no call in `callTool`, no
+   * decision or dead-letter action, no run on approval, and no tool answer
+   * of a reserved call or a run still to come or still being recorded, a
+   * late one (after the handler timeout) included (20-RV-2).
+   */
+  workIdle(): Promise<void>;
 }
+
+/**
+ * The rule of a call refused because its copy is shutting down (20-11a;
+ * draft §5.1 step 1) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const CLOSING_RULE = 'gate.closing';
+
+/**
+ * Internal (20-11a): a count of work in flight, and a wait for it to reach
+ * zero (shutdown's step 2 waits on the gate's and on the dispatched calls').
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface WorkCount {
+  readonly count: number;
+  enter(): void;
+  leave(): void;
+  /** Resolves once the count is 0 (at once when it is). */
+  idle(): Promise<void>;
+}
+
+/**
+ * Internal (20-11a): a {@link WorkCount}.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function createWorkCount(): WorkCount {
+  let count = 0;
+  let waiting: (() => void)[] = [];
+  return {
+    get count() {
+      return count;
+    },
+    enter() {
+      count += 1;
+    },
+    leave() {
+      count -= 1;
+      if (count > 0 || waiting.length === 0) return;
+      const woken = waiting;
+      waiting = [];
+      for (const wake of woken) wake();
+    },
+    idle() {
+      return count === 0 ? Promise.resolve() : new Promise<void>((resolve) => waiting.push(resolve));
+    },
+  };
+}
+
+/** A decision or dead-letter action on a closing copy (20-11a; §5.1 step 1): the draining answer, the approver API's 503. */
+const CLOSING_APPROVAL = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
 
 /**
  * What {@link Gate.settleClockRecords} did: the clock records not confirmed
@@ -486,11 +582,10 @@ export interface ClockMetrics {
   /** Hold-sweep ticks skipped while it was active: nothing expires or is decided then. */
   readonly sweepsPaused: number;
   /**
-   * Internal (19-14; D-19-18), not in §8's `metrics().clock`: `raised` and
-   * `cleared` records the store refused twice, when written and once more
-   * with the next batch; and, at a clean shutdown, those not confirmed
-   * written by the close deadline or not tried because the store had failed
-   * (CL-1).
+   * `raised` and `cleared` records the store refused twice, when written and
+   * once more with the next batch (19-14; D-19-18); and, at a clean shutdown,
+   * those not confirmed written by the close deadline or not tried because
+   * the store had failed (CL-1). `metrics().clock.recordsLost` (draft §9).
    */
   readonly recordsLost: number;
 }
@@ -499,8 +594,9 @@ export interface ClockMetrics {
  * Tool-call decisions (19-07; 19-FORMAT-DRAFT §8 `decisions`): every call
  * through the call path, direct or through `call_tool`, counted once by its
  * outcome. `refusedD9` and `refusedClock` are refusals also counted in
- * `denied`: the journal couldn't record the call in time or failed (D9), or
- * the clock alarm refused a plan-gated call.
+ * `denied`: evidence couldn't be recorded (D9: the buffer at its limit, the
+ * disk nearly full, the journal failed or too slow), or the clock alarm
+ * refused a plan-gated call. `metrics().decisions` is this, as it is.
  *
  * @since v2.0 (Phase 19)
  */
@@ -522,12 +618,17 @@ export interface DecisionMetrics {
  */
 export interface RecordMetrics {
   readonly truncatedFacts: number;
+  /** Calls and plans refused `record_too_large` at hold admission (a plan hold's since 20-RV-2). */
   readonly recordTooLargeAtHold: number;
+  /** Calls refused `record_too_large` at stage 9 or at an approver's decision, and plans for the plan's own record (20-RV-5). */
   readonly recordTooLargeAtDecision: number;
 }
 
-/** Rules of a D9 refusal (`src/pipeline/reserve.ts`). */
-const D9_REFUSALS: ReadonlySet<string> = new Set(Object.values(D9_RULES));
+/**
+ * Rules of a D9 refusal: the store's at stage 9 (`D9_RULES`, `src/pipeline/reserve.ts`) and the evidence buffer's
+ * before it (`D9_CAUSE_RULES`, `src/evidence/buffer.ts`). The gate counts them all itself (carry 12).
+ */
+const D9_REFUSALS: ReadonlySet<string> = new Set([...Object.values(D9_RULES), ...Object.values(D9_CAUSE_RULES)]);
 
 /** Default interval of the hold sweep. */
 export const DEFAULT_HOLD_SWEEP_MS = 60_000;
@@ -586,10 +687,11 @@ function gateClockOf(store: StateStore): Omit<GateClock, 'reset'> {
  * returns exactly `Unknown tool: <name>`; each with a caller writes one
  * `denied` record, which analytics count as a denial (19-11).
  *
- * A usable principal is what the identity hook itself accepts
- * (`isUsablePrincipal`): `undefined`, `null` (the IdentityResolver's refusal
- * value), a non-object, an unfrozen object or one missing a required field is
- * no principal, on every method, `search_tools` included.
+ * A usable principal is what the identity hook itself accepts: a principal
+ * MCPack made, or the checked, deep-frozen copy it makes of one given here
+ * (`principalAtEntry`). `undefined`, `null` (the IdentityResolver's refusal
+ * value), a non-object, or one missing a required field or over an identity
+ * limit is no principal, on every method, `search_tools` included.
  *
  * @since v2.0 (Phase 17)
  */
@@ -604,6 +706,8 @@ export function createGate(opts: GateOptions): Gate {
 
   const listTools = (): ToolDefinition[] => [engine.searchToolDefinition, DECLARE_INTENT_DEFINITION, CALL_TOOL_DEFINITION];
   const isVisible = (tool: string, role: string | undefined): boolean => isToolAllowed(tool, role, roles);
+  // A configured engine's hold.approverRole must be a configured role (20-05a, B-20-11); none under allowAll.
+  const engineOptions: RunEngineOptions = Object.freeze({ roles: new Set(roles === undefined ? [] : Object.keys(roles)) });
 
   // search_tools advertises plan_handle on the tools that need a plan (ADR-003 §6, D-18-17).
   const rulebook = opts.rulebook;
@@ -619,6 +723,10 @@ export function createGate(opts: GateOptions): Gate {
   // Metrics (19-07): the decisions, and what the records committed show (§8).
   const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
   const recordCounts = { truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 };
+  // Shutdown (20-11a; draft §5.1): 'refusing' from step 1 (every new call refused, the refusal recorded), 'quiet'
+  // from step 8 (nothing more recorded). The work taken before it is counted, so step 2 can wait for it.
+  let closing: 'open' | 'refusing' | 'quiet' = 'open';
+  const work = createWorkCount();
   /** Calls in hold admission (stage 8), and the rule of the refusal admission recorded for each. */
   const admitting = new Map<string, string | undefined>();
   // Board Q1 (b), D-19-04: only a deployment with no rulebook and no risk engine (and no journal, which
@@ -783,6 +891,7 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     riskEngine: opts.riskEngine,
+    engineOptions,
     isVisible,
     toolNames,
     unusedBurst: opts.unusedBurst,
@@ -842,7 +951,7 @@ export function createGate(opts: GateOptions): Gate {
           }
           // Its commits carry the duty's fence (19-FIX-duties I-2): a copy that lost the duty commits nothing.
           sweeping = holdStore
-            .sweep(fence === undefined ? {} : { fence })
+            .sweep(fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) })
             .then(
               (report) => countSweep(report),
               () => {
@@ -963,6 +1072,12 @@ export function createGate(opts: GateOptions): Gate {
 
   // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
   const queue = createReservationQueue();
+  // §15.1 step 2 (20-RV-2): a reserved call's or run's answer is work in flight from its dispatch until its records are
+  // committed, so a result that comes after the handler timeout is written before the final drain fixes its target.
+  const trackAnswer = (answered: Promise<void>): void => {
+    work.enter();
+    void answered.then(work.leave);
+  };
   const pipeline = createPipeline({
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
     now,
@@ -972,6 +1087,7 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     policyHash: opts.policyHash,
     riskEngine: opts.riskEngine,
+    engineOptions,
     plans: opts.plans ?? planStore,
     queue,
     // D-19-04: without evidence, a call with nothing to reserve goes straight to dispatch.
@@ -979,6 +1095,7 @@ export function createGate(opts: GateOptions): Gate {
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
     // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
     hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
+    track: trackAnswer,
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
@@ -1017,10 +1134,12 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     riskEngine: opts.riskEngine,
+    engineOptions,
     isVisible,
     roleOf: (principal) => roleFor(principal),
     queue,
     now,
+    track: trackAnswer,
     dispatch: (call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult> =>
       toBackend(
         call,
@@ -1056,12 +1175,29 @@ export function createGate(opts: GateOptions): Gate {
   });
 
   // An approver's decision refused because the run's records wouldn't fit: `record_too_large` at decision time (§8).
+  // A closing gate (20-11a; §5.1 step 1) decides and acts on nothing, before anything is read; what it took before
+  // is counted, since a decision or a re-dispatch may still start a run.
   const countedApprovals: ApprovalQueue = Object.freeze({
     ...approvals,
     decide: async (...args: Parameters<ApprovalQueue['decide']>) => {
-      const response = await approvals.decide(...args);
-      if (!response.ok && response.reason === 'record_too_large') recordCounts.recordTooLargeAtDecision += 1;
-      return response;
+      if (closing !== 'open') return CLOSING_APPROVAL;
+      work.enter();
+      try {
+        const response = await approvals.decide(...args);
+        if (!response.ok && response.reason === 'record_too_large') recordCounts.recordTooLargeAtDecision += 1;
+        return response;
+      } finally {
+        work.leave();
+      }
+    },
+    act: async (...args: Parameters<ApprovalQueue['act']>) => {
+      if (closing !== 'open') return CLOSING_APPROVAL;
+      work.enter();
+      try {
+        return await approvals.act(...args);
+      } finally {
+        work.leave();
+      }
     },
   });
 
@@ -1094,7 +1230,7 @@ export function createGate(opts: GateOptions): Gate {
     const decisionId = newDecisionId();
     if (RESERVED.has(name) || !toolNames.has(name)) {
       decisionCounts.denied += 1;
-      await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['role.unknown_tool'] });
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['tool.unknown'] });
       return deny(name);
     }
     const retry = prompt !== undefined && prompt.requestState !== undefined;
@@ -1131,13 +1267,16 @@ export function createGate(opts: GateOptions): Gate {
     return planStore.declare({ decisionId: newDecisionId(), principal, role: roleFor(principal), args });
   };
 
-  const callTool = async (
-    principal: Principal | null | undefined,
+  /** `callTool` on a gate that isn't closing (the call is counted as the gate's work). */
+  const callOpen = async (
+    given: Principal | null | undefined,
     name: string,
     args: unknown,
     signal: AbortSignal,
     callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>>; readonly prompt?: HoldPromptCall },
   ): Promise<CallToolResult> => {
+    // Draft §7: from here on only the checked copy; one MCPack made or admitted is a WeakSet lookup.
+    const principal = principalAtEntry(given, 'a caller of createGate');
     const metaId = callOpts?.meta !== undefined && Object.hasOwn(callOpts.meta, OPERATION_META_KEY)
       ? callOpts.meta[OPERATION_META_KEY]
       : undefined;
@@ -1148,7 +1287,7 @@ export function createGate(opts: GateOptions): Gate {
       if (authorityRead !== undefined && !(await authorityRead())) return genericRefusal(newDecisionId());
       const result = await engine.searchTools(args, {
         role: roleFor(principal),
-        owner: principal.budgetKey,
+        owner: principal.quotaKey,
         implicitHandle: callOpts?.implicitHandle,
       });
       return toCallToolResult(result);
@@ -1182,8 +1321,33 @@ export function createGate(opts: GateOptions): Gate {
     return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
   };
 
-  const newServer = (principal: Principal | null | undefined, serverOpts?: { readonly implicitHandle?: string }): Server => {
+  /**
+   * A call on a closing gate (20-11a; draft §5.1 step 1): the generic refusal, decided before the caller or the
+   * name is looked at. Recorded until step 8, with evidence on, as a tool-less `denied` record of rule
+   * {@link CLOSING_RULE}, when the principal passes the identity check.
+   */
+  const refuseClosing = async (given: Principal | null | undefined): Promise<CallToolResult> => {
+    const decisionId = newDecisionId();
+    decisionCounts.denied += 1;
+    if (records && closing === 'refusing') {
+      const principal = principalAtEntry(given, 'a caller of createGate');
+      if (isUsablePrincipal(principal)) {
+        await recordDenied({ principal, role: roleFor(principal), decisionId, tool: null, known: false, rulesFired: [CLOSING_RULE] });
+      }
+    }
+    return genericRefusal(decisionId);
+  };
+
+  // The closing flag first (§5.1 step 1), before the identity check: a closing copy does no other work for a call.
+  const callTool: Gate['callTool'] = (given, name, args, signal, callOpts) => {
+    if (closing !== 'open') return refuseClosing(given);
+    work.enter();
+    return callOpen(given, name, args, signal, callOpts).finally(work.leave);
+  };
+
+  const newServer: Gate['newServer'] = (principal, serverOpts) => {
     const implicitHandle = serverOpts?.implicitHandle;
+    const protocol = serverOpts?.protocol;
     const server = new Server({ ...serverInfo }, { capabilities: { tools: { listChanged: true } } });
     // The standard surface changed with declare_intent (D-18-01): tell a client
     // that may have cached the old list, where the connection allows a push.
@@ -1213,8 +1377,8 @@ export function createGate(opts: GateOptions): Gate {
         prompt === undefined ? { implicitHandle } : { implicitHandle, prompt },
       );
       const held = prompt?.held;
-      // getNegotiatedProtocolVersion is deprecated in SDK 2.4 but public and kept; the SDK's own seam reads the same value.
-      if (held !== undefined && canPromptHold(server.getNegotiatedProtocolVersion(), ctx.mcpReq.envelope)) {
+      // The served revision comes from the transport that built this instance (20-06, S3).
+      if (held !== undefined && canPromptHold(servedRevision(protocol, ctx.mcpReq.envelope), ctx.mcpReq.envelope)) {
         return holdPromptResult(mintHoldPromptState(requestStateKey(), held.holdId, held.principal, now(), held.expiresAt));
       }
       return server.projectCallToolResult(result, undefined);
@@ -1301,16 +1465,45 @@ export function createGate(opts: GateOptions): Gate {
       return { plans, holds };
     },
     decisionMetrics: () => Object.freeze({ ...decisionCounts }),
-    recordMetrics: () => Object.freeze({ ...recordCounts }),
+    // A plan refused at admission for its records' size: its hold's records count at hold time (20-RV-2), the plan's
+    // own record at decision time, as a call's records at stage 9 do (20-RV-5).
+    recordMetrics: () => {
+      const plans = planStore.metrics();
+      const atDecision = plans.recordTooLargeAtDecision;
+      return Object.freeze({
+        ...recordCounts,
+        recordTooLargeAtHold: recordCounts.recordTooLargeAtHold + (plans.refusals.record_too_large ?? 0) - atDecision,
+        recordTooLargeAtDecision: recordCounts.recordTooLargeAtDecision + atDecision,
+      });
+    },
     approvals: countedApprovals,
     runsIdle: () => runner.idle(),
     sweepIdle: () => sweeping ?? Promise.resolve(),
-    scanRefused: async (principal, reason) => {
-      if (!isUsablePrincipal(principal)) return;
+    scanRefused: async (given, reason) => {
+      const decisionId = newDecisionId();
+      // From shutdown's step 8 (20-11a) nothing is recorded: the journal is closing.
+      if (closing === 'quiet') return decisionId;
+      const principal = principalAtEntry(given, 'a caller of createGate');
+      if (!isUsablePrincipal(principal)) return decisionId;
       await recordDenied({
-        principal, role: roleFor(principal), decisionId: newDecisionId(), tool: null, known: false, rulesFired: [`raw_scan.${reason}`],
+        principal, role: roleFor(principal), decisionId, tool: null, known: false, rulesFired: [`raw_scan.${reason}`],
       });
+      return decisionId;
     },
     destroy: () => clearInterval(sweepTimer),
+    startClosing: () => {
+      if (closing === 'open') closing = 'refusing';
+    },
+    stopRecording: () => {
+      closing = 'quiet';
+    },
+    isClosing: () => closing !== 'open',
+    workIdle: async () => {
+      // A decision that finishes may start a run; a run starts no decision.
+      do {
+        await work.idle();
+        await runner.idle();
+      } while (work.count > 0);
+    },
   };
 }

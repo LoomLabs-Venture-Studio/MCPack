@@ -46,10 +46,27 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Next: Phase 20 (Adapter conformance and end-to-end example) — NOT YET PLANNED
+### Sprint 4: Phase 20 (Adapter conformance and end-to-end example) — PLANNING (started 2026-12-11)
 **Priority:** P0
 **Goal (ROADMAP.md):** Anyone can plug in their own engine and sink and prove they behave; the whole flow is shown end to end without credentials; ADR-004 v1 is published, revised once from Phases 17–19.
-**Start from:** `/gsd-plan-phase 20`, with ROADMAP Phase 20 and `19-PHASE-GATE.md`'s "Phase 20 carry list" (items 1–30, including the board's decisions of 2026-12-10/11).
+**Inputs:** ROADMAP Phase 20; REQ-v2-conformance-suite, REQ-v2-e2e-example, REQ-v2-adr004-v1; `19-PHASE-GATE.md`'s "Phase 20 carry list" (items 1–30) and ADR change log (items 20–139); `18-CONTEXT.md` change log (items 1–19); STATE.md's Phase 20 bullets.
+**How (board, 2026-12-11):** planned by hand in the usual `.planning/phases/20-…/` layout (RESEARCH, CONTEXT with D-20 decisions and board questions, PLAN-OUTLINE, PLAN files, PLAN-CHECK); GSD commands are not used. Run like Phase 19: plan branches merge into the phase branch without asking; stop before `main`; Slack DM for blockers and milestones; the standing stop list (destructive actions, a new dependency, a missed latency limit, a change to signed-off formats or decisions, npm publish).
+**Acceptance criteria (ROADMAP success criteria):**
+- [ ] SC1: the reference engine, the reference file sink and the reference checkpoint store pass the conformance suite (determinism, fail-closed, record ordering, idempotent acknowledgement, buffer draining, compare-and-append with read-back).
+- [ ] SC2: the end-to-end example passes in CI: a plan is declared, an over-limit call is held, approved through the approver API, run by the gate exactly once (one effect at the counting upstream), returned to the agent's check-back, and the evidence chain verifies.
+- [ ] SC3: ADR-004 v1 is published, revised once from Phases 17–19.
+**Status (2026-12-11):**
+- [x] Research (branch `plan/20-planning`): conformance suite, end-to-end example, ADR-004 revision, carry-list triage (`20-RESEARCH.md`).
+- [x] Draft context (D-20-01 to D-20-22, board questions Q1–Q10) and plan outline (16 plans, 5 waves): `20-CONTEXT.md`, `20-PLAN-OUTLINE.md`.
+- [x] Board decides Q1–Q10 (2026-12-11, after an independent review; switched to the reviewer's position on Q4g, Q7 and Q8). `20-CONTEXT.md` "Board answers", D-20-23.
+- [x] Phase branch `feat/20-conformance-e2e` opened; PLAN files for 20-02 (duty and drain fixes), 20-03 (one canonicaliser), 20-04 (checkpoint residuals) written; those three started (they need no board answer). 20-02, 20-04 and 20-03 merged into the phase branch (20-03 at 576920b: one canonicaliser, no hash changed); draft phase PR #9 opened for CI.
+- [x] Contracts draft (20-01) signed off by the board on 2026-12-11, as written, after two independent review rounds (round 1: 56 findings; round 2: 22, all adopted).
+- [x] PLAN files 20-05a to 20-15c written from the signed draft (21 plans after splits); QA plan check passed with fixes (`20-PLAN-CHECK.md`).
+- [x] Wave 2 merged into the phase branch: 20-05a/b (conformance package, engine checks), 20-06 (ingress), 20-07a/b (identity limits, webhook floor), 20-08 (evidence order), 20-15a (ADR revisions).
+- [x] Wave 3 merged: 20-09a/b (sink and store checks; SC1 met: every reference reports `ok`), 20-10 (metrics), 20-11a (`destroy()`), 20-11b (approver client), 20-12a (`manifest pins`), 20-12b (`keys init`, sink script).
+- [x] Wave 4 merged: 20-13a/b (example, CI job on Linux and macOS, walkthrough; SC2 met in CI), 20-14a/b/c (quotaKey, contract move, canonical alias).
+- [x] Wave 5 merged: 20-15c (evidence vocabulary, four renames), 20-15b (ADR-004 v1 in docs/contracts.md; SC3 pending the independent review); fixes 20-FIX-1 (switch evidence), 20-FIX-2 (MCPack's abort is no answer), 20-FIX-3 (a lost connection is no answer).
+- [ ] 20-16 close-out: follow-ups (decided, STATE.md), independent review, local gate, judged latency, phase gate, board merge approval.
 
 ### Sprint 3: Phase 19 (Sealed policy, shared journal and evidence) — DONE (merged 2026-12-11, PR #4)
 **Priority:** P0

@@ -19,7 +19,7 @@ import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { ToolDefinition } from '../src/types.js';
 
 const ME: Principal = Object.freeze({
-  kind: 'static', issuer: 'static', subject: 'me', tenant: 't', delegation: [], scopes: [], budgetKey: 'me', userKey: 'me',
+  kind: 'static', issuer: 'static', subject: 'me', tenant: 't', delegation: [], scopes: [], quotaKey: 'me', userKey: 'me',
 }) as Principal;
 
 const TOOLS: ToolDefinition[] = [
@@ -51,12 +51,12 @@ const HANDLE: Record<Exclude<PlanState, 'none'>, string> = {
 /** The fake plan store: one lookup path for every handle; a foreign handle reads exactly like garbage. */
 const PLANS: PlanLookup = {
   check: ({ handle, principal }): PlanCheck => {
-    const owner = handle === 'pln_foreign' ? 'someone_else' : principal.budgetKey;
+    const owner = handle === 'pln_foreign' ? 'someone_else' : principal.quotaKey;
     const known: Record<string, PlanHint | 'ok'> = {
       pln_live: 'ok', pln_expired: 'expired', pln_foreign: 'ok', pln_pending: 'pending', pln_notin: 'not_in_plan', pln_over: 'over_limits',
     };
     const state = known[handle];
-    if (state === undefined || owner !== principal.budgetKey) return { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
+    if (state === undefined || owner !== principal.quotaKey) return { ok: false, hint: 'invalid', rule: 'plan.unknown' };
     if (state !== 'ok') return { ok: false, hint: state, rule: `plan.${state}` };
     return { ok: true, plan: { id: 'p', tools: ['transfer'], limits: {}, used: {}, targets: {}, expiresAt: 99 } };
   },

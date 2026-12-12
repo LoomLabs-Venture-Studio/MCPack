@@ -100,14 +100,22 @@
  * restates every key, and a copy that reads the restated journal sees this
  * copy's unchanged record under a new version. A holder that finds its own
  * claim under a new version takes that version for its fence, at its retry
- * and at every beat (from what the copy has already read, so a commit that
- * was refused for it renews the fence within a beat). If a fence was handed
- * out since the holder last looked, commits made with it may have been
- * refused: logged once while the copy holds the duty ({@link dutyFenceLine}).
+ * and at every beat (from what the copy has already read). **A refused fence
+ * is re-read at once** (carry 27, D-20-18): a duty's work that has a commit
+ * refused on the fence's key tells the duty ({@link DutyHandle.fenceRefused}),
+ * which reads the epoch record again from what the copy has read (the
+ * refused commit read the restated journal first) as the duty's next
+ * operation: its own claim under a new version renews the fence then, and
+ * another copy's claim gives the duty up then, without waiting for a beat or a
+ * retry. A refusal the fence didn't cause (the record still has the fence's
+ * version) changes nothing. Only such a reported refusal on a stale fence is
+ * logged, once while the copy holds the duty ({@link dutyFenceLine}); a
+ * renewal at a beat or a retry is silent.
  * A clean stop sets the heartbeat back to 0, so a standby doesn't wait for the
  * liveness timeout behind a lock a paused copy holds; it does so only if the
- * journal's epoch is still this copy's (N-1): a copy that lost the duty
- * without noticing yet must not reset the new holder's heartbeat.
+ * journal still has this copy's claim, its epoch and its writer (N-1; carry
+ * 24): a copy that lost the duty without noticing yet must not reset the new
+ * holder's heartbeat.
  *
  * **The operator lines** **[DOCUMENTED]** (C4): a takeover
  * ({@link dutyTakeoverLine}), a lost duty ({@link dutyLostLine}), a
@@ -244,22 +252,33 @@ export function dutyHeartbeatLine(name: DutyName, file: string, detail: string):
 /**
  * The operator warning when a duty's fence went stale while this copy held
  * the duty (NEW-1) **[DOCUMENTED]**: its epoch record was restated under a new
- * version (another copy's compaction), and a fence was handed out since the
- * holder last looked (its last beat), so commits made with it after the
- * restatement may have been refused on the fence. The fence is renewed.
- * Logged once while this copy holds the duty (at most once per claim). It is
- * inferred from fences handed out, not from refusals: a work may ask for the
- * fence only to check that it still holds the duty (the sweep timer, the
- * compaction tick), and a commit made in the same beat just before the
- * restatement went through. So the line can come without a refusal.
+ * version (another copy's compaction), and a commit the duty's work made with
+ * the old fence was refused on it. The fence is renewed at once. Logged once
+ * while this copy holds the duty (at most once per claim), and only for a
+ * refusal the work reported ({@link DutyHandle.fenceRefused}) whose re-read
+ * found the record under another version than the refused fence's (carry 27,
+ * D-20-18; until 20-02 it was inferred from fences handed out, and could come
+ * without a refusal). A fence renewed at a beat or a retry with no refusal
+ * reported logs nothing.
  *
- * @since v2.0 (Phase 19)
+ * @since v2.0 (Phase 19); exact since Phase 20 (20-02)
  */
 export function dutyFenceLine(name: DutyName, epoch: number): string {
   return (
     `MCPack: warning: the ${name} duty's fence went stale while this copy held it (epoch ${epoch}): its epoch record was restated under a new version, ` +
     "as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty."
   );
+}
+
+/**
+ * Whether a commit made with `fence` in its `expect` was refused on one of
+ * the fence's keys (carry 27): what a duty's work reports to
+ * {@link DutyHandle.fenceRefused}.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function refusedOnFence(fence: Readonly<Record<string, number>>, result: CommitResult): boolean {
+  return !result.ok && Object.keys(fence).some((key) => result.conflict === `version:${key}`);
 }
 
 /**
@@ -367,10 +386,25 @@ export interface DutyHandle {
   /** Takeovers this copy made (§8). */
   readonly takeovers: number;
   /**
+   * Reported refusals the duty's re-read put down to the fence (carry 27): the record restated under another version,
+   * or another copy's claim. Since this copy started; `metrics().duties.<name>.fenceRefusals` reads it (draft §9, 20-10).
+   * Every duty but the listener reports its refused commits; the listener makes no fenced commit, so its count stays 0.
+   */
+  readonly fenceRefusals: number;
+  /**
    * The epoch record's version for a commit's `expect`, so a lost duty can't commit as holder; null when not held.
    * It follows the record when another copy's compaction restates it (NEW-1).
    */
   fence(): Readonly<Record<string, number>> | null;
+  /**
+   * A commit made with `fence` (this duty's, from {@link DutyHandle.fence}) was refused on the fence's key
+   * ({@link refusedOnFence}), or a fence read fresh was no longer current (carry 27, D-20-18). The duty reads its
+   * epoch record again as its next operation, without waiting for a beat or a retry: its own claim under a new version
+   * renews the fence (the first such refusal of a claim logs {@link dutyFenceLine}), another copy's claim gives the
+   * duty up. Returns at once: the re-read may stop the duty's work, which may wait for the caller. A fence of an
+   * earlier claim, or while the duty isn't held, is ignored.
+   */
+  fenceRefused(fence: Readonly<Record<string, number>>): void;
 }
 
 /**
@@ -425,6 +459,18 @@ export interface DutiesOptions {
 }
 
 /**
+ * One duty in `metrics().duties` (§8; `fenceRefusals` since draft §9, 20-10).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface DutyMetrics {
+  readonly held: boolean;
+  readonly epoch: number;
+  readonly takeovers: number;
+  readonly fenceRefusals: number;
+}
+
+/**
  * The duties of one copy.
  *
  * @since v2.0 (Phase 19)
@@ -432,7 +478,10 @@ export interface DutiesOptions {
 export interface Duties {
   /** Add a duty's work (once per name until unregistered); it is tried at once when the duties run. */
   register(name: DutyName, work: DutyWork, options?: { readonly socket?: string }): DutyHandle;
-  /** Stop a duty's work and release it, so another copy takes it at its next try. */
+  /**
+   * Stop a duty's work and release it, so another copy takes it at its next try. Its metrics keep their last values,
+   * and a registration again goes on from them (20-11a).
+   */
   unregister(name: DutyName): Promise<void>;
   /** Whether this copy holds the duty now. */
   held(name: DutyName): boolean;
@@ -446,8 +495,8 @@ export interface Duties {
   resign(): Promise<void>;
   /** A clean stop: every duty's work stopped and released. Idempotent. */
   stop(): Promise<void>;
-  /** §8 `duties`. */
-  metrics(): Readonly<Record<DutyName, { readonly held: boolean; readonly epoch: number; readonly takeovers: number }>>;
+  /** §8 `duties`, with each handle's {@link DutyHandle.fenceRefusals} (draft §9); an unregistered duty's last values. */
+  metrics(): Readonly<Record<DutyName, DutyMetrics>>;
 }
 
 /** The heartbeat's time as a copy last read it (I-6). */
@@ -472,9 +521,9 @@ interface Slot {
   takeovers: number;
   /**
    * What runs on the duty: one operation at a time. A beat finding one running skips its turn; a retry waits for a
-   * beat, and skips its turn behind a retry or a stop.
+   * beat or a refusal's re-read, and skips its turn behind a retry or a stop; a refusal's re-read waits for any.
    */
-  busy: 'retry' | 'beat' | 'stop' | undefined;
+  busy: 'retry' | 'beat' | 'refused' | 'stop' | undefined;
   /** Resolves when the running operation ends. */
   idle: Promise<void>;
   removed: boolean;
@@ -488,10 +537,12 @@ interface Slot {
   claiming: boolean;
   /** The last heartbeat time this copy wrote (I-6: each write is later, so every beat moves the heartbeat). */
   wrote: number;
-  /** A fence was handed out since the holder last looked at its record (NEW-1). */
-  fenced: boolean;
+  /** The versions this claim's fence has named (carry 27): a reported refusal of any other fence isn't this claim's. */
+  fences: Set<number>;
   /** The fence-refused warning was logged for this claim (NEW-1). */
   fenceWarned: boolean;
+  /** {@link DutyHandle.fenceRefusals}. */
+  fenceRefusals: number;
 }
 
 /**
@@ -510,9 +561,16 @@ export function createDuties(options: DutiesOptions): Duties {
   const retryMs = options.retryMs ?? DUTY_RETRY_MS;
   const log = options.log ?? ((line: string) => console.error(line));
   const slots = new Map<DutyName, Slot>();
+  /**
+   * Duties unregistered (the approver listener closed; 20-11a: a shutdown gives up four at once), so `metrics()`
+   * keeps their last values, and a duty registered again goes on counting: since this copy started (draft §9).
+   */
+  const retired = new Map<DutyName, Slot>();
   let started = false;
   let resigned = false;
   let closed = false;
+  let resigning: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
   let retryTimer: ReturnType<typeof setInterval> | undefined;
   let beatTimer: ReturnType<typeof setInterval> | undefined;
   const logged = new Set<string>();
@@ -594,11 +652,15 @@ export function createDuties(options: DutiesOptions): Duties {
     return { record, version: found?.version ?? 0 };
   };
 
-  /** Whether the journal's epoch is still this copy's (N-1); false when it can't be read. */
+  /** Whether `record` is this copy's claim: its epoch and its writer (a claim always writes a higher epoch). */
+  const ours = (slot: Slot, record: DutyRecord | undefined): record is DutyRecord =>
+    record !== undefined && record.epoch === slot.epoch && record.writer === options.writer();
+
+  /** Whether the journal still has this copy's claim, its epoch and its writer (N-1; carry 24); false when it can't be read. */
   const epochCurrent = async (slot: Slot): Promise<boolean> => {
     try {
       await store.catchUp();
-      return readDutyRecord((await store.get<unknown>(dutyKey(slot.name)))?.value)?.epoch === slot.epoch;
+      return ours(slot, readDutyRecord((await store.get<unknown>(dutyKey(slot.name)))?.value));
     } catch {
       return false;
     }
@@ -629,7 +691,7 @@ export function createDuties(options: DutiesOptions): Duties {
     slot.held = true;
     slot.seen = undefined;
     slot.reading = undefined;
-    slot.fenced = false;
+    slot.fences = new Set([mine.version]);
     slot.fenceWarned = false;
     // Counted with the epoch, before the work starts (the listener's may wait on a health request).
     if (takeover !== undefined) {
@@ -649,25 +711,15 @@ export function createDuties(options: DutiesOptions): Duties {
     return true;
   };
 
-  /** Whether `record` is this copy's claim: its epoch and its writer (a claim always writes a higher epoch). */
-  const ours = (slot: Slot, record: DutyRecord | undefined): record is DutyRecord =>
-    record !== undefined && record.epoch === slot.epoch && record.writer === options.writer();
-
   /**
    * The journal has this copy's claim under `version` (NEW-1): the fence
    * follows it. Another copy's compaction restates the record under a new
-   * version. A commit made after that with a fence handed out since the last
-   * look was refused; whether one was isn't known here, so a renewal after
-   * any hand-out is logged, once while this copy holds the duty.
+   * version. Silent: only a refusal the work reports is logged (carry 27).
    */
   const renew = (slot: Slot, version: number): void => {
-    const handedOut = slot.fenced;
-    slot.fenced = false;
     if (version === slot.version) return;
     slot.version = version;
-    if (!handedOut || slot.fenceWarned) return;
-    slot.fenceWarned = true;
-    log(dutyFenceLine(slot.name, slot.epoch));
+    slot.fences.add(version);
   };
 
   /**
@@ -691,6 +743,38 @@ export function createDuties(options: DutiesOptions): Duties {
     slot.held = false;
     if (reason !== 'lost' && (await epochCurrent(slot))) write(slot, 0);
     releaseLock(slot);
+  };
+
+  /**
+   * A commit with the fence naming `version` was refused on it (carry 27): read
+   * the epoch record from what the copy has read (the refused commit read the
+   * restated journal first; no catch-up). Another copy's claim gives the duty
+   * up; this copy's under another version renews the fence, and the first
+   * such refusal of the claim is logged; under the same version, the refusal
+   * wasn't the fence's (a batch it shared the key with failed), so nothing
+   * changes. An unreadable record is the retry's to act on.
+   */
+  const reread = async (slot: Slot, version: number): Promise<void> => {
+    if (!slot.held || resigned || closed || slot.removed) return;
+    let found: Versioned<unknown> | undefined;
+    try {
+      found = await store.get<unknown>(dutyKey(slot.name));
+    } catch {
+      return;
+    }
+    const record = readDutyRecord(found?.value);
+    if (!ours(slot, record)) {
+      slot.fenceRefusals += 1;
+      log(dutyLostLine(slot.name, slot.epoch, { record }));
+      await giveUp(slot, 'lost');
+      return;
+    }
+    if (found!.version === version) return;
+    slot.fenceRefusals += 1;
+    renew(slot, found!.version);
+    if (slot.fenceWarned) return;
+    slot.fenceWarned = true;
+    log(dutyFenceLine(slot.name, slot.epoch));
   };
 
   /**
@@ -875,7 +959,7 @@ export function createDuties(options: DutiesOptions): Duties {
   };
 
   /** Run `op` on the slot as `kind` unless an operation is running there. */
-  const exclusive = async (slot: Slot, kind: 'retry' | 'beat' | 'stop', op: (slot: Slot) => Promise<void>): Promise<void> => {
+  const exclusive = async (slot: Slot, kind: NonNullable<Slot['busy']>, op: (slot: Slot) => Promise<void>): Promise<void> => {
     if (slot.busy !== undefined) return;
     slot.busy = kind;
     let done!: () => void;
@@ -888,20 +972,21 @@ export function createDuties(options: DutiesOptions): Duties {
     }
   };
 
-  /** Wait for whatever runs on the slot, then stop it with `op`. */
-  const after = async (slot: Slot, op: (slot: Slot) => Promise<void>): Promise<void> => {
+  /** Wait for whatever runs on the slot, then run `op` as `kind` (a stop, or a refusal's re-read). */
+  const after = async (slot: Slot, op: (slot: Slot) => Promise<void>, kind: 'stop' | 'refused' = 'stop'): Promise<void> => {
     while (slot.busy !== undefined) await slot.idle;
-    await exclusive(slot, 'stop', op);
+    await exclusive(slot, kind, op);
   };
 
   /**
    * One retry. A beat running on the slot (a standby's heartbeat read, a holder's work check) is waited for, then
    * the retry runs: a retry is never lost to a beat. The heartbeat timer starts before the retry timer (I-3), so
    * every fifth beat comes just ahead of a retry; skipping that retry held a killed holder's duty back a whole retry
-   * interval (DU-6). A retry or a stop running already does the retry's work, or makes it moot.
+   * interval (DU-6). A refusal's re-read is waited for the same way (carry 27). A retry or a stop running already
+   * does the retry's work, or makes it moot.
    */
   const retryAfterBeat = async (slot: Slot): Promise<void> => {
-    while (slot.busy === 'beat') await slot.idle;
+    while (slot.busy === 'beat' || slot.busy === 'refused') await slot.idle;
     await exclusive(slot, 'retry', retry);
   };
 
@@ -927,6 +1012,8 @@ export function createDuties(options: DutiesOptions): Duties {
   return {
     register(name, work, registerOptions = {}) {
       if (slots.has(name)) throw new Error(`MCPack: internal: the ${name} duty is already registered.`);
+      const before = retired.get(name);
+      retired.delete(name);
       const slot: Slot = {
         name,
         work,
@@ -935,9 +1022,10 @@ export function createDuties(options: DutiesOptions): Duties {
         handle: undefined as unknown as DutyHandle,
         held: false,
         lockHeld: false,
-        epoch: 0,
+        // The last epoch read, the takeovers and refused fences since this copy started: a re-registration goes on.
+        epoch: before?.epoch ?? 0,
         version: 0,
-        takeovers: 0,
+        takeovers: before?.takeovers ?? 0,
         busy: undefined,
         idle: Promise.resolve(),
         removed: false,
@@ -946,8 +1034,9 @@ export function createDuties(options: DutiesOptions): Duties {
         watching: undefined,
         claiming: false,
         wrote: 0,
-        fenced: false,
+        fences: new Set(),
         fenceWarned: false,
+        fenceRefusals: before?.fenceRefusals ?? 0,
       };
       (slot as { handle: DutyHandle }).handle = Object.freeze({
         name,
@@ -963,10 +1052,14 @@ export function createDuties(options: DutiesOptions): Duties {
         get takeovers() {
           return slot.takeovers;
         },
-        fence: () => {
-          if (!slot.held) return null;
-          slot.fenced = true;
-          return Object.freeze({ [dutyKey(name)]: slot.version });
+        get fenceRefusals() {
+          return slot.fenceRefusals;
+        },
+        fence: () => (slot.held ? Object.freeze({ [dutyKey(name)]: slot.version }) : null),
+        fenceRefused: (fence: Readonly<Record<string, number>>) => {
+          const version = fence[dutyKey(name)];
+          if (version === undefined || !slot.held || !slot.fences.has(version)) return;
+          void after(slot, (s) => reread(s, version), 'refused');
         },
       });
       slots.set(name, slot);
@@ -978,6 +1071,7 @@ export function createDuties(options: DutiesOptions): Duties {
       if (slot === undefined) return;
       slot.removed = true;
       slots.delete(name);
+      retired.set(name, slot);
       await after(slot, (s) => giveUp(s, 'stopped'));
     },
     held: (name) => slots.get(name)?.held === true,
@@ -1002,23 +1096,28 @@ export function createDuties(options: DutiesOptions): Duties {
     },
     tick,
     beat,
-    async resign() {
-      if (resigned || closed) return;
+    // 20-RV-10: a second call, while the first still runs or after it, gets the first's promise: it resolves only
+    // once the work has stopped and the locks are released. A resignation after a stop began shares the stop's.
+    resign() {
+      if (resigning !== undefined) return resigning;
+      if (closed) return stopping ?? Promise.resolve();
       resigned = true;
       stopTimers();
-      await Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'resigned'))));
+      resigning = Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'resigned')))).then(() => undefined);
+      return resigning;
     },
-    async stop() {
-      if (closed) return;
+    stop() {
+      if (stopping !== undefined) return stopping;
       closed = true;
       stopTimers();
-      await Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'stopped'))));
+      stopping = Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'stopped')))).then(() => undefined);
+      return stopping;
     },
     metrics() {
-      const out = {} as Record<DutyName, { readonly held: boolean; readonly epoch: number; readonly takeovers: number }>;
+      const out = {} as Record<DutyName, DutyMetrics>;
       for (const name of DUTY_NAMES) {
-        const slot = slots.get(name);
-        out[name] = Object.freeze({ held: slot?.held === true, epoch: slot?.epoch ?? 0, takeovers: slot?.takeovers ?? 0 });
+        const slot = slots.get(name) ?? retired.get(name);
+        out[name] = Object.freeze({ held: slot?.held === true, epoch: slot?.epoch ?? 0, takeovers: slot?.takeovers ?? 0, fenceRefusals: slot?.fenceRefusals ?? 0 });
       }
       return Object.freeze(out);
     },

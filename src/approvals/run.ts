@@ -66,6 +66,7 @@
  * | a result | `completed`, stored | `completed`, stored |
  * | a tool error result | `failed`, stored, usage released | `uncertain` (`tool_error`), stored for the operator, a dead letter |
  * | no answer in the handler timeout | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`handler_timeout`), still reserved, a dead letter |
+ * | no answer at all: the connection to the tool lost mid-call, or another failure MCPack made itself (20-FIX-3, `isNoAnswer`) | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`lost_reply`), still reserved, a dead letter |
  *
  * A result that comes after the timeout settles that execution through the
  * same compare-and-set (`running` or `uncertain`, same execution); it changes
@@ -81,6 +82,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import type { Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
@@ -88,8 +90,8 @@ import { open } from '../crypto/seal.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { matchesContentHash, requestKeyOf } from '../holds/hold-store.js';
-import type { BatchParts, CallHoldRecord, ExecutionRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredRequest } from '../holds/hold-store.js';
+import { matchesContentHash, readStoredPrincipal, requestKeyOf } from '../holds/hold-store.js';
+import type { BatchParts, CallHoldRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
 import { operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
@@ -145,6 +147,13 @@ export interface RunnerOptions {
   readonly queue: ReservationQueue;
   /** Send the run to the tool with the run's handler context. */
   dispatch(call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult>;
+  /**
+   * Handed each run's answer at dispatch, as `dispatchReserved`'s `track`
+   * (20-RV-2): settled once a late result's records are committed. The gate
+   * counts it as work in flight for shutdown's step 2; {@link Runner.idle}
+   * doesn't wait for it.
+   */
+  readonly track?: ((answered: Promise<void>) => void) | undefined;
   /** Gate time. */
   now(): number;
 }
@@ -193,6 +202,18 @@ export type RunVerdict =
     }
   | { readonly kind: 'started'; readonly executionId: string };
 
+/**
+ * The rules a final refusal's record fires: the refusal (`hold.<refusal>`),
+ * then the rule that decided it, once when they are the same ID
+ * (`hold.request_unreadable`).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function finalRules(verdict: { readonly refusal: HoldRefusal; readonly rule: string }): readonly string[] {
+  const refusal = `hold.${verdict.refusal}`;
+  return verdict.rule === refusal ? [refusal] : [refusal, verdict.rule];
+}
+
 /** @since v2.0 (Phase 18) */
 export interface Runner {
   attempt(input: RunAttempt): Promise<RunVerdict>;
@@ -222,10 +243,11 @@ function engineFailed(decision: Decision): boolean {
 
 /**
  * Check 2: a hold's stored request, opened under its associated data and
- * matched against the hold's tool and keyed content hash. `key_unavailable`
- * when it was sealed under a key ID this copy lacks; `unreadable` when it is
- * gone, doesn't open, or doesn't match. The dead-letter view opens it the same
- * way (18-12).
+ * matched against the hold's tool and keyed content hash, its principal
+ * checked again as it is read ({@link readStoredPrincipal}; draft §8.1).
+ * `key_unavailable` when it was sealed under a key ID this copy lacks;
+ * `unreadable` when it is gone, doesn't open, doesn't match, or its principal
+ * fails the check. The dead-letter view opens it the same way (18-12).
  *
  * @since v2.0 (Phase 18)
  */
@@ -249,7 +271,10 @@ export async function openStoredRequest(
   if (stored.tool !== record.tool || !matchesContentHash(holds.contentKey(), record.tool, canonicalise(stored.args), record.contentHash)) {
     return { kind: 'unreadable' };
   }
-  return { kind: 'ok', stored };
+  // Only the checked copy of the sealed principal is used (draft §8.1).
+  const principal = readStoredPrincipal(stored.principal);
+  if (principal === undefined) return { kind: 'unreadable' };
+  return { kind: 'ok', stored: { ...stored, principal } };
 }
 
 /**
@@ -270,7 +295,7 @@ export function createRunner(opts: RunnerOptions): Runner {
   const checkAndStart = async (
     input: RunAttempt,
     stored: StoredRequest,
-  ): Promise<RunVerdict | { readonly kind: 'go'; readonly staged: StagedCall; readonly run: RunContext; readonly execution: ExecutionRecord }> => {
+  ): Promise<RunVerdict | { readonly kind: 'go'; readonly staged: StagedCall; readonly run: RunContext; readonly execution: StoredExecution }> => {
     const { holdId, hold } = input;
     const { record } = hold;
     const final = (refusal: HoldRefusal, rule: string, generic = false): RunVerdict =>
@@ -371,7 +396,7 @@ export function createRunner(opts: RunnerOptions): Runner {
     // The start batch: the hold moves to executing with a new execution, under one compare-and-set
     // with the reservation and the decision's own parts.
     const timeoutMs = rule?.handlerTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
-    const execution: ExecutionRecord = {
+    const execution: StoredExecution = {
       id: executionId,
       attempt: record.executions.length + 1,
       startedAt: now,
@@ -432,17 +457,20 @@ export function createRunner(opts: RunnerOptions): Runner {
   /** Settle one execution and its operation in one durable batch, by the tool's `sideEffects`. */
   const settle = async (
     run: RunContext,
-    execution: ExecutionRecord,
+    execution: StoredExecution,
     sideEffects: NormalisedToolRule['sideEffects'],
     settlement: Settlement,
   ): Promise<CallToolResult | undefined> => {
     const now = opts.now();
     const none = sideEffects === 'none';
     let outcome: 'completed' | 'failed' | 'uncertain';
-    let errorClass: ExecutionRecord['errorClass'];
+    let errorClass: StoredExecution['errorClass'];
     let result: CallToolResult | undefined;
     let usage: UsageChange = 'keep';
-    if (settlement.kind === 'result' || settlement.kind === 'late') {
+    // A failure MCPack made itself (isNoAnswer: the connection lost mid-call) is no answer from the tool, never its
+    // error: a lost reply (20-FIX-3).
+    const answered = (settlement.kind === 'result' || settlement.kind === 'late') && !isNoAnswer(settlement.result);
+    if (answered) {
       result = settlement.result;
       if (result.isError !== true) outcome = 'completed';
       else if (none) {
@@ -463,19 +491,29 @@ export function createRunner(opts: RunnerOptions): Runner {
     }
     const late = settlement.kind === 'late';
     const opStatus: OperationRecord['status'] = outcome;
-    // The operation lives as long as its hold (its `keepUntil` stays null, 18-12).
+    // The operation lives as long as its hold (its `keepUntil` stays null, 18-12). What it becomes doesn't depend
+    // on `late` (contracts draft §4.3): an on-time result meets an operator's settlement as a late one does.
     await quotas.settleOperation({
       opKey: execution.opKey,
       now,
       change: (op) => {
-        if (!late || op.status === 'reserved' || op.status === 'running' || op.status === 'uncertain') return { ...op, status: opStatus };
+        // The run's own settlement. A tool error after uncertain (§4.3 (a)) leaves it uncertain, its usage kept; the
+        // hold store adds one record and no event (at most one hold.uncertain event per execution).
+        if (op.status === 'reserved' || op.status === 'running' || op.status === 'uncertain') return { ...op, status: opStatus };
         // A `sideEffects: 'none'` run that failed: a late answer changes nothing (GN-4).
         if (op.status === 'failed') return undefined;
-        // An operator settled it first (18-12). A late success after "not done" is charged again
+        // An operator settled it first (§4.3 (b); 18-12). A success after "not done" is charged again
         // (RD-13); anything else leaves the operation as settled and goes to evidence only.
         return op.status === 'released' && outcome === 'completed' ? { ...op, status: 'completed' } : op;
       },
-      usage: (before) => (late && before.status === 'released' ? (outcome === 'completed' ? 'charge' : 'keep') : usage),
+      // After an operator's settlement (the operation `released` or `completed`): a contradicted success charges
+      // again, and every other result keeps what the operator decided, a failed result after "done" included.
+      usage: (before) =>
+        before.status === 'released' || before.status === 'completed'
+          ? before.status === 'released' && outcome === 'completed'
+            ? 'charge'
+            : 'keep'
+          : usage,
       extra: () =>
         holds.executionParts({
           holdId: run.holdId,
@@ -485,6 +523,7 @@ export function createRunner(opts: RunnerOptions): Runner {
           ...(result === undefined ? {} : { result }),
           decisionId: run.decisionId,
           late,
+          ...(answered ? {} : { noAnswer: true }),
           now,
         }),
     });
@@ -496,7 +535,7 @@ export function createRunner(opts: RunnerOptions): Runner {
    * comes. One execution's settlements run one at a time, in order, so a
    * late result never reads the records before the timeout's own write.
    */
-  const dispatch = (staged: StagedCall, run: RunContext, execution: ExecutionRecord): void => {
+  const dispatch = (staged: StagedCall, run: RunContext, execution: StoredExecution): void => {
     const rule = ruleOf(staged.tool);
     const sideEffects = rule?.sideEffects ?? 'once';
     let order: Promise<unknown> = Promise.resolve();
@@ -512,8 +551,9 @@ export function createRunner(opts: RunnerOptions): Runner {
         return done;
       },
     };
-    // The run has no caller: its own signal, aborted only by the handler timeout.
-    const started = dispatchReserved((call, signal) => opts.dispatch(call, run, signal), staged, new AbortController().signal, reserved);
+    // The run has no caller: its own signal, aborted only by the handler timeout. Its answer, a late one included, is
+    // tracked from dispatch (20-RV-2).
+    const started = dispatchReserved((call, signal) => opts.dispatch(call, run, signal), staged, new AbortController().signal, reserved, opts.track);
     const tracked = started.then(ignore, ignore);
     running.add(tracked);
     void tracked.finally(() => running.delete(tracked));
@@ -531,7 +571,7 @@ export function createRunner(opts: RunnerOptions): Runner {
 
       // Check 3: the caller-status hook, outside the turn and any write.
       const status = await input.status.ask(stored.principal, { tool: record.tool, role: stored.role ?? undefined });
-      if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_failed' };
+      if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_unavailable' };
       if (status === 'inactive') return { kind: 'final', refusal: 'caller_inactive', rule: 'caller.inactive' };
 
       // Check 4's policy, and check 5's visibility under the current role mapping.

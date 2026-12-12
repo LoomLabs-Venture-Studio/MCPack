@@ -21,89 +21,18 @@
  * ({@link fileEvidenceSink}, `src/evidence/file-sink.ts`) writes under
  * `<journal.dir>/evidence/`.
  *
+ * The contract types (`EvidenceSink`, `CheckpointStore`, `Checkpoint`) are
+ * declared in `src/contracts.ts` (20-14b; contracts draft §1.2) and
+ * re-exported here.
+ *
  * @since v2.0 (Phase 19)
  */
+
+import type { Checkpoint, CheckpointStore, EvidenceRecord, EvidenceSink } from '../contracts.js';
 import { describeValue } from '../roles.js';
-import type { Digest, EvidenceRecord, HashSetting } from '../state/store.js';
+import { fileSinkReopen } from './file-sink.js';
 
-// ─── ADR-004's contracts **[PUBLIC, STABLE]** ──────────────────────────────────
-
-/**
- * One checkpoint in the checkpoint store (ADR-001 §4.5, ADR-004 decision 7).
- * The store keeps one chain of checkpoints per deployment: each names the one
- * before it, so the gate can extend the chain only from the latest, which it
- * reads and verifies its journal against at startup before it appends
- * anything (19-13).
- *
- * @since v2.0 (Phase 19)
- */
-export interface Checkpoint {
-  readonly v: 0;
-  /** Deployment ID from configuration. The store keeps one chain per deployment and answers reads only for it. */
-  readonly deployment: string;
-  /** Journal chain: the sequence number of the last record covered, and that record's `hash`. */
-  readonly seq: number;
-  readonly head: Digest;
-  /** Evidence-only chain: the `evidenceSeq` of the last evidence record covered, and that record's `hash`. */
-  readonly evidenceSeq: number;
-  readonly evidenceHead: Digest;
-  readonly policyHash: Digest;
-  /** The setting for every record after `seq`: the new one on a switch announcement, otherwise the active one. Never weaker than the previous checkpoint's (decision 9). */
-  readonly setting: HashSetting;
-  readonly ts: number;
-  /** Digest of the RFC 8785 canonical JSON of the checkpoint this one extends, in the method that checkpoint's `setting` names; null only on the deployment's first checkpoint. */
-  readonly prev: Digest | null;
-}
-
-/**
- * Where tamper evidence comes from: a store the operator can't rewrite
- * (decision 7). Both calls are authenticated with the sink adapter's own
- * credentials and scoped to one deployment. A store that can only append
- * blindly doesn't qualify.
- *
- * @since v2.0 (Phase 19)
- */
-export interface CheckpointStore {
-  /** Where the store keeps checkpoints, as its adapter is configured. Only 'remote' counts as the off-machine tamper alarm (ADR-001 §4.8), which is never a basis for enforce mode; the reference file sink is 'local'. */
-  readonly location: 'local' | 'remote';
-  /**
-   * Compare-and-append. The store accepts `cp` only if `cp.prev` is the digest of its latest checkpoint for the
-   * deployment (null when it has none), `cp.seq` is greater than that checkpoint's and `cp.evidenceSeq` no smaller;
-   * a `cp` equal to its latest is acknowledged again. Otherwise it answers 'conflict' and keeps its history unchanged.
-   * Resolving `ok: true` is the acknowledgement.
-   */
-  append(cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }>;
-  /** The latest checkpoint the store acknowledged for this deployment, or null. The gate reads it at startup before it appends anything (ADR-001 §4.5). */
-  latest(signal: AbortSignal): Promise<Checkpoint | null>;
-}
-
-/**
- * Where records end up. Core's durable local buffer (the journal) writes and
- * fsyncs each record before its decision takes effect; the drain sends them
- * to the sink asynchronously and records what the sink acknowledged. A sink
- * must tolerate replays of records it already acknowledged (idempotent by
- * `evidenceSeq`). It can verify the evidence-only chain (`evidenceSeq`,
- * `evidencePrev`) of what it holds by itself, with `verifyEvidenceChain`.
- *
- * **`ackedThroughSeq` is an `evidenceSeq`** (D-19-24): the highest one the
- * sink holds durably, after this batch. It never moves back: a lower answer
- * than an earlier one is ignored, and an answer above the batch's last
- * record counts as that record.
- *
- * `write` gets at most 1 MiB of records at a time, in `evidenceSeq` order and
- * contiguous after what the sink acknowledged. A call that takes longer than
- * `evidence.sinkTimeoutMs`, throws or rejects is a failure: the drain aborts
- * `signal` and sends the same records again later, with backoff.
- *
- * @since v2.0 (Phase 19)
- */
-export interface EvidenceSink {
-  readonly name: string;
-  write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
-  /** Present only when the sink keeps checkpoints (decision 7). Without it there is no tamper evidence, and a switch isn't anchored outside. */
-  readonly checkpoints?: CheckpointStore;
-  close(): Promise<void>;
-}
+export type { Checkpoint, CheckpointStore, EvidenceSink } from '../contracts.js';
 
 // ─── `config.evidence` (§6.1) ───────────────────────────────────────────────────
 
@@ -202,9 +131,16 @@ export function readEvidenceConfig(value: unknown, hasJournal: boolean): Resolve
   });
 }
 
-/** `config.evidence.sink`: an `EvidenceSink`, each field read once; undefined for the default. */
+/**
+ * `config.evidence.sink`: an `EvidenceSink`, each field read once into a
+ * frozen adapter; undefined for the default. MCPack's own file sink
+ * (`fileEvidenceSink`, recognised by identity: it has a reopen) is returned as
+ * it is: it is frozen already, and the drain finds its reopen on it (carry
+ * 22, 20-02; plan 19-12, review I-5).
+ */
 function readSink(value: unknown): EvidenceSink | undefined {
   if (value === undefined) return undefined;
+  if (fileSinkReopen(value) !== undefined) return value as EvidenceSink;
   const shape = 'an EvidenceSink { name, write, close, checkpoints? }';
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error(`MCPack: config.evidence.sink must be ${shape}, but it is ${describeValue(value)}.`);

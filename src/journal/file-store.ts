@@ -95,6 +95,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import type { Checkpoint } from '../evidence/sink.js';
@@ -142,7 +143,7 @@ import type { CompactionStatus, CompactOptions, CompactOutcome, RetiredRecord, S
 import { createFileDurably, linkDurably, renameDurably } from './dir.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps, JournalFailure } from './fileops.js';
-import { canonicalJson, checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
+import { checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import type { LockProvider } from './locks.js';
 import { createRecordSizes } from './sizes.js';
@@ -393,6 +394,11 @@ export interface FileStateStore extends StateStore {
   readonly headSeq: number;
   /** Catch up on other copies' batches now, without the write lock (what `fresh` reads do first; 19-08). */
   catchUp(): Promise<void>;
+  /**
+   * Flush every batch queued now, `durable: false` ones included, without closing (20-11a: a shutdown's final
+   * drain reads only durable records). Resolves at once when the store isn't open or the journal failed.
+   */
+  flush(): Promise<void>;
   /** The highest configuration generation read above this copy's, or null (ADR-001 §4.7 item 10). */
   readonly supersededBy: number | null;
   journalMetrics(): JournalMetrics;
@@ -1951,7 +1957,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         durable: true,
         decides: false,
         notAfter: undefined,
-        bytes: prepared.reduce((sum, p) => sum + frameBound(Buffer.byteLength(canonicalJson(p.body), 'utf8') + 64), 0),
+        bytes: prepared.reduce((sum, p) => sum + frameBound(Buffer.byteLength(canonicalise(p.body, { undefinedMembers: 'omit' }), 'utf8') + 64), 0),
         done: (written, at) => {
           written.forEach((record, i) => {
             applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time);
@@ -2060,13 +2066,13 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return out;
   };
 
-  const close = async (): Promise<void> => {
+  const close = async (closeOptions: { readonly timeoutMs?: number } = {}): Promise<void> => {
     if (state === 'closed') return;
     const wasOpen = state === 'open';
     state = 'closed';
     if (!wasOpen) return;
     // Bounded (19-07 carry): a write lock another process never releases doesn't hold close forever.
-    await writer!.drain({ timeoutMs: options.closeTimeoutMs ?? timeoutMs });
+    await writer!.drain({ timeoutMs: closeOptions.timeoutMs ?? options.closeTimeoutMs ?? timeoutMs });
     await catching;
     if (ownsWriteLock) await ownLock?.close();
     await fileOps.close(cursor!.fd).catch(() => undefined);
@@ -2096,6 +2102,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     async catchUp() {
       ensureOpen();
       await catchUp();
+    },
+    async flush() {
+      if (state === 'open') await writer!.flushQueued();
     },
     get writerNumber() {
       return writerNumber;

@@ -96,7 +96,10 @@ export function holdWebhookUrl(value: unknown, where: string): URL {
  * @since v2.0 (Phase 18)
  */
 export interface WebhookSubscriberOptions {
-  /** Unique among the deployment's subscribers; it keys the acknowledged position. Default `webhook <origin><path>`. */
+  /**
+   * Unique among the deployment's subscribers; it keys the acknowledged position. Default `webhook <origin>` (scheme,
+   * host and port only: a path may carry a secret, and the name reaches logs and metrics).
+   */
   readonly name?: string;
   readonly url: string | URL;
   readonly scope: HoldEventSubscriber['scope'];
@@ -116,7 +119,7 @@ export function webhookSubscriber(options: WebhookSubscriberOptions): HoldEventS
   const signing = checkWebhookKey(options.keyRing?.active, 'the hold-event webhook keyRing.active');
   if (typeof options.now !== 'function') throw new Error('MCPack: the hold-event webhook needs the gate clock (now).');
   const now = options.now;
-  const name = options.name ?? `webhook ${url.origin}${url.pathname}`;
+  const name = options.name ?? `webhook ${url.origin}`;
   const scope = checkScope(options.scope, 'the hold-event webhook');
 
   return Object.freeze({

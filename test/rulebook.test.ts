@@ -2,16 +2,19 @@
  * The rulebook (18-06; `18-RULEBOOK-DRAFT.md`, signed off 2026-12-07):
  * validation rules 1 to 8, 10 and 11 (RB-*), the policy hash (RB-10), target
  * canonicalisation (SP-4, GN-5, RB-17), conditions on canonical values (GN-6),
- * plan-cap tables (FU-16, RB-21) and the startup wiring (VW-3, AP-15).
+ * plan-cap tables (FU-16, RB-21) and the startup wiring (VW-3, AP-15); rule
+ * IDs MCPack reserves (RV-1 to RV-3, 20-05a).
  */
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { ToolBackend } from '../src/backend.js';
 import { canonicalise } from '../src/canonical.js';
+import { PERSISTED_LIMITS, RESERVED_RULE_PREFIXES } from '../src/contracts.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import { canonicaliseTarget, evaluateCondition, forwardTarget, MAX_ROLLING_CAPS_PER_TOOL, MAX_TARGET_ELEMENTS, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
-import { normaliseRulebook, planApproverFor, planCapFor, policyHash } from '../src/rulebook/validate.js';
+import { MAX_ADMISSION_ENTRIES, normaliseRulebook, planApproverFor, planCapFor, policyHash } from '../src/rulebook/validate.js';
+import { recordBytesOf } from '../src/state/records.js';
 import type { RulebookContext } from '../src/rulebook/validate.js';
 import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -375,8 +378,41 @@ describe('rulebook: loading and normalising', () => {
 
   it('RB-8 admission: limits and per-role overrides are parsed', () => {
     const rb = clone();
-    rb.admission = { ...admission(), perRole: { 'ops-agent': { openPlans: 64 } } };
-    expect(load(rb).rb.admission).toEqual({ ...admission(), perRole: { 'ops-agent': { openPlans: 64 } } });
+    rb.admission = { ...admission(), perRole: { 'ops-agent': { openPlans: 40 } } };
+    expect(load(rb).rb.admission).toEqual({ ...admission(), perRole: { 'ops-agent': { openPlans: 40 } } });
+  });
+
+  it('20-RV-12 #4a: openPlans and pendingHolds, rulebook-wide or per role, are at most 50 (a person\'s admission record must fit recordBytes); the others are not capped; 50 is accepted', () => {
+    const at = (n: number) => ({ ...admission(), openPlans: n, pendingHolds: n });
+    const ok = clone();
+    ok.admission = { ...at(50), perRole: { 'ops-agent': { openPlans: 50, pendingHolds: 50 } } };
+    expect(load(ok).rb.admission.openPlans).toBe(50);
+    const refuses = (admissionOf: unknown, message: string): void => {
+      const rb = clone();
+      rb.admission = admissionOf;
+      expect(() => load(rb)).toThrow(`MCPack: config.rulebook.${message}`);
+    };
+    refuses(at(51), 'admission.openPlans must be an integer from 0 to 50, but it is number 51.');
+    refuses({ ...admission(), pendingHolds: 51 }, 'admission.pendingHolds must be an integer from 0 to 50, but it is number 51.');
+    refuses({ ...admission(), perRole: { 'ops-agent': { openPlans: 51 } } }, 'admission.perRole["ops-agent"].openPlans must be an integer from 0 to 50, but it is number 51.');
+    refuses({ ...admission(), perRole: { 'ops-agent': { pendingHolds: 120 } } }, 'admission.perRole["ops-agent"].pendingHolds must be an integer from 0 to 50, but it is number 120.');
+    const rate = clone();
+    rate.admission = { ...admission(), perMinute: 100_000, burst: 100_000, deploymentWide: 1_000_000 };
+    expect(load(rate).rb.admission.deploymentWide).toBe(1_000_000);
+  });
+
+  it('20-RV-12 #4a: at the cap, a person\'s admission record at its worst (50 open plans with the longest keys, 50 holds, 60 unused instants, the default above-cap limit) is within recordBytes with room to spare', () => {
+    const key = `plan/hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
+    const at = Number.MAX_SAFE_INTEGER;
+    const worst = {
+      open: Array.from({ length: MAX_ADMISSION_ENTRIES }, () => ({ key, expiresAt: at, auto: false })),
+      holds: Array.from({ length: MAX_ADMISSION_ENTRIES }, () => at),
+      rate: { tokens: 19.999999999999996, at, dry: true },
+      aboveCap: [at, at, at],
+      unused: Array.from({ length: MAX_ADMISSION_ENTRIES + 10 }, () => at),
+    };
+    const bytes = recordBytesOf(`admission/user/hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`, worst);
+    expect(bytes).toBeLessThan(PERSISTED_LIMITS.recordBytes - 2_500);
   });
 });
 
@@ -597,6 +633,52 @@ describe('rulebook: policy hash', () => {
     expect(hash).toBe(`sha384:${createHash('sha384').update(canonicalise(rb), 'utf8').digest('hex')}`);
     expect(policyHash(null)).toBe(`sha384:${createHash('sha384').update('null').digest('hex')}`);
     expect(policyHash(null)).toMatch(/^sha384:[0-9a-f]{96}$/);
+  });
+});
+
+describe('rulebook: rule IDs MCPack reserves (20-05a; contracts draft §2.1 rule 8, open item 3)', () => {
+  const rename = 'rename it, for example under a prefix of your own.';
+
+  it('RV-1: a denyIf ID under a reserved prefix, a hold.when ID equal to a bare prefix and a rolling cap ID under one are startup errors naming the field', () => {
+    refuses(
+      (rb) => (rb.tools.delete_rows.denyIf[0].id = 'hold.x'),
+      `MCPack: config.rulebook.tools["delete_rows"].denyIf[0].id is "hold.x", which is under MCPack's reserved prefix "hold."; ${rename}`,
+    );
+    refuses(
+      (rb) => (rb.tools.push.hold.when[0].id = 'rules'),
+      `MCPack: config.rulebook.tools["push"].hold.when[0].id is "rules", which is MCPack's reserved prefix "rules"; ${rename}`,
+    );
+    refuses(
+      (rb) => (rb.rollingCaps[0].id = 'quota.daily'),
+      `MCPack: config.rulebook.rollingCaps[0].id is "quota.daily", which is under MCPack's reserved prefix "quota."; ${rename}`,
+    );
+    refuses(
+      (rb) => (rb.tools.push.hold.when[1].id = 'record_too_large'),
+      `MCPack: config.rulebook.tools["push"].hold.when[1].id is "record_too_large", which is a rule ID MCPack reserves; ${rename}`,
+    );
+    for (const prefix of RESERVED_RULE_PREFIXES) {
+      refuses((rb) => (rb.tools.delete_rows.denyIf[0].id = prefix), 'denyIf[0].id', `reserved prefix "${prefix}"`);
+      refuses((rb) => (rb.tools.delete_rows.hold.when[0].id = `${prefix}.x`), 'when[0].id', `reserved prefix "${prefix}."`);
+      refuses((rb) => (rb.rollingCaps[1].id = `${prefix}.hourly`), 'rollingCaps[1].id', `reserved prefix "${prefix}."`);
+    }
+  });
+
+  it('RV-2: look-alikes load: holdings.x, my.hold, callx, record_too_large.x', () => {
+    const rb = clone();
+    rb.tools.delete_rows.denyIf[0].id = 'holdings.x';
+    rb.tools.push.hold.when[0].id = 'my.hold';
+    rb.tools.push.hold.when[1].id = 'callx';
+    rb.rollingCaps[0].id = 'record_too_large.x';
+    const loaded = load(rb).rb;
+    expect(loaded.tools.delete_rows!.denyIf[0]!.id).toBe('holdings.x');
+    expect(loaded.tools.push!.hold!.when.map((c) => c.id)).toEqual(['my.hold', 'callx']);
+    expect(loaded.rollingCaps[0]!.id).toBe('record_too_large.x');
+  });
+
+  it('RV-3: the check is validation only: the example rulebook\'s policy hash is what it was before it (576920b)', () => {
+    expect(policyHash(load().rb)).toBe(
+      'sha384:c6115067becbd420696c45f08f6f4abb7b74d6e1a33f47ac2403ad2fdf1c32efaf4fc0ccc5bd11307f216f27481a99fc',
+    );
   });
 });
 

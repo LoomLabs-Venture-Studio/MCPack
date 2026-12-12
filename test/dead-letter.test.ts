@@ -11,8 +11,9 @@
  * hand. Runs that must become uncertain hang on a promise the test may
  * release; handler timeouts are 50 ms of real time.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import { OAuthError, OAuthErrorCode, Server, bearerAuthChallengeResponse } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend, createWrapBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY } from '../src/backend.js';
@@ -28,6 +29,7 @@ import type { CallerStatusCheck } from '../src/approvals/caller-status.js';
 import { askProofVerifier, DEAD_LETTER_PAGE, DEAD_LETTER_PAGE_MAX, deadLetterRolesOf, PROOF_VERIFIER_TIMEOUT_MS } from '../src/approvals/dead-letter.js';
 import type { DeadLetterAction, DeadLetterView, ProofVerifier } from '../src/approvals/dead-letter.js';
 import { approverKeyOf } from '../src/approvals/rule-ar.js';
+import { RUN_DEADLINE_MARGIN_MS } from '../src/approvals/run.js';
 import { actionDigestOf, jsonDigest, signedAction, statementDigestOf } from '../src/approvals/statement.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import { HOLD_TEXTS } from '../src/holds/check-back.js';
@@ -38,6 +40,7 @@ import {
   deadLetterRetentionMs,
   holdKeyOf,
   requestKeyOf,
+  RESULT_RETENTION_MS,
   resultKeyOf,
 } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest } from '../src/holds/hold-store.js';
@@ -60,9 +63,12 @@ import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '.
 import type { MCPackHandlerContext, ToolDefinition } from '../src/types.js';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { testRing, textOf } from './support/counting-upstream.js';
-import { testPrincipal } from './support/gate-harness.js';
+import { testPrincipal, unreadablePrincipals } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { dedupingUpstream, testProofVerifier } from './support/proof-verifier.js';
+import { journalEvidence, journalHome, key as jkey, OPS as J_OPS, ring as jring, startGate } from './support/journal-gate.js';
+import type { JournalGate } from './support/journal-gate.js';
+import { MCPACK_EXIT } from '../src/journal/tool.js';
 
 const ISS = 'https://issuer.example.com';
 const TENANT = 'corp/t1';
@@ -885,7 +891,7 @@ describe('re-dispatching a dead letter', () => {
     expect(f.calls.length + g.calls.length).toBe(runs);
     // Each refusal is recorded with its reason.
     const refusals = (await f.evidence('dead_letter')).filter((e) => e.outcome === 'deny').map((e) => e.rulesFired[0]);
-    expect(refusals).toEqual(expect.arrayContaining(['hold.request_unreadable', 'hold.caller_inactive', 'caller.check_failed', 'hold.tool_not_available', 'hold.over_limits', 'hold.rules_changed', 'hold.policy_changed', 'hold.plan_expired']));
+    expect(refusals).toEqual(expect.arrayContaining(['hold.request_unreadable', 'hold.caller_inactive', 'caller.check_unavailable', 'hold.tool_not_available', 'hold.over_limits', 'hold.rules_changed', 'hold.policy_changed', 'hold.plan_expired']));
   });
 
   it('RD-6: budget across attempts: with room for one more call the re-dispatch is over_limits; with two, after any sequence of re-dispatches and settlements the charges equal the executions not settled as not done and never exceed the budget', async () => {
@@ -1133,7 +1139,7 @@ describe('retention and the sweep', () => {
     expect(await f.memory.get(requestKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
     expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
     const expired = (await f.fresh('dead_letter'))[0]!;
-    expect(expired).toMatchObject({ rulesFired: ['dead_letter.expired'], holdId, outcome: 'deny' });
+    expect(expired).toMatchObject({ rulesFired: ['dead_letter.retention_ended'], holdId, outcome: 'deny' });
     // Byte scan: no salt and no idempotency key anywhere in the store.
     const everything = JSON.stringify((await f.scan('')).map(([k, v]) => [k, v]));
     for (const secret of [view.requestSalt!, view.requesterSalt!, view.idempotencyKey!]) expect(everything).not.toContain(secret);
@@ -1322,7 +1328,7 @@ describe('late results and the idempotency key', () => {
     expect((await f.evidence('completed')).filter((e) => e.holdId === earlier.holdId).map((e) => e.rulesFired)).toEqual([
       ['hold.completed', 'settlement.contradicted', 'hold.earlier_execution'],
     ]);
-    // Only a late result can meet an operator's settlement.
+    // A non-result after an operator's settlement (here a second copy_died, with no answer) writes nothing (§4.3 (b)).
     const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.keys.request, now: () => f.now() });
     expect(await holds.executionParts({ holdId: done.holdId, executionId: (await f.record(done.holdId)).executions[0]!.id, outcome: 'uncertain', errorClass: 'copy_died', decisionId: 'dec_x', late: false, now: f.now() })).toBeUndefined();
   });
@@ -1430,4 +1436,376 @@ describe('late results and the idempotency key', () => {
       }
     }
   }, 120_000);
+});
+
+// ─── The evidence order of a re-dispatch (20-08; contracts draft §4.1, 19-FORMAT-DRAFT §3.5) ───
+
+const homes: string[] = [];
+afterEach(async () => {
+  for (const root of homes.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+/** A gate over a real journal (`test/support/journal-gate.ts`), with fixed key IDs. */
+async function journalGate(options: { rulebook?: Rulebook; answer?: (tool: string) => unknown } = {}) {
+  const home = await journalHome('mcpack-eo-dl-');
+  homes.push(home.root);
+  const keys = { content: jring(jkey('ct-1')), principal: jring(jkey('pr-1')), request: jring(jkey('req-1')) };
+  const g = await startGate(home, { keys, ...options });
+  return { home, keys, g };
+}
+
+/** Until the hold's latest execution has the outcome (the run's 50 ms handler timeout decides it), checked every 5 ms. */
+async function untilLatest(g: JournalGate, holdId: string, outcome: string): Promise<void> {
+  for (let i = 0; i < 400 && (await g.record(holdId))?.executions.at(-1)?.outcome !== outcome; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect((await g.record(holdId))?.executions.at(-1)?.outcome).toBe(outcome);
+}
+
+describe('EO: a re-dispatch writes its dead_letter record before the new run\'s authorized record (B-20-5)', () => {
+  it('EO-3: the dead_letter record (dead_letter.redispatched) comes directly before the new execution\'s authorized record, in the same batch; the chain and mcpack journal verify pass', async () => {
+    const { home, keys, g } = await journalGate();
+    const holdId = await g.deadLetter();
+    expect(await g.act(J_OPS, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+    await untilLatest(g, holdId, 'uncertain');
+    await g.close();
+    const { records, chain, verifyExit } = await journalEvidence(home, keys);
+    const mine = records.filter((r) => r.record['holdId'] === holdId);
+    expect(mine.map((r) => r.record['phase'])).toEqual(['held', 'approval', 'authorized', 'uncertain', 'dead_letter', 'authorized', 'uncertain']);
+    const redispatched = mine[4]!;
+    const authorized = mine[5]!;
+    expect(redispatched.record).toMatchObject({ outcome: 'allow', rulesFired: ['dead_letter.redispatched'] });
+    expect(authorized.record).toMatchObject({ outcome: 'allow', rulesFired: ['hold.run'] });
+    expect(authorized.record['evidenceSeq']).toBe((redispatched.record['evidenceSeq'] as number) + 1);
+    expect(authorized.batch).toBe(redispatched.batch);
+    expect(chain).toMatchObject({ ok: true });
+    expect(verifyExit).toBe(MCPACK_EXIT.ok);
+  });
+});
+
+// ─── Results after uncertain or an operator's settlement (20-08; contracts draft §4.3, B-20-6, B-20-12) ───
+
+const toolError = (text: string): CallToolResult => ({ content: [{ type: 'text', text }], isError: true });
+
+/**
+ * The dead-letter rulebook with slower runs: a sweep can mark a run
+ * copy_died before its own timer fires. `purge_cache` declares
+ * `sideEffects: 'none'` (so it has no dead-letter role), or, under
+ * `purgeOnce`, is a once tool with the ops dead-letter role: a newer policy
+ * another copy runs.
+ */
+function slowRuns(ms: number, purgeOnce = false): Rulebook {
+  const purge = purgeOnce
+    ? { ...RULEBOOK.tools.purge_cache!, deadLetter: { role: 'ops' }, handlerTimeoutMs: ms }
+    : { ...RULEBOOK.tools.purge_cache!, sideEffects: 'none' as const, handlerTimeoutMs: ms };
+  return { ...RULEBOOK, tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools.issue_refund!, handlerTimeoutMs: ms }, purge_cache: purge } };
+}
+
+/** A hold approved whose run hangs (answering `answer` once released), then marked copy_died by the sweep past its deadline. */
+async function swept(f: Fixture, timeoutMs: number, opts: { tool?: 'issue_refund' | 'purge_cache'; answer?: unknown; args?: Json } = {}) {
+  const tool = opts.tool ?? 'issue_refund';
+  f.hang(tool, opts.answer);
+  const handle = await f.planHandle([tool]);
+  const holdId = await f.held(tool, { ...(opts.args ?? ARGS[tool]), plan_handle: handle });
+  expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+  f.advance(timeoutMs + RUN_DEADLINE_MARGIN_MS);
+  expect((await f.sweep()).uncertain).toBe(1);
+  expect((await f.record(holdId)).executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'copy_died' });
+  return { holdId, handle };
+}
+
+/** The text of the result stored for the hold, if any. */
+async function storedText(f: Fixture, holdId: string): Promise<string | undefined> {
+  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.keys.request, now: () => f.now() });
+  const key = holdKeyOf(f.content, holdId);
+  const found = await f.memory.get<CallHoldRecord>(key);
+  const result = await holds.readResult(holdId, { key, version: found!.version, record: found!.value });
+  return result === undefined ? undefined : textOf(result);
+}
+
+/** The run's decision ID: its first authorized record's. */
+async function runDecision(f: Fixture, holdId: string): Promise<string> {
+  return (await f.evidence('authorized')).find((e) => e.holdId === holdId)!.decisionId;
+}
+
+describe('EO: results after uncertain and after an operator\'s settlement (§4.3)', () => {
+  it('EO-guard: an earlier execution\'s late tool error adds hold.earlier_execution and leaves the latest\'s stored result; after the dead letter expired, no result is written', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter({ answer: toolError('first declined') });
+    const first = await runDecision(f, holdId);
+    // A re-dispatch whose tool error comes at once: the latest execution, a dead letter again, its error stored.
+    f.behave.issue_refund = () => toolError('second declined');
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+    await f.settled();
+    const before = await f.record(holdId);
+    expect(before.executions.map((e) => [e.outcome, e.errorClass])).toEqual([['uncertain', 'handler_timeout'], ['uncertain', 'tool_error']]);
+    const result = await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)));
+    expect(await storedText(f, holdId)).toBe('second declined');
+    const events = (await f.events()).length;
+    f.advance(HOUR);
+    f.release();
+    await f.settled();
+    const after = await f.record(holdId);
+    expect(after.executions.map((e) => [e.outcome, e.errorClass])).toEqual([['uncertain', 'tool_error'], ['uncertain', 'tool_error']]);
+    expect([after.status, after.deadLetterUntil]).toEqual(['uncertain', before.deadLetterUntil]);
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toEqual(result);
+    expect((await f.events()).length).toBe(events);
+    const late = (await f.evidence('uncertain')).filter((e) => e.holdId === holdId && e.decisionId === `${first}.late.uncertain`);
+    expect(late.map((e) => e.rulesFired)).toEqual([['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain', 'hold.earlier_execution']]);
+
+    // A dead letter past its retention: the sweep deleted its request and result; a late tool error writes none back.
+    const g = fixture();
+    const { holdId: expired } = await g.deadLetter({ answer: toolError('declined after expiry') });
+    g.advance(DEAD_LETTER_RETENTION_MS);
+    expect((await g.sweep()).deadLetters).toBe(1);
+    const tomb = await g.record(expired);
+    expect(tomb.tombstoneUntil).toBeDefined();
+    const tombEvents = (await g.events()).length;
+    g.release();
+    await g.settled();
+    expect(await g.memory.get(resultKeyOf(holdKeyOf(g.content, expired)))).toBeUndefined();
+    const afterTomb = await g.record(expired);
+    expect(afterTomb).toMatchObject({ status: 'uncertain', deadLetterUntil: tomb.deadLetterUntil, tombstoneUntil: tomb.tombstoneUntil, resultSeals: tomb.resultSeals });
+    expect(afterTomb.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    expect((await g.events()).length).toBe(tombEvents);
+    expect((await g.evidence('uncertain')).filter((e) => e.holdId === expired).map((e) => e.rulesFired)).toEqual(
+      expect.arrayContaining([['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']]),
+    );
+  });
+
+  it('EO-settled: after settled_done and after settled_not_done, an on-time result (dropped before) and a late one each add one completed record <id>.late.completed with hold.after_settled_*; the execution, the hold and the operation stay as settled', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    // On time, after settled_done: a success.
+    const done = await swept(f, 60_000, { answer: 'refunded after all' });
+    expect(await f.act(OPERATOR, done.holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    let events = (await f.events()).length;
+    f.release();
+    await f.settled();
+    let record = await f.record(done.holdId);
+    expect([record.status, record.executions[0]!.outcome]).toEqual(['completed', 'settled_done']);
+    expect((await f.op(done.holdId, 0))!.status).toBe('completed');
+    expect((await f.plan(done.handle)).used.issue_refund!.calls).toBe(1);
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, done.holdId)))).toBeUndefined();
+    expect((await f.events()).length).toBe(events);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === done.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, done.holdId)}.late.completed`, ['hold.completed', 'hold.after_settled_done']],
+    ]);
+
+    // On time, after settled_not_done: a tool error.
+    const notDone = await swept(f, 60_000, { answer: toolError('declined'), args: { invoice_id: 'inv-5', amount: 20_000 } });
+    expect(await f.act(OVERRIDER, notDone.holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    events = (await f.events()).length;
+    f.release();
+    await f.settled();
+    record = await f.record(notDone.holdId);
+    expect([record.status, record.executions[0]!.outcome]).toEqual(['not_done', 'settled_not_done']);
+    expect((await f.op(notDone.holdId, 0))!.status).toBe('released');
+    expect((await f.plan(notDone.handle)).used.issue_refund!.calls).toBe(0);
+    expect((await f.events()).length).toBe(events);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === notDone.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, notDone.holdId)}.late.completed`, ['hold.uncertain', 'hold.tool_error', 'hold.after_settled_not_done']],
+    ]);
+
+    // Late (after the run's own 50 ms timeout), after either settlement: the same record.
+    const g = fixture();
+    const lateDone = await g.deadLetter({ answer: 'late answer' });
+    expect(await g.act(OPERATOR, lateDone.holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    g.release();
+    await g.settled();
+    const lateNotDone = await g.deadLetter({ args: { invoice_id: 'inv-6', amount: 20_000 }, answer: toolError('declined late') });
+    expect(await g.act(OVERRIDER, lateNotDone.holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    g.release();
+    await g.settled();
+    expect((await g.evidence('completed')).filter((e) => e.holdId === lateDone.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(g, lateDone.holdId)}.late.completed`, ['hold.completed', 'hold.after_settled_done']],
+    ]);
+    expect((await g.evidence('completed')).filter((e) => e.holdId === lateNotDone.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(g, lateNotDone.holdId)}.late.completed`, ['hold.uncertain', 'hold.tool_error', 'hold.after_settled_not_done']],
+    ]);
+  });
+
+  it('EO-contradicted: after settled_not_done, an on-time success completes the execution and the hold (one hold.completed event, the result stored), carries settlement.contradicted, and is charged again (RD-13)', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    const { holdId, handle } = await swept(f, 60_000, { answer: 'refunded on time' });
+    expect(await f.act(OVERRIDER, holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    expect((await f.op(holdId, 0))!.status).toBe('released');
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 0, measure: 0 });
+    const completions = async () => (await f.events()).filter((e) => e.holdId === holdId && e.type === 'hold.completed').map((e) => e.status);
+    expect(await completions()).toEqual(['not_done']);
+    f.release();
+    await f.settled();
+    const record = await f.record(holdId);
+    expect(record.status).toBe('completed');
+    expect(record.executions[0]).toMatchObject({ outcome: 'completed', errorClass: 'copy_died' });
+    expect((await f.op(holdId, 0))!.status).toBe('completed');
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 1, measure: 20_000 });
+    expect((await completions()).sort()).toEqual(['completed', 'not_done']);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, holdId)}.late.completed`, ['hold.completed', 'settlement.contradicted']],
+    ]);
+    expect(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toBe('refunded on time');
+  });
+
+  it('EO-keep: after settled_done, a failed result from a sideEffects none tool leaves the charge kept (it used to release it)', async () => {
+    // A none tool has no dead-letter role, so its operator acts through a copy under a newer policy that gives it one.
+    // The run's own timer (the subject: 1.5 s) fires after the sweep and the operator; its failed answer comes late.
+    const f = fixture({ rulebook: slowRuns(1_500) });
+    const newer = fixture({ rulebook: slowRuns(1_500, true), share: f.shared });
+    const { holdId, handle } = await swept(f, 1_500, { tool: 'purge_cache', answer: toolError('purge failed') });
+    expect(await newer.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    expect((await f.plan(handle)).used.purge_cache!.calls).toBe(1);
+    const evidence = (await f.evidence()).length;
+    // The timeout: no answer, nothing recorded or released.
+    await f.settled();
+    expect((await f.evidence()).length).toBe(evidence);
+    expect((await f.plan(handle)).used.purge_cache!.calls).toBe(1);
+    f.release();
+    await f.settled();
+    expect((await f.plan(handle)).used.purge_cache!.calls).toBe(1);
+    expect((await f.op(holdId, 0))!.status).toBe('completed');
+    const record = await f.record(holdId);
+    expect([record.status, record.executions[0]!.outcome]).toEqual(['completed', 'settled_done']);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, holdId)}.late.completed`, ['hold.failed', 'hold.after_settled_done']],
+    ]);
+  });
+
+  it('a contradicted success after the settled hold\'s resultUntil (before its tombstoneUntil) stores a new result with a fresh resultUntil, which the sweep deletes on time; after the hold is gone it writes nothing', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter({ answer: 'refunded at last' });
+    expect(await f.act(OVERRIDER, holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    const settled = await f.record(holdId);
+    expect(settled.resultUntil!).toBeLessThan(settled.tombstoneUntil!);
+    f.advance(settled.resultUntil! - f.now() + 1);
+    await f.sweep();
+    f.release();
+    await f.settled();
+    const record = await f.record(holdId);
+    expect(record.status).toBe('completed');
+    expect(record.resultUntil).toBe(f.now() + RESULT_RETENTION_MS);
+    expect(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toBe('refunded at last');
+    f.advance(RESULT_RETENTION_MS - 1);
+    await f.sweep();
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeDefined();
+    f.advance(1);
+    await f.sweep();
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
+
+    // After the settled hold's tombstone: the hold, its operation and its keys are gone; the late success writes nothing.
+    const g = fixture();
+    const { holdId: gone } = await g.deadLetter({ answer: 'too late' });
+    expect(await g.act(OVERRIDER, gone, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    g.advance((await g.record(gone)).tombstoneUntil! - g.now());
+    expect((await g.sweep()).tombstones).toBe(1);
+    const before = (await g.scan('')).map(([k]) => k).sort();
+    g.release();
+    await g.settled();
+    expect((await g.scan('')).map(([k]) => k).sort()).toEqual(before);
+  });
+});
+
+describe('EO: the new records on a real journal (§4.3)', () => {
+  it('EO-journal: a late tool error after uncertain and a result after settled_done write their records into a chain that verifies, with one hold.uncertain event per execution', async () => {
+    let next: unknown = 'done issue_refund';
+    const { home, keys, g } = await journalGate({ answer: () => next });
+    next = toolError('declined, late');
+    const errored = await g.deadLetter();
+    g.release();
+    await g.settled();
+    expect((await g.record(errored))?.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    next = 'refunded after all';
+    const settled = await g.deadLetter({ invoice_id: 'inv-8', amount: 12_345 });
+    expect(await g.act(J_OPS, settled, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    g.release();
+    await g.settled();
+    let uncertainEvents = 0;
+    for await (const [, entry] of g.store.scan('outbox/')) {
+      const event = entry.value as HoldEvent;
+      if (event.type === 'hold.uncertain' && (event.holdId === errored || event.holdId === settled)) uncertainEvents += 1;
+    }
+    expect(uncertainEvents).toBe(2);
+    await g.close();
+    const { records, chain, verifyExit } = await journalEvidence(home, keys);
+    const of = (holdId: string) => records.filter((r) => r.record['holdId'] === holdId).map((r) => [r.record['phase'], r.record['rulesFired']]);
+    expect(of(errored).slice(-2)).toEqual([
+      ['uncertain', ['hold.uncertain', 'hold.handler_timeout']],
+      ['uncertain', ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']],
+    ]);
+    expect(of(settled).slice(-2)).toEqual([
+      ['dead_letter', ['dead_letter.settled_done']],
+      ['completed', ['hold.completed', 'hold.after_settled_done']],
+    ]);
+    expect(chain).toMatchObject({ ok: true });
+    expect(verifyExit).toBe(MCPACK_EXIT.ok);
+  });
+});
+
+// ─── Principals from outside (draft §7; 20-07b) ─────────────────────────────────
+
+describe('dead letters: an operator from outside goes through the identity check (draft §7)', () => {
+  const APPROVALS_LINE = "MCPack: a caller of handle.approvals gave a principal over MCPack's identity limits; it was refused.";
+  const limitLines = (warn: { mock: { calls: unknown[][] } }): unknown[] =>
+    warn.mock.calls.map((call) => call[0]).filter((line) => typeof line === 'string' && line.includes('identity limits'));
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('an operator over the scope limit is answered by deadLetters, deadLetter and act as an unusable one: nothing seen, nothing settled, nothing recorded; the handle.approvals line is printed once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const over = Object.freeze({ ...OPERATOR, scopes: Object.freeze(Array.from({ length: 129 }, (_, i) => `scope-${i}`)) }) as Principal;
+    // The operator, within the limits, sees the dead letter.
+    expect((await f.gate.approvals.deadLetters(OPERATOR)).items).toHaveLength(1);
+    expect(await f.view(OPERATOR, holdId)).toBeDefined();
+    const recorded = (await f.evidence('dead_letter')).length;
+    expect(await f.gate.approvals.deadLetters(over)).toEqual({ items: [] });
+    expect(await f.view(over, holdId)).toBeUndefined();
+    expect(await f.act(over, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.evidence('dead_letter')).length).toBe(recorded);
+    expect((await f.record(holdId)).status).toBe('uncertain');
+    expect(limitLines(warn)).toEqual([APPROVALS_LINE]);
+    // Still the operator's to settle.
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
+
+  it('an operator with a lone surrogate is refused silently', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const lone = Object.freeze({ ...OPERATOR, userKey: 'person-d\uDC00' }) as Principal;
+    expect(await f.gate.approvals.deadLetters(lone)).toEqual({ items: [] });
+    expect(await f.view(lone, holdId)).toBeUndefined();
+    expect(await f.act(lone, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.record(holdId)).status).toBe('uncertain');
+    expect(limitLines(warn)).toEqual([]);
+  });
+
+  it.each(unreadablePrincipals(OPERATOR))(
+    '20-RV-5 (#4): %s is answered by deadLetters, deadLetter and act as an unusable operator, never thrown; nothing is settled',
+    async (_label, make) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const f = fixture();
+      const { holdId } = await f.deadLetter();
+      expect(await f.gate.approvals.deadLetters(make() as Principal)).toEqual({ items: [] });
+      expect(await f.view(make() as Principal, holdId)).toBeUndefined();
+      expect(await f.act(make() as Principal, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+      expect((await f.gate.approvals.deadLetters(OPERATOR)).items).toHaveLength(1);
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('20-RV-2 (m8): a plain, unfrozen operator within every limit is answered as its checked copy by deadLetters, deadLetter and act; over a limit, it is still refused', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const over = { ...OPERATOR, scopes: Array.from({ length: 129 }, (_, i) => `scope-${i}`) } as Principal;
+    expect(await f.gate.approvals.deadLetters(over)).toEqual({ items: [] });
+    expect(await f.act(over, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    const plain = { ...OPERATOR, scopes: [...OPERATOR.scopes] } as Principal;
+    expect(Object.isFrozen(plain)).toBe(false);
+    expect((await f.gate.approvals.deadLetters(plain)).items).toHaveLength(1);
+    expect(await f.view(plain, holdId)).toBeDefined();
+    expect(await f.act(plain, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
 });

@@ -11,6 +11,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend, createWrapBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY } from '../src/backend.js';
@@ -45,8 +46,20 @@ import { createGateClock, createMemoryStateStore } from '../src/state/memory-sto
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext, ToolDefinition } from '../src/types.js';
+import { MCPACK_EXIT } from '../src/journal/tool.js';
 import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
+import {
+  BOB as J_BOB,
+  LEAD as J_LEAD,
+  RULEBOOK as J_RULEBOOK,
+  journalEvidence,
+  journalHome,
+  key as jkey,
+  ring as jring,
+  startGate,
+} from './support/journal-gate.js';
+import type { JournalEvidence } from './support/journal-gate.js';
 
 const ISS = 'https://issuer.example.com';
 const TENANT = 'corp/t1';
@@ -625,7 +638,7 @@ describe('run on approval: the checks', () => {
     expect(plain(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId })))).toBe(GENERIC_REFUSAL_TEXT);
   });
 
-  it('H-9: the hook throws → caller_check_unavailable, no grant, the hold stays pending, evidence has caller.check_failed, nothing runs; once it recovers, a new approval decides normally', async () => {
+  it('H-9: the hook throws → caller_check_unavailable, no grant, the hold stays pending, evidence has caller.check_unavailable, nothing runs; once it recovers, a new approval decides normally', async () => {
     let broken = true;
     const f = fixture({
       callerStatus: async () => {
@@ -637,7 +650,7 @@ describe('run on approval: the checks', () => {
     expect(await f.decide(BOB, holdId)).toEqual({ ok: false, reason: 'caller_check_unavailable' });
     expect((await f.record(holdId)).status).toBe('pending');
     expect((await f.scan('hold-grant/')).length).toBe(0);
-    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_failed']);
+    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_unavailable']);
     expect(f.calls).toHaveLength(0);
     broken = false;
     expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
@@ -1253,5 +1266,282 @@ describe('settling an execution', () => {
     expect(await f.memory.get(opKey)).toEqual(before);
     f.release();
     await f.settled();
+  });
+});
+
+// ─── The evidence order of a run on approval (20-08; contracts draft §4.1, 19-FORMAT-DRAFT §3.5) ───
+
+const homes: string[] = [];
+afterEach(async () => {
+  for (const root of homes.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+/** A gate over a real journal (`test/support/journal-gate.ts`), with fixed key IDs. */
+async function journalGate(options: { rulebook?: Rulebook; answer?: (tool: string) => unknown } = {}) {
+  const home = await journalHome('mcpack-eo-');
+  homes.push(home.root);
+  const keys = { content: jring(jkey('ct-1')), principal: jring(jkey('pr-1')), request: jring(jkey('req-1')) };
+  const g = await startGate(home, { keys, ...options });
+  return { home, keys, g };
+}
+
+describe('EO: a run on approval writes its approval record before its authorized record (B-20-5)', () => {
+  it('EO-1: the approval record that starts a run comes directly before the run\'s authorized record, in the same batch, then completed; the chain and mcpack journal verify pass', async () => {
+    const { home, keys, g } = await journalGate();
+    const holdId = await g.held('issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: await g.planHandle() });
+    expect(await g.decide(J_BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await g.settled();
+    await g.close();
+    const { records, chain, verifyExit, verifyErr } = await journalEvidence(home, keys);
+    const mine = records.filter((r) => r.record['holdId'] === holdId);
+    expect(mine.map((r) => r.record['phase'])).toEqual(['held', 'approval', 'authorized', 'completed']);
+    const [, approval, authorized] = mine as [JournalEvidence, JournalEvidence, JournalEvidence];
+    expect(approval.record).toMatchObject({ outcome: 'allow', rulesFired: ['approval.approved'] });
+    expect(authorized.record).toMatchObject({ outcome: 'allow', rulesFired: ['hold.run'] });
+    expect(authorized.record['evidenceSeq']).toBe((approval.record['evidenceSeq'] as number) + 1);
+    expect(authorized.batch).toBe(approval.batch);
+    expect(chain).toMatchObject({ ok: true });
+    expect([verifyExit, verifyErr]).toEqual([MCPACK_EXIT.ok, '']);
+  });
+
+  it('EO-2: with two approver roles (alsoApprovedBy), the record before authorized is the approval that started the run; the earlier attempt is in its own batch', async () => {
+    const base = J_RULEBOOK.tools.issue_refund!;
+    const rulebook: Rulebook = { ...J_RULEBOOK, tools: { ...J_RULEBOOK.tools, issue_refund: { ...base, hold: { ...base.hold!, alsoApprovedBy: ['lead'] } } } };
+    const { home, keys, g } = await journalGate({ rulebook });
+    const holdId = await g.held('issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: await g.planHandle() });
+    // The finance approver decides on a statement that isn't the hold's: refused, recorded, the hold still pending.
+    expect(await g.decide(J_BOB, holdId, 'approve', { statementDigest: `sha384:${'0'.repeat(96)}` })).toMatchObject({ ok: false, reason: 'stale_statement' });
+    expect(await g.decide(J_LEAD, holdId)).toEqual({ ok: true, status: 'executing' });
+    await g.settled();
+    await g.close();
+    const { records, chain, verifyExit } = await journalEvidence(home, keys);
+    const mine = records.filter((r) => r.record['holdId'] === holdId);
+    expect(mine.map((r) => r.record['phase'])).toEqual(['held', 'approval', 'approval', 'authorized', 'completed']);
+    const [, earlier, last, authorized] = mine as [JournalEvidence, JournalEvidence, JournalEvidence, JournalEvidence];
+    expect(earlier.record).toMatchObject({ outcome: 'deny', approval: expect.objectContaining({ approverRole: 'finance' }) });
+    expect(last.record).toMatchObject({ outcome: 'allow', approval: expect.objectContaining({ approverRole: 'lead' }) });
+    expect(authorized.record['evidenceSeq']).toBe((last.record['evidenceSeq'] as number) + 1);
+    expect(authorized.batch).toBe(last.batch);
+    expect(earlier.batch).not.toBe(authorized.batch);
+    expect(records.filter((r) => r.batch === earlier.batch).map((r) => r.record['phase'])).toEqual(['approval']);
+    expect(chain).toMatchObject({ ok: true });
+    expect(verifyExit).toBe(MCPACK_EXIT.ok);
+  });
+});
+
+// ─── A tool error for an execution already uncertain (20-08; contracts draft §4.3 (a), B-20-6) ───
+
+const toolError = (text: string): CallToolResult => ({ content: [{ type: 'text', text }], isError: true });
+
+/** The run rulebook with longer handler timeouts: a sweep can mark a run copy_died before its own timer fires. */
+function slowRuns(ms: number): Rulebook {
+  return {
+    ...RULEBOOK,
+    tools: {
+      ...RULEBOOK.tools,
+      issue_refund: { ...RULEBOOK.tools.issue_refund!, handlerTimeoutMs: ms },
+      export_customers: { ...RULEBOOK.tools.export_customers!, handlerTimeoutMs: ms },
+    },
+  };
+}
+
+/** The text of the result stored for the hold, if any. */
+async function storedText(f: ReturnType<typeof fixture>, holdId: string): Promise<string | undefined> {
+  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+  const key = holdKeyOf(f.content, holdId);
+  const found = await f.memory.get<CallHoldRecord>(key);
+  const result = await holds.readResult(holdId, { key, version: found!.version, record: found!.value });
+  return result === undefined ? undefined : textOf(result);
+}
+
+/** The hold's records of a phase, and its hold.uncertain events. */
+async function about(f: ReturnType<typeof fixture>, holdId: string) {
+  const evidence = (await f.evidence()).filter((e) => e.holdId === holdId);
+  return {
+    authorized: evidence.filter((e) => e.phase === 'authorized'),
+    uncertain: evidence.filter((e) => e.phase === 'uncertain').sort((a, b) => a.ts - b.ts),
+    completed: evidence.filter((e) => e.phase === 'completed'),
+    uncertainEvents: (await f.events()).filter((e) => e.holdId === holdId && e.type === 'hold.uncertain'),
+  };
+}
+
+/** A hold approved whose run hangs (answering `answer` once released), then marked copy_died by the sweep past its deadline. */
+async function swept(f: ReturnType<typeof fixture>, tool: 'issue_refund' | 'export_customers', answer: unknown, timeoutMs: number) {
+  f.hang(tool, answer);
+  const handle = tool === 'issue_refund' ? await f.planHandle() : await f.planHandle(['export_customers']);
+  const holdId = tool === 'issue_refund' ? await f.held(tool, REFUND(handle)) : await f.held(tool, { segment: 'all', plan_handle: handle });
+  expect(await f.decide(tool === 'issue_refund' ? BOB : CAROL, holdId)).toEqual({ ok: true, status: 'executing' });
+  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+  f.advance(timeoutMs + RUN_DEADLINE_MARGIN_MS);
+  expect((await holds.sweep()).uncertain).toBe(1);
+  expect((await f.record(holdId)).executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'copy_died' });
+  return { holdId, handle };
+}
+
+describe('EO: a tool error for an execution already uncertain adds one uncertain record and no event (§4.3 (a), B-20-6)', () => {
+  it('EO-uncertain-late: a run times out (one hold.uncertain event), then its tool error arrives late: still one event, deadLetterUntil unchanged, errorClass tool_error, the error kept for the operator, and one record <id>.late.uncertain with hold.after_uncertain', async () => {
+    const f = fixture();
+    f.hang('issue_refund', toolError('card declined, late'));
+    const handle = await f.planHandle();
+    const holdId = await f.held('issue_refund', REFUND(handle));
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const before = await f.record(holdId);
+    expect(before.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'handler_timeout' });
+    expect((await about(f, holdId)).uncertainEvents).toHaveLength(1);
+    // Time passes on the gate clock, so a second retention would show.
+    f.advance(60_000);
+    f.release();
+    await f.settled();
+    // At most one hold.uncertain event per execution (D-20-23 (1)).
+    const { authorized, uncertain, uncertainEvents } = await about(f, holdId);
+    expect(uncertainEvents).toHaveLength(1);
+    const after = await f.record(holdId);
+    expect(after.status).toBe('uncertain');
+    expect(after.deadLetterUntil).toBe(before.deadLetterUntil);
+    expect(after.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    expect(uncertain.map((e) => [e.decisionId, e.rulesFired, e.outcome])).toEqual([
+      [`${authorized[0]!.decisionId}.uncertain`, ['hold.uncertain', 'hold.handler_timeout'], 'allow'],
+      [`${authorized[0]!.decisionId}.late.uncertain`, ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain'], 'allow'],
+    ]);
+    // The latest execution, its dead letter live: the error is stored for the operator. The operation stays uncertain and charged.
+    expect(await storedText(f, holdId)).toBe('card declined, late');
+    expect((await f.memory.get<OperationRecord>(after.executions[0]!.opKey))!.value.status).toBe('uncertain');
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 1, measure: 20_000 });
+  });
+
+  it('EO-uncertain-ontime: the sweep marks a run copy_died, then its tool error arrives on time: errorClass tool_error, the error kept, one record <id>.late.uncertain, no second event (it was dropped before)', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    const { holdId, handle } = await swept(f, 'issue_refund', toolError('card declined'), 60_000);
+    const before = await f.record(holdId);
+    f.release();
+    await f.settled();
+    const after = await f.record(holdId);
+    expect(after.status).toBe('uncertain');
+    expect(after.deadLetterUntil).toBe(before.deadLetterUntil);
+    expect(after.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    const { authorized, uncertain, uncertainEvents } = await about(f, holdId);
+    expect(uncertainEvents).toHaveLength(1);
+    const late = uncertain.filter((e) => e.rulesFired.includes('hold.after_uncertain'));
+    expect(late.map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${authorized[0]!.decisionId}.late.uncertain`, ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']],
+    ]);
+    // Both at the same gate time: by their rules.
+    expect(uncertain.map((e) => e.rulesFired).sort()).toEqual([['hold.uncertain', 'hold.copy_died'], ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']]);
+    expect(await storedText(f, holdId)).toBe('card declined');
+    expect((await f.memory.get<OperationRecord>(after.executions[0]!.opKey))!.value.status).toBe('uncertain');
+    expect((await f.plan(handle)).used.issue_refund!.calls).toBe(1);
+  });
+
+  it('EO-none: for a sideEffects none tool, a tool error after uncertain maps to failed and settles the dead letter as failed, as before', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    const { holdId, handle } = await swept(f, 'export_customers', toolError('export failed'), 60_000);
+    f.release();
+    await f.settled();
+    const after = await f.record(holdId);
+    expect(after.status).toBe('failed');
+    expect(after.executions[0]).toMatchObject({ outcome: 'failed', errorClass: 'copy_died' });
+    const { authorized, completed, uncertainEvents } = await about(f, holdId);
+    expect(uncertainEvents).toHaveLength(1);
+    expect(completed.map((e) => [e.decisionId, e.rulesFired])).toEqual([[`${authorized[0]!.decisionId}.completed`, ['hold.failed']]]);
+    expect(await f.call(ALICE, 'export_customers', { hold_id: holdId })).toEqual(toolError('export failed'));
+    expect((await f.plan(handle)).used.export_customers).toEqual({ calls: 0, measure: 0 });
+    expect((await f.events()).filter((e) => e.holdId === holdId && e.type === 'hold.completed').map((e) => e.status)).toEqual(['failed']);
+  });
+
+  it('EO-drop: after uncertain, the run\'s own handler timeout and a lost reply stay dropped (I-2): no record, no event, nothing changed', async () => {
+    // The run's own timer fires after the sweep marked it copy_died (the subject is that timeout: 1.5 s).
+    const f = fixture({ rulebook: slowRuns(1_500) });
+    const { holdId } = await swept(f, 'issue_refund', 'never sent', 1_500);
+    const before = await f.record(holdId);
+    const evidence = (await f.evidence()).length;
+    await f.settled();
+    expect(await f.record(holdId)).toEqual(before);
+    expect((await f.evidence()).length).toBe(evidence);
+    expect((await about(f, holdId)).uncertainEvents).toHaveLength(1);
+
+    // A lost reply, or a second sweeping copy's copy_died, after uncertain: the settlement parts are none. (Through
+    // the gate a backend's rejection becomes a tool error, so a run settles as lost_reply only off the gate's path.)
+    const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+    const executionId = before.executions[0]!.id;
+    for (const errorClass of ['lost_reply', 'copy_died', 'handler_timeout'] as const) {
+      for (const late of [false, true]) {
+        expect(await holds.executionParts({ holdId, executionId, outcome: 'uncertain', errorClass, decisionId: newDecisionId(), late, now: f.now() })).toBeUndefined();
+      }
+    }
+  });
+
+  it('EO-noop: a conflict on the new record\'s evidence key (expected absent) is a no-op, not an error: nothing is written', async () => {
+    let injected = false;
+    const f = fixture({
+      wrap: (memory) =>
+        around(memory, async (batch) => {
+          // Another writer commits the record's key between the read and this batch.
+          const key = Object.keys(batch.put).find((k) => k.endsWith('.late.uncertain/uncertain'));
+          if (key !== undefined && !injected) {
+            injected = true;
+            await memory.commit({ expect: { [key]: 0 }, put: { [key]: { already: true } } });
+          }
+        }),
+    });
+    f.hang('issue_refund', toolError('declined'));
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const before = await f.record(holdId);
+    const op = await f.memory.get(before.executions[0]!.opKey);
+    const events = (await f.events()).length;
+    f.release();
+    await f.settled();
+    expect(injected).toBe(true);
+    expect(await f.record(holdId)).toEqual(before);
+    expect(await f.memory.get(before.executions[0]!.opKey)).toEqual(op);
+    expect((await f.events()).length).toBe(events);
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
+  });
+});
+
+describe('B-20-11: an engine approver role outside config.roles is an engine error wherever the gate runs the engine', () => {
+  it('EC-8: stage 7 refuses the call (engine.error), where it used to hold it for a role no one holds', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle(['wire_funds']);
+    state.mode = 'hold';
+    state.role = 'nobody';
+    expect(plain(textOf(await f.call(ALICE, 'wire_funds', { amount: 100, plan_handle: handle })))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await f.evidence()).filter((e) => e.phase === 'denied').map((e) => e.rulesFired)).toEqual([['engine.error']]);
+    state.role = 'finance';
+    expect(json(await f.call(ALICE, 'wire_funds', { amount: 100, plan_handle: handle })).status).toBe('held');
+  });
+
+  it('EC-9: a run on approval\'s re-evaluation is engine_unavailable, and the hold stays pending', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    const handle = await f.planHandle(['wire_funds']);
+    const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+    state.role = 'nobody';
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: false, reason: 'engine_unavailable' });
+    expect((await f.record(holdId)).status).toBe('pending');
+    state.role = 'finance';
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([100]);
+  });
+
+  it('EC-10: declare_intent\'s plan evaluation denies the plan (plan.engine_deny), where it used to hold it for a role no one holds', async () => {
+    let approverRole = 'nobody';
+    const answer = (ctx: { decisionId: string; policyHash: Decision['policyHash'] }, outcome: Decision['outcome']): Decision => ({
+      outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'plan-engine', version: '1' }, scores: {},
+      rulesFired: outcome === 'hold' ? [{ id: 'risk.plan' }] : [],
+      ...(outcome === 'hold' ? { hold: { reason: 'r', approverRole } } : {}),
+    });
+    const engine: RiskEngine = { name: 'plan-engine', version: '1', evaluateCall: (ctx) => answer(ctx, 'allow'), evaluatePlan: (ctx) => answer(ctx, 'hold') };
+    const f = fixture({ riskEngine: engine });
+    const declare = () => f.call(ALICE, 'declare_intent', { goal: 'run it', tools: ['wire_funds'] });
+    expect(plain(textOf(await declare()))).toBe('Plan denied.');
+    expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny']]);
+    approverRole = 'lead';
+    expect(json(await declare()).status).toBe('held');
   });
 });

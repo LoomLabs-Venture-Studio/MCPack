@@ -35,8 +35,8 @@
  * (a static one only with the developer approver), the caller's tenant, the
  * tool's `deadLetter.role` or `deadLetter.overrideRole` (no inheritance;
  * a tool without `deadLetter` has no operator, so its dead letters can only
- * expire), and for an action no overlap with the caller (`self_approval`)
- * unless the rulebook allows it for the role. Anyone else reads
+ * expire), and for an action no overlap with the caller (`self_approval`).
+ * Anyone else reads
  * `not_found`. Then: the current statement digest (`stale_statement`), the
  * named execution (`stale_execution` when the action may not act on it,
  * `already_decided` when it is settled or finished). The first action wins by
@@ -72,13 +72,13 @@ import type {
   BatchParts,
   CallHoldRecord,
   ExecutionErrorClass,
-  ExecutionRecord as StoredExecution,
   HoldRefusal,
   HoldStore,
   ReadHold,
+  StoredExecution,
   StoredRequest,
 } from '../holds/hold-store.js';
-import { isUsablePrincipal } from '../identity/resolver.js';
+import { isUsablePrincipal, principalAtEntry } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, requesterOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
@@ -91,7 +91,7 @@ import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusCheck } from './caller-status.js';
 import { actorRules, approverKeyOf, attestationRefusal } from './rule-ar.js';
 import type { ApprovalRefusal } from './rule-ar.js';
-import { openStoredRequest } from './run.js';
+import { finalRules, openStoredRequest } from './run.js';
 import type { Runner } from './run.js';
 import { actionDigestOf, holdStatement, signedAction, statementDigestOf } from './statement.js';
 import type { HoldStatement, Requester } from './statement.js';
@@ -243,7 +243,7 @@ export interface DeadLetterOptions {
   roleOf(principal: Principal): string | undefined;
   readonly resource: string;
   readonly developerApprover?: boolean | undefined;
-  /** Roles the rulebook allows to act on their own calls (ADR-003 §5.2 rule 4's exception); the queue's set. */
+  /** Internal, for MCPack's own tests: roles exempt from rule AR's rule 4 (no self-approval; ADR-003 §5.2). Empty by default and not configurable, so self-approval is refused in 2.0. The queue's set. */
   readonly selfApprovalRoles: ReadonlySet<string>;
   readonly callerStatus?: CallerStatusCheck | undefined;
   readonly callerStatusTimeoutMs?: number | undefined;
@@ -517,7 +517,9 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     });
   };
 
-  const deadLetter: DeadLetters['deadLetter'] = async (operator, holdId) => {
+  const deadLetter: DeadLetters['deadLetter'] = async (given, holdId) => {
+    // Draft §7: only the checked copy from here on; one that fails is answered as an unusable operator.
+    const operator = principalAtEntry(given, 'a caller of handle.approvals');
     if (typeof holdId !== 'string' || !isUsablePrincipal(operator)) return undefined;
     const now = holds.now();
     const ring = holds.contentKey();
@@ -526,7 +528,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     return viewOf(ring, holdId, read);
   };
 
-  const deadLetters: DeadLetters['deadLetters'] = async (operator, filter) => {
+  const deadLetters: DeadLetters['deadLetters'] = async (given, filter) => {
+    const operator = principalAtEntry(given, 'a caller of handle.approvals');
     if (!isUsablePrincipal(operator)) return { items: [] };
     const now = holds.now();
     const ring = holds.contentKey();
@@ -711,7 +714,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     return ok ? { ok: true, status: next.status } : undefined;
   };
 
-  const act: DeadLetters['act'] = async (operator, holdId, raw) => {
+  const act: DeadLetters['act'] = async (given, holdId, raw) => {
+    const operator = principalAtEntry(given, 'a caller of handle.approvals');
     const action = parseAction(raw);
     const decisionId = newDecisionId();
     // One caller-status answer per action, reused across its retries (ADR-003 §5.4).
@@ -833,7 +837,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
           return { ok: true, status: 'executing', newExecutionId: verdict.executionId };
         default: {
           // A check failed: recorded, nothing runs, the hold stays uncertain.
-          const why = deadLetterRecord(ctx, 'deny', [`hold.${verdict.refusal}`, verdict.rule], evidenceOf(ctx, base));
+          const why = deadLetterRecord(ctx, 'deny', finalRules(verdict), evidenceOf(ctx, base));
           const committed = await store.commit(withRecords({ put: {} }, { evidence: [why] }));
           if (!committed.ok) throw new Error('MCPack: the action could not be recorded: the state store refused it.');
           return { ok: true, status: record.status, refusal: verdict.refusal };

@@ -101,16 +101,56 @@ function own(value: unknown, key: string): unknown {
 }
 
 /**
- * Whether a request may be answered with the prompt (MR-4): the server
- * instance serves protocol 2026-07-28 (`negotiated`, the SDK's
- * `Server.getNegotiatedProtocolVersion()`), the request's own envelope
- * (`ctx.mcpReq.envelope`) names that revision too, and its client
+ * The protocol a gate server instance serves, as its transport tells it
+ * (20-06, S3). Internal.
+ *
+ * - `era`: the SDK's `McpRequestContext.era` for the instance, which both
+ *   `createMcpHandler` and `serveStdio` give the factory: `'modern'` for
+ *   2026-07-28 traffic (per-request envelope), `'legacy'` for the 2025 era.
+ * - `negotiated`: on a 2025-era stdio connection, the revision its
+ *   `initialize` negotiated, which MCPack's stdio transport records when the
+ *   SDK's `Server` calls `Transport.setProtocolVersion`. Absent over HTTP,
+ *   where a 2025-era instance serves one request without a handshake.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface ServedProtocol {
+  readonly era: 'legacy' | 'modern';
+  readonly negotiated?: () => string | undefined;
+}
+
+/**
+ * The protocol revision a request is served on, from public SDK sources only:
+ * on a 2026-07-28 instance, the revision the request's own envelope claims
+ * (`ctx.mcpReq.envelope`; the SDK checked that claim before it built or bound
+ * the instance, and over HTTP an instance serves exactly that request); on a
+ * 2025-era instance, the revision its connection's `initialize` negotiated,
+ * if the transport recorded one. Undefined without a served protocol (an
+ * instance MCPack's transports didn't build, such as an in-memory one).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function servedRevision(served: ServedProtocol | undefined, envelope: unknown): string | undefined {
+  if (served === undefined) return undefined;
+  if (served.era === 'modern') {
+    const claim = own(envelope, PROTOCOL_VERSION_META_KEY);
+    return typeof claim === 'string' ? claim : undefined;
+  }
+  const negotiated = served.negotiated?.();
+  return typeof negotiated === 'string' ? negotiated : undefined;
+}
+
+/**
+ * Whether a request may be answered with the prompt (MR-4): the request is
+ * served on protocol 2026-07-28 (`negotiated`, from {@link servedRevision}:
+ * the era and revision MCPack's transports report, 20-06), the request's own
+ * envelope (`ctx.mcpReq.envelope`) names that revision too, and its client
  * capabilities declare form elicitation: `elicitation.form`, or a bare
  * `elicitation: {}` (no `form` and no `url`), as the SDK's seam reads them.
  *
  * Both checks are needed: on a stdio connection that negotiated a 2025
  * revision, the SDK still lifts envelope keys a client puts in `_meta`, while
- * the instance keeps reporting the 2025 revision.
+ * the connection stays on the 2025 era and revision.
  *
  * @since v2.0 (Phase 18)
  */

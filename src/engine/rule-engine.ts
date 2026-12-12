@@ -15,9 +15,29 @@ import type { CallContext, Decision, RiskEngine, RuleHit } from './risk-engine.j
 export const RULE_ENGINE = Object.freeze({ name: 'mcpack-rules', version: '1' });
 
 /**
+ * Every engine {@link createRuleEngine} made, and nothing else: only it adds
+ * here. The engine fires core's own rule IDs (`rules.no_entry`,
+ * `measure.missing`, `hold.threshold`), which `runEngine`'s output check
+ * refuses from any other engine (ADR-004 v1, risk engine rule 8). A copy of
+ * one, or an engine with its name and version, isn't in the set.
+ */
+const BUILT_IN = new WeakSet<object>();
+
+/**
+ * True only for an engine {@link createRuleEngine} made: the one engine
+ * exempt from the reserved rule IDs (ADR-004 v1, risk engine rule 8).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function isBuiltInRuleEngine(engine: unknown): boolean {
+  return typeof engine === 'object' && engine !== null && BUILT_IN.has(engine);
+}
+
+/**
  * The reference engine: synchronous, and its decisions are well-formed by
- * construction (what `runEngine`'s output check would make of them), so the
- * pipeline runs it directly (P1-6; `runRuleEngine`).
+ * construction (what `runEngine`'s output check would make of them, its
+ * reserved rule IDs allowed for it alone), so the pipeline runs it directly
+ * (P1-6; `runRuleEngine`).
  *
  * @since v2.0 (Phase 18)
  */
@@ -40,6 +60,10 @@ export interface RuleEngine extends RiskEngine {
  * plus the threshold keep the first 16; a deny's hits are all critical and
  * at most 16), each hit frozen.
  *
+ * Called with an already-aborted signal, it throws the signal's reason, as
+ * the conformance suite's F4 asks (20-09a). The pipeline calls it without a
+ * signal (P1-6), so its decisions there don't change.
+ *
  * @since v2.0 (Phase 18)
  */
 export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
@@ -54,9 +78,11 @@ export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
       ...(outcome === 'hold' ? { hold: Object.freeze({ reason: 'rule', approverRole }) } : {}),
     });
 
-  return Object.freeze({
+  const made: RuleEngine = Object.freeze({
     ...RULE_ENGINE,
-    evaluateCall(ctx: CallContext): Decision {
+    evaluateCall(ctx: CallContext, signal?: AbortSignal): Decision {
+      // An already-aborted signal stops it (ADR-004 v1 F4). The pipeline calls it without one (P1-6).
+      signal?.throwIfAborted();
       const rule = Object.hasOwn(rulebook.tools, ctx.tool.name) ? rulebook.tools[ctx.tool.name] : undefined;
       if (rule === undefined) return decide(ctx, 'deny', [{ id: 'rules.no_entry', severity: 'critical' }]);
       const measure = readMeasure(rule, ctx.args);
@@ -85,4 +111,6 @@ export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
       return hits.length > 0 ? decide(ctx, 'hold', hits, hold.approverRole) : decide(ctx, 'allow', []);
     },
   });
+  BUILT_IN.add(made);
+  return made;
 }

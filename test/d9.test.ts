@@ -469,7 +469,7 @@ describe('the buffer', () => {
     expect(spy).toHaveBeenCalledWith("MCPack: evidence can't be written (journal failed); gated calls are refused.");
   });
 
-  it('the verdict: counts enforce refusals (not journal.failed, which the gate counts), and the watch branch', async () => {
+  it('the verdict: the enforce refusal\'s rule by cause (the gate counts every D9 refusal, carry 12), and the watch branch', async () => {
     const enforce = new EvidenceBuffer({ limitBytes: 10, reserveBytes: 0, log: () => undefined });
     await enforce.start(bufferJournal());
     expect(enforce.verdict()).toBeUndefined();
@@ -477,7 +477,6 @@ describe('the buffer', () => {
     expect(enforce.verdict()).toEqual({ rule: 'evidence.buffer_full', watch: false });
     enforce.markFailed();
     expect(enforce.verdict()).toEqual({ rule: 'journal.failed', watch: false });
-    expect(enforce.refusedD9).toBe(1);
     expect(enforce.metrics('facts', { sinkWrites: 1, sinkFailures: 2, lastAckAt: 3 })).toMatchObject({ atLimit: true, unrecorded: 0, sinkWrites: 1, sinkFailures: 2, lastAckAt: 3 });
   });
 
@@ -584,7 +583,7 @@ describe('guardApprovals', () => {
 // ─── The pipeline's question ───────────────────────────────────────────────────
 
 describe('the pipeline asks the journal once, before stage 8 or stage 9', () => {
-  const PRINCIPAL = Object.freeze({ kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u' }) as unknown as Principal;
+  const PRINCIPAL = Object.freeze({ kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' }) as unknown as Principal;
   const engine = (outcome: Decision['outcome']): RiskEngine => ({
     name: 'e', version: '1',
     evaluateCall: (ctx) => ({ outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {}, rulesFired: [{ id: `e.${outcome}` }] }),

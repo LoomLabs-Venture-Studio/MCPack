@@ -52,13 +52,18 @@ const listener = await server.createApproverListener();
 - **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Direct TLS on the listener is not in this release.
 - **POSIX only** in this release. On Windows, `createApproverListener` refuses to start (named pipes are planned).
 - Options: `maxBodyBytes` (default 64 KiB), `requestTimeoutMs` (30,000), `headersTimeoutMs` (15,000).
-- Without a journal, `handle.destroy()` doesn't close approver listeners: call `listener.close()`. With a journal, `handle.destroy()` also gives up the listener duty.
+- `handle.destroy()` closes every approver listener the handle created, with or without a journal, at the start of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)); with a journal, another copy then takes the listener duty over. Calling `listener.close()` first is fine too.
 
 ### Several copies
 
 A deployment with a journal may run as several copies on one machine: Claude Desktop, for example, starts two processes for one stdio server, and some clients start a short-lived probe process first. Every copy can call `createApproverListener()`; one of them listens.
 
 - **The listener is a single duty.** `createApproverListener()` resolves at once in every copy. The copy holding the listener duty binds the socket, and its `listener.active` is `true`; the others stand by (`active` is `false`) and try again every 5 seconds. `handle.metrics().approverListener.active` reports the same.
+- **Waiting for it: `listener.whenActive(signal?)`** resolves once `listener.active` is `true`, with nothing to poll.
+  - In the copy that listens it resolves at once, as it does without a journal, where the listener is active until closed. A standby copy's resolves when it takes the duty over and has bound the socket, which may never happen: give it a `signal` (for example `AbortSignal.timeout(60_000)`).
+  - It rejects with the signal's `reason` when `signal` aborts first. When `listener.close()` (or `handle.destroy()`) comes first, it rejects with `Error('MCPack: the approver listener closed before this copy listened.')`, and so do calls made after.
+  - At the call, the listener's state comes first: a closed listener rejects, and an active one resolves, before an already-aborted signal is looked at.
+  - A resolved promise stays resolved. After this copy loses the duty, a new call waits again.
 - **Takeover.** When the listening copy exits, a standby copy listens within one retry interval (5 seconds). When it is paused (stopped, or hung), another copy takes over about 15 to 16 seconds after its last beat, once its heartbeat has stood still for 15 seconds on that copy's own steady clock (a copy that has just started waits a full 15 seconds first): it sends a health request to the socket, and replaces the socket only when that gets no answer. A socket file nobody answers on (a crashed copy's) is replaced; a live socket, or any other file, is left alone and logged. Approvals, dead-letter actions and holds work the same whichever copy listens: every copy reads and writes the same journal.
 - **Two copies binding at once.** When two copies bind the approver socket at the same moment (a takeover's short overlap), the one whose socket was replaced no longer removes the other's socket when it stops. A narrower race remains: another copy renaming its socket into place between the check and the removal. It costs that copy its socket until its next heartbeat (at most about 1 second), when it binds again.
 - **Over loopback TCP, use a fixed `port` with several copies.** With `port: 0`, two copies holding the listener duty at the same moment (a takeover's overlap) each listen, on two different ports.
@@ -244,7 +249,7 @@ holdEvents: {
 | `hold.created` | A hold is waiting for a decision |
 | `hold.decided` | Approved or denied, or a dead letter re-dispatched (`executing`) |
 | `hold.completed` | Completed, failed or refused, or a dead letter settled |
-| `hold.uncertain` | The run's outcome is unknown: now a dead letter |
+| `hold.uncertain` | The run's outcome is unknown: now a dead letter. At most once per execution: a tool error that arrives afterwards for the same execution adds an evidence record (`hold.after_uncertain`), not a second event |
 | `hold.expired` | Expired or closed undecided |
 
 An event carries only `v`, `eventId`, `type`, `holdId`, `kind`, `status`, `approverRole` (plus `approverRoles` for a plan hold), `seq` and `at`: no arguments, facts, identities or results. A receiver that needs more asks the approver API with its own token. **An event never authorises anything**: no MCPack endpoint accepts one, and a forged one could at most prompt a screen to refresh.
@@ -286,6 +291,7 @@ Receiver rules:
 - Verify the **raw body bytes**, never a re-serialised body, and cap the body size.
 - Answer **2xx to every accepted delivery**, duplicates included, or the sender retries it.
 - If handling an accepted delivery fails, **delete its event IDs from `seen`** before answering an error.
+- **Never delete signature entries** (keys starting `v1=`) from `seen`, for example to cap its size. The verifier remembers, for each map, the highest time of any entry it removed itself, and refuses as `stale` a delivery at or below it, so a step back of the receiver's clock can't reopen a replay; clearing the map keeps that memory. It knows nothing of entries you delete: a replay of a delivery whose signature entry you deleted would be accepted inside the tolerance window.
 - `keyRing` is the deployment's webhook ring as shared with you: the active key and any retired during a rotation.
 
 ## Approval connectors
@@ -330,12 +336,38 @@ It answers 204 once the delivery is handled, 401 to a delivery that fails verifi
 
 ### The approver client
 
-`createApproverClient({ socketPath | url, token, timeoutMs? })` covers the six v0 routes: `listHolds`, `getHold`, `decide`, `listDeadLetters`, `getDeadLetter`, `act`.
+`createApproverClient({ socketPath | url | journal, token, timeoutMs? })` covers the six v0 routes: `listHolds`, `getHold`, `decide`, `listDeadLetters`, `getDeadLetter`, `act`. It takes exactly one of `socketPath`, `url` and `journal`.
 
 - **`socketPath`**: before every request, and so before any token is sent, the client checks that the path is a socket (not a symlink), owned by its own user, in a directory that is not a symlink, owned by its own user, with mode `700`. Otherwise it sends nothing (`unsafe_socket`).
+  - A socket that isn't there yet (no listener has bound it) is not an unsafe one: the client sends nothing and throws `network` with the message `MCPack: no approver listener is listening at this socket yet; no token was sent.` Try again later.
+- **`journal`**: the deployment's `journal.dir`, an absolute path (POSIX only). The client finds the socket as `mcpack-approve --journal` does (see [Several copies](#several-copies)), so it reaches whichever copy listens.
+  - The socket is `<journal.dir>/approver/approver.sock` when that path fits the 103-byte limit. Otherwise it is the socket the listener duty recorded in the journal. That one isn't computed, because it depends on the listener's own temporary directory and user, or on its own `socketPath`.
+  - The client looks before each request until it finds one, then keeps it for its life (every copy of a deployment uses the same path). A journal that names no socket yet is `network`, with the message above.
+  - The lookup may read the whole journal (up to the 100 MiB compaction size), so it counts against the request's `timeoutMs`; the client pays it once. Creating the client reads nothing.
+  - The socket it finds is then checked as for `socketPath`.
 - **`url`**: `https:` (a TLS proxy in front of the listener), or `http:` to a loopback host only; no user name, password, query or fragment.
 - **`token`**: the connector's own bearer token for `identity.resources.approver`, or a function asked before each request (for tokens that expire). It is never logged or repeated.
 - `getHold` and `getDeadLetter` give `undefined` for 404. `decide` and `act` return refusals (`{ ok: false, reason }`) as answers. Anything else throws an `ApproverClientError` with a `code` (`invalid_token`, `invalid_request`, `not_found`, `unavailable`, `http_error`, `bad_response`, `timeout`, `network`, `unsafe_socket`, `token_unavailable`, …) and the HTTP `status` when there was one. Error messages never contain the token, the URL or the answer's body.
+
+**An approver tool in another process.** The deployment listens; the tool, run as the same OS user, needs only the journal directory and its own token:
+
+```ts
+// The deployment (every copy runs this; one of them listens).
+const listener = await server.createApproverListener();
+// Optional: wait until this copy listens. A standby copy may never, so bound the wait.
+await listener.whenActive(AbortSignal.timeout(60_000)).catch(() => undefined);
+
+// The approver tool, in its own process.
+import { ApproverClientError, createApproverClient } from '@llvs/mcpack';
+
+const client = createApproverClient({ journal: '/var/lib/mcpack/payments', token: () => tokens.approverToken() });
+try {
+  for (const hold of (await client.listHolds({ status: 'pending' })).holds) present(hold);
+} catch (error) {
+  if (!(error instanceof ApproverClientError && error.code === 'network')) throw error;
+  // No copy listens yet, or none could be reached: nothing was sent. Try again later.
+}
+```
 
 ### The reference connector
 

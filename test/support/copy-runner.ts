@@ -25,7 +25,8 @@
  * epoch ms, and 1 for an exclusive section), `now` (the clock of stamps and
  * stalls, epoch ms), `stalls`
  * (event-loop gaps over 250 ms, epoch ms, with the CPU used meanwhile), `close`;
- * for 19-12's duties: `metricsAll`, `listen`, `listener`, `unlisten`,
+ * for 19-12's duties: `metricsAll`, `listen`, `listener`, `whenActive`
+ * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
  * `floodStart`, `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
  * the journal file waits, inside a flush and holding the write lock; answers
@@ -234,7 +235,7 @@ writeFileSync(temp, JSON.stringify({
 }));
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
-const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'copies|' + subject, userKey: 'copies|' + subject });
+const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'copies|' + subject, userKey: 'copies|' + subject });
 // Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
 const stamps = [];
 const origin = performance.timeOrigin;
@@ -376,6 +377,11 @@ const ops = {
     return listenerState();
   },
   listener: async () => listenerState(),
+  // 20-11b: answers once this copy's listener.whenActive() resolves (draft §5.6), with the listener's state then.
+  whenActive: async () => {
+    await listener.whenActive();
+    return listenerState();
+  },
   unlisten: async () => {
     await listener?.close();
     listener = undefined;

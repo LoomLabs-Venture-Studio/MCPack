@@ -258,7 +258,63 @@ Fixes merged into the phase branch, outside the numbered plans: FIX-evidence-sha
   1. The reference engine, the reference file sink and the reference checkpoint store pass the conformance suite (determinism, fail-closed, record ordering, idempotent acknowledgement, buffer draining, compare-and-append with read-back).
   2. The end-to-end example passes in CI: a plan is declared, an over-limit call is held, approved through the approver API, run by the gate exactly once (one effect at the counting upstream), returned to the agent's check-back, and the evidence chain verifies.
   3. ADR-004 v1 is published, revised once from Phases 17–19.
-**Plans**: TBD
+**Plans**: 16 plans (20-01 to 20-16; several split into a, b and c) in 5 waves (`20-PLAN-OUTLINE.md`), plus 3 fixes and 13 review fixes; record in `20-PHASE-GATE.md`
+
+**Wave 1**
+- [x] 20-01 (`20-CONTRACTS-DRAFT.md`) — (wave 1) ⏸ Contracts draft, independently reviewed in two rounds and signed by the board (2026-12-11)
+- [x] 20-02-PLAN.md — (wave 1) Duty and drain fixes: exact fence re-read, the sweep stop's bound, `epochCurrent`, `readSink`
+- [x] 20-03-PLAN.md — (wave 1) One canonicaliser (RFC 8785); no hash changed
+- [x] 20-04-PLAN.md — (wave 1) Checkpoint and compaction restart residuals
+
+**Wave 2**
+- [x] 20-05a-PLAN.md — (wave 2) The risk-engine contract in core: one output check, reserved rule IDs
+- [x] 20-05b-PLAN.md — (wave 2) `@llvs/mcpack/conformance`: the package and the engine checks
+- [x] 20-06-PLAN.md — (wave 2) Ingress refusal texts, the `id` echo, the served revision for the MRTR guard
+- [x] 20-07a-PLAN.md — (wave 2) The identity limits and one principal check
+- [x] 20-07b-PLAN.md — (wave 2) The other principal entry points and the webhook verifier's removal floor
+- [x] 20-08-PLAN.md — (wave 2) Evidence order (`approval` before `authorized`) and results after uncertain or a settlement
+- [x] 20-15a-PLAN.md — (wave 2) ADR-001, ADR-002 and ADR-003 revisions and Appendix C (docs only)
+
+**Wave 3**
+- [x] 20-09a-PLAN.md — (wave 3) The evidence-sink checks and `sampleEvidenceRecords`
+- [x] 20-09b-PLAN.md — (wave 3) The checkpoint-store checks and the reference store's refusals
+- [x] 20-10-PLAN.md — (wave 3) Two metrics fields, the compaction duty's refused fences, D9 counted by the gate
+- [x] 20-11a-PLAN.md — (wave 3) `handle.destroy()` returns a promise and stops a copy in order
+- [x] 20-11b-PLAN.md — (wave 3) `createApproverClient({ journal })` and `listener.whenActive`
+- [x] 20-12a-PLAN.md — (wave 3) `mcpack manifest pins` and `manifestToolPins`
+- [x] 20-12b-PLAN.md — (wave 3) `mcpack keys init`, `readFileSinkRecords` and the sink script
+
+**Wave 4**
+- [x] 20-13a-PLAN.md — (wave 4) The credential-free end-to-end example (`npm run example:e2e`)
+- [x] 20-13b-PLAN.md — (wave 4) The `e2e-example` CI job, the walkthrough, the Stripe key check, `tsx` pinned
+- [x] 20-14a-PLAN.md — (wave 4) `Principal.budgetKey` renamed `quotaKey`
+- [x] 20-14b-PLAN.md — (wave 4) The contract move into `src/contracts.ts`
+- [x] 20-14c — (wave 4) The journal's `canonicalJson` alias removed
+
+**Wave 5**
+- [x] 20-15c-PLAN.md — (wave 5) The evidence vocabulary (`docs/evidence-rules.md`)
+- [x] 20-15b-PLAN.md — (wave 5) ADR-004 v1 (`docs/contracts.md`), with Appendices A and B
+- [ ] 20-16-PLAN.md — (wave 5) ⏸ Close Phase 20: phase-gate record, judged latency (board accepted 2026-12-12), CI run 48942553614 (14 of 14 green), board checkpoint; waits for the board's merge approval
+
+Fixes merged into the phase branch, outside the numbered plans:
+- [x] 20-FIX-1 — a key switch records the runs it closes (`hold.switch`)
+- [x] 20-FIX-2 — MCPack's own abort is never recorded as the tool's answer
+- [x] 20-FIX-3 — a lost connection is no answer (`lost_reply`)
+
+Independent-review fixes (D-20-21), three rounds:
+- [x] 20-RV-1 — the example's auditor fails when what it proves breaks
+- [x] 20-RV-2 — four core findings (plan records, principal limits, wording)
+- [x] 20-RV-3 — conformance holes found by the review
+- [x] 20-RV-4 — shutdown blockers
+- [x] 20-RV-5 — core findings from the second review
+- [x] 20-RV-6 — sink rule 3 (idempotence), the file sink and the suite
+- [x] 20-RV-7 — what each `argHash` covers, and the auditor's remaining gaps
+- [x] 20-RV-8 — the file sink and the sink checks
+- [x] 20-RV-9 — the example's evidence-before-acting claim, `_meta` values, the guard, CI steps
+- [x] 20-RV-10 — the shutdown and duty path
+- [x] 20-RV-11 — the store checks
+- [x] 20-RV-12 — plan admission's record-size checks
+- [x] 20-RV-13 — shutdown's `quiet` waits for checkpoint appends (merged at `7c4f97c`)
 
 ### Phase 21: Response hook and watch-only mode
 **Goal**: Responses can raise the risk of a session, a deployment can run the gate without blocking anything, and enforce mode is available only where the agent can't act as the gate's OS user.

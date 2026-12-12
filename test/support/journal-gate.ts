@@ -23,13 +23,19 @@ import type { Principal } from '../../src/contracts.js';
 import { MCPackEngine } from '../../src/core.js';
 import { createGate } from '../../src/gate.js';
 import type { Gate } from '../../src/gate.js';
-import { createHoldStore, holdKeyOf } from '../../src/holds/hold-store.js';
+import { createHoldStore, deadLetterRetentionMs, holdKeyOf } from '../../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../../src/holds/hold-store.js';
 import { prepareJournalDir } from '../../src/journal/dir.js';
-import { createFileStateStore, SwitchNeededError } from '../../src/journal/file-store.js';
+import { DEFAULT_EVIDENCE_PROFILE, withEvidenceProfile } from '../../src/evidence/profile.js';
+import type { EvidenceProfile } from '../../src/evidence/profile.js';
+import { verifyEvidenceChain } from '../../src/evidence/verify.js';
+import type { EvidenceChainResult } from '../../src/evidence/verify.js';
+import { createFileStateStore, JOURNAL_FILE, SwitchNeededError } from '../../src/journal/file-store.js';
 import type { FileStateStore, FileStoreOptions } from '../../src/journal/file-store.js';
 import { createFileOps } from '../../src/journal/fileops.js';
 import type { LockName, LockProvider } from '../../src/journal/locks.js';
+import { inspectJournal } from '../../src/journal/recover.js';
+import { runMcpackCli } from '../../src/journal/tool.js';
 import { runStartupSwitch } from '../../src/journal/switch.js';
 import type { SwitchReport } from '../../src/journal/switch.js';
 import { keyCheckValue } from '../../src/keys/provider.js';
@@ -165,6 +171,12 @@ export interface StartGateOptions {
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   readonly batchItems?: number;
   readonly rulebook?: Rulebook;
+  /** What evidence records disclose; default the gate's (`'facts'`). `'raw'` adds the arguments to caller records. */
+  readonly evidenceProfile?: EvidenceProfile;
+  /** Roles added to the gate's own (agent, finance, lead, ops, ops-lead), for a rulebook that names them. */
+  readonly roles?: Readonly<Record<string, { readonly tools: readonly string[] }>>;
+  /** What a tool answers (also once {@link JournalGate.release} lets a hanging call go). Default `done <tool>`. */
+  readonly answer?: (tool: string) => unknown;
 }
 
 /** One start of the gate over a journal home. */
@@ -186,6 +198,8 @@ export interface JournalGate {
   /** A dead letter: the run hangs past its 50 ms handler timeout (the subject), approved by BOB. */
   deadLetter(args?: Json): Promise<string>;
   hang(tool: string): void;
+  /** Hanging calls answer now; later calls answer at once. */
+  release(): void;
   sweep(): Promise<unknown>;
   settled(): Promise<void>;
   advance(ms: number): void;
@@ -211,13 +225,14 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'],
     handler: (args: Record<string, unknown>) => {
       calls.push({ tool: name, args });
-      if (hanging.has(name)) return new Promise((resolve) => waiting.push(() => resolve(`done ${name}`)));
-      return `done ${name}`;
+      const answer = options.answer?.(name) ?? `done ${name}`;
+      if (hanging.has(name)) return new Promise((resolve) => waiting.push(() => resolve(answer)));
+      return answer;
     },
   }));
   const built = createBuildBackend(tools);
   const names = Object.keys(SCHEMAS);
-  const roles = snapshotRoleConfig(ROLES, names, { mode: 'enforce', allowAll: false });
+  const roles = snapshotRoleConfig({ ...ROLES, ...options.roles }, names, { mode: 'enforce', allowAll: false });
   const rb = normaliseRulebook(options.rulebook ?? RULEBOOK, { tools: built.toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const hash = policyHash(rb);
   const clock = createGateClock({ wall: () => home.clock.t });
@@ -247,6 +262,9 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     switched = await runStartupSwitch(store, {
       now: () => clock.now(),
       keys,
+      // As serve.ts (20-FIX-1): the evidence profile, and each tool's dead-letter retention.
+      records: withEvidenceProfile(store, options.evidenceProfile ?? DEFAULT_EVIDENCE_PROFILE),
+      deadLetterMs: (tool) => deadLetterRetentionMs(Object.hasOwn(rb.tools, tool) ? rb.tools[tool] : undefined),
       ...(options.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: options.beforeClosingBatch }),
       ...(options.batchItems === undefined ? {} : { batchItems: options.batchItems }),
     });
@@ -268,6 +286,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     principalKey: () => keys.principal,
     requestKey: () => keys.request,
     holdSweepMs: 0,
+    ...(options.evidenceProfile === undefined ? {} : { evidenceProfile: options.evidenceProfile }),
   });
   const signal = new AbortController().signal;
   const record = async (holdId: string, under: LoadedKeyRing = keys.content): Promise<CallHoldRecord | undefined> =>
@@ -322,7 +341,20 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     hang(tool) {
       hanging.add(tool);
     },
-    sweep: () => createHoldStore({ store, contentKey: () => keys.content, principalKey: () => keys.principal, requestKey: () => keys.request, now: () => clock.now() }).sweep(),
+    release() {
+      hanging.clear();
+      for (const go of waiting.splice(0)) go();
+    },
+    // As the gate's sweep (gate.ts): a dead letter is kept for its tool's retention.
+    sweep: () =>
+      createHoldStore({
+        store,
+        contentKey: () => keys.content,
+        principalKey: () => keys.principal,
+        requestKey: () => keys.request,
+        now: () => clock.now(),
+        deadLetterMs: (tool) => deadLetterRetentionMs(Object.hasOwn(rb.tools, tool) ? rb.tools[tool] : undefined),
+      }).sweep(),
     settled,
     advance(ms) {
       home.clock.t += ms;
@@ -343,6 +375,44 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     },
   };
   return g;
+}
+
+/** One evidence record as the journal holds it, and the index of its batch in the file. */
+export interface JournalEvidence {
+  readonly record: Readonly<Record<string, unknown>>;
+  readonly batch: number;
+}
+
+/**
+ * The journal's evidence records in file order (which is `evidenceSeq`
+ * order), each with its batch, and the two checks a reader runs:
+ * `verifyEvidenceChain` over every record and `mcpack journal verify` on the
+ * directory (its exit code). After {@link JournalGate.close}. Plan 20-08.
+ */
+export async function journalEvidence(
+  home: JournalHome,
+  keys: GateKeys,
+): Promise<{ readonly records: readonly JournalEvidence[]; readonly chain: EvidenceChainResult; readonly verifyExit: number; readonly verifyErr: string }> {
+  const records: JournalEvidence[] = [];
+  let batch = 0;
+  const report = await inspectJournal(join(home.dir, JOURNAL_FILE), createFileOps(), {
+    onBatch: (found) => {
+      for (const r of found.records) if (r.kind === 'evidence') records.push({ record: r.record as unknown as Record<string, unknown>, batch });
+      batch += 1;
+    },
+  });
+  if (report.damage !== null) throw new Error(`the journal is damaged: ${report.message ?? ''}`);
+  const chain = verifyEvidenceChain(
+    records.map((r) => r.record),
+    { setting: { alg: 'sha384', contentKeyId: keys.content.active.id, principalKeyId: keys.principal.active.id } },
+  );
+  let verifyErr = '';
+  const verifyExit = await runMcpackCli(['journal', 'verify', home.dir], {
+    stdout: { write: () => true },
+    stderr: { write: (text: string) => (verifyErr += text) },
+    now: () => home.clock.t,
+  });
+  return { records, chain, verifyExit, verifyErr };
 }
 
 /** Every file under the journal directory, but the lock files, as one latin1 string (a byte scan, RA-9 and RD-9). */

@@ -9,61 +9,31 @@
  * record rewritten with a valid CRC (a forged line), duplicate keys.
  */
 import { writeFileSync } from 'node:fs';
-import type { Digest, HashAlg, KeyedDigest } from '../../src/crypto/digest.js';
+import { canonicalise } from '../../src/canonical.js';
+import type { HashAlg } from '../../src/crypto/digest.js';
 import {
   JournalChain,
   prepareRecord,
   recordHash,
   type ChainOptions,
   type ChainStart,
-  type EvidenceBody,
   type UnchainedRecord,
 } from '../../src/journal/chain.js';
 import { batchChecksum } from '../../src/journal/checksum.js';
 import {
   BATCH_MAGIC,
-  canonicalJson,
   encodeBatch,
   encodeRecord,
   HEADER_BYTES,
-  HEX_LENGTH,
   type JournalRecord,
 } from '../../src/journal/format.js';
 import type { HashSetting } from '../../src/state/store.js';
+import { callRecord, digestTag, firstCheckpoint, keyedTag, POLICY_HASH, SETTING, stateRecord, T0, unchainedEvidence as evidence } from '../../src/conformance/records.js';
 
-/** The default setting: SHA-384, content key c1, principal key p1. */
-export const SETTING: HashSetting = Object.freeze({ alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' });
-
-/** A policy hash (always SHA-384, §7). */
-export const POLICY_HASH: Digest = `sha384:${'4b'.repeat(48)}`;
-
-/** The first batch's header time. */
-export const T0 = 1_765_270_000_000;
-
-function fillHex(alg: HashAlg, fill: string): string {
-  return fill.repeat(Math.ceil(HEX_LENGTH[alg] / fill.length)).slice(0, HEX_LENGTH[alg]);
-}
-
-/** A well-formed digest of `alg` (not a real hash). */
-export function digestTag(alg: HashAlg, fill = 'd8'): Digest {
-  return `${alg}:${fillHex(alg, fill)}`;
-}
-
-/** A well-formed keyed digest of `alg` under `keyId` (not a real HMAC). */
-export function keyedTag(alg: HashAlg, keyId: string, fill = '7e'): KeyedDigest {
-  return `hmac-${alg}:${keyId}:${fillHex(alg, fill)}`;
-}
+// The record builders the suite's sample records need live in src/conformance/records.ts (D-20-06); re-exported here.
+export { callRecord, digestTag, firstCheckpoint, keyedTag, POLICY_HASH, SETTING, stateRecord, T0 } from '../../src/conformance/records.js';
 
 // ── Records ──────────────────────────────────────────────────────────────────
-
-function evidence(record: Record<string, unknown>): UnchainedRecord {
-  return { kind: 'evidence', record: { v: 0, ...record } as EvidenceBody };
-}
-
-/** The deployment's first record. */
-export function firstCheckpoint(setting: HashSetting = SETTING, ts = T0): UnchainedRecord {
-  return evidence({ ts, phase: 'checkpoint', decisionId: 'cp_first', policyHash: POLICY_HASH, reason: 'first', nextHash: setting });
-}
 
 /** A switch announcement (hashed under the old setting; the new one applies from the next record). */
 export function switchCheckpoint(next: HashSetting, ts = T0): UnchainedRecord {
@@ -73,10 +43,6 @@ export function switchCheckpoint(next: HashSetting, ts = T0): UnchainedRecord {
 /** The first record of a compaction snapshot. */
 export function restatement(setting: HashSetting = SETTING, ts = T0): UnchainedRecord {
   return evidence({ ts, phase: 'checkpoint', decisionId: 'cp_restate', policyHash: POLICY_HASH, reason: 'restatement', nextHash: setting });
-}
-
-export function stateRecord(key: string, value: unknown): UnchainedRecord {
-  return { kind: 'state', key, value };
 }
 
 export function eventRecord(holdId: string, at = T0): UnchainedRecord {
@@ -99,30 +65,6 @@ export function writerRecord(writer: number, ts = T0): UnchainedRecord {
     mcpack: '2.0.0',
     node: '22.23.3',
   };
-}
-
-/** A caller evidence record whose tags all fit `setting`. */
-export function callRecord(
-  setting: HashSetting,
-  decisionId: string,
-  options: { readonly phase?: string; readonly holdId?: string | null; readonly ts?: number; readonly extra?: Record<string, unknown> } = {},
-): UnchainedRecord {
-  return evidence({
-    ts: options.ts ?? T0,
-    phase: options.phase ?? 'authorized',
-    decisionId,
-    policyHash: POLICY_HASH,
-    principalKey: keyedTag(setting.alg, setting.principalKeyId, 'c3'),
-    role: 'support-agent',
-    tool: 'refund_payment',
-    argHash: keyedTag(setting.alg, setting.contentKeyId, 'a1'),
-    outcome: 'allow',
-    rulesFired: [],
-    planId: null,
-    holdId: options.holdId ?? null,
-    facts: { amount: 4200 },
-    ...options.extra,
-  });
 }
 
 /** A gate evidence record (gap, alarm_gap, clock). */
@@ -325,7 +267,7 @@ export function reframe(batch: BuiltBatch, frames: readonly Uint8Array[], option
 
 /** The canonical frames of a batch's records. */
 export function framesOf(records: readonly JournalRecord[]): Uint8Array[] {
-  return records.map((r) => Buffer.from(canonicalJson(r), 'utf8'));
+  return records.map((r) => Buffer.from(canonicalise(r, { undefinedMembers: 'omit' }), 'utf8'));
 }
 
 /**

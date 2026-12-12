@@ -19,14 +19,44 @@
  *   - `reserved-argument`: one more tool, whose schema declares `plan_handle`;
  *   - `reserved-name`: one more tool, named `call_tool`;
  *   - `stubborn`: ignores the end of its stdin and SIGTERM.
+ *
+ *   For `mcpack manifest pins` (20-12a), each only changes `tools/list`, except
+ *   `silent`:
+ *   - `paged`: lists its tools over three pages (cursors `p2` and `p3`). The
+ *     third page repeats `echo` with another description and names `p2` as
+ *     its next cursor again, so a client following proxy mode's rules stops
+ *     there and keeps the first `echo`;
+ *   - `endless`: every page lists one more tool and a new cursor, forever;
+ *   - `env-tools`: lists one tool per variable of its own environment, named
+ *     `env_<NAME>`;
+ *   - `duplicate-name`: lists `echo` twice on one page;
+ *   - `lone-surrogate`: one more tool, whose schema has a key with a lone
+ *     surrogate;
+ *   - `malformed-list`: a tool whose name is a number;
+ *   - `list-error`: answers `tools/list` with a JSON-RPC error, whose
+ *     message is the text of `--message-file=<file>` when given;
+ *   - `list-error-page-2`: answers the first page, then a JSON-RPC error;
+ *   - `exit-on-list`: exits (6) when `tools/list` arrives;
+ *   - `silent-list`: never answers `tools/list`;
+ *   - `silent`: answers nothing, not even `initialize` (it ends with its stdin).
  * - `--fail-first=<tool>`: the first call of that tool answers with a tool
  *   error (`isError: true`); later calls succeed.
+ * - `--hang=<tool>`: calls of that tool never answer (20-FIX-2).
+ * - `--late=<tool>`: a call of that tool answers only once a
+ *   `notifications/cancelled` names it, as an upstream that ignores
+ *   cancellation does; the answer is `late <tool>` (20-FIX-2).
+ *   With `--hang` or `--late`, each `notifications/cancelled` is logged as
+ *   `{ event: 'cancelled', requestId }`, and each late answer, once written,
+ *   as `{ event: 'late-answer', requestId }`.
+ * - `--invalid=<tool>`: calls of that tool answer with a result that isn't a
+ *   valid tool result (a text item without `text`), whose other member and
+ *   its value are `CANARY_RV5_PROXY` (20-RV-5).
  *
  * Tools: `echo` (answers with the arguments and `_meta` it received),
  * `env_report` (its own environment: the sorted names, and the values),
  * `die` (exits, 5, without answering), `issue_refund` and `note`.
  */
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const options = {};
@@ -63,7 +93,32 @@ function listedTools() {
   if (mode === 'no-tools') return [];
   if (mode === 'reserved-argument') return [...TOOLS, { name: 'pay', inputSchema: object({ plan_handle: { type: 'string' } }) }];
   if (mode === 'reserved-name') return [...TOOLS, { name: 'call_tool', inputSchema: object({}) }];
+  if (mode === 'env-tools') return Object.keys(process.env).sort().map((name) => ({ name: `env_${name}`, inputSchema: object({}) }));
+  if (mode === 'duplicate-name') return [...TOOLS, { ...TOOLS[0], description: 'Echo again' }];
+  if (mode === 'lone-surrogate') return [...TOOLS, { name: 'odd', inputSchema: object({ ['\ud800']: { type: 'string' } }) }];
+  if (mode === 'malformed-list') return [{ name: 7, inputSchema: object({}) }];
   return TOOLS;
+}
+
+/** One page of tools/list for the cursor asked for. */
+function listPage(id, params) {
+  const cursor = params?.cursor;
+  if (mode === 'exit-on-list') process.exit(6);
+  if (mode === 'silent-list') return;
+  if (mode === 'list-error' || (mode === 'list-error-page-2' && cursor !== undefined)) {
+    return fail(id, -32603, options['message-file'] === undefined ? 'tools/list refused' : readFileSync(options['message-file'], 'utf8'));
+  }
+  if (mode === 'list-error-page-2') return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
+  if (mode === 'paged') {
+    if (cursor === undefined) return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
+    if (cursor === 'p2') return reply(id, { tools: TOOLS.slice(2, 4), nextCursor: 'p3' });
+    return reply(id, { tools: [TOOLS[4], { ...TOOLS[0], description: 'Echo, changed on page 3' }], nextCursor: 'p2' });
+  }
+  if (mode === 'endless') {
+    const page = cursor === undefined ? 1 : Number(cursor.slice(1));
+    return reply(id, { tools: [{ name: `tool_${page}`, inputSchema: object({}) }], nextCursor: `c${page + 1}` });
+  }
+  return reply(id, { tools: listedTools() });
 }
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -71,12 +126,17 @@ const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
 const fail = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] });
 const failed = new Set();
+/** `--late` calls waiting for their cancellation: request ID → tool name. */
+const waitingLate = new Map();
 
 function call(id, params) {
   const name = params.name;
   const args = params.arguments ?? {};
   const meta = params._meta ?? null;
   log({ event: 'call', name, arguments: args, argumentsJson: JSON.stringify(args), meta });
+  if (options.hang === name) return;
+  if (options.late === name) return void waitingLate.set(id, name);
+  if (options.invalid === name) return reply(id, { content: [{ type: 'text', CANARY_RV5_PROXY: 'CANARY_RV5_PROXY' }] });
   if (name === 'echo') return reply(id, text({ arguments: args, meta }));
   if (name === 'env_report') return reply(id, text({ keys: Object.keys(process.env).sort(), env: process.env }));
   if (name === 'die') process.exit(5);
@@ -95,8 +155,18 @@ const lines = createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   if (line.trim() === '') return;
   const { id, method, params } = JSON.parse(line);
+  if (method === 'notifications/cancelled' && (options.hang !== undefined || options.late !== undefined)) {
+    const requestId = params?.requestId;
+    log({ event: 'cancelled', requestId });
+    const name = waitingLate.get(requestId);
+    if (name === undefined) return;
+    waitingLate.delete(requestId);
+    reply(requestId, text(`late ${name}`));
+    return log({ event: 'late-answer', requestId });
+  }
   // Notifications (no id) and responses (no method) need no answer.
   if (id === undefined || method === undefined) return;
+  if (mode === 'silent') return;
   if (method === 'initialize') {
     if (mode === 'exit-on-initialize') process.exit(4);
     if (mode === 'error-on-initialize') return fail(id, -32603, 'initialize refused');
@@ -107,7 +177,7 @@ lines.on('line', (line) => {
     });
   }
   if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') return reply(id, { tools: listedTools() });
+  if (method === 'tools/list') return listPage(id, params);
   if (method === 'tools/call') return call(id, params);
   return fail(id, -32601, 'Method not found');
 });

@@ -20,9 +20,10 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { canonicalise } from '../canonical.js';
+import { canonicalise, fieldPath, findLoneSurrogate, hasLoneSurrogate } from '../canonical.js';
+import { PERSISTED_LIMITS, RESERVED_TOOLS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
-import { describeValue } from '../roles.js';
+import { describeValue, isPrototypeMemberName } from '../roles.js';
 import { DEFAULT_MAX_DEPTH, scanRawJson } from '../transport/raw-scan.js';
 import type { ManifestConfig, ToolDefinition } from '../types.js';
 
@@ -100,6 +101,8 @@ const TOOL_KEYS = ['name', 'upstream', 'inputSchema', 'description'] as const;
 const DEPLOYMENT_ID = /^[A-Za-z0-9._-]{1,64}$/;
 /** A tool's upstream: `local`, `wrap`, or a proxy upstream ID (the same rule as `config.upstreams[0].id`). */
 const UPSTREAM = /^[a-z][a-z0-9_-]{0,63}$/;
+/** The standard surface's names, which startup refuses as tool names (`assertNoReservedToolNames`). */
+const RESERVED_TOOL_NAMES: ReadonlySet<string> = new Set<string>(RESERVED_TOOLS);
 /** A hook version: 1 to 64 printable ASCII characters. */
 const HOOK_VERSION = /^[\x20-\x7e]{1,64}$/;
 /** A pinned digest: SHA-384 in lowercase hex. */
@@ -110,7 +113,7 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor',
 // ─── Types ──────────────────────────────────────────────────────────────────────
 
 /**
- * One tool pin (§5.2): the tool's name, where it comes from (`'local'` in
+ * One tool pin (docs/contracts.md §15.2): the tool's name, where it comes from (`'local'` in
  * build mode, `'wrap'` in wrap mode, the upstream's ID in proxy mode), and
  * `sha384` digests of its input schema and description.
  *
@@ -314,16 +317,28 @@ export function parseManifest(bytes: Uint8Array, where: string): { readonly mani
   if (!scan.ok && scan.reason === 'too_deep') {
     throw new Error(`MCPack: the manifest file ${where} nests objects and arrays deeper than ${DEFAULT_MAX_DEPTH} levels.`);
   }
+  let parsed: unknown;
+  let parseError: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error: unknown) {
+    parseError = error;
+  }
   if (!scan.ok && scan.reason === 'lone_surrogate') {
+    // The field's path when the text parses (D-20-16); never the string itself.
+    const lone = parseError === undefined ? findLoneSurrogate(parsed) : undefined;
+    if (lone !== undefined) {
+      read.fail(
+        fieldPath('manifest', lone.path),
+        `has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate escape, which canonical JSON (RFC 8785) refuses`,
+      );
+    }
     throw new Error(
       `MCPack: the manifest file ${where} has a string with a lone (unpaired) UTF-16 surrogate escape, which canonical JSON (RFC 8785) refuses.`,
     );
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error: unknown) {
-    throw new Error(`MCPack: the manifest file ${where} isn't valid JSON (${(error as Error).message}).`);
+  if (parseError !== undefined) {
+    throw new Error(`MCPack: the manifest file ${where} isn't valid JSON (${(parseError as Error).message}).`);
   }
   if (!scan.ok) {
     const found = locateKey(text) ?? { path: 'manifest', key: '', duplicate: scan.reason === 'duplicate_key' };
@@ -516,16 +531,27 @@ export function sealManifest(config: ManifestConfig): LoadedManifest {
  * `undefined` members are left out; a tool without a schema pins `null`),
  * `description` the `sha384` of the description's UTF-8 bytes (`""` when
  * absent). Taken from the tool definitions MCPack read, before it adds
- * `plan_handle` to any advertised schema.
+ * `plan_handle` to any advertised schema. {@link manifestToolPins} is the
+ * same computation for a list, validated first.
  *
  * @since v2.0 (Phase 19)
  */
-export function manifestToolEntry(tool: ToolDefinition, upstream: string): ManifestToolEntry {
+export function manifestToolEntry(
+  tool: Pick<ToolDefinition, 'name' | 'description'> & { readonly inputSchema?: unknown },
+  upstream: string,
+): ManifestToolEntry {
   let wire: unknown;
   try {
     wire = JSON.parse(JSON.stringify(tool.inputSchema ?? null));
   } catch {
     throw new Error(`MCPack: tool ${q(tool.name)} has an inputSchema that isn't JSON, so the manifest can't pin it.`);
+  }
+  const lone = findLoneSurrogate(wire);
+  if (lone !== undefined) {
+    throw new Error(
+      `MCPack: tool ${q(tool.name)} has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate at ` +
+        `${fieldPath('inputSchema', lone.path)}, which canonical JSON (RFC 8785) refuses, so the manifest can't pin it.`,
+    );
   }
   return Object.freeze({
     name: tool.name,
@@ -533,6 +559,150 @@ export function manifestToolEntry(tool: ToolDefinition, upstream: string): Manif
     inputSchema: sha384Hex(canonicalise(wire)),
     description: sha384Hex(tool.description ?? ''),
   });
+}
+
+/**
+ * Whether `value` is an upstream a manifest pins tools under: `local`,
+ * `wrap`, or a proxy upstream ID (a lowercase letter, then up to 63 lowercase
+ * letters, digits, `-` or `_`; `config.upstreams[0].id`'s rule).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function isManifestUpstream(value: unknown): value is string {
+  return typeof value === 'string' && UPSTREAM.test(value);
+}
+
+/** A value's kind for a refusal, never the value itself. */
+function kindOf(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (Array.isArray(value)) return 'an array';
+  if (value === '') return 'an empty string';
+  return typeof value === 'object' ? 'an object' : `a ${typeof value}`;
+}
+
+/** A refusal of {@link manifestToolPins}. */
+function pinRefusal(message: string): Error {
+  return new Error(`MCPack: ${message}.`);
+}
+
+/**
+ * The manifest's `tools` entries for a list of tools **[PUBLIC, STABLE]**
+ * (docs/contracts.md §15.2): the pins startup computes for them,
+ * for build mode (`'local'`: each configured tool) and wrap mode (`'wrap'`:
+ * the wrapped server's `tools/list`, gathered over every page). Proxy mode's
+ * pins come from `mcpack manifest pins`, which starts the upstream.
+ *
+ * `tools` is the `tools/list` wire form, `{ name, description?, inputSchema?
+ * }`: `(await client.listTools()).tools` as it comes (the SDK's `Tool` type
+ * fits), or build mode's definitions. Other members are ignored, and each
+ * member is read once. The schema is the JSON Schema the server declares, not
+ * a zod definition.
+ *
+ * Each entry is {@link manifestToolEntry}'s, with the schema before MCPack
+ * adds `plan_handle`; the result is sorted by name in UTF-16 code-unit order
+ * (as canonical JSON sorts keys) and frozen. Every entry is one a deployment
+ * can start with: `loadManifest` accepts it, and startup doesn't refuse its
+ * name.
+ *
+ * Refused with `MCPack: …`, naming the tool by its index (`tools[3]`) and
+ * never repeating a value:
+ * - `upstream` isn't `local`, `wrap` or a valid upstream ID;
+ * - `tools` isn't an array, or one of them isn't an object or can't be read;
+ * - a name that isn't a non-empty string of at most 128 bytes in UTF-8
+ *   (`toolNameBytes`) without a lone surrogate;
+ * - a name that is an `Object.prototype` member name (a rulebook can't name
+ *   it) or one of the standard surface's (`search_tools`, `declare_intent`,
+ *   `call_tool`);
+ * - a name listed twice;
+ * - a description that isn't a string, when given;
+ * - a schema that isn't an object, when given (startup refuses one);
+ * - a schema that isn't JSON (NaN or an infinity included), or has a lone
+ *   surrogate (canonical JSON, RFC 8785, refuses one).
+ *
+ * @param tools - The tools, as `tools/list` lists them
+ * @param upstream - `'local'` (build mode), `'wrap'` (wrap mode) or the proxy upstream's ID
+ * @returns The manifest's `tools` entries, sorted by name
+ * @since v2.0 (Phase 20)
+ */
+export function manifestToolPins(
+  tools: readonly { readonly name: string; readonly description?: string; readonly inputSchema?: unknown }[],
+  upstream: string,
+): readonly ManifestToolEntry[] {
+  if (!isManifestUpstream(upstream)) {
+    throw pinRefusal(
+      'upstream must be "local" (build mode), "wrap" (wrap mode) or a proxy upstream\'s ID: a lowercase letter, ' +
+        'then up to 63 lowercase letters, digits, "-" or "_"',
+    );
+  }
+  if (!Array.isArray(tools)) throw pinRefusal(`tools must be an array of tools as tools/list lists them, but it is ${kindOf(tools)}`);
+  const first = new Map<string, number>();
+  const entries: ManifestToolEntry[] = [];
+  for (let index = 0; index < tools.length; index += 1) {
+    const at = `tools[${index}]`;
+    let tool: unknown;
+    let name: unknown;
+    let description: unknown;
+    let schema: unknown;
+    try {
+      // A hole is not read through Array.prototype; a getter or Proxy trap that throws is not repeated.
+      tool = Object.hasOwn(tools, index) ? tools[index] : undefined;
+      if (isObject(tool)) ({ name, description, inputSchema: schema } = tool);
+    } catch {
+      throw pinRefusal(`${at} could not be read`);
+    }
+    if (!isObject(tool)) throw pinRefusal(`${at} must be a tool object { name, description?, inputSchema? }, but it is ${kindOf(tool)}`);
+    if (typeof name !== 'string' || name === '') throw pinRefusal(`${at}.name must be a non-empty string, but it is ${kindOf(name)}`);
+    if (hasLoneSurrogate(name)) {
+      throw pinRefusal(`${at}.name has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses`);
+    }
+    if (Buffer.byteLength(name, 'utf8') > PERSISTED_LIMITS.toolNameBytes) {
+      throw pinRefusal(`${at}.name is longer than ${PERSISTED_LIMITS.toolNameBytes} bytes in UTF-8, the most a tool name may be`);
+    }
+    if (isPrototypeMemberName(name)) {
+      throw pinRefusal(`${at}.name is an Object.prototype member name, which a rulebook can't name; rename the tool`);
+    }
+    if (RESERVED_TOOL_NAMES.has(name)) {
+      throw pinRefusal(`${at}.name is reserved by MCPack's standard tool surface (${RESERVED_TOOLS.join(', ')}); rename the tool`);
+    }
+    const earlier = first.get(name);
+    if (earlier !== undefined) throw pinRefusal(`${at}.name is also the name of tools[${earlier}]; each tool is listed once`);
+    first.set(name, index);
+    if (description !== undefined && typeof description !== 'string') {
+      throw pinRefusal(`${at}.description must be a string when given, but it is ${kindOf(description)}`);
+    }
+    // Startup's tool snapshot refuses a schema that isn't an object (`snapshotToolDefinitions`), so no pin is made for one.
+    if (schema !== undefined && (typeof schema !== 'object' || schema === null || Array.isArray(schema))) {
+      throw pinRefusal(`${at}.inputSchema must be an object when given, but it is ${kindOf(schema)}`);
+    }
+    // The schema's JSON form, taken once; manifestToolEntry takes the same form of it again, unchanged. JSON.stringify
+    // writes NaN and the infinities as null: the replacer sees each value as written (after any toJSON), so one is
+    // refused, never pinned as null.
+    let wire: unknown;
+    let nonFinite = false;
+    try {
+      const text = JSON.stringify(schema ?? null, (_key, value: unknown) => {
+        const number = typeof value === 'number' ? value : value instanceof Number ? value.valueOf() : undefined;
+        if (number !== undefined && !Number.isFinite(number)) nonFinite = true;
+        return value;
+      });
+      wire = JSON.parse(text);
+    } catch {
+      throw pinRefusal(`${at}.inputSchema isn't JSON, so the manifest can't pin it`);
+    }
+    if (nonFinite) {
+      throw pinRefusal(`${at}.inputSchema isn't JSON: it holds a number that isn't finite (NaN or an infinity), so the manifest can't pin it`);
+    }
+    const lone = findLoneSurrogate(wire);
+    if (lone !== undefined) {
+      throw pinRefusal(
+        `${at}.inputSchema has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate, which canonical JSON ` +
+          '(RFC 8785) refuses, so the manifest can\'t pin it',
+      );
+    }
+    entries.push(manifestToolEntry({ name, ...(description === undefined ? {} : { description }), inputSchema: wire }, upstream));
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return Object.freeze(entries);
 }
 
 /**

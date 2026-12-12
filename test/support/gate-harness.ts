@@ -14,6 +14,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { Principal } from '../../src/contracts.js';
+import { admitPrincipal } from '../../src/identity/limits.js';
 import type { Gate } from '../../src/gate.js';
 import type { ToolDefinition } from '../../src/types.js';
 
@@ -76,9 +77,14 @@ export async function connectGate(
 }
 
 /**
- * A frozen static principal for tests. `budgetKey` and `userKey` default to
+ * A frozen static principal for tests. `quotaKey` and `userKey` default to
  * values derived from issuer, tenant, subject and client ID, so two
  * principals with different subjects never share handles.
+ *
+ * Admitted, as the identity runtime's principals are (draft §7, 20-07b): the
+ * gate and the approvals use it as it is. One whose overrides fail the
+ * identity check is returned frozen but not admitted, so they treat it as an
+ * unusable principal.
  */
 export function testPrincipal(overrides: Partial<Principal> = {}): Principal {
   const issuer = overrides.issuer ?? 'test-issuer';
@@ -89,13 +95,46 @@ export function testPrincipal(overrides: Partial<Principal> = {}): Principal {
     subject,
     delegation: [],
     scopes: [],
-    budgetKey: JSON.stringify([issuer, overrides.tenant ?? null, subject, overrides.clientId ?? null]),
+    quotaKey: JSON.stringify([issuer, overrides.tenant ?? null, subject, overrides.clientId ?? null]),
     userKey: JSON.stringify([issuer, subject]),
     ...overrides,
   };
-  return Object.freeze({
+  const frozen = Object.freeze({
     ...base,
     delegation: Object.freeze(base.delegation.map((hop) => Object.freeze({ ...hop }))),
     scopes: Object.freeze([...base.scopes]),
   });
+  return admitPrincipal(frozen) ?? frozen;
+}
+
+/**
+ * Principals whose fields can't be read (20-RV-5, #4): each value throws
+ * when MCPack reads it, from the first look at it (a revoked Proxy, which
+ * even `Array.isArray` can't inspect) to one nested field. Every entry point
+ * must refuse each as an unusable principal, silently, and never throw.
+ * Factories, so each test gets fresh values; `base` gives the readable
+ * fields (an unfrozen copy of it, so only the unreadable part fails).
+ */
+export function unreadablePrincipals(base: Principal): Array<[string, () => unknown]> {
+  const revoked = (target: object): object => {
+    const { proxy, revoke } = Proxy.revocable(target, {});
+    revoke();
+    return proxy;
+  };
+  const trap = (): never => {
+    throw new Error('UNREADABLE-PRINCIPAL-TRAP');
+  };
+  const plain = (): Record<string, unknown> => ({ ...base, scopes: [...base.scopes], delegation: base.delegation.map((hop) => ({ ...hop })) });
+  return [
+    ['a revoked Proxy', () => revoked({})],
+    ['a revoked Proxy of a principal', () => revoked(plain())],
+    [
+      'a Proxy whose every trap throws',
+      () => new Proxy(plain(), { get: trap, has: trap, getOwnPropertyDescriptor: trap, ownKeys: trap, getPrototypeOf: trap }),
+    ],
+    ['a principal whose scopes getter throws', () => Object.defineProperty(plain(), 'scopes', { enumerable: true, get: trap })],
+    ['a principal whose scopes are a revoked Proxy', () => ({ ...plain(), scopes: revoked([]) })],
+    ['a principal whose delegation hop is a revoked Proxy', () => ({ ...plain(), delegation: [revoked({ subject: 'agent' })] })],
+    ['a principal whose claims are a revoked Proxy', () => ({ ...plain(), claims: revoked({}) })],
+  ];
 }

@@ -83,7 +83,7 @@ async function buildServer(
   const assembled = assemble(config, { backend, toolDefinitions, serverInfo: { name: 'test', version: '1.0.0' } });
   const principal = assembled.stdioPrincipal!;
   const implicitHandle =
-    opts.implicitSession === true ? assembled.engine.mintSessionHandle(principal.budgetKey, { pinned: true }) : undefined;
+    opts.implicitSession === true ? assembled.engine.mintSessionHandle(principal.quotaKey, { pinned: true }) : undefined;
   const client = await connectGate(assembled.gate, principal, { implicitHandle });
   buildClients.push(client);
   return { client, handle: assembled.handle };

@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./conformance": {
+      "types": "./dist/conformance/index.d.ts",
+      "import": "./dist/conformance/index.js"
     }
   },
   "bin": {
@@ -36,11 +40,12 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:multi": "vitest run --config vitest.multi.config.ts",
-    "harness": "npx tsx test/harness/stripe-harness.ts",
-    "benchmark": "npx tsx test/harness/intent-benchmark.ts",
-    "perf-bench": "npx tsx test/harness/perf-bench.ts",
-    "latency": "npx tsx test/harness/latency-v2.ts",
-    "latency:wrap": "npx tsx test/harness/latency-v2.ts --wrap",
+    "harness": "tsx test/harness/stripe-harness.ts",
+    "benchmark": "tsx test/harness/intent-benchmark.ts",
+    "perf-bench": "tsx test/harness/perf-bench.ts",
+    "latency": "tsx test/harness/latency-v2.ts",
+    "latency:wrap": "tsx test/harness/latency-v2.ts --wrap",
+    "example:e2e": "tsx examples/e2e/run.ts",
     "prepublishOnly": "node scripts/release-guard.mjs && npm run typecheck && npm run build && npm test"
   },
   "peerDependencies": {
@@ -64,6 +69,7 @@
     "@modelcontextprotocol/server": "^2.4.0",
     "@types/node": "^25.5.0",
     "@vitest/coverage-v8": "^4.1.0",
+    "tsx": "4.23.15",
     "typescript": "~5.8.3",
     "vitest": "^4.1.0",
     "zod": "^4.6.7"
