@@ -1,0 +1,547 @@
+/**
+ * MCPack's end-to-end example (SC2; D-20-08), without credentials:
+ *
+ *   npm ci && npm run build && npm run example:e2e
+ *
+ * An agent declares a plan, an over-limit refund is held, a person approves
+ * it through the approver API, the gate runs it exactly once (one delivery at
+ * the upstream), the agent's check-back gets the stored result, and the
+ * evidence chain verifies. Every step prints one line; the run exits 0 only
+ * if every check passed.
+ *
+ * Three processes:
+ * - this one, playing three roles: the agent (an SDK 2.x `Client` over the
+ *   SDK's `StdioClientTransport`, which starts the gate as a client starts a
+ *   stdio server), the approver (`createApproverClient({ journal })`, another
+ *   process from the gate's point of view) and the auditor (the sink's
+ *   records through `readFileSinkRecords` and `verifyEvidenceChain`, then
+ *   `mcpack journal verify`);
+ * - `gate.ts`: MCPack in proxy mode, with the checked-in `manifest.json`;
+ * - `counting-upstream.mjs`, started by the gate: a real MCP server that
+ *   writes every `tools/call` it receives to a ledger (`ledger.ts`).
+ *
+ * It uses only `node:*`, the MCP SDK and the package's public entry
+ * (`test/examples-guard.test.ts` enforces that). `@llvs/mcpack` resolves to
+ * the built package (`dist/`), so build first. The `mcpack` command is run as
+ * the package's own `bin` with this Node (never `npx mcpack`, which would
+ * fetch the 1.x release from npm).
+ *
+ * POSIX only (the journal, the approver's Unix socket, `fileKeyProvider`): on
+ * Windows, run it inside WSL. The run directory is made under the system's
+ * temporary directory, which must be a local disk (the journal refuses tmpfs):
+ * set TMPDIR if yours isn't.
+ *
+ * Options: `--keep` keeps the run directory (keys, journal, evidence, ledger)
+ * after a passing run; a failing run always keeps it.
+ *
+ * Self-test: `MCPACK_E2E_FAULT=deliver-twice` makes the upstream record the
+ * approved call twice, and `MCPACK_E2E_FAULT=drop-evidence` removes one
+ * record from the sink's file before the audit. Each run must fail.
+ */
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/client';
+import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { createApproverClient, readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
+import type { CallerEvidenceRecord, EvidenceRecord } from '@llvs/mcpack';
+import { checkDelivery, readLedger } from './ledger.js';
+import type { ExpectedDelivery } from './ledger.js';
+
+// ─── Settings ──────────────────────────────────────────────────────────────────
+
+const GATE = fileURLToPath(new URL('./gate.ts', import.meta.url));
+
+/** The longest any one wait may take: the gate's startup, the listener, the run on approval. */
+const WAIT_MS = 60_000;
+/** How often the agent checks back while a hold runs. */
+const POLL_MS = 200;
+
+const FAULTS = ['deliver-twice', 'drop-evidence'] as const;
+type Fault = (typeof FAULTS)[number];
+
+const PLAN = {
+  goal: 'Refund two invoices for one customer',
+  tools: ['issue_refund'],
+  limits: { issue_refund: { max_calls: 2, max_measure: 27_500 } },
+  expires_in_seconds: 600,
+};
+const LOOKUP = { invoice_id: 'inv_1002' };
+const SMALL_REFUND = { invoice_id: 'inv_1001', amount: 2_500 };
+/** Over the rulebook's approval threshold for issue_refund (10,000 cents): held for finance. */
+const LARGE_REFUND = { invoice_id: 'inv_1002', amount: 25_000 };
+
+// ─── Output and checks ─────────────────────────────────────────────────────────
+
+const out = (line: string): void => {
+  process.stdout.write(`${line}\n`);
+};
+
+/** A failed check: what was expected, and what happened. */
+class CheckFailed extends Error {
+  constructor(
+    readonly role: string,
+    readonly what: string,
+    readonly detail: string,
+  ) {
+    super(`${role}: ${what}`);
+  }
+}
+
+let checks = 0;
+
+/** One step: passes (and prints its line) only when `ok`. */
+function check(ok: boolean, role: string, what: string, detail = ''): asserts ok {
+  if (!ok) throw new CheckFailed(role, what, detail);
+  checks += 1;
+  out(`PASS  ${role.padEnd(9)} ${what}`);
+}
+
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** Wait on the steady clock until `ready()` is true or `ms` pass; whether it became true. */
+async function until(ready: () => boolean | Promise<boolean>, ms: number, every = POLL_MS): Promise<boolean> {
+  const deadline = performance.now() + ms;
+  for (;;) {
+    if (await ready()) return true;
+    if (performance.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, every));
+  }
+}
+
+/** Wait for `promise` for at most `ms`; the timer is cleared either way, so it never holds the process open. */
+async function within(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([promise, new Promise((resolve) => (timer = setTimeout(resolve, ms)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ─── Helpers ───────────────────────────────────────────────────────────────────
+
+interface ToolResult {
+  readonly content?: readonly { readonly type: string; readonly text?: string }[];
+  readonly isError?: boolean;
+}
+
+const textOf = (result: ToolResult): string => result.content?.find((part) => part.type === 'text')?.text ?? '';
+
+/** The result's text as a JSON object, or `{}`. */
+function bodyOf(result: ToolResult): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(textOf(result));
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The package's own `bin` entry `name`, from its package.json, as npm links
+ * it into node_modules/.bin. Found from where `@llvs/mcpack` resolves.
+ */
+function packageBin(name: string): string {
+  let dir = dirname(fileURLToPath(import.meta.resolve('@llvs/mcpack')));
+  for (;;) {
+    const file = join(dir, 'package.json');
+    if (existsSync(file)) {
+      const pkg = JSON.parse(readFileSync(file, 'utf8')) as { name?: unknown; bin?: Record<string, unknown> };
+      const bin = pkg.bin?.[name];
+      if (pkg.name === '@llvs/mcpack' && typeof bin === 'string') return join(dir, bin);
+    }
+    if (dirname(dir) === dir) throw new Error(`the @llvs/mcpack package's "${name}" command wasn't found`);
+    dir = dirname(dir);
+  }
+}
+
+/** Run the package's `mcpack` command with this Node; its exit code and output. */
+function mcpack(args: readonly string[]): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [packageBin('mcpack'), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+    const timer = setTimeout(() => child.kill('SIGKILL'), WAIT_MS);
+    child.on('error', reject);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+/** The fault this run injects (the example's self-test), from MCPACK_E2E_FAULT. */
+function faultOf(value: string | undefined): Fault | undefined {
+  if (value === undefined || value === '') return undefined;
+  if ((FAULTS as readonly string[]).includes(value)) return value as Fault;
+  out(`MCPACK_E2E_FAULT must be one of ${FAULTS.join(', ')}, or unset`);
+  process.exit(2);
+}
+
+/** Remove one record from the middle of the sink's first evidence file (the drop-evidence self-test). */
+function dropOneEvidenceRecord(evidenceDir: string): void {
+  const first = readdirSync(evidenceDir).filter((name) => /^evidence-\d{16}\.jsonl$/.test(name)).sort()[0];
+  if (first === undefined) return;
+  const file = join(evidenceDir, first);
+  const lines = readFileSync(file, 'utf8').split('\n');
+  lines.splice(1, 1);
+  writeFileSync(file, lines.join('\n'));
+}
+
+// ─── The run ───────────────────────────────────────────────────────────────────
+
+if (process.platform === 'win32') {
+  out('The end-to-end example is POSIX only (the journal, the Unix socket and the key file): run it inside WSL.');
+  process.exit(1);
+}
+const args = process.argv.slice(2);
+if (args.some((arg) => arg !== '--keep')) {
+  out('usage: npm run example:e2e [-- --keep]');
+  process.exit(2);
+}
+const keep = args.includes('--keep');
+const fault = faultOf(process.env.MCPACK_E2E_FAULT);
+
+const started = performance.now();
+const runDir = mkdtempSync(join(tmpdir(), 'mcpack-e2e-'));
+const journalDir = join(runDir, 'journal');
+const evidenceDir = join(journalDir, 'evidence');
+const ledgerFile = join(runDir, 'ledger.jsonl');
+const tokenFile = join(runDir, 'approver.token');
+
+out('MCPack end-to-end example: proxy mode, a plan, a held refund, an approval, one run, verified evidence');
+out(`run directory: ${runDir}`);
+if (fault !== undefined) out(`self-test: MCPACK_E2E_FAULT=${fault}; this run must fail`);
+
+/** The gate's stderr: MCPack's operator lines, the upstream's, and the gate's own `e2e-gate:` lines. */
+const gateLines: string[] = [];
+let agent: Client | undefined;
+let gateStderrEnded: Promise<void> = Promise.resolve();
+
+try {
+  // ── Setup: the deployment keys and the developer approver's token ─────────
+  const keysFile = join(runDir, 'keys.json');
+  const keys = await mcpack(['keys', 'init', keysFile, '--json']);
+  const keyIds = (keys.code === 0 ? (JSON.parse(keys.stdout) as { keyIds: Record<string, string> }).keyIds : {}) as Record<string, string>;
+  check(
+    keys.code === 0 && typeof keyIds.content === 'string' && typeof keyIds.principal === 'string',
+    'setup',
+    `mcpack keys init: key IDs ${Object.entries(keyIds).map(([purpose, id]) => `${purpose} ${id}`).join(', ')} (mode 600; keys never printed)`,
+    `exit ${keys.code}: ${keys.stderr.trim()}`,
+  );
+  writeFileSync(tokenFile, randomBytes(32).toString('base64url'), { mode: 0o600, flag: 'wx' });
+  check(true, 'setup', "the developer approver's token file (mode 600; never printed)");
+
+  // ── The agent connects: this starts the gate, which starts the upstream ───
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    // The gate runs under the same TypeScript loader as this script (tsx).
+    args: [...process.execArgv, GATE, runDir],
+    env: { ...getDefaultEnvironment(), ...(fault === 'deliver-twice' ? { MCPACK_E2E_FAULT: fault } : {}) },
+    stderr: 'pipe',
+  });
+  // With stderr: 'pipe', the transport gives the gate's stderr as a stream at once, before the gate starts.
+  const stderr = transport.stderr;
+  if (!(stderr instanceof Readable)) throw new Error("the SDK's StdioClientTransport gave no stderr stream");
+  gateStderrEnded = new Promise((resolve) => stderr.once('end', () => resolve()).once('close', () => resolve()));
+  createInterface({ input: stderr }).on('line', (line) => gateLines.push(line));
+  const gateSaid = (prefix: string): string | undefined => gateLines.find((line) => line.startsWith(`e2e-gate: ${prefix}`));
+
+  // The 2025 initialize handshake on this one process ('auto' would also start
+  // a short-lived second copy of the gate to probe for the 2026 protocol).
+  agent = new Client({ name: 'mcpack-e2e-agent', version: '1.0.0' }, { versionNegotiation: { mode: 'legacy' } });
+  try {
+    await agent.connect(transport, { timeout: WAIT_MS });
+  } catch (error) {
+    check(false, 'agent', 'connect to the gate over stdio', messageOf(error));
+  }
+  check(true, 'agent', 'connected to the gate over stdio (MCPack started the counting upstream)');
+  const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
+    (await agent!.callTool({ name, arguments: args }, { timeout: WAIT_MS })) as ToolResult;
+  const deliveries = (): number => readLedger(ledgerFile).length;
+  /** Check-backs sent (each is recorded as a `denied` record with rule hold.check_back). */
+  let checkBacks = 0;
+  const checkBack = (holdId: string, through: 'direct' | 'call_tool' = 'direct'): Promise<ToolResult> => {
+    checkBacks += 1;
+    return through === 'direct'
+      ? call('issue_refund', { hold_id: holdId })
+      : call('call_tool', { name: 'issue_refund', arguments: { hold_id: holdId } });
+  };
+
+  const listed = (await agent.listTools()).tools.map((tool) => tool.name);
+  check(
+    JSON.stringify(listed) === JSON.stringify(['search_tools', 'declare_intent', 'call_tool']),
+    'agent',
+    'tools/list: search_tools, declare_intent, call_tool (no schema dump)',
+    JSON.stringify(listed),
+  );
+
+  const found = bodyOf(await call('search_tools', { query: 'refund an invoice' }));
+  const foundTools = Array.isArray(found.tools) ? (found.tools as { name?: unknown; schema?: unknown }[]) : [];
+  check(
+    foundTools.some((tool) => tool.name === 'issue_refund' && tool.schema !== undefined),
+    'agent',
+    `search_tools "refund an invoice": ${foundTools.map((tool) => String(tool.name)).join(', ')}, with schemas`,
+    JSON.stringify(found),
+  );
+
+  const lookup = await call('lookup_invoice', LOOKUP);
+  check(
+    lookup.isError !== true && bodyOf(lookup).invoice_id === LOOKUP.invoice_id && deliveries() === 1,
+    'agent',
+    `lookup_invoice ${LOOKUP.invoice_id} (needs no plan): ran, ${textOf(lookup)}`,
+    textOf(lookup),
+  );
+
+  const unplanned = await call('issue_refund', SMALL_REFUND);
+  check(
+    unplanned.isError === true && textOf(unplanned).startsWith('PLAN_REQUIRED') && deliveries() === 1,
+    'agent',
+    `issue_refund ${SMALL_REFUND.invoice_id} ${SMALL_REFUND.amount} cents without a plan: PLAN_REQUIRED, nothing delivered`,
+    textOf(unplanned),
+  );
+
+  const plan = bodyOf(await call('declare_intent', PLAN));
+  const planHandle = plan.plan_handle;
+  check(
+    plan.status === 'approved' && typeof planHandle === 'string',
+    'agent',
+    `declare_intent (issue_refund, at most ${PLAN.limits.issue_refund.max_calls} calls and ${PLAN.limits.issue_refund.max_measure} cents): approved by rule`,
+    JSON.stringify(plan),
+  );
+
+  const small = await call('issue_refund', { ...SMALL_REFUND, plan_handle: planHandle });
+  check(
+    small.isError !== true && textOf(small).startsWith(`Refunded ${SMALL_REFUND.amount} cents on ${SMALL_REFUND.invoice_id}`) && deliveries() === 2,
+    'agent',
+    `issue_refund ${SMALL_REFUND.invoice_id} ${SMALL_REFUND.amount} cents under the plan: ran, "${textOf(small)}"`,
+    textOf(small),
+  );
+
+  const held = bodyOf(await call('issue_refund', { ...LARGE_REFUND, plan_handle: planHandle }));
+  const holdId = held.hold_id;
+  check(
+    held.status === 'held' && typeof holdId === 'string' && deliveries() === 2,
+    'agent',
+    `issue_refund ${LARGE_REFUND.invoice_id} ${LARGE_REFUND.amount} cents (over 10000): held as ${String(holdId)}, nothing delivered`,
+    JSON.stringify(held),
+  );
+
+  const early = bodyOf(await checkBack(holdId));
+  check(
+    early.status === 'held' && early.hold_id === holdId && deliveries() === 2,
+    'agent',
+    'check back before approval: still held, nothing delivered',
+    JSON.stringify(early),
+  );
+
+  // ── The approver, once the gate's approver listener is active ─────────────
+  const ready = await until(() => gateSaid('ready') !== undefined || gateSaid('stopped') !== undefined, WAIT_MS);
+  check(ready && gateSaid('ready') !== undefined, 'gate', 'ready: the approver listener is active (listener.whenActive())', gateLines.join('\n'));
+
+  const approver = createApproverClient({ journal: journalDir, token: readFileSync(tokenFile, 'utf8') });
+  const pending = await approver.listHolds({ status: 'pending' });
+  check(
+    pending.holds.length === 1 && pending.holds[0]?.holdId === holdId,
+    'approver',
+    `createApproverClient({ journal }), listHolds pending: ${pending.holds.map((h) => `${h.holdId} (${h.kind} hold, ${h.tool})`).join(', ')}`,
+    JSON.stringify(pending.holds.map((h) => h.holdId)),
+  );
+
+  const view = await approver.getHold(holdId);
+  const facts = Object.entries(view?.statement?.facts ?? {})
+    .map(([name, value]) => `${name} ${typeof value === 'object' ? '(shortened)' : String(value)}`)
+    .join(', ');
+  check(
+    view !== undefined && view.status === 'pending' && view.selfApproval === false && view.requestDisplay !== undefined,
+    'approver',
+    `getHold: ${facts}; request ${view?.requestDisplay ?? '?'}; not a self-approval`,
+    JSON.stringify(view),
+  );
+
+  const decided = await approver.decide(holdId, { decision: 'approve', statementDigest: view.statementDigest });
+  check(decided.ok && decided.status === 'executing', 'approver', 'decide approve (bound to the statement digest): executing', JSON.stringify(decided));
+
+  // The first decision wins (rule AR 6): the same decision repeated answers the hold's status and
+  // starts nothing; any other decision is refused.
+  const repeat = await approver.decide(holdId, { decision: 'approve', statementDigest: view.statementDigest });
+  check(
+    repeat.ok && (repeat.status === 'executing' || repeat.status === 'completed'),
+    'approver',
+    `decide approve again: the hold's status (${repeat.ok ? repeat.status : '?'}), nothing started`,
+    JSON.stringify(repeat),
+  );
+  const reversed = await approver.decide(holdId, { decision: 'deny', statementDigest: view.statementDigest });
+  check(!reversed.ok && reversed.reason === 'already_decided', 'approver', 'decide deny after the approval: already_decided', JSON.stringify(reversed));
+
+  // ── Exactly once: the agent's check-back gets the stored result ───────────
+  const polled = performance.now();
+  let result = await checkBack(holdId);
+  await until(async () => {
+    if (bodyOf(result).status !== 'held') return true;
+    result = await checkBack(holdId);
+    return bodyOf(result).status !== 'held';
+  }, WAIT_MS);
+  const stored = textOf(result);
+  check(
+    result.isError !== true && stored.startsWith(`Refunded ${LARGE_REFUND.amount} cents on ${LARGE_REFUND.invoice_id}`),
+    'agent',
+    `check back after approval: the stored result after ${Math.round(performance.now() - polled)} ms, "${stored}"`,
+    stored,
+  );
+
+  const direct = textOf(await checkBack(holdId));
+  const viaCallTool = textOf(await checkBack(holdId, 'call_tool'));
+  check(
+    direct === stored && viaCallTool === stored && deliveries() >= 3,
+    'agent',
+    'check back again, directly and through call_tool: the same stored result, nothing run again',
+    `${direct} | ${viaCallTool}`,
+  );
+
+  const ledger = readLedger(ledgerFile);
+  const expectOnce = (expected: ExpectedDelivery): string => {
+    const verdict = checkDelivery(ledger, expected);
+    return verdict.ok ? '' : verdict.problem;
+  };
+  const heldProblem = expectOnce({ tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true });
+  check(
+    heldProblem === '',
+    'ledger',
+    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key`,
+    heldProblem,
+  );
+  const directProblems = [
+    expectOnce({ tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false }),
+    expectOnce({ tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false }),
+  ].filter((problem) => problem !== '');
+  check(
+    directProblems.length === 0 && ledger.length === 3,
+    'ledger',
+    `issue_refund ${SMALL_REFUND.invoice_id} and lookup_invoice ${LOOKUP.invoice_id}: delivered once each, without _meta; ${ledger.length} deliveries in all`,
+    [...directProblems, `${ledger.length} deliveries`].join('; '),
+  );
+
+  // ── The agent leaves; the gate stops in order and sends the last evidence ─
+  await agent.close();
+  agent = undefined;
+  await within(gateStderrEnded, WAIT_MS);
+  const stopped = gateSaid('stopped');
+  check(
+    stopped !== undefined,
+    'gate',
+    `${stopped?.slice('e2e-gate: '.length) ?? 'stopped'}: the final drain ran, then the journal and the upstream closed`,
+    `the gate exited without finishing handle.destroy():\n${gateLines.join('\n')}`,
+  );
+
+  // ── The auditor ───────────────────────────────────────────────────────────
+  if (fault === 'drop-evidence') dropOneEvidenceRecord(evidenceDir);
+  const records = await readFileSinkRecords(evidenceDir);
+  const setting = { alg: 'sha384', contentKeyId: keyIds.content!, principalKeyId: keyIds.principal! } as const;
+  const chain = verifyEvidenceChain(records, { setting });
+  check(
+    chain.ok && chain.last !== null,
+    'auditor',
+    `readFileSinkRecords and verifyEvidenceChain (sha384, ${setting.contentKeyId}/${setting.principalKeyId}): ${records.length} records, evidenceSeq 1-${chain.ok ? chain.last?.evidenceSeq : '?'}, every hash recomputed`,
+    chain.ok ? 'no records' : `${chain.problem} at record ${chain.index}: ${chain.message}`,
+  );
+
+  const caller = (records as readonly EvidenceRecord[]).filter((record): record is CallerEvidenceRecord => 'principalKey' in record);
+  const ofHold = (phase: string, extra: (record: CallerEvidenceRecord) => boolean = () => true): CallerEvidenceRecord[] =>
+    caller.filter((record) => record.holdId === holdId && record.phase === phase && extra(record));
+  const heldRecords = ofHold('held', (record) => record.rulesFired.includes('hold.threshold'));
+  const approvals = ofHold('approval', (record) => record.outcome === 'allow' && record.approval?.decision === 'approve');
+  const refusedDeny = ofHold('approval', (record) => record.outcome === 'deny' && record.rulesFired.includes('approval.already_decided'));
+  const runs = ofHold('authorized');
+  const completions = ofHold('completed', (record) => record.outcome === 'allow');
+  // A check-back record names the rule, not the hold: the hold_id is the caller's to give.
+  const checkBackRecords = caller.filter((record) => record.phase === 'denied' && record.tool === 'issue_refund' && record.rulesFired.includes('hold.check_back'));
+  const [held1] = heldRecords;
+  const [approval] = approvals;
+  const [run] = runs;
+  const [completion] = completions;
+  const earlyCheckBacks = checkBackRecords.filter((record) => held1 !== undefined && approval !== undefined && record.evidenceSeq > held1.evidenceSeq && record.evidenceSeq < approval.evidenceSeq);
+  check(
+    heldRecords.length === 1 &&
+      approvals.length === 1 &&
+      approval!.approval?.approverKind === 'static' &&
+      approval!.approval.selfApproval === false &&
+      runs.length === 1 &&
+      run!.evidenceSeq === approval!.evidenceSeq + 1 &&
+      run!.approval?.statementDigest === approval!.approval.statementDigest &&
+      completions.length === 1 &&
+      completion!.evidenceSeq > run!.evidenceSeq &&
+      held1!.evidenceSeq < approval!.evidenceSeq &&
+      earlyCheckBacks.length === 1 &&
+      checkBackRecords.length === checkBacks &&
+      refusedDeny.length === 1,
+    'auditor',
+    `the hold's records: held (hold.threshold); denied (hold.check_back) for the early check-back, ${checkBacks} in all; approval (static, selfApproval false) just before the one authorized; one completed; the refused deny (approval.already_decided)`,
+    JSON.stringify(
+      caller
+        .filter((record) => record.holdId === holdId || record.rulesFired.includes('hold.check_back'))
+        .map((record) => ({ evidenceSeq: record.evidenceSeq, phase: record.phase, outcome: record.outcome, rules: record.rulesFired, holdId: record.holdId, approval: record.approval?.decision })),
+    ),
+  );
+
+  const planRecords = caller.filter((record) => record.phase === 'plan' && record.outcome === 'allow');
+  const planRequired = caller.filter((record) => record.phase === 'denied' && record.rulesFired.includes('plan.required'));
+  const ranDirectly = (tool: string, planned: boolean): boolean =>
+    ['authorized', 'completed'].every(
+      (phase) => caller.filter((record) => record.tool === tool && record.phase === phase && record.holdId === null && (record.planId !== null) === planned).length === 1,
+    );
+  const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
+  check(
+    planRecords.length === 1 &&
+      planRequired.length === 1 &&
+      ranDirectly('lookup_invoice', false) &&
+      ranDirectly('issue_refund', true) &&
+      upstreamRecords.every((record) => record.upstream === 'counting'),
+    'auditor',
+    `the other records: the plan (allow); denied (plan.required); authorized and completed for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"`,
+    JSON.stringify(caller.map((record) => ({ evidenceSeq: record.evidenceSeq, phase: record.phase, tool: record.tool, rules: record.rulesFired, upstream: record.upstream }))),
+  );
+
+  const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', join(evidenceDir, 'checkpoints.jsonl')]);
+  let report: { damage?: unknown; evidenceSeq?: { last?: unknown }; checkpoints?: { count?: unknown; divergence?: unknown } } = {};
+  try {
+    report = JSON.parse(verified.stdout) as typeof report;
+  } catch {
+    // Not JSON: the check below fails with the command's output.
+  }
+  const sinkLast = chain.ok ? chain.last?.evidenceSeq : undefined;
+  check(
+    verified.code === 0 && report.damage === null && report.checkpoints?.divergence === null && report.evidenceSeq?.last === sinkLast,
+    'auditor',
+    `mcpack journal verify --json --checkpoints: no damage, no divergence (${String(report.checkpoints?.count)} checkpoints); the sink's last evidenceSeq ${String(sinkLast)} is the journal's`,
+    `exit ${verified.code}: ${verified.stdout.trim()} ${verified.stderr.trim()}`,
+  );
+
+  out(`PASS  all ${checks} checks in ${((performance.now() - started) / 1000).toFixed(1)} s`);
+  if (keep) out(`kept: ${runDir}`);
+  else rmSync(runDir, { recursive: true, force: true });
+} catch (error) {
+  if (error instanceof CheckFailed) {
+    out(`FAIL  ${error.role.padEnd(9)} ${error.what}`);
+    for (const line of error.detail.split('\n')) if (line !== '') out(`        ${line}`);
+  } else {
+    out(`FAIL  ${messageOf(error)}`);
+  }
+  if (agent !== undefined) await agent.close().catch(() => undefined);
+  await within(gateStderrEnded, 5_000);
+  if (gateLines.length > 0) {
+    out("the gate's stderr:");
+    for (const line of gateLines) out(`  ${line}`);
+  }
+  out(`kept for inspection: ${runDir}`);
+  out(`FAILED after ${checks} passing checks (${((performance.now() - started) / 1000).toFixed(1)} s)`);
+  process.exitCode = 1;
+}
