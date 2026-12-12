@@ -200,5 +200,6 @@ export interface StateStore {
   get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
-  close(): Promise<void>;
+  /** `timeoutMs`: how long a durable store may wait for its write lock and queued batches before it stops waiting, releases what it can and returns (20-RV-10: the shutdown's time left); default the store's own bound. */
+  close(options?: { readonly timeoutMs?: number }): Promise<void>;
 }

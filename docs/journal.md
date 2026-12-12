@@ -263,7 +263,7 @@ The deadlines run from the call, on the steady clock, so time a step doesn't use
 | 4. The target | The journal head's last evidence record, now | — |
 | 5. The final drain | Only when D > 0, a sink is configured and this copy holds the drain duty. It sends up to the target, with no pacing and a backoff from 100 ms (doubling, never past its deadline), and records the sink's position after each acknowledgement | start + ⌊7D/8⌋ |
 | 6. Stop the drain | At most one checkpoint attempt, not retried after a conflict, only with time left. Then the drain duty is released: another copy takes it from this copy's position | start + D |
-| 7. Close the sink | Its `close()`, waited for | start + D |
+| 7. Close the sink | Its `close()`, waited for | start + D, then the journal's bound for a close still pending |
 | 8. The duty stops, then the journal and the backend | Step 1's duty stops are waited for, and a compaction already running to its end (it can't be interrupted). Then the journal (it flushes what is left, writes the clock records and releases its locks) and the backend (proxy mode stops the upstream) close together, each within its own bound | Below |
 
 What is left at a deadline isn't lost:
@@ -280,7 +280,7 @@ What is left at a deadline isn't lost:
 
 Without a compaction in progress, both fit a 10-second stop grace (Docker's default). A compaction in progress adds its checkpoint read (up to 10 s) and the compaction itself, which can take seconds on a journal of 100 MiB or more. A stop grace that runs out means `SIGKILL`, which the journal survives: compaction is crash-safe.
 
-**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close isn't waited for; only a compaction already running is. It is what a failed startup and a superseded copy (above) use.
+**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only; a compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
 
 **Past a deadline, the order still holds.** A step still running is no longer waited for, but the next step doesn't run under it. The sink is closed only once no write to it is in flight, even a write that ignores its abort. The journal's close writes everything the store took, then waits, within its own bound, for the drain's last write and checkpoint append before it releases its locks. So no other copy takes the drain and writes to the same sink meanwhile. A sink write still running past the journal's bound is the one case left: the locks are released all the same.
 

@@ -9,7 +9,7 @@
  * a small `timeoutMs`.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
-import { dutyLockName } from '../src/journal/duties.js';
+import { dutyLockName, heartbeatFile } from '../src/journal/duties.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
@@ -664,7 +664,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed')).toEqual([]);
   }, 60_000);
 
-  it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, not waited for', async () => {
+  it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, and waited for within the journal\'s bound only', async () => {
     const cps = takingCheckpoints();
     const sink = Object.assign(testSink(), { checkpoints: cps });
     const d = await deployment({ evidence: { sink, checkpointIntervalMs: 600_000 }, evidenceIo: SLOW_RETRY });
@@ -687,7 +687,9 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1), { timeout: 30_000 });
     const t0 = performance.now();
     await d.started.handle.destroy({ timeoutMs: 0 });
-    expect(performance.now() - t0).toBeLessThan(1_500);
+    // 20-RV-10: the close that never finishes holds destroy() back for the journal's bound (2 s), not longer.
+    expect(performance.now() - t0).toBeLessThan(0 + 2_000 + 1_000);
+    expect(d.logs).toContain(shutdownStepFailedLine('closing the evidence sink', new Error("it didn't finish within the shutdown's bound")));
     expect(sink.writes).toBe(writes + 1);
     expect(cps.appends).toEqual(anchored);
     expect(sink.closeGate.entered).toBe(1);
@@ -852,6 +854,173 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     // D + the journal's bound (2 s): the journal's close waited for the write within its own bound.
     expect(performance.now() - t0).toBeLessThan(0 + 2_000 + 1_000);
     expect(events).toEqual(['write settled, lock held', 'sink closed', 'destroy resolved, lock free']);
+  }, 60_000);
+
+  // 20-RV-10 (review round 2, review finding #2): with the bound spent before the drain is quiet, the sink's close either
+  // finishes within destroy()'s bound, a failure logged as that step's, or is never called once destroy() resolved.
+
+  it('a spent bound: the sink\'s close still finishes before destroy() resolves, and its failure is logged as the step\'s', async () => {
+    let closeStarted = false;
+    let closeFinished = false;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    let slow = false;
+    const sink: EvidenceSink = {
+      name: 'slow-close',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => {
+        closeStarted = true;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        closeFinished = true;
+        throw new Error('sink close failed');
+      },
+    };
+    const d = await deployment({ evidence: { sink } });
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    expect([closeStarted, closeFinished]).toEqual([true, true]);
+    expect(d.logs).toContain(shutdownStepFailedLine('closing the evidence sink', new Error('sink close failed')));
+  }, 60_000);
+
+  it('a spent bound and a write that outlasts the journal\'s bound: the sink is never closed after destroy() resolved, and the log says so', async () => {
+    let closed = 0;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const hung = new Promise<void>((resolve) => (release = resolve));
+    cleanups.push(() => release());
+    let slow = false;
+    const sink: EvidenceSink = {
+      name: 'hung-write',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await hung;
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => void (closed += 1),
+    };
+    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: 200 } });
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(closed).toBe(0);
+    expect(d.logs.some((line) => line.startsWith('MCPack: at shutdown, closing the evidence sink failed ('))).toBe(true);
+  }, 60_000);
+
+  // 20-RV-10 (review round 2, review finding #5): step 8 waits for the drain duty's release, within the journal's bound,
+  // before the store closes, so the release can still zero the heartbeat (a surviving copy takes the duty at once).
+
+  it('a spent bound: the drain duty\'s release, held back by a write that ignores its abort, still zeroes the heartbeat', async () => {
+    let slow = false;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    const sink: EvidenceSink = {
+      name: 'late-write',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    const d = await deployment({ evidence: { sink } });
+    const hb = heartbeatFile(d.journalDir!, 'drain');
+    expect(statSync(hb).mtimeMs).toBeGreaterThan(0);
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    expect(statSync(hb).mtimeMs).toBe(0);
+  }, 60_000);
+
+  // 20-RV-10 (review finding #5 (b)): the stops of the sweep and events duties, unregistered in step 1, are waited for within
+  // the journal's bound before its locks are released, with a spent bound too.
+
+  it('a spent bound: the sweep duty\'s stop is waited for, within the journal\'s bound, before destroy() resolves', async () => {
+    const events: string[] = [];
+    const d = await deployment({ journalConfig: { durableWaitTimeoutMs: 1_000 } });
+    const duties = d.started.journal!.duties()!;
+    const unregister = duties.unregister.bind(duties);
+    // The sweep duty's stop takes 300 ms to settle.
+    duties.unregister = async (name) => {
+      await unregister(name);
+      if (name === 'sweep') {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        events.push('sweep stop settled');
+      }
+    };
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    events.push('destroy resolved');
+    expect(events).toEqual(['sweep stop settled', 'destroy resolved']);
+  }, 60_000);
+
+  it('a spent bound and a duty stop that never settles: destroy() resolves within the journal\'s bound', async () => {
+    const d = await deployment({ journalConfig: { durableWaitTimeoutMs: 200 } });
+    const duties = d.started.journal!.duties()!;
+    const unregister = duties.unregister.bind(duties);
+    duties.unregister = async (name) => {
+      await unregister(name);
+      if (name === 'events') await new Promise<void>(() => undefined);
+    };
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    const took = performance.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(200 - 10);
+    expect(took).toBeLessThan(200 + 1_000);
+  }, 60_000);
+
+  // 20-RV-10 (CTO, item 3): step 8 is one deadline. A sink write that never settles holds the release back for the
+  // journal's bound; the store's close then gets only the time left, so a write lock held elsewhere, with a batch
+  // queued behind it, doesn't add a second bound: destroy() stays within D + the journal's bound.
+
+  it('the double fault: a hung sink write and the journal\'s write lock held elsewhere resolve within D + the journal\'s bound', async () => {
+    const table = lockTable();
+    const other = table.provider();
+    let slow = false;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const hung = new Promise<void>((resolve) => (release = resolve));
+    cleanups.push(() => release());
+    const sink: EvidenceSink = {
+      name: 'hung-write',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await hung;
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    const bound = 1_000;
+    const d = await deployment({ evidence: { sink }, journalIo: { locks: table.provider() }, journalConfig: { durableWaitTimeoutMs: bound } });
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    // Another process takes the journal's write lock for good; a call's batch queues behind it.
+    expect(other.tryExclusive('write')).toBe(true);
+    cleanups.push(() => other.release('write'));
+    void call(d, 'ping', { n: 1 }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    expect(performance.now() - t0).toBeLessThan(bound + 600);
   }, 60_000);
 
   // 20-RV-4 (finding 2 (b)): §15.1 step 5, "its position is committed ... after each acknowledgement and before it

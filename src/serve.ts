@@ -1394,14 +1394,44 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * what keeps a second copy from writing to the same sink meanwhile. Within
  * the journal's own bound, `boundMs` from the start of the close, as §15.1
  * signs; past it the locks are released all the same.
+ *
+ * 20-RV-10: that wait comes before the store closes, and covers step 1's
+ * duty stops (`stops`: the sweep's and events' too) as well: the release
+ * reads the epoch record to zero the heartbeat, which a closed store refuses,
+ * and a stop must not run under released locks. The store's close follows with
+ * only the time left until `closeBy` (one deadline: §15.1's worst case, D plus
+ * the journal's bound, holds under a double fault); when that is spent it stops
+ * waiting for its write lock, fails what is queued and returns, as its own
+ * bound does.
  */
-async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0): Promise<void> {
+async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = []): Promise<void> {
   const closeBy = performance.now() + boundMs;
   const clockRecords = slot.settleClock?.();
-  await slot.store?.close().catch(() => undefined);
+  // 20-RV-10: the drain duty's release and step 1's duty stops are waited for first, so the release can still read the
+  // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
+  await within(closeBy, Promise.all([released, ...stops]));
+  // One deadline for step 8: the store closes in the time left, then stops waiting, as its own bound does.
+  await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
   await clockRecords;
-  await within(closeBy, released);
   slot.locks?.close();
+}
+
+/** Step 7's sink close (20-RV-10): called once nothing writes to the sink, unless `cancelled` first. */
+interface SinkClose {
+  cancelled: boolean;
+  started: boolean;
+  done: Promise<unknown>;
+}
+
+/**
+ * Step 7's close, when step 7's wait ended before it did (20-RV-10): waited for until `by`, a failure thrown for
+ * the step to log. Past `by` it is cancelled: a close not yet called is never called, and one running is reported,
+ * since `destroy()` resolves without it.
+ */
+async function finishSinkClose(closing: SinkClose, by: number): Promise<void> {
+  if (await within(by, closing.done)) return;
+  closing.cancelled = true;
+  throw new Error(closing.started ? "it didn't finish within the shutdown's bound" : 'it was not called, as a sink write was still running');
 }
 
 /**
@@ -1430,6 +1460,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   // append however long they take; the sink closes only after it, and the journal's locks wait for it within the
   // journal's own bound (the store's close writes every batch it took first).
   let released: Promise<unknown> | undefined;
+  let late: SinkClose | undefined;
   if (slot !== undefined) {
     // Step 6: the drain stops (at most one checkpoint attempt, by start + D), then the drain duty is released.
     await step(c, 'stopping the evidence drain', () => within(endBy, drain?.stop({ deadline: endBy })));
@@ -1437,17 +1468,26 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
     await step(c, 'releasing the drain duty', () => within(endBy, releasing));
     const quiet = Promise.allSettled([releasing, drain?.quiet()]);
     released = quiet;
-    // Step 7: the sink's close, once nothing writes to it, waited for until start + D.
+    // Step 7: the sink's close, once nothing writes to it, waited for until start + D. 20-RV-10: a close not finished
+    // by then, called or waiting for a write, is waited for in step 8 within the journal's bound, its failure logged
+    // as this step's; one not called by the end of that bound never is.
     const sink = slot.sink;
-    if (sink !== undefined) await step(c, 'closing the evidence sink', () => within(endBy, quiet.then(() => sink.close())));
+    if (sink !== undefined) {
+      const closing: SinkClose = { cancelled: false, started: false, done: quiet.then(() => (closing.cancelled ? undefined : ((closing.started = true), sink.close()))) };
+      await step(c, 'closing the evidence sink', async () => {
+        if (!(await within(endBy, closing.done))) late = closing;
+      });
+    }
   }
   // Step 8: nothing is recorded from here on; step 1's duty stops until start + D, but a compaction in progress to
   // its end; then the journal and the backend close together, each within its own bound.
   c.gate.stopRecording();
   await within(endBy, Promise.all(stops));
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
+  const closeBy = performance.now() + (c.journalBoundMs ?? 0);
   await Promise.all([
-    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs)),
+    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops)),
+    late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);
 }
@@ -2428,6 +2468,24 @@ export function createSweepDuty(sweepIdle: () => Promise<void>, waitMs: number):
 }
 
 /**
+ * The operator line when a drain duty lost or resigned outside the shutdown was released with a sink write still
+ * running (20-RV-10) **[DOCUMENTED]**. Another copy's drain is safe meanwhile: a sink is idempotent against what its
+ * storage holds now (docs/contracts.md §9.4 rule 3).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const DRAIN_WRITE_UNSETTLED_LINE =
+  "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+
+/**
+ * The same when a checkpoint append was still running (20-RV-10) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const DRAIN_CHECKPOINT_UNSETTLED_LINE =
+  "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+
+/**
  * The operator line when a copy holding the drain duty couldn't write the
  * one-time confirmation it verified at startup (20-04) **[DOCUMENTED]**.
  *
@@ -2521,12 +2579,22 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
     },
     stop: async (reason) => {
       // A clean stop is the drain's own (its shutdown checkpoint, as holder); otherwise it stands by.
+      // 20-RV-10: a duty lost or resigned outside the shutdown waits for a sink write that never settles for the sink
+      // timeout plus the journal's bound only, then goes (rule 3, §9.4); the shutdown's wait is the journal's close's.
+      const by = performance.now() + journal.evidence.config.sinkTimeoutMs + journal.config.durableWaitTimeoutMs;
+      let unsettled = false;
       if (reason === 'stopped') await drain?.stop();
-      else await drain?.dutyStopped();
+      else unsettled = (await drain?.dutyStopped({ deadline: by })) === false;
       // The lock is released after this: no sink write may still run then, even one past its abort or the shutdown's
       // deadline (20-RV-4), and no checkpoint append may still be writing.
-      await drain?.quiet();
-      await Promise.allSettled([...(slot.checkpointAppends ?? [])]);
+      if (reason === 'stopped') await drain?.quiet();
+      else unsettled = (await drain?.quiet({ deadline: by })) === false || unsettled;
+      const say = log ?? ((line: string) => console.error(line));
+      if (unsettled) say(DRAIN_WRITE_UNSETTLED_LINE);
+      // 20-RV-10: a checkpoint append that never settles is waited for until the same deadline on the lost path.
+      const appends = Promise.allSettled([...(slot.checkpointAppends ?? [])]);
+      if (reason === 'stopped') await appends;
+      else if ((slot.checkpointAppends?.size ?? 0) > 0 && !(await within(by, appends))) say(DRAIN_CHECKPOINT_UNSETTLED_LINE);
     },
   });
   // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).

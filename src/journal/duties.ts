@@ -569,6 +569,8 @@ export function createDuties(options: DutiesOptions): Duties {
   let started = false;
   let resigned = false;
   let closed = false;
+  let resigning: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
   let retryTimer: ReturnType<typeof setInterval> | undefined;
   let beatTimer: ReturnType<typeof setInterval> | undefined;
   const logged = new Set<string>();
@@ -1094,17 +1096,22 @@ export function createDuties(options: DutiesOptions): Duties {
     },
     tick,
     beat,
-    async resign() {
-      if (resigned || closed) return;
+    // 20-RV-10: a second call, while the first still runs or after it, gets the first's promise: it resolves only
+    // once the work has stopped and the locks are released. A resignation after a stop began shares the stop's.
+    resign() {
+      if (resigning !== undefined) return resigning;
+      if (closed) return stopping ?? Promise.resolve();
       resigned = true;
       stopTimers();
-      await Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'resigned'))));
+      resigning = Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'resigned')))).then(() => undefined);
+      return resigning;
     },
-    async stop() {
-      if (closed) return;
+    stop() {
+      if (stopping !== undefined) return stopping;
       closed = true;
       stopTimers();
-      await Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'stopped'))));
+      stopping = Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'stopped')))).then(() => undefined);
+      return stopping;
     },
     metrics() {
       const out = {} as Record<DutyName, DutyMetrics>;

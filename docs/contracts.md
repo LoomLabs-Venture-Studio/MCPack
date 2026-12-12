@@ -1851,7 +1851,7 @@ interface MCPackHandle {
 | 4. Fix the target | The journal head's `evidenceSeq` now | — |
 | 5. Final drain | Only when D > 0, a sink is configured and this copy holds the drain duty | The drain deadline: start + ⌊7D/8⌋ |
 | 6. Stop the drain | At most one checkpoint attempt, then the drain duty is released | start + D |
-| 7. Close the sink | `close()`, awaited | start + D |
+| 7. Close the sink | `close()`, awaited | start + D; then step 8's bound for a close still pending |
 | 8. The duty stops, then the journal and the backend | Step 1's duty stops are awaited; then the journal and the backend close together, each with its own bound | Below |
 
 The deadlines run from the start, so time a step doesn't use passes to the next.
@@ -1897,14 +1897,14 @@ It differs from the running drain:
 
 **Step 6, stop the drain.** The drain stops. The checkpointer makes at most one append attempt, with no retry after a conflict. It runs only if time is left before start + D, and it is aborted at that point. Then the drain duty is released.
 
-**Step 7, close the sink.** The sink's `close()` is called. It is awaited until start + D at most; a close still pending then isn't waited for.
+**Step 7, close the sink.** The sink's `close()` is called. It is awaited until start + D. A close still pending then, or still waiting for a write that is running, is awaited with the journal's close in step 8, within the journal's bound, and its failure is logged as this step's. A close not called by the end of that bound never is, and the log says so: `destroy()` never resolves with the close still to start.
 
 **Step 8, the duty stops, then the journal and the backend.**
 - **The duty stops** begun in step 1 are awaited until start + D. A stop still pending then isn't waited for, with one exception: a compaction already running is awaited to its end, even past start + D. It can't be interrupted, and the store can't close under it. Its tick may first wait on the checkpoint store's `latest`, for up to its read timeout of 10,000 ms.
 - **Then the journal and the backend close, together.** Both run even after start + D.
 
 The two closes:
-- **The journal** flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs, which is safe because a conforming sink is idempotent against what its storage holds now, across instances open at the same time (rule 3, §9.4).
+- **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs, which is safe because a conforming sink is idempotent against what its storage holds now, across instances open at the same time (rule 3, §9.4).
 - **The backend:**
   - proxy mode stops the upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL`;
   - wrap mode closes the in-memory client;

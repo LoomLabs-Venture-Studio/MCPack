@@ -36,7 +36,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainStore } from '../src/evidence/drain.js';
-import type { EvidenceSink } from '../src/evidence/sink.js';
+import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { CURSOR_PREFIX, createHoldEventDelivery, outboxRetention } from '../src/events/delivery.js';
 import type { HoldEventSubscriber } from '../src/events/delivery.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -70,7 +70,7 @@ import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { buildHoldEvent, withRecords } from '../src/state/records.js';
 import type { CommitBatch, EvidenceRecord, HashSetting, StateStore, Versioned } from '../src/state/store.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
-import type { MCPackConfig } from '../src/types.js';
+import type { EvidenceConfig, JournalConfig, MCPackConfig } from '../src/types.js';
 import { testRing } from './support/counting-upstream.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
@@ -263,6 +263,25 @@ function dutyWorld(): DutyWorld {
 // ─── The duty framework ──────────────────────────────────────────────────────
 
 describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
+  // 20-RV-10 (review finding #5 (c)): a second concurrent stop() or resign() shares the first call's promise.
+  it.each(['stop', 'resign'] as const)('%s() called twice at once: the second resolves only when the work has stopped', async (method) => {
+    const w = dutyWorld();
+    const a = w.copy(1);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    a.register('drain', { start: () => undefined, stop: () => gate });
+    await a.start();
+    const first = a[method]();
+    const second = a[method]();
+    let secondDone = false;
+    void second.then(() => void (secondDone = true));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(secondDone).toBe(false);
+    release();
+    await Promise.all([first, second]);
+    expect(secondDone).toBe(true);
+  });
+
   it('DU-1: one holder per duty; the epoch rises on every acquisition or takeover', async () => {
     const w = dutyWorld();
     const a = w.copy(1);
@@ -2553,7 +2572,9 @@ interface ServedCopies {
 }
 
 /** Served build-mode copies on one journal, in process: one lock table; duties driven by the test (no timers). */
-async function servedCopies(options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink } = {}): Promise<ServedCopies> {
+async function servedCopies(
+  options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink; readonly evidence?: Partial<EvidenceConfig>; readonly journal?: Partial<JournalConfig> } = {},
+): Promise<ServedCopies> {
   const root = await tempRoot('mcpack-dus-');
   const table = lockTable();
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
@@ -2589,12 +2610,12 @@ async function servedCopies(options: { readonly holdEvents?: boolean; readonly s
         defaultRole: 'agent',
         keys,
         manifest: { file, hash: loadManifest(file).hash },
-        journal: { dir: journalDir, fsyncProbe: 'off' },
+        journal: { dir: journalDir, fsyncProbe: 'off', ...options.journal },
         developerApprover: {
           principal: { issuer: 'dev', subject: 'dev', tenant: 'local', userKey: 'dev', role: 'approver' },
           tokenFile: join(root, 'token'),
         },
-        ...(options.sink === undefined ? {} : { evidence: { sink: options.sink } }),
+        ...(options.sink === undefined && options.evidence === undefined ? {} : { evidence: { ...(options.sink === undefined ? {} : { sink: options.sink }), ...options.evidence } }),
         ...(options.holdEvents === true
           ? {
               holdEvents: {
@@ -2883,4 +2904,113 @@ describe('served copies with duties', () => {
     expect(b.handle.metrics().evidence?.checkpoints).toBe(0);
     expect(appended).toBeGreaterThan(0);
   });
+  // 20-RV-10 (review round 2, R2-2): a lost or resigned drain duty waited for ever on a sink write that ignores its
+  // abort and never settles, so its slot stayed busy and the copy never claimed the duty again.
+  it('R2-2: a copy that lost the drain duty with a sink write that never settles releases the duty after the sink timeout plus the journal\'s bound, logs one line, and claims the duty again', async () => {
+    const hangs: (() => void)[] = [];
+    let hangNext = false;
+    let hung = 0;
+    const sink: EvidenceSink = {
+      name: 'hangs-once',
+      write: async (batch) => {
+        if (hangNext) {
+          hangNext = false;
+          hung += 1;
+          // Ignores its abort, and settles only when the test lets it.
+          await new Promise<void>((resolve) => hangs.push(resolve));
+        }
+        return { ackedThroughSeq: batch.at(-1)!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    cleanups.push(() => hangs.forEach((release) => release()));
+    const s = await servedCopies({ sink, evidence: { sinkTimeoutMs: 100 }, journal: { durableWaitTimeoutMs: 100 } });
+    const logs: string[] = [];
+    const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
+    const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    const b = await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } });
+    const signal = new AbortController().signal;
+    expect(a.handle.metrics().duties!.drain.held).toBe(true);
+    hangNext = true;
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
+    // A does not beat: B takes the duty over once its heartbeat has stood still.
+    await vi.waitFor(
+      async () => {
+        await b.journal!.duties()!.beat();
+        await b.journal!.duties()!.tick();
+        expect(b.handle.metrics().duties!.drain.held).toBe(true);
+      },
+      { timeout: 10_000, interval: 30 },
+    );
+    // A learns it lost the duty; its stop waits for the write for the bound (sink timeout 100 ms + journal wait 100 ms), no longer.
+    const t0 = performance.now();
+    const lost = a.journal!.duties()!.tick();
+    const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
+    expect(outcome).toBe('released');
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
+    expect(logs.filter((line) => line.includes('lost the drain duty'))).toHaveLength(1);
+    expect(logs.filter((line) => line === "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
+    // B gives the duty up cleanly; A, whose slot is free, claims it again, with the write still hung.
+    await b.journal!.duties()!.resign();
+    await vi.waitFor(
+      async () => {
+        await a.journal!.duties()!.beat();
+        await a.journal!.duties()!.tick();
+        expect(a.handle.metrics().duties!.drain.held).toBe(true);
+      },
+      { timeout: 10_000, interval: 30 },
+    );
+  }, 60_000);
+  // 20-RV-10 (CTO, item 4): the same bound for a checkpoint append that never settles, on the lost path. The checkpointer's
+  // own timeout is `sinkTimeoutMs`, so the wait is that plus the journal's bound.
+  it('a copy that lost the drain duty with a checkpoint append that never settles releases the duty after the bound and logs the line', async () => {
+    const hangs: (() => void)[] = [];
+    let hangNext = false;
+    let hung = 0;
+    let top: Checkpoint | null = null;
+    const checkpoints: CheckpointStore = {
+      location: 'remote',
+      latest: async () => top,
+      append: async (cp) => {
+        if (hangNext) {
+          hangNext = false;
+          hung += 1;
+          await new Promise<void>((resolve) => hangs.push(resolve));
+        }
+        top = cp;
+        return { ok: true as const };
+      },
+    };
+    const sink: EvidenceSink = {
+      name: 'plain-with-checkpoints',
+      write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }),
+      close: async () => undefined,
+      checkpoints,
+    };
+    cleanups.push(() => hangs.forEach((release) => release()));
+    const s = await servedCopies({ sink, evidence: { sinkTimeoutMs: 100, checkpointIntervalMs: 600_000 }, journal: { durableWaitTimeoutMs: 100 } });
+    const logs: string[] = [];
+    const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
+    const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    const b = await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } });
+    const signal = new AbortController().signal;
+    hangNext = true;
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
+    await vi.waitFor(
+      async () => {
+        await b.journal!.duties()!.beat();
+        await b.journal!.duties()!.tick();
+        expect(b.handle.metrics().duties!.drain.held).toBe(true);
+      },
+      { timeout: 10_000, interval: 30 },
+    );
+    const t0 = performance.now();
+    const lost = a.journal!.duties()!.tick();
+    const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
+    expect(outcome).toBe('released');
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
+    expect(logs.filter((line) => line === "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
+  }, 60_000);
 });
