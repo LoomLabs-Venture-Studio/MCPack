@@ -56,7 +56,7 @@ function parseLine(bytes: Uint8Array): Readonly<Record<string, unknown>> | undef
 }
 
 /**
- * Every record a file sink holds in `dir`, in order (module comment; §5.4).
+ * Every record a file sink holds in `dir`, in order (docs/contracts.md §15.4).
  * Rejects with `MCPack: …` for invalid arguments, a missing or unreadable
  * directory or file, and a bad line.
  *

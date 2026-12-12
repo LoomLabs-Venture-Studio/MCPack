@@ -395,11 +395,11 @@ type Run = () => CheckOutcome | Promise<CheckOutcome>;
 const spec = (id: string, property: ConformanceProperty, level: Level, check: Run): CheckSpec => ({ id, property, level, run: check });
 
 /**
- * Check a risk engine against ADR-004 v1 (contracts draft §3.4): D1–D5 and
+ * Check a risk engine against ADR-004 v1 (docs/contracts.md §14.4): D1–D5 and
  * F1–F5 over `contexts`, and PD1–PD3 and PF1–PF3 over `plans` when the engine
  * has `evaluatePlan`. Checks run one after another, in that order (D4 after
  * D5). The report's `ok` is true only when every required check that applies
- * ran and passed (§3.2): F3 and PF3 apply only when `mustNotAllow` and
+ * ran and passed (docs/contracts.md §14.2): F3 and PF3 apply only when `mustNotAllow` and
  * `mustNotAllowPlans` are given, the plan checks only to an engine with
  * `evaluatePlan`, and the advisory checks (D4, D5, F4, F5) never count.
  *
@@ -407,7 +407,7 @@ const spec = (id: string, property: ConformanceProperty, level: Level, check: Ru
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
  * fault: a throw, a hang or malformed output is a check's result.
  *
- * What it can't prove (§3.6): determinism is checked on the corpus given, not
+ * What it can't prove (docs/contracts.md §14.6): determinism is checked on the corpus given, not
  * proven; and everything runs in the caller's process, so the engine's own
  * state across processes is out of its reach. D4 replaces `globalThis.Date`
  * while it runs, for the whole process; run nothing else that reads the

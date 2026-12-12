@@ -98,14 +98,14 @@ export interface Principal {
   readonly subject: string;
   /** OAuth client the token was issued to (the agent or client application). */
   readonly clientId?: string;
-  /** Canonical tenant: the issuer's configured tenant namespace, alone or as `<namespace>/<tenant claim>`; never a raw label compared across issuers (ADR-003 §5.2 rule 2). */
+  /** Canonical tenant: the issuer's configured tenant namespace, alone or as `<namespace>/<tenant claim>`; never a raw label compared across issuers. */
   readonly tenant?: string;
   readonly delegation: readonly DelegationHop[];
   readonly scopes: readonly string[];
   /** Stable across token refresh: issuer, tenant, subject, clientId. Plans and quotas key on this. */
   readonly quotaKey: string;
   /**
-   * The person key (board decision on red team RT-03): issuer + the stable person claim the deployment configures for that
+   * The person key: issuer + the stable person claim the deployment configures for that
    * issuer (for example Entra `oid`), or a PersonResolver's answer. Never a pairwise or per-app `sub` alone. Rule AR's
    * self-approval check and per-person rolling caps and admission limits key on it, so a new clientId resets nothing.
    */
@@ -128,7 +128,7 @@ export interface VerifiedToken {
 
 /**
  * Transport-boundary hook, for callers and approvers alike. Return null to refuse. `endpoint` names the listener:
- * the agent-facing MCP endpoint or the approver API (ADR-004 decision 10); the token must carry exactly one audience,
+ * the agent-facing MCP endpoint or the approver API (docs/contracts.md §7); the token must carry exactly one audience,
  * and it must be that endpoint's, so a caller's MCP token, or one valid for both, is refused at the approver API. The static resolver refuses HTTP unless
  * explicitly enabled, and refuses the approver API unless the developer approver is explicitly enabled.
  */
@@ -139,9 +139,9 @@ export type IdentityResolver = (input: {
 }) => Principal | null | Promise<Principal | null>;
 
 /**
- * Optional hook (board decision on red team RT-03): the stable person identifier for a verified token when no single claim
+ * Optional hook: the stable person identifier for a verified token when no single claim
  * gives it, for example from a directory lookup. Undefined refuses the token in enforce mode. Carries a version string in
- * the configuration fingerprint (ADR-001 §4.7 item 10).
+ * the configuration fingerprint.
  */
 export type PersonResolver = (token: VerifiedToken, issuer: string) => string | undefined | Promise<string | undefined>;
 
@@ -236,16 +236,16 @@ Every limit on what MCPack stores, in one constant. Engine output over the rule 
 <!-- contract -->
 ```ts
 /**
- * Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing
- * (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated.
+ * Caps on what the gate persists. A held call's request and result are capped before sealing:
+ * a larger request is denied, not held; a larger result is stored cut short and marked truncated.
  * Over-long fact values become TruncatedFact. Engine output over the rule or score caps is cut to them, critical rules
- * kept first, with one operator line per engine name and version (ADR-004 v1, risk engine rule 6); a rule ID or score key
- * over ruleIdBytes is malformed output, an engine error (rule 4). A longer role name is a configuration error.
- * The identity limits, delegationHops, subjectBytes and the keys from principalScopes on (contracts draft §7, 20-07a),
+ * kept first, with one operator line per engine name and version (docs/contracts.md §3.3 rule 6); a rule ID or score key
+ * over ruleIdBytes is malformed output, an engine error (docs/contracts.md §3.3 rule 4). A longer role name is a configuration error.
+ * The identity limits, delegationHops, subjectBytes and the keys from principalScopes on (docs/contracts.md §2.3),
  * bound every principal, MCPack's own and those from outside: one over a limit is refused, never cut down. A token's
  * or a resolver's gets 401 invalid_token, one given to createGate or handle.approvals is unusable, and a configured
  * static or developer-approver principal stops startup.
- * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (ADR-004 decision 12).
+ * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (docs/contracts.md §2.3).
  */
 export const PERSISTED_LIMITS = {
   toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, resultRefBytes: 256, factsBytes: 1024, attempts: 8, planTargets: 10, targetBytes: 128, overrideReasonChars: 500, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64,
@@ -321,7 +321,7 @@ export interface CallContext {
   readonly remaining?: { readonly plan?: Limits; readonly principal?: Limits };
   /** One entry per canonical target (per element for an `each` target): its keyed hash and this person's usage of it in the hold window. */
   readonly target?: readonly { readonly hash: KeyedDigest; readonly usedInWindow: number }[];
-  /** For a tool without a target: this person's usage of the tool in the hold window (G8). */
+  /** For a tool without a target: this person's usage of the tool in the hold window. */
   readonly usedInWindow?: number;
   readonly policyHash: Digest;
   readonly mode: GateMode;
@@ -330,7 +330,7 @@ export interface CallContext {
 
 /**
  * Scoring adapter. Core runs the role check, static hard rules, plan checks
- * and argument-dependent hard rules first (ADR-003 §1), calls the engine only
+ * and argument-dependent hard rules first (docs/contracts.md §3.3 rule 11), calls the engine only
  * for a call that passed them, then maps the result to an outcome. Must be
  * deterministic for identical inputs.
  *
@@ -341,7 +341,7 @@ export interface RiskEngine {
   readonly version: string;
   evaluateCall(ctx: CallContext, signal: AbortSignal): Decision | Promise<Decision>;
   evaluatePlan?(ctx: PlanContext, signal: AbortSignal): Decision | Promise<Decision>;
-  /** Phase 21 (v0 placeholder, expected to change): response detectors may only raise a score. */
+  /** [PROVISIONAL] (docs/contracts.md §0.4), expected to change: response detectors may only raise a score. */
   evaluateResponse?(
     ctx: CallContext & { readonly result: unknown },
     signal: AbortSignal,
@@ -407,7 +407,7 @@ Core's own rule IDs sit under fixed prefixes, so evidence can tell them from an 
 <!-- contract -->
 ```ts
 /**
- * Prefixes of MCPack's own rule IDs (ADR-004 v1, risk engine rule 8), so evidence can tell core's rules from an engine's
+ * Prefixes of MCPack's own rule IDs (docs/contracts.md §3.4), so evidence can tell core's rules from an engine's
  * or a rulebook's. A configured engine's rule ID that equals an entry, or starts with an entry followed by `.`, is
  * malformed (`engine.error`); a rulebook rule ID under one is a startup error. Until 2.0.0 the rule-ID catalogue's audit
  * may add or remove entries. From 2.0.0 entries are only added, never removed, and a new one is named in the CHANGELOG.
@@ -415,7 +415,7 @@ Core's own rule IDs sit under fixed prefixes, so evidence can tell them from an 
 export const RESERVED_RULE_PREFIXES = Object.freeze(['approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold', 'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema', 'settlement', 'target', 'tool', 'watch'] as const);
 
 /**
- * MCPack's own rule IDs without a prefix (ADR-004 v1, risk engine rule 8). A configured engine's rule ID equal to one is
+ * MCPack's own rule IDs without a prefix (docs/contracts.md §3.4). A configured engine's rule ID equal to one is
  * malformed (`engine.error`); a rulebook rule ID equal to one is a startup error. Changes as RESERVED_RULE_PREFIXES does.
  */
 export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
@@ -436,11 +436,11 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 
 <!-- contract -->
 ```ts
-/** Reserved names. `RESERVED_TOOLS` is the standard surface every caller sees in tools/list. The argument names in `RESERVED_ARGUMENTS` (`src/canonical.ts`) are reserved on every tool, gated or not; a tool schema that declares one stops startup (ADR-003 §2). */
+/** Reserved names. `RESERVED_TOOLS` is the standard surface every caller sees in tools/list. The argument names in `RESERVED_ARGUMENTS` (`src/canonical.ts`) are reserved on every tool, gated or not; a tool schema that declares one stops startup (docs/contracts.md §4.1). */
 export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as const;
 
 /**
- * Arguments of the `call_tool` tool (standard surface, ADR-002 §1). Unknown keys are rejected.
+ * Arguments of the `call_tool` tool (standard surface, docs/contracts.md §4.1). Unknown keys are rejected.
  * The inner call runs through the same pipeline as a direct tools/call of `name`. A `name` the
  * caller's role can't see, an unknown name, or a reserved tool name gets `Unknown tool: <name>`,
  * the same text and result shape as a direct call. Reserved arguments go inside `arguments`.
@@ -590,7 +590,7 @@ export interface Limits {
 }
 
 /**
- * Read-only view of the plan a call runs under; limits and usage per tool (G1).
+ * Read-only view of the plan a call runs under; limits and usage per tool.
  *
  * @since v2.0 (Phase 18)
  */
@@ -605,8 +605,8 @@ export interface PlanView {
 }
 
 /**
- * A `declare_intent` request: limits per tool (G1); a composite target is a
- * `string[]`, one per part (D-18-35).
+ * A `declare_intent` request: limits per tool; a composite target is a
+ * `string[]`, one per part.
  *
  * @since v2.0 (Phase 18)
  */
@@ -807,7 +807,7 @@ Record shapes are [PUBLIC, STABLE]; readers ignore fields they don't know (§0.2
 
 <!-- contract -->
 ```ts
-/** A fact value too long to keep the facts under PERSISTED_LIMITS.factsBytes: stored as a keyed hash (content key) of the value plus its UTF-8 byte length, the same way as an over-long tool name (ADR-001 §4.6). */
+/** A fact value too long to keep the facts under PERSISTED_LIMITS.factsBytes: stored as a keyed hash (content key) of the value plus its UTF-8 byte length, the same way as an over-long tool name. */
 export interface TruncatedFact {
   readonly truncated: true;
   readonly hash: KeyedDigest;
@@ -818,7 +818,7 @@ export interface TruncatedFact {
 export type Facts = Readonly<Record<string, string | number | boolean | TruncatedFact>>;
 
 /**
- * What the gate records about an approver's decision (ADR-003 §5.2), or an operator's dead-letter action (ADR-003 §5.10;
+ * What the gate records about an approver's decision, or an operator's dead-letter action (docs/contracts.md §6;
  * the approver fields then name the operator and the dead-letter role). Carried into the 'approval' or 'dead_letter'
  * evidence record and the 'authorized' record of the run it starts.
  */
@@ -831,49 +831,49 @@ export interface ApprovalEvidence {
   readonly resultRef?: string;
   /** 'settle_not_done' only: the operator's reference to upstream proof that the attempt had no effect; same format as resultRef. */
   readonly proofRef?: string;
-  /** 'settle_not_done' with a proofRef: whether the tool's ProofVerifier confirmed it (QA NEW-M5). Only a confirmed proofRef counts as proof. */
+  /** 'settle_not_done' with a proofRef: whether the tool's ProofVerifier confirmed it. Only a confirmed proofRef counts as proof. */
   readonly proofVerified?: boolean;
-  /** True for 'settle_not_done' without a confirmed proofRef: an override by the rulebook's override role, with `reason` (ADR-003 §5.10; board decision on red team RT-13). */
+  /** True for 'settle_not_done' without a confirmed proofRef: an override by the rulebook's override role, with `reason`. */
   readonly override?: boolean;
   /** The operator's written reason for an override, at most PERSISTED_LIMITS.overrideReasonChars, invisible characters escaped. */
   readonly reason?: string;
   /** Pseudonymous: keyed hash (principal key) of the approver's user key, never the raw subject. */
   readonly approverKey: KeyedDigest;
   readonly approverRole: string;
-  /** 'static' only for the developer approver, where the deployment explicitly enabled it (ADR-004 decision 10). */
+  /** 'static' only for the developer approver, where the deployment explicitly enabled it. */
   readonly approverKind: 'verified' | 'static';
-  /** `selfApproval` is always `false` in 2.0. Self-approval is refused (ADR-003 §5.2); the field stays so a later release can record an allowed one. */
+  /** `selfApproval` is always `false` in 2.0. Self-approval is refused (docs/contracts.md §6.2); the field stays so a later release can record an allowed one. */
   readonly selfApproval: boolean;
-  /** Digest of the HoldStatement the approver reviewed and may have signed. Safe to persist: its only argument-derived input is the salted requestDigest (QA F-13). */
+  /** Digest of the HoldStatement the approver reviewed and may have signed. Safe to persist: its only argument-derived input is the salted requestDigest. */
   readonly statementDigest: Digest;
-  /** Digest, in the active method, of the RFC 8785 canonical JSON of the SignedAction the gate built from this decision or action. An attestation that signs it binds exactly this decision (ADR-004 decision 12). */
+  /** Digest, in the active method, of the RFC 8785 canonical JSON of the SignedAction the gate built from this decision or action. An attestation that signs it binds exactly this decision. */
   readonly actionDigest: Digest;
-  /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; base64url only, at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes (ADR-004 decision 12). */
+  /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; base64url only, at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes. */
   readonly attestation?: string;
 }
 
-/** Phases of a caller record: a decision about someone's request (19-FORMAT-DRAFT §3.2). */
+/** Phases of a caller record: a decision about someone's request. */
 export const CALLER_PHASES = ['authorized', 'completed', 'denied', 'held', 'uncertain', 'expired', 'plan', 'approval', 'dead_letter'] as const;
 
 export type CallerEvidencePhase = typeof CALLER_PHASES[number];
 
-/** Phases of a gate record: about the gate, with no caller (19-FORMAT-DRAFT §3.4; D-19-41). */
+/** Phases of a gate record: about the gate, with no caller. */
 export const GATE_PHASES = ['checkpoint', 'gap', 'alarm_gap', 'clock'] as const;
 
 export type GateEvidencePhase = typeof GATE_PHASES[number];
 
-/** Both lists, 13 values. `'clock'` was a Phase 18 addition (D-18-51). */
+/** Both lists, 13 values. `'clock'` was a Phase 18 addition. */
 export type EvidencePhase = CallerEvidencePhase | GateEvidencePhase;
 
 /**
- * What a `'clock'` evidence record carries (D-18-51; 19-FORMAT-DRAFT §3.4): the gate's clock alarm raised (the system
- * clock more than 5 s behind the gate's high-water mark) or cleared (within 5 s again), or an operator's reset (board
- * Q8, 19-14). Times are whole milliseconds since the epoch.
+ * What a `'clock'` evidence record carries: the gate's clock alarm raised (the system
+ * clock more than 5 s behind the gate's high-water mark) or cleared (within 5 s again), or an operator's reset.
+ * Times are whole milliseconds since the epoch.
  */
 export interface ClockEvidence {
   readonly event: 'raised' | 'cleared' | 'reset';
   /**
-   * The system clock's reading. For `'reset'` (19-14, CL-4): the time every
+   * The system clock's reading. For `'reset'`: the time every
    * copy's clock drops to, the system clock but never earlier than the reset
    * request's time, so no earlier than any expiry the reset moved.
    */
@@ -882,11 +882,11 @@ export interface ClockEvidence {
   readonly highWater: number;
   /** `highWater - wall`: how far the system clock was behind; 0 when it had caught up. */
   readonly stepMs: number;
-  /** `'reset'` only: the plans and holds expired at the old high-water mark before the reset (19-14). */
+  /** `'reset'` only: the plans and holds expired at the old high-water mark before the reset. */
   readonly expiredAtReset?: number;
 }
 
-/** Fields every evidence record has (19-FORMAT-DRAFT §3.1). */
+/** Fields every evidence record has. */
 export interface EvidenceBase {
   readonly v: 0;
   /** Journal sequence number. */
@@ -900,38 +900,38 @@ export interface EvidenceBase {
   readonly policyHash: Digest;
   /** The previous record's `hash`, method name included; after a switch it still carries the old tag. Only the deployment's very first record has an all-zero `prev`: the method name, a colon, then zeros as long as its hex output (96 for sha384). A snapshot's first record links to the head of the journal it replaces. */
   readonly prev: Digest;
-  /** Evidence-only chain (ADR-001 §4.4): this record's position among evidence records alone, contiguous and never restarted, not even by compaction. */
+  /** Evidence-only chain: this record's position among evidence records alone, contiguous and never restarted, not even by compaction. */
   readonly evidenceSeq: number;
   /** The `hash` of the previous evidence record, method name included; after a switch it still carries the old tag, as `prev` does. The sink receives only evidence records, so this is the chain it can verify by itself. All-zero only on the deployment's very first record, as for `prev`. */
   readonly evidencePrev: Digest;
-  /** Covers every field, both links and method names included, so a method name can't be swapped without breaking either chain (19-FORMAT-DRAFT §2.4). */
+  /** Covers every field, both links and method names included, so a method name can't be swapped without breaking either chain. */
   readonly hash: Digest;
 }
 
 /**
- * How a caller record names the tool (19-FORMAT-DRAFT §3.2). A reader tells a hashed name from a real one only by
+ * How a caller record names the tool. A reader tells a hashed name from a real one only by
  * `toolBytes`, never by the name's text, because tool names may contain colons.
  *
  * - the name itself, at most `PERSISTED_LIMITS.toolNameBytes` (128) UTF-8 bytes;
- * - an over-long or unknown name: its keyed hash under the content key, and its UTF-8 byte length (ADR-001 §4.6);
- * - `null`, only on a `denied` record: a message refused before it was parsed (the raw scan; D-19-41, carry C6).
+ * - an over-long or unknown name: its keyed hash under the content key, and its UTF-8 byte length;
+ * - `null`, only on a `denied` record: a message refused before it was parsed (the raw scan, docs/contracts.md §4.3).
  */
 export type ToolRef =
   | { readonly tool: string; readonly toolBytes?: never }
   | { readonly tool: KeyedDigest; readonly toolBytes: number }
   | { readonly tool: null; readonly toolBytes?: never; readonly phase: 'denied' };
 
-/** A decision about someone's request (19-FORMAT-DRAFT §3.2). */
+/** A decision about someone's request. */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
-  /** Pseudonymous (QA L-14): HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>` (board Q6b; §4). */
+  /** Pseudonymous: HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>`. */
   readonly principalKey: KeyedDigest;
-  /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role (board Q6a). On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
+  /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role. On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
   readonly role: string | null;
   readonly delegation?: readonly string[];
   /** Keyed hash of the canonical arguments under the content key. Null when there are none, or they never parsed. */
   readonly argHash: KeyedDigest | null;
-  /** The arguments, only under the `'raw'` evidence profile (ADR-004 decision 7). */
+  /** The arguments, only under the `'raw'` evidence profile. */
   readonly args?: unknown;
   readonly outcome: Outcome;
   /** At most 16 rule IDs of at most 64 bytes. */
@@ -940,15 +940,15 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly planId: string | null;
   readonly holdId: string | null;
   readonly engine?: { readonly name: string; readonly version: string };
-  /** Proxy mode: the upstream's configured ID; wrap mode: `'wrap'`; absent in build mode, and on records about no upstream tool (a plan's `declare_intent`, a hashed name). Added when the record is committed (D-19-39). */
+  /** Proxy mode: the upstream's configured ID; wrap mode: `'wrap'`; absent in build mode, and on records about no upstream tool (a plan's `declare_intent`, a hashed name). Added when the record is committed. */
   readonly upstream?: string;
-  /** The facts the evidence profile discloses (ADR-004 decision 7): null under `'minimal'`; the rulebook's declared facts under `'facts'` and `'raw'`, or null on a record with none to give (a refusal before the arguments parsed, a plan). */
+  /** The facts the evidence profile discloses: null under `'minimal'`; the rulebook's declared facts under `'facts'` and `'raw'`, or null on a record with none to give (a refusal before the arguments parsed, a plan). */
   readonly facts: Facts | null;
-  /** On `approval` and `dead_letter` records, and on the `authorized` record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
+  /** On `approval` and `dead_letter` records, and on the `authorized` record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged. */
   readonly approval?: ApprovalEvidence;
 } & ToolRef;
 
-/** A gate record: about the gate, with no caller, tool, arguments, outcome or rules (19-FORMAT-DRAFT §3.4; D-19-41). */
+/** A gate record: about the gate, with no caller, tool, arguments, outcome or rules. */
 export type GateEvidenceRecord = EvidenceBase &
   (
     | {
@@ -969,18 +969,18 @@ export type GateEvidenceRecord = EvidenceBase &
         readonly gapCount?: number;
       }
     | {
-        /** Compaction's kept file was deleted at the raw-data deadline while the checkpoint store was unreachable (ADR-001 §4.6, board decision 9). */
+        /** Compaction's kept file was deleted at the raw-data deadline while the checkpoint store was unreachable. */
         readonly phase: 'alarm_gap';
         readonly unverifiable: { readonly fromSeq: number; readonly throughSeq: number };
       }
     | {
-        /** The clock alarm changed (D-18-51), or an operator's reset (board Q8). */
+        /** The clock alarm changed, or an operator's reset. */
         readonly phase: 'clock';
         readonly clock: ClockEvidence;
       }
   );
 
-/** ADR-004's `EvidenceRecord` as the union its Consequences section asks for (19-FORMAT-DRAFT §3). Sinks receive these objects exactly. */
+/** Every evidence record: a caller record or a gate record. Sinks receive these objects exactly. */
 export type EvidenceRecord = CallerEvidenceRecord | GateEvidenceRecord;
 ```
 
@@ -1021,7 +1021,7 @@ readonly toolError?: true;
  * `evidenceSeq`). It can verify the evidence-only chain (`evidenceSeq`,
  * `evidencePrev`) of what it holds by itself, with `verifyEvidenceChain`.
  *
- * **`ackedThroughSeq` is an `evidenceSeq`** (D-19-24): the highest one the
+ * **`ackedThroughSeq` is an `evidenceSeq`** (docs/contracts.md §9.4 rule 1): the highest one the
  * sink holds durably, after this batch. It never moves back: a lower answer
  * than an earlier one is ignored, and an answer above the batch's last
  * record counts as that record.
@@ -1036,7 +1036,7 @@ readonly toolError?: true;
 export interface EvidenceSink {
   readonly name: string;
   write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
-  /** Present only when the sink keeps checkpoints (decision 7). Without it there is no tamper evidence, and a switch isn't anchored outside. */
+  /** Present only when the sink keeps checkpoints. Without it there is no tamper evidence, and a switch isn't anchored outside. */
   readonly checkpoints?: CheckpointStore;
   close(): Promise<void>;
 }
@@ -1075,15 +1075,15 @@ The reference sink is `fileEvidenceSink`. MCPack's own file sink, configured as 
 <!-- contract -->
 ```ts
 /**
- * Where tamper evidence comes from: a store the operator can't rewrite
- * (decision 7). Both calls are authenticated with the sink adapter's own
+ * Where tamper evidence comes from: a store the operator can't rewrite.
+ * Both calls are authenticated with the sink adapter's own
  * credentials and scoped to one deployment. A store that can only append
  * blindly doesn't qualify.
  *
  * @since v2.0 (Phase 19)
  */
 export interface CheckpointStore {
-  /** Where the store keeps checkpoints, as its adapter is configured. Only 'remote' counts as the off-machine tamper alarm (ADR-001 §4.8), which is never a basis for enforce mode; the reference file sink is 'local'. */
+  /** Where the store keeps checkpoints, as its adapter is configured. Only 'remote' counts as the off-machine tamper alarm (docs/contracts.md §9.5 rule 6), which is never a basis for enforce mode; the reference file sink is 'local'. */
   readonly location: 'local' | 'remote';
   /**
    * Compare-and-append. The store accepts `cp` only if `cp.prev` is the digest of its latest checkpoint for the
@@ -1092,7 +1092,7 @@ export interface CheckpointStore {
    * Resolving `ok: true` is the acknowledgement.
    */
   append(cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }>;
-  /** The latest checkpoint the store acknowledged for this deployment, or null. The gate reads it at startup before it appends anything (ADR-001 §4.5). */
+  /** The latest checkpoint the store acknowledged for this deployment, or null. The gate reads it at startup before it appends anything. */
   latest(signal: AbortSignal): Promise<Checkpoint | null>;
 }
 ```
@@ -1150,11 +1150,11 @@ export interface CheckpointStore {
 <!-- contract -->
 ```ts
 /**
- * One checkpoint in the checkpoint store (ADR-001 §4.5, ADR-004 decision 7).
+ * One checkpoint in the checkpoint store (docs/contracts.md §9.5).
  * The store keeps one chain of checkpoints per deployment: each names the one
  * before it, so the gate can extend the chain only from the latest, which it
  * reads and verifies its journal against at startup before it appends
- * anything (19-13).
+ * anything.
  *
  * @since v2.0 (Phase 19)
  */
@@ -1169,7 +1169,7 @@ export interface Checkpoint {
   readonly evidenceSeq: number;
   readonly evidenceHead: Digest;
   readonly policyHash: Digest;
-  /** The setting for every record after `seq`: the new one on a switch announcement, otherwise the active one. Never weaker than the previous checkpoint's (decision 9). */
+  /** The setting for every record after `seq`: the new one on a switch announcement, otherwise the active one. Never weaker than the previous checkpoint's. */
   readonly setting: HashSetting;
   readonly ts: number;
   /** Digest of the RFC 8785 canonical JSON of the checkpoint this one extends, in the method that checkpoint's `setting` names; null only on the deployment's first checkpoint. */
@@ -1214,7 +1214,7 @@ Every persisted hash names its method. Keyed hashes name their key, never the ke
 
 <!-- contract -->
 ```ts
-/** Hash methods, weakest first. 2.0 writes sha384 only, and no configuration chooses another; all three are read and verified (verifyEvidenceChain, `mcpack journal verify`, a checkpoint store's digest; contracts draft §8.3). A switch may only stay on the same method or move to a stronger one (ADR-004 decision 9). */
+/** Hash methods, weakest first. 2.0 writes sha384 only, and no configuration chooses another; all three are read and verified (verifyEvidenceChain, `mcpack journal verify`, a checkpoint store's digest; docs/contracts.md §10). A switch may only stay on the same method or move to a stronger one. */
 export const HASH_ALGS = ['sha256', 'sha384', 'sha512'] as const;
 
 export type HashAlg = typeof HASH_ALGS[number];
@@ -1232,7 +1232,7 @@ export type Digest = `${HashAlg}:${string}`;
  */
 export type KeyedDigest = `hmac-${HashAlg}:${string}:${string}`;
 
-/** A hash setting: the method, and the content and principal key IDs, used for every new hash (ADR-004 decision 9). Each key ID matches [A-Za-z0-9_-]{1,32}, checked at runtime. */
+/** A hash setting: the method, and the content and principal key IDs, used for every new hash. Each key ID matches [A-Za-z0-9_-]{1,32}, checked at runtime. */
 export interface HashSetting {
   readonly alg: HashAlg;
   readonly contentKeyId: string;
@@ -1284,7 +1284,7 @@ interface MCPackMetrics {
         readonly held: boolean;
         readonly epoch: number;
         readonly takeovers: number;
-        /** This copy's writes for the duty refused because the duty's record had changed since the copy read its fence: another copy's compaction restated it, or another copy took the duty. Counted when the duty's re-read confirms it (carry 27); refusals for other reasons aren't counted. Count since this copy started. */
+        /** This copy's writes for the duty refused because the duty's record had changed since the copy read its fence: another copy's compaction restated it, or another copy took the duty. Counted when the duty's re-read confirms it; refusals for other reasons aren't counted. Count since this copy started. */
         readonly fenceRefusals: number;
       }
     >
@@ -1350,10 +1350,10 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
 
 <!-- contract: elsewhere -->
 ```ts
-/** The suite's version: 1 in 2.0.0 (D-20-07). Typed `number`, so a later suite can raise it. */
+/** The suite's version: 1 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
 export const SUITE_VERSION: number = 1;
 
-/** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (D-20-07). Typed `string`, so a later suite can change it. */
+/** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (docs/contracts.md §14.1). Typed `string`, so a later suite can change it. */
 export const CONTRACTS: string = 'adr004-v1';
 
 /** Later suites add properties: readers ignore values they don't know. */
@@ -1370,7 +1370,7 @@ export type ConformanceProperty =
   | (string & {});
 
 export interface CheckResult {
-  /** §3.4, e.g. 'D1', 'C5'. Later suites add IDs: readers ignore ones they don't know. */
+  /** docs/contracts.md §14.4, e.g. 'D1', 'C5'. Later suites add IDs: readers ignore ones they don't know. */
   readonly id: string;
   readonly property: ConformanceProperty;
   readonly level: 'required' | 'advisory';
@@ -1411,11 +1411,11 @@ The three checks, and the inputs they and an adapter's own tests use:
 <!-- contract: elsewhere -->
 ```ts
 /**
- * Check a risk engine against ADR-004 v1 (contracts draft §3.4): D1–D5 and
+ * Check a risk engine against ADR-004 v1 (docs/contracts.md §14.4): D1–D5 and
  * F1–F5 over `contexts`, and PD1–PD3 and PF1–PF3 over `plans` when the engine
  * has `evaluatePlan`. Checks run one after another, in that order (D4 after
  * D5). The report's `ok` is true only when every required check that applies
- * ran and passed (§3.2): F3 and PF3 apply only when `mustNotAllow` and
+ * ran and passed (docs/contracts.md §14.2): F3 and PF3 apply only when `mustNotAllow` and
  * `mustNotAllowPlans` are given, the plan checks only to an engine with
  * `evaluatePlan`, and the advisory checks (D4, D5, F4, F5) never count.
  *
@@ -1423,7 +1423,7 @@ The three checks, and the inputs they and an adapter's own tests use:
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
  * fault: a throw, a hang or malformed output is a check's result.
  *
- * What it can't prove (§3.6): determinism is checked on the corpus given, not
+ * What it can't prove (docs/contracts.md §14.6): determinism is checked on the corpus given, not
  * proven; and everything runs in the caller's process, so the engine's own
  * state across processes is out of its reach. D4 replaces `globalThis.Date`
  * while it runs, for the whole process; run nothing else that reads the
@@ -1434,12 +1434,12 @@ The three checks, and the inputs they and an adapter's own tests use:
 export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOptions): Promise<ConformanceReport>;
 
 /**
- * Check an evidence sink against ADR-004 v1 (contracts draft §2.2, §3.4):
+ * Check an evidence sink against ADR-004 v1 (docs/contracts.md §9.4, §14.4):
  * I1–I5 (idempotent acknowledgements), O1–O3 (record ordering), S1–S3
  * (failing closed) and B1–B2 (draining core's buffer), in that order, each
  * on fresh storage. `open` makes a new instance over the storage named;
  * `options.readBack` reads what a storage holds. Without `options.fault`, S3
- * doesn't run: it is listed in `notChecked`, so `ok` is false (§3.2), and B1
+ * doesn't run: it is listed in `notChecked`, so `ok` is false (docs/contracts.md §14.2), and B1
  * runs without failing writes.
  *
  * The report's subject is the first sink's `name`, or `options.label`.
@@ -1448,7 +1448,7 @@ export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOpt
  * is a check's result, and a call that doesn't settle within three times
  * `sinkTimeoutMs` stops the run (see the module comment).
  *
- * What it can't prove (§3.6): ordering and "held once" are only as strong as
+ * What it can't prove (docs/contracts.md §14.6): ordering and "held once" are only as strong as
  * `readBack`; every instance runs in this process, so a race between
  * processes is out of its reach; and it checks read-back after a reopen, not
  * durability across a power loss.
@@ -1458,7 +1458,7 @@ export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOpt
 export function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkCheckOptions): Promise<ConformanceReport>;
 
 /**
- * Checks a checkpoint store against ADR-004 v1 (contracts draft §2.3, §3.4):
+ * Checks a checkpoint store against ADR-004 v1 (docs/contracts.md §9.5, §14.4):
  * C1–C6, R1–R4, X1–X4 and V1–V2, each on fresh storage the suite names.
  * Never throws for the store's faults; throws `MCPack: …` for options it
  * can't use. Every call is judged as core judges it, with core's 10 s
@@ -1492,7 +1492,7 @@ export function planContext(partial?: Partial<PlanContext>): PlanContext;
 
 /**
  * `count` valid, chained evidence records (both chains, real hashes), seeded;
- * for a sink's own tests (contracts draft §3.2). The first is the
+ * for a sink's own tests (docs/contracts.md §14.2). The first is the
  * deployment's first checkpoint, which every evidence chain starts with; the
  * rest are caller records. Between them, state records take journal `seq`s
  * the sink never sees, so `seq` and `evidenceSeq` differ. Every record, and
@@ -1531,7 +1531,7 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
 <!-- contract: elsewhere -->
 ```ts
 /**
- * `checkRiskEngine`'s options (contracts draft §3.3).
+ * `checkRiskEngine`'s options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */
@@ -1575,7 +1575,7 @@ export interface SinkPlace {
 export type SinkOpener = (place: SinkPlace) => EvidenceSink | Promise<EvidenceSink>;
 
 /**
- * `checkEvidenceSink`'s options (contracts draft §3.3).
+ * `checkEvidenceSink`'s options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */
@@ -1619,7 +1619,7 @@ export interface StorePlace {
 export type StoreOpener = (place: StorePlace) => CheckpointStore | Promise<CheckpointStore>;
 
 /**
- * `checkCheckpointStore`'s options (contracts draft §3.3).
+ * `checkCheckpointStore`'s options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */
@@ -1638,7 +1638,7 @@ export interface CheckpointStoreCheckOptions {
 <!-- contract: elsewhere -->
 ```ts
 /**
- * `sampleEvidenceRecords`' options (contracts draft §3.3).
+ * `sampleEvidenceRecords`' options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */
@@ -1762,8 +1762,8 @@ process.exitCode = report.ok ? 0 : 1;
 ```ts
 interface MCPackHandle {
   /**
-   * Stop this copy, in a fixed order within one bound (20-CONTRACTS-DRAFT
-   * §5.1; B-20-2). Await it before the process exits.
+   * Stop this copy, in a fixed order within one bound (docs/contracts.md
+   * §15.1). Await it before the process exits.
    *
    * - **At once:** every new tool call, `search_tools` and `declare_intent`
    *   included, gets the generic refusal (rule `gate.closing`, recorded when
@@ -1928,7 +1928,7 @@ mcpack manifest pins --tools <file> --upstream <local|wrap|id> [--json]
 <!-- contract: elsewhere -->
 ```ts
 /**
- * One tool pin (§5.2): the tool's name, where it comes from (`'local'` in
+ * One tool pin (docs/contracts.md §15.2): the tool's name, where it comes from (`'local'` in
  * build mode, `'wrap'` in wrap mode, the upstream's ID in proxy mode), and
  * `sha384` digests of its input schema and description.
  *
@@ -1943,7 +1943,7 @@ export interface ManifestToolEntry {
 
 /**
  * The manifest's `tools` entries for a list of tools **[PUBLIC, STABLE]**
- * (20-CONTRACTS-DRAFT §5.2; D-20-23 (6)): the pins startup computes for them,
+ * (docs/contracts.md §15.2): the pins startup computes for them,
  * for build mode (`'local'`: each configured tool) and wrap mode (`'wrap'`:
  * the wrapped server's `tools/list`, gathered over every page). Proxy mode's
  * pins come from `mcpack manifest pins`, which starts the upstream.
@@ -2027,7 +2027,7 @@ mcpack keys init <file> [--json]
 <!-- contract: elsewhere -->
 ```ts
 /**
- * Every record a file sink holds in `dir`, in order (module comment; §5.4).
+ * Every record a file sink holds in `dir`, in order (docs/contracts.md §15.4).
  * Rejects with `MCPack: …` for invalid arguments, a missing or unreadable
  * directory or file, and a bad line.
  *

@@ -179,7 +179,7 @@ export function booleanOption(value: unknown, name: string, fallback: boolean): 
 // ── checkRiskEngine's options ────────────────────────────────────────────────
 
 /**
- * `checkRiskEngine`'s options (contracts draft §3.3).
+ * `checkRiskEngine`'s options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */

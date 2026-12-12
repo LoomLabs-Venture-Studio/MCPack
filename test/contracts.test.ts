@@ -345,8 +345,8 @@ describe('the contract move (20-14b)', () => {
 /** The sentence that replaced v0's on `RESERVED_ARGS`: the constant is `RESERVED_ARGUMENTS` in `src/canonical.ts`. */
 const RESERVED_ARGUMENTS_SENTENCE = 'The argument names in `RESERVED_ARGUMENTS` (`src/canonical.ts`) are reserved on every tool';
 
-/** Draft §8.4's wording, as the `selfApproval` member's comment. */
-const SIGNED_SELF_APPROVAL = '/** `selfApproval` is always `false` in 2.0. Self-approval is refused (ADR-003 §5.2); the field stays so a later release can record an allowed one. */ readonly selfApproval: boolean;';
+/** Draft §8.4's wording, as the `selfApproval` member's comment, citing v1 (§6.2) where the draft cited ADR-003 §5.2. */
+const SIGNED_SELF_APPROVAL = '/** `selfApproval` is always `false` in 2.0. Self-approval is refused (docs/contracts.md §6.2); the field stays so a later release can record an allowed one. */ readonly selfApproval: boolean;';
 
 /** A declaration's text with each JSDoc line's leading ` * ` removed, then normalised: its comment as prose. */
 function prose(name: string): string {
@@ -377,7 +377,7 @@ describe('the stale comments (20-14b)', () => {
     const text = prose('PERSISTED_LIMITS');
     expect(text).not.toContain('over the rule or score caps is an engine error');
     expect(text).toContain('Engine output over the rule or score caps is cut to them, critical rules kept first');
-    expect(text).toContain('The identity limits, delegationHops, subjectBytes and the keys from principalScopes on (contracts draft §7, 20-07a)');
+    expect(text).toContain('The identity limits, delegationHops, subjectBytes and the keys from principalScopes on (docs/contracts.md §2.3)');
     expect(text).toContain('refused, never cut down');
   });
 
@@ -624,5 +624,19 @@ describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/
       ));
     }
     expect(problems).toEqual([]);
+  });
+});
+
+// ─── Public doc comments cite v1, not planning text (20-15b) ─────────────────────
+
+/** References into `.planning/`, which a reader of the published types can't open. */
+const PLANNING_REFERENCE = /contracts draft|CONTRACTS-DRAFT|FORMAT-DRAFT|\bD-\d\d-\d\d\b|\bcarry \w*\d|\bADR-00[0-3]\b|ADR-004 (?:v0|decisions?)\b|\bQA [A-Z]|red team|\bRT-\d|\bboard (?:Q|decision)|\b(?:1[6-9]|20)-(?:\d\d[a-z]?|FIX)\b|\bB-20-\d|\(G\d+\)/;
+
+describe('the declarations v1 copies cite v1, not planning text (20-15b)', () => {
+  it('no comment in a marked block cites a planning document, decision, finding or plan', () => {
+    const blocks = [...DOC.matchAll(/<!-- contract(?:: [^>]*)? -->\r?\n```ts\r?\n([\s\S]*?)\r?\n```/g)].map((match) => match[1]!);
+    expect(blocks.length).toBeGreaterThan(0);
+    const cited = blocks.flatMap((block) => block.split('\n')).filter((line) => PLANNING_REFERENCE.test(line)).map((line) => line.trim());
+    expect(cited).toEqual([]);
   });
 });

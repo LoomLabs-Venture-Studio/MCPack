@@ -572,8 +572,8 @@ export interface ToolCallResult {
  */
 export interface MCPackHandle {
   /**
-   * Stop this copy, in a fixed order within one bound (20-CONTRACTS-DRAFT
-   * §5.1; B-20-2). Await it before the process exits.
+   * Stop this copy, in a fixed order within one bound (docs/contracts.md
+   * §15.1). Await it before the process exits.
    *
    * - **At once:** every new tool call, `search_tools` and `declare_intent`
    *   included, gets the generic refusal (rule `gate.closing`, recorded when

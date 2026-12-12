@@ -75,7 +75,7 @@ export interface StorePlace {
 export type StoreOpener = (place: StorePlace) => CheckpointStore | Promise<CheckpointStore>;
 
 /**
- * `checkCheckpointStore`'s options (contracts draft §3.3).
+ * `checkCheckpointStore`'s options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */
@@ -793,7 +793,7 @@ function spec(id: string, property: ConformanceProperty, run: () => Promise<Chec
 }
 
 /**
- * Checks a checkpoint store against ADR-004 v1 (contracts draft §2.3, §3.4):
+ * Checks a checkpoint store against ADR-004 v1 (docs/contracts.md §9.5, §14.4):
  * C1–C6, R1–R4, X1–X4 and V1–V2, each on fresh storage the suite names.
  * Never throws for the store's faults; throws `MCPack: …` for options it
  * can't use. Every call is judged as core judges it, with core's 10 s

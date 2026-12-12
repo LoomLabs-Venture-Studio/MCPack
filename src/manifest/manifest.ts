@@ -113,7 +113,7 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor',
 // ─── Types ──────────────────────────────────────────────────────────────────────
 
 /**
- * One tool pin (§5.2): the tool's name, where it comes from (`'local'` in
+ * One tool pin (docs/contracts.md §15.2): the tool's name, where it comes from (`'local'` in
  * build mode, `'wrap'` in wrap mode, the upstream's ID in proxy mode), and
  * `sha384` digests of its input schema and description.
  *
@@ -587,7 +587,7 @@ function pinRefusal(message: string): Error {
 
 /**
  * The manifest's `tools` entries for a list of tools **[PUBLIC, STABLE]**
- * (20-CONTRACTS-DRAFT §5.2; D-20-23 (6)): the pins startup computes for them,
+ * (docs/contracts.md §15.2): the pins startup computes for them,
  * for build mode (`'local'`: each configured tool) and wrap mode (`'wrap'`:
  * the wrapped server's `tools/list`, gathered over every page). Proxy mode's
  * pins come from `mcpack manifest pins`, which starts the upstream.
