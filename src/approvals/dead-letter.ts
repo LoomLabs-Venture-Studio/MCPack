@@ -35,8 +35,8 @@
  * (a static one only with the developer approver), the caller's tenant, the
  * tool's `deadLetter.role` or `deadLetter.overrideRole` (no inheritance;
  * a tool without `deadLetter` has no operator, so its dead letters can only
- * expire), and for an action no overlap with the caller (`self_approval`)
- * unless the rulebook allows it for the role. Anyone else reads
+ * expire), and for an action no overlap with the caller (`self_approval`).
+ * Anyone else reads
  * `not_found`. Then: the current statement digest (`stale_statement`), the
  * named execution (`stale_execution` when the action may not act on it,
  * `already_decided` when it is settled or finished). The first action wins by
@@ -243,7 +243,7 @@ export interface DeadLetterOptions {
   roleOf(principal: Principal): string | undefined;
   readonly resource: string;
   readonly developerApprover?: boolean | undefined;
-  /** Roles the rulebook allows to act on their own calls (ADR-003 §5.2 rule 4's exception); the queue's set. */
+  /** Internal, for MCPack's own tests: roles exempt from rule AR's rule 4 (no self-approval; ADR-003 §5.2). Empty by default and not configurable, so self-approval is refused in 2.0. The queue's set. */
   readonly selfApprovalRoles: ReadonlySet<string>;
   readonly callerStatus?: CallerStatusCheck | undefined;
   readonly callerStatusTimeoutMs?: number | undefined;

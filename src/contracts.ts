@@ -95,7 +95,7 @@ export interface CallToolArguments {
   readonly arguments: Readonly<Record<string, unknown>>;
 }
 
-/** Reserved names. `RESERVED_TOOLS` is the standard surface every caller sees in tools/list. `RESERVED_ARGS` are reserved on every tool, gated or not; a tool schema that declares one stops startup (ADR-003 §2). */
+/** Reserved names. `RESERVED_TOOLS` is the standard surface every caller sees in tools/list. The argument names in `RESERVED_ARGUMENTS` (`src/canonical.ts`) are reserved on every tool, gated or not; a tool schema that declares one stops startup (ADR-003 §2). */
 export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as const;
 
 /**
@@ -115,8 +115,13 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 /**
  * Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing
  * (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated.
- * Over-long fact values become TruncatedFact. Engine output over the rule or score caps is an engine error (fail closed);
- * a deeper delegation chain or a longer subject refuses the token; a longer role name is a configuration error.
+ * Over-long fact values become TruncatedFact. Engine output over the rule or score caps is cut to them, critical rules
+ * kept first, with one operator line per engine name and version (ADR-004 v1, risk engine rule 6); a rule ID or score key
+ * over ruleIdBytes is malformed output, an engine error (rule 4). A longer role name is a configuration error.
+ * The identity limits, delegationHops, subjectBytes and the keys from principalScopes on (contracts draft §7, 20-07a),
+ * bound every principal, MCPack's own and those from outside: one over a limit is refused, never cut down. A token's
+ * or a resolver's gets 401 invalid_token, one given to createGate or handle.approvals is unusable, and a configured
+ * static or developer-approver principal stops startup.
  * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (ADR-004 decision 12).
  */
 export const PERSISTED_LIMITS = {
@@ -133,7 +138,7 @@ export const PERSISTED_LIMITS = {
 
 // ── Hashes (R-19: every persisted hash names its method) ──────────────────────
 
-/** Hash methods, weakest first. A switch may only stay on the same method or move to a stronger one (ADR-004 decision 9). Default sha384; sha256 can still be chosen. */
+/** Hash methods, weakest first. 2.0 writes sha384 only, and no configuration chooses another; all three are read and verified (verifyEvidenceChain, `mcpack journal verify`, a checkpoint store's digest; contracts draft §8.3). A switch may only stay on the same method or move to a stronger one (ADR-004 decision 9). */
 export const HASH_ALGS = ['sha256', 'sha384', 'sha512'] as const;
 export type HashAlg = typeof HASH_ALGS[number];
 
@@ -322,7 +327,7 @@ export interface ApprovalEvidence {
   readonly approverRole: string;
   /** 'static' only for the developer approver, where the deployment explicitly enabled it (ADR-004 decision 10). */
   readonly approverKind: 'verified' | 'static';
-  /** True only when the rulebook allowed self-approval for this approver role and approver and caller overlapped. */
+  /** `selfApproval` is always `false` in 2.0. Self-approval is refused (ADR-003 §5.2); the field stays so a later release can record an allowed one. */
   readonly selfApproval: boolean;
   /** Digest of the HoldStatement the approver reviewed and may have signed. Safe to persist: its only argument-derived input is the salted requestDigest (QA F-13). */
   readonly statementDigest: Digest;

@@ -11,6 +11,7 @@ import {
   RESERVED_RULE_PREFIXES,
   RESERVED_TOOLS,
 } from '../src/contracts.js';
+import { RESERVED_ARGUMENTS } from '../src/canonical.js';
 import * as digest from '../src/crypto/digest.js';
 import * as root from '../src/index.js';
 import * as store from '../src/state/store.js';
@@ -97,8 +98,9 @@ const SLICE = [
 const PHASE_20_PENDING: Readonly<Record<string, string>> = {
   RESERVED_RULE_PREFIXES: '§2.1 rule 8',
   RESERVED_RULE_IDS: '§2.1 rule 8',
-  PERSISTED_LIMITS: '§7',
+  PERSISTED_LIMITS: '§7 (its comment: §2.1 rule 6)',
   Principal: '§8.1',
+  RESERVED_TOOLS: '§1.2 (its comment names RESERVED_ARGUMENTS; 20-14b)',
   HASH_ALGS: '§8.3',
   HashAlg: '§8.3',
   Digest: '§8.3',
@@ -116,7 +118,7 @@ const PHASE_20_PENDING: Readonly<Record<string, string>> = {
   RiskEngine: '§2.1',
   TruncatedFact: '§4',
   Facts: '§4',
-  ApprovalEvidence: '§4',
+  ApprovalEvidence: '§4 (its selfApproval comment: §8.4)',
   CALLER_PHASES: '§4',
   CallerEvidencePhase: '§4',
   GATE_PHASES: '§4',
@@ -392,5 +394,61 @@ describe('the contract move (20-14b)', () => {
     expect(store.HASH_ALGS).toBe(HASH_ALGS);
     expect(store.CALLER_PHASES).toBe(CALLER_PHASES);
     expect(store.GATE_PHASES).toBe(GATE_PHASES);
+  });
+});
+
+// ─── The stale comments (20-14b Task 2; draft §2.1 rule 6, §8.3, §8.4) ──────────
+
+/** v0's sentence on reserved arguments, as `normalise` writes it; the constant is `RESERVED_ARGUMENTS` in `src/canonical.ts`. */
+const V0_RESERVED_ARGS = '`RESERVED_ARGS` are reserved on every tool';
+const RESERVED_ARGUMENTS_SENTENCE = 'The argument names in `RESERVED_ARGUMENTS` (`src/canonical.ts`) are reserved on every tool';
+
+/** Draft §8.4's wording, as the `selfApproval` member's comment. */
+const SIGNED_SELF_APPROVAL = '/** `selfApproval` is always `false` in 2.0. Self-approval is refused (ADR-003 §5.2); the field stays so a later release can record an allowed one. */ readonly selfApproval: boolean;';
+
+/** A declaration's text with each JSDoc line's leading ` * ` removed, then normalised: its comment as prose. */
+function prose(name: string): string {
+  return normalise(sourceDeclarations.get(name)!.text.replace(/^\s*\*(?!\/)\s?/gm, ''));
+}
+
+/** The text of every file of `src/`, by path. */
+function srcTexts(): [string, string][] {
+  return readdirSync(SRC, { recursive: true, encoding: 'utf8' })
+    .filter((path) => path.endsWith('.ts'))
+    .sort()
+    .map((path) => [path, readFileSync(`${SRC}${path}`, 'utf8')]);
+}
+
+describe('the stale comments (20-14b)', () => {
+  it('RESERVED_TOOLS: v0\'s declaration word for word, its comment naming RESERVED_ARGUMENTS where v0 says RESERVED_ARGS', () => {
+    const v0 = normalise(adrDeclarations.get('RESERVED_TOOLS')!.text);
+    expect(v0).toContain(V0_RESERVED_ARGS);
+    expect(normalise(sourceDeclarations.get('RESERVED_TOOLS')!.text)).toBe(v0.replace(V0_RESERVED_ARGS, RESERVED_ARGUMENTS_SENTENCE));
+    expect(RESERVED_ARGUMENTS).toEqual(['plan_handle', 'hold_id']);
+  });
+
+  it('ApprovalEvidence.selfApproval has draft §8.4\'s wording', () => {
+    expect(normalise(sourceDeclarations.get('ApprovalEvidence')!.text)).toContain(SIGNED_SELF_APPROVAL);
+  });
+
+  it('PERSISTED_LIMITS: engine output over the caps is cut (§2.1 rule 6), and the identity limits are named (§7)', () => {
+    const text = prose('PERSISTED_LIMITS');
+    expect(text).not.toContain('over the rule or score caps is an engine error');
+    expect(text).toContain('Engine output over the rule or score caps is cut to them, critical rules kept first');
+    expect(text).toContain('The identity limits, delegationHops, subjectBytes and the keys from principalScopes on (contracts draft §7, 20-07a)');
+    expect(text).toContain('refused, never cut down');
+  });
+
+  it('HASH_ALGS: 2.0 writes sha384 only; all three are read (§8.3)', () => {
+    const text = prose('HASH_ALGS');
+    expect(text).not.toContain('can still be chosen');
+    expect(text).toContain('2.0 writes sha384 only, and no configuration chooses another');
+  });
+
+  it('no comment in src/ says the rulebook allows self-approval, or names RESERVED_ARGS', () => {
+    for (const [path, text] of srcTexts()) {
+      expect(/rulebook (may )?allow/i.test(text), `${path} says the rulebook allows self-approval`).toBe(false);
+      expect(/\bRESERVED_ARGS\b/.test(text), `${path} names RESERVED_ARGS`).toBe(false);
+    }
   });
 });
