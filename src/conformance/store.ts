@@ -39,6 +39,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { canonicalise } from '../canonical.js';
+import { HASH_ALGS } from '../crypto/digest.js';
 import type { Digest } from '../crypto/digest.js';
 import { appendVerdict, CHECKPOINT_READ_TIMEOUT_MS, checkpointDigest, checkpointProblem } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
@@ -107,6 +108,10 @@ const ATOMIC_REMOTE = "doesn't apply to a remote store: its append is one reques
 const LOCAL_NO_CREDENTIALS = "doesn't apply to a local store, which has no credentials";
 const DECLARED_NO_CREDENTIALS = "doesn't apply: options.wrongCredentials is null (the store has no credentials)";
 const MUST_REJECT_MALFORMED = 'a malformed checkpoint must be rejected, never ok or conflict';
+/** V1: a number from here on is looked for in a refusal; a smaller one may be a fixed text's own. */
+const QUOTED_NUMBER_MIN = 100_000;
+/** V1: how many hex digits in a row of a value a refusal must not hold. */
+const QUOTED_HEX_RUN = 12;
 const PASS: CheckOutcome = { status: 'pass' };
 
 /** 10000 → "10,000", without the locale. */
@@ -773,23 +778,48 @@ function malformedCases(r: Seeded, next: Checkpoint, sentinel: string): readonly
   ];
 }
 
+/**
+ * What a refusal of `value` must not quote (V1): every field value in it, at
+ * any depth, as text, and every run of {@link QUOTED_HEX_RUN} hex digits in
+ * one. Left out, since a fixed text may hold them by chance: a hash method's
+ * name, and numbers below {@link QUOTED_NUMBER_MIN} (`v`; V1 makes every
+ * other number of its checkpoints larger).
+ */
+function quotable(value: unknown, out: Set<string> = new Set()): Set<string> {
+  if (typeof value === 'string') {
+    if ((HASH_ALGS as readonly string[]).includes(value)) return out;
+    out.add(value);
+    for (const [hex] of value.matchAll(/[0-9a-f]{12,}/g)) {
+      for (let i = 0; i + QUOTED_HEX_RUN <= hex.length; i += 1) out.add(hex.slice(i, i + QUOTED_HEX_RUN));
+    }
+  } else if (typeof value === 'number') {
+    const whole = Math.trunc(Math.abs(value));
+    if (whole >= QUOTED_NUMBER_MIN) out.add(String(Math.abs(value))).add(String(whole));
+  } else if (typeof value === 'object' && value !== null) {
+    for (const inner of Object.values(value)) quotable(inner, out);
+  }
+  return out;
+}
+
 /** V1: a checkpoint failing checkpointProblem is rejected, never ok or conflict, quoting none of it; the history unchanged. */
 async function malformedRejected(run: CheckRun): Promise<undefined> {
   const store = await run.open();
   const r = seeded(run.suite.seed);
-  const b = new Builder(r, A);
-  const first = b.make(null);
+  // Values a fixed text can't hold by chance: key IDs of their own, and every number but v from 100,000.
+  const keyId = (prefix: string): string => `${prefix}-${Buffer.from(r.bytes(6)).toString('hex')}`;
+  const b = new Builder(r, A, Object.freeze({ alg: 'sha384', contentKeyId: keyId('c'), principalKeyId: keyId('p') }));
+  const first = b.make(null, { seq: 10 * QUOTED_NUMBER_MIN + r.int(90 * QUOTED_NUMBER_MIN), evidenceSeq: QUOTED_NUMBER_MIN + r.int(9 * QUOTED_NUMBER_MIN) });
   const next = b.make(first);
   await run.mustAppend(store, first, 'the first checkpoint');
   const sentinel = `sentinel-${randomBytes(6).toString('hex')}`;
   const cases = malformedCases(r, next, sentinel);
-  // What a refusal must not quote: the sentinel, and the start of each digest it carried.
-  const quoted = [sentinel, ...[next.head, next.evidenceHead, next.prev!].map((d) => d.slice(d.indexOf(':') + 1, d.indexOf(':') + 17))];
   for (const [i, [name, cp]] of cases.entries()) {
     const { answer, error } = await run.append(store, cp as Checkpoint);
     if (answer !== 'rejected' && answer !== 'late') throw new Stop(`case ${i + 1} of ${cases.length} (${name}) answered ${run.said(answer)}: ${MUST_REJECT_MALFORMED}`);
     const text = textOf(error);
-    if (quoted.some((q) => text.includes(q))) throw new Stop(`the rejection of case ${i + 1} of ${cases.length} (${name}) quotes the checkpoint`);
+    for (const q of quotable(cp)) {
+      if (text.includes(q)) throw new Stop(`the rejection of case ${i + 1} of ${cases.length} (${name}) quotes the checkpoint`);
+    }
   }
   await run.expectLatest(store, first, [['the first checkpoint', first]], (read) => `after the refusals, latest answered ${read}, not the checkpoint held before: the history changed`);
   return undefined;
