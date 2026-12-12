@@ -127,7 +127,7 @@ PASS  all 30 checks in 1.6 s
 
 ## Breaking it on purpose
 
-Each of these makes the run exit 1, at the check that guards the property. CI's `e2e-example` job runs every `MCPACK_E2E_FAULT` value and requires exit 1, and a test (`test/e2e-faults.test.ts`) keeps the job and this table in step with the driver's list.
+Each of these makes the run exit 1, at the check that guards the property. CI's `e2e-example` job runs every `MCPACK_E2E_FAULT` value and requires exit 1 and the fault's own `FAIL` line and its detail in the output (so a crash or a flake that also exits 1 does not pass), and a test (`test/e2e-faults.test.ts`) keeps the job and this table in step with the driver's list.
 
 | Break | How | Where it fails |
 |---|---|---|

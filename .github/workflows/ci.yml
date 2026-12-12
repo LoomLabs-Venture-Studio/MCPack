@@ -410,7 +410,8 @@ jobs:
   # on approval, then the evidence chain and the journal verified. Runs only
   # the pinned tsx from the lockfile; uses no secrets. Then each self-test
   # (MCPACK_E2E_FAULT, run.ts's FAULTS) breaks one property the run proves,
-  # and must make the run exit 1, not 0 and not 2 (an unknown fault).
+  # and must make the run exit 1, not 0 and not 2 (an unknown fault), and print
+  # that fault's own FAIL line and its detail: a crash or a flake exits 1 too.
   e2e-example:
     name: e2e-example (${{ matrix.os }}, Node 22.13.0)
     runs-on: ${{ matrix.os }}
@@ -438,77 +439,121 @@ jobs:
 
       - name: 'Self-test: MCPACK_E2E_FAULT=deliver-twice fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=deliver-twice npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=deliver-twice npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=deliver-twice: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  ledger    issue_refund inv_1002: delivered exactly once' "$log"
+          grep -qF 'was delivered 2 times, not once' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=deliver-at-shutdown fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=deliver-at-shutdown npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=deliver-at-shutdown npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=deliver-at-shutdown: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  ledger    read again after the gate stopped' "$log"
+          grep -qF '4 deliveries after the shutdown, 3 before it' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=drop-evidence fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=drop-evidence npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=drop-evidence npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=drop-evidence: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  auditor   readFileSinkRecords and verifyEvidenceChain' "$log"
+          grep -qF 'a record is missing or out of order' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=drop-first-evidence fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=drop-first-evidence npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=drop-first-evidence npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=drop-first-evidence: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  auditor   readFileSinkRecords and verifyEvidenceChain' "$log"
+          grep -qF 'first record is evidenceSeq 2, not 1' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=view-differs fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=view-differs npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=view-differs npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=view-differs: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  approver  getHold:' "$log"
+          grep -qF 'the held request is' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=drop-last-checkpoint fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=drop-last-checkpoint npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=drop-last-checkpoint npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=drop-last-checkpoint: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  auditor   checkpoints.jsonl: the last checkpoint anchors' "$log"
+          grep -qF 'the last checkpoint names evidenceSeq 1 (' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=evidence-after-delivery fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=evidence-after-delivery npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=evidence-after-delivery npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=evidence-after-delivery: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  auditor   evidence before acting' "$log"
+          grep -qF 'delivery 3 (issue_refund): when it arrived the journal held evidence through evidenceSeq' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=fresh-run-key fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=fresh-run-key npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=fresh-run-key npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=fresh-run-key: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  ledger    issue_refund inv_1002: delivered exactly once' "$log"
+          grep -qF 'carried a mcpack/idempotency-key that' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=torn-journal-tail fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=torn-journal-tail npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=torn-journal-tail npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=torn-journal-tail: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  auditor   mcpack journal verify --json --checkpoints' "$log"
+          grep -qF 'the journal ends in an incomplete batch' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=torn-checkpoint-line fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=torn-checkpoint-line npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=torn-checkpoint-line npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=torn-checkpoint-line: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  auditor   mcpack journal verify --json --checkpoints' "$log"
+          grep -qF 'checkpoints.jsonl ends in an incomplete line' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=stderr-error-line fails the run (exit 1)'
         run: |
+          log="$(mktemp)"
           code=0
-          MCPACK_E2E_FAULT=stderr-error-line npm run example:e2e || code=$?
+          MCPACK_E2E_FAULT=stderr-error-line npm run example:e2e > "$log" 2>&1 || code=$?
+          cat "$log"
           echo "MCPACK_E2E_FAULT=stderr-error-line: exit $code"
           test "$code" -eq 1
+          grep -qF 'FAIL  gate      exited with code 0; no MCPack: line' "$log"
+          grep -qF 'MCPack: at shutdown, the final drain failed' "$log"
