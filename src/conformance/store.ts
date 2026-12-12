@@ -165,6 +165,14 @@ class Builder {
 
 const changed = (cp: Checkpoint, over: Partial<Record<keyof Checkpoint, unknown>>): Checkpoint => Object.freeze({ ...cp, ...over }) as Checkpoint;
 
+/** `cp` with its keys, and its setting's, in reverse order: canonically (RFC 8785) the same checkpoint, not by JSON.stringify. */
+const reordered = (cp: Checkpoint): Checkpoint =>
+  Object.freeze(
+    Object.fromEntries(
+      Object.entries({ ...cp, setting: Object.freeze(Object.fromEntries(Object.entries(cp.setting).reverse())) }).reverse(),
+    ),
+  ) as unknown as Checkpoint;
+
 // ── The run ──────────────────────────────────────────────────────────────────
 
 interface Suite {
@@ -486,10 +494,14 @@ function guarded(suite: Suite, id: string, body: (run: CheckRun) => Promise<Chec
 // ── Compare-and-append (C1–C6) ───────────────────────────────────────────────
 
 /**
- * CK-4's cases (test/checkpoints.test.ts), named, with two more: a successor
- * whose `seq` is lower (not only equal), and the first checkpoint sent again
- * after the second (only the latest is acknowledged again, not every
- * checkpoint the store holds). `first` and `second` are a chain's first two.
+ * CK-4's cases (test/checkpoints.test.ts), named, with four more: a
+ * successor whose `seq` is lower (not only equal); the second checkpoint
+ * again with its keys in another order (equal canonically, as rule 2 judges,
+ * not by JSON.stringify); the first checkpoint sent again after the second
+ * (only the latest is acknowledged again, not every checkpoint the store
+ * holds); and, last, a successor of the second whose `evidenceSeq` is equal
+ * to the second's (rule 2 takes it: no evidence record since, only state
+ * records). `first` and `second` are a chain's first two.
  */
 function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly (readonly [string, Checkpoint])[] {
   const other = b.digest();
@@ -505,7 +517,9 @@ function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly 
     ['the first checkpoint with another ts', changed(first, { ts: first.ts + 4 })],
     ['the second checkpoint', second],
     ['the second checkpoint again', second],
+    ['the second checkpoint again, its keys in another order', reordered(second)],
     ['the first checkpoint again, after the second', first],
+    ['a successor whose evidenceSeq is equal', changed(b.make(second), { evidenceSeq: second.evidenceSeq })],
   ];
 }
 
@@ -538,7 +552,8 @@ async function compareAndAppend(suite: Suite): Promise<CheckOutcome> {
       if (answer !== expected) throw new Stop(`${prefix}case ${i + 1} of ${cases.length} (${name}) answered ${run.said(answer)}, not ${expected}`);
       if (verdict === 'append') top = cp;
     }
-    await run.expectLatest(store, second, known, (read) => `${prefix}latest answered ${read}, not the second checkpoint`);
+    const last = [...known, ['the last checkpoint appended', top!]] as const;
+    await run.expectLatest(store, top!, last, (read) => `${prefix}latest answered ${read}, not the last checkpoint appended`);
   }
   return PASS;
 }
@@ -556,8 +571,17 @@ async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   const second = b.make(first);
   const cases = caseTable(b, first, second);
   const known = [['the first checkpoint', first], ['the second checkpoint', second]] as const;
+  // Through the last case that must conflict: the cases after it can't change what C2 judges (C1 judges them).
+  let through = 0;
+  let view: Checkpoint | null = null;
+  for (const [i, [, cp]] of cases.entries()) {
+    const verdict = appendVerdict(view, cp);
+    if (verdict === 'conflict') through = i;
+    if (verdict === 'append') view = cp;
+  }
   let top: Checkpoint | null = null;
   for (const [i, [name, cp]] of cases.entries()) {
+    if (i > through) break;
     const verdict = appendVerdict(top, cp);
     if (verdict === 'append') {
       await run.mustAppend(store, cp, name);
@@ -712,7 +736,7 @@ async function isolation(run: CheckRun): Promise<undefined> {
   return undefined;
 }
 
-/** R4: wrong credentials make both calls reject, never null (remote stores). */
+/** R4: wrong credentials make both calls reject, never null, and the refused append leaves the history unchanged (remote stores). */
 async function wrongCredentials(run: CheckRun): Promise<CheckOutcome | undefined> {
   const store = await run.open();
   if (store.location === 'local') return { status: 'skip', message: LOCAL_NO_CREDENTIALS };
@@ -720,12 +744,20 @@ async function wrongCredentials(run: CheckRun): Promise<CheckOutcome | undefined
   if (opener === null) return { status: 'skip', message: DECLARED_NO_CREDENTIALS };
   if (opener === undefined) return { status: 'not_checked', reason: NO_CREDENTIALS };
   const wrong = await run.openWith(opener, A, 'options.wrongCredentials', 'options.wrongCredentials returned something that is not a CheckpointStore');
+  const first = new Builder(seeded(run.suite.seed), A).make(null);
+  const known = [['the checkpoint sent with wrong credentials', first]] as const;
+  // What the store holds, read with the right credentials, before and after the refused append.
+  const before = await run.latest(store);
   const latest = await run.latest(wrong);
   if (latest.kind === 'null') throw new Stop('with wrong credentials, latest answered null: it must reject, never answer null');
   const read = run.unrefusedLatest(latest);
   if (read !== undefined) throw new Stop(`with wrong credentials, latest answered ${read}: it must reject with an Error`);
-  const what = run.unrefused(await run.append(wrong, new Builder(seeded(run.suite.seed), A).make(null)));
+  const what = run.unrefused(await run.append(wrong, first));
   if (what !== undefined) throw new Stop(`with wrong credentials, append answered ${what}: it must reject with an Error`);
+  const after = await run.latest(store);
+  if (!sameLatest(before, after)) {
+    throw new Stop(`after an append with wrong credentials was refused, latest answered ${run.read(after, known)}, not ${run.read(before, known)}: the history changed`);
+  }
   return undefined;
 }
 

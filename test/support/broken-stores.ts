@@ -17,7 +17,7 @@ import { join, sep } from 'node:path';
 import { canonicalise } from '../../src/canonical.js';
 import type { StoreOpener, StorePlace } from '../../src/conformance/index.js';
 import { appendVerdict, checkpointDigest, checkpointProblem } from '../../src/evidence/checkpoint.js';
-import type { Checkpoint } from '../../src/evidence/sink.js';
+import type { Checkpoint, CheckpointStore } from '../../src/evidence/sink.js';
 import { CHECKPOINTS_FILE, createFileEvidenceSink } from '../../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../../src/evidence/file-sink.js';
 import { memoryCheckpointStores } from './memory-checkpoint-store.js';
@@ -201,6 +201,111 @@ export const tornVisibleStores = (): StoreHarness => memoryCheckpointStores({ lo
 
 /** Checks a checkpoint's shape only once it holds one: on an empty store, a malformed first checkpoint is ok (V1). */
 export const malformedFirstStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'acceptFirst' });
+
+/** Takes a successor only when its `evidenceSeq` is greater, though rule 2 allows an equal one (a checkpoint after state records only): C1. */
+export const evidenceSeqStrictStores = (): StoreHarness =>
+  memoryCheckpointStores({
+    verdict: (top, cp) => (top !== null && appendVerdict(top, cp) === 'append' && cp.evidenceSeq === top.evidenceSeq ? 'conflict' : appendVerdict(top, cp)),
+  });
+
+type Verdict = (top: Checkpoint | null, cp: Checkpoint) => 'append' | 'equal' | 'conflict';
+
+/**
+ * A remote store that keeps each checkpoint as the object it was given (its keys in the order they came) and returns
+ * it as it is, judging an append by `verdict`. A call with an aborted signal, wrong credentials or a down storage
+ * rejects; so does a malformed checkpoint or another deployment's. Each call completes in one turn of the event loop,
+ * so concurrent appends are judged one at a time. With core's `appendVerdict` it is a correct store.
+ */
+export function objectStores(verdict: Verdict = appendVerdict): StoreHarness {
+  const chains = new Map<string, Checkpoint[]>();
+  const down = new Set<string>();
+  const counts = { opened: 0, calls: 0 };
+  const make = (place: StorePlace, credentials: boolean) => {
+    counts.opened += 1;
+    const key = `${place.storage}\u0000${place.deployment}`;
+    const chain = (): Checkpoint[] => {
+      let held = chains.get(key);
+      if (held === undefined) chains.set(key, (held = []));
+      return held;
+    };
+    const begin = (signal: AbortSignal): void => {
+      counts.calls += 1;
+      signal.throwIfAborted();
+      if (!credentials) throw new Error('MCPack test store: the credentials were refused.');
+      if (down.has(place.storage)) throw new Error('MCPack test store: the storage is down.');
+    };
+    return Object.freeze({
+      location: 'remote' as const,
+      latest: async (signal: AbortSignal): Promise<Checkpoint | null> => {
+        begin(signal);
+        const held = chain();
+        return held[held.length - 1] ?? null;
+      },
+      append: async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
+        begin(signal);
+        if (checkpointProblem(cp) !== null) throw new Error('MCPack test store: refused a checkpoint that is not valid.');
+        if (cp.deployment !== place.deployment) throw new Error("MCPack test store: this store serves another deployment's chain.");
+        const held = chain();
+        const answer = verdict(held[held.length - 1] ?? null, cp);
+        if (answer === 'conflict') return { ok: false, reason: 'conflict' };
+        if (answer === 'append') held.push(cp);
+        return { ok: true };
+      },
+    });
+  };
+  return {
+    open: (place) => make(place, true),
+    wrongCredentials: (place) => make(place, false),
+    fault: (place) => ({
+      down: () => void down.add(place.storage),
+      up: () => void down.delete(place.storage),
+      tearNextAppend: () => undefined,
+    }),
+    storages: new Map(),
+    counts,
+  };
+}
+
+/**
+ * Acknowledges again a checkpoint equal to the latest only by JSON.stringify, its keys in the same order, not
+ * canonically (RFC 8785); otherwise the chain rule. The same checkpoint with its keys in another order conflicts: C1.
+ */
+export const jsonEqualityStores = (): StoreHarness =>
+  objectStores((top, cp) => {
+    if (top !== null && JSON.stringify(top) === JSON.stringify(cp)) return 'equal';
+    if (top === null) return cp.prev === null ? 'append' : 'conflict';
+    return cp.prev === checkpointDigest(top) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq ? 'append' : 'conflict';
+  });
+
+/**
+ * The second review's store (round 2): it acknowledges again a checkpoint equal to the latest by JSON.stringify, not
+ * canonically, and takes a successor only when its `evidenceSeq` is greater.
+ */
+export const reviewRound2Stores = (): StoreHarness =>
+  objectStores((top, cp) => {
+    if (top !== null && JSON.stringify(top) === JSON.stringify(cp)) return 'equal';
+    if (top !== null && cp.evidenceSeq === top.evidenceSeq) return 'conflict';
+    return appendVerdict(top, cp);
+  });
+
+/** With wrong credentials, `append` writes the checkpoint, then rejects: the refusal leaves the history changed (R4). */
+export const wrongCredentialsWritingStores = (): StoreHarness => {
+  const inner = memoryCheckpointStores();
+  return {
+    ...inner,
+    wrongCredentials: (place) => {
+      const refused = inner.wrongCredentials(place) as CheckpointStore;
+      return Object.freeze({
+        location: refused.location,
+        latest: (signal: AbortSignal) => refused.latest(signal),
+        append: async (cp: Checkpoint, signal: AbortSignal) => {
+          await (inner.open(place) as CheckpointStore).append(cp, signal);
+          throw new Error('MCPack test store: the credentials were refused.');
+        },
+      });
+    },
+  };
+};
 
 /** A store changed by `variant` (for the tests' own cases). */
 export const variantStores = (variant: StoreVariant): StoreHarness => memoryCheckpointStores(variant);

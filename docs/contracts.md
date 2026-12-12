@@ -1727,7 +1727,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 | ID | Property | Asserts |
 |---|---|---|
-| C1 | compare_and_append | The case table of §9.5 rule 2, run once with a `sha384` setting, once with a `sha512` one, and once on a chain that switches from `sha384` to `sha512` (the latest's digest uses the latest's own method) |
+| C1 | compare_and_append | The case table of §9.5 rule 2 (among its cases a successor whose `evidenceSeq` equals the latest's, which is appended, and the latest again with its keys in another order, which is acknowledged again: equal means canonically equal), run once with a `sha384` setting, once with a `sha512` one, and once on a chain that switches from `sha384` to `sha512` (the latest's digest uses the latest's own method) |
 | C2 | compare_and_append | `latest` is unchanged after every conflict |
 | C3 | compare_and_append | A fork (one that extends an older checkpoint) conflicts |
 | C4 | compare_and_append | A lower `ts` that extends the latest is accepted, and `latest` returns it canonically as appended |
@@ -1736,7 +1736,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | R1 | read_back | `latest` is canonically equal to the last appended and passes `checkpointProblem` |
 | R2 | read_back | A fresh instance returns the same |
 | R3 | isolation | `'remote'`: deployments A and B on one storage each see only their own chain. `'local'`: an append for B on A's storage rejects with an `Error` within the deadline, and `latest` stays A's |
-| R4 | read_back | Wrong credentials make both calls reject with an `Error` within the deadline, never null. Applies to remote stores, unless `wrongCredentials` is null |
+| R4 | read_back | Wrong credentials make both calls reject with an `Error` within the deadline, never null, and the refused append leaves the history unchanged (`latest` read with the right credentials before and after). Applies to remote stores, unless `wrongCredentials` is null |
 | X1 | fail_closed | After `fault.down()`, `latest` rejects, never null |
 | X2 | fail_closed | After `fault.down()`, `append` rejects, never `ok`. After `up()`, the history is unchanged |
 | X3 | fail_closed | An already-aborted signal makes both calls reject with an `Error` within the deadline, with the history unchanged |
