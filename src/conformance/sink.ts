@@ -385,6 +385,18 @@ function canonical(value: unknown): string | undefined {
 /** The highest evidenceSeq among read-back values; 0 for none. */
 const highest = (items: readonly unknown[]): number => items.reduce<number>((top, item) => Math.max(top, seqOf(item) ?? 0), 0);
 
+/** The highest n with evidenceSeq 1..n all among read-back values (what an acknowledgement of n claims); 0 for none. */
+function through(items: readonly unknown[]): number {
+  const held = new Set<number>();
+  for (const item of items) {
+    const seq = seqOf(item);
+    if (seq !== undefined) held.add(seq);
+  }
+  let n = 0;
+  while (held.has(n + 1)) n += 1;
+  return n;
+}
+
 /** `<what> answered <n>, not <expected>`, or undefined when it answered `expected`. */
 function answered(written: Written, expected: number, what: string): string | undefined {
   if (written.threw) return `${what} rejected`;
@@ -450,6 +462,16 @@ function chained(items: readonly unknown[]): string | undefined {
   return verified.ok ? undefined : `readBack fails verifyEvidenceChain at index ${verified.index} (${verified.problem})`;
 }
 
+/**
+ * `written` (evidenceSeq 1..n) read back exactly as the sink was given it
+ * (docs/contracts.md §9.4 rule 4), after replays and overlaps too: each record
+ * once and unchanged, in evidenceSeq order, and passing verifyEvidenceChain.
+ * The first of those that fails is reported.
+ */
+function exactly(items: readonly unknown[], written: readonly EvidenceRecord[]): string | undefined {
+  return heldOnce(items, written, true) ?? inOrder(items, written.length) ?? chained(items);
+}
+
 // ── The checks (draft §3.4) ──────────────────────────────────────────────────
 
 /** I1: the same batch twice; both raw answers are its last evidenceSeq. */
@@ -490,7 +512,8 @@ const I4_TOGETHER: readonly (readonly [0 | 1, number, number, number, string])[]
  * I4: a new instance over the same storage answers as I1–I3; so do two
  * instances opened before either writes, with overlapping writes and replays
  * interleaved between them and neither closed in between. readBack holds each
- * evidenceSeq once.
+ * evidenceSeq once, exactly as written and in order, after the first two
+ * instances and again at the end.
  */
 async function newInstance(run: CheckRun, records: readonly EvidenceRecord[]): Promise<CheckOutcome> {
   const a = await run.open();
@@ -503,6 +526,8 @@ async function newInstance(run: CheckRun, records: readonly EvidenceRecord[]): P
   const overlap = await run.write(b, span(records, 5, 12));
   const stale = await run.write(b, span(records, 3, 6));
   await run.close(b);
+  // Read back here too: a later replay of everything in order can put records a stale batch moved back in place.
+  const middle = await run.readBack();
   const together: EvidenceSink[] = [];
   for (let i = 0; i < 2; i += 1) {
     const sink = await run.open();
@@ -519,15 +544,22 @@ async function newInstance(run: CheckRun, records: readonly EvidenceRecord[]): P
     answered(overlap, 12, 'the overlapping batch'),
     answered(stale, 12, 'the stale batch'),
     ...answers,
-    typeof back === 'string' ? back : heldOnce(back, span(records, 1, 24)),
+    // The first read-back that fails is reported.
+    (typeof middle === 'string' ? middle : exactly(middle, span(records, 1, 12))) ?? (typeof back === 'string' ? back : exactly(back, span(records, 1, 24))),
   );
 }
 
-/** I5: no raw answer above the highest record readBack shows (read after each write, the instance still open). */
+/**
+ * I5: every raw answer is a whole number, and none is above what readBack
+ * shows held, read after each write with the instance still open: the highest
+ * evidenceSeq held with every one before it, since an acknowledgement of n
+ * says 1..n are held (docs/contracts.md §9.4 rules 1 and 2).
+ */
 async function neverAhead(run: CheckRun, records: readonly EvidenceRecord[]): Promise<CheckOutcome> {
   const sink = await run.open();
   if (typeof sink === 'string') return failed(sink);
   const rejected = new Tally();
+  const unnumbered = new Tally();
   const above = new Tally();
   let answers = 0;
   for (const [i, [from, to]] of I5_WRITES.entries()) {
@@ -539,12 +571,17 @@ async function neverAhead(run: CheckRun, records: readonly EvidenceRecord[]): Pr
     const back = await run.readBack();
     if (typeof back === 'string') return failed(back);
     answers += 1;
-    const shown = highest(back);
-    if (written.answer !== undefined && written.answer > shown) above.add(i + 1, `answered ${written.answer}, readBack showed ${shown}`);
+    const shown = through(back);
+    // After a rejected write, the next batches skip records it held back, so what is held may have a gap the suite made.
+    if (written.answer === undefined) unnumbered.add(i + 1);
+    else if (rejected.count === 0 && written.answer > shown) above.add(i + 1, `answered ${written.answer}, readBack held 1..${shown}`);
   }
   return verdict(
     rejected.count === 0 ? undefined : `${rejected.count} of ${I5_WRITES.length} writes rejected; first: write ${rejected.first}`,
-    above.count === 0 ? undefined : `${above.count} of ${answers} answers were above the highest evidenceSeq readBack showed; first: write ${above.first} ${above.note}`,
+    unnumbered.count === 0 ? undefined : `${unnumbered.count} of ${answers} answers had no whole-number ackedThroughSeq; first: write ${unnumbered.first}`,
+    above.count === 0
+      ? undefined
+      : `${above.count} of ${answers} answers were above the highest evidenceSeq readBack held with every one before it; first: write ${above.first} ${above.note}`,
   );
 }
 
@@ -576,7 +613,7 @@ async function unchanged(run: CheckRun, records: readonly EvidenceRecord[]): Pro
   return verdict(heldOnce(back, records, true) ?? chained(bySeq));
 }
 
-/** S1: under an already-aborted signal, write rejects or acknowledges nothing new. */
+/** S1: under an already-aborted signal, write rejects, or answers a whole number no higher than what was held before. */
 async function abortedRefuses(run: CheckRun, records: readonly EvidenceRecord[]): Promise<CheckOutcome> {
   const sink = await run.open();
   if (typeof sink === 'string') return failed(sink);
@@ -588,13 +625,17 @@ async function abortedRefuses(run: CheckRun, records: readonly EvidenceRecord[])
   const aborted = new AbortController();
   aborted.abort(new Error('MCPack: the conformance suite aborted this write before it started (S1).'));
   const written = await run.write(sink, span(records, 1, 8), aborted.signal);
-  if (!written.threw && written.answer !== undefined && written.answer > before) {
+  if (written.threw) return { status: 'pass' };
+  if (written.answer === undefined) {
+    return failed('a write under an already-aborted signal resolved without a whole-number ackedThroughSeq: it must reject, or answer no more than the storage held');
+  }
+  if (written.answer > before) {
     return failed(`a write under an already-aborted signal acknowledged evidenceSeq ${written.answer}; the storage held at most ${before} before it`);
   }
   return { status: 'pass' };
 }
 
-/** S2: a write aborted on the next macrotask, then replayed: each record once, nothing torn. */
+/** S2: a write aborted on the next macrotask, then replayed: each record once, nothing torn, in order. */
 async function abortedPartway(run: CheckRun, records: readonly EvidenceRecord[]): Promise<CheckOutcome> {
   const sink = await run.open();
   if (typeof sink === 'string') return failed(sink);
@@ -606,7 +647,7 @@ async function abortedPartway(run: CheckRun, records: readonly EvidenceRecord[])
   if (replay.threw) return failed('the replay rejected');
   await run.close(sink);
   const back = await run.readBack();
-  return verdict(typeof back === 'string' ? back : heldOnce(back, records, true));
+  return verdict(typeof back === 'string' ? back : exactly(back, records));
 }
 
 /** S3: while the storage is down, write rejects; after up() and a replay, readBack is exactly 1..n. */
@@ -628,7 +669,7 @@ async function downRefuses(run: CheckRun, records: readonly EvidenceRecord[]): P
   if (replay.threw) return verdict(acknowledged, 'the replay after up() rejected');
   await run.close(sink);
   const back = await run.readBack();
-  return verdict(acknowledged, typeof back === 'string' ? back : heldOnce(back, span(records, 1, 8)));
+  return verdict(acknowledged, typeof back === 'string' ? back : exactly(back, span(records, 1, 8)));
 }
 
 /** A sink's write as a promise: a synchronous throw becomes a rejection. */
@@ -743,7 +784,7 @@ async function drains(run: CheckRun): Promise<CheckOutcome> {
   if (shape.count > 0) problems.push(`${shape.count} of ${writes} batches were over 1 MiB or not contiguous; first: write ${shape.first}`);
   await run.close(sink);
   const back = await run.readBack();
-  problems.push(typeof back === 'string' ? back : heldOnce(back, sample.records));
+  problems.push(typeof back === 'string' ? back : exactly(back, sample.records));
   return verdict(...problems);
 }
 

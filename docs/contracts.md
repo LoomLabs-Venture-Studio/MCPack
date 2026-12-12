@@ -1711,15 +1711,15 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | I1 | idempotent_ack | The same batch sent twice: both raw answers are its last `evidenceSeq` |
 | I2 | idempotent_ack | A batch overlapping what is held: the raw answer is its last record |
 | I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
-| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between. `readBack` holds each `evidenceSeq` once |
-| I5 | idempotent_ack | No raw answer is above the highest record `readBack` shows |
+| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between. After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
+| I5 | idempotent_ack | Every raw answer is a whole number, and none is above the highest record `readBack` shows with every record before it (an answer of n says 1..n are held) |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
 | O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, and pass `verifyEvidenceChain` |
-| S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
-| S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn |
-| S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n |
-| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head |
+| S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is a whole number no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
+| S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn, in order, passing `verifyEvidenceChain` |
+| S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n: each record once, unchanged, in order, passing `verifyEvidenceChain` |
+| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head, as for S3 |
 | B2 | buffer_draining | Required bound: each 1 MiB batch is acknowledged within `sinkTimeoutMs`. A slower sink never drains, and D9 would refuse gated calls. Advisory figures: records per second, and seconds to drain the 256 MiB default buffer |
 
 **Checkpoint store** (sample checkpoints are built with core's digest; V2 and R3 first append deployment A's first checkpoint, so a local store has learned A):
