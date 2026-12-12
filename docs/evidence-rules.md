@@ -131,7 +131,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.facts_unshowable` | `denied` | The call would be held, but its target can't be read, or its facts are over 1 KiB, so an approver couldn't see them. |
 | `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Its usage is released; there is no dead letter. |
 | `hold.handler_timeout` | `uncertain` | A run on approval didn't answer within its handler timeout. It becomes a dead letter. With `hold.uncertain`. |
-| `hold.lost_reply` | `uncertain` | A run on approval failed without an answer. It becomes a dead letter. With `hold.uncertain`. Through the gate, a handler that throws gives a tool error instead (`hold.tool_error`). |
+| `hold.lost_reply` | `uncertain` | A run on approval failed without an answer. It becomes a dead letter. With `hold.uncertain`. Through the gate, a handler that throws gives a tool error instead (`hold.tool_error`), unless what it throws is the gate's own abort reason: that is no answer. |
 | `hold.no_approver` | `denied` | The call would be held, but neither the engine nor the tool's rule names an approver role. |
 | `hold.over_limits` | `completed`, `dead_letter` (deny) | A run on approval was refused: the plan's limits are spent, or a rolling cap has no room. With the rule that decided it. |
 | `hold.pending_hold_limit` | `denied` | The call would be held, but the person's pending holds are at their limit (32 by default). |
@@ -266,10 +266,10 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 | Rule ID | Records | Meaning |
 |---|---|---|
 | `quota.completed` | `completed` | A direct call's tool answered within its handler timeout. Its usage stays charged; for an error result too, unless the tool has no side effects. |
-| `quota.completed_late` | `completed` | A direct call's tool answered after its handler timeout, after the `uncertain` record. The operation is completed, and its usage stays charged. |
+| `quota.completed_late` | `completed` | A direct call's tool answered after its handler timeout, after the `uncertain` record. The operation is completed, and its usage stays charged. MCPack's own abort is never such an answer: wrap and proxy mode's cancellation of the request, or a build-mode handler throwing the gate's abort reason. |
 | `quota.contention` | `denied` | The reservation lost to other writes 64 times in a row. Nothing was reserved. |
 | `quota.failed` | `completed` (deny) | A direct call of a tool without side effects returned an error. Its usage is released. |
-| `quota.failed_error` | `completed` (deny) | A direct call of a tool without side effects failed without an answer. Its usage is released. |
+| `quota.failed_error` | `completed` (deny) | A direct call of a tool without side effects failed without an answer, for example because its caller cancelled it before the tool answered. Its usage is released. |
 | `quota.failed_timeout` | `completed` (deny) | A direct call of a tool without side effects didn't answer within its handler timeout. Its usage is released. |
 | `quota.operation_exists` | `denied` | A retry: an operation is already stored under this operation ID. |
 | `quota.operation_in_flight` | `denied` | A retry: the operation under this ID is still running. |
@@ -284,7 +284,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 | `quota.reserved` | `authorized` | The call's usage was reserved in the same batch as this record, which is on the disk before the tool runs. Every allowed direct call of a tool with a rulebook entry carries it. |
 | `quota.rolling_cap` | `denied`; `completed`, `dead_letter` (deny) | A rolling cap of the caller's role has no room for the call's measure. On a run on approval: with `hold.over_limits`. |
 | `quota.store_refused` | `denied` | The store refused the reservation, or the `authorized` record of a tool without a rulebook entry. |
-| `quota.uncertain_error` | `uncertain` | A direct call of a tool with side effects failed without an answer, so it may have run. Its usage stays reserved. |
+| `quota.uncertain_error` | `uncertain` | A direct call of a tool with side effects failed without an answer, so it may have run. Its usage stays reserved. For example, its caller cancelled it and the tool gave no answer of its own (wrap and proxy mode, or a build-mode handler that threw the gate's abort reason). |
 | `quota.uncertain_timeout` | `uncertain` | A direct call of a tool with side effects didn't answer within its handler timeout, so it may have run. Its usage stays reserved, and the caller is told the outcome is unknown. |
 
 ### `call_tool.*`, `caller.*`, `clock.*` and `settlement.*`
