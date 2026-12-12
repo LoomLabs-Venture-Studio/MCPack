@@ -250,6 +250,13 @@ Phase 20 (adapter conformance and the end-to-end example):
   - **For contributors:** `tsx` is a dev dependency pinned exactly (4.23.15). `npm run example:e2e` and the other npm scripts that run TypeScript (`harness`, `benchmark`, `perf-bench`, `latency`, `latency:wrap`) run that copy, and CI runs it as `npx --no-install tsx`, so it never fetches another. The examples import the package by its own name, `@llvs/mcpack`, which resolves to the built `dist/`; Vitest and `npm run typecheck:test` map the name to `src/`. `test/examples-guard.test.ts` refuses any other import in `examples/` than `node:*`, `@modelcontextprotocol/*`, `@llvs/mcpack`, `@llvs/mcpack/conformance` and relative paths that stay inside `examples/`.
   - **The walkthrough,** [`docs/walkthrough.md`](./docs/walkthrough.md) ("Walkthrough" on the docs site): each step's output and what it shows, the three ways to make the run fail on purpose, the files, the helpers to adapt it with, and why HTTP isn't shown.
   - **`--upstream stripe`** is the Stripe check's entry. It takes only a test-mode key: unless `STRIPE_SECRET_KEY` starts with `sk_test_` or `rk_test_` (followed by letters and digits), it exits 2 before anything starts, and it never prints the key. Its scenario isn't in this release, so with a test-mode key it exits 2 too, starting nothing: Stripe's MCP server now takes refunds through its general `stripe_api_write` tool, whose amount a rulebook measure can't read. The walkthrough says more.
+- **Rule IDs and fact names are catalogued, and four rule IDs are renamed (Phase 20).** [`docs/evidence-rules.md`](./docs/evidence-rules.md) ("Evidence vocabulary") lists every rule ID and fact name MCPack writes, with the records that carry it and its meaning. In 2.x they are added, never renamed or removed; ignore one you don't know. A test keeps the page complete, and the 2.0.0 release freezes the list. Before that, four IDs are renamed:
+  - `plan.unknown_or_other_principal` is `plan.handle_not_string`: a call's `plan_handle` that isn't a string;
+  - `role.unknown_tool` is `tool.unknown`: a tool that isn't in the startup list (no role is checked);
+  - `caller.check_failed` is `caller.check_unavailable`, as the approver API's reason `caller_check_unavailable`;
+  - `dead_letter.expired` is `dead_letter.retention_ended`: the sweep ended a dead letter's retention, and the hold can still be settled.
+  - A run on approval refused because its request can't be read now names `hold.request_unreadable` once in `rulesFired`, not twice.
+  - **Who must change:** readers, queries and alerts that match the old IDs.
 
 **Known limits**
 

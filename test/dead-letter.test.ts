@@ -891,7 +891,7 @@ describe('re-dispatching a dead letter', () => {
     expect(f.calls.length + g.calls.length).toBe(runs);
     // Each refusal is recorded with its reason.
     const refusals = (await f.evidence('dead_letter')).filter((e) => e.outcome === 'deny').map((e) => e.rulesFired[0]);
-    expect(refusals).toEqual(expect.arrayContaining(['hold.request_unreadable', 'hold.caller_inactive', 'caller.check_failed', 'hold.tool_not_available', 'hold.over_limits', 'hold.rules_changed', 'hold.policy_changed', 'hold.plan_expired']));
+    expect(refusals).toEqual(expect.arrayContaining(['hold.request_unreadable', 'hold.caller_inactive', 'caller.check_unavailable', 'hold.tool_not_available', 'hold.over_limits', 'hold.rules_changed', 'hold.policy_changed', 'hold.plan_expired']));
   });
 
   it('RD-6: budget across attempts: with room for one more call the re-dispatch is over_limits; with two, after any sequence of re-dispatches and settlements the charges equal the executions not settled as not done and never exceed the budget', async () => {
@@ -1139,7 +1139,7 @@ describe('retention and the sweep', () => {
     expect(await f.memory.get(requestKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
     expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
     const expired = (await f.fresh('dead_letter'))[0]!;
-    expect(expired).toMatchObject({ rulesFired: ['dead_letter.expired'], holdId, outcome: 'deny' });
+    expect(expired).toMatchObject({ rulesFired: ['dead_letter.retention_ended'], holdId, outcome: 'deny' });
     // Byte scan: no salt and no idempotency key anywhere in the store.
     const everything = JSON.stringify((await f.scan('')).map(([k, v]) => [k, v]));
     for (const secret of [view.requestSalt!, view.requesterSalt!, view.idempotencyKey!]) expect(everything).not.toContain(secret);

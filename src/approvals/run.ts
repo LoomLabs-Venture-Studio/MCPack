@@ -193,6 +193,18 @@ export type RunVerdict =
     }
   | { readonly kind: 'started'; readonly executionId: string };
 
+/**
+ * The rules a final refusal's record fires: the refusal (`hold.<refusal>`),
+ * then the rule that decided it, once when they are the same ID
+ * (`hold.request_unreadable`).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function finalRules(verdict: { readonly refusal: HoldRefusal; readonly rule: string }): readonly string[] {
+  const refusal = `hold.${verdict.refusal}`;
+  return verdict.rule === refusal ? [refusal] : [refusal, verdict.rule];
+}
+
 /** @since v2.0 (Phase 18) */
 export interface Runner {
   attempt(input: RunAttempt): Promise<RunVerdict>;
@@ -546,7 +558,7 @@ export function createRunner(opts: RunnerOptions): Runner {
 
       // Check 3: the caller-status hook, outside the turn and any write.
       const status = await input.status.ask(stored.principal, { tool: record.tool, role: stored.role ?? undefined });
-      if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_failed' };
+      if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_unavailable' };
       if (status === 'inactive') return { kind: 'final', refusal: 'caller_inactive', rule: 'caller.inactive' };
 
       // Check 4's policy, and check 5's visibility under the current role mapping.

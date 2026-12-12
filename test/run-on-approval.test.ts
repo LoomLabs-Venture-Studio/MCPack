@@ -638,7 +638,7 @@ describe('run on approval: the checks', () => {
     expect(plain(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId })))).toBe(GENERIC_REFUSAL_TEXT);
   });
 
-  it('H-9: the hook throws → caller_check_unavailable, no grant, the hold stays pending, evidence has caller.check_failed, nothing runs; once it recovers, a new approval decides normally', async () => {
+  it('H-9: the hook throws → caller_check_unavailable, no grant, the hold stays pending, evidence has caller.check_unavailable, nothing runs; once it recovers, a new approval decides normally', async () => {
     let broken = true;
     const f = fixture({
       callerStatus: async () => {
@@ -650,7 +650,7 @@ describe('run on approval: the checks', () => {
     expect(await f.decide(BOB, holdId)).toEqual({ ok: false, reason: 'caller_check_unavailable' });
     expect((await f.record(holdId)).status).toBe('pending');
     expect((await f.scan('hold-grant/')).length).toBe(0);
-    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_failed']);
+    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_unavailable']);
     expect(f.calls).toHaveLength(0);
     broken = false;
     expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });

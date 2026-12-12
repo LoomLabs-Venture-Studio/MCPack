@@ -534,7 +534,7 @@ describe('rule AR: who may decide', () => {
     expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: false, reason: 'caller_check_unavailable' });
     expect((await f.record(holdId)).status).toBe('pending');
     expect(await f.memory.get(grantKeyOf(holdKeyOf(f.content, holdId), 0))).toBeUndefined();
-    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_failed']);
+    expect((await f.evidence()).find((e) => e.phase === 'approval')!.rulesFired).toEqual(['caller.check_unavailable']);
     expect(f.calls).toHaveLength(0);
     hang = false;
     expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });

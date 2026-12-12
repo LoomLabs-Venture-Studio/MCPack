@@ -75,6 +75,7 @@ import { createDeadLetters } from './dead-letter.js';
 import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView, ProofVerifier } from './dead-letter.js';
 import { actorRules, approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
 import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold } from './rule-ar.js';
+import { finalRules } from './run.js';
 import type { Runner } from './run.js';
 import { actionDigestOf, signedAction } from './statement.js';
 import { readHoldView } from '../approver/hold-view.js';
@@ -471,7 +472,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
           ...toolRefOf(ring, record.tool),
           argHash: record.contentHash,
           outcome: 'deny',
-          rulesFired: [`hold.${verdict.refusal}`, verdict.rule],
+          rulesFired: finalRules(verdict),
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,

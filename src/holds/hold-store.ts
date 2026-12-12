@@ -18,7 +18,7 @@
  * until `deadLetterUntil` (the tool's `deadLetter.retentionDays`, default 7
  * days from when its latest execution became uncertain). Then the sweep
  * deletes the request and any error result kept for the operator, writes a
- * `dead_letter` evidence record (`dead_letter.expired`), and leaves the hold
+ * `dead_letter` evidence record (`dead_letter.retention_ended`), and leaves the hold
  * `uncertain` as a tombstone that can still be settled, until the later of 24
  * hours after that and its plan's expiry plus the margin. No event: the
  * hold's status doesn't change. The operation records of a hold's executions
@@ -1200,7 +1200,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           const ok = await commit(
             withRecords(
               { expect: { [key]: version }, put: { [key]: next, [requestKeyOf(key)]: null, [resultKeyOf(key)]: null } },
-              { evidence: [evidenceFor(holdId, record, 'dead_letter', `swp_${randomBytes(16).toString('base64url')}`, now, 'dead_letter.expired')] },
+              { evidence: [evidenceFor(holdId, record, 'dead_letter', `swp_${randomBytes(16).toString('base64url')}`, now, 'dead_letter.retention_ended')] },
             ),
           );
           if (ok) deadLetters += 1;

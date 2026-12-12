@@ -133,7 +133,7 @@ describe('usageEventOf: what each evidence record is', () => {
     expect(usageEventOf(caller({ phase: 'denied', outcome: 'deny', rulesFired: ['role.not_visible'] }))).toEqual({
       type: 'denial', tool: 'refund_payment', role: 'support-agent', ts: 1_765_270_000_123,
     });
-    expect(usageEventOf(caller({ phase: 'denied', outcome: 'deny', rulesFired: ['role.unknown_tool'], tool: HASHED, toolBytes: 22 } as never))).toEqual({
+    expect(usageEventOf(caller({ phase: 'denied', outcome: 'deny', rulesFired: ['tool.unknown'], tool: HASHED, toolBytes: 22 } as never))).toEqual({
       type: 'denial', tool: HASHED, role: 'support-agent', ts: 1_765_270_000_123,
     });
     // Every other refusal of a named tool is a denial too: plans, quotas, the clock, the journal.

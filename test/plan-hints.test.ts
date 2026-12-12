@@ -56,7 +56,7 @@ const PLANS: PlanLookup = {
       pln_live: 'ok', pln_expired: 'expired', pln_foreign: 'ok', pln_pending: 'pending', pln_notin: 'not_in_plan', pln_over: 'over_limits',
     };
     const state = known[handle];
-    if (state === undefined || owner !== principal.quotaKey) return { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
+    if (state === undefined || owner !== principal.quotaKey) return { ok: false, hint: 'invalid', rule: 'plan.unknown' };
     if (state !== 'ok') return { ok: false, hint: state, rule: `plan.${state}` };
     return { ok: true, plan: { id: 'p', tools: ['transfer'], limits: {}, used: {}, targets: {}, expiresAt: 99 } };
   },
