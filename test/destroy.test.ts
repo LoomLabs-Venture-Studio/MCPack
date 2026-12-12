@@ -854,6 +854,70 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(events).toEqual(['write settled, lock held', 'sink closed', 'destroy resolved, lock free']);
   }, 60_000);
 
+  // 20-RV-10 (review round 2, Gemini #2): with the bound spent before the drain is quiet, the sink's close either
+  // finishes within destroy()'s bound, a failure logged as that step's, or is never called once destroy() resolved.
+
+  it('a spent bound: the sink\'s close still finishes before destroy() resolves, and its failure is logged as the step\'s', async () => {
+    let closeStarted = false;
+    let closeFinished = false;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    let slow = false;
+    const sink: EvidenceSink = {
+      name: 'slow-close',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => {
+        closeStarted = true;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        closeFinished = true;
+        throw new Error('sink close failed');
+      },
+    };
+    const d = await deployment({ evidence: { sink } });
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    expect([closeStarted, closeFinished]).toEqual([true, true]);
+    expect(d.logs).toContain(shutdownStepFailedLine('closing the evidence sink', new Error('sink close failed')));
+  }, 60_000);
+
+  it('a spent bound and a write that outlasts the journal\'s bound: the sink is never closed after destroy() resolved, and the log says so', async () => {
+    let closed = 0;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const hung = new Promise<void>((resolve) => (release = resolve));
+    cleanups.push(() => release());
+    let slow = false;
+    const sink: EvidenceSink = {
+      name: 'hung-write',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await hung;
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => void (closed += 1),
+    };
+    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: 200 } });
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(closed).toBe(0);
+    expect(d.logs.some((line) => line.startsWith('MCPack: at shutdown, closing the evidence sink failed ('))).toBe(true);
+  }, 60_000);
+
   // 20-RV-4 (finding 2 (b)): §15.1 step 5, "its position is committed ... after each acknowledgement and before it
   // sends again or stops", for an acknowledgement just before the drain deadline.
 
