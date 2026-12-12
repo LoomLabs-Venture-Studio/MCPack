@@ -257,6 +257,7 @@ Phase 20 (adapter conformance and the end-to-end example):
   - `dead_letter.expired` is `dead_letter.retention_ended`: the sweep ended a dead letter's retention, and the hold can still be settled.
   - A run on approval refused because its request can't be read now names `hold.request_unreadable` once in `rulesFired`, not twice.
   - **Who must change:** readers, queries and alerts that match the old IDs.
+- **A key switch records the runs it closes (Phase 20).** At a content-key switch, a run on approval still going when its copy stopped becomes a dead letter as it does when the sweep finds a dead copy's run: its execution's `errorClass` is `switch`, an `uncertain` record with the rule `hold.switch` is written in the batch that changes the hold, one `hold.uncertain` event is raised, and the dead letter is kept for the tool's `deadLetter.retentionDays`. It used to be marked `uncertain` with no record, no event and no error class, and kept 7 days. The record follows the manifest's evidence profile. When the record can't be made (a key the hold needs isn't loaded), the run is still closed, as before.
 
 **Known limits**
 
