@@ -195,6 +195,11 @@ describe('docs/contracts.md holds src/contracts.ts word for word (ADR-004 v1, co
     expect(twice, 'declarations held by more than one contract block, or twice in one').toEqual([]);
   });
 
+  it('#13: a name declared twice in one block is collected twice, so the check above sees it', () => {
+    const block = '/** One. */\nexport interface Twice {\n  readonly a: 1;\n}\n/** Two. */\nexport interface Twice {\n  readonly b: 2;\n}';
+    expect([...declarations(block).values()].map((d) => d.name)).toEqual(['Twice', 'Twice']);
+  });
+
   it.each(SLICE)('%s is word for word the declaration in src/contracts.ts, JSDoc included', (name) => {
     const ours = sourceDeclarations.get(name);
     const doc = docDeclarations.get(name)?.[0];
