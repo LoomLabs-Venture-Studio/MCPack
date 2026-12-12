@@ -492,6 +492,36 @@ describe('IG-12 (stdio): the decision ID comes from onScanRefused, or is fresh w
     }
   });
 
+  it('20-RV-5 (#12): an answer whose write throws is reported, and the refusals after it still answer; nothing is left unhandled', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const { input, output, reader, errors } = await harness({ onScanRefused: () => Promise.resolve(GIVEN) });
+      const write = output.write.bind(output);
+      let failNext = true;
+      output.write = ((chunk: unknown, ...rest: unknown[]) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('write failed');
+        }
+        return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof output.write;
+      input.write(Buffer.concat([REFUSED, Buffer.from('\n')]));
+      await vi.waitFor(() => expect(errors.map((error) => error.message)).toEqual(['write failed']));
+      input.write(Buffer.concat([REFUSED, Buffer.from('\n')]));
+      await vi.waitFor(() => expect(reader.lines).toHaveLength(1));
+      expect(reader.lines[0]).toMatch(scanRefusal('duplicate_key', '1'));
+      expect(decisionIdOf(reader.lines[0]!)).toBe(GIVEN);
+      await settle();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   const FAILING: Array<[string, MCPackStdioTransportOptions['onScanRefused'], number]> = [
     ['is absent', undefined, 0],
     [
