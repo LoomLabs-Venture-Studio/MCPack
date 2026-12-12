@@ -25,7 +25,7 @@
  *   identifiers) and its statement digest; its stored request (the caller
  *   and the requester salt) is sealed under the request key (ADR-003 §5.3).
  * - Plans and plan holds name their principal and person only by keyed
- *   digests under the content key, never the raw `budgetKey` or `userKey`
+ *   digests under the content key, never the raw `quotaKey` or `userKey`
  *   (ADR-001 §4.4; L-14).
  * - Targets are canonicalised by the tool's target rule before they are
  *   stored or compared; a composite target arrives as `string[]` and is
@@ -105,7 +105,7 @@ const MAX_USED_TRACKED = 100_000;
 
 /**
  * A stored plan (ADR-004 `Plan`, per tool after G1). `principalKey` is the
- * keyed digest of the budget key ({@link principalDigest}); `userKey` that of
+ * keyed digest of the quota key ({@link principalDigest}); `userKey` that of
  * the person key ({@link personDigest}).
  *
  * @since v2.0 (Phase 18)
@@ -427,7 +427,7 @@ export function personDigest(ring: LoadedKeyRing, userKey: string): KeyedDigest 
 export const PRINCIPAL_DIGESTS_KEPT = 4096;
 
 /**
- * Principal digests by the principal key's check value and ID and the budget
+ * Principal digests by the principal key's check value and ID and the quota
  * key: the only keyed digests kept across calls (P1-3). One principal's
  * digest is the same on every call under one key, and each of its calls
  * needs it for the plan check and every evidence record. Bounded, least
@@ -436,7 +436,7 @@ export const PRINCIPAL_DIGESTS_KEPT = 4096;
 const principalDigests = new Map<string, KeyedDigest>();
 
 /**
- * The keyed digest of a principal's `budgetKey` that evidence records carry,
+ * The keyed digest of a principal's `quotaKey` that evidence records carry,
  * under the principal key (board Q6b; 19-FORMAT-DRAFT §4): pass the
  * principal ring. Plans and holds store the same digest, so a check compares
  * it under the same ring. Kept across calls in a bounded cache
@@ -444,15 +444,15 @@ const principalDigests = new Map<string, KeyedDigest>();
  *
  * @since v2.0 (Phase 18)
  */
-export function principalDigest(ring: LoadedKeyRing, principal: Principal): KeyedDigest {
+export function principalDigest(ring: LoadedKeyRing, principal: Pick<Principal, 'quotaKey'>): KeyedDigest {
   const { id, checkValue } = ring.active;
-  // The check value and ID name the key (the digest names its ID); the budget key comes last, so the entry is unambiguous.
-  const entry = `${checkValue}\n${id}\n${principal.budgetKey}`;
+  // The check value and ID name the key (the digest names its ID); the quota key comes last, so the entry is unambiguous.
+  const entry = `${checkValue}\n${id}\n${principal.quotaKey}`;
   let digest = principalDigests.get(entry);
   if (digest !== undefined) {
     principalDigests.delete(entry);
   } else {
-    digest = keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey));
+    digest = keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.quotaKey));
     if (principalDigests.size >= PRINCIPAL_DIGESTS_KEPT) principalDigests.delete(principalDigests.keys().next().value!);
   }
   principalDigests.set(entry, digest);
@@ -469,7 +469,7 @@ export function principalDigest(ring: LoadedKeyRing, principal: Principal): Keye
  */
 export function samePrincipal(ring: LoadedKeyRing, principal: Principal, stored: string): boolean {
   if (stored === principalDigest(ring, principal)) return true;
-  return ring.retired.length > 0 && verifyKeyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey), stored);
+  return ring.retired.length > 0 && verifyKeyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.quotaKey), stored);
 }
 
 /** What a declare decides before admission. */
@@ -847,7 +847,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         key: planKey,
         expiresAt: planned.expiresAt,
         held,
-        // Only a plan above its caps uses the above-cap budget, never an engine hold within them (R1-B-10).
+        // Only a plan above its caps counts toward the above-cap limit, never an engine hold within them (R1-B-10).
         aboveCap: planned.held,
         now,
       });

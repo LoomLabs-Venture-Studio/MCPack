@@ -48,7 +48,7 @@ function input(overrides: Record<string, unknown> = {}): Record<string, unknown>
     tenant: 'corp/acme',
     delegation: [{ subject: 'agent', issuer: 'https://agent.test.invalid' }],
     scopes: ['mcp', 'read'],
-    budgetKey: '["bk"]',
+    quotaKey: '["bk"]',
     userKey: '["uk"]',
     tokenExpiresAt: 1_800_000_000,
     claims: { dept: 'finance', level: 3, admin: false },
@@ -151,8 +151,8 @@ describe('ID-L-4 to ID-L-8: the other byte limits', () => {
     expectEdge({ tenant: bytesOf(289, EMOJI) }, { tenant: bytesOf(290, EMOJI) });
   });
 
-  it('ID-L-6: budgetKey and userKey of 2,048 bytes pass and 2,049 are refused, multibyte at the edge', () => {
-    expectEdge({ budgetKey: bytesOf(2048) }, { budgetKey: bytesOf(2049) });
+  it('ID-L-6: quotaKey and userKey of 2,048 bytes pass and 2,049 are refused, multibyte at the edge', () => {
+    expectEdge({ quotaKey: bytesOf(2048) }, { quotaKey: bytesOf(2049) });
     expectEdge({ userKey: bytesOf(2048, E_ACUTE) }, { userKey: bytesOf(2049, E_ACUTE) });
   });
 
@@ -218,7 +218,7 @@ describe('ID-L-10: malformed principals are refused as unusable, silently', () =
     ['an empty issuer', { issuer: '' }],
     ['an empty subject', { subject: '' }],
     ['a missing subject', { subject: undefined }],
-    ['an empty budgetKey', { budgetKey: '' }],
+    ['an empty quotaKey', { quotaKey: '' }],
     ['a missing userKey', { userKey: undefined }],
     ['a number clientId', { clientId: 7 }],
     ['a number tenant', { tenant: 7 }],
@@ -278,7 +278,7 @@ describe('ID-L-16: the lower edges: a required string of one byte passes and an 
   it.each([
     ['issuer', (v: string) => ({ issuer: v })],
     ['subject', (v: string) => ({ subject: v })],
-    ['budgetKey', (v: string) => ({ budgetKey: v })],
+    ['quotaKey', (v: string) => ({ quotaKey: v })],
     ['userKey', (v: string) => ({ userKey: v })],
     ['a hop subject', (v: string) => ({ delegation: [{ subject: v }] })],
     ['a hop issuer', (v: string) => ({ delegation: [{ subject: 'a', issuer: v }] })],
@@ -306,7 +306,7 @@ describe('ID-L-11: a lone surrogate in any string is refused; a valid pair passe
     ['subject', (v) => ({ subject: `alice${v}` })],
     ['clientId', (v) => ({ clientId: `app${v}` })],
     ['tenant', (v) => ({ tenant: `corp/${v}` })],
-    ['budgetKey', (v) => ({ budgetKey: `bk${v}` })],
+    ['quotaKey', (v) => ({ quotaKey: `bk${v}` })],
     ['userKey', (v) => ({ userKey: `uk${v}` })],
     ['a hop subject', (v) => ({ delegation: [{ subject: `agent${v}` }] })],
     ['a hop issuer', (v) => ({ delegation: [{ subject: 'agent', issuer: `i${v}` }] })],
@@ -336,7 +336,7 @@ describe('ID-L-12: the admitted principal is a deep-frozen copy of the own data 
       tenant: 'corp/acme',
       delegation: [{ subject: 'agent', issuer: 'https://agent.test.invalid' }],
       scopes: ['mcp', 'read'],
-      budgetKey: '["bk"]',
+      quotaKey: '["bk"]',
       userKey: '["uk"]',
       tokenExpiresAt: 1_800_000_000,
       claims: { dept: 'finance', level: 3, admin: false },
@@ -361,9 +361,9 @@ describe('ID-L-12: the admitted principal is a deep-frozen copy of the own data 
 
   it('a minimal principal keeps its optional fields absent', () => {
     const admitted = admitPrincipal(
-      Object.freeze({ kind: 'static', issuer: 'i', subject: 's', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u' }),
+      Object.freeze({ kind: 'static', issuer: 'i', subject: 's', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' }),
     )!;
-    expect(Object.keys(admitted).sort()).toEqual(['budgetKey', 'delegation', 'issuer', 'kind', 'scopes', 'subject', 'userKey']);
+    expect(Object.keys(admitted).sort()).toEqual(['delegation', 'issuer', 'kind', 'quotaKey', 'scopes', 'subject', 'userKey']);
   });
 
   it('a shallow-frozen input whose scopes array changes after admission leaves the admitted copy unchanged', () => {

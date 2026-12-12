@@ -1457,7 +1457,7 @@ describe('the approver endpoint: a principal over the identity limits gets 401 i
       tenant: 'a/t1',
       delegation: Object.freeze([]),
       scopes: scopes(n),
-      budgetKey: JSON.stringify([issuer.issuer, 'a/t1', BOB, '']),
+      quotaKey: JSON.stringify([issuer.issuer, 'a/t1', BOB, '']),
       userKey: JSON.stringify([issuer.issuer, BOB]),
     }) as Principal;
   const expectUnauthorized = (reply: { status: number; headers: IncomingHttpHeaders; body: unknown }): void => {

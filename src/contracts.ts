@@ -5,7 +5,7 @@
  * Types plus `as const` constants only; no runtime logic.
  * Any change here is an ADR-004 change, due at its one planned revision in Phase 20. The Phase 20 additions
  * (`RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS`) come from the signed contracts draft (§2.1 rule 8) and join
- * ADR-004 v1's block when it is written.
+ * ADR-004 v1's block when it is written, as does `Principal.quotaKey`, renamed from v0's field (§8.1).
  */
 
 // ── Identity (D6: MCPack verifies callers, never issues identity) ────────────
@@ -28,8 +28,8 @@ export interface Principal {
   readonly tenant?: string;
   readonly delegation: readonly DelegationHop[];
   readonly scopes: readonly string[];
-  /** Stable across token refresh: issuer, tenant, subject, clientId. Plans and plan budgets key on this. */
-  readonly budgetKey: string;
+  /** Stable across token refresh: issuer, tenant, subject, clientId. Plans and quotas key on this. */
+  readonly quotaKey: string;
   /**
    * The person key (board decision on red team RT-03): issuer + the stable person claim the deployment configures for that
    * issuer (for example Entra `oid`), or a PersonResolver's answer. Never a pairwise or per-app `sub` alone. Rule AR's
@@ -122,7 +122,7 @@ export const PERSISTED_LIMITS = {
   principalScopesBytes: 4096,    // UTF-8 bytes of JSON.stringify(scopes): the stored size, brackets, quotes, commas and escapes included
   issuerBytes: 2048,             // UTF-8 bytes of issuer (a configured URL)
   tenantBytes: 289,              // UTF-8 bytes of tenant: a 32-byte namespace, "/" and a 256-byte label (TENANT_BYTES, src/identity/static.ts)
-  principalKeyBytes: 2048,       // UTF-8 bytes of budgetKey, and of userKey
+  principalKeyBytes: 2048,       // UTF-8 bytes of quotaKey, and of userKey
   principalClaims: 64,           // keys in claims
   claimNameBytes: 256,           // UTF-8 bytes per claims key
 } as const;

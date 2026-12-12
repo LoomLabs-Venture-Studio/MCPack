@@ -118,7 +118,7 @@ function busyWaitUs(us: number): void {
 const principal = (subject: string): Principal =>
   Object.freeze({
     kind: 'static', issuer: 'ph2', subject, delegation: Object.freeze([]), scopes: Object.freeze([]),
-    budgetKey: `ph2/${subject}`, userKey: `ph2/${subject}`,
+    quotaKey: `ph2/${subject}`, userKey: `ph2/${subject}`,
   }) as Principal;
 
 /**
@@ -193,7 +193,7 @@ async function main(): Promise<number> {
   };
   const foreign = await declare(other);
   const compacted = await declare(me);
-  // Plans store the keyed digest of the owner's budget key (R1-B-6), so tell
+  // Plans store the keyed digest of the owner's quota key (R1-B-6), so tell
   // the two plans apart by that digest under the gate's own principal key
   // (board Q6b). Plan keys stay under the content key (planKeyOf below).
   const mine = principalDigest(principalRing, me);

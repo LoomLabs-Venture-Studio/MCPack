@@ -377,7 +377,7 @@ describe('createWrapBackend: nothing of the caller reaches the wrapped server', 
 
     expect(seen).toHaveLength(1);
     expect(deepContains(seen, canary)).toBeUndefined();
-    for (const key of ['authInfo', 'principal', 'budgetKey']) expect(deepContains(seen, key)).toBeUndefined();
+    for (const key of ['authInfo', 'principal', 'quotaKey']) expect(deepContains(seen, key)).toBeUndefined();
   });
 
   it('wrap token hygiene: an McpServer handler sees no auth info, no HTTP request and nothing of the caller', async () => {

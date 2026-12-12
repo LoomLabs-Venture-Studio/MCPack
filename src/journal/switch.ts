@@ -39,7 +39,7 @@
 import type { Principal } from '../contracts.js';
 import { open, sealAd } from '../crypto/seal.js';
 import type { SealedBlob } from '../crypto/seal.js';
-import { DEAD_LETTER_RETENTION_MS, requestKeyOf } from '../holds/hold-store.js';
+import { DEAD_LETTER_RETENTION_MS, requestKeyOf, storedPrincipalFields } from '../holds/hold-store.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { principalDigest } from '../plans/plan-store.js';
 import type { HashSetting, Versioned } from '../state/store.js';
@@ -281,16 +281,23 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
   return { from, to, closed, closingBatches, carried: listed, recomputed, notRecomputed };
 }
 
-/** The caller a hold's sealed request names, or undefined when the request is gone or doesn't open. */
-async function callerOf(store: FileStateStore, request: LoadedKeyRing, key: string, hold: Record<string, unknown>): Promise<Principal | undefined> {
+/**
+ * The quota key of the caller a hold's sealed request names, read as
+ * `storedPrincipalFields` says (a request sealed before the rename names it
+ * `budgetKey`; draft §8.1), or undefined when the request is gone or doesn't
+ * open. Only the key, to recompute the pseudonym: nothing runs, so the
+ * principal isn't put through draft §7's check.
+ */
+async function callerOf(store: FileStateStore, request: LoadedKeyRing, key: string, hold: Record<string, unknown>): Promise<Pick<Principal, 'quotaKey'> | undefined> {
   try {
     const contentHash = String(hold['contentHash']);
     // The hold ID is sealed with the hold's key as associated data (hold-store's holdIdOf).
     const holdId = Buffer.from(open(request, hold['sealedId'] as SealedBlob, sealAd('request', `id:${key}`, contentHash))).toString('utf8');
     const sealed = (await store.get<SealedBlob>(requestKeyOf(key)))?.value;
     if (sealed === undefined) return undefined;
-    const stored = JSON.parse(Buffer.from(open(request, sealed, sealAd('request', holdId, contentHash))).toString('utf8')) as { principal?: Principal };
-    return isObject(stored.principal) && typeof stored.principal.budgetKey === 'string' ? stored.principal : undefined;
+    const stored = JSON.parse(Buffer.from(open(request, sealed, sealAd('request', holdId, contentHash))).toString('utf8')) as { principal?: unknown };
+    const principal = storedPrincipalFields(stored.principal);
+    return isObject(principal) && typeof principal['quotaKey'] === 'string' ? { quotaKey: principal['quotaKey'] } : undefined;
   } catch {
     return undefined;
   }

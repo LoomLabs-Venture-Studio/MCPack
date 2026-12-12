@@ -71,12 +71,12 @@ describe('SR-1: the static principal comes wholly from configuration', () => {
       tenant: 'local',
       delegation: [],
       scopes: [],
-      budgetKey: JSON.stringify(['static', 'local', 'operator', 'cli']),
+      quotaKey: JSON.stringify(['static', 'local', 'operator', 'cli']),
       userKey: JSON.stringify(['static', 'operator']),
       claims: {},
     });
     expect(Object.keys(principal).sort()).toEqual(
-      ['budgetKey', 'claims', 'clientId', 'delegation', 'issuer', 'kind', 'scopes', 'subject', 'tenant', 'userKey'],
+      ['claims', 'clientId', 'delegation', 'issuer', 'kind', 'quotaKey', 'scopes', 'subject', 'tenant', 'userKey'],
     );
     expect(Object.isFrozen(principal)).toBe(true);
     expect(Object.isFrozen(principal.delegation)).toBe(true);
@@ -84,11 +84,11 @@ describe('SR-1: the static principal comes wholly from configuration', () => {
     expect(Object.isFrozen(principal.claims)).toBe(true);
   });
 
-  it('SR-1: without a clientId, clientId is absent and the budget key uses ""', () => {
+  it('SR-1: without a clientId, clientId is absent and the quota key uses ""', () => {
     const { clientId: _dropped, ...noClient } = STATIC;
     const principal = createStaticPrincipal(noClient);
     expect(Object.hasOwn(principal, 'clientId')).toBe(false);
-    expect(principal.budgetKey).toBe(JSON.stringify(['static', 'local', 'operator', '']));
+    expect(principal.quotaKey).toBe(JSON.stringify(['static', 'local', 'operator', '']));
   });
 
   it('SR-1: changing the configuration after creation changes nothing', () => {
@@ -108,11 +108,11 @@ describe('SR-1: the static principal comes wholly from configuration', () => {
 // ─── SR-7: the identity limits (draft §7, 20-07a) ───
 
 /**
- * A static configuration whose derived budgetKey, `JSON.stringify([issuer, tenant, subject, clientId])`, is exactly
+ * A static configuration whose derived quotaKey, `JSON.stringify([issuer, tenant, subject, clientId])`, is exactly
  * `bytes` long: 256 control characters in the subject (JSON writes each as six bytes), the rest in the clientId.
  * Every field is within its own limit.
  */
-function staticWithBudgetKey(bytes: number): StaticPrincipalConfig {
+function staticWithQuotaKey(bytes: number): StaticPrincipalConfig {
   const subject = '\u0001'.repeat(256);
   const base = Buffer.byteLength(JSON.stringify(['static', 'local', subject, '']), 'utf8');
   const need = bytes - base;
@@ -135,33 +135,33 @@ function startupError(config: MCPackConfig): string | undefined {
   return undefined;
 }
 
-const BUDGET_KEY_REFUSAL =
-  "MCPack: the static principal's budgetKey (the JSON of its issuer, tenant, subject and clientId) is 2049 bytes long; " +
+const QUOTA_KEY_REFUSAL =
+  "MCPack: the static principal's quotaKey (the JSON of its issuer, tenant, subject and clientId) is 2049 bytes long; " +
   'it may be at most 2048 bytes (UTF-8, PERSISTED_LIMITS.principalKeyBytes). JSON writes a control character as six ' +
   'bytes: shorten these fields, or take the control characters out.';
 
 describe('SR-7: the static principal is held to the identity limits (draft §7)', () => {
-  it('SR-7: a derived budgetKey of 2,048 bytes passes, and of 2,049 is refused, naming the field', () => {
+  it('SR-7: a derived quotaKey of 2,048 bytes passes, and of 2,049 is refused, naming the field', () => {
     expect(PERSISTED_LIMITS.principalKeyBytes).toBe(2048);
-    validateStaticConfig(staticWithBudgetKey(2048), ROLES);
-    expect(createStaticPrincipal(staticWithBudgetKey(2048)).budgetKey).toHaveLength(2048);
-    expect(refusal(() => validateStaticConfig(staticWithBudgetKey(2049), ROLES))).toBe(BUDGET_KEY_REFUSAL);
-    expect(refusal(() => createStaticPrincipal(staticWithBudgetKey(2049)))).toBe(BUDGET_KEY_REFUSAL);
+    validateStaticConfig(staticWithQuotaKey(2048), ROLES);
+    expect(createStaticPrincipal(staticWithQuotaKey(2048)).quotaKey).toHaveLength(2048);
+    expect(refusal(() => validateStaticConfig(staticWithQuotaKey(2049), ROLES))).toBe(QUOTA_KEY_REFUSAL);
+    expect(refusal(() => createStaticPrincipal(staticWithQuotaKey(2049)))).toBe(QUOTA_KEY_REFUSAL);
   });
 
-  it('SR-7: identity.static with a 2,049-byte budgetKey stops startup', () => {
+  it('SR-7: identity.static with a 2,049-byte quotaKey stops startup', () => {
     const roles = { reader: { tools: ['list'] } };
-    expect(startupError({ roles, identity: { static: staticWithBudgetKey(2049) } })).toBe(BUDGET_KEY_REFUSAL);
-    expect(startupError({ roles, identity: { static: staticWithBudgetKey(2048) } })).toBeUndefined();
+    expect(startupError({ roles, identity: { static: staticWithQuotaKey(2049) } })).toBe(QUOTA_KEY_REFUSAL);
+    expect(startupError({ roles, identity: { static: staticWithQuotaKey(2048) } })).toBeUndefined();
   });
 
-  it('SR-7: config.developerApprover.principal with a 2,049-byte budgetKey stops startup', () => {
+  it('SR-7: config.developerApprover.principal with a 2,049-byte quotaKey stops startup', () => {
     const roles = { reader: { tools: ['list'] } };
-    const developerApprover = { principal: staticWithBudgetKey(2049), tokenFile: 'developer-token' };
+    const developerApprover = { principal: staticWithQuotaKey(2049), tokenFile: 'developer-token' };
     expect(startupError({ roles, identity: { static: STATIC }, developerApprover })).toBe(
-      `MCPack: config.developerApprover.principal: ${BUDGET_KEY_REFUSAL.replace(/^MCPack: /, '')}`,
+      `MCPack: config.developerApprover.principal: ${QUOTA_KEY_REFUSAL.replace(/^MCPack: /, '')}`,
     );
-    const atLimit = { principal: staticWithBudgetKey(2048), tokenFile: 'developer-token' };
+    const atLimit = { principal: staticWithQuotaKey(2048), tokenFile: 'developer-token' };
     expect(startupError({ roles, identity: { static: STATIC }, developerApprover: atLimit })).toBeUndefined();
   });
 
@@ -169,7 +169,7 @@ describe('SR-7: the static principal is held to the identity limits (draft §7)'
     const principal = createStaticPrincipal(STATIC);
     expect(isAdmittedPrincipal(principal)).toBe(true);
     expect(admitPrincipal(principal)).toBe(principal);
-    const largest = createStaticPrincipal(staticWithBudgetKey(2048));
+    const largest = createStaticPrincipal(staticWithQuotaKey(2048));
     expect(admitPrincipal(largest)).toBe(largest);
   });
 });

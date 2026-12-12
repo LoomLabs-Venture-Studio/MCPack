@@ -77,7 +77,7 @@ export async function connectGate(
 }
 
 /**
- * A frozen static principal for tests. `budgetKey` and `userKey` default to
+ * A frozen static principal for tests. `quotaKey` and `userKey` default to
  * values derived from issuer, tenant, subject and client ID, so two
  * principals with different subjects never share handles.
  *
@@ -95,7 +95,7 @@ export function testPrincipal(overrides: Partial<Principal> = {}): Principal {
     subject,
     delegation: [],
     scopes: [],
-    budgetKey: JSON.stringify([issuer, overrides.tenant ?? null, subject, overrides.clientId ?? null]),
+    quotaKey: JSON.stringify([issuer, overrides.tenant ?? null, subject, overrides.clientId ?? null]),
     userKey: JSON.stringify([issuer, subject]),
     ...overrides,
   };

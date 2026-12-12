@@ -118,7 +118,7 @@ describe('IA-1: approver principals carry what Phase 18 compares', () => {
       clientId: 'app-a',
       tenant: 'a/tenant-1',
       userKey: JSON.stringify([a.issuer, 'person-1']),
-      budgetKey: JSON.stringify([a.issuer, 'a/tenant-1', 'user-1', 'app-a']),
+      quotaKey: JSON.stringify([a.issuer, 'a/tenant-1', 'user-1', 'app-a']),
     });
     expect(principal.delegation).toEqual([{ subject: 'agent-1', issuer: a.issuer }, { subject: 'agent-2' }]);
     expect(Object.hasOwn(principal.delegation[1]!, 'issuer')).toBe(false);
@@ -215,14 +215,14 @@ describe('IA-5: the person key at the approver endpoint (AP-16 identity part)', 
     await expectRefused(runtime.authenticate('mcp', bearer(a.mint({}, { omit: ['oid'] }))));
   });
 
-  it('IA-5: two pairwise clients of one person get the same person key and different budget keys', async () => {
+  it('IA-5: two pairwise clients of one person get the same person key and different quota keys', async () => {
     const { a, runtime } = await setup();
     const first = await runtime.authenticate('approver', bearer(a.mintPairwise('person-42', 'app-a', { aud: AUDIENCE_APPROVER })));
     const second = await runtime.authenticate('approver', bearer(a.mintPairwise('person-42', 'app-b', { aud: AUDIENCE_APPROVER })));
     expect(first.subject).not.toBe(second.subject);
     expect(second.userKey).toBe(first.userKey);
     expect(first.userKey).toBe(JSON.stringify([a.issuer, 'person-42']));
-    expect(second.budgetKey).not.toBe(first.budgetKey);
+    expect(second.quotaKey).not.toBe(first.quotaKey);
   });
 });
 
@@ -367,7 +367,7 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
       subject: 'custom-1',
       delegation: Object.freeze([]),
       scopes: Object.freeze(['mcp']),
-      budgetKey: 'b',
+      quotaKey: 'b',
       userKey: 'u',
     });
     const { a, runtime } = await withResolver((input) => {
@@ -389,7 +389,7 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
         subject: 's',
         delegation: Object.freeze([]),
         scopes: Object.freeze([]),
-        budgetKey: 'b',
+        quotaKey: 'b',
         userKey: 'u',
       }),
     );
@@ -402,14 +402,14 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
   it.each([
     ['null', () => null],
     ['a static principal (static over HTTP is refused in enforce mode)', () =>
-      Object.freeze({ kind: 'static', issuer: 's', subject: 's', delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'b', userKey: 'u' })],
-    ['an object that is not frozen', () => ({ kind: 'verified', issuer: 'i', subject: 's', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u' })],
+      Object.freeze({ kind: 'static', issuer: 's', subject: 's', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'b', userKey: 'u' })],
+    ['an object that is not frozen', () => ({ kind: 'verified', issuer: 'i', subject: 's', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' })],
     ['a frozen object of another kind', () =>
-      Object.freeze({ kind: 'admin', issuer: 'i', subject: 's', delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'b', userKey: 'u' })],
+      Object.freeze({ kind: 'admin', issuer: 'i', subject: 's', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'b', userKey: 'u' })],
     ['a frozen principal without a subject', () =>
-      Object.freeze({ kind: 'verified', issuer: 'i', delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'b', userKey: 'u' })],
+      Object.freeze({ kind: 'verified', issuer: 'i', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'b', userKey: 'u' })],
     ['a frozen principal with a non-array delegation', () =>
-      Object.freeze({ kind: 'verified', issuer: 'i', subject: 's', delegation: 'none', scopes: Object.freeze([]), budgetKey: 'b', userKey: 'u' })],
+      Object.freeze({ kind: 'verified', issuer: 'i', subject: 's', delegation: 'none', scopes: Object.freeze([]), quotaKey: 'b', userKey: 'u' })],
     ['a throw', () => {
       throw new Error('resolver bug');
     }],
@@ -445,7 +445,7 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
       subject: 's',
       delegation: Object.freeze([]),
       scopes: Object.freeze([]),
-      budgetKey: 'b',
+      quotaKey: 'b',
       userKey: 'u',
     });
     const runtime = createIdentityRuntime(snapshotIdentityConfig({ resolver: () => fixed }, ENFORCE), ENFORCE);

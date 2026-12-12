@@ -3,7 +3,7 @@
  *
  * The state carries only the `hold_id` and an expiry. It is HMAC-SHA-384
  * sealed under the deployment `requestState` key and bound to the caller's
- * principal: the MAC covers the principal's `budgetKey`, which is never
+ * principal: the MAC covers the principal's `quotaKey`, which is never
  * written into the state. A tampered state, one replayed by another
  * principal, one under an unknown key or an expired one all decode to
  * `undefined`, through one code path. A decoded state only means "check the
@@ -25,8 +25,8 @@ export const REQUEST_STATE_TTL_MS = 10 * 60 * 1000;
 
 const LABEL = 'mcpack-request-state-v1';
 
-function mac(key: Uint8Array, keyId: string, payload: string, budgetKey: string): Buffer {
-  return createHmac('sha384', key).update(JSON.stringify([LABEL, keyId, payload, budgetKey])).digest();
+function mac(key: Uint8Array, keyId: string, payload: string, quotaKey: string): Buffer {
+  return createHmac('sha384', key).update(JSON.stringify([LABEL, keyId, payload, quotaKey])).digest();
 }
 
 /**
@@ -50,13 +50,13 @@ export type RequestStateExpiry =
 export function encodeRequestState(
   ring: LoadedKeyRing,
   holdId: string,
-  principal: Pick<Principal, 'budgetKey'>,
+  principal: Pick<Principal, 'quotaKey'>,
   options: RequestStateExpiry,
 ): string {
   const exp = options.expiresAt ?? options.now + (options.ttlMs ?? REQUEST_STATE_TTL_MS);
   const payload = Buffer.from(JSON.stringify({ hold_id: holdId, exp }), 'utf8').toString('base64url');
   const { id, key } = ring.active;
-  return `rs1.${id}.${payload}.${mac(key, id, payload, principal.budgetKey).toString('base64url')}`;
+  return `rs1.${id}.${payload}.${mac(key, id, payload, principal.quotaKey).toString('base64url')}`;
 }
 
 /**
@@ -70,7 +70,7 @@ export function encodeRequestState(
 export function decodeRequestState(
   ring: LoadedKeyRing,
   state: unknown,
-  principal: Pick<Principal, 'budgetKey'>,
+  principal: Pick<Principal, 'quotaKey'>,
   options: { readonly now: number },
 ): string | undefined {
   if (typeof state !== 'string') return undefined;
@@ -78,7 +78,7 @@ export function decodeRequestState(
   const key = m === null ? undefined : ring.byId(m[1] as string);
   if (m === null || key === undefined) return undefined;
   const [, keyId, payload, tag] = m as unknown as [string, string, string, string];
-  const want = mac(key.key, keyId, payload, principal.budgetKey);
+  const want = mac(key.key, keyId, payload, principal.quotaKey);
   const got = Buffer.from(tag, 'base64url');
   if (got.length !== want.length || !timingSafeEqual(got, want)) return undefined;
   // Authenticated from here on: the payload is our own JSON.

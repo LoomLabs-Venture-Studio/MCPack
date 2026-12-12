@@ -64,7 +64,7 @@ const ODD: Principal = Object.freeze({
   tenant: 'local',
   delegation: Object.freeze([Object.freeze({ subject: 'bot\u2066-2', issuer: IDP })]),
   scopes: Object.freeze([]),
-  budgetKey: JSON.stringify([IDP, 'local', 'odd', '']),
+  quotaKey: JSON.stringify([IDP, 'local', 'odd', '']),
   userKey: JSON.stringify([IDP, 'odd']),
   claims: Object.freeze({}),
 });

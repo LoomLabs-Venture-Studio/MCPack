@@ -28,7 +28,7 @@ export interface ColdQueryOptions {
   role?: string;
 }
 
-/** The owner (budget key) cold queries run as. No handle is passed, so it never holds state. */
+/** The owner (quota key) cold queries run as. No handle is passed, so it never holds state. */
 export const COLD_QUERY_OWNER = 'harness-cold';
 
 /**

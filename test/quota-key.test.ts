@@ -19,9 +19,14 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { OAuthError } from '@modelcontextprotocol/server';
+import type { Principal } from '../src/contracts.js';
 import { open, sealAd } from '../src/crypto/seal.js';
-import { createHoldStore, holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
+import { createHoldStore, holdKeyOf, readStoredPrincipal, requestKeyOf, storedPrincipalFields } from '../src/holds/hold-store.js';
+import { snapshotIdentityConfig } from '../src/identity/config.js';
+import { admitPrincipal } from '../src/identity/limits.js';
+import { createIdentityRuntime } from '../src/identity/resolver.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { keyCheckValue } from '../src/keys/provider.js';
@@ -30,6 +35,7 @@ import { principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanHoldRecord } from '../src/plans/plan-store.js';
 import { ALICE, BOB, journalEvidence, journalHome, json, key, OPS, ring, startGate } from './support/journal-gate.js';
 import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
+import { AUDIENCE_APPROVER, AUDIENCE_MCP } from './support/identity-kit.js';
 
 const homes: JournalHome[] = [];
 afterAll(async () => {
@@ -279,5 +285,95 @@ describe('a sealed principal over draft §7\'s limits fails closed (§8.1)', () 
     await g.settled();
     expect(g.calls).toEqual([]);
     await g.close();
+  });
+});
+
+// ─── After the rename: writers, the read fallback, principals from outside ────
+
+describe('quotaKey (B-20-1)', () => {
+  it('writers write quotaKey only: a held call\'s and a plan hold\'s sealed principal name quotaKey, with the same value, and no budgetKey', async () => {
+    const h = await home();
+    const keys = freshKeys();
+    const g = await startGate(h, { keys });
+    const held = await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: await g.planHandle() });
+    const plan = await planHold(g);
+    for (const holdId of [held, plan]) {
+      const principal = (await sealedRequest(g.store, keys, holdId)).request['principal'] as Fields;
+      expect(principal['quotaKey']).toBe(ALICE.quotaKey);
+      expect(principal).not.toHaveProperty('budgetKey');
+    }
+    // The same value as before the rename: JSON.stringify([issuer, tenant, subject, clientId]) (§8.1).
+    expect(ALICE.quotaKey).toBe(JSON.stringify([ALICE.issuer, ALICE.tenant, ALICE.subject, ALICE.clientId]));
+    await g.close();
+  });
+
+  it('the read fallback takes a string budgetKey as quotaKey only when quotaKey is absent; anything else is read as it is, and the check decides', () => {
+    const fields = { ...ALICE } as Fields;
+    const { quotaKey, ...rest } = fields;
+    const old = { ...rest, budgetKey: quotaKey };
+    expect(storedPrincipalFields(old)).toEqual(fields);
+    expect(storedPrincipalFields(old)).not.toHaveProperty('budgetKey');
+    expect(readStoredPrincipal(old)).toEqual(ALICE);
+    // quotaKey present: it is the key, and budgetKey is an unknown field the check drops.
+    const both = { ...fields, budgetKey: '["other"]' };
+    expect(storedPrincipalFields(both)).toBe(both);
+    expect(readStoredPrincipal(both)).toEqual(ALICE);
+    // A budgetKey that isn't a string, or a quotaKey that isn't, is no key: the check refuses it.
+    for (const value of [{ ...rest, budgetKey: 7 }, { ...rest, quotaKey: null, budgetKey: quotaKey }, rest]) {
+      expect(storedPrincipalFields(value)).toBe(value);
+      expect(readStoredPrincipal(value)).toBeUndefined();
+    }
+    // Not an object: as it is.
+    for (const value of [undefined, null, 'principal', [old]]) expect(storedPrincipalFields(value)).toBe(value);
+    // The copy is checked, deep-frozen and admitted: it passes again as it is.
+    const read = readStoredPrincipal(JSON.parse(JSON.stringify(old)))!;
+    expect(Object.isFrozen(read) && Object.isFrozen(read.scopes) && Object.isFrozen(read.delegation)).toBe(true);
+    expect(admitPrincipal(read)).toBe(read);
+  });
+
+  describe('no fallback for a principal from outside: one with budgetKey and no quotaKey is refused like any malformed principal', () => {
+    const named = (principal: Principal): Readonly<Fields> => {
+      const { quotaKey, ...rest } = principal as unknown as Fields;
+      return Object.freeze({ ...rest, budgetKey: quotaKey });
+    };
+
+    it('a custom identity.resolver: refused at resolve and at authenticate, silently (malformed, not over a limit)', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const verifier = {
+          verifyAccessToken: async (token: string) => ({ token, clientId: '', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 300, resource: new URL(AUDIENCE_MCP) }),
+        };
+        const identity = snapshotIdentityConfig(
+          { resolver: () => named(ALICE) as unknown as Principal, verifier, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } },
+          { mode: 'enforce' },
+        );
+        const runtime = createIdentityRuntime(identity, { mode: 'enforce' });
+        const token = { token: 'opaque', clientId: '', scopes: [] };
+        expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp', token })).toBeNull();
+        expect(await runtime.resolve({ transport: 'http', endpoint: 'approver', token })).toBeNull();
+        for (const endpoint of ['mcp', 'approver'] as const) {
+          const error = await runtime.authenticate(endpoint, 'Bearer opaque').then(() => undefined, (reason: unknown) => reason);
+          expect(error).toBeInstanceOf(OAuthError);
+          expect(error).toMatchObject({ code: 'invalid_token', message: 'The access token is invalid.' });
+        }
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('createGate and handle.approvals: answered as an unusable principal', async () => {
+      const h = await home();
+      const keys = freshKeys();
+      const g = await startGate(h, { keys });
+      const held = await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: await g.planHandle() });
+      expect(admitPrincipal(named(ALICE))).toBeUndefined();
+      const refused = await g.call(named(ALICE) as unknown as Principal, 'issue_refund', { invoice_id: 'inv-2', amount: 50 });
+      expect(refused).toMatchObject({ isError: true, content: [{ type: 'text', text: 'Unknown tool: issue_refund' }] });
+      expect(await g.gate.approvals.get(named(BOB) as unknown as Principal, held)).toBeUndefined();
+      expect((await g.gate.approvals.list(named(BOB) as unknown as Principal)).holds).toEqual([]);
+      expect(g.calls).toEqual([]);
+      await g.close();
+    });
   });
 });

@@ -223,7 +223,7 @@ describe('FS-12: handle.metrics()', () => {
     checkUnits(m);
     // No identity, pseudonym, argument or hold ID: only counts, timings and configuration labels.
     const text = JSON.stringify(m);
-    for (const leak of [secret, principal.userKey, principal.subject, principal.budgetKey, 'hmac-', 'dec_', 'hold_']) {
+    for (const leak of [secret, principal.userKey, principal.subject, principal.quotaKey, 'hmac-', 'dec_', 'hold_']) {
       expect(text).not.toContain(leak);
     }
   });

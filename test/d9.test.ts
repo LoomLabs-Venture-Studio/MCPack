@@ -583,7 +583,7 @@ describe('guardApprovals', () => {
 // ─── The pipeline's question ───────────────────────────────────────────────────
 
 describe('the pipeline asks the journal once, before stage 8 or stage 9', () => {
-  const PRINCIPAL = Object.freeze({ kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u' }) as unknown as Principal;
+  const PRINCIPAL = Object.freeze({ kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' }) as unknown as Principal;
   const engine = (outcome: Decision['outcome']): RiskEngine => ({
     name: 'e', version: '1',
     evaluateCall: (ctx) => ({ outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {}, rulesFired: [{ id: `e.${outcome}` }] }),

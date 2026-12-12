@@ -160,7 +160,7 @@ describe('admission limits', () => {
     const { declare, store, gate } = fixture();
     const first = testPrincipal({ subject: 'alice', clientId: 'client-a' });
     const second = testPrincipal({ subject: 'alice', clientId: 'client-b' });
-    expect(first.budgetKey).not.toBe(second.budgetKey);
+    expect(first.quotaKey).not.toBe(second.quotaKey);
     expect(first.userKey).toBe(second.userKey);
     expect([await declare(first, ABOVE), await declare(first, ABOVE), await declare(second, ABOVE)].map(statusOf)).toEqual(['held', 'held', 'held']);
     const fourth = await declare(second, ABOVE);
@@ -369,7 +369,7 @@ describe('review round 1 (R1-B)', () => {
     expect(limitsFor(none, 'agent').aboveCapPerDay).toBe(3);
   });
 
-  it('R1-B-10: engine holds within the caps do not use the above-cap budget; only plans above the caps do', async () => {
+  it('R1-B-10: engine holds within the caps do not count toward the above-cap limit; only plans above the caps do', async () => {
     const reviewing: RiskEngine = {
       name: 'review', version: '1',
       evaluateCall: () => {
@@ -527,12 +527,12 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     expect(admitted).toBeDefined();
     return admitted!;
   };
-  /** A principal of exactly `bytes` of JSON, its size in userKey, then budgetKey, over 128 scopes and 8 hops at their limits. */
+  /** A principal of exactly `bytes` of JSON, its size in userKey, then quotaKey, over 128 scopes and 8 hops at their limits. */
   const largeToken = (bytes: number): Principal => {
     const base = { scopes: scopesAtLimit(), delegation: hopsAtLimit() };
     const room = bytes - jsonBytes(principal(base));
     const toUser = Math.min(room, PERSISTED_LIMITS.principalKeyBytes - ALICE.userKey.length);
-    const made = principal({ ...base, userKey: ALICE.userKey + pad('u', toUser), budgetKey: ALICE.budgetKey + pad('b', room - toUser) });
+    const made = principal({ ...base, userKey: ALICE.userKey + pad('u', toUser), quotaKey: ALICE.quotaKey + pad('b', room - toUser) });
     expect(jsonBytes(made)).toBe(bytes);
     return made;
   };
@@ -618,7 +618,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
           tenant: `${pad('n', 32)}/${pad('t', 256)}`,
           delegation: hopsAtLimit(),
           scopes: scopesAtLimit(),
-          budgetKey: pad('b', PERSISTED_LIMITS.principalKeyBytes),
+          quotaKey: pad('b', PERSISTED_LIMITS.principalKeyBytes),
           userKey: pad('u', PERSISTED_LIMITS.principalKeyBytes),
           tokenExpiresAt: 1_900_000_000,
           claims: claimsAtLimit(),
@@ -632,7 +632,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
           tenant: `${pad('n', 32)}/${pad('t', 256)}`,
           delegation: hopsAtLimit(),
           scopes: scopesAtLimit(),
-          budgetKey: pad('b', PERSISTED_LIMITS.principalKeyBytes),
+          quotaKey: pad('b', PERSISTED_LIMITS.principalKeyBytes),
           userKey: pad('u', PERSISTED_LIMITS.principalKeyBytes),
         }),
       ],
@@ -640,7 +640,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
       ['4,096 bytes of scopes and 8 hops', principal({ scopes: scopesAtLimit(), delegation: hopsAtLimit() })],
       [
         '4,096 bytes of scopes, 8 hops and 2,048-byte keys',
-        principal({ scopes: scopesAtLimit(), delegation: hopsAtLimit(), budgetKey: pad('b', 2048), userKey: pad('u', 2048) }),
+        principal({ scopes: scopesAtLimit(), delegation: hopsAtLimit(), quotaKey: pad('b', 2048), userKey: pad('u', 2048) }),
       ],
       ['64 claims at their limits', principal({ claims: claimsAtLimit() })],
       ['an ordinary principal', principal()],
@@ -693,11 +693,11 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
 
   // The practical limits (CHANGELOG, Known limits). A record format that grows or shrinks moves them: update both.
 
-  it('(a) with an ordinary principal (298 bytes of JSON), a held request of 7,302 bytes is still held and one of 7,303 is refused at admission (the authorized record counted with its key, 20-07b)', async () => {
+  it('(a) with an ordinary principal (297 bytes of JSON; 298 before quotaKey\'s shorter name), a held request of 7,302 bytes is still held and one of 7,303 is refused at admission (the authorized record counted with its key, 20-07b)', async () => {
     const g = await startGate(await journalHome(), { keys: gateKeys(), evidenceProfile: 'raw' });
     try {
       const ordinary = principal();
-      expect(jsonBytes(ordinary)).toBe(298);
+      expect(jsonBytes(ordinary)).toBe(297);
       const held = await attempt(g, ordinary, noteFor(7302));
       expect(held).toEqual({ held: expect.any(String) });
       expect(await attempt(g, ordinary, noteFor(7303))).toEqual({ refused: expect.arrayContaining(['record_too_large']) });

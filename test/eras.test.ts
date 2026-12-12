@@ -380,7 +380,7 @@ describe('session handles end to end', () => {
 interface WhoAmI {
   issuer: string;
   subject: string;
-  budgetKey: string;
+  quotaKey: string;
   userKey: string;
 }
 
@@ -389,8 +389,8 @@ const WHOAMI_TOOL = {
   description: 'Returns the caller principal',
   inputSchema: { type: 'object' as const, properties: {} },
   handler: (_args: Record<string, unknown>, ctx: { principal: WhoAmI }) => {
-    const { issuer: iss, subject, budgetKey, userKey } = ctx.principal;
-    return JSON.stringify({ issuer: iss, subject, budgetKey, userKey });
+    const { issuer: iss, subject, quotaKey, userKey } = ctx.principal;
+    return JSON.stringify({ issuer: iss, subject, quotaKey, userKey });
   },
 };
 
@@ -449,7 +449,7 @@ describe('IE-2: identity comes from the token or the static principal, never fro
       const [p, q] = await Promise.all([whoami(fromAlice), whoami(fromBob)]);
       expect(p).toEqual(one);
       expect(q.subject).toBe('bob');
-      expect(q.budgetKey).not.toBe(p.budgetKey);
+      expect(q.quotaKey).not.toBe(p.quotaKey);
       expect(q.userKey).not.toBe(p.userKey);
 
       await Promise.all([asCli, asIde, fromAlice, fromBob].map((client) => client.close()));

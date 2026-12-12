@@ -173,7 +173,7 @@ function parseToolNames(value: unknown, maxResults: number): string[] | undefine
 /**
  * Core engine that composes the leaf modules (index-builder, search, roles,
  * the handle store) into a single integration point. Transport-agnostic: the
- * gate supplies the caller's role and budget key with each call.
+ * gate supplies the caller's role and quota key with each call.
  *
  * Internal to the package -- not exported from src/index.ts.
  * Used by both wrap mode (Phase 2) and build mode (Phase 3).
@@ -181,7 +181,7 @@ function parseToolNames(value: unknown, maxResults: number): string[] | undefine
 export class MCPackEngine {
   private readonly config: MCPackConfig;
   private readonly index: ToolIndexEntry[];
-  /** v2 session handles (`ses_`), bound to the caller's budget key; each holds its delivered-schema set. */
+  /** v2 session handles (`ses_`), bound to the caller's quota key; each holds its delivered-schema set. */
   private readonly handles: HandleStore<Set<string>>;
   /**
    * The v2 `search_tools` definition: `query` or `tools`, plus `limit`,
@@ -415,7 +415,7 @@ export class MCPackEngine {
   }
 
   /**
-   * Mint a session handle for `owner` (the principal's budget key). stdio's
+   * Mint a session handle for `owner` (the principal's quota key). stdio's
    * serveStdio mints the implicit per-connection session with
    * `{ pinned: true }` and releases it when the connection closes.
    *

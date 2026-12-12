@@ -146,7 +146,7 @@ describe('mapVerifiedToken: a lone surrogate in any identity string refuses the 
       delegation: [{ subject: `a${EMOJI}`, issuer: `i${EMOJI}` }],
       scopes: ['mcp', `r${EMOJI}`],
       clientId: `app${EMOJI}`,
-      budgetKey: JSON.stringify([DEFAULT_ISSUER, `corp/t${EMOJI}`, `user${EMOJI}`, `app${EMOJI}`]),
+      quotaKey: JSON.stringify([DEFAULT_ISSUER, `corp/t${EMOJI}`, `user${EMOJI}`, `app${EMOJI}`]),
       userKey: JSON.stringify([DEFAULT_ISSUER, `p${EMOJI}`]),
       claims: { dept: `f${EMOJI}` },
     });
@@ -192,7 +192,7 @@ const CUSTOM: Principal = {
   tenant: 'corp/acme',
   delegation: [{ subject: 'agent', issuer: 'https://agent.test.invalid' }],
   scopes: ['mcp', 'read'],
-  budgetKey: '["bk"]',
+  quotaKey: '["bk"]',
   userKey: '["uk"]',
   claims: { dept: 'finance' },
 };
@@ -203,7 +203,7 @@ const PRINCIPAL_FIELDS: ReadonlyArray<readonly [string, (v: string) => Principal
   ['subject', (v) => ({ ...CUSTOM, subject: `alice${v}` })],
   ['clientId', (v) => ({ ...CUSTOM, clientId: `app${v}` })],
   ['tenant', (v) => ({ ...CUSTOM, tenant: `corp/${v}` })],
-  ['budgetKey', (v) => ({ ...CUSTOM, budgetKey: `bk${v}` })],
+  ['quotaKey', (v) => ({ ...CUSTOM, quotaKey: `bk${v}` })],
   ['userKey', (v) => ({ ...CUSTOM, userKey: `uk${v}` })],
   ['a delegation hop subject', (v) => ({ ...CUSTOM, delegation: [{ subject: `agent${v}` }] })],
   ['a delegation hop issuer', (v) => ({ ...CUSTOM, delegation: [{ subject: 'agent', issuer: `https://agent.test.invalid/${v}` }] })],

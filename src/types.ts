@@ -913,7 +913,7 @@ export type ToolDefinition = {
  *
  * - `role`: the caller's role from the role mapping; `undefined` sees no tools
  *   when roles are configured.
- * - `owner`: the principal's budget key; session handles are bound to it.
+ * - `owner`: the principal's quota key; session handles are bound to it.
  * - `implicitHandle`: stdio's per-connection session handle, used when the
  *   caller passes no `session_handle`.
  *

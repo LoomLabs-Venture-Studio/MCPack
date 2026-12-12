@@ -190,7 +190,7 @@ export type ToolRef =
 /** A decision about someone's request (19-FORMAT-DRAFT §3.2). */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
-  /** Pseudonymous (QA L-14): HMAC of the caller's budget key under the principal key, `hmac-sha384:<principal key ID>:<hex>` (board Q6b; §4). */
+  /** Pseudonymous (QA L-14): HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>` (board Q6b; §4). */
   readonly principalKey: KeyedDigest;
   /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role (board Q6a). On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
   readonly role: string | null;
@@ -261,7 +261,7 @@ export interface CommitBatch {
   readonly expect?: Readonly<Record<string, number>>;
   /** key -> new value, or null to delete. */
   readonly put: Readonly<Record<string, unknown | null>>;
-  /** If set, the store refuses the batch (conflict 'notAfter') when the gate's time is at or past this as the batch is appended under the write lock. The gate's time never goes backwards: the system clock, never below the highest time the gate has used or read (D-18-51, which replaces ADR-001 §4.4's monotonic carry). Same units as the records' `expiresAt`. Every batch that reserves budget, starts a run or activates a plan carries it (ADR-003 §4, §5.4). */
+  /** If set, the store refuses the batch (conflict 'notAfter') when the gate's time is at or past this as the batch is appended under the write lock. The gate's time never goes backwards: the system clock, never below the highest time the gate has used or read (D-18-51, which replaces ADR-001 §4.4's monotonic carry). Same units as the records' `expiresAt`. Every batch that reserves quota, starts a run or activates a plan carries it (ADR-003 §4, §5.4). */
   readonly notAfter?: number;
 }
 

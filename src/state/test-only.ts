@@ -30,7 +30,7 @@ export function createTestMemoryStateStore(options: { readonly clock?: GateClock
 /**
  * Refuse the in-memory store in enforce mode with a rulebook or a risk
  * engine: either can gate calls (a risk engine alone can hold them), and one
- * copy's budgets and holds would not be shared with other copies, nor survive
+ * copy's quotas and holds would not be shared with other copies, nor survive
  * a restart. A missing store means the default, which is the memory store
  * until Phase 19's durable journal. Any store with `durability: 'memory'` or
  * `sharing: 'process'` counts, unless it came from

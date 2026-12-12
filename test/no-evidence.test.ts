@@ -189,7 +189,7 @@ async function script(s: Side): Promise<unknown[]> {
   answers.push(await s.gate.approvals.decide(BOB, UNKNOWN_HOLD, { decision: 'approve', statementDigest: 'sha384:00' }));
   answers.push(await s.gate.approvals.act(BOB, UNKNOWN_HOLD, { action: 'settle_done', executionId: 'x', statementDigest: 'sha384:00' }));
   // A search is no decision: in memory either way.
-  await s.engine.searchTools({ query: 'payments' }, { role: 'reader', owner: ALICE.budgetKey });
+  await s.engine.searchTools({ query: 'payments' }, { role: 'reader', owner: ALICE.quotaKey });
   return answers;
 }
 

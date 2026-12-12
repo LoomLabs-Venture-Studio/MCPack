@@ -151,7 +151,7 @@ function testSink(): EvidenceSink & { up: boolean; seen: number[]; writes: numbe
   return sink;
 }
 
-const DEVELOPER: Principal = { kind: 'static', issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), budgetKey: 'dev' } as Principal;
+const DEVELOPER: Principal = { kind: 'static', issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), quotaKey: 'dev' } as Principal;
 
 interface Deployment {
   readonly started: Assembled;

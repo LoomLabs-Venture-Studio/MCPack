@@ -90,7 +90,7 @@ const verified = (subject: string): Principal =>
     tenant: 'local',
     delegation: Object.freeze([]),
     scopes: Object.freeze([]),
-    budgetKey: `clock-test|${subject}`,
+    quotaKey: `clock-test|${subject}`,
     userKey: `clock-test|${subject}`,
   }) as unknown as Principal;
 const APPROVER = verified('approver-1');

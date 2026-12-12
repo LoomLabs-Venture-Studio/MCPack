@@ -1524,7 +1524,7 @@ describe('P1-3: keyed digests once per call', () => {
     g.destroy();
   });
 
-  it('principal digests are kept across calls by key check value, key ID and budget key, bounded and least recently used first out', () => {
+  it('principal digests are kept across calls by key check value, key ID and quota key, bounded and least recently used first out', () => {
     const { ring, hmacs } = countingRing('kept');
     const principal = (n: number) => testPrincipal({ subject: `person-${n}` });
     const first = principalDigest(ring, principal(0));

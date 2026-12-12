@@ -7,7 +7,7 @@
  *   challenge naming the resource metadata URL (SC2 refusals, RT-19, FU-18, FU-19).
  * - IA-2: a token for the approver endpoint is refused at the agent endpoint.
  * - Key rotation and delegation are accepted; a refreshed token keeps the same
- *   budget key and person key (R-8, TM-04).
+ *   quota key and person key (R-8, TM-04).
  * - IE-3: every HTTP request needs a token, in both protocol eras, and no
  *   session ID is ever minted (R-21, TM-58).
  *
@@ -56,7 +56,7 @@ interface WhoAmI {
   subject: string;
   clientId?: string;
   tenant?: string;
-  budgetKey: string;
+  quotaKey: string;
   userKey: string;
   delegation: Array<{ subject: string; issuer?: string }>;
 }
@@ -92,7 +92,7 @@ beforeAll(async () => {
             subject: p.subject,
             ...(p.clientId === undefined ? {} : { clientId: p.clientId }),
             ...(p.tenant === undefined ? {} : { tenant: p.tenant }),
-            budgetKey: p.budgetKey,
+            quotaKey: p.quotaKey,
             userKey: p.userKey,
             delegation: p.delegation.map((hop) => ({ ...hop })),
           };
@@ -312,16 +312,16 @@ describe('SC2: rotation, delegation and refreshed tokens are accepted', () => {
     expect(who.delegation[0]!.issuer).toBe('https://issuer.test.invalid');
   });
 
-  it('SC2: a refreshed token (new jti, iat and exp) keeps the budget key and the person key (R-8, TM-04)', async () => {
+  it('SC2: a refreshed token (new jti, iat and exp) keeps the quota key and the person key (R-8, TM-04)', async () => {
     const first = await whoami(mint(b, { sub: 'user-9', oid: 'person-9', client_id: 'agent-x' }, { ttlSeconds: 120 }));
     clockOffsetMs += 5_000;
     const refreshed = await whoami(mint(b, { sub: 'user-9', oid: 'person-9', client_id: 'agent-x' }, { ttlSeconds: 900 }));
-    expect(refreshed.budgetKey).toBe(first.budgetKey);
+    expect(refreshed.quotaKey).toBe(first.quotaKey);
     expect(refreshed.userKey).toBe(first.userKey);
-    // Another client of the same person: same person key, its own budget key.
+    // Another client of the same person: same person key, its own quota key.
     const otherClient = await whoami(mint(b, { sub: 'user-9', oid: 'person-9', client_id: 'agent-y' }));
     expect(otherClient.userKey).toBe(first.userKey);
-    expect(otherClient.budgetKey).not.toBe(first.budgetKey);
+    expect(otherClient.quotaKey).not.toBe(first.quotaKey);
   });
 });
 

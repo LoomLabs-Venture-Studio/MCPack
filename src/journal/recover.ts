@@ -471,8 +471,8 @@ const HOLD_PHASES: ReadonlySet<string> = new Set(['held', 'expired']);
 const APPROVAL_PHASES: ReadonlySet<string> = new Set(['approval', 'dead_letter']);
 
 /**
- * State key prefixes of quota and budget records (Phase 18's state view:
- * usage and rolling windows, admission counters, plans and their budgets,
+ * State key prefixes of quota records (Phase 18's state view: usage and
+ * rolling windows, admission counters, plans and what they have used,
  * operations and their reservations). **[INTERNAL]**
  *
  * @since v2.0 (Phase 19)

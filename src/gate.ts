@@ -1274,7 +1274,7 @@ export function createGate(opts: GateOptions): Gate {
       if (authorityRead !== undefined && !(await authorityRead())) return genericRefusal(newDecisionId());
       const result = await engine.searchTools(args, {
         role: roleFor(principal),
-        owner: principal.budgetKey,
+        owner: principal.quotaKey,
         implicitHandle: callOpts?.implicitHandle,
       });
       return toCallToolResult(result);

@@ -1049,7 +1049,7 @@ describe('holds through the gate, and the hold sweep', () => {
 // ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
 
 describe('review round 1 (R1-C)', () => {
-  it('R1-C-4: a call hold stores keyed digests of the caller\'s keys, never the raw budgetKey or userKey; the check-back compares digests', async () => {
+  it('R1-C-4: a call hold stores keyed digests of the caller\'s keys, never the raw quotaKey or userKey; the check-back compares digests', async () => {
     const f = holdFixture();
     const plan = await f.plan(ALICE, ['push']);
     const held = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result);
@@ -1063,7 +1063,7 @@ describe('review round 1 (R1-C)', () => {
     const holds = await f.records('hold/');
     expect(holds.length).toBeGreaterThanOrEqual(1);
     for (const [, value] of holds) {
-      for (const raw of [ALICE.budgetKey, ALICE.userKey]) expect(deepContains(value, raw)).toBeUndefined();
+      for (const raw of [ALICE.quotaKey, ALICE.userKey]) expect(deepContains(value, raw)).toBeUndefined();
     }
     // The check-back finds the caller's own hold by its digest; another principal's check-back gets the unknown-hold answer.
     expect(heldOf((await f.call(ALICE, 'push', { hold_id: held.hold_id })).result)).toMatchObject({ status: 'held', hold_id: held.hold_id });

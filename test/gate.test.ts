@@ -321,7 +321,7 @@ describe('gate: schema delivery', () => {
 
   it('IH-5: with an implicit handle, direct and call_tool calls never mark a schema delivered; a full search does', async () => {
     const { gate, engine } = makeGate();
-    const handle = engine.mintSessionHandle(ALICE.budgetKey);
+    const handle = engine.mintSessionHandle(ALICE.quotaKey);
     const client = await connect(gate, ALICE, { implicitHandle: handle });
 
     expect(await client.callTool('list_payments')).toEqual(text('ran list_payments'));
@@ -681,7 +681,7 @@ describe('gate: a caller without a usable principal is refused (QA W5-L1)', () =
     ['a number', 42],
     ['an array', Object.freeze([])],
     ['an unfrozen copy of a principal', { ...BOB }],
-    ['a frozen principal without a budgetKey', Object.freeze({ ...BOB, budgetKey: undefined })],
+    ['a frozen principal without a quotaKey', Object.freeze({ ...BOB, quotaKey: undefined })],
     ['a frozen principal with an empty subject', Object.freeze({ ...BOB, subject: '' })],
     ['a frozen principal of an unknown kind', Object.freeze({ ...BOB, kind: 'admin' })],
     ['a frozen principal whose delegation is not an array', Object.freeze({ ...BOB, delegation: 'none' })],

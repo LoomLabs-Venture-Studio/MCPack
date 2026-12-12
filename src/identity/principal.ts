@@ -47,11 +47,11 @@ import { admitPrincipal, scopesWithinLimits } from './limits.js';
  * It also refuses a principal over MCPack's identity limits (draft §7): more
  * than 128 scopes, a scope over 256 bytes or more than 4,096 bytes of scopes
  * as JSON (checked before the PersonResolver is asked), and an issuer over
- * 2,048 bytes or a `budgetKey` or `userKey` that JSON escaping grows past
+ * 2,048 bytes or a `quotaKey` or `userKey` that JSON escaping grows past
  * 2,048 (checked on the built principal). Each prints one operator line, at
  * most once per process per issuer.
  *
- * `budgetKey` is built from issuer, tenant, subject and client ID, and
+ * `quotaKey` is built from issuer, tenant, subject and client ID, and
  * `userKey` from issuer and person value, so a refreshed token keeps both
  * (TM-04). A PersonResolver is called only for a token that passed every
  * other check. The principal returned is admitted (src/identity/limits.ts):
@@ -121,7 +121,7 @@ export async function mapVerifiedToken(
     tenant,
     delegation: Object.freeze(delegation),
     scopes: Object.freeze(scopes),
-    budgetKey: JSON.stringify([issuer, tenant, subject, clientId]),
+    quotaKey: JSON.stringify([issuer, tenant, subject, clientId]),
     userKey: JSON.stringify([issuer, person]),
     ...(expiresAt !== undefined ? { tokenExpiresAt: expiresAt } : {}),
     claims: picked,

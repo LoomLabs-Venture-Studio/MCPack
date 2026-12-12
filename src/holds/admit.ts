@@ -424,7 +424,7 @@ export function createHoldAdmission(
     const planExpiresAt = call.plan?.expiresAt ?? null;
     const expiresAt = planExpiresAt === null ? now + ttl : Math.min(now + ttl, planExpiresAt);
     const contentHash = contentHashOf(ring, call.tool, call.canonicalArgs);
-    const dedupeKey = dedupeKeyOf(ring, call.principal.budgetKey, planId, contentHash);
+    const dedupeKey = dedupeKeyOf(ring, call.principal.quotaKey, planId, contentHash);
     const userKey = userAdmissionKeyOf(ring, call.principal.userKey);
     const limits = limitsFor(rulebook, call.role);
     const holdRules = decision.rulesFired.map((hit) => hit.id);
