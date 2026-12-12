@@ -75,7 +75,7 @@ All ten met on 2026-12-09, pending the board's merge; test and doc references pe
 ### Phase 20: Adapter conformance and end-to-end example
 
 - [x] **REQ-v2-conformance-suite**: A conformance suite that any `RiskEngine`, `EvidenceSink` or checkpoint-store adapter can run: determinism, fail-closed behaviour, record ordering, idempotent acknowledgement, buffer draining, and for checkpoint stores compare-and-append and authenticated read-back.
-- [x] **REQ-v2-e2e-example**: A credential-free end-to-end example runs in CI against a local test upstream that counts its effects: an agent declares a plan, an over-limit call is held, an approver approves it through the approver API, the gate runs it exactly once, the agent's check-back returns the result, and the evidence chain verifies. The same flow against Stripe in test mode stays an optional manual check.
+- [x] **REQ-v2-e2e-example**: A credential-free end-to-end example runs in CI against a local test upstream that counts its effects: an agent declares a plan, an over-limit call is held, an approver approves it through the approver API, the gate runs it exactly once, the agent's check-back returns the result, and the evidence chain verifies.
 - [x] **REQ-v2-adr004-v1**: ADR-004 is revised once, to v1, from what Phases 17–19 learned, and published for adapter authors.
 
 ### Phase 21: Response hook and watch-only mode

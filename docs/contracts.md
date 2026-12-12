@@ -51,6 +51,7 @@ These are marked **[PROVISIONAL]**. Phase 21 may change them, and nothing else, 
 3. **The separate-OS-user check's report:** the writer-record field, the metric and the log line.
 4. **The cross-tool-rules adapter's** name and shape.
 5. **The `toolError` flag** on `completed` records (§9.3): its shape is fixed here, and Phase 21 builds it.
+6. **What a record's `argHash` covers** (§9.1): today a held call's own records carry the hold's content hash and its run's `authorized` record the argument hash. Phase 21 may make one input cover every record of a held call. The field's shape (`KeyedDigest | null`, under the content key) doesn't change.
 
 The conformance suite is versioned (§14.1). Phase 21 raises its version when it adds checks for these.
 

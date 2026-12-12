@@ -372,3 +372,7 @@ The board is asked to:
 3. **Approve removing the Stripe sentence from REQ-v2-e2e-example** ("The same flow against Stripe in test mode stays an optional manual check."), since D-20-10 closed as "key check only". Not done in `REQUIREMENTS.md`.
 4. **Approve closing PR #8** as carried by PR #9.
 5. **Approve the squash merge of PR #9 into `main`** (like PRs #3 and #4).
+
+## Board decision
+
+**Approved by the board on 2026-12-12:** this record and board-visible items 1 to 7, ADR-004 v1 among them (with its wording additions, the §4.3 (b) correction, `argHash` added to §0.4's provisional list, and Appendix B's B-20-14 to B-20-21); the Stripe sentence removed from REQ-v2-e2e-example; PR #8 closed as carried by PR #9; and the squash merge of PR #9 into `main`.
