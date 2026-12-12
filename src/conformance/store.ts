@@ -736,7 +736,7 @@ async function isolation(run: CheckRun): Promise<undefined> {
   return undefined;
 }
 
-/** R4: wrong credentials make both calls reject, never null (remote stores). */
+/** R4: wrong credentials make both calls reject, never null, and the refused append leaves the history unchanged (remote stores). */
 async function wrongCredentials(run: CheckRun): Promise<CheckOutcome | undefined> {
   const store = await run.open();
   if (store.location === 'local') return { status: 'skip', message: LOCAL_NO_CREDENTIALS };
@@ -744,12 +744,20 @@ async function wrongCredentials(run: CheckRun): Promise<CheckOutcome | undefined
   if (opener === null) return { status: 'skip', message: DECLARED_NO_CREDENTIALS };
   if (opener === undefined) return { status: 'not_checked', reason: NO_CREDENTIALS };
   const wrong = await run.openWith(opener, A, 'options.wrongCredentials', 'options.wrongCredentials returned something that is not a CheckpointStore');
+  const first = new Builder(seeded(run.suite.seed), A).make(null);
+  const known = [['the checkpoint sent with wrong credentials', first]] as const;
+  // What the store holds, read with the right credentials, before and after the refused append.
+  const before = await run.latest(store);
   const latest = await run.latest(wrong);
   if (latest.kind === 'null') throw new Stop('with wrong credentials, latest answered null: it must reject, never answer null');
   const read = run.unrefusedLatest(latest);
   if (read !== undefined) throw new Stop(`with wrong credentials, latest answered ${read}: it must reject with an Error`);
-  const what = run.unrefused(await run.append(wrong, new Builder(seeded(run.suite.seed), A).make(null)));
+  const what = run.unrefused(await run.append(wrong, first));
   if (what !== undefined) throw new Stop(`with wrong credentials, append answered ${what}: it must reject with an Error`);
+  const after = await run.latest(store);
+  if (!sameLatest(before, after)) {
+    throw new Stop(`after an append with wrong credentials was refused, latest answered ${run.read(after, known)}, not ${run.read(before, known)}: the history changed`);
+  }
   return undefined;
 }
 

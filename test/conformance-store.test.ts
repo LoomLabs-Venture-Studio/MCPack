@@ -258,6 +258,9 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     expect(await run(cachingStores(), 'R2')).toBe("a fresh instance's latest answered null, not what the first instance's did");
     expect(await run(leakingStores(), 'R3')).toBe("deployment B's latest answered A's first checkpoint while only A had appended, not null");
     expect(await run(credentialsNullStores(), 'R4')).toBe('with wrong credentials, latest answered null: it must reject, never answer null');
+    expect(await run(wrongCredentialsWritingStores(), 'R4')).toBe(
+      'after an append with wrong credentials was refused, latest answered the checkpoint sent with wrong credentials, not null: the history changed',
+    );
     expect(await run(downNullStores(), 'X1')).toBe("latest answered null while the storage was down: a store that can't read must reject, never answer null");
     expect(await run(writeBackStores(), 'X2')).toBe('an append answered ok while the storage was down: it must reject');
     expect(await run(abortIgnoringStores(), 'X3')).toBe('under an already-aborted signal, latest answered the first checkpoint: it must reject with an Error');
