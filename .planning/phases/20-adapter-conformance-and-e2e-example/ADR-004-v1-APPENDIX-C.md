@@ -131,6 +131,7 @@ This appendix lists each amendment by change-log item: items 1–19 are in `18-C
 | ADR-003 §4 | The per-person turn; stored results only for MCPack's own runs | D-18-46, D-19-09; D-18-44 |
 | ADR-003 §5.1 to §5.4 | The run on approval and its checks; sealing; the strict fired-rule re-check | D-18-19, D-18-20, D-18-12 |
 | ADR-003 §5.2 | Self-approval refused in 2.0; `selfApproval` always `false`; the field stays | `20-CONTRACTS-DRAFT.md` §8.4 (board Q4e) |
+| ADR-003 §5a | Argument parsing by tool: always-on rules for every tool, full strict parsing for a tool with a rulebook entry (added by 20-15b) | D-18-37 (`18-07-SUMMARY.md`, `18-CARRY.md`) |
 | ADR-003 §5.10 | Late results after `uncertain` or a settlement: signed, built in 20-08, recorded in ADR-004 v1 | `20-CONTRACTS-DRAFT.md` §4.3 (board Q5c) |
 | ADR-003, not in 2.0 | Plan revoke named for 2.1 | `20-CONTRACTS-DRAFT.md` §8.5 (board Q4f); carry 6 |
 
