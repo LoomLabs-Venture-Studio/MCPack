@@ -1542,7 +1542,7 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
 
 **What `ok` means.**
 - `ok` is true only when every required check that applies to the adapter ran and passed.
-- A required check whose hook wasn't given doesn't run. It is listed in `notChecked` with the reason, and `ok` is false. The hooks are `fault` for S3, X1 and X2, and `fault.tearNextAppend` for X4.
+- A required check whose hook wasn't given doesn't run. It is listed in `notChecked` with the reason, and `ok` is false. The hooks are `fault` for S3, X1 and X2, `fault.tearNextAppend` for X4 (a local store), and `wrongCredentials` for R4 (a remote store; `null` states it has none, and R4 doesn't apply).
 - Some checks don't apply to an adapter. Each is reported `skip` with a message saying why, and doesn't count against `ok`:
   - C6 and X4 by `location` (§14.4);
   - R4 for a local store, or a store declared to have no credentials;
