@@ -653,6 +653,30 @@ describe('checkRiskEngine: a call that stalls in any check, and the harness\'s e
     expect(failing(report)).toEqual([]);
   });
 
+  it('D4\'s stand-in Date, like the real one, can be called without new: it returns the moved time as text (n6)', async () => {
+    const RealDate = globalThis.Date;
+    const kinds = new Set<string>();
+    const reader = variant({
+      evaluateCall: (ctx) => {
+        kinds.add(typeof Date());
+        return asDecision(SAMPLE_ID, ctx, sampleCall(ctx));
+      },
+    });
+    const report = await checkRiskEngine(reader, { contexts: [callContext()] });
+    expect(result(report, 'D4').status).toBe('pass');
+    expect([...kinds]).toEqual(['string']);
+    expect(globalThis.Date).toBe(RealDate);
+    // Date() reads the moved clock: an engine that acts on it gives other answers under D4.
+    const origin = Date.now() - performance.now();
+    const acting = variant({
+      evaluateCall: (ctx) => {
+        const shifted = Math.abs(Date.parse(Date()) - (origin + performance.now())) > 1_800_000;
+        return asDecision(SAMPLE_ID, ctx, shifted ? { ...sampleCall(ctx), outcome: 'deny', hold: undefined } : sampleCall(ctx));
+      },
+    });
+    expect(failing(await checkRiskEngine(acting, { contexts: [callContext()] }))).toEqual(['D4']);
+  });
+
   it('an output whose outcome can\'t be read under an aborted signal, or isn\'t an object, is not allow (F4 passes)', async () => {
     for (const aborted of [{ get outcome(): never { throw new Error('x'); } }, 'not an object']) {
       const engine = variant({ evaluateCall: (ctx, signal) => (signal.aborted ? (aborted as never) : asDecision(SAMPLE_ID, ctx, sampleCall(ctx))) }, 'cf', true);
