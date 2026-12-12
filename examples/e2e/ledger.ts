@@ -6,12 +6,15 @@
  * before it answers:
  *
  * ```json
- * {"n":3,"tool":"issue_refund","arguments":{"amount":25000,"invoice_id":"inv_1002"},"_meta":{"mcpack/execution-id":"…","mcpack/idempotency-key":"…"}}
+ * {"n":3,"tool":"issue_refund","arguments":{"amount":25000,"invoice_id":"inv_1002"},"_meta":{"mcpack/execution-id":"…","mcpack/idempotency-key":"…"},"journalBytes":40613}
  * ```
  *
  * `arguments` and `_meta` are exactly what arrived (`_meta` only when the
- * request had one). The ledger counts deliveries, not effects: an upstream
- * that deduplicated by idempotency key couldn't hide a second run from it.
+ * request had one). `journalBytes` is the size of the gate's journal file
+ * when the call arrived (only when the upstream was told where it is), so an
+ * auditor can check that the call's `authorized` record was already in it.
+ * The ledger counts deliveries, not effects: an upstream that deduplicated by
+ * idempotency key couldn't hide a second run from it.
  */
 import { existsSync, readFileSync } from 'node:fs';
 
@@ -23,12 +26,14 @@ export interface Delivery {
   readonly arguments: unknown;
   /** The request's `_meta`, when it had one. */
   readonly _meta?: Readonly<Record<string, unknown>>;
+  /** The gate's journal file's size in bytes when the call arrived, before it was answered; when the upstream was given `--journal`. */
+  readonly journalBytes?: number;
 }
 
 /** The `_meta` keys MCPack sends on a run it starts itself (a held call run on approval), sorted. */
 export const RUN_META_KEYS: readonly string[] = Object.freeze(['mcpack/execution-id', 'mcpack/idempotency-key']);
 
-const DELIVERY_KEYS: ReadonlySet<string> = new Set(['n', 'tool', 'arguments', '_meta']);
+const DELIVERY_KEYS: ReadonlySet<string> = new Set(['n', 'tool', 'arguments', '_meta', 'journalBytes']);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -87,7 +92,8 @@ export function parseLedger(text: string): readonly Delivery[] {
       Number.isSafeInteger(parsed.n) &&
       typeof parsed.tool === 'string' &&
       'arguments' in parsed &&
-      (!('_meta' in parsed) || isRecord(parsed._meta));
+      (!('_meta' in parsed) || isRecord(parsed._meta)) &&
+      (!('journalBytes' in parsed) || (Number.isSafeInteger(parsed.journalBytes) && (parsed.journalBytes as number) >= 0));
     if (!valid) throw new Error(`ledger line ${index + 1} isn't a delivery record.`);
     deliveries.push(parsed as unknown as Delivery);
   });
@@ -106,6 +112,8 @@ export interface ExpectedDelivery {
   readonly arguments: Readonly<Record<string, unknown>>;
   /** True for a held call MCPack ran on approval; false for a direct call. */
   readonly ranOnApproval: boolean;
+  /** The `_meta` the caller sent with its calls, if any: none of its values may arrive in place of MCPack's. */
+  readonly callerMeta?: Readonly<Record<string, unknown>>;
 }
 
 export type DeliveryCheck = { readonly ok: true; readonly delivery: Delivery } | { readonly ok: false; readonly problem: string };
@@ -118,8 +126,10 @@ export type DeliveryCheck = { readonly ok: true; readonly delivery: Delivery } |
  *   agent sent: the gate forwards its validated canonical copy, never the
  *   caller's `plan_handle`;
  * - on a run on approval, `_meta` holding exactly MCPack's two run keys, each
- *   a non-empty string; on a direct call, no `_meta` at all (the caller's
- *   `_meta` never reaches the upstream).
+ *   a non-empty string and none the value the caller sent under that key
+ *   (`callerMeta`); on a direct call, no `_meta` at all. So the caller's
+ *   `_meta` never reaches the upstream, which the run shows only when the
+ *   caller sends one.
  */
 export function checkDelivery(deliveries: readonly Delivery[], expected: ExpectedDelivery): DeliveryCheck {
   const invoice = expected.arguments.invoice_id;
@@ -145,5 +155,8 @@ export function checkDelivery(deliveries: readonly Delivery[], expected: Expecte
   if (!keys.every((key) => typeof meta[key] === 'string' && meta[key] !== '')) {
     return { ok: false, problem: `${what} carried an empty or non-string MCPack _meta value` };
   }
+  const callerMeta = expected.callerMeta ?? {};
+  const passedOn = keys.find((key) => Object.hasOwn(callerMeta, key) && meta[key] === callerMeta[key]);
+  if (passedOn !== undefined) return { ok: false, problem: `${what} carried the caller's own _meta value for ${passedOn}, not MCPack's` };
   return { ok: true, delivery };
 }

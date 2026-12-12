@@ -90,6 +90,15 @@ describe('the ledger file', () => {
     expect(() => parseLedger('{"n":1,"tool":"x","arguments":{},"_meta":"k"}\n')).toThrow(/line 1/);
     expect(() => parseLedger('{"n":1,"tool":"x","arguments":{},"extra":1}\n')).toThrow(/line 1/);
   });
+
+  it("journalBytes, the journal's size when the call arrived, is kept when it is a whole number from 0, and fails the ledger otherwise", () => {
+    const read = parseLedger('{"n":1,"tool":"x","arguments":{},"journalBytes":4096}\n{"n":2,"tool":"x","arguments":{},"journalBytes":0}\n');
+    expect(read.map((delivery) => delivery.journalBytes)).toEqual([4096, 0]);
+    expect(parseLedger('{"n":1,"tool":"x","arguments":{}}\n')[0]!.journalBytes).toBeUndefined();
+    for (const bad of ['-1', '1.5', '"4096"', 'null', '1e300']) {
+      expect(() => parseLedger(`{"n":1,"tool":"x","arguments":{},"journalBytes":${bad}}\n`), bad).toThrow(/line 1/);
+    }
+  });
 });
 
 describe('checkDelivery', () => {
@@ -140,6 +149,27 @@ describe('checkDelivery', () => {
     const emptyDirect = goodLedger();
     emptyDirect[1] = { ...emptyDirect[1]!, _meta: {} };
     expect(check(emptyDirect, DIRECT)).toMatchObject({ ok: false });
+  });
+
+  it("the caller's own _meta never arrives: not on a direct call, and not in place of MCPack's values on a run on approval", () => {
+    const callerMeta = { 'e2e-agent/note': 'from the agent', 'mcpack/execution-id': 'exe_agent', 'mcpack/idempotency-key': 'idk_agent' };
+    for (const expected of [HELD, DIRECT, LOOKUP]) {
+      expect(check(goodLedger(), { ...expected, callerMeta })).toMatchObject({ ok: true });
+    }
+    const passedOn = goodLedger();
+    passedOn[2] = { ...passedOn[2]!, _meta: { ...RUN_META, 'mcpack/idempotency-key': 'idk_agent' } };
+    expect(check(passedOn, { ...HELD, callerMeta })).toEqual({
+      ok: false,
+      problem: "issue_refund for inv_1002 carried the caller's own _meta value for mcpack/idempotency-key, not MCPack's",
+    });
+    // Without callerMeta the same ledger passes: the check needs to know what the caller sent.
+    expect(check(passedOn, HELD)).toMatchObject({ ok: true });
+    const merged = goodLedger();
+    merged[2] = { ...merged[2]!, _meta: { ...RUN_META, 'e2e-agent/note': 'from the agent' } };
+    expect(check(merged, { ...HELD, callerMeta })).toMatchObject({ ok: false });
+    const direct = goodLedger();
+    direct[0] = { ...direct[0]!, _meta: { 'e2e-agent/note': 'from the agent' } };
+    expect(check(direct, { ...LOOKUP, callerMeta })).toEqual({ ok: false, problem: 'lookup_invoice for inv_1002 carried _meta, but it was a direct call' });
   });
 
   it('changed arguments fail: another amount, an added argument, plan_handle passed on, or keys out of canonical order', () => {

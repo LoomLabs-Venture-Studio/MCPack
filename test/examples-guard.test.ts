@@ -17,8 +17,28 @@
  * checked: static imports (type-only ones too), `export … from`, `import x =
  * require(…)`, `import('…')` types, dynamic `import(…)`, `require(…)` and
  * `import.meta.resolve(…)`. A dynamic form whose argument isn't a string
- * literal can't be checked, so it fails; so does `createRequire`, which loads
- * a module without any of these.
+ * literal can't be checked, so it fails.
+ *
+ * So do the routes around those forms, wherever they are named, in `.ts`,
+ * `.mjs` and `.cjs` alike:
+ * - loading by a name the scan can't follow: `createRequire` and
+ *   `getBuiltinModule` (named, or as a string in `x['…']`), the built-ins
+ *   `node:module` and `node:vm`, `require` other than called with a string
+ *   (aliased, `require.call`, `module.require`, `x.require`), CommonJS's
+ *   `module`, and `import.meta` other than `.url`, `.dirname`, `.filename`
+ *   or a call of `.resolve`;
+ * - running code built from text: `eval`, `Function` and a `.constructor`
+ *   (an async function's builds one).
+ * A name that only labels a property, a type or a class's constructor reads
+ * nothing and passes.
+ *
+ * **What a static scan can't close.** A name built at run time and looked up
+ * (`globalThis[name]`, `Reflect.get(x, name)`) reaches the same routes
+ * without naming them; and what a child process or a worker runs is a
+ * command line or a file path given as data (`examples/e2e/run.ts` starts
+ * processes). Those are left to review: the guard keeps the examples honest
+ * and catches every plain route; it is not a sandbox. A file under
+ * `examples/` that a child process runs is scanned like any other.
  *
  * The self-check tests run the scanner on small inline sources, so a scanner
  * that silently stops matching fails here too.
@@ -37,6 +57,18 @@ const SOURCE_EXTENSION = /\.[cm]?[jt]sx?$/;
 
 /** The package's own entries an example may import. */
 const PACKAGE_ENTRIES: ReadonlySet<string> = new Set(['@llvs/mcpack', '@llvs/mcpack/conformance']);
+
+/** Built-ins that load or run code by a name or a text the scan can't follow. */
+const LOADER_BUILTINS: ReadonlySet<string> = new Set(['node:module', 'node:vm']);
+
+/** Names refused wherever they are read: each loads a module, or runs code, by a name or a text the scan can't follow. */
+const ROUTE_NAMES: ReadonlySet<string> = new Set(['createRequire', 'getBuiltinModule', 'eval', 'Function', 'module']);
+
+/** Property names refused when read as `x['…']`: the same routes, and `require` and `constructor`. */
+const ROUTE_PROPERTIES: ReadonlySet<string> = new Set([...ROUTE_NAMES, 'require', 'constructor']);
+
+/** What `import.meta` may be read for: its URL, directory and file name, and a call of `resolve` (checked as a form). */
+const IMPORT_META_READS: ReadonlySet<string> = new Set(['url', 'dirname', 'filename', 'resolve']);
 
 /** One place a file names a module, or a form that can't be checked. */
 interface Reference {
@@ -71,15 +103,34 @@ function scriptKindOf(path: string): ts.ScriptKind {
 /** True for the `import` keyword's token (the callee of `import(…)`, the keyword of `import.meta`). */
 const isImportToken = (kind: ts.SyntaxKind): boolean => ts.tokenToString(kind) === 'import';
 
+/** True for `import.meta`. */
+const isImportMeta = (node: ts.Node): node is ts.MetaProperty =>
+  ts.isMetaProperty(node) && isImportToken(node.keywordToken) && node.name.text === 'meta';
+
 /** True for `import.meta.resolve`. */
-function isImportMetaResolve(node: ts.Expression): boolean {
-  return (
-    ts.isPropertyAccessExpression(node) &&
-    node.name.text === 'resolve' &&
-    ts.isMetaProperty(node.expression) &&
-    isImportToken(node.expression.keywordToken) &&
-    node.expression.name.text === 'meta'
-  );
+function isImportMetaResolve(node: ts.Node): boolean {
+  return ts.isPropertyAccessExpression(node) && node.name.text === 'resolve' && isImportMeta(node.expression);
+}
+
+/** True when `node` is the callee of a call: `node(…)`. */
+const isCallee = (node: ts.Node): boolean => ts.isCallExpression(node.parent) && node.parent.expression === node;
+
+/**
+ * True when the identifier only labels something and reads no value: a property's name in an object
+ * literal, a class or an interface (`{ require: true }`), or a type's name (`let f: Function`).
+ */
+function onlyLabels(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isTypeReferenceNode(parent)) return true;
+  const labelled =
+    ts.isPropertyAssignment(parent) ||
+    ts.isPropertyDeclaration(parent) ||
+    ts.isPropertySignature(parent) ||
+    ts.isMethodDeclaration(parent) ||
+    ts.isMethodSignature(parent) ||
+    ts.isGetAccessorDeclaration(parent) ||
+    ts.isSetAccessorDeclaration(parent);
+  return labelled && parent.name === node;
 }
 
 /** Every module reference in one source text. */
@@ -109,8 +160,19 @@ function moduleReferences(path: string, text: string): Reference[] {
       found.push({ line: lineOf(node), specifier: literalArgument(node), form: 'require()' });
     } else if (ts.isCallExpression(node) && isImportMetaResolve(node.expression)) {
       found.push({ line: lineOf(node), specifier: literalArgument(node), form: 'import.meta.resolve()' });
-    } else if (ts.isIdentifier(node) && node.text === 'createRequire') {
-      found.push({ line: lineOf(node), specifier: undefined, form: 'createRequire' });
+    } else if (ts.isIdentifier(node) && !onlyLabels(node)) {
+      // `require(…)` itself is the form above; any other read of `require` (aliased, `require.call`,
+      // `module.require`, `x.require`) loads by a name the scan can't follow.
+      if (node.text === 'require' && !isCallee(node)) found.push({ line: lineOf(node), specifier: undefined, form: 'require, not called' });
+      else if (ROUTE_NAMES.has(node.text)) found.push({ line: lineOf(node), specifier: undefined, form: node.text });
+    } else if (ts.isPropertyAccessExpression(node) && node.name.text === 'constructor') {
+      found.push({ line: lineOf(node), specifier: undefined, form: '.constructor' });
+    } else if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) && ROUTE_PROPERTIES.has(node.argumentExpression.text)) {
+      found.push({ line: lineOf(node), specifier: undefined, form: `['${node.argumentExpression.text}']` });
+    } else if (isImportMeta(node) && !(ts.isPropertyAccessExpression(node.parent) && IMPORT_META_READS.has(node.parent.name.text))) {
+      found.push({ line: lineOf(node), specifier: undefined, form: 'import.meta, read whole' });
+    } else if (isImportMetaResolve(node) && !isCallee(node)) {
+      found.push({ line: lineOf(node), specifier: undefined, form: 'import.meta.resolve, not called' });
     }
     ts.forEachChild(node, visit);
   };
@@ -120,6 +182,7 @@ function moduleReferences(path: string, text: string): Reference[] {
 
 /** Why `specifier`, named in `path` (relative to the repository root), isn't allowed; undefined when it is. */
 function disallowed(path: string, specifier: string): string | undefined {
+  if (LOADER_BUILTINS.has(specifier)) return "a built-in that loads or runs code by a name the guard can't check";
   if (specifier.startsWith('node:')) return undefined;
   if (specifier.startsWith('@modelcontextprotocol/')) return undefined;
   if (PACKAGE_ENTRIES.has(specifier)) return undefined;
@@ -218,6 +281,7 @@ describe('the guard itself (self-check on inline sources)', () => {
       `${at}:2 import():`,
       `${at}:3 require():`,
       `${at}:4 import.meta.resolve():`,
+      `${at}:5 import`,
       `${at}:5 createRequire:`,
     ]);
   });
@@ -236,6 +300,51 @@ describe('the guard itself (self-check on inline sources)', () => {
       "export { checkDelivery } from './ledger.js';",
       "const bin = import.meta.resolve('@llvs/mcpack');",
       "const later = await import('node:os');",
+    ].join('\n');
+    expect(check(text)).toEqual([]);
+  });
+
+  it('the routes around the checks fail: createRequire by element access, Function and eval, an aliased require, module.require (in .mjs, .cjs and .ts)', () => {
+    const cases: readonly (readonly [path: string, text: string])[] = [
+      // createRequire, reached without its name: node:module itself, or process.getBuiltinModule.
+      ['examples/e2e/fixture.mjs', "const m = await import('node:module');\nm['create' + 'Require'](import.meta.url)('../../src/index.js');"],
+      ['examples/e2e/fixture.mjs', "const m = process.getBuiltinModule('module');\nm.createRequire(import.meta.url)('../../src/index.js');"],
+      ['examples/e2e/fixture.mjs', "const m = await import('node:module');\nconst load = m['createRequire'];"],
+      ['examples/e2e/fixture.ts', "import vm from 'node:vm';\nnew vm.Script('1');"],
+      // Code built from text: Function, eval, a function's constructor.
+      ['examples/e2e/fixture.mjs', "const load = new Function('s', 'return import(s)');\nawait load('../../src/index.js');"],
+      ['examples/e2e/fixture.mjs', "await Function('return import(\"../../src/index.js\")')();"],
+      ['examples/e2e/fixture.mjs', "await (0, eval)(\"import('../../src/index.js')\");"],
+      ['examples/e2e/fixture.mjs', "await globalThis['Function']('return import(\"../../dist/index.js\")')();"],
+      ['examples/e2e/fixture.mjs', "await globalThis.eval(\"import('../../dist/index.js')\");"],
+      ['examples/e2e/fixture.mjs', "await (async () => {}).constructor('return import(\"../../src/index.js\")')();"],
+      // require, other than called with a string literal; module.require.
+      ['examples/e2e/fixture.cjs', "const r = require;\nr('../../src/index.js');"],
+      ['examples/e2e/fixture.cjs', "require.call(null, '../../src/index.js');"],
+      ['examples/e2e/fixture.cjs', "const { require: load } = { require };\nload('../../src/index.js');"],
+      ['examples/e2e/fixture.cjs', "module.require('../../src/index.js');"],
+      ['examples/e2e/fixture.cjs', "module['require']('../../src/index.js');"],
+      ['examples/e2e/fixture.cjs', "process.mainModule.require('../../src/index.js');"],
+      // import.meta.resolve, other than called.
+      ['examples/e2e/fixture.mjs', "const resolve = import.meta.resolve;\nresolve('../../dist/index.js');"],
+      ['examples/e2e/fixture.mjs', "const meta = import.meta;\nmeta.resolve('../../dist/index.js');"],
+    ];
+    const missed = cases.filter(([path, text]) => check(text, path).length === 0).map(([path, text]) => `${path}: ${text.split('\n').join(' ')}`);
+    expect(missed).toEqual([]);
+  });
+
+  it('names that only label a property, a type or a class constructor pass', () => {
+    const text = [
+      'class Failed extends Error {',
+      '  constructor(readonly role: string) {',
+      '    super(role);',
+      '  }',
+      '}',
+      'const flags = { require: true, eval: false, module: 1 };',
+      'interface Loader { require: boolean; Function: string }',
+      'let callback: Function | undefined;',
+      "const here = new URL('./gate.ts', import.meta.url);",
+      'const file = import.meta.filename;',
     ].join('\n');
     expect(check(text)).toEqual([]);
   });

@@ -37,13 +37,13 @@
  * STRIPE_SECRET_KEY and exits 2, starting nothing, as its scenario isn't in
  * this release. `--upstream counting`, the default, is the run below.
  *
- * Self-test: `MCPACK_E2E_FAULT=deliver-twice` makes the upstream record the
- * approved call twice, and `MCPACK_E2E_FAULT=drop-evidence` removes one
- * record from the sink's file before the audit. Each run must fail.
+ * Self-tests: `MCPACK_E2E_FAULT=<fault>` breaks one property the run proves,
+ * and the run must then fail (exit 1). `FAULTS` below lists them; CI runs
+ * each.
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -53,8 +53,8 @@ import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createApproverClient, readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
-import type { CallerEvidenceRecord, EvidenceRecord } from '@llvs/mcpack';
-import { checkDelivery, readLedger } from './ledger.js';
+import type { CallerEvidenceRecord, Checkpoint, EvidenceRecord, HoldView } from '@llvs/mcpack';
+import { canonicalise, checkDelivery, parseLedger } from './ledger.js';
 import type { ExpectedDelivery } from './ledger.js';
 import { STRIPE_SCENARIO_UNAVAILABLE, stripeKeyProblem } from './stripe.js';
 
@@ -67,8 +67,19 @@ const WAIT_MS = 60_000;
 /** How often the agent checks back while a hold runs. */
 const POLL_MS = 200;
 
-const FAULTS = ['deliver-twice', 'drop-evidence'] as const;
-type Fault = (typeof FAULTS)[number];
+/** The self-tests, each with what it breaks. Every one must make the run exit 1. */
+const FAULTS = {
+  'deliver-twice': 'the upstream records the call MCPack runs on approval twice',
+  'deliver-at-shutdown': 'the upstream records the call MCPack ran on approval again while the gate stops',
+  'drop-evidence': "one record is removed from the middle of the sink's first file before the audit",
+  'drop-first-evidence': "the sink's first record is removed before the audit, as if the drain had never sent it",
+  'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
+  'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
+  'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
+} as const;
+type Fault = keyof typeof FAULTS;
+/** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
+const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery']);
 
 const PLAN = {
   goal: 'Refund two invoices for one customer',
@@ -80,6 +91,16 @@ const LOOKUP = { invoice_id: 'inv_1002' };
 const SMALL_REFUND = { invoice_id: 'inv_1001', amount: 2_500 };
 /** Over the rulebook's approval threshold for issue_refund (10,000 cents): held for finance. */
 const LARGE_REFUND = { invoice_id: 'inv_1002', amount: 25_000 };
+/**
+ * The `_meta` the agent sends with every call. The gate must pass none of it on: a direct call reaches the
+ * upstream without `_meta`, and a run on approval with MCPack's own two keys only. The agent even sends
+ * those two keys, with values of its own, which must not arrive in place of MCPack's.
+ */
+const AGENT_META = {
+  'e2e-agent/note': "the agent's own _meta: the gate must not pass it on",
+  'mcpack/execution-id': 'exe_chosen_by_the_agent',
+  'mcpack/idempotency-key': 'idk_chosen_by_the_agent',
+};
 
 // ─── Output and checks ─────────────────────────────────────────────────────────
 
@@ -138,6 +159,24 @@ interface ToolResult {
 
 const textOf = (result: ToolResult): string => result.content?.find((part) => part.type === 'text')?.text ?? '';
 
+/** `text` parsed as JSON, or undefined when it isn't JSON. */
+function parsed(text: string | undefined): unknown {
+  try {
+    return text === undefined ? undefined : (JSON.parse(text) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `value` is `expected` (canonical JSON text), compared in canonical form. */
+function sameJson(value: unknown, expected: string): boolean {
+  try {
+    return canonicalise(value) === expected;
+  } catch {
+    return false;
+  }
+}
+
 /** The result's text as a JSON object, or `{}`. */
 function bodyOf(result: ToolResult): Record<string, unknown> {
   try {
@@ -186,19 +225,53 @@ function mcpack(args: readonly string[]): Promise<{ readonly code: number | null
 /** The fault this run injects (the example's self-test), from MCPACK_E2E_FAULT. */
 function faultOf(value: string | undefined): Fault | undefined {
   if (value === undefined || value === '') return undefined;
-  if ((FAULTS as readonly string[]).includes(value)) return value as Fault;
-  out(`MCPACK_E2E_FAULT must be one of ${FAULTS.join(', ')}, or unset`);
+  if (Object.hasOwn(FAULTS, value)) return value as Fault;
+  out(`MCPACK_E2E_FAULT must be one of ${Object.keys(FAULTS).join(', ')}, or unset`);
   process.exit(2);
 }
 
-/** Remove one record from the middle of the sink's first evidence file (the drop-evidence self-test). */
-function dropOneEvidenceRecord(evidenceDir: string): void {
+/**
+ * The view-differs self-test: the hold's view with another amount in what the approver is shown (the request,
+ * its display and the facts), as a gate defect could show it. What runs is unchanged.
+ */
+function withOtherAmount(view: HoldView, amount: number): HoldView {
+  if (view.request === undefined) return view;
+  const args = { ...view.request.args, amount };
+  const facts = view.statement === undefined ? undefined : { ...view.statement.facts, measure: amount, cumulative: amount };
+  return {
+    ...view,
+    request: { tool: view.request.tool, args },
+    requestDisplay: JSON.stringify({ tool: view.request.tool, args: JSON.parse(canonicalise(args)) as unknown }),
+    ...(view.statement === undefined || facts === undefined ? {} : { statement: { ...view.statement, facts } }),
+  };
+}
+
+/** Remove the record at line `index` (from 0) of the sink's first evidence file (the drop-evidence self-tests). */
+function dropEvidenceRecord(evidenceDir: string, index: number): void {
   const first = readdirSync(evidenceDir).filter((name) => /^evidence-\d{16}\.jsonl$/.test(name)).sort()[0];
   if (first === undefined) return;
   const file = join(evidenceDir, first);
   const lines = readFileSync(file, 'utf8').split('\n');
-  lines.splice(1, 1);
+  lines.splice(index, 1);
   writeFileSync(file, lines.join('\n'));
+}
+
+/**
+ * The last checkpoint in a `checkpoints.jsonl` (docs/evidence.md): one per line, in the order appended;
+ * blank lines skipped; a last line without its newline is an append that never completed, so it is ignored.
+ */
+function lastCheckpoint(file: string): Checkpoint | undefined {
+  if (!existsSync(file)) return undefined;
+  const text = readFileSync(file, 'utf8');
+  const complete = text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter((line) => line.trim() !== '');
+  const last = complete[complete.length - 1];
+  return last === undefined ? undefined : (JSON.parse(last) as Checkpoint);
+}
+
+/** Remove the last checkpoint from a `checkpoints.jsonl` (the drop-last-checkpoint self-test). */
+function dropLastCheckpoint(file: string): void {
+  const lines = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '');
+  writeFileSync(file, lines.slice(0, -1).map((line) => `${line}\n`).join(''));
 }
 
 // ─── The run ───────────────────────────────────────────────────────────────────
@@ -236,7 +309,7 @@ const tokenFile = join(runDir, 'approver.token');
 
 out('MCPack end-to-end example: proxy mode, a plan, a held refund, an approval, one run, verified evidence');
 out(`run directory: ${runDir}`);
-if (fault !== undefined) out(`self-test: MCPACK_E2E_FAULT=${fault}; this run must fail`);
+if (fault !== undefined) out(`self-test: MCPACK_E2E_FAULT=${fault} (${FAULTS[fault]}); this run must fail`);
 
 /** The gate's stderr: MCPack's operator lines, the upstream's, and the gate's own `e2e-gate:` lines. */
 const gateLines: string[] = [];
@@ -262,7 +335,7 @@ try {
     command: process.execPath,
     // The gate runs under the same TypeScript loader as this script (tsx).
     args: [...process.execArgv, GATE, runDir],
-    env: { ...getDefaultEnvironment(), ...(fault === 'deliver-twice' ? { MCPACK_E2E_FAULT: fault } : {}) },
+    env: { ...getDefaultEnvironment(), ...(fault !== undefined && UPSTREAM_FAULTS.has(fault) ? { MCPACK_E2E_FAULT: fault } : {}) },
     stderr: 'pipe',
   });
   // With stderr: 'pipe', the transport gives the gate's stderr as a stream at once, before the gate starts.
@@ -282,8 +355,10 @@ try {
   }
   check(true, 'agent', 'connected to the gate over stdio (MCPack started the counting upstream)');
   const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
-    (await agent!.callTool({ name, arguments: args }, { timeout: WAIT_MS })) as ToolResult;
-  const deliveries = (): number => readLedger(ledgerFile).length;
+    (await agent!.callTool({ name, arguments: args, _meta: AGENT_META }, { timeout: WAIT_MS })) as ToolResult;
+  /** The ledger's text as the upstream has written it so far ('' before its first delivery). */
+  const ledgerText = (): string => (existsSync(ledgerFile) ? readFileSync(ledgerFile, 'utf8') : '');
+  const deliveries = (): number => parseLedger(ledgerText()).length;
   /** Check-backs sent (each is recorded as a `denied` record with rule hold.check_back). */
   let checkBacks = 0;
   const checkBack = (holdId: string, through: 'direct' | 'call_tool' = 'direct'): Promise<ToolResult> => {
@@ -373,15 +448,25 @@ try {
     JSON.stringify(pending.holds.map((h) => h.holdId)),
   );
 
-  const view = await approver.getHold(holdId);
+  const fetched = await approver.getHold(holdId);
+  const view = fault === 'view-differs' && fetched !== undefined ? withOtherAmount(fetched, SMALL_REFUND.amount) : fetched;
   const facts = Object.entries(view?.statement?.facts ?? {})
     .map(([name, value]) => `${name} ${typeof value === 'object' ? '(shortened)' : String(value)}`)
     .join(', ');
+  // What the approver decides on must be what the agent sent, and so what will run: the exact request
+  // (for recomputing its digest), the display a screen renders, and the facts the gate read from it.
+  const heldRequest = canonicalise({ tool: 'issue_refund', args: LARGE_REFUND });
   check(
-    view !== undefined && view.status === 'pending' && view.selfApproval === false && view.requestDisplay !== undefined,
+    view !== undefined &&
+      view.status === 'pending' &&
+      view.selfApproval === false &&
+      sameJson(view.request, heldRequest) &&
+      sameJson(parsed(view.requestDisplay), heldRequest) &&
+      view.statement?.facts.measure === LARGE_REFUND.amount &&
+      view.statement.facts.target === LARGE_REFUND.invoice_id,
     'approver',
-    `getHold: ${facts}; request ${view?.requestDisplay ?? '?'}; not a self-approval`,
-    JSON.stringify(view),
+    `getHold: ${facts}; request ${view?.requestDisplay ?? '?'}; the request, its display, the measure and the target are what the agent sent; not a self-approval`,
+    `the held request is ${heldRequest}; the view: ${JSON.stringify(view)}`,
   );
 
   const decided = await approver.decide(holdId, { decision: 'approve', statementDigest: view.statementDigest });
@@ -424,26 +509,29 @@ try {
     `${direct} | ${viaCallTool}`,
   );
 
-  const ledger = readLedger(ledgerFile);
-  const expectOnce = (expected: ExpectedDelivery): string => {
-    const verdict = checkDelivery(ledger, expected);
+  const ledgerBeforeStop = ledgerText();
+  const ledger = parseLedger(ledgerBeforeStop);
+  const expectOnce = (expected: ExpectedDelivery, received = ledger): string => {
+    const verdict = checkDelivery(received, expected);
     return verdict.ok ? '' : verdict.problem;
   };
-  const heldProblem = expectOnce({ tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true });
+  const EXPECTED: readonly ExpectedDelivery[] = [
+    { tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true, callerMeta: AGENT_META },
+    { tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false, callerMeta: AGENT_META },
+    { tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false, callerMeta: AGENT_META },
+  ];
+  const heldProblem = expectOnce(EXPECTED[0]!);
   check(
     heldProblem === '',
     'ledger',
-    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key`,
+    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key with MCPack's values, not the agent's`,
     heldProblem,
   );
-  const directProblems = [
-    expectOnce({ tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false }),
-    expectOnce({ tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false }),
-  ].filter((problem) => problem !== '');
+  const directProblems = EXPECTED.slice(1).map((expected) => expectOnce(expected)).filter((problem) => problem !== '');
   check(
     directProblems.length === 0 && ledger.length === 3,
     'ledger',
-    `issue_refund ${SMALL_REFUND.invoice_id} and lookup_invoice ${LOOKUP.invoice_id}: delivered once each, without _meta; ${ledger.length} deliveries in all`,
+    `issue_refund ${SMALL_REFUND.invoice_id} and lookup_invoice ${LOOKUP.invoice_id}: delivered once each, without the _meta the agent sent; ${ledger.length} deliveries in all`,
     [...directProblems, `${ledger.length} deliveries`].join('; '),
   );
 
@@ -459,19 +547,49 @@ try {
     `the gate exited without finishing handle.destroy():\n${gateLines.join('\n')}`,
   );
 
+  // Nothing may reach the upstream while the gate stops (a retried run, the sweep, a re-dispatch).
+  // The gate's stderr has ended, and the upstream shares it, so the upstream has exited too.
+  const ledgerAfterStop = ledgerText();
+  let afterProblems: string[];
+  try {
+    const after = parseLedger(ledgerAfterStop);
+    afterProblems = [`${after.length} deliveries after the shutdown, ${ledger.length} before it`, ...EXPECTED.map((expected) => expectOnce(expected, after))];
+  } catch (error) {
+    afterProblems = [messageOf(error)];
+  }
+  check(
+    ledgerAfterStop === ledgerBeforeStop,
+    'ledger',
+    `read again after the gate stopped: unchanged, ${ledger.length} deliveries; nothing reached the upstream during the shutdown`,
+    afterProblems.filter((problem) => problem !== '').join('\n'),
+  );
+
   // ── The auditor ───────────────────────────────────────────────────────────
-  if (fault === 'drop-evidence') dropOneEvidenceRecord(evidenceDir);
+  if (fault === 'drop-evidence') dropEvidenceRecord(evidenceDir, 1);
+  if (fault === 'drop-first-evidence') dropEvidenceRecord(evidenceDir, 0);
+  const checkpointsFile = join(evidenceDir, 'checkpoints.jsonl');
+  if (fault === 'drop-last-checkpoint') dropLastCheckpoint(checkpointsFile);
   const records = await readFileSinkRecords(evidenceDir);
   const setting = { alg: 'sha384', contentKeyId: keyIds.content!, principalKeyId: keyIds.principal! } as const;
   const chain = verifyEvidenceChain(records, { setting });
+  /** The sink's records, their shapes checked by verifyEvidenceChain (nothing below runs unless it passed). */
+  const evidence = records as readonly EvidenceRecord[];
+  // verifyEvidenceChain checks the records it is given; that they start at the deployment's
+  // first record is the auditor's to require (without `after`, any first evidenceSeq is accepted).
+  const firstSeq = evidence[0]?.evidenceSeq;
+  const lastSeq = chain.ok ? chain.last?.evidenceSeq : undefined;
   check(
-    chain.ok && chain.last !== null,
+    chain.ok && firstSeq === 1 && lastSeq === records.length,
     'auditor',
-    `readFileSinkRecords and verifyEvidenceChain (sha384, ${setting.contentKeyId}/${setting.principalKeyId}): ${records.length} records, evidenceSeq 1-${chain.ok ? chain.last?.evidenceSeq : '?'}, every hash recomputed`,
-    chain.ok ? 'no records' : `${chain.problem} at record ${chain.index}: ${chain.message}`,
+    `readFileSinkRecords and verifyEvidenceChain (sha384, ${setting.contentKeyId}/${setting.principalKeyId}): ${records.length} records, evidenceSeq ${firstSeq ?? '?'}-${lastSeq ?? '?'}, from the deployment's first record with none missing, every hash recomputed`,
+    !chain.ok
+      ? `${chain.problem} at record ${chain.index}: ${chain.message}`
+      : firstSeq === undefined
+        ? 'the sink holds no records'
+        : `the sink's first record is evidenceSeq ${firstSeq}, not 1: it is missing the deployment's first records (${records.length} records through evidenceSeq ${String(lastSeq)})`,
   );
 
-  const caller = (records as readonly EvidenceRecord[]).filter((record): record is CallerEvidenceRecord => 'principalKey' in record);
+  const caller = evidence.filter((record): record is CallerEvidenceRecord => 'principalKey' in record);
   const ofHold = (phase: string, extra: (record: CallerEvidenceRecord) => boolean = () => true): CallerEvidenceRecord[] =>
     caller.filter((record) => record.holdId === holdId && record.phase === phase && extra(record));
   const heldRecords = ofHold('held', (record) => record.rulesFired.includes('hold.threshold'));
@@ -485,49 +603,153 @@ try {
   const [approval] = approvals;
   const [run] = runs;
   const [completion] = completions;
+  const [refused] = refusedDeny;
+  // The hold's records, in order, are exactly these and nothing else (no second run, no duplicate
+  // uncertain, no expiry). Only the run's completion and the refused deny may come in either order:
+  // the run goes on while the approver decides again, unless the repeated approval saw it completed.
+  const tagOf = (record: CallerEvidenceRecord): string => `${record.phase} ${record.outcome} (${record.rulesFired.join(', ')})`;
+  const holdSequence = caller.filter((record) => record.holdId === holdId).map(tagOf);
+  const [HELD, APPROVED, RAN, DONE, REFUSED] = [
+    'held hold (hold.threshold)',
+    'approval allow (approval.approved)',
+    'authorized allow (hold.run)',
+    'completed allow (hold.completed)',
+    'approval deny (approval.already_decided)',
+  ];
+  const holdSequences = [[HELD, APPROVED, RAN, DONE, REFUSED], ...(repeat.ok && repeat.status === 'completed' ? [] : [[HELD, APPROVED, RAN, REFUSED, DONE]])];
+  const sequenceOk = holdSequences.some((expected) => JSON.stringify(expected) === JSON.stringify(holdSequence));
   const earlyCheckBacks = checkBackRecords.filter((record) => held1 !== undefined && approval !== undefined && record.evidenceSeq > held1.evidenceSeq && record.evidenceSeq < approval.evidenceSeq);
   check(
-    heldRecords.length === 1 &&
+    sequenceOk &&
+      heldRecords.length === 1 &&
       approvals.length === 1 &&
       approval!.approval?.approverKind === 'static' &&
       approval!.approval.selfApproval === false &&
       runs.length === 1 &&
       run!.evidenceSeq === approval!.evidenceSeq + 1 &&
-      run!.approval?.statementDigest === approval!.approval.statementDigest &&
+      // The approval, and the run it started, name the statement the approver was shown.
+      approval!.approval.statementDigest === view.statementDigest &&
+      run!.approval?.statementDigest === view.statementDigest &&
       completions.length === 1 &&
       completion!.evidenceSeq > run!.evidenceSeq &&
       held1!.evidenceSeq < approval!.evidenceSeq &&
       earlyCheckBacks.length === 1 &&
       checkBackRecords.length === checkBacks &&
-      refusedDeny.length === 1,
+      refusedDeny.length === 1 &&
+      // The hold's own records name one request: the one held.
+      [approval!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
     'auditor',
-    `the hold's records: held (hold.threshold); denied (hold.check_back) for the early check-back, ${checkBacks} in all; approval (static, selfApproval false) just before the one authorized; one completed; the refused deny (approval.already_decided)`,
+    `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then completed (hold.completed) and the refused deny (approval.already_decided); ` +
+      `the approval (static, selfApproval false) just before the authorized, both naming the statement digest the approver was shown; one argHash on the held, approval and completed records; ` +
+      `denied (hold.check_back) for the early check-back, ${checkBacks} in all`,
     JSON.stringify(
       caller
         .filter((record) => record.holdId === holdId || record.rulesFired.includes('hold.check_back'))
-        .map((record) => ({ evidenceSeq: record.evidenceSeq, phase: record.phase, outcome: record.outcome, rules: record.rulesFired, holdId: record.holdId, approval: record.approval?.decision })),
-    ),
+        .map((record) => ({
+          evidenceSeq: record.evidenceSeq,
+          phase: record.phase,
+          outcome: record.outcome,
+          rules: record.rulesFired,
+          holdId: record.holdId,
+          argHash: record.argHash,
+          approval: record.approval?.decision,
+          statementDigest: record.approval?.statementDigest,
+        })),
+    ) + `; the view's statement digest: ${view.statementDigest}; the hold's sequence: ${JSON.stringify(holdSequence)}`,
   );
 
   const planRecords = caller.filter((record) => record.phase === 'plan' && record.outcome === 'allow');
   const planRequired = caller.filter((record) => record.phase === 'denied' && record.rulesFired.includes('plan.required'));
   const ranDirectly = (tool: string, planned: boolean): boolean =>
     ['authorized', 'completed'].every(
-      (phase) => caller.filter((record) => record.tool === tool && record.phase === phase && record.holdId === null && (record.planId !== null) === planned).length === 1,
+      (phase) =>
+        caller.filter(
+          (record) => record.tool === tool && record.phase === phase && record.outcome === 'allow' && record.holdId === null && (record.planId !== null) === planned,
+        ).length === 1,
     );
   const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
+  // Every record is accounted for: the hold's 5, one per check-back, and the 6 named here.
+  const expectedCallerRecords = 5 + checkBacks + 6;
+  const [firstRecord] = evidence;
+  const gaps = evidence.filter((record) => record.phase === 'gap' || record.phase === 'alarm_gap');
   check(
     planRecords.length === 1 &&
       planRequired.length === 1 &&
       ranDirectly('lookup_invoice', false) &&
       ranDirectly('issue_refund', true) &&
-      upstreamRecords.every((record) => record.upstream === 'counting'),
+      upstreamRecords.every((record) => record.upstream === 'counting') &&
+      caller.length === expectedCallerRecords &&
+      firstRecord?.phase === 'checkpoint' &&
+      firstRecord.reason === 'first' &&
+      gaps.length === 0,
     'auditor',
-    `the other records: the plan (allow); denied (plan.required); authorized and completed for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"`,
-    JSON.stringify(caller.map((record) => ({ evidenceSeq: record.evidenceSeq, phase: record.phase, tool: record.tool, rules: record.rulesFired, upstream: record.upstream }))),
+    `the other records: the plan (allow); denied (plan.required); authorized and completed (allow) for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"; ` +
+      `${caller.length} caller records, each accounted for; the first record is the deployment's first checkpoint; no gap or alarm_gap record`,
+    JSON.stringify(
+      evidence.map((record) =>
+        'principalKey' in record
+          ? { evidenceSeq: record.evidenceSeq, phase: record.phase, outcome: record.outcome, tool: record.tool, rules: record.rulesFired, holdId: record.holdId, upstream: record.upstream }
+          : { evidenceSeq: record.evidenceSeq, phase: record.phase },
+      ),
+    ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected`,
   );
 
-  const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', join(evidenceDir, 'checkpoints.jsonl')]);
+  // Evidence before acting: the gate writes a call's authorized record, durably, before the call may run.
+  // The upstream noted the journal's size as each call arrived; `mcpack journal verify` on a copy of that
+  // many bytes says which evidence records they held (complete batches only: a batch still being written
+  // is reported as the tail, not read). Its seq must start at 1: a compaction would have replaced the file.
+  const journalNow = readFileSync(join(journalDir, 'journal'));
+  const authorizedRecords = caller.filter((record) => record.phase === 'authorized');
+  const seenAtDelivery: string[] = [];
+  const evidenceProblems: string[] =
+    authorizedRecords.length === ledger.length ? [] : [`${authorizedRecords.length} authorized records for ${ledger.length} deliveries`];
+  for (const [index, delivery] of ledger.entries()) {
+    const what = `delivery ${delivery.n} (${delivery.tool})`;
+    const authorized = authorizedRecords[index];
+    const completed = caller.find(
+      (record) =>
+        authorized !== undefined &&
+        record.phase === 'completed' &&
+        record.tool === authorized.tool &&
+        record.holdId === authorized.holdId &&
+        record.evidenceSeq > authorized.evidenceSeq,
+    );
+    if (authorized === undefined || completed === undefined || authorized.tool !== delivery.tool || (authorized.holdId !== null) !== (delivery._meta !== undefined)) {
+      evidenceProblems.push(`${what}: no authorized and completed record of its own, in delivery order`);
+      continue;
+    }
+    if (delivery.journalBytes === undefined || delivery.journalBytes > journalNow.length) {
+      evidenceProblems.push(`${what}: the ledger notes no journal size within the journal (${String(delivery.journalBytes)} of ${journalNow.length} bytes)`);
+      continue;
+    }
+    const copy = join(runDir, `journal-at-delivery-${delivery.n}`);
+    mkdirSync(copy, { mode: 0o700 });
+    writeFileSync(join(copy, 'journal'), journalNow.subarray(0, delivery.journalBytes), { mode: 0o600 });
+    const atDelivery = await mcpack(['journal', 'verify', copy, '--json']);
+    const prefix = parsed(atDelivery.stdout) as { seq?: { first?: unknown } | null; evidenceSeq?: { last?: unknown } | null; damage?: unknown } | undefined;
+    const heldThrough = prefix?.evidenceSeq?.last;
+    if (atDelivery.code !== 0 || prefix?.damage !== null || prefix.seq?.first !== 1 || typeof heldThrough !== 'number') {
+      evidenceProblems.push(`${what}: mcpack journal verify on the journal's first ${delivery.journalBytes} bytes: exit ${atDelivery.code}: ${atDelivery.stdout.trim()} ${atDelivery.stderr.trim()}`);
+      continue;
+    }
+    if (!(authorized.evidenceSeq <= heldThrough && heldThrough < completed.evidenceSeq)) {
+      evidenceProblems.push(
+        `${what}: when it arrived the journal held evidence through evidenceSeq ${heldThrough}, ` +
+          `but its authorized record is evidenceSeq ${authorized.evidenceSeq} and its completed record ${completed.evidenceSeq}`,
+      );
+      continue;
+    }
+    seenAtDelivery.push(`${authorized.evidenceSeq} <= ${heldThrough} < ${completed.evidenceSeq}`);
+  }
+  check(
+    evidenceProblems.length === 0,
+    'auditor',
+    `evidence before acting: as each of the ${ledger.length} calls reached the upstream, the journal already held its authorized record and not yet its completed one ` +
+      `(mcpack journal verify on the journal's bytes as the upstream found them; authorized <= held < completed: ${seenAtDelivery.join(', ')})`,
+    evidenceProblems.join('\n'),
+  );
+
+  const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', checkpointsFile]);
   let report: { damage?: unknown; evidenceSeq?: { last?: unknown }; checkpoints?: { count?: unknown; divergence?: unknown } } = {};
   try {
     report = JSON.parse(verified.stdout) as typeof report;
@@ -540,6 +762,20 @@ try {
     'auditor',
     `mcpack journal verify --json --checkpoints: no damage, no divergence (${String(report.checkpoints?.count)} checkpoints); the sink's last evidenceSeq ${String(sinkLast)} is the journal's`,
     `exit ${verified.code}: ${verified.stdout.trim()} ${verified.stderr.trim()}`,
+  );
+
+  // No divergence says only that each checkpoint matches the journal. The shutdown's last checkpoint must
+  // also anchor everything the sink holds, so a rewrite of the sink's tail can't go unnoticed.
+  const latest = lastCheckpoint(checkpointsFile);
+  const tail = chain.ok ? chain.last : null;
+  const short = (digest: string): string => `${digest.slice(0, 'sha384:'.length + 12)}…`;
+  check(
+    latest !== undefined && tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash,
+    'auditor',
+    `checkpoints.jsonl: the last checkpoint anchors the sink's last record (evidenceSeq ${String(tail?.evidenceSeq)}, evidenceHead ${tail === null ? '?' : short(tail.hash)})`,
+    latest === undefined
+      ? `${checkpointsFile} holds no checkpoint`
+      : `the last checkpoint names evidenceSeq ${latest.evidenceSeq} (${latest.evidenceHead}), but the sink's last record is evidenceSeq ${String(tail?.evidenceSeq)} (${String(tail?.hash)})`,
   );
 
   out(`PASS  all ${checks} checks in ${((performance.now() - started) / 1000).toFixed(1)} s`);

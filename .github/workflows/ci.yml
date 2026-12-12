@@ -408,7 +408,9 @@ jobs:
   # SC2: the end-to-end example, without credentials (examples/e2e; D-20-08,
   # Q10). A plan, a held refund, an approval through the approver API, one run
   # on approval, then the evidence chain and the journal verified. Runs only
-  # the pinned tsx from the lockfile; uses no secrets.
+  # the pinned tsx from the lockfile; uses no secrets. Then each self-test
+  # (MCPACK_E2E_FAULT, run.ts's FAULTS) breaks one property the run proves,
+  # and must make the run exit 1, not 0 and not 2 (an unknown fault).
   e2e-example:
     name: e2e-example (${{ matrix.os }}, Node 22.13.0)
     runs-on: ${{ matrix.os }}
@@ -433,3 +435,52 @@ jobs:
 
       - name: The end-to-end example
         run: npm run example:e2e
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=deliver-twice fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=deliver-twice npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=deliver-twice: exit $code"
+          test "$code" -eq 1
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=deliver-at-shutdown fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=deliver-at-shutdown npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=deliver-at-shutdown: exit $code"
+          test "$code" -eq 1
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=drop-evidence fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=drop-evidence npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=drop-evidence: exit $code"
+          test "$code" -eq 1
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=drop-first-evidence fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=drop-first-evidence npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=drop-first-evidence: exit $code"
+          test "$code" -eq 1
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=view-differs fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=view-differs npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=view-differs: exit $code"
+          test "$code" -eq 1
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=drop-last-checkpoint fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=drop-last-checkpoint npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=drop-last-checkpoint: exit $code"
+          test "$code" -eq 1
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=evidence-after-delivery fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=evidence-after-delivery npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=evidence-after-delivery: exit $code"
+          test "$code" -eq 1
