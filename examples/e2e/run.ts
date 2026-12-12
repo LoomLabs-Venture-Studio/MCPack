@@ -53,8 +53,8 @@ import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createApproverClient, readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
-import type { CallerEvidenceRecord, EvidenceRecord } from '@llvs/mcpack';
-import { checkDelivery, parseLedger } from './ledger.js';
+import type { CallerEvidenceRecord, EvidenceRecord, HoldView } from '@llvs/mcpack';
+import { canonicalise, checkDelivery, parseLedger } from './ledger.js';
 import type { ExpectedDelivery } from './ledger.js';
 import { STRIPE_SCENARIO_UNAVAILABLE, stripeKeyProblem } from './stripe.js';
 
@@ -73,6 +73,7 @@ const FAULTS = {
   'deliver-at-shutdown': 'the upstream records the call MCPack ran on approval again while the gate stops',
   'drop-evidence': "one record is removed from the middle of the sink's first file before the audit",
   'drop-first-evidence': "the sink's first record is removed before the audit, as if the drain had never sent it",
+  'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
@@ -146,6 +147,24 @@ interface ToolResult {
 
 const textOf = (result: ToolResult): string => result.content?.find((part) => part.type === 'text')?.text ?? '';
 
+/** `text` parsed as JSON, or undefined when it isn't JSON. */
+function parsed(text: string | undefined): unknown {
+  try {
+    return text === undefined ? undefined : (JSON.parse(text) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `value` is `expected` (canonical JSON text), compared in canonical form. */
+function sameJson(value: unknown, expected: string): boolean {
+  try {
+    return canonicalise(value) === expected;
+  } catch {
+    return false;
+  }
+}
+
 /** The result's text as a JSON object, or `{}`. */
 function bodyOf(result: ToolResult): Record<string, unknown> {
   try {
@@ -197,6 +216,22 @@ function faultOf(value: string | undefined): Fault | undefined {
   if (Object.hasOwn(FAULTS, value)) return value as Fault;
   out(`MCPACK_E2E_FAULT must be one of ${Object.keys(FAULTS).join(', ')}, or unset`);
   process.exit(2);
+}
+
+/**
+ * The view-differs self-test: the hold's view with another amount in what the approver is shown (the request,
+ * its display and the facts), as a gate defect could show it. What runs is unchanged.
+ */
+function withOtherAmount(view: HoldView, amount: number): HoldView {
+  if (view.request === undefined) return view;
+  const args = { ...view.request.args, amount };
+  const facts = view.statement === undefined ? undefined : { ...view.statement.facts, measure: amount, cumulative: amount };
+  return {
+    ...view,
+    request: { tool: view.request.tool, args },
+    requestDisplay: JSON.stringify({ tool: view.request.tool, args: JSON.parse(canonicalise(args)) as unknown }),
+    ...(view.statement === undefined || facts === undefined ? {} : { statement: { ...view.statement, facts } }),
+  };
 }
 
 /** Remove the record at line `index` (from 0) of the sink's first evidence file (the drop-evidence self-tests). */
@@ -383,15 +418,25 @@ try {
     JSON.stringify(pending.holds.map((h) => h.holdId)),
   );
 
-  const view = await approver.getHold(holdId);
+  const fetched = await approver.getHold(holdId);
+  const view = fault === 'view-differs' && fetched !== undefined ? withOtherAmount(fetched, SMALL_REFUND.amount) : fetched;
   const facts = Object.entries(view?.statement?.facts ?? {})
     .map(([name, value]) => `${name} ${typeof value === 'object' ? '(shortened)' : String(value)}`)
     .join(', ');
+  // What the approver decides on must be what the agent sent, and so what will run: the exact request
+  // (for recomputing its digest), the display a screen renders, and the facts the gate read from it.
+  const heldRequest = canonicalise({ tool: 'issue_refund', args: LARGE_REFUND });
   check(
-    view !== undefined && view.status === 'pending' && view.selfApproval === false && view.requestDisplay !== undefined,
+    view !== undefined &&
+      view.status === 'pending' &&
+      view.selfApproval === false &&
+      sameJson(view.request, heldRequest) &&
+      sameJson(parsed(view.requestDisplay), heldRequest) &&
+      view.statement?.facts.measure === LARGE_REFUND.amount &&
+      view.statement.facts.target === LARGE_REFUND.invoice_id,
     'approver',
-    `getHold: ${facts}; request ${view?.requestDisplay ?? '?'}; not a self-approval`,
-    JSON.stringify(view),
+    `getHold: ${facts}; request ${view?.requestDisplay ?? '?'}; the request, its display, the measure and the target are what the agent sent; not a self-approval`,
+    `the held request is ${heldRequest}; the view: ${JSON.stringify(view)}`,
   );
 
   const decided = await approver.decide(holdId, { decision: 'approve', statementDigest: view.statementDigest });
@@ -526,6 +571,7 @@ try {
   const [approval] = approvals;
   const [run] = runs;
   const [completion] = completions;
+  const [refused] = refusedDeny;
   const earlyCheckBacks = checkBackRecords.filter((record) => held1 !== undefined && approval !== undefined && record.evidenceSeq > held1.evidenceSeq && record.evidenceSeq < approval.evidenceSeq);
   check(
     heldRecords.length === 1 &&
@@ -534,20 +580,33 @@ try {
       approval!.approval.selfApproval === false &&
       runs.length === 1 &&
       run!.evidenceSeq === approval!.evidenceSeq + 1 &&
-      run!.approval?.statementDigest === approval!.approval.statementDigest &&
+      // The approval, and the run it started, name the statement the approver was shown.
+      approval!.approval.statementDigest === view.statementDigest &&
+      run!.approval?.statementDigest === view.statementDigest &&
       completions.length === 1 &&
       completion!.evidenceSeq > run!.evidenceSeq &&
       held1!.evidenceSeq < approval!.evidenceSeq &&
       earlyCheckBacks.length === 1 &&
       checkBackRecords.length === checkBacks &&
-      refusedDeny.length === 1,
+      refusedDeny.length === 1 &&
+      // The hold's own records name one request: the one held.
+      [approval!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
     'auditor',
-    `the hold's records: held (hold.threshold); denied (hold.check_back) for the early check-back, ${checkBacks} in all; approval (static, selfApproval false) just before the one authorized; one completed; the refused deny (approval.already_decided)`,
+    `the hold's records: held (hold.threshold); denied (hold.check_back) for the early check-back, ${checkBacks} in all; approval (static, selfApproval false) just before the one authorized, both naming the statement digest the approver was shown; one completed; the refused deny (approval.already_decided); one argHash on the held, approval and completed records`,
     JSON.stringify(
       caller
         .filter((record) => record.holdId === holdId || record.rulesFired.includes('hold.check_back'))
-        .map((record) => ({ evidenceSeq: record.evidenceSeq, phase: record.phase, outcome: record.outcome, rules: record.rulesFired, holdId: record.holdId, approval: record.approval?.decision })),
-    ),
+        .map((record) => ({
+          evidenceSeq: record.evidenceSeq,
+          phase: record.phase,
+          outcome: record.outcome,
+          rules: record.rulesFired,
+          holdId: record.holdId,
+          argHash: record.argHash,
+          approval: record.approval?.decision,
+          statementDigest: record.approval?.statementDigest,
+        })),
+    ) + `; the view's statement digest: ${view.statementDigest}`,
   );
 
   const planRecords = caller.filter((record) => record.phase === 'plan' && record.outcome === 'allow');
