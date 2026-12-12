@@ -1679,7 +1679,7 @@ export interface SampleRecordOptions {
 ```
 
 **Rules for openers and hooks:**
-- **The opener** is called once for each instance the suite needs. It may be called several times with the same `storage`: I4, R2, C6, R3 and V2 do. It must return a new instance over the same data each time.
+- **The opener** is called once for each instance the suite needs. It may be called several times with the same `storage`: I4, R2, C6, R3, X4 and V2 do. It must return a new instance over the same data each time.
 - **Closing.** The suite calls `close()` on every sink it opened, in `finally`. `CheckpointStore` has no `close()` in v1. An author whose store holds resources tracks the places its opener saw, and cleans up after the report.
 - **Errors.** The suite never throws for an adapter's fault. It throws `MCPack: …` only for invalid options, including an empty `contexts`, `plans`, `mustNotAllow`, `mustNotAllowPlans` or `roles` array, which would pass vacuously or refuse every role.
 - **S2's abort.** The suite aborts the signal after `write` was called and before it settles (on the next macrotask). Whether the sink was mid-write is up to its timing. The check is the state after the replay.
@@ -1726,26 +1726,26 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 | ID | Property | Asserts |
 |---|---|---|
-| C1 | compare_and_append | The case table of §9.5 rule 2, run once with a `sha384` setting and once with a `sha512` one |
+| C1 | compare_and_append | The case table of §9.5 rule 2, run once with a `sha384` setting, once with a `sha512` one, and once on a chain that switches from `sha384` to `sha512` (the latest's digest uses the latest's own method) |
 | C2 | compare_and_append | `latest` is unchanged after every conflict |
 | C3 | compare_and_append | A fork (one that extends an older checkpoint) conflicts |
-| C4 | compare_and_append | A lower `ts` that extends the latest is accepted |
+| C4 | compare_and_append | A lower `ts` that extends the latest is accepted, and `latest` returns it canonically as appended |
 | C5 | compare_and_append | 32 rounds of two concurrent appends on one instance, both extending the latest, issued in both orders: exactly one `ok` each round |
 | C6 | compare_and_append | The same, with two instances over one storage. Required of `'remote'`; doesn't apply to `'local'` (one appender) |
 | R1 | read_back | `latest` is canonically equal to the last appended and passes `checkpointProblem` |
 | R2 | read_back | A fresh instance returns the same |
-| R3 | isolation | `'remote'`: deployments A and B on one storage each see only their own chain. `'local'`: an append for B on A's storage rejects, and `latest` stays A's |
-| R4 | read_back | Wrong credentials make both calls reject, never null. Applies to remote stores, unless `wrongCredentials` is null |
+| R3 | isolation | `'remote'`: deployments A and B on one storage each see only their own chain. `'local'`: an append for B on A's storage rejects with an `Error` within the deadline, and `latest` stays A's |
+| R4 | read_back | Wrong credentials make both calls reject with an `Error` within the deadline, never null. Applies to remote stores, unless `wrongCredentials` is null |
 | X1 | fail_closed | After `fault.down()`, `latest` rejects, never null |
 | X2 | fail_closed | After `fault.down()`, `append` rejects, never `ok`. After `up()`, the history is unchanged |
-| X3 | fail_closed | An already-aborted signal makes both calls reject, with the history unchanged |
-| X4 | fail_closed | `'local'` only: after `fault.tearNextAppend()`, the torn checkpoint is never returned, and the next append is judged against the last whole one |
-| V1 | validation | A checkpoint failing `checkpointProblem`, one case for each of its refusals (not an object, a missing field, an extra field, `v: 1`, the deployment, `seq`, `evidenceSeq > seq`, `head`, `evidenceHead`, a `policyHash` that isn't `sha384`, the setting, a negative `ts`, `prev`), is rejected: never `ok`, never `conflict`. The history is unchanged. The rejection's message quotes no field value of the bad checkpoint: none of its values (but `v` and a hash method's name), and no 12 hex digits in a row of one |
-| V2 | validation | For both locations, an instance serving A (configured with A, or a local store holding A's first checkpoint) rejects a well-formed checkpoint for B: never `ok`, never `conflict`. Both chains are unchanged |
+| X3 | fail_closed | An already-aborted signal makes both calls reject with an `Error` within the deadline, with the history unchanged |
+| X4 | fail_closed | `'local'` only: after `fault.tearNextAppend()`, the torn checkpoint is never returned, by that instance or by a fresh one (as after a crash), and the next append is judged against the last whole one |
+| V1 | validation | A checkpoint failing `checkpointProblem`, one case for each of its refusals (not an object, a missing field, an extra field, `v: 1`, the deployment, `seq`, `evidenceSeq > seq`, `head`, `evidenceHead`, a `policyHash` that isn't `sha384`, the setting, a negative `ts`, `prev`), is rejected with an `Error` within the deadline: never `ok`, never `conflict`. It starts on the empty store, with a malformed first checkpoint: the shape check comes before any read. The history is unchanged. The rejection's message quotes no field value of the bad checkpoint: none of its values (but `v` and a hash method's name), and no 12 hex digits in a row of one |
+| V2 | validation | For both locations, an instance serving A (configured with A, or a local store holding A's first checkpoint) rejects a well-formed checkpoint for B with an `Error` within the deadline, quoting none of it (as V1 judges quoting): never `ok`, never `conflict`. Both chains are unchanged |
 
 **Why X4 is local only.** A local store writes files, where a crash mid-write leaves a partial line, and the store must cut it (the reference store cuts a torn last line at open). A remote store's append is one request, and the service makes it atomic or not. The suite can't make a service tear a write. X2 (a failed append leaves the history unchanged) and C6 cover how a remote append fails.
 
-**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
+**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. Where a check needs the store to refuse what it was given (X3, R3, R4, V1, V2), no answer by the deadline fails it: the store holds the signal or checkpoint it must refuse. A store that is down (X1, X2) may wait until its signal aborts. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
 
 ### 14.5 Running it without Vitest
 

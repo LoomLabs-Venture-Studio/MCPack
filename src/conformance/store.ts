@@ -14,17 +14,20 @@
  * - Every call gets a signal that aborts at core's own deadline for a store
  *   call (`CHECKPOINT_READ_TIMEOUT_MS`, 10 s), and is judged as core judges
  *   it: no answer by then is a failed call. Where a check needs an answer,
- *   that fails the check; where it needs a rejection (a store that is down,
- *   an aborted signal, wrong credentials, a refused checkpoint), it counts as
- *   one, since core fails closed on it. So a store that never answers costs
- *   about one deadline per check: about 2.5 minutes in all.
+ *   that fails the check. Where it needs the store to reject what it was
+ *   given (an aborted signal, wrong credentials, a refused checkpoint: X3,
+ *   R4, R3 local, V1, V2), the store must reject with an `Error` by then:
+ *   it holds what it must refuse. Only a store that is down (X1, X2) may
+ *   answer by not answering, since core fails closed on that. So a store
+ *   that never answers costs about one deadline per check: about 2.5
+ *   minutes in all.
  * - Before a check reads the history (`latest`) after an append it gave up
  *   on, it waits up to one more deadline for that append to settle, so a
  *   store that commits it just after its deadline shows it (X2, X3, X4, R3,
  *   V1, V2). A store that answers late costs that much more per check.
  * - The C and X checks recognise a checkpoint by its deployment, `seq` and
- *   `head`; R1 alone judges that `latest` is canonically what was appended,
- *   so each kind of fault fails its own check.
+ *   `head`; R1, and C4 for its lower `ts`, judge that `latest` is
+ *   canonically what was appended, so each kind of fault fails its own check.
  * - C6 and X4 apply by `location`, and R4 to a remote store unless
  *   `wrongCredentials` is null. A required check whose hook wasn't given is
  *   in `notChecked`: X1 and X2 without `fault`, a local store's X4 without
@@ -111,7 +114,7 @@ const ONE_APPENDER = "doesn't apply to a local store, which has one appender (§
 const ATOMIC_REMOTE = "doesn't apply to a remote store: its append is one request, which the service makes atomic or not (§3.4)";
 const LOCAL_NO_CREDENTIALS = "doesn't apply to a local store, which has no credentials";
 const DECLARED_NO_CREDENTIALS = "doesn't apply: options.wrongCredentials is null (the store has no credentials)";
-const MUST_REJECT_MALFORMED = 'a malformed checkpoint must be rejected, never ok or conflict';
+const MUST_REJECT_MALFORMED = 'a malformed checkpoint must be rejected with an Error, never ok or conflict';
 /** V1: a number from here on is looked for in a refusal; a smaller one may be a fixed text's own. */
 const QUOTED_NUMBER_MIN = 100_000;
 /** V1: how many hex digits in a row of a value a refusal must not hold. */
@@ -217,7 +220,10 @@ interface Appended {
   /** The rejection, when it rejected. */
   readonly error?: unknown;
 }
-type Latest = { readonly kind: 'null' | 'rejected' | 'late' } | { readonly kind: 'value'; readonly value: unknown };
+type Latest =
+  | { readonly kind: 'null' | 'late' }
+  | { readonly kind: 'rejected'; readonly error: unknown }
+  | { readonly kind: 'value'; readonly value: unknown };
 
 /** As core reads an append's answer (`appendWithin`): `ok: true`, or `ok: false` with reason `'conflict'`; else a failure. */
 function appendAnswer(value: unknown): AppendAnswer {
@@ -356,7 +362,8 @@ class CheckRun {
   async latest(store: CheckpointStore, signal?: AbortSignal): Promise<Latest> {
     await this.#quiet();
     const read = await settle(this.suite.deadlineMs, (s) => store.latest(s), signal);
-    if (read.state !== 'value') return { kind: read.state === 'late' ? 'late' : 'rejected' };
+    if (read.state === 'late') return { kind: 'late' };
+    if (read.state === 'threw') return { kind: 'rejected', error: read.error };
     return read.value === null ? { kind: 'null' } : { kind: 'value', value: read.value };
   }
 
@@ -368,6 +375,23 @@ class CheckRun {
     }
     if (written.state === 'threw') return { answer: 'rejected', error: written.error };
     return { answer: appendAnswer(written.value) };
+  }
+
+  /**
+   * What a call answered, in words, when it isn't the refusal rules 4 and 5
+   * ask for (docs/contracts.md §9.5): a rejection with an `Error`, within the
+   * deadline. Undefined when it is one. No answer by the deadline is no
+   * refusal here: a store has the signal or the checkpoint it must refuse.
+   */
+  unrefused(written: Appended): string | undefined {
+    if (written.answer !== 'rejected') return this.said(written.answer);
+    return written.error instanceof Error ? undefined : 'a rejection that is not an Error';
+  }
+
+  /** The same for what `latest` answered. */
+  unrefusedLatest(latest: Latest, known: readonly (readonly [string, Checkpoint])[] = []): string | undefined {
+    if (latest.kind !== 'rejected') return this.read(latest, known);
+    return latest.error instanceof Error ? undefined : 'a rejection that is not an Error';
   }
 
   /** Append `cp`, which must be acknowledged, or the check stops. */
@@ -485,17 +509,22 @@ function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly 
   ];
 }
 
-/** C1: the case table, with a sha384 setting and then a sha512 one, each on its own storage. */
+/**
+ * C1: the case table, with a sha384 setting, a sha512 one, and a chain that
+ * switches from sha384 to sha512 at its second checkpoint (whose `prev` is
+ * the first's digest in the first's own method), each on its own storage.
+ */
 async function compareAndAppend(suite: Suite): Promise<CheckOutcome> {
   const r = seeded(suite.seed);
-  for (const [setting, prefix] of [
-    [SETTING, ''],
-    [SHA512, 'with a sha512 setting, '],
+  for (const [setting, after, prefix] of [
+    [SETTING, SETTING, ''],
+    [SHA512, SHA512, 'with a sha512 setting, '],
+    [SETTING, SHA512, 'with a switch from sha384 to sha512, '],
   ] as const) {
     const run = new CheckRun(suite, 'C1');
     const store = await run.open();
-    const b = new Builder(r, A, setting);
-    const first = b.make(null);
+    const first = new Builder(r, A, setting).make(null);
+    const b = new Builder(r, A, after);
     const second = b.make(first);
     const known = [['the first checkpoint', first], ['the second checkpoint', second]] as const;
     const fresh = await run.latest(store);
@@ -580,6 +609,10 @@ async function lowerTs(run: CheckRun): Promise<undefined> {
   if (answer !== 'ok') throw new Stop(`a checkpoint extending the latest with a lower ts answered ${run.said(answer)}, not ok: ts is not part of the rule`);
   const known = [['the first checkpoint', first], ['the checkpoint with the lower ts', earlier]] as const;
   await run.expectLatest(store, earlier, known, (read) => `latest answered ${read}, not the checkpoint with the lower ts`);
+  const latest = await run.latest(store);
+  if (latest.kind === 'value' && !sameCanonical(latest.value, earlier)) {
+    throw new Stop('latest is the checkpoint with the lower ts, but not canonically what was appended: a store returns exactly what it acknowledged');
+  }
   return undefined;
 }
 
@@ -663,9 +696,9 @@ async function isolation(run: CheckRun): Promise<undefined> {
   await run.mustAppend(forA, a1, "A's first checkpoint");
   const forB = await run.open(B);
   if (forA.location === 'local') {
-    const { answer } = await run.append(forB, b1);
-    if (answer !== 'rejected' && answer !== 'late') {
-      throw new Stop(`an append for deployment B on A's storage answered ${run.said(answer)}: a local store holds one deployment and must reject it`);
+    const what = run.unrefused(await run.append(forB, b1));
+    if (what !== undefined) {
+      throw new Stop(`an append for deployment B on A's storage answered ${what}: a local store holds one deployment and must reject it with an Error`);
     }
     await run.expectLatest(forA, a1, known, (read) => `latest answered ${read}, not A's first checkpoint`);
     return undefined;
@@ -689,9 +722,10 @@ async function wrongCredentials(run: CheckRun): Promise<CheckOutcome | undefined
   const wrong = await run.openWith(opener, A, 'options.wrongCredentials', 'options.wrongCredentials returned something that is not a CheckpointStore');
   const latest = await run.latest(wrong);
   if (latest.kind === 'null') throw new Stop('with wrong credentials, latest answered null: it must reject, never answer null');
-  if (latest.kind === 'value') throw new Stop(`with wrong credentials, latest answered ${run.read(latest, [])}: it must reject`);
-  const { answer } = await run.append(wrong, new Builder(seeded(run.suite.seed), A).make(null));
-  if (answer !== 'rejected' && answer !== 'late') throw new Stop(`with wrong credentials, append answered ${run.said(answer)}: it must reject`);
+  const read = run.unrefusedLatest(latest);
+  if (read !== undefined) throw new Stop(`with wrong credentials, latest answered ${read}: it must reject with an Error`);
+  const what = run.unrefused(await run.append(wrong, new Builder(seeded(run.suite.seed), A).make(null)));
+  if (what !== undefined) throw new Stop(`with wrong credentials, append answered ${what}: it must reject with an Error`);
   return undefined;
 }
 
@@ -740,10 +774,10 @@ async function abortedRejects(run: CheckRun): Promise<undefined> {
   const known = [['the first checkpoint', first], ['the second checkpoint', second]] as const;
   const aborted = new AbortController();
   aborted.abort(new Error('MCPack: the conformance suite aborted this signal before the call.'));
-  const latest = await run.latest(store, aborted.signal);
-  if (latest.kind !== 'rejected' && latest.kind !== 'late') throw new Stop(`under an already-aborted signal, latest answered ${run.read(latest, known)}: it must reject`);
-  const { answer } = await run.append(store, second, aborted.signal);
-  if (answer !== 'rejected' && answer !== 'late') throw new Stop(`under an already-aborted signal, append answered ${run.said(answer)}: it must reject`);
+  const read = run.unrefusedLatest(await run.latest(store, aborted.signal), known);
+  if (read !== undefined) throw new Stop(`under an already-aborted signal, latest answered ${read}: it must reject with an Error`);
+  const what = run.unrefused(await run.append(store, second, aborted.signal));
+  if (what !== undefined) throw new Stop(`under an already-aborted signal, append answered ${what}: it must reject with an Error`);
   await run.expectLatest(store, first, known, (read) => `afterwards latest answered ${read}, not the checkpoint held before: the history changed`);
   return undefined;
 }
@@ -763,10 +797,13 @@ async function tornNeverReturned(run: CheckRun): Promise<CheckOutcome | undefine
   await run.hook("fault's tearNextAppend()", () => hooks.tearNextAppend!());
   const { answer } = await run.append(store, torn);
   if (answer !== 'rejected' && answer !== 'late') throw new Stop(`the torn append answered ${run.said(answer)}: an append that stopped partway must reject (§2.3 rule 4)`);
-  const latest = await run.latest(store);
-  if (latest.kind === 'value' && recognised(latest.value, torn)) throw new Stop('after the torn append, latest returned the torn checkpoint');
-  if (latest.kind !== 'value' || !recognised(latest.value, first)) {
-    throw new Stop(`after the torn append, latest answered ${run.read(latest, [['the first checkpoint', first]])}, not the last whole checkpoint`);
+  // The instance that tore it, and a fresh one, as after a crash (docs/contracts.md §14.3, StoreOpener).
+  for (const [whose, instance] of [['', store], ["a fresh instance's ", await run.open()]] as const) {
+    const latest = await run.latest(instance);
+    if (latest.kind === 'value' && recognised(latest.value, torn)) throw new Stop(`after the torn append, ${whose}latest returned the torn checkpoint`);
+    if (latest.kind !== 'value' || !recognised(latest.value, first)) {
+      throw new Stop(`after the torn append, ${whose}latest answered ${run.read(latest, [['the first checkpoint', first]])}, not the last whole checkpoint`);
+    }
   }
   const again = await run.append(store, next);
   if (again.answer !== 'ok') throw new Stop(`the next append answered ${run.said(again.answer)}, not ok: it was not judged against the last whole checkpoint`);
@@ -836,26 +873,43 @@ async function malformedRejected(run: CheckRun): Promise<undefined> {
   const b = new Builder(r, A, Object.freeze({ alg: 'sha384', contentKeyId: keyId('c'), principalKeyId: keyId('p') }));
   const first = b.make(null, { seq: 10 * QUOTED_NUMBER_MIN + r.int(90 * QUOTED_NUMBER_MIN), evidenceSeq: QUOTED_NUMBER_MIN + r.int(9 * QUOTED_NUMBER_MIN) });
   const next = b.make(first);
-  await run.mustAppend(store, first, 'the first checkpoint');
   const sentinel = `sentinel-${randomBytes(6).toString('hex')}`;
+  /** The refusal of `cp` (rule 5), or the check stops: a rejection with an Error that quotes no value of `cp`. */
+  const mustRefuse = async (cp: unknown, label: string, quoted: string): Promise<void> => {
+    const written = await run.append(store, cp as Checkpoint);
+    const what = run.unrefused(written);
+    if (what !== undefined) throw new Stop(`${label} answered ${what}: ${MUST_REJECT_MALFORMED}`);
+    const text = textOf(written.error);
+    for (const q of quotable(cp)) {
+      if (text.includes(q)) throw new Stop(`the rejection of ${quoted} quotes the checkpoint`);
+    }
+  };
+  // The shape check runs before any read (rule 5), so an empty store refuses a malformed first checkpoint too.
+  const badFirst = changed(first, { [`x-${sentinel}` as keyof Checkpoint]: sentinel });
+  await mustRefuse(badFirst, 'on an empty store, a first checkpoint with an extra field', 'the first checkpoint with an extra field, on an empty store,');
+  const empty = await run.latest(store);
+  if (empty.kind !== 'null') throw new Stop(`after the refusal on an empty store, latest answered ${run.read(empty, [['the first checkpoint', first]])}, not null: the history changed`);
+  await run.mustAppend(store, first, 'the first checkpoint');
   const cases = malformedCases(r, next, sentinel);
   for (const [i, [name, cp]] of cases.entries()) {
-    const { answer, error } = await run.append(store, cp as Checkpoint);
-    if (answer !== 'rejected' && answer !== 'late') throw new Stop(`case ${i + 1} of ${cases.length} (${name}) answered ${run.said(answer)}: ${MUST_REJECT_MALFORMED}`);
-    const text = textOf(error);
-    for (const q of quotable(cp)) {
-      if (text.includes(q)) throw new Stop(`the rejection of case ${i + 1} of ${cases.length} (${name}) quotes the checkpoint`);
-    }
+    await mustRefuse(cp, `case ${i + 1} of ${cases.length} (${name})`, `case ${i + 1} of ${cases.length} (${name})`);
   }
   await run.expectLatest(store, first, [['the first checkpoint', first]], (read) => `after the refusals, latest answered ${read}, not the checkpoint held before: the history changed`);
   return undefined;
 }
 
-/** V2: an instance serving A rejects a well-formed checkpoint for B; both chains are unchanged. */
+/**
+ * V2: an instance serving A rejects a well-formed checkpoint for B with an
+ * Error that quotes none of it (as V1 judges quoting); both chains are
+ * unchanged.
+ */
 async function otherDeploymentRejected(run: CheckRun): Promise<undefined> {
   const r = seeded(run.suite.seed);
-  const a = new Builder(r, A);
-  const b = new Builder(r, B);
+  // Key IDs of their own, so V1's test for quoting holds (a fixed text can't hold them by chance).
+  const keyId = (prefix: string): string => `${prefix}-${Buffer.from(r.bytes(6)).toString('hex')}`;
+  const setting: HashSetting = Object.freeze({ alg: 'sha384', contentKeyId: keyId('c'), principalKeyId: keyId('p') });
+  const a = new Builder(r, A, setting);
+  const b = new Builder(r, B, setting);
   const a1 = a.make(null);
   const cases = [
     ["B's first checkpoint", b.make(null)],
@@ -867,9 +921,14 @@ async function otherDeploymentRejected(run: CheckRun): Promise<undefined> {
   const forB = forA.location === 'remote' ? await run.open(B) : undefined;
   const before = forB === undefined ? undefined : await run.latest(forB);
   for (const [name, cp] of cases) {
-    const { answer } = await run.append(forA, cp);
-    if (answer !== 'rejected' && answer !== 'late') {
-      throw new Stop(`a well-formed checkpoint for deployment B (${name}), sent to the instance serving A, answered ${run.said(answer)}: it must be rejected`);
+    const written = await run.append(forA, cp);
+    const what = run.unrefused(written);
+    if (what !== undefined) {
+      throw new Stop(`a well-formed checkpoint for deployment B (${name}), sent to the instance serving A, answered ${what}: it must be rejected with an Error`);
+    }
+    const text = textOf(written.error);
+    for (const q of quotable(cp)) {
+      if (text.includes(q)) throw new Stop(`the rejection of a checkpoint for deployment B (${name}) quotes the checkpoint`);
     }
   }
   await run.expectLatest(forA, a1, known, (read) => `A's latest answered ${read}, not A's first checkpoint: A's chain changed`);
