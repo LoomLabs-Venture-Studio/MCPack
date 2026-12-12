@@ -36,7 +36,7 @@ import { runChecks } from '../src/conformance/report.js';
 import type { CheckSpec } from '../src/conformance/report.js';
 import { generateCallFields, generatePlanFields, seeded } from '../src/conformance/seeded.js';
 import { RESERVED_RULE_IDS } from '../src/contracts.js';
-import { ENGINE_OUTPUT_PROBLEMS, isReservedRuleId } from '../src/engine/risk-engine.js';
+import { ENGINE_OUTPUT_PROBLEMS, isReservedRuleId, runEngine } from '../src/engine/risk-engine.js';
 import type { RiskEngine, RuleHit } from '../src/engine/risk-engine.js';
 import { ROLES, ROOT, RULE_ENGINE_REF, RULE_MUST_NOT_ALLOW, builtConformance, re5Corpus } from './support/conformance-references.js';
 import { asDecision, createSampleEngine, sampleCall, samplePlan } from './support/sample-engine.js';
@@ -541,6 +541,22 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
     });
     const report = await checkRiskEngine(flip, { contexts: [callContext()], repeats: 2 });
     expect(result(report, 'F1').message).toBe('1 of 1 contexts gave well-formed output but became an engine error in runEngine; first: context 0');
+  });
+
+  it('CF-E-16: mustNotAllowPlans given to an engine without evaluatePlan: PF3 runs through runEngine, which allows every plan, and fails', async () => {
+    const full = createSampleEngine();
+    const engine: RiskEngine = { name: 'no-plans', version: '1', evaluateCall: (ctx, signal) => full.evaluateCall(ctx, signal) };
+    for (const p of SAMPLE_MUST_NOT_ALLOW_PLANS) expect((await runEngine(engine, p)).outcome).toBe('allow');
+    const report = await checkRiskEngine(engine, { mustNotAllowPlans: SAMPLE_MUST_NOT_ALLOW_PLANS });
+    expect(failing(report)).toEqual(['PF3']);
+    expect(result(report, 'PF3').message).toBe('2 of 2 mustNotAllowPlans plan contexts were allowed; first: entry 0');
+    expect(report.ok).toBe(false);
+    expect(report.notChecked).toEqual([]);
+    // The other plan checks still don't apply; without the input, neither does PF3.
+    for (const id of ['PD1', 'PD2', 'PD3', 'PF1', 'PF2']) expect(result(report, id)).toMatchObject({ status: 'skip', message: 'not run: the engine has no evaluatePlan' });
+    const without = await checkRiskEngine(engine);
+    expect(result(without, 'PF3')).toMatchObject({ status: 'skip', message: 'not run: the engine has no evaluatePlan' });
+    expect(without.ok).toBe(true);
   });
 
   it('invalid options and a non-engine are refused with MCPack: …, before any check runs', async () => {
