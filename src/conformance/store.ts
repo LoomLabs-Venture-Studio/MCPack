@@ -118,7 +118,8 @@ const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g
  * Seeded checkpoints for one deployment and setting. Each successor's `seq`
  * is at least 100 higher and its `evidenceSeq` 2 to 9 higher, so a
  * successor's `evidenceSeq` stays below its predecessor's `seq` (C1's
- * "seq isn't greater" case is well-formed); `ts` only rises.
+ * "seq isn't greater" and "seq is lower" cases are well-formed); `ts` only
+ * rises.
  */
 class Builder {
   constructor(
@@ -430,9 +431,10 @@ function guarded(suite: Suite, id: string, body: (run: CheckRun) => Promise<Chec
 // ── Compare-and-append (C1–C6) ───────────────────────────────────────────────
 
 /**
- * CK-4's cases (test/checkpoints.test.ts), named, and the first checkpoint
- * sent again after the second: only the latest is acknowledged again, not
- * every checkpoint the store holds. `first` and `second` are a chain's first two.
+ * CK-4's cases (test/checkpoints.test.ts), named, with two more: a successor
+ * whose `seq` is lower (not only equal), and the first checkpoint sent again
+ * after the second (only the latest is acknowledged again, not every
+ * checkpoint the store holds). `first` and `second` are a chain's first two.
  */
 function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly (readonly [string, Checkpoint])[] {
   const other = b.digest();
@@ -441,6 +443,7 @@ function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly 
     ['the first checkpoint', first],
     ['the first checkpoint again', first],
     ["a successor whose seq isn't greater", changed(second, { seq: first.seq })],
+    ['a successor whose seq is lower', changed(second, { seq: first.seq - 1 })],
     ['a successor whose evidenceSeq is lower', changed(second, { evidenceSeq: first.evidenceSeq - 1 })],
     ['a successor whose prev is null', changed(second, { prev: null })],
     ['a successor whose prev names another checkpoint', changed(second, { prev: other })],
@@ -480,7 +483,12 @@ async function compareAndAppend(suite: Suite): Promise<CheckOutcome> {
   return PASS;
 }
 
-/** C2: the case table in order; after every conflict, latest is what it was before the append. */
+/**
+ * C2: the case table in order; after every conflict, latest is what it was
+ * before the append. C1 judges the answers: once a case that must conflict
+ * answers ok, the store's chain may no longer be the one C2 builds, so C2
+ * judges no further.
+ */
 async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   const store = await run.open();
   const b = new Builder(seeded(run.suite.seed), A);
@@ -492,13 +500,17 @@ async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   for (const [i, [name, cp]] of cases.entries()) {
     const verdict = appendVerdict(top, cp);
     if (verdict === 'append') {
-      // The chain grows only through the cases that extend it; C1 judges every other answer.
       await run.mustAppend(store, cp, name);
       top = cp;
       continue;
     }
+    if (verdict === 'equal') {
+      await run.append(store, cp);
+      continue;
+    }
     const before = await run.latest(store);
     const { answer } = await run.append(store, cp);
+    if (answer === 'ok') return undefined;
     if (answer !== 'conflict') continue;
     const after = await run.latest(store);
     if (!sameLatest(before, after)) {

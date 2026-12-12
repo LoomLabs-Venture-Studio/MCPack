@@ -250,7 +250,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     });
     const report = await checkCheckpointStore(h.open, hooks(h));
     expect(failing(report)).toContain('C1');
-    expect(messageOf(report, 'C1')).toBe('with a sha512 setting, case 9 of 11 (the second checkpoint) answered conflict, not ok');
+    expect(messageOf(report, 'C1')).toBe('with a sha512 setting, case 10 of 12 (the second checkpoint) answered conflict, not ok');
   });
 });
 
@@ -266,14 +266,14 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
 
   it('an answer neither ok nor conflict, a getter that throws, and a value that is no checkpoint, in fixed texts', async () => {
     const odd = await checkCheckpointStore(replaced({ append: async () => ({ ok: 'yes' }) }), { wrongCredentials: null });
-    expect(messageOf(odd, 'C1')).toBe('case 1 of 11 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
+    expect(messageOf(odd, 'C1')).toBe('case 1 of 12 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
     const getter = {
       get ok(): boolean {
         throw new Error(SENTINEL);
       },
     };
     const throwing = await checkCheckpointStore(replaced({ append: async () => getter }), { wrongCredentials: null });
-    expect(messageOf(throwing, 'C1')).toBe('case 1 of 11 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
+    expect(messageOf(throwing, 'C1')).toBe('case 1 of 12 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
     const text = await checkCheckpointStore(replaced({ latest: async () => SENTINEL }), { wrongCredentials: null });
     expect(messageOf(text, 'C1')).toBe('latest on fresh storage answered a value that is not a checkpoint, not null');
     expect(messageOf(text, 'R1')).toBe('latest fails checkpointProblem: it is not an object');
@@ -466,7 +466,7 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
       };
     });
     expect(messageOf(await run(toggling, h), 'C2')).toBe(
-      "after case 4 of 11 (a successor whose seq isn't greater) answered conflict, latest answered the first checkpoint, not null",
+      "after case 4 of 12 (a successor whose seq isn't greater) answered conflict, latest answered the first checkpoint, not null",
     );
     const busy = wrapping(h, (inner) => {
       let inFlight = 0;
