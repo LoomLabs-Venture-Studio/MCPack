@@ -28,6 +28,7 @@ import {
   decoratingStores,
   deploymentBlindStores,
   deploymentQuotingStores,
+  evidenceSeqStrictStores,
   downNullStores,
   fileStores,
   fiveCaseStores,
@@ -40,8 +41,10 @@ import {
   malformedAcceptingStores,
   malformedConflictStores,
   malformedFirstStores,
+  objectStores,
   perInstanceLockStores,
   quotingStores,
+  reviewRound2Stores,
   seqDiffersStores,
   stringRefusalStores,
   tornKeepingStores,
@@ -198,6 +201,9 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     ['refuses a lower ts', tsStrictStores, ['C4']],
     // #6: the second review's holes.
     ['stores a lower ts as the latest\'s (clamps it)', tsClampingStores, ['C4']],
+    // 20-RV-11: rule 2 takes a successor whose evidenceSeq is equal (no evidence since the latest, only state).
+    ['takes a successor only when its evidenceSeq is greater', evidenceSeqStrictStores, ['C1']],
+    ['acknowledges a duplicate by JSON.stringify and needs a greater evidenceSeq (the review\'s, round 2)', reviewRound2Stores, ['C1']],
     ['digests the latest with the incoming checkpoint\'s method', incomingAlgStores, ['C1']],
     ['clamps a lower ts and digests with the incoming method (the review\'s)', clampingIncomingAlgStores, ['C1', 'C4']],
     ['returns a torn append to a fresh instance (local)', tornVisibleStores, ['X4']],
@@ -310,6 +316,13 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
     expect(messageOf(text, 'R1')).toBe('latest fails checkpointProblem: it is not an object');
     const nothing = await checkCheckpointStore(replaced({ latest: async () => null }), { wrongCredentials: null });
     expect(messageOf(nothing, 'R1')).toBe('latest answered null after two appends were acknowledged');
+  });
+
+  it('a store that keeps checkpoints as the objects it was given, judged by core\'s rule, passes: the harness of the review\'s store is sound', async () => {
+    const h = objectStores();
+    const report = await checkCheckpointStore(h.open, hooks(h));
+    expect(failing(report)).toEqual([]);
+    expect(report.ok).toBe(true);
   });
 
   it("V1 sends a malformed checkpoint for each of checkpointProblem's refusals, each otherwise extending the latest where it can", async () => {
