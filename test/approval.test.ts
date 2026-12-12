@@ -333,7 +333,8 @@ describe('rule AR: who may decide', () => {
       ['approval.unknown_hold', null, ''],
       ['approval.unknown_hold', null, ''],
     ]);
-    const unusable = { ...BOB } as Principal;
+    // Unusable: malformed (an empty subject). An unfrozen copy of BOB is usable since 20-RV-2 (m8).
+    const unusable = { ...BOB, subject: '' } as Principal;
     expect(await f.gate.approvals.decide(unusable, 'hold_x', { decision: 'approve', statementDigest: 'sha384:00' })).toEqual({
       ok: false,
       reason: 'not_found',
@@ -1636,6 +1637,25 @@ describe('handle.approvals: an approver from outside goes through the identity c
     const shallow = Object.freeze({ ...BOB, scopes: mutable }) as Principal;
     expect(await f.decide(shallow, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
     mutable.push(...Array.from({ length: 200 }, (_, i) => `later-${i}`));
+    await f.idle();
+    expect(f.calls).toHaveLength(1);
+    expect((await f.record(holdId)).status).toBe('completed');
+  });
+
+  it('20-RV-2 (m8): a plain, unfrozen approver within every limit is answered as its checked copy by list, get and decide; changing it afterwards changes nothing; over a limit, it is still refused', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const holdId = await f.held(await f.planHandle());
+    const over = { ...BOB, scopes: Array.from({ length: 129 }, (_, i) => `scope-${i}`) } as Principal;
+    expect(await f.gate.approvals.list(over)).toEqual({ holds: [] });
+    expect(await f.decide(over, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    const plain = { ...BOB, scopes: ['approvals'] } as { -readonly [K in keyof Principal]: Principal[K] };
+    expect(Object.isFrozen(plain)).toBe(false);
+    expect((await f.gate.approvals.list(plain)).holds.map((hold) => hold.holdId)).toEqual([holdId]);
+    expect((await f.gate.approvals.get(plain, holdId))?.holdId).toBe(holdId);
+    expect(await f.decide(plain, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    plain.subject = 'person-x';
+    (plain.scopes as string[]).push(...Array.from({ length: 200 }, (_, i) => `later-${i}`));
     await f.idle();
     expect(f.calls).toHaveLength(1);
     expect((await f.record(holdId)).status).toBe('completed');

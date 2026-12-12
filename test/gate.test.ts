@@ -680,7 +680,6 @@ describe('gate: a caller without a usable principal is refused (QA W5-L1)', () =
     ['a string', 'alice'],
     ['a number', 42],
     ['an array', Object.freeze([])],
-    ['an unfrozen copy of a principal', { ...BOB }],
     ['a frozen principal without a quotaKey', Object.freeze({ ...BOB, quotaKey: undefined })],
     ['a frozen principal with an empty subject', Object.freeze({ ...BOB, subject: '' })],
     ['a frozen principal of an unknown kind', Object.freeze({ ...BOB, kind: 'admin' })],
@@ -887,6 +886,37 @@ describe('gate: a principal handed to createGate goes through the identity check
     mutable.push('\uD800');
     expect(await gate.callTool(shallow, 'list_payments', {}, signal())).toEqual(unknownTool('list_payments'));
     expect(recorded).toHaveLength(2);
+  });
+
+  it('20-RV-2 (m8): a plain, unfrozen principal within every limit is served as its checked, deep-frozen copy, directly, through call_tool and over newServer; changing it afterwards changes nothing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { gate, recorded } = makeGate({ roleOf: ADMIN });
+    const plain = { ...BOB, scopes: ['payments:read'], delegation: [] } as { -readonly [K in keyof Principal]: Principal[K] };
+    expect(Object.isFrozen(plain)).toBe(false);
+    expect(await gate.callTool(plain, 'list_payments', {}, signal())).toEqual(text('ran list_payments'));
+    expect(await gate.callTool(plain, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(text('ran list_payments'));
+    const client = await rawConnect(gate.newServer(plain));
+    expect(await client.callTool({ name: 'list_payments', arguments: {} })).toEqual(text('ran list_payments'));
+    const used = recorded.map(({ ctx }) => ctx.principal);
+    expect(used).toHaveLength(3);
+    for (const principal of used) {
+      expect(principal).not.toBe(plain);
+      expect(principal).toEqual({ ...BOB, scopes: ['payments:read'] });
+      expect(Object.isFrozen(principal) && Object.isFrozen(principal.scopes)).toBe(true);
+    }
+    (plain.scopes as string[]).push('payments:write');
+    plain.subject = 'mallory';
+    for (const principal of used) expect(principal).toEqual({ ...BOB, scopes: ['payments:read'] });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('20-RV-2 (m8): a plain, unfrozen principal over a limit is still refused as an unusable one is, and nothing runs', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { gate, backendCall } = makeGate({ roleOf: ADMIN });
+    const over = { ...BOB, scopes: Array.from({ length: 129 }, (_, i) => `scope-${i}`) } as Principal;
+    expect(await gate.callTool(over, 'list_payments', {}, signal())).toEqual(unknownTool('list_payments'));
+    expect(await gate.callTool(over, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(unknownTool('list_payments'));
+    expect(backendCall).not.toHaveBeenCalled();
   });
 
   it('a principal MCPack made or admitted passes without a copy: the same object reaches the handler context, directly, through call_tool and over newServer', async () => {

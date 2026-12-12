@@ -1505,4 +1505,42 @@ describe('the approver endpoint: a principal over the identity limits gets 401 i
     expect(listed.status).toBe(200);
     expect((listed.body as { holds: HoldView[] }).holds.map((hold) => hold.holdId)).toEqual([holdId]);
   });
+
+  it('20-RV-2 (m8): a custom resolver or an authenticate hook that gives a plain, unfrozen principal within every limit is served; over a limit, 401', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const plainBob = (n: number): Principal => ({ ...resolvedBob(n), delegation: [], scopes: [...scopes(n)] }) as Principal;
+      let answer = plainBob(129);
+      const d = await deployment({
+        identity: {
+          issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+          resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+          verifier,
+          resolver: (input) => (input.endpoint === 'approver' ? answer : null),
+        },
+      });
+      expectUnauthorized(await d.api('GET', '/v0/holds', { token: token(BOB) }));
+      answer = plainBob(128);
+      expect(Object.isFrozen(answer)).toBe(false);
+      expect((await d.api('GET', '/v0/holds', { token: token(BOB) })).status).toBe(200);
+
+      const e = await deployment({ listener: false });
+      const holdId = await e.held();
+      const bob = await e.assembled.runtime.authenticate('approver', `Bearer ${token(BOB)}`);
+      let hooked = { ...bob, scopes: [...scopes(129)] } as Principal;
+      const listener = await startApproverListener({
+        queue: e.surface.handle.approvals,
+        authenticate: () => Promise.resolve(hooked),
+        options: { socketPath: join(await tempDir(), 'a.sock') },
+      });
+      cleanups.push(() => listener.close());
+      expectUnauthorized(await api(listener.address, 'GET', '/v0/holds', { token: 'any' }));
+      hooked = { ...bob, scopes: [...scopes(128)] } as Principal;
+      const listed = await api(listener.address, 'GET', '/v0/holds', { token: 'any' });
+      expect(listed.status).toBe(200);
+      expect((listed.body as { holds: HoldView[] }).holds.map((hold) => hold.holdId)).toEqual([holdId]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
