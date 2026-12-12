@@ -28,9 +28,13 @@
  * - `evidence-after-delivery`: for the call MCPack runs on approval, it
  *   notes the journal's size from its previous delivery, as if the gate had
  *   delivered the call before writing its `authorized` record;
+ * - `fresh-run-key`: for the call MCPack runs on approval, it records a fresh
+ *   random idempotency key in the ledger, as if the gate had sent a key of
+ *   its own making each time instead of the hold's;
  * - `stderr-error-line`: when its stdin ends (the gate stopping), it writes
  *   an MCPack shutdown error line to its stderr, which is the gate's.
  */
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, statSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
@@ -46,6 +50,7 @@ const fault = process.env.MCPACK_E2E_FAULT;
 const deliverTwice = fault === 'deliver-twice';
 const deliverAtShutdown = fault === 'deliver-at-shutdown';
 const evidenceAfterDelivery = fault === 'evidence-after-delivery';
+const freshRunKey = fault === 'fresh-run-key';
 const stderrErrorLine = fault === 'stderr-error-line';
 
 const INVOICE_ID = {
@@ -97,11 +102,15 @@ let previousJournalBytes = 0;
 function record(params, journalBytes) {
   if (ledger === undefined) return;
   deliveries += 1;
+  const meta =
+    freshRunKey && params._meta?.['mcpack/execution-id'] !== undefined
+      ? { ...params._meta, 'mcpack/idempotency-key': randomUUID() }
+      : params._meta;
   const line = {
     n: deliveries,
     tool: params.name,
     arguments: params.arguments ?? null,
-    ...(params._meta === undefined ? {} : { _meta: params._meta }),
+    ...(meta === undefined ? {} : { _meta: meta }),
     ...(journalBytes === undefined ? {} : { journalBytes }),
   };
   appendFileSync(ledger, `${JSON.stringify(line)}\n`);

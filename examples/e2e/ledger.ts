@@ -33,6 +33,16 @@ export interface Delivery {
 /** The `_meta` keys MCPack sends on a run it starts itself (a held call run on approval), sorted. */
 export const RUN_META_KEYS: readonly string[] = Object.freeze(['mcpack/execution-id', 'mcpack/idempotency-key']);
 
+/**
+ * The formats of MCPack's two run values (read from `src/`: `exe_` plus 128 random bits in base64url,
+ * `src/approvals/run.ts`; `mcpack-idk2-` plus 128 random bits in base64url, chosen once when the hold was
+ * admitted and stored with it, `src/holds/admit.ts`, so every attempt of the run sends the same key).
+ */
+const RUN_META_FORMATS: Readonly<Record<string, RegExp>> = Object.freeze({
+  'mcpack/execution-id': /^exe_[A-Za-z0-9_-]{22}$/,
+  'mcpack/idempotency-key': /^mcpack-idk2-[A-Za-z0-9_-]{22}$/,
+});
+
 const DELIVERY_KEYS: ReadonlySet<string> = new Set(['n', 'tool', 'arguments', '_meta', 'journalBytes']);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -125,9 +135,9 @@ export type DeliveryCheck = { readonly ok: true; readonly delivery: Delivery } |
  * - its `arguments`, as received, byte-equal to the canonical JSON of what the
  *   agent sent: the gate forwards its validated canonical copy, never the
  *   caller's `plan_handle`;
- * - on a run on approval, `_meta` holding exactly MCPack's two run keys, each
- *   a non-empty string and none the value the caller sent under that key
- *   (`callerMeta`); on a direct call, no `_meta` at all. So the caller's
+ * - on a run on approval, `_meta` holding exactly MCPack's two run keys, none
+ *   the value the caller sent under that key (`callerMeta`), each in MCPack's
+ *   format: `exe_` and `mcpack-idk2-` followed by 22 base64url characters; on a direct call, no `_meta` at all. So the caller's
  *   `_meta` never reaches the upstream, which the run shows only when the
  *   caller sends one.
  */
@@ -152,11 +162,12 @@ export function checkDelivery(deliveries: readonly Delivery[], expected: Expecte
   if (JSON.stringify(keys) !== JSON.stringify(RUN_META_KEYS)) {
     return { ok: false, problem: `${what} carried _meta keys ${JSON.stringify(keys)}, not exactly ${JSON.stringify(RUN_META_KEYS)}` };
   }
-  if (!keys.every((key) => typeof meta[key] === 'string' && meta[key] !== '')) {
-    return { ok: false, problem: `${what} carried an empty or non-string MCPack _meta value` };
-  }
   const callerMeta = expected.callerMeta ?? {};
   const passedOn = keys.find((key) => Object.hasOwn(callerMeta, key) && meta[key] === callerMeta[key]);
   if (passedOn !== undefined) return { ok: false, problem: `${what} carried the caller's own _meta value for ${passedOn}, not MCPack's` };
+  const malformed = keys.find((key) => typeof meta[key] !== 'string' || !RUN_META_FORMATS[key]!.test(meta[key]));
+  if (malformed !== undefined) {
+    return { ok: false, problem: `${what} carried a ${malformed} that isn't in MCPack's format (${String(RUN_META_FORMATS[malformed])}): ${JSON.stringify(meta[malformed])}` };
+  }
   return { ok: true, delivery };
 }

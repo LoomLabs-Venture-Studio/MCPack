@@ -485,6 +485,13 @@ jobs:
           echo "MCPACK_E2E_FAULT=evidence-after-delivery: exit $code"
           test "$code" -eq 1
 
+      - name: 'Self-test: MCPACK_E2E_FAULT=fresh-run-key fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=fresh-run-key npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=fresh-run-key: exit $code"
+          test "$code" -eq 1
+
       - name: 'Self-test: MCPACK_E2E_FAULT=torn-journal-tail fails the run (exit 1)'
         run: |
           code=0

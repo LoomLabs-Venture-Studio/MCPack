@@ -22,7 +22,7 @@ import { join } from 'node:path';
 import { canonicalise, checkDelivery, parseLedger, readLedger, RUN_META_KEYS } from '../examples/e2e/ledger.js';
 import type { Delivery } from '../examples/e2e/ledger.js';
 
-const RUN_META = { 'mcpack/execution-id': 'exe_1', 'mcpack/idempotency-key': 'idem_1' };
+const RUN_META = { 'mcpack/execution-id': 'exe_AAAAAAAAAAAAAAAAAAAAAA', 'mcpack/idempotency-key': 'mcpack-idk2-BBBBBBBBBBBBBBBBBBBBBB' };
 
 /** A good ledger: a lookup and a refund called directly, then a refund MCPack ran on approval. */
 function goodLedger(): Record<string, unknown>[] {
@@ -118,7 +118,7 @@ describe('checkDelivery', () => {
     expect(check(entries, HELD)).toEqual({ ok: false, problem: 'issue_refund for inv_1002 was delivered 2 times, not once' });
     // Even when the second delivery is a retry under another execution ID.
     const retried = goodLedger();
-    retried.push({ ...retried[2]!, n: 4, _meta: { ...RUN_META, 'mcpack/execution-id': 'exe_2' } });
+    retried.push({ ...retried[2]!, n: 4, _meta: { ...RUN_META, 'mcpack/execution-id': 'exe_CCCCCCCCCCCCCCCCCCCCCC' } });
     expect(check(retried, HELD)).toMatchObject({ ok: false });
   });
 
@@ -135,13 +135,13 @@ describe('checkDelivery', () => {
       problem: 'issue_refund for inv_1002 carried _meta keys ["mcpack/execution-id","mcpack/idempotency-key","progressToken"], not exactly ["mcpack/execution-id","mcpack/idempotency-key"]',
     });
     const missing = goodLedger();
-    missing[2] = { ...missing[2]!, _meta: { 'mcpack/idempotency-key': 'idem_1' } };
+    missing[2] = { ...missing[2]!, _meta: { 'mcpack/idempotency-key': RUN_META['mcpack/idempotency-key'] } };
     expect(check(missing, HELD)).toMatchObject({ ok: false });
     const none = goodLedger();
     delete none[2]!._meta;
     expect(check(none, HELD)).toEqual({ ok: false, problem: 'issue_refund for inv_1002 carried no _meta, but MCPack ran it on approval' });
     const empty = goodLedger();
-    empty[2] = { ...empty[2]!, _meta: { 'mcpack/execution-id': '', 'mcpack/idempotency-key': 'idem_1' } };
+    empty[2] = { ...empty[2]!, _meta: { 'mcpack/execution-id': '', 'mcpack/idempotency-key': RUN_META['mcpack/idempotency-key'] } };
     expect(check(empty, HELD)).toMatchObject({ ok: false });
     const direct = goodLedger();
     direct[1] = { ...direct[1]!, _meta: { ...RUN_META } };
@@ -151,13 +151,28 @@ describe('checkDelivery', () => {
     expect(check(emptyDirect, DIRECT)).toMatchObject({ ok: false });
   });
 
+  it("MCPack's two values have MCPack's formats: exe_ and mcpack-idk2- each with 22 base64url characters", () => {
+    const wrong = (meta: Record<string, string>) => {
+      const entries = goodLedger();
+      entries[2] = { ...entries[2]!, _meta: { ...RUN_META, ...meta } };
+      return check(entries, HELD);
+    };
+    expect(wrong({})).toMatchObject({ ok: true });
+    for (const key of ['idk-0.4f9a', 'mcpack-idk1-BBBBBBBBBBBBBBBBBBBBBB', 'mcpack-idk2-BBBBBBBBBBBBBBBBBBBBB', 'mcpack-idk2-BBBBBBBBBBBBBBBBBBBBBBB', 'mcpack-idk2-BBBBBBBBBBBBBBBBBBBB+/', '00000000-0000-4000-8000-000000000000']) {
+      expect(wrong({ 'mcpack/idempotency-key': key }), key).toMatchObject({ ok: false, problem: expect.stringContaining('mcpack/idempotency-key') });
+    }
+    for (const id of ['exe_1', 'exe_AAAAAAAAAAAAAAAAAAAAA', 'exe_AAAAAAAAAAAAAAAAAAAAAAA', 'run_AAAAAAAAAAAAAAAAAAAAAA']) {
+      expect(wrong({ 'mcpack/execution-id': id }), id).toMatchObject({ ok: false, problem: expect.stringContaining('mcpack/execution-id') });
+    }
+  });
+
   it("the caller's own _meta never arrives: not on a direct call, and not in place of MCPack's values on a run on approval", () => {
-    const callerMeta = { 'e2e-agent/note': 'from the agent', 'mcpack/execution-id': 'exe_agent', 'mcpack/idempotency-key': 'idk_agent' };
+    const callerMeta = { 'e2e-agent/note': 'from the agent', 'mcpack/execution-id': 'exe_DDDDDDDDDDDDDDDDDDDDDD', 'mcpack/idempotency-key': 'mcpack-idk2-EEEEEEEEEEEEEEEEEEEEEE' };
     for (const expected of [HELD, DIRECT, LOOKUP]) {
       expect(check(goodLedger(), { ...expected, callerMeta })).toMatchObject({ ok: true });
     }
     const passedOn = goodLedger();
-    passedOn[2] = { ...passedOn[2]!, _meta: { ...RUN_META, 'mcpack/idempotency-key': 'idk_agent' } };
+    passedOn[2] = { ...passedOn[2]!, _meta: { ...RUN_META, 'mcpack/idempotency-key': callerMeta['mcpack/idempotency-key'] } };
     expect(check(passedOn, { ...HELD, callerMeta })).toEqual({
       ok: false,
       problem: "issue_refund for inv_1002 carried the caller's own _meta value for mcpack/idempotency-key, not MCPack's",

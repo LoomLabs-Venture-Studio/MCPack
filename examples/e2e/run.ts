@@ -76,13 +76,14 @@ const FAULTS = {
   'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
   'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
   'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
+  'fresh-run-key': "the upstream records a fresh random idempotency key for the call MCPack runs on approval, not the hold's",
   'torn-journal-tail': "the start of a batch is appended to the journal before the audit, as if a write had been cut off after the shutdown's last batch",
   'torn-checkpoint-line': 'an incomplete line is appended to checkpoints.jsonl before the audit, as if an append had been cut off',
   'stderr-error-line': "the upstream writes an MCPack shutdown error line to the gate's stderr while the gate stops",
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
-const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery', 'stderr-error-line']);
+const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery', 'fresh-run-key', 'stderr-error-line']);
 
 const PLAN = {
   goal: 'Refund two invoices for one customer',
@@ -540,7 +541,7 @@ try {
   check(
     heldProblem === '',
     'ledger',
-    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key with MCPack's values, not the agent's`,
+    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id (exe_ and 22 base64url characters) and mcpack/idempotency-key (mcpack-idk2- and 22), neither the agent's`,
     heldProblem,
   );
   const directProblems = EXPECTED.slice(1).map((expected) => expectOnce(expected)).filter((problem) => problem !== '');
