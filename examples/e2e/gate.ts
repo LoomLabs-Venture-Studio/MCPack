@@ -69,11 +69,28 @@ const FINANCE: StaticPrincipalConfig = {
 
 const here = (name: string): string => fileURLToPath(new URL(name, import.meta.url));
 
-/** One line on stderr, resolved once it is written (stderr can be asynchronous on a pipe). */
-function say(text: string): Promise<void> {
+/**
+ * Resolves once everything written to stderr so far has been handed to the operating system. On a pipe stderr
+ * can be asynchronous (macOS), and `process.exit` drops what is still queued: a `MCPack:` line written just
+ * before the exit would be lost, and run.ts's "no MCPack: line" check would pass when it shouldn't. A write
+ * completes after the writes before it, so an empty write's callback marks the drain.
+ */
+function drainStderr(): Promise<void> {
   return new Promise((resolve) => {
-    process.stderr.write(`e2e-gate: ${text}\n`, () => resolve());
+    process.stderr.write('', () => resolve());
   });
+}
+
+/** One line on stderr, resolved once it is written. */
+async function say(text: string): Promise<void> {
+  process.stderr.write(`e2e-gate: ${text}\n`);
+  await drainStderr();
+}
+
+/** Exit with `code` after stderr has drained. (Startup's exits do the same inline: `process.exit` there lets the compiler see `gate` is assigned.) */
+async function finish(code: number): Promise<never> {
+  await drainStderr();
+  process.exit(code);
 }
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -91,6 +108,7 @@ process.on('exit', (code) => {
 const dir = process.argv[2];
 if (dir === undefined || !isAbsolute(dir)) {
   await say('usage: gate.ts <run directory, an absolute path>');
+  await drainStderr();
   process.exit(2);
 }
 
@@ -123,6 +141,7 @@ try {
 } catch (error) {
   // MCPack's startup refusals name the problem and never a secret.
   await say(`didn't start: ${messageOf(error)}`);
+  await drainStderr();
   process.exit(1);
 }
 
@@ -136,7 +155,7 @@ function stop(why: string, code = 0): Promise<void> {
     const started = performance.now();
     await handle.destroy();
     await say(`stopped (${why}): handle.destroy() finished in ${Math.round(performance.now() - started)} ms`);
-    process.exit(code);
+    await finish(code);
   })();
   return stopping;
 }
