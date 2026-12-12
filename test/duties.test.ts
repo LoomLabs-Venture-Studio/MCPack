@@ -263,6 +263,25 @@ function dutyWorld(): DutyWorld {
 // ─── The duty framework ──────────────────────────────────────────────────────
 
 describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
+  // 20-RV-10 (Gemini #5 (c)): a second concurrent stop() or resign() shares the first call's promise.
+  it.each(['stop', 'resign'] as const)('%s() called twice at once: the second resolves only when the work has stopped', async (method) => {
+    const w = dutyWorld();
+    const a = w.copy(1);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    a.register('drain', { start: () => undefined, stop: () => gate });
+    await a.start();
+    const first = a[method]();
+    const second = a[method]();
+    let secondDone = false;
+    void second.then(() => void (secondDone = true));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(secondDone).toBe(false);
+    release();
+    await Promise.all([first, second]);
+    expect(secondDone).toBe(true);
+  });
+
   it('DU-1: one holder per duty; the epoch rises on every acquisition or takeover', async () => {
     const w = dutyWorld();
     const a = w.copy(1);

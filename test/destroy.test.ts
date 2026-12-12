@@ -9,7 +9,7 @@
  * a small `timeoutMs`.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
-import { dutyLockName } from '../src/journal/duties.js';
+import { dutyLockName, heartbeatFile } from '../src/journal/duties.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
@@ -918,6 +918,70 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(closed).toBe(0);
     expect(d.logs.some((line) => line.startsWith('MCPack: at shutdown, closing the evidence sink failed ('))).toBe(true);
+  }, 60_000);
+
+  // 20-RV-10 (review round 2, Gemini #5): step 8 waits for the drain duty's release, within the journal's bound,
+  // before the store closes, so the release can still zero the heartbeat (a surviving copy takes the duty at once).
+
+  it('a spent bound: the drain duty\'s release, held back by a write that ignores its abort, still zeroes the heartbeat', async () => {
+    let slow = false;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    const sink: EvidenceSink = {
+      name: 'late-write',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    const d = await deployment({ evidence: { sink } });
+    const hb = heartbeatFile(d.journalDir!, 'drain');
+    expect(statSync(hb).mtimeMs).toBeGreaterThan(0);
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    expect(statSync(hb).mtimeMs).toBe(0);
+  }, 60_000);
+
+  // 20-RV-10 (Gemini #5 (b)): the stops of the sweep and events duties, unregistered in step 1, are waited for within
+  // the journal's bound before its locks are released, with a spent bound too.
+
+  it('a spent bound: the sweep duty\'s stop is waited for, within the journal\'s bound, before destroy() resolves', async () => {
+    const events: string[] = [];
+    const d = await deployment({ journalConfig: { durableWaitTimeoutMs: 1_000 } });
+    const duties = d.started.journal!.duties()!;
+    const unregister = duties.unregister.bind(duties);
+    // The sweep duty's stop takes 300 ms to settle.
+    duties.unregister = async (name) => {
+      await unregister(name);
+      if (name === 'sweep') {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        events.push('sweep stop settled');
+      }
+    };
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    events.push('destroy resolved');
+    expect(events).toEqual(['sweep stop settled', 'destroy resolved']);
+  }, 60_000);
+
+  it('a spent bound and a duty stop that never settles: destroy() resolves within the journal\'s bound', async () => {
+    const d = await deployment({ journalConfig: { durableWaitTimeoutMs: 200 } });
+    const duties = d.started.journal!.duties()!;
+    const unregister = duties.unregister.bind(duties);
+    duties.unregister = async (name) => {
+      await unregister(name);
+      if (name === 'events') await new Promise<void>(() => undefined);
+    };
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    const took = performance.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(200 - 10);
+    expect(took).toBeLessThan(200 + 1_000);
   }, 60_000);
 
   // 20-RV-4 (finding 2 (b)): §15.1 step 5, "its position is committed ... after each acknowledgement and before it
