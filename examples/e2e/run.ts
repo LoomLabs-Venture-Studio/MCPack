@@ -91,6 +91,16 @@ const LOOKUP = { invoice_id: 'inv_1002' };
 const SMALL_REFUND = { invoice_id: 'inv_1001', amount: 2_500 };
 /** Over the rulebook's approval threshold for issue_refund (10,000 cents): held for finance. */
 const LARGE_REFUND = { invoice_id: 'inv_1002', amount: 25_000 };
+/**
+ * The `_meta` the agent sends with every call. The gate must pass none of it on: a direct call reaches the
+ * upstream without `_meta`, and a run on approval with MCPack's own two keys only. The agent even sends
+ * those two keys, with values of its own, which must not arrive in place of MCPack's.
+ */
+const AGENT_META = {
+  'e2e-agent/note': "the agent's own _meta: the gate must not pass it on",
+  'mcpack/execution-id': 'exe_chosen_by_the_agent',
+  'mcpack/idempotency-key': 'idk_chosen_by_the_agent',
+};
 
 // ─── Output and checks ─────────────────────────────────────────────────────────
 
@@ -345,7 +355,7 @@ try {
   }
   check(true, 'agent', 'connected to the gate over stdio (MCPack started the counting upstream)');
   const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
-    (await agent!.callTool({ name, arguments: args }, { timeout: WAIT_MS })) as ToolResult;
+    (await agent!.callTool({ name, arguments: args, _meta: AGENT_META }, { timeout: WAIT_MS })) as ToolResult;
   /** The ledger's text as the upstream has written it so far ('' before its first delivery). */
   const ledgerText = (): string => (existsSync(ledgerFile) ? readFileSync(ledgerFile, 'utf8') : '');
   const deliveries = (): number => parseLedger(ledgerText()).length;
@@ -506,22 +516,22 @@ try {
     return verdict.ok ? '' : verdict.problem;
   };
   const EXPECTED: readonly ExpectedDelivery[] = [
-    { tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true },
-    { tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false },
-    { tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false },
+    { tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true, callerMeta: AGENT_META },
+    { tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false, callerMeta: AGENT_META },
+    { tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false, callerMeta: AGENT_META },
   ];
   const heldProblem = expectOnce(EXPECTED[0]!);
   check(
     heldProblem === '',
     'ledger',
-    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key`,
+    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key with MCPack's values, not the agent's`,
     heldProblem,
   );
   const directProblems = EXPECTED.slice(1).map((expected) => expectOnce(expected)).filter((problem) => problem !== '');
   check(
     directProblems.length === 0 && ledger.length === 3,
     'ledger',
-    `issue_refund ${SMALL_REFUND.invoice_id} and lookup_invoice ${LOOKUP.invoice_id}: delivered once each, without _meta; ${ledger.length} deliveries in all`,
+    `issue_refund ${SMALL_REFUND.invoice_id} and lookup_invoice ${LOOKUP.invoice_id}: delivered once each, without the _meta the agent sent; ${ledger.length} deliveries in all`,
     [...directProblems, `${ledger.length} deliveries`].join('; '),
   );
 

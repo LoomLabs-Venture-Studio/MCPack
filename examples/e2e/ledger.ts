@@ -112,6 +112,8 @@ export interface ExpectedDelivery {
   readonly arguments: Readonly<Record<string, unknown>>;
   /** True for a held call MCPack ran on approval; false for a direct call. */
   readonly ranOnApproval: boolean;
+  /** The `_meta` the caller sent with its calls, if any: none of its values may arrive in place of MCPack's. */
+  readonly callerMeta?: Readonly<Record<string, unknown>>;
 }
 
 export type DeliveryCheck = { readonly ok: true; readonly delivery: Delivery } | { readonly ok: false; readonly problem: string };
@@ -124,8 +126,10 @@ export type DeliveryCheck = { readonly ok: true; readonly delivery: Delivery } |
  *   agent sent: the gate forwards its validated canonical copy, never the
  *   caller's `plan_handle`;
  * - on a run on approval, `_meta` holding exactly MCPack's two run keys, each
- *   a non-empty string; on a direct call, no `_meta` at all (the caller's
- *   `_meta` never reaches the upstream).
+ *   a non-empty string and none the value the caller sent under that key
+ *   (`callerMeta`); on a direct call, no `_meta` at all. So the caller's
+ *   `_meta` never reaches the upstream, which the run shows only when the
+ *   caller sends one.
  */
 export function checkDelivery(deliveries: readonly Delivery[], expected: ExpectedDelivery): DeliveryCheck {
   const invoice = expected.arguments.invoice_id;
@@ -151,5 +155,8 @@ export function checkDelivery(deliveries: readonly Delivery[], expected: Expecte
   if (!keys.every((key) => typeof meta[key] === 'string' && meta[key] !== '')) {
     return { ok: false, problem: `${what} carried an empty or non-string MCPack _meta value` };
   }
+  const callerMeta = expected.callerMeta ?? {};
+  const passedOn = keys.find((key) => Object.hasOwn(callerMeta, key) && meta[key] === callerMeta[key]);
+  if (passedOn !== undefined) return { ok: false, problem: `${what} carried the caller's own _meta value for ${passedOn}, not MCPack's` };
   return { ok: true, delivery };
 }

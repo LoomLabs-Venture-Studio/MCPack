@@ -151,6 +151,27 @@ describe('checkDelivery', () => {
     expect(check(emptyDirect, DIRECT)).toMatchObject({ ok: false });
   });
 
+  it("the caller's own _meta never arrives: not on a direct call, and not in place of MCPack's values on a run on approval", () => {
+    const callerMeta = { 'e2e-agent/note': 'from the agent', 'mcpack/execution-id': 'exe_agent', 'mcpack/idempotency-key': 'idk_agent' };
+    for (const expected of [HELD, DIRECT, LOOKUP]) {
+      expect(check(goodLedger(), { ...expected, callerMeta })).toMatchObject({ ok: true });
+    }
+    const passedOn = goodLedger();
+    passedOn[2] = { ...passedOn[2]!, _meta: { ...RUN_META, 'mcpack/idempotency-key': 'idk_agent' } };
+    expect(check(passedOn, { ...HELD, callerMeta })).toEqual({
+      ok: false,
+      problem: "issue_refund for inv_1002 carried the caller's own _meta value for mcpack/idempotency-key, not MCPack's",
+    });
+    // Without callerMeta the same ledger passes: the check needs to know what the caller sent.
+    expect(check(passedOn, HELD)).toMatchObject({ ok: true });
+    const merged = goodLedger();
+    merged[2] = { ...merged[2]!, _meta: { ...RUN_META, 'e2e-agent/note': 'from the agent' } };
+    expect(check(merged, { ...HELD, callerMeta })).toMatchObject({ ok: false });
+    const direct = goodLedger();
+    direct[0] = { ...direct[0]!, _meta: { 'e2e-agent/note': 'from the agent' } };
+    expect(check(direct, { ...LOOKUP, callerMeta })).toEqual({ ok: false, problem: 'lookup_invoice for inv_1002 carried _meta, but it was a direct call' });
+  });
+
   it('changed arguments fail: another amount, an added argument, plan_handle passed on, or keys out of canonical order', () => {
     const want = '{"amount":25000,"invoice_id":"inv_1002"}';
     const variants: Record<string, unknown>[] = [
