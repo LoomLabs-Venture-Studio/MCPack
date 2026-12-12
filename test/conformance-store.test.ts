@@ -55,6 +55,7 @@ import {
   unlockedStores,
   variantStores,
   writeBackStores,
+  wrongCredentialsWritingStores,
 } from './support/broken-stores.js';
 import { memoryCheckpointStores } from './support/memory-checkpoint-store.js';
 import type { StoreHarness } from './support/memory-checkpoint-store.js';
@@ -219,6 +220,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     ['a fresh instance sees nothing (local)', cachingStores, ['R2', 'X4']],
     ['deployments see each other (remote)', leakingStores, ['R3']],
     ['wrong credentials answer null', credentialsNullStores, ['R4']],
+    ['writes a checkpoint sent with wrong credentials, then rejects it', wrongCredentialsWritingStores, ['R4']],
     ['null when it can\'t read', downNullStores, ['X1']],
     ['ok while down (write-back)', writeBackStores, ['X2']],
     ['acts on an aborted signal', abortIgnoringStores, ['X3']],

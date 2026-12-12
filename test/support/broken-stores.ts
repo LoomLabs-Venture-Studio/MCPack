@@ -17,7 +17,7 @@ import { join, sep } from 'node:path';
 import { canonicalise } from '../../src/canonical.js';
 import type { StoreOpener, StorePlace } from '../../src/conformance/index.js';
 import { appendVerdict, checkpointDigest, checkpointProblem } from '../../src/evidence/checkpoint.js';
-import type { Checkpoint } from '../../src/evidence/sink.js';
+import type { Checkpoint, CheckpointStore } from '../../src/evidence/sink.js';
 import { CHECKPOINTS_FILE, createFileEvidenceSink } from '../../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../../src/evidence/file-sink.js';
 import { memoryCheckpointStores } from './memory-checkpoint-store.js';
@@ -287,6 +287,25 @@ export const reviewRound2Stores = (): StoreHarness =>
     if (top !== null && cp.evidenceSeq === top.evidenceSeq) return 'conflict';
     return appendVerdict(top, cp);
   });
+
+/** With wrong credentials, `append` writes the checkpoint, then rejects: the refusal leaves the history changed (R4). */
+export const wrongCredentialsWritingStores = (): StoreHarness => {
+  const inner = memoryCheckpointStores();
+  return {
+    ...inner,
+    wrongCredentials: (place) => {
+      const refused = inner.wrongCredentials(place) as CheckpointStore;
+      return Object.freeze({
+        location: refused.location,
+        latest: (signal: AbortSignal) => refused.latest(signal),
+        append: async (cp: Checkpoint, signal: AbortSignal) => {
+          await (inner.open(place) as CheckpointStore).append(cp, signal);
+          throw new Error('MCPack test store: the credentials were refused.');
+        },
+      });
+    },
+  };
+};
 
 /** A store changed by `variant` (for the tests' own cases). */
 export const variantStores = (variant: StoreVariant): StoreHarness => memoryCheckpointStores(variant);
