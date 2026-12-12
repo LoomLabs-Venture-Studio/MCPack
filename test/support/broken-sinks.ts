@@ -192,6 +192,13 @@ export function racingSinks(): SinkHarness {
   });
 }
 
+/** Reverses a batch's new records when they carry an unknown field (O3's probe), and keeps every other batch in order. */
+export function probeReorderingSinks(): SinkHarness {
+  return harness({
+    store: (storage, fresh) => append(storage, fresh.some((r) => 'conformanceProbe' in r) ? [...fresh].reverse() : fresh),
+  });
+}
+
 /** Acknowledges five above what it holds: I1–I5 (draft §3.4 I3: "a sink that always answers a huge number fails here and in I5"). */
 export function tooHighSinks(): SinkHarness {
   return harness({ answer: (held) => held + 5 });
