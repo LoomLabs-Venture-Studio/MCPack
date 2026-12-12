@@ -119,3 +119,4 @@ After the upstream started (it is stopped before the promise rejects):
 - Several upstreams behind one MCPack (planned for v2.x), and HTTP upstreams.
 - Restarting an upstream that exits; signalling its whole process group.
 - An explicit startup timeout, an option to separate the upstream's stderr, and upstreams that serve only protocol 2026-07-28.
+- An upstream's answer after a handler timeout: a wrap or proxy call past its tool's handler timeout stays uncertain for an operator to settle, because the SDK cancels the request and drops any late answer.
