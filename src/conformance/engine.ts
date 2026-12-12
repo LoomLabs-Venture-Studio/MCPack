@@ -156,18 +156,21 @@ function sameData(a: unknown, b: unknown): boolean {
   }
 }
 
-/** A `Date` whose clock is `offsetMs` from `Base`'s: `Date.now()` and `new Date()` both move. */
+/**
+ * A `Date` whose clock is `offsetMs` from `Base`'s: `Date.now()`, `new Date()`
+ * and `Date()` all move. Like the real one, it can be called without `new`,
+ * and then gives the time as text; what it makes is a `Base` date. Its other
+ * statics (`parse`, `UTC`) are `Base`'s.
+ */
 function shiftedDate(Base: DateConstructor, offsetMs: number): DateConstructor {
-  class Shifted extends Base {
-    constructor(...args: unknown[]) {
-      if (args.length === 0) super(Base.now() + offsetMs);
-      else super(...(args as [number]));
-    }
-
-    static override now(): number {
-      return Base.now() + offsetMs;
-    }
-  }
+  const now = (): number => Base.now() + offsetMs;
+  const Shifted = function (this: unknown, ...args: unknown[]): unknown {
+    if (new.target === undefined) return new Base(now()).toString();
+    return Reflect.construct(Base, args.length === 0 ? [now()] : args, new.target);
+  };
+  Object.setPrototypeOf(Shifted, Base);
+  Object.defineProperty(Shifted, 'prototype', { value: Base.prototype });
+  Object.defineProperty(Shifted, 'now', { value: now, writable: true, configurable: true });
   return Shifted as unknown as DateConstructor;
 }
 
