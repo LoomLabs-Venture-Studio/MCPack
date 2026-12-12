@@ -36,7 +36,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainStore } from '../src/evidence/drain.js';
-import type { EvidenceSink } from '../src/evidence/sink.js';
+import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { CURSOR_PREFIX, createHoldEventDelivery, outboxRetention } from '../src/events/delivery.js';
 import type { HoldEventSubscriber } from '../src/events/delivery.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -2961,5 +2961,56 @@ describe('served copies with duties', () => {
       },
       { timeout: 10_000, interval: 30 },
     );
+  }, 60_000);
+  // 20-RV-10 (CTO, item 4): the same bound for a checkpoint append that never settles, on the lost path. The checkpointer's
+  // own timeout is `sinkTimeoutMs`, so the wait is that plus the journal's bound.
+  it('a copy that lost the drain duty with a checkpoint append that never settles releases the duty after the bound and logs the line', async () => {
+    const hangs: (() => void)[] = [];
+    let hangNext = false;
+    let hung = 0;
+    let top: Checkpoint | null = null;
+    const checkpoints: CheckpointStore = {
+      location: 'remote',
+      latest: async () => top,
+      append: async (cp) => {
+        if (hangNext) {
+          hangNext = false;
+          hung += 1;
+          await new Promise<void>((resolve) => hangs.push(resolve));
+        }
+        top = cp;
+        return { ok: true as const };
+      },
+    };
+    const sink: EvidenceSink = {
+      name: 'plain-with-checkpoints',
+      write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }),
+      close: async () => undefined,
+      checkpoints,
+    };
+    cleanups.push(() => hangs.forEach((release) => release()));
+    const s = await servedCopies({ sink, evidence: { sinkTimeoutMs: 100, checkpointIntervalMs: 600_000 }, journal: { durableWaitTimeoutMs: 100 } });
+    const logs: string[] = [];
+    const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
+    const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    const b = await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } });
+    const signal = new AbortController().signal;
+    hangNext = true;
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
+    await vi.waitFor(
+      async () => {
+        await b.journal!.duties()!.beat();
+        await b.journal!.duties()!.tick();
+        expect(b.handle.metrics().duties!.drain.held).toBe(true);
+      },
+      { timeout: 10_000, interval: 30 },
+    );
+    const t0 = performance.now();
+    const lost = a.journal!.duties()!.tick();
+    const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
+    expect(outcome).toBe('released');
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
+    expect(logs.filter((line) => line === "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
   }, 60_000);
 });

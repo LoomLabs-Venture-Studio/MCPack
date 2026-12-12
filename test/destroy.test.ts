@@ -984,6 +984,45 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(took).toBeLessThan(200 + 1_000);
   }, 60_000);
 
+  // 20-RV-10 (CTO, item 3): step 8 is one deadline. A sink write that never settles holds the release back for the
+  // journal's bound; the store's close then gets only the time left, so a write lock held elsewhere, with a batch
+  // queued behind it, doesn't add a second bound: destroy() stays within D + the journal's bound.
+
+  it('the double fault: a hung sink write and the journal\'s write lock held elsewhere resolve within D + the journal\'s bound', async () => {
+    const table = lockTable();
+    const other = table.provider();
+    let slow = false;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    let release!: () => void;
+    const hung = new Promise<void>((resolve) => (release = resolve));
+    cleanups.push(() => release());
+    const sink: EvidenceSink = {
+      name: 'hung-write',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          await hung;
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    const bound = 1_000;
+    const d = await deployment({ evidence: { sink }, journalIo: { locks: table.provider() }, journalConfig: { durableWaitTimeoutMs: bound } });
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    // Another process takes the journal's write lock for good; a call's batch queues behind it.
+    expect(other.tryExclusive('write')).toBe(true);
+    cleanups.push(() => other.release('write'));
+    void call(d, 'ping', { n: 1 }).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    expect(performance.now() - t0).toBeLessThan(bound + 600);
+  }, 60_000);
+
   // 20-RV-4 (finding 2 (b)): §15.1 step 5, "its position is committed ... after each acknowledgement and before it
   // sends again or stops", for an acknowledgement just before the drain deadline.
 
