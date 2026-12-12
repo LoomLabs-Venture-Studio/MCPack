@@ -145,11 +145,11 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.seal_limit` | `denied` | The call would be held, but the request key's seal budget can't supply the seals a hold needs. |
 | `hold.store_contention` | `denied` | Creating the hold lost to other writes 8 times in a row. |
 | `hold.store_refused` | `denied` | The store refused to create the hold, or taking seals failed. |
-| `hold.switch` | `uncertain` | Reserved for a run that a hash-method switch found still running. In 2.0 the switch marks such a run uncertain without this class, so no record carries it yet. |
+| `hold.switch` | `uncertain` | A run on approval was still running when a content-key or hash-method switch closed what the old setting made. A switch runs at a start, with every other copy stopped, so the copy running it had stopped. It becomes a dead letter. With `hold.uncertain`. |
 | `hold.threshold` | `held` | The rulebook holds the call: its measure plus the person's usage in the window is over the tool's `approvalThreshold` (0 holds every call). |
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error. The error is kept for the operator, and the run becomes a dead letter. |
 | `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
-| `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
+| `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
 
 ### `approval.*`: approvers' decisions
 

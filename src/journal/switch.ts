@@ -14,10 +14,12 @@
  *    content key changes: every live hold and plan made under the old setting
  *    is closed in bounded batches ({@link CLOSE_BATCH_ITEMS}; RT-22). A
  *    pending call hold becomes `closed` and its sealed request is deleted;
- *    an executing one becomes `uncertain` (its call may have run); a pending
- *    plan hold `expired`; a plan `closed`. A stopped switch is continued by
- *    the next start, and closing an item twice is a no-op: only live items are
- *    closed.
+ *    an executing one becomes `uncertain` (its call may have run) as the
+ *    sweep's `copy_died` makes it, with the error class `switch`, its
+ *    `uncertain` record and `hold.uncertain` event in the same batch
+ *    (20-FIX-1; {@link runCloser}); a pending plan hold `expired`; a plan
+ *    `closed`. A stopped switch is continued by the next start, and closing
+ *    an item twice is a no-op: only live items are closed.
  * 3. **Announcing**, in one batch under the old setting: the `carried` list
  *    (dead letters and uncertain tombstones, by hold key, RT-16; and for a
  *    content-key change, every running usage window, rolling cap and
@@ -36,14 +38,18 @@
  *
  * @since v2.0 (Phase 19)
  */
+import { randomBytes } from 'node:crypto';
 import type { Principal } from '../contracts.js';
 import { open, sealAd } from '../crypto/seal.js';
 import type { SealedBlob } from '../crypto/seal.js';
-import { DEAD_LETTER_RETENTION_MS, requestKeyOf, storedPrincipalFields } from '../holds/hold-store.js';
+import { createHoldStore, DEAD_LETTER_RETENTION_MS, holdKeyOf, requestKeyOf, storedPrincipalFields } from '../holds/hold-store.js';
+import type { CallHoldRecord } from '../holds/hold-store.js';
+import { retiredRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { principalDigest } from '../plans/plan-store.js';
-import type { HashSetting, Versioned } from '../state/store.js';
-import { CARRIED_KEY, sameSetting } from './chain.js';
+import { withRecords } from '../state/records.js';
+import type { HashSetting, StateStore, Versioned } from '../state/store.js';
+import { CARRIED_KEY, evidenceTagMismatch, sameSetting } from './chain.js';
 import { stateFits } from './compaction.js';
 import type { FileStateStore } from './file-store.js';
 import { SWITCH_NEEDS_ALONE } from './file-store.js';
@@ -124,6 +130,12 @@ export interface SwitchReport {
   /** Holds whose pseudonym a principal-key change recomputed, and those it couldn't (no sealed request left). */
   readonly recomputed?: number;
   readonly notRecomputed?: number;
+  /**
+   * Running calls closed without their `uncertain` record and event (20-FIX-1; {@link runCloser}): no keys, a hold
+   * ID that doesn't open, the old content key not loaded, or a record that wouldn't fit the old setting. They are
+   * closed all the same, as before.
+   */
+  readonly unrecorded?: number;
 }
 
 /** Options of {@link runStartupSwitch}. @since v2.0 (Phase 19) */
@@ -140,6 +152,14 @@ export interface StartupSwitchOptions {
   /** Internal (tests, T-S3): runs before each closing batch, numbered from 0; a throw stops the switch there. */
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   readonly batchItems?: number;
+  /**
+   * The store the closing batches commit through (20-FIX-1). `serve.ts` gives the gate's (its upstream stamp and
+   * D9) with the evidence profile applied, so a closed run's `uncertain` record discloses what the sweep's would
+   * (19-05's one enforcement point). Default: the file store itself (tests).
+   */
+  readonly records?: StateStore;
+  /** A tool's dead-letter retention in ms (the rulebook's, `deadLetterRetentionMs`); default 7 days. */
+  readonly deadLetterMs?: (tool: string) => number;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -167,6 +187,82 @@ interface Closing {
 }
 
 /**
+ * One item's part of a closing batch: the versions it expects and what it puts, and its `weight`, its share of the
+ * batch's item budget. A recorded run writes two records of up to 16 KiB (the hold and its evidence record), so it
+ * weighs 2, and a batch stays within RT-22's bound of {@link CLOSE_BATCH_ITEMS} records of 16 KiB.
+ */
+interface ClosingChange {
+  readonly expect: Readonly<Record<string, number>>;
+  readonly put: Readonly<Record<string, unknown>>;
+  readonly weight: number;
+}
+
+const closingChange = (key: string, version: number, put: Readonly<Record<string, unknown>>): ClosingChange => ({ expect: { [key]: version }, put, weight: 1 });
+
+/**
+ * Closing a running call with its record (20-FIX-1): the hold store's settlement of its latest execution as
+ * `uncertain` with the error class `switch`, the sweep's `copy_died` path (ADR-003 §5.4, §5.10): the execution and
+ * the hold `uncertain`, a dead letter for its tool's retention, its sealed request kept, and one `uncertain` record
+ * (`hold.uncertain`, `hold.switch`) and one `hold.uncertain` event in the same batch ("evidence before acting";
+ * 19-FORMAT-DRAFT §3.5). The batch is written under the old setting, still the journal's: the hold is read under
+ * the old content key and its record tagged with it, as a `copy_died` record before the switch would be.
+ *
+ * Gives undefined when the record can't be made: no keys, the old content key not loaded, a hold ID that doesn't
+ * open (or names another hold), an execution that isn't running, or a record that wouldn't fit the old setting.
+ * The caller then closes the hold without it ({@link SwitchReport.unrecorded}).
+ */
+function runCloser(
+  from: HashSetting,
+  now: number,
+  store: StateStore,
+  options: StartupSwitchOptions,
+): (key: string, hold: Readonly<Record<string, unknown>>) => Promise<ClosingChange | undefined> {
+  const keys = options.keys;
+  const content = keys === undefined ? undefined : keys.content.active.id === from.contentKeyId ? keys.content : retiredRing(keys.content, from.contentKeyId);
+  if (keys === undefined || content === undefined) return async () => undefined;
+  const holds = createHoldStore({
+    store,
+    contentKey: () => content,
+    principalKey: () => keys.principal,
+    requestKey: () => keys.request,
+    now: () => now,
+    ...(options.deadLetterMs === undefined ? {} : { deadLetterMs: options.deadLetterMs }),
+  });
+  return async (key, hold) => {
+    try {
+      const record = hold as unknown as CallHoldRecord;
+      const holdId = holds.holdIdOf(key, record);
+      const latest = record.executions.at(-1);
+      if (latest === undefined || holdKeyOf(content, holdId) !== key) return undefined;
+      const parts = await holds.executionParts({
+        holdId,
+        executionId: latest.id,
+        outcome: 'uncertain',
+        errorClass: 'switch',
+        decisionId: `swt_${randomBytes(16).toString('base64url')}`,
+        late: false,
+        now,
+      });
+      if (parts === undefined || parts.evidence.some((r) => evidenceTagMismatch(r as unknown as Readonly<Record<string, unknown>>, from) !== null)) {
+        return undefined;
+      }
+      const batch = withRecords({ expect: parts.expect, put: parts.put }, parts);
+      return { expect: batch.expect ?? {}, put: batch.put, weight: 2 };
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+/** A running call closed without its record: the hold `uncertain`, a dead letter until `deadLetterUntil`, and its latest execution too while it is running. */
+function uncertainRun(hold: Readonly<Record<string, unknown>>, deadLetterUntil: number): Record<string, unknown> {
+  const executions = Array.isArray(hold['executions']) ? (hold['executions'] as unknown[]) : [];
+  const latest = executions.at(-1);
+  const marked = isObject(latest) && latest['outcome'] === 'running' ? { executions: [...executions.slice(0, -1), { ...latest, outcome: 'uncertain', errorClass: 'switch' }] } : {};
+  return { ...hold, ...marked, status: 'uncertain', deadLetterUntil };
+}
+
+/**
  * Steps 2 and 3 of the switch (module comment) on a store opened with
  * `switching`. The caller holds the presence lock exclusively.
  *
@@ -188,44 +284,64 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
   let closed = 0;
   let closingBatches = 0;
   let listed = 0;
+  let unrecorded = 0;
   const current = (await store.get(CARRIED_KEY))?.value;
   const carried: Record<string, HashSetting> =
     isObject(current) && isObject(current['items']) ? { ...(current['items'] as Record<string, HashSetting>) } : {};
 
   if (closesItems) {
-    const closings: Closing[] = [];
+    const commitTo = options.records ?? store;
+    const closeRun = runCloser(from, now, commitTo, options);
+    const closings: ClosingChange[] = [];
     for (const [key, entry] of await scan('hold/')) {
       const hold = entry.value;
       if (!isObject(hold) || stateFits(key, hold, to) || Object.hasOwn(carried, key)) continue;
       const status = hold['status'];
       if (hold['kind'] === 'plan') {
-        if (status === 'pending') closings.push({ key, version: entry.version, put: { [key]: { ...hold, status: 'expired' } } });
+        if (status === 'pending') closings.push(closingChange(key, entry.version, { [key]: { ...hold, status: 'expired' } }));
       } else if (status === 'pending' || status === 'approved') {
         const put: Record<string, unknown> = { [key]: { ...hold, status: 'closed', finishedAt: now }, [requestKeyOf(key)]: null };
         const dedupeKey = hold['dedupeKey'];
         if (typeof dedupeKey === 'string') put[dedupeKey] = null;
-        closings.push({ key, version: entry.version, put });
+        closings.push(closingChange(key, entry.version, put));
       } else if (status === 'executing') {
-        // Its call may have run: a dead letter, carried, never closed (ADR-003 §5.4, §5.10).
-        closings.push({ key, version: entry.version, put: { [key]: { ...hold, status: 'uncertain', deadLetterUntil: now + DEAD_LETTER_RETENTION_MS } } });
+        // Its call may have run: a dead letter, carried, never closed (ADR-003 §5.4, §5.10), with its record (20-FIX-1).
+        const recorded = await closeRun(key, hold);
+        if (recorded === undefined) {
+          unrecorded += 1;
+          const tool = hold['tool'];
+          const keep = (typeof tool === 'string' ? options.deadLetterMs?.(tool) : undefined) ?? DEAD_LETTER_RETENTION_MS;
+          closings.push(closingChange(key, entry.version, { [key]: uncertainRun(hold, now + keep) }));
+        } else {
+          closings.push(recorded);
+        }
       }
     }
     for (const [key, entry] of await scan('plan/')) {
       const plan = entry.value;
       if (!isObject(plan) || plan['status'] === 'closed') continue;
-      closings.push({ key, version: entry.version, put: { [key]: { ...plan, status: 'closed' } } });
+      closings.push(closingChange(key, entry.version, { [key]: { ...plan, status: 'closed' } }));
     }
-    // Bounded batches (RT-22), each a compare-and-set on what it closes.
-    for (let i = 0; i < closings.length; i += items) {
+    // Bounded batches (RT-22), each a compare-and-set on what it closes, by weight (ClosingChange).
+    const batches: ClosingChange[][] = [];
+    let room = 0;
+    for (const c of closings) {
+      if (c.weight > room) {
+        batches.push([]);
+        room = items;
+      }
+      batches[batches.length - 1]!.push(c);
+      room -= c.weight;
+    }
+    for (const part of batches) {
       await options.beforeClosingBatch?.(closingBatches);
-      const part = closings.slice(i, i + items);
       const expect: Record<string, number> = {};
       const put: Record<string, unknown> = {};
       for (const c of part) {
-        expect[c.key] = c.version;
+        Object.assign(expect, c.expect);
         Object.assign(put, c.put);
       }
-      const result = await store.commit({ expect, put });
+      const result = await commitTo.commit({ expect, put });
       if (!result.ok) throw new Error(`MCPack: the switch couldn't close the old holds and plans (${result.conflict}); start again.`);
       closed += part.length;
       closingBatches += 1;
@@ -278,7 +394,7 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     }
   }
   await store.announceSwitch({ carried: closesItems ? sortedRecord(carried) : null });
-  return { from, to, closed, closingBatches, carried: listed, recomputed, notRecomputed };
+  return { from, to, closed, closingBatches, carried: listed, recomputed, notRecomputed, unrecorded };
 }
 
 /**

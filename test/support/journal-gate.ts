@@ -23,9 +23,10 @@ import type { Principal } from '../../src/contracts.js';
 import { MCPackEngine } from '../../src/core.js';
 import { createGate } from '../../src/gate.js';
 import type { Gate } from '../../src/gate.js';
-import { createHoldStore, holdKeyOf } from '../../src/holds/hold-store.js';
+import { createHoldStore, deadLetterRetentionMs, holdKeyOf } from '../../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../../src/holds/hold-store.js';
 import { prepareJournalDir } from '../../src/journal/dir.js';
+import { DEFAULT_EVIDENCE_PROFILE, withEvidenceProfile } from '../../src/evidence/profile.js';
 import type { EvidenceProfile } from '../../src/evidence/profile.js';
 import { verifyEvidenceChain } from '../../src/evidence/verify.js';
 import type { EvidenceChainResult } from '../../src/evidence/verify.js';
@@ -261,6 +262,9 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     switched = await runStartupSwitch(store, {
       now: () => clock.now(),
       keys,
+      // As serve.ts (20-FIX-1): the evidence profile, and each tool's dead-letter retention.
+      records: withEvidenceProfile(store, options.evidenceProfile ?? DEFAULT_EVIDENCE_PROFILE),
+      deadLetterMs: (tool) => deadLetterRetentionMs(Object.hasOwn(rb.tools, tool) ? rb.tools[tool] : undefined),
       ...(options.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: options.beforeClosingBatch }),
       ...(options.batchItems === undefined ? {} : { batchItems: options.batchItems }),
     });
@@ -341,7 +345,16 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
       hanging.clear();
       for (const go of waiting.splice(0)) go();
     },
-    sweep: () => createHoldStore({ store, contentKey: () => keys.content, principalKey: () => keys.principal, requestKey: () => keys.request, now: () => clock.now() }).sweep(),
+    // As the gate's sweep (gate.ts): a dead letter is kept for its tool's retention.
+    sweep: () =>
+      createHoldStore({
+        store,
+        contentKey: () => keys.content,
+        principalKey: () => keys.principal,
+        requestKey: () => keys.request,
+        now: () => clock.now(),
+        deadLetterMs: (tool) => deadLetterRetentionMs(Object.hasOwn(rb.tools, tool) ? rb.tools[tool] : undefined),
+      }).sweep(),
     settled,
     advance(ms) {
       home.clock.t += ms;

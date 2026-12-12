@@ -257,6 +257,7 @@ Phase 20 (adapter conformance and the end-to-end example):
   - `dead_letter.expired` is `dead_letter.retention_ended`: the sweep ended a dead letter's retention, and the hold can still be settled.
   - A run on approval refused because its request can't be read now names `hold.request_unreadable` once in `rulesFired`, not twice.
   - **Who must change:** readers, queries and alerts that match the old IDs.
+- **A key switch records the runs it closes (Phase 20).** At a content-key switch, a run on approval still going when its copy stopped becomes a dead letter as it does when the sweep finds a dead copy's run: its execution's `errorClass` is `switch`, an `uncertain` record with the rule `hold.switch` is written in the batch that changes the hold, one `hold.uncertain` event is raised, and the dead letter is kept for the tool's `deadLetter.retentionDays`. It used to be marked `uncertain` with no record, no event and no error class, and kept 7 days. The record follows the manifest's evidence profile. When the record can't be made (a key the hold needs isn't loaded), the run is still closed, as before.
 
 **Known limits**
 
@@ -311,6 +312,7 @@ Phase 19:
 Phase 20:
 
 - **A held call's practical size is below `heldRequestBytes`.** A held call needs its sealed request (the arguments with the whole principal) and its worst-case records, each with its key, within `recordBytes` (16 KiB), so arguments near `heldRequestBytes` (8 KiB) are refused at admission (`record_too_large`, the generic refusal) even for a small principal. Measured on 2026-12-11: with an ordinary principal (about 300 bytes of JSON), a held request (the canonical `{ tool, args }`) of up to 7,302 bytes can be held, less about the size of the principal's delegation hops; with tiny arguments, a principal of up to 11,449 bytes of JSON can be (11,404 with 32-character key IDs), and the arguments and the principal share that room. The identity limits bound what a principal stores; they don't guarantee that a call can be held: a principal at every limit (about 48 KB of JSON) can't be.
+- **A content-key or hash-method switch closes pending holds, and approved ones not yet running, without a closing record.** Nothing ran; each one's `held` record remains in the evidence.
 
 Setup errors and how to fix them (`…` stands for the names and values each message fills in):
 
