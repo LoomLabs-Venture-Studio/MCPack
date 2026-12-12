@@ -924,7 +924,8 @@ export interface EvidenceBase {
  *
  * - the name itself, at most `PERSISTED_LIMITS.toolNameBytes` (128) UTF-8 bytes;
  * - an over-long or unknown name: its keyed hash under the content key, and its UTF-8 byte length;
- * - `null`, only on a `denied` record: a message refused before it was parsed (the raw scan, docs/contracts.md §4.3).
+ * - `null`, only on a `denied` record: a message refused before it was parsed (the raw scan, docs/contracts.md §4.3),
+ *   or a call refused because the copy is closing (`gate.closing`, docs/contracts.md §15.1), before its name is read.
  */
 export type ToolRef =
   | { readonly tool: string; readonly toolBytes?: never }
@@ -1080,7 +1081,7 @@ export interface EvidenceSink {
 2. **Never above what it holds** (I5).
    - Core counts an answer at or below what it already holds as a failure, and sends the records again after backoff.
    - Core counts an answer above the batch's last record as that record.
-3. **Idempotent by `evidenceSeq`** (I1–I4). A record at or below what the sink holds is skipped, so a replay leaves each record once, also across a new instance over the same storage.
+3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time. Each copy of a deployment opens its own instance, and the drain moves between them.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
    - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§9.3) (O3).
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
@@ -1542,7 +1543,7 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
 
 **What `ok` means.**
 - `ok` is true only when every required check that applies to the adapter ran and passed.
-- A required check whose hook wasn't given doesn't run. It is listed in `notChecked` with the reason, and `ok` is false. The hooks are `fault` for S3, X1 and X2, and `fault.tearNextAppend` for X4.
+- A required check whose hook wasn't given doesn't run. It is listed in `notChecked` with the reason, and `ok` is false. The hooks are `fault` for S3, X1 and X2, `fault.tearNextAppend` for X4 (a local store), and `wrongCredentials` for R4 (a remote store; `null` states it has none, and R4 doesn't apply).
 - Some checks don't apply to an adapter. Each is reported `skip` with a message saying why, and doesn't count against `ok`:
   - C6 and X4 by `location` (§14.4);
   - R4 for a local store, or a store declared to have no credentials;
@@ -1679,7 +1680,7 @@ export interface SampleRecordOptions {
 ```
 
 **Rules for openers and hooks:**
-- **The opener** is called once for each instance the suite needs. It may be called several times with the same `storage`: I4, R2, C6, R3 and V2 do. It must return a new instance over the same data each time.
+- **The opener** is called once for each instance the suite needs. It may be called several times with the same `storage`: I4, R2, C6, R3, X4 and V2 do. It must return a new instance over the same data each time.
 - **Closing.** The suite calls `close()` on every sink it opened, in `finally`. `CheckpointStore` has no `close()` in v1. An author whose store holds resources tracks the places its opener saw, and cleans up after the report.
 - **Errors.** The suite never throws for an adapter's fault. It throws `MCPack: …` only for invalid options, including an empty `contexts`, `plans`, `mustNotAllow`, `mustNotAllowPlans` or `roles` array, which would pass vacuously or refuse every role.
 - **S2's abort.** The suite aborts the signal after `write` was called and before it settles (on the next macrotask). Whether the sink was mid-write is up to its timing. The check is the state after the replay.
@@ -1692,7 +1693,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 | ID | Property | Asserts |
 |---|---|---|
-| D1 | determinism | Each context is evaluated `repeats` times, and a `structuredClone` of it (not frozen) once. All answers are deep-equal on `{ outcome, scores, rulesFired, hold }`. Afterwards the clone still deep-equals the original: nothing was changed |
+| D1 | determinism | Each context is evaluated `repeats` times, and a `structuredClone` of it (not frozen) once. All answers are deep-equal on `{ outcome, scores, rulesFired, hold }`, as the engine returns them, before core's checks and caps: every rule and score counts, and a `hold` absent differs from `{}`. Afterwards the clone still deep-equals the original: nothing was changed |
 | D2 | determinism | Changing only `decisionId` changes none of them |
 | D3 | determinism | The corpus evaluated shuffled and 8 at a time gives the same result per context as D1 (no hidden state) |
 | D4 *(advisory)* | determinism | `globalThis.Date` is replaced by a subclass shifted +1 h, then −3 s, so both `Date.now()` and `new Date()` move. The results are the same. Skipped with `stubWallClock: false` |
@@ -1711,41 +1712,41 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | I1 | idempotent_ack | The same batch sent twice: both raw answers are its last `evidenceSeq` |
 | I2 | idempotent_ack | A batch overlapping what is held: the raw answer is its last record |
 | I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
-| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3, and `readBack` holds each `evidenceSeq` once |
-| I5 | idempotent_ack | No raw answer is above the highest record `readBack` shows |
+| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between. After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
+| I5 | idempotent_ack | Every raw answer is a whole number, and none is above the highest record `readBack` shows with every record before it (an answer of n says 1..n are held) |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
 | O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, and pass `verifyEvidenceChain` |
-| S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
-| S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn |
-| S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n |
-| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head |
+| S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is a whole number no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
+| S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn, in order, passing `verifyEvidenceChain` |
+| S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n: each record once, unchanged, in order, passing `verifyEvidenceChain` |
+| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head, as for S3 |
 | B2 | buffer_draining | Required bound: each 1 MiB batch is acknowledged within `sinkTimeoutMs`. A slower sink never drains, and D9 would refuse gated calls. Advisory figures: records per second, and seconds to drain the 256 MiB default buffer |
 
 **Checkpoint store** (sample checkpoints are built with core's digest; V2 and R3 first append deployment A's first checkpoint, so a local store has learned A):
 
 | ID | Property | Asserts |
 |---|---|---|
-| C1 | compare_and_append | The case table of §9.5 rule 2, run once with a `sha384` setting and once with a `sha512` one |
+| C1 | compare_and_append | The case table of §9.5 rule 2, run once with a `sha384` setting, once with a `sha512` one, and once on a chain that switches from `sha384` to `sha512` (the latest's digest uses the latest's own method) |
 | C2 | compare_and_append | `latest` is unchanged after every conflict |
 | C3 | compare_and_append | A fork (one that extends an older checkpoint) conflicts |
-| C4 | compare_and_append | A lower `ts` that extends the latest is accepted |
+| C4 | compare_and_append | A lower `ts` that extends the latest is accepted, and `latest` returns it canonically as appended |
 | C5 | compare_and_append | 32 rounds of two concurrent appends on one instance, both extending the latest, issued in both orders: exactly one `ok` each round |
 | C6 | compare_and_append | The same, with two instances over one storage. Required of `'remote'`; doesn't apply to `'local'` (one appender) |
 | R1 | read_back | `latest` is canonically equal to the last appended and passes `checkpointProblem` |
 | R2 | read_back | A fresh instance returns the same |
-| R3 | isolation | `'remote'`: deployments A and B on one storage each see only their own chain. `'local'`: an append for B on A's storage rejects, and `latest` stays A's |
-| R4 | read_back | Wrong credentials make both calls reject, never null. Applies to remote stores, unless `wrongCredentials` is null |
+| R3 | isolation | `'remote'`: deployments A and B on one storage each see only their own chain. `'local'`: an append for B on A's storage rejects with an `Error` within the deadline, and `latest` stays A's |
+| R4 | read_back | Wrong credentials make both calls reject with an `Error` within the deadline, never null. Applies to remote stores, unless `wrongCredentials` is null |
 | X1 | fail_closed | After `fault.down()`, `latest` rejects, never null |
 | X2 | fail_closed | After `fault.down()`, `append` rejects, never `ok`. After `up()`, the history is unchanged |
-| X3 | fail_closed | An already-aborted signal makes both calls reject, with the history unchanged |
-| X4 | fail_closed | `'local'` only: after `fault.tearNextAppend()`, the torn checkpoint is never returned, and the next append is judged against the last whole one |
-| V1 | validation | A checkpoint failing `checkpointProblem`, one case for each of its refusals (not an object, a missing field, an extra field, `v: 1`, the deployment, `seq`, `evidenceSeq > seq`, `head`, `evidenceHead`, a `policyHash` that isn't `sha384`, the setting, a negative `ts`, `prev`), is rejected: never `ok`, never `conflict`. The history is unchanged. The rejection's message quotes no field value of the bad checkpoint: none of its values (but `v` and a hash method's name), and no 12 hex digits in a row of one |
-| V2 | validation | For both locations, an instance serving A (configured with A, or a local store holding A's first checkpoint) rejects a well-formed checkpoint for B: never `ok`, never `conflict`. Both chains are unchanged |
+| X3 | fail_closed | An already-aborted signal makes both calls reject with an `Error` within the deadline, with the history unchanged |
+| X4 | fail_closed | `'local'` only: after `fault.tearNextAppend()`, the torn checkpoint is never returned, by that instance or by a fresh one (as after a crash), and the next append is judged against the last whole one |
+| V1 | validation | A checkpoint failing `checkpointProblem`, one case for each of its refusals (not an object, a missing field, an extra field, `v: 1`, the deployment, `seq`, `evidenceSeq > seq`, `head`, `evidenceHead`, a `policyHash` that isn't `sha384`, the setting, a negative `ts`, `prev`), is rejected with an `Error` within the deadline: never `ok`, never `conflict`. It starts on the empty store, with a malformed first checkpoint: the shape check comes before any read. The history is unchanged. The rejection's message quotes no field value of the bad checkpoint: none of its values (but `v` and a hash method's name), and no 12 hex digits in a row of one |
+| V2 | validation | For both locations, an instance serving A (configured with A, or a local store holding A's first checkpoint) rejects a well-formed checkpoint for B with an `Error` within the deadline, quoting none of it (as V1 judges quoting): never `ok`, never `conflict`. Both chains are unchanged |
 
 **Why X4 is local only.** A local store writes files, where a crash mid-write leaves a partial line, and the store must cut it (the reference store cuts a torn last line at open). A remote store's append is one request, and the service makes it atomic or not. The suite can't make a service tear a write. X2 (a failed append leaves the history unchanged) and C6 cover how a remote append fails.
 
-**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
+**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. Where a check needs the store to refuse what it was given (X3, R3, R4, V1, V2), no answer by the deadline fails it: the store holds the signal or checkpoint it must refuse. A store that is down (X1, X2) may wait until its signal aborts. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
 
 ### 14.5 Running it without Vitest
 

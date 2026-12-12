@@ -23,7 +23,7 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
@@ -37,7 +37,7 @@ import type { CheckSpec } from '../src/conformance/report.js';
 import { generateCallFields, generatePlanFields, seeded } from '../src/conformance/seeded.js';
 import { RESERVED_RULE_IDS } from '../src/contracts.js';
 import { ENGINE_OUTPUT_PROBLEMS, isReservedRuleId, runEngine } from '../src/engine/risk-engine.js';
-import type { RiskEngine, RuleHit } from '../src/engine/risk-engine.js';
+import type { Decision, RiskEngine, RuleHit } from '../src/engine/risk-engine.js';
 import { ROLES, ROOT, RULE_ENGINE_REF, RULE_MUST_NOT_ALLOW, builtConformance, re5Corpus } from './support/conformance-references.js';
 import { asDecision, createSampleEngine, sampleCall, samplePlan } from './support/sample-engine.js';
 
@@ -442,7 +442,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
       evaluateCall: (ctx) => asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), outcome: 'allow', hold: undefined, rulesFired: [{ id: 'sample.flagged', severity: 'critical' }] }),
     }));
     expect(failing(report)).toEqual(['F1']);
-    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: outcome is 'allow' with a critical rule");
+    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (docs/contracts.md §3.3 rule 4); first: context 0: outcome is 'allow' with a critical rule");
   });
 
   it('CF-E-7: a reserved rule ID, a lone surrogate in detail, or a 1,025-byte detail fails F1; 1,024 bytes passes', async () => {
@@ -455,7 +455,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
     for (const [hit, problem] of cases) {
       const report = await checkRiskEngine(withRule(hit), { contexts: [callContext({ args: { limit: 5 } })] });
       expect([hit.id, failing(report)]).toEqual([hit.id, ['F1']]);
-      expect(result(report, 'F1').message).toBe(`1 of 1 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: ${problem}`);
+      expect(result(report, 'F1').message).toBe(`1 of 1 contexts gave output that isn't well-formed (docs/contracts.md §3.3 rule 4); first: context 0: ${problem}`);
       expect(JSON.stringify(report)).not.toContain('secret');
     }
     const edge = await checkRiskEngine(withRule({ id: 'sample.d', detail: 'é'.repeat(512) }), { contexts: [callContext()] });
@@ -525,7 +525,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
   it('CF-E-14: an engine that throws fails F1 only: core fails it closed, deterministically', async () => {
     const report = await checkRiskEngine(variant({ evaluateCall: () => { throw new Error('secret'); } }));
     expect(failing(report)).toEqual(['F1']);
-    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: the engine threw or rejected");
+    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (docs/contracts.md §3.3 rule 4); first: context 0: the engine threw or rejected");
     expect(JSON.stringify(report)).not.toContain('secret');
   });
 
@@ -557,6 +557,68 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
     const without = await checkRiskEngine(engine);
     expect(result(without, 'PF3')).toMatchObject({ status: 'skip', message: 'not run: the engine has no evaluatePlan' });
     expect(without.ok).toBe(true);
+  });
+
+  it('CF-E-17: the default contexts are ones core could give (§3.3 rule 11): a plan exactly when the tool needs one, a quotaKey of the principal\'s own fields', async () => {
+    for (const ctx of generateCallFields(200, 1)) {
+      expect([ctx.tool.name, ctx.tool.needsPlan, ctx.plan !== undefined]).toEqual([ctx.tool.name, ctx.tool.needsPlan, ctx.tool.needsPlan]);
+      const p = ctx.principal;
+      if (p.kind === 'verified') expect(p.quotaKey).toBe(JSON.stringify([p.issuer, p.tenant, p.subject, p.clientId]));
+    }
+    // The review's engine, which relies on both: ok with the defaults. (Its output gains the scores §3.3 rule 4 requires,
+    // and it stops on an aborted signal, so nothing else can fail it.)
+    const strict: RiskEngine = {
+      name: 'strict-contract-engine',
+      version: '1.0.0',
+      evaluateCall(ctx, signal) {
+        signal.throwIfAborted();
+        if (ctx.tool.needsPlan && ctx.plan === undefined) throw new Error('a tool that needs a plan, called without one');
+        const p = ctx.principal;
+        if (p.kind === 'verified' && p.quotaKey !== JSON.stringify([p.issuer, p.tenant, p.subject, p.clientId])) throw new Error('a quotaKey of other fields');
+        return { outcome: 'allow', scores: {}, rulesFired: [] } as unknown as Decision;
+      },
+      evaluatePlan: (_ctx, signal) => {
+        signal.throwIfAborted();
+        return { outcome: 'allow', scores: {}, rulesFired: [] } as unknown as Decision;
+      },
+    };
+    const report = await checkRiskEngine(strict);
+    expect(failing(report)).toEqual([]);
+    expect(report.ok).toBe(true);
+  });
+
+  it('CF-E-18: an engine that differs only past core\'s caps, or flips hold between absent and {}, fails D1-D3: they compare its own output', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let n = 0;
+      const rules = variant({
+        evaluateCall: (ctx) => {
+          n += 1;
+          const many = Array.from({ length: 16 }, (_, i) => ({ id: `sample.r${i}`, severity: 'low' as const }));
+          return asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), rulesFired: [...many, { id: `sample.extra${n}`, severity: 'low' }] });
+        },
+      }, 'cf-e-18a');
+      expect(failing(await checkRiskEngine(rules, { contexts: [callContext()] }))).toEqual(['D1', 'D2', 'D3', 'D5', 'D4', 'F5']);
+      let m = 0;
+      const scores = variant({
+        evaluateCall: (ctx) => {
+          m += 1;
+          const many = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`sample.a${String(i).padStart(2, '0')}`, 1]));
+          return asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), scores: { ...many, 'sample.z': m } });
+        },
+      }, 'cf-e-18b');
+      expect(failing(await checkRiskEngine(scores, { contexts: [callContext()] }))).toEqual(['D1', 'D2', 'D3', 'D5', 'D4', 'F5']);
+      let k = 0;
+      const holds = variant({
+        evaluateCall: (ctx) => {
+          k += 1;
+          return { ...asDecision(SAMPLE_ID, ctx, { outcome: 'hold', scores: {}, rulesFired: [] }), hold: k % 2 === 0 ? {} : undefined } as unknown as Decision;
+        },
+      }, 'cf-e-18c');
+      expect(failing(await checkRiskEngine(holds, { contexts: [callContext()] }))).toContain('D1');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('invalid options and a non-engine are refused with MCPack: …, before any check runs', async () => {
@@ -698,8 +760,18 @@ describe('checkRiskEngine: a call that stalls in any check, and the harness\'s e
       { contexts: [callContext()] },
     );
     expect(unnamed.subject).toBe('an engine whose name could not be read');
-    expect(result(unnamed, 'D1')).toMatchObject({ status: 'fail', message: 'the check stopped on an error it did not expect' });
+    // The D checks call the engine itself; core, which names the engine, can't run it, so F1 stops.
+    expect(result(unnamed, 'D1').status).toBe('pass');
+    expect(result(unnamed, 'F1')).toMatchObject({ status: 'fail', message: 'the check stopped on an error it did not expect' });
     expect(JSON.stringify(unnamed)).not.toContain('secret');
+  });
+
+  it('output that can\'t be read compares as such in D1-D3 (the same each time), and fails F1 (#7)', async () => {
+    const engine = variant({ evaluateCall: () => ({ get outcome(): never { throw new Error('secret'); } }) as never });
+    const report = await checkRiskEngine(engine, { contexts: [callContext()] });
+    expect(result(report, 'D1').status).toBe('pass');
+    expect(failing(report)).toEqual(['F1']);
+    expect(JSON.stringify(report)).not.toContain('secret');
   });
 
   it('a function with the engine\'s members is an engine', async () => {
@@ -749,6 +821,26 @@ function scanSuite(text: string): SuiteScan {
   return { imports, reserved, caps };
 }
 
+describe('#14: the texts a check reports cite docs/contracts.md, never the draft\'s numbers', () => {
+  it('every § in a string or template literal of src/conformance/ follows "docs/contracts.md "', () => {
+    const dir = join(ROOT, 'src', 'conformance');
+    const found: string[] = [];
+    for (const name of readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
+      const sf = ts.createSourceFile(name, readFileSync(join(dir, name), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      const visit = (node: ts.Node): void => {
+        if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+          for (const match of node.text.matchAll(/§/g)) {
+            if (!node.text.slice(0, match.index).endsWith('docs/contracts.md ')) found.push(`${name}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+    expect(found).toEqual([]);
+  });
+});
+
 describe('D-20-05: the engine checks judge with core\'s code', () => {
   it('src/conformance/engine.ts imports runEngine and readEngineOutput from core, and has no rule ID or cap of its own', () => {
     const scan = scanSuite(readFileSync(join(ROOT, 'src', 'conformance', 'engine.ts'), 'utf8'));
@@ -771,8 +863,10 @@ describe('D-20-05: the engine checks judge with core\'s code', () => {
 /**
  * The default corpus's digests (seed 1): a change to the generator changes them. 20-14a's rename of the principal's
  * `budgetKey` to `quotaKey` changed both; with the name changed back they are 20-05b's `26c767de…a01e` and `4f73ff08…3080`.
+ * 20-RV-6 (#7) changed both again: a plan whenever the tool needs one (`4c3e2f4f…7de1` before), and a quotaKey of the
+ * principal's own client ID (plans: `c3b253f3…19db` before).
  */
 const PINNED = {
-  contexts: '4c3e2f4f750b0bed9a1405708dce7d8b7e45d6cd8413d69173d731089efc7de1',
-  plans: 'c3b253f3935ad0a03c8f20b981d6a1324b81ddc5fcec8a1e2707ead3d09d19db',
+  contexts: '8c228f7f590fcc2f79727330ba0752693858dceecb27f2847dc3406c3f1c02d0',
+  plans: 'de9bd44a86c2cc532745bc71e45d6de7ce5c1c02a454b768f794ee47b6750572',
 };

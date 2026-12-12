@@ -397,7 +397,8 @@ export interface EvidenceBase {
  *
  * - the name itself, at most `PERSISTED_LIMITS.toolNameBytes` (128) UTF-8 bytes;
  * - an over-long or unknown name: its keyed hash under the content key, and its UTF-8 byte length;
- * - `null`, only on a `denied` record: a message refused before it was parsed (the raw scan, docs/contracts.md §4.3).
+ * - `null`, only on a `denied` record: a message refused before it was parsed (the raw scan, docs/contracts.md §4.3),
+ *   or a call refused because the copy is closing (`gate.closing`, docs/contracts.md §15.1), before its name is read.
  */
 export type ToolRef =
   | { readonly tool: string; readonly toolBytes?: never }

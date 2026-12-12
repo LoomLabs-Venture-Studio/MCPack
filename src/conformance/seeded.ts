@@ -102,23 +102,30 @@ export function otherDecisionId(r: Seeded, current: string): string {
   }
 }
 
+/** A principal as core makes one: a verified one's quotaKey is the JSON of its own issuer, tenant, subject and client ID. */
 function principal(r: Seeded): Principal {
   if (r.chance(0.5)) return STATIC_PRINCIPAL;
   const subject = `user-${r.int(40)}`;
+  const clientId = r.pick(['agent-app', 'batch-app']);
   return {
     kind: 'verified',
     issuer: 'https://issuer.example',
     subject,
-    clientId: r.pick(['agent-app', 'batch-app']),
+    clientId,
     tenant: 'tenant-a',
     delegation: [],
     scopes: r.chance(0.5) ? ['tools'] : [],
-    quotaKey: JSON.stringify(['https://issuer.example', 'tenant-a', subject, 'agent-app']),
+    quotaKey: JSON.stringify(['https://issuer.example', 'tenant-a', subject, clientId]),
     userKey: JSON.stringify(['https://issuer.example', subject]),
   };
 }
 
-/** The fields of `count` call contexts, without `canonicalArgs` (internal). */
+/**
+ * The fields of `count` call contexts, without `canonicalArgs` (internal).
+ * Each is one core could give an engine (docs/contracts.md §3.3 rule 11): a
+ * tool that needs a plan comes with one (core refuses it without, before the
+ * engine runs), and a tool that doesn't, without.
+ */
 export function generateCallFields(count: number, seed: number): Omit<CallContext, 'canonicalArgs'>[] {
   const r = seeded(seed);
   return Array.from({ length: count }, () => {
@@ -135,7 +142,7 @@ export function generateCallFields(count: number, seed: number): Omit<CallContex
     const usage = r.chance(0.5)
       ? { usedInWindow: used }
       : { target: Array.from({ length: 1 + r.int(3) }, () => ({ hash: `hmac-sha384:k1:${hex(r, 48)}` as KeyedDigest, usedInWindow: r.int(2000) })) };
-    const withPlan = tool.needsPlan && r.chance(0.5);
+    const withPlan = tool.needsPlan;
     const limits = { calls: 1 + r.int(20), measure: r.int(5000) };
     const spent = { calls: r.int(limits.calls + 1), measure: r.int(limits.measure + 1) };
     return {

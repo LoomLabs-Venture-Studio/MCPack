@@ -31,16 +31,23 @@ import {
   asciiSinks,
   bmpOnlySinks,
   byTsSinks,
+  cachingSinks,
   cappedSinks,
   downAckingSinks,
   droppingSinks,
+  emptyAnswerOnAbortSinks,
   fieldCuttingSinks,
   fileSinks,
+  gapSinks,
   hangingSinks,
   memorySinks,
+  overlapChangingSinks,
+  reorderingEmptyAnswerSinks,
   reorderingSinks,
+  replayReorderingSinks,
   SENTINEL,
   sentinelAnswerSinks,
+  staleAnswerOnAbortSinks,
   slowOnceSinks,
   tearingSinks,
   tooHighSinks,
@@ -335,8 +342,8 @@ describe('checkEvidenceSink: sinks that keep the contract', () => {
     const names = [...h.storages.keys()];
     expect(names).toHaveLength(12);
     for (const name of names) expect(name).toMatch(/^[a-z0-9-]{1,32}$/);
-    expect(h.counts.opened).toBe(13);
-    expect(h.counts.closed).toBe(13);
+    expect(h.counts.opened).toBe(15);
+    expect(h.counts.closed).toBe(15);
     // B2's advisory figures, from B1's measured rate.
     expect(result(report, 'B2').measurements).toEqual({ recordsPerSecond: expect.any(Number), drain256MiBSeconds: expect.any(Number) });
     expect(result(report, 'B2').measurements!.recordsPerSecond).toBeGreaterThan(0);
@@ -354,6 +361,12 @@ describe('checkEvidenceSink: sinks that keep the contract', () => {
     expect(failing(report)).toEqual([]);
     expect(report.results.filter((r) => r.id !== 'S3').every((r) => r.status === 'pass')).toBe(true);
     expect([...h.storages.values()].every((s) => s.refusedWhileDown === 0)).toBe(true);
+  }, SUITE_MS);
+
+  it('a sink that ignores an already-aborted signal but answers no more than it held: S1 passes, ok (#6)', async () => {
+    const h = staleAnswerOnAbortSinks();
+    const report = await checkEvidenceSink(h.open, hooks(h));
+    expect(report).toMatchObject({ ok: true, notChecked: [] });
   }, SUITE_MS);
 
   it('a sink that waits on a down storage until the signal aborts (as core aborts past sinkTimeoutMs): ok', async () => {
@@ -404,15 +417,25 @@ describe('checkEvidenceSink: the reference file sink (draft §3.5; ROADMAP SC1)'
 describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4)', () => {
   const cases: [string, () => SinkHarness, string[], Partial<EvidenceSinkCheckOptions>?][] = [
     ['acknowledges five above what it holds', tooHighSinks, ['I1', 'I2', 'I3', 'I4', 'I5']],
-    ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I5']],
-    // O2 asserts "and O1 holds", so a sink that reorders fails both.
-    ['reorders each batch', reorderingSinks, ['O1', 'O2']],
+    // Its pending record is invisible to another open instance, which stores it too (I4).
+    ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I4', 'I5']],
+    // M1: what it holds is read once per instance, so two instances open at once (two copies) store records twice.
+    ['reads what it holds once per instance', cachingSinks, ['I4']],
+    // O2 asserts "and O1 holds", so a sink that reorders fails both; so does every check that reads back what it wrote.
+    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'S2', 'S3', 'B1']],
+    // #6: replays and overlaps, read back in order, unchanged, and through verifyEvidenceChain.
+    ['moves a replayed record to the end', replayReorderingSinks, ['I4']],
+    ['changes the records of a batch that overlaps what it holds', overlapChangingSinks, ['I4', 'S3']],
+    ['answers {} under an already-aborted signal', emptyAnswerOnAbortSinks, ['S1']],
+    ['moves a replayed record to the end and answers {} under an aborted signal (the review\'s)', reorderingEmptyAnswerSinks, ['I4', 'S1']],
+    // I5: what it acknowledges must be held with every record before it.
+    ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
     ['drops a field it does not know', droppingSinks, ['O3']],
     ['keeps its records in ts order', byTsSinks, ['O2']],
-    // A sink that loses text: the records it reads back are changed (O3, S2) and fail verifyEvidenceChain (O1, O2).
-    ['stores text through an ASCII-only encoding', asciiSinks, ['O1', 'O2', 'O3', 'S2']],
-    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['O1', 'O2', 'O3', 'S2']],
-    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['O1', 'O2', 'O3', 'S2']],
+    // A sink that loses text: every check that reads back finds records changed, failing verifyEvidenceChain.
+    ['stores text through an ASCII-only encoding', asciiSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
+    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
+    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
     ['ignores an already-aborted signal and acknowledges', abortIgnoringSinks, ['S1']],
     ['leaves a torn record after an abort', tearingSinks, ['S2']],
     ['acknowledges while its storage is down', downAckingSinks, ['S3']],
@@ -682,7 +705,8 @@ describe('checkEvidenceSink: a stalled sink costs one bound, not one per check',
   }, SUITE_MS);
 
   it('a stall later on: the checks before it stand', async () => {
-    const h = hangingSinks(12);
+    // I1-I3 write six times and I4 ten: the seventeenth write is I5's first.
+    const h = hangingSinks(16);
     const report = await checkEvidenceSink(h.open, hooks(h, { sinkTimeoutMs: 100 }));
     expect(report.results.slice(0, 4).every((r) => r.status === 'pass')).toBe(true);
     expect(result(report, 'I5').status).toBe('skip');

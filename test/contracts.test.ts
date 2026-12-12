@@ -108,10 +108,13 @@ function declarationName(statement: ts.Statement, file: ts.SourceFile): string {
   throw new Error(`unexpected statement: ${statement.getText(file).slice(0, 60)}`);
 }
 
-/** Every top-level statement of a TypeScript text, keyed by the name it declares. */
-function declarations(source: string): Map<string, Declaration> {
+/**
+ * Every top-level statement of a TypeScript text, in order, with the name it declares. A list, not a map by name: a
+ * name declared twice (interfaces merge in TypeScript) is there twice, so the checks below see it (#13).
+ */
+function declarations(source: string): Declaration[] {
   const file = ts.createSourceFile('contracts.ts', source, ts.ScriptTarget.Latest, true);
-  const found = new Map<string, Declaration>();
+  const found: Declaration[] = [];
   for (const statement of file.statements) {
     // Start at the declaration's own JSDoc: the /** */ block right before it.
     // A section divider (`// ── … ──`) or a file header further up is not part of it.
@@ -119,7 +122,7 @@ function declarations(source: string): Map<string, Declaration> {
     const before = source.slice(0, start).trimEnd();
     if (before.endsWith('*/')) start = before.lastIndexOf('/**');
     const name = declarationName(statement, file);
-    found.set(name, { name, text: source.slice(start, statement.getEnd()), statement });
+    found.push({ name, text: source.slice(start, statement.getEnd()), statement });
   }
   return found;
 }
@@ -132,7 +135,8 @@ function docContractBlocks(): string[] {
   return [...DOC.matchAll(CONTRACT_BLOCK)].map((match) => match[1]!);
 }
 
-const sourceDeclarations = declarations(SOURCE);
+const sourceList = declarations(SOURCE);
+const sourceDeclarations = new Map(sourceList.map((declaration) => [declaration.name, declaration]));
 const docBlocks = docContractBlocks();
 /** Each declaration of the page's contract blocks, with every block that declares it. */
 const docDeclarations = new Map<string, Declaration[]>();
@@ -143,8 +147,8 @@ for (const block of docBlocks) {
 }
 
 describe('src/contracts.ts', () => {
-  it('exports exactly the contract declarations', () => {
-    expect([...sourceDeclarations.keys()].sort()).toEqual([...SLICE].sort());
+  it('exports exactly the contract declarations, each once', () => {
+    expect(sourceList.map((declaration) => declaration.name).sort()).toEqual([...SLICE].sort());
     // CallerStatusCheck is Phase 18's (run on approval), and internal.
     expect(sourceDeclarations.has('CallerStatusCheck')).toBe(false);
   });
@@ -195,12 +199,36 @@ describe('docs/contracts.md holds src/contracts.ts word for word (ADR-004 v1, co
     expect(twice, 'declarations held by more than one contract block, or twice in one').toEqual([]);
   });
 
+  it('#13: a name declared twice in one block is collected twice, so the check above sees it', () => {
+    const block = '/** One. */\nexport interface Twice {\n  readonly a: 1;\n}\n/** Two. */\nexport interface Twice {\n  readonly b: 2;\n}';
+    expect([...declarations(block).values()].map((d) => d.name)).toEqual(['Twice', 'Twice']);
+  });
+
   it.each(SLICE)('%s is word for word the declaration in src/contracts.ts, JSDoc included', (name) => {
     const ours = sourceDeclarations.get(name);
     const doc = docDeclarations.get(name)?.[0];
     expect(ours, `${name} is declared in src/contracts.ts`).toBeDefined();
     expect(doc, `${name} is in a contract block of docs/contracts.md`).toBeDefined();
     expect(normalise(doc!.text)).toBe(normalise(ours!.text));
+  });
+});
+
+describe('ToolRef names every producer of tool: null', () => {
+  it('#14: the raw scan (§4.3) and a closing copy (gate.closing, src/gate.ts refuseClosing)', () => {
+    const text = sourceDeclarations.get('ToolRef')!.text;
+    expect(text).toContain('the raw scan');
+    expect(text).toContain('`gate.closing`');
+  });
+});
+
+describe('docs/contracts.md §14.2: what `ok` means', () => {
+  it('#14: names every hook whose absence puts a required check in notChecked, with its checks', () => {
+    const sentence = /A required check whose hook wasn't given[^\n]*/.exec(DOC)?.[0] ?? '';
+    // The checks test/conformance-store.test.ts and test/conformance-sink.test.ts find in notChecked without each hook.
+    for (const [hook, ids] of [['`fault`', ['S3', 'X1', 'X2']], ['`fault.tearNextAppend`', ['X4']], ['`wrongCredentials`', ['R4']]] as const) {
+      expect([hook, sentence.includes(hook)]).toEqual([hook, true]);
+      for (const id of ids) expect([hook, id, sentence.includes(id)]).toEqual([hook, id, true]);
+    }
   });
 });
 

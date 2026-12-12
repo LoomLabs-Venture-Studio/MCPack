@@ -477,20 +477,73 @@ function flowAnalysis(program: ts.Program, isSource: (fileName: string) => boole
     return undefined;
   }
 
-  /** A template's form, `raw_scan.<reason>`, and its values when the code fixes every span. */
-  function expandTemplate(t: ts.TemplateExpression): { readonly form: string; readonly head: string; readonly values: readonly string[] | undefined } {
-    let form = t.head.text;
-    let values: string[] | undefined = [t.head.text];
-    for (const span of t.templateSpans) {
-      const e = span.expression;
-      form += `<${ts.isIdentifier(e) ? e.text : ts.isPropertyAccessExpression(e) ? e.name.text : 'value'}>${span.literal.text}`;
-      const v = valuesOf(e);
-      values = values === undefined || v === undefined ? undefined : values.flatMap((pre) => v.map((x) => pre + x + span.literal.text));
-    }
-    return { form, head: t.head.text, values };
+  /**
+   * How a form names a placeholder: `n` for a number, as the catalogue writes a list's index (`target.<n>`), so
+   * it stays apart from any other (#13); else the expression's own name, or `value`.
+   */
+  function placeholder(e: ts.Expression): string {
+    if (checker.getTypeAtLocation(e).flags & ts.TypeFlags.NumberLike) return 'n';
+    return ts.isIdentifier(e) ? e.text : ts.isPropertyAccessExpression(e) ? e.name.text : 'value';
   }
 
-  return { checker, sources, flowsOf, flowsOfSymbol, references, expandTemplate, literalValues };
+  type Built = { readonly form: string; readonly head: string; readonly values: readonly string[] | undefined };
+
+  /** A form, its head (the text before the first placeholder) and its values when the code fixes every placeholder. */
+  function expandParts(parts: readonly (string | ts.Expression)[]): Built {
+    let form = '';
+    let head = '';
+    let fixed = true;
+    let values: string[] | undefined = [''];
+    for (const part of parts) {
+      if (typeof part === 'string' || ts.isStringLiteralLike(part)) {
+        const text = typeof part === 'string' ? part : part.text;
+        form += text;
+        if (fixed) head += text;
+        values = values?.map((pre) => pre + text);
+        continue;
+      }
+      fixed = false;
+      form += `<${placeholder(part)}>`;
+      const v = valuesOf(part);
+      values = values === undefined || v === undefined ? undefined : values.flatMap((pre) => v.map((x) => pre + x));
+    }
+    return { form, head, values };
+  }
+
+  /** A template's parts, in order: its texts and its spans' expressions. */
+  const templateParts = (t: ts.TemplateExpression): (string | ts.Expression)[] => [t.head.text, ...t.templateSpans.flatMap((span) => [span.expression, span.literal.text])];
+
+  /** A template's form, `raw_scan.<reason>`, and its values when the code fixes every span. */
+  function expandTemplate(t: ts.TemplateExpression): Built {
+    return expandParts(templateParts(t));
+  }
+
+  /**
+   * The outermost `+` of a chain that builds a string (one of its operands is a string literal or a template), as a
+   * template is (#13): `'target.' + reason` is `target.<reason>`. Undefined for any other node.
+   */
+  function expandConcat(n: ts.Node): Built | undefined {
+    const isPlus = (e: ts.Node): e is ts.BinaryExpression => ts.isBinaryExpression(e) && e.operatorToken.kind === K.PlusToken;
+    if (!isPlus(n) || isPlus(n.parent)) return undefined;
+    const parts: (string | ts.Expression)[] = [];
+    let text = false;
+    const flatten = (e: ts.Expression): void => {
+      if (isPlus(e)) {
+        flatten(e.left);
+        flatten(e.right);
+      } else if (ts.isTemplateExpression(e)) {
+        text = true;
+        parts.push(...templateParts(e));
+      } else {
+        if (ts.isStringLiteralLike(e)) text = true;
+        parts.push(e);
+      }
+    };
+    flatten(n);
+    return text ? expandParts(parts) : undefined;
+  }
+
+  return { checker, sources, flowsOf, flowsOfSymbol, references, expandTemplate, expandConcat, literalValues };
 }
 
 // ─── The vocabulary ────────────────────────────────────────────────────────────
@@ -561,6 +614,8 @@ function collectVocabulary(program: ts.Program, root: string): Vocabulary {
     if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text;
     if (ts.isComputedPropertyName(name)) return factName(name.expression, sf);
     if (ts.isTemplateExpression(name)) return a.expandTemplate(name).form;
+    const built = a.expandConcat(name);
+    if (built !== undefined) return built.form;
     return undefined; // a name copied from data, not one core chooses
   };
 
@@ -579,8 +634,10 @@ function collectVocabulary(program: ts.Program, root: string): Vocabulary {
 
     const visit = (n: ts.Node): void => {
       const literal = ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n);
+      // A template, or a + chain that builds a string, is a form; its parts are visited below too (#13).
+      const built = ts.isTemplateExpression(n) ? a.expandTemplate(n) : a.expandConcat(n);
       const value =
-        (literal || ts.isTemplateExpression(n)) &&
+        (literal || built !== undefined) &&
         !isNamePosition(n) &&
         !ts.isLiteralTypeNode(n.parent) &&
         !ts.isImportDeclaration(n.parent) &&
@@ -588,22 +645,21 @@ function collectVocabulary(program: ts.Program, root: string): Vocabulary {
         !ts.isExternalModuleReference(n.parent);
       if (value) {
         const terminals = a.flowsOf(n);
-        const text = literal ? n.text : (n as ts.TemplateExpression).head.text;
+        const text = literal ? n.text : built!.head;
         if (terminals.some(isRuleSink)) {
-          if (ts.isTemplateExpression(n)) {
-            const t = a.expandTemplate(n);
+          if (built !== undefined) {
+            const t = built;
             const entry = templates.get(t.form) ?? { values: t.values, heads: [], sites: [] };
             if (!synth) templates.set(t.form, { values: entry.values === undefined || t.values === undefined ? undefined : [...new Set([...entry.values, ...t.values])], heads: [...entry.heads, t.head], sites: [...entry.sites, siteOf(n)] });
             for (const v of t.values ?? []) addRule(v, siteOf(n));
           } else addRule(text, siteOf(n));
         } else if (looksReserved(text, !literal)) {
           for (const t of terminals) {
-            if (t.kind === 'read') reads.push({ value: literal ? text : (n as ts.TemplateExpression).getText(sf), site: siteOf(n) });
+            if (t.kind === 'read') reads.push({ value: literal ? text : n.getText(sf), site: siteOf(n) });
             else if (t.kind === 'concat' || t.kind === 'key' || t.kind === 'discarded' || NOT_RULE_DESTINATIONS.has(t.key)) continue;
             else strays.push(`${siteOf(n)}: "${text}…" goes to ${t.key}: a rule ID the collector can't follow there, or list the destination in NOT_RULE_DESTINATIONS`);
           }
         }
-        if (ts.isTemplateExpression(n)) return;
       }
 
       // Fact names: the keys of an object that reaches a `facts` property.
@@ -716,8 +772,11 @@ function parseCatalogue(markdown: string): Catalogue {
   return { ruleIds, templates, reservedPrefixes, reservedIds, factNames };
 }
 
-/** `raw_scan.<reason>` and `raw_scan.<…>` are one template: placeholder names are the page's own. */
-const shapeOf = (form: string): string => form.replace(/<[^>]*>/g, '<>');
+/**
+ * `raw_scan.<reason>` and `raw_scan.<…>` are one template: placeholder names are the page's own. But `<n>`, a list's
+ * index (a number, as the collector names one), stays apart from any other: `target.<n>` is not `target.<path>` (#13).
+ */
+const shapeOf = (form: string): string => form.replace(/<([^>]*)>/g, (_whole, name: string) => (name === 'n' ? '<#>' : '<>'));
 
 /** What the catalogue lacks or lists in excess, against the code. */
 function catalogueProblems(vocab: Vocabulary, catalogue: Catalogue): string[] {
@@ -938,7 +997,40 @@ describe('the evidence vocabulary (draft §8.6; plan 20-15c)', () => {
         'record_too_large',
       ]);
       expect([...sampleVocabulary().templates.keys()].sort()).toEqual(['<prefix>.tenant', 'raw_scan.<reason>']);
-      expect([...sampleVocabulary().factNames.keys()].sort()).toEqual(['effect', 'hold.request_too_large', 'target.<i>']);
+      // `${i}` is a number: the collector names it `<n>`, as the page writes a list's index.
+      expect([...sampleVocabulary().factNames.keys()].sort()).toEqual(['effect', 'hold.request_too_large', 'target.<n>']);
+    });
+
+    /** #13's own sample: what sits inside a template's `${…}`, what `+` builds, and a list index beside a path. */
+    const SAMPLE_13 = {
+      'contracts.ts': 'export interface Rec { readonly rulesFired: readonly string[]; readonly facts: Readonly<Record<string, unknown>> | null }',
+      'core.ts': [
+        "import type { Rec } from './contracts.js';",
+        "export const record = (rulesFired: readonly string[], facts: Rec['facts'] = null): Rec => ({ rulesFired, facts });",
+        // A rule ID and a fact name inside a template's ${…}.
+        "export const nested = () => `${String(record(['plan.inner'], { 'gate.inner': 1 }).facts)}`;",
+        // A rule ID and a fact name built with +.
+        "export const plus = (reason: string) => record(['target.' + reason]);",
+        "export function plusFacts(i: number): Rec { const out: Record<string, unknown> = {}; out['slot.' + i] = 1; return record([], out); }",
+        // A list element's index and a composite target's path: two fact names, kept apart.
+        "export function both(i: number, tokens: readonly string[]): Rec { const out: Record<string, unknown> = {}; out[`target.${i}`] = 1; out[`target.${tokens.join('.')}`] = 2; return record([], out); }",
+      ].join('\n'),
+    };
+
+    it("#13: the collector visits a template's ${…}, follows +, and keeps a list index apart from a path", { timeout: SLOW }, () => {
+      const v = collectVocabulary(virtualProgram(SAMPLE_13), VIRTUAL_ROOT);
+      expect([...v.ruleIds.keys()]).toEqual(['plan.inner']);
+      expect([...v.templates.keys()]).toEqual(['target.<reason>']);
+      expect([...v.factNames.keys()].sort()).toEqual(['gate.inner', 'slot.<n>', 'target.<n>', 'target.<value>']);
+      // A page that lists the index form but not the path form misses the path form.
+      const page: Catalogue = {
+        ruleIds: new Set(['plan.inner']),
+        templates: new Map([['target.<reason>', []]]),
+        reservedPrefixes: [...RESERVED_RULE_PREFIXES],
+        reservedIds: [...RESERVED_RULE_IDS],
+        factNames: new Set(['gate.inner', 'slot.<n>', 'target.<n>']),
+      };
+      expect(catalogueProblems(v, page)).toEqual([`fact name target.<value> (src/core.ts:6) is missing from ${CATALOGUE_PATH}`]);
     });
 
     it('a rule ID outside the reserved lists (foo.bar) fails the M4 check, named', { timeout: SLOW }, () => {

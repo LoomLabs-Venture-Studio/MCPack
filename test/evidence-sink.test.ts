@@ -409,6 +409,34 @@ describe('fileEvidenceSink (§6.3)', () => {
     expect(readdirSync(dir)).toEqual([evidenceFileName(1)]);
   });
 
+  it('M1 (§9.4 rule 3): two instances open at once, writing in turn with overlaps, replays and a rotation, hold each record once', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const line = Buffer.byteLength(`${JSON.stringify(fakeRecord(1))}\n`);
+    // Two copies of a deployment each open their own instance; the drain moves between them, with no reopen.
+    const x = fileEvidenceSink({ dir, maxFileBytes: 4 * line });
+    const y = fileEvidenceSink({ dir, maxFileBytes: 4 * line });
+    const range = (from: number, to: number): EvidenceRecord[] => Array.from({ length: to - from + 1 }, (_, i) => fakeRecord(from + i));
+    const turns: [EvidenceSink, number, number, number][] = [
+      [x, 1, 4, 4],
+      [y, 1, 6, 6], // y's first write reads 4 held; 5 and 6 start the next file
+      [x, 3, 8, 8], // x read 4 at its first write: 5 and 6 are y's, in a file x hasn't seen
+      [y, 1, 8, 8], // a replay: y last wrote 6, x appended 7 and 8 to y's file
+      [x, 9, 9, 9],
+      [y, 8, 10, 10],
+    ];
+    for (const [sink, from, to, answer] of turns) expect([from, to, await sink.write(range(from, to), signal())]).toEqual([from, to, { ackedThroughSeq: answer }]);
+    await x.close();
+    await y.close();
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual(range(1, 10).map((r) => r.evidenceSeq));
+    // Each file is named for its first record (§1), and the instances rotated in turn.
+    const files = readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort();
+    expect(files.length).toBeGreaterThanOrEqual(3);
+    for (const name of files) {
+      const first = JSON.parse(readFileSync(join(dir, name), 'utf8').split('\n')[0]!) as EvidenceRecord;
+      expect(name).toBe(evidenceFileName(first.evidenceSeq));
+    }
+  });
+
   it('I-5: its internal reopen reads the files again with the same options and I/O; only a reference file sink has one', async () => {
     const dir = join(await tempDir(), 'sink');
     const opened: string[] = [];
@@ -474,6 +502,26 @@ describe('fileEvidenceSink (§6.3)', () => {
     expect(sinkRecords(other).map((r) => r.evidenceSeq)).toEqual([5]);
   });
 
+  it('#8 (b): after the first file is cut to nothing, a batch that starts later goes to a file named for its first record', async () => {
+    const dir = join(await tempDir(), 'sink');
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, evidenceFileName(1)), '{"torn":');
+    const sink = fileEvidenceSink({ dir });
+    expect(await sink.write([fakeRecord(5), fakeRecord(6)], signal())).toEqual({ ackedThroughSeq: 6 });
+    await sink.close();
+    expect(readFileSync(join(dir, evidenceFileName(1)), 'utf8')).toBe('');
+    expect(readFileSync(join(dir, evidenceFileName(5)), 'utf8').split('\n').filter((l) => l !== '').map((l) => (JSON.parse(l) as EvidenceRecord).evidenceSeq)).toEqual([5, 6]);
+    // A first record still goes to the emptied first file.
+    const again = join(await tempDir(), 'sink');
+    mkdirSync(again, { mode: 0o700 });
+    writeFileSync(join(again, evidenceFileName(1)), '{"torn":');
+    const first = fileEvidenceSink({ dir: again });
+    expect(await first.write([fakeRecord(1)], signal())).toEqual({ ackedThroughSeq: 1 });
+    await first.close();
+    expect(readdirSync(again)).toEqual([evidenceFileName(1)]);
+    expect(sinkRecords(again).map((r) => r.evidenceSeq)).toEqual([1]);
+  });
+
   it('a batch that does not continue what it holds starts a new file', async () => {
     const dir = join(await tempDir(), 'sink');
     const sink = fileEvidenceSink({ dir });
@@ -498,6 +546,33 @@ describe('fileEvidenceSink (§6.3)', () => {
     mkdirSync(noSeq, { mode: 0o700 });
     writeFileSync(join(noSeq, evidenceFileName(1)), '{"seq":1}\n');
     await expect(fileEvidenceSink({ dir: noSeq }).write([fakeRecord(1)], signal())).rejects.toThrow('has no evidenceSeq');
+  });
+
+  it('#8 (a): a tail that starts with a line end, an empty last line and a last line that is not JSON are refused with MCPack: texts', async () => {
+    // The 64 KiB tail starts at the line end after the first record, then 65,535 torn bytes: the last whole line is
+    // entirely before the tail.
+    const before = join(await tempDir(), 'sink');
+    mkdirSync(before, { mode: 0o700 });
+    writeFileSync(join(before, evidenceFileName(1)), `${JSON.stringify(fakeRecord(1))}\n${'x'.repeat(65_535)}`);
+    await expect(fileEvidenceSink({ dir: before }).write([fakeRecord(2)], signal())).rejects.toThrow(
+      `MCPack: the evidence file ${evidenceFileName(1)} has a line over 65536 bytes.`,
+    );
+    const empty = join(await tempDir(), 'sink');
+    mkdirSync(empty, { mode: 0o700 });
+    writeFileSync(join(empty, evidenceFileName(1)), '\n{"evidenceSeq":1,"tor');
+    await expect(fileEvidenceSink({ dir: empty }).write([fakeRecord(1)], signal())).rejects.toThrow(
+      `MCPack: the last line of the evidence file ${evidenceFileName(1)} isn't JSON.`,
+    );
+    const garbled = join(await tempDir(), 'sink');
+    mkdirSync(garbled, { mode: 0o700 });
+    writeFileSync(join(garbled, evidenceFileName(1)), `${JSON.stringify(fakeRecord(1))}\n{"evidenceSeq":2,\n`);
+    await expect(fileEvidenceSink({ dir: garbled }).write([fakeRecord(3)], signal())).rejects.toThrow(
+      `MCPack: the last line of the evidence file ${evidenceFileName(1)} isn't JSON.`,
+    );
+    const zero = join(await tempDir(), 'sink');
+    mkdirSync(zero, { mode: 0o700 });
+    writeFileSync(join(zero, evidenceFileName(1)), '{"evidenceSeq":0}\n');
+    await expect(fileEvidenceSink({ dir: zero }).write([fakeRecord(1)], signal())).rejects.toThrow('has no evidenceSeq');
   });
 
   it('a failed write is retried from a fresh open; an aborted signal refuses at once', async () => {

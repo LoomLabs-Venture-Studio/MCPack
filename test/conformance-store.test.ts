@@ -23,22 +23,30 @@ import {
   abortIgnoringStores,
   cachingStores,
   chainRuleOnlyStores,
+  clampingIncomingAlgStores,
   credentialsNullStores,
   decoratingStores,
   deploymentBlindStores,
+  deploymentQuotingStores,
   downNullStores,
   fileStores,
   fiveCaseStores,
   forkAcceptingStores,
+  hangingRefusalStores,
   historyAckingStores,
+  incomingAlgStores,
   lateCommittingStores,
   leakingStores,
   malformedAcceptingStores,
   malformedConflictStores,
+  malformedFirstStores,
   perInstanceLockStores,
   quotingStores,
   seqDiffersStores,
+  stringRefusalStores,
   tornKeepingStores,
+  tornVisibleStores,
+  tsClampingStores,
   tsStrictStores,
   unlockedStores,
   variantStores,
@@ -102,12 +110,12 @@ describe('checkCheckpointStore: the references pass (SC1)', () => {
     expect(report.subject).toBe('remote checkpoint store');
     expect(statusOf(report, 'X4')).toMatchObject({
       status: 'skip',
-      message: "doesn't apply to a remote store: its append is one request, which the service makes atomic or not (§3.4)",
+      message: "doesn't apply to a remote store: its append is one request, which the service makes atomic or not (docs/contracts.md §14.4)",
     });
     expect(report.results.filter((r) => r.status === 'skip').map((r) => r.id)).toEqual(['X4']);
     expect(report.results.every((r) => r.level === 'required')).toBe(true);
-    // Every check on fresh storage: C1 two (sha384, sha512), the rest one each.
-    expect(h.storages.size).toBe(17);
+    // Every check on fresh storage: C1 three (sha384, sha512, a switch from one to the other), the rest one each.
+    expect(h.storages.size).toBe(18);
     expect(Object.isFrozen(report)).toBe(true);
   });
 
@@ -118,7 +126,7 @@ describe('checkCheckpointStore: the references pass (SC1)', () => {
     expect(report.notChecked).toEqual([]);
     expect(report.ok).toBe(true);
     expect(report.subject).toBe('local checkpoint store');
-    expect(statusOf(report, 'C6')).toMatchObject({ status: 'skip', message: "doesn't apply to a local store, which has one appender (§2.3 rule 6)" });
+    expect(statusOf(report, 'C6')).toMatchObject({ status: 'skip', message: "doesn't apply to a local store, which has one appender (docs/contracts.md §9.5 rule 6)" });
     expect(statusOf(report, 'R4')).toMatchObject({ status: 'skip', message: "doesn't apply to a local store, which has no credentials" });
     expect(files.refused.count).toBeGreaterThanOrEqual(2);
     expect(files.refused.torn).toBe(1);
@@ -188,10 +196,19 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     ['acknowledges again any checkpoint it holds, not only the latest', historyAckingStores, ['C1']],
     ['takes a successor whose seq differs from the latest\'s, even a lower one', seqDiffersStores, ['C1']],
     ['refuses a lower ts', tsStrictStores, ['C4']],
+    // #6: the second review's holes.
+    ['stores a lower ts as the latest\'s (clamps it)', tsClampingStores, ['C4']],
+    ['digests the latest with the incoming checkpoint\'s method', incomingAlgStores, ['C1']],
+    ['clamps a lower ts and digests with the incoming method (the review\'s)', clampingIncomingAlgStores, ['C1', 'C4']],
+    ['returns a torn append to a fresh instance (local)', tornVisibleStores, ['X4']],
+    ['refuses another deployment\'s checkpoint naming it', deploymentQuotingStores, ['V2']],
+    ['takes a malformed first checkpoint on an empty store', malformedFirstStores, ['V1']],
+    ['rejects with a string, not an Error', stringRefusalStores, ['R4', 'X3', 'V1', 'V2']],
     ['two oks in a concurrent round on one instance (local)', unlockedStores, ['C5']],
     ['two oks in a concurrent round across instances (remote)', perInstanceLockStores, ['C6']],
-    ['latest adds a field', decoratingStores, ['R1']],
-    ['a fresh instance sees nothing (local)', cachingStores, ['R2']],
+    // C4 also compares latest exactly; X4 also asks a fresh instance after a torn append.
+    ['latest adds a field', decoratingStores, ['C4', 'R1']],
+    ['a fresh instance sees nothing (local)', cachingStores, ['R2', 'X4']],
     ['deployments see each other (remote)', leakingStores, ['R3']],
     ['wrong credentials answer null', credentialsNullStores, ['R4']],
     ['null when it can\'t read', downNullStores, ['X1']],
@@ -229,18 +246,27 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     expect(await run(credentialsNullStores(), 'R4')).toBe('with wrong credentials, latest answered null: it must reject, never answer null');
     expect(await run(downNullStores(), 'X1')).toBe("latest answered null while the storage was down: a store that can't read must reject, never answer null");
     expect(await run(writeBackStores(), 'X2')).toBe('an append answered ok while the storage was down: it must reject');
-    expect(await run(abortIgnoringStores(), 'X3')).toBe('under an already-aborted signal, latest answered the first checkpoint: it must reject');
+    expect(await run(abortIgnoringStores(), 'X3')).toBe('under an already-aborted signal, latest answered the first checkpoint: it must reject with an Error');
     expect(await run(tornKeepingStores(), 'X4')).toBe('after the torn append, latest returned the torn checkpoint');
-    expect(await run(malformedAcceptingStores(), 'V1')).toBe('case 2 of 13 (a missing field) answered ok: a malformed checkpoint must be rejected, never ok or conflict');
-    expect(await run(malformedConflictStores(), 'V1')).toBe('case 1 of 13 (an array, not an object) answered conflict: a malformed checkpoint must be rejected, never ok or conflict');
-    expect(await run(fiveCaseStores(), 'V1')).toBe('case 6 of 13 (a seq that is not a whole number) answered ok: a malformed checkpoint must be rejected, never ok or conflict');
-    expect(await run(quotingStores(), 'V1')).toBe('the rejection of case 1 of 13 (an array, not an object) quotes the checkpoint');
+    const malformed = ': a malformed checkpoint must be rejected with an Error, never ok or conflict';
+    expect(await run(malformedAcceptingStores(), 'V1')).toBe(`on an empty store, a first checkpoint with an extra field answered ok${malformed}`);
+    expect(await run(malformedConflictStores(), 'V1')).toBe(`on an empty store, a first checkpoint with an extra field answered conflict${malformed}`);
+    expect(await run(fiveCaseStores(), 'V1')).toBe(`case 6 of 13 (a seq that is not a whole number) answered ok${malformed}`);
+    expect(await run(malformedFirstStores(), 'V1')).toBe(`on an empty store, a first checkpoint with an extra field answered ok${malformed}`);
+    expect(await run(quotingStores(), 'V1')).toBe('the rejection of the first checkpoint with an extra field, on an empty store, quotes the checkpoint');
     expect(await run(deploymentBlindStores(), 'V2')).toBe(
-      "a well-formed checkpoint for deployment B (B's first checkpoint), sent to the instance serving A, answered conflict: it must be rejected",
+      "a well-formed checkpoint for deployment B (B's first checkpoint), sent to the instance serving A, answered conflict: it must be rejected with an Error",
     );
+    expect(await run(deploymentQuotingStores(), 'V2')).toBe("the rejection of a checkpoint for deployment B (B's first checkpoint) quotes the checkpoint");
+    expect(await run(tsClampingStores(), 'C4')).toBe(
+      'latest is the checkpoint with the lower ts, but not canonically what was appended: a store returns exactly what it acknowledged',
+    );
+    expect(await run(incomingAlgStores(), 'C1')).toBe('with a switch from sha384 to sha512, case 10 of 12 (the second checkpoint) answered conflict, not ok');
+    expect(await run(tornVisibleStores(), 'X4')).toBe("after the torn append, a fresh instance's latest returned the torn checkpoint");
+    expect(await run(stringRefusalStores(), 'R4')).toBe('with wrong credentials, latest answered a rejection that is not an Error: it must reject with an Error');
     const old = chainRuleOnlyStores();
     const report = await checkCheckpointStore(old.open, hooks(old));
-    expect(messageOf(report, 'R3')).toBe("an append for deployment B on A's storage answered conflict: a local store holds one deployment and must reject it");
+    expect(messageOf(report, 'R3')).toBe("an append for deployment B on A's storage answered conflict: a local store holds one deployment and must reject it with an Error");
   });
 
   it('C1 runs the case table with a sha512 setting too, and names the case', async () => {
@@ -305,7 +331,9 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
     const report = await checkCheckpointStore(open, hooks(h));
     expect(report.ok).toBe(true);
     // Every fixed text checkpointProblem has, once each, but the ten fields' (a missing one and an extra one).
+    // First, on the empty store, a first checkpoint with an extra field; then the thirteen cases.
     expect(problems).toEqual([
+      'its fields are not exactly the ten Checkpoint fields',
       'it is not an object',
       'its fields are not exactly the ten Checkpoint fields',
       'its fields are not exactly the ten Checkpoint fields',
@@ -346,6 +374,7 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
     await checkCheckpointStore(counting, { fault: blind.fault });
     // The array has no deployment or prev, and a prev that isn't a digest can't name the latest: those conflict.
     expect(accepted).toEqual([
+      'its fields are not exactly the ten Checkpoint fields',
       'its fields are not exactly the ten Checkpoint fields',
       'its fields are not exactly the ten Checkpoint fields',
       'v is not 0',
@@ -430,7 +459,7 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
       fault: h.fault,
       wrongCredentials: (place) => ({ ...h.wrongCredentials(place), append: async () => ({ ok: true }) }) as CheckpointStore,
     });
-    expect(messageOf(answering, 'R4')).toBe('with wrong credentials, append answered ok: it must reject');
+    expect(messageOf(answering, 'R4')).toBe('with wrong credentials, append answered ok: it must reject with an Error');
   });
 
   it('no message quotes what a store, a hook or an error carried', async () => {
@@ -493,7 +522,7 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
     const answersAborted = wrapping(h, (inner) => ({
       append: async (cp: Checkpoint, signal: AbortSignal) => (signal.aborted ? { ok: true } : inner.append(cp, signal)),
     }));
-    expect(messageOf(await run(answersAborted, h), 'X3')).toBe('under an already-aborted signal, append answered ok: it must reject');
+    expect(messageOf(await run(answersAborted, h), 'X3')).toBe('under an already-aborted signal, append answered ok: it must reject with an Error');
   });
 
   it('local stores that mishandle a torn append: answer ok, then lose the chain, or drop the next append (X4)', async () => {
@@ -501,7 +530,7 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
     const okTorn = wrapping(answersOk, (inner) => ({
       append: async (cp: Checkpoint, signal: AbortSignal) => inner.append(cp, signal).catch(() => ({ ok: true })),
     }));
-    expect(messageOf(await run(okTorn, answersOk), 'X4')).toBe('the torn append answered ok: an append that stopped partway must reject (§2.3 rule 4)');
+    expect(messageOf(await run(okTorn, answersOk), 'X4')).toBe('the torn append answered ok: an append that stopped partway must reject (docs/contracts.md §9.5 rule 4)');
     const loses = memoryCheckpointStores({ location: 'local' });
     const losing = wrapping(loses, (inner) => {
       let failed = false;
@@ -611,17 +640,18 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
             throw new Error(`MCPack test store: refused a checkpoint (${text(c)}).`);
           }),
       }));
-    const quotes: [string, (cp: Record<string, unknown>) => string][] = [
-      ['the end of a digest', (cp) => String(cp['evidenceHead']).slice(-12)],
-      ['the seq', (cp) => String(cp['seq'])],
-      ['the deployment', (cp) => String(cp['deployment'])],
-      ["the setting's key ID", (cp) => String((cp['setting'] as { contentKeyId: unknown }).contentKeyId)],
-      ['the ts', (cp) => String(cp['ts'])],
+    // V2 judges quoting too (#6); its seqs are too small to tell from a fixed text's, so it lets the seq by.
+    const quotes: [string, (cp: Record<string, unknown>) => string, string[]][] = [
+      ['the end of a digest', (cp) => String(cp['evidenceHead']).slice(-12), ['V1', 'V2']],
+      ['the seq', (cp) => String(cp['seq']), ['V1']],
+      ['the deployment', (cp) => String(cp['deployment']), ['V1', 'V2']],
+      ["the setting's key ID", (cp) => String((cp['setting'] as { contentKeyId: unknown }).contentKeyId), ['V1', 'V2']],
+      ['the ts', (cp) => String(cp['ts']), ['V1', 'V2']],
     ];
-    for (const [what, text] of quotes) {
+    for (const [what, text, expected] of quotes) {
       const report = await run(refusing(text), h);
-      expect([what, failing(report)]).toEqual([what, ['V1']]);
-      expect(messageOf(report, 'V1')).toBe('the rejection of case 1 of 13 (an array, not an object) quotes the checkpoint');
+      expect([what, failing(report)]).toEqual([what, expected]);
+      expect(messageOf(report, 'V1')).toBe('the rejection of the first checkpoint with an extra field, on an empty store, quotes the checkpoint');
     }
     const fixed = await run(refusing(() => 'v is not 0; a sha384 digest is 96 hex digits; a deployment ID is at most 64 characters'), h);
     expect(failing(fixed)).toEqual([]);
@@ -632,7 +662,12 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
     const stringly = wrapping(h, (inner) => ({
       append: (cp: Checkpoint, signal: AbortSignal) => inner.append(cp, signal).catch(() => Promise.reject(`refused ${JSON.stringify(cp)}`)),
     }));
-    expect(messageOf(await run(stringly, h), 'V1')).toBe('the rejection of case 1 of 13 (an array, not an object) quotes the checkpoint');
+    // A rejection must be an Error (#6): one that is a string fails before its text is read.
+    const strings = await run(stringly, h);
+    expect(failing(strings)).toEqual(['X3', 'V1', 'V2']);
+    expect(messageOf(strings, 'V1')).toBe(
+      'on an empty store, a first checkpoint with an extra field answered a rejection that is not an Error: a malformed checkpoint must be rejected with an Error, never ok or conflict',
+    );
     const unreadable = wrapping(h, (inner) => ({
       append: (cp: Checkpoint, signal: AbortSignal) =>
         inner.append(cp, signal).catch(() =>
@@ -643,7 +678,21 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
           }),
         ),
     }));
-    expect(failing(await run(unreadable, h))).toEqual([]);
+    expect(failing(await run(unreadable, h))).toEqual(['X3', 'V1', 'V2']);
+    // An Error whose message can't be read is a refusal that quotes nothing.
+    const unreadableError = wrapping(h, (inner) => ({
+      append: (cp: Checkpoint, signal: AbortSignal) =>
+        inner.append(cp, signal).catch(() =>
+          Promise.reject(
+            Object.defineProperty(new Error('refused'), 'message', {
+              get(): string {
+                throw new Error(SENTINEL);
+              },
+            }),
+          ),
+        ),
+    }));
+    expect(failing(await run(unreadableError, h))).toEqual([]);
     const local = memoryCheckpointStores({ location: 'local' });
     const report = await checkCheckpointStore(local.open, {
       fault: (place) => {
@@ -672,6 +721,13 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
 });
 
 describe('checkCheckpointStore: calls that never answer (core gives up at its deadline)', () => {
+  it('a store that never answers where it must reject: X3, V1, V2, R4 (remote) and R3 (local) fail; down, it may wait (#6)', async () => {
+    const remote = hangingRefusalStores('remote');
+    expect(failing(await checkCheckpointStoreWithin(300, remote.open, hooks(remote)))).toEqual(['R4', 'X3', 'V1', 'V2']);
+    const local = hangingRefusalStores('local');
+    expect(failing(await checkCheckpointStoreWithin(300, local.open, { fault: local.fault }))).toEqual(['R3', 'X3', 'V1', 'V2']);
+  }, 60_000);
+
   it('a store that never answers: each check fails at its first call, in about one deadline', async () => {
     const h = variantStores({ before: () => new Promise<never>(() => undefined) });
     const started = performance.now();
@@ -680,7 +736,9 @@ describe('checkCheckpointStore: calls that never answer (core gives up at its de
     // R4's wrong-credentials store refuses before waiting; X4 doesn't apply to a remote store.
     expect(failing(report)).toEqual(IDS.filter((id) => !['R4', 'X4'].includes(id)));
     expect(messageOf(report, 'C1')).toBe('latest on fresh storage answered nothing within 50 ms, not null');
-    expect(messageOf(report, 'V1')).toBe('the first checkpoint answered nothing within 50 ms, not ok');
+    expect(messageOf(report, 'V1')).toBe(
+      'on an empty store, a first checkpoint with an extra field answered nothing within 50 ms: a malformed checkpoint must be rejected with an Error, never ok or conflict',
+    );
     expect(messageOf(report, 'V2')).toBe("A's first checkpoint answered nothing within 50 ms, not ok");
   }, 60_000);
 
@@ -690,7 +748,8 @@ describe('checkCheckpointStore: calls that never answer (core gives up at its de
     const report = await checkCheckpointStoreWithin(300, h.open, hooks(h));
     expect(failing(report)).toEqual(['X2', 'X3', 'V1', 'V2']);
     expect(messageOf(report, 'X2')).toBe('after up(), latest answered the second checkpoint, not the checkpoint held before: the history changed');
-    expect(messageOf(report, 'X3')).toBe('afterwards latest answered the second checkpoint, not the checkpoint held before: the history changed');
+    // X3 now refuses the late append itself: under an aborted signal, a store must reject within the deadline.
+    expect(messageOf(report, 'X3')).toBe('under an already-aborted signal, append answered nothing within 300 ms: it must reject with an Error');
   }, 60_000);
 
   it('an opener and hooks that never answer', async () => {

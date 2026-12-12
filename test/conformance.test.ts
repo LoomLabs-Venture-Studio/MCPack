@@ -124,7 +124,7 @@ describe('without Vitest (draft §3.5): plain node scripts', () => {
     expect([child.status, child.stderr]).toEqual([1, '']);
     const lines = child.stdout.trimEnd().split('\n');
     expect(lines[0]).toBe('inline-engine@1.0.0: not ok (risk_engine; conformance suite 1, adr004-v1)');
-    expect(lines[1]).toMatch(/^FAIL {8}F1 fail_closed, required, [\d.]+ ms: 200 of 200 contexts gave output that isn't well-formed \(§2\.1 rule 4\); first: context 0: a rule ID is one of MCPack's reserved rule IDs, or under a reserved prefix$/);
+    expect(lines[1]).toMatch(/^FAIL {8}F1 fail_closed, required, [\d.]+ ms: 200 of 200 contexts gave output that isn't well-formed \(docs\/contracts\.md §3\.3 rule 4\); first: context 0: a rule ID is one of MCPack's reserved rule IDs, or under a reserved prefix$/);
   }, 60_000);
 
   /** dist/ holds the reader check-sink.mjs imports from @llvs/mcpack, at least as new as its source. */
