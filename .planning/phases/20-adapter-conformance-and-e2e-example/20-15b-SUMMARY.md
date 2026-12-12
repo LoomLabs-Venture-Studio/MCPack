@@ -16,11 +16,27 @@ Another engineer started this plan; their session ended on an account switch. Th
 - `66d8ca7` docs(20-15b): v1 describes 20-FIX-1 (Task 2, after 20-FIX-1 merged);
 - `7bf2411` docs(20-15b): v1 says nothing the signed draft doesn't (Task 2's check, this session);
 - `5621589` docs(20-15b): the history, Appendix A and Appendix B (Task 3);
-- this summary.
+- `63b3707` docs(20-15b): this summary;
+- after the CTO's review (his two changes):
+  - `341c743` test(20-15b): the contracts test holds v1's [PUBLIC, STABLE] declarations outside `src/contracts.ts` (failed first: no marks yet);
+  - `0f9d600` docs(20-15b): v1 copies those declarations, marked for the test;
+  - the D-18-37 paragraph in ADR-003's Phase 20 revision, with this summary's update.
 
 ## Task 1: the test points at v1 (checked)
 
 `test/contracts.test.ts` reads every ```` ```ts ```` block of `docs/contracts.md` that follows a `<!-- contract -->` line. Each declaration of `src/contracts.ts` must be in exactly one block, word for word (JSDoc included, whitespace normalised), and the blocks may declare nothing else. `PHASE_20_PENDING` and the v0 comparison are gone; the "only exported types and `as const` constants" rule and the constant-value tests stay (`PERSISTED_LIMITS` by its full value, `Principal` by its `quotaKey` member). It failed first on the missing page (`5c1b080`), and passes now: 138 tests. All 44 declarations are on the page.
+
+## The second check (the CTO's change 1)
+
+A [PUBLIC, STABLE] item that no test held was the drift T-20-15b-01 is meant to stop, so the contracts test now holds v1's copies of the declarations that live outside `src/contracts.ts` too. Nothing moved.
+- **Two marks**, HTML comments before a ```` ```ts ```` block:
+  - `<!-- contract: elsewhere -->`: each declaration in the block must be exactly one exported top-level declaration of a file of `src/` other than `contracts.ts` (re-exports aren't declarations), word for word with its JSDoc, whitespace normalised as the existing check does. A function is compared by its signature: its body and an `async` modifier aren't part of it, as in a `.d.ts` file.
+  - `<!-- contract: <Interface> members: <path> … -->`: the block holds only that interface, with only the named members; each is word for word the exported interface's member, with its JSDoc and a comment on its last line. A path such as `clock.recordsLost` names a member of a member's object type (`{…}`, `Readonly<{…}>`, `null | {…}`); the members on the way must be the only ones shown at their level.
+- **What must be marked:** every export of `src/conformance/index.ts` (read from the file, so a new export must be added to the page), `ApproverClientOptions`, `ManifestToolEntry`, `manifestToolPins` and `readFileSinkRecords`; and the members `MCPackHandle.destroy`, `MCPackApproverListener.whenActive`, `MCPackMetrics.clock.recordsLost` and `MCPackMetrics.duties`.
+- **What fails:** a missing item; a block that declares nothing or a statement with no name; a name declared twice on the page; a name `src/` doesn't export outside `contracts.ts`, or exports from two files; a members block whose interface or member `src/` doesn't have, or that shows a member its mark doesn't name; any difference in text.
+- **Test first.** Run before the marks existed (`341c743`), it failed: "declarations no elsewhere block holds: expected [ 'SUITE_VERSION', 'CONTRACTS', …(22) ] to deeply equal []". With the marks (`0f9d600`) the file passes, 142 tests. Five mutations of the page each failed it and were undone: a word changed in a whole declaration (`CheckResult: differs from conformance/report.ts`) and in a member (`MCPackMetrics.clock.recordsLost: differs from src/`), an extra member (`the block shows v, which the mark doesn't name`), a renamed function (`formatReports: no exported declaration …`, and `formatReport` missing), and an unknown path (`MCPackMetrics.clock.nope: no such member in src/`).
+- **The page.** The blocks replace §14.2's export table, the "report" paragraph and §14.3's option tables, and the one-line signatures in §7.1, §7.2, §15.1, §15.2 and §15.4; §13.1 gains the metrics block before its bullets. The signed prose around them stays. §0's intro and §0.3 say which blocks are held to which file.
+- **No item differs from its declaration.** Every declaration's signature and shape is the signed draft's (§3.2, §3.3, §5.1, §5.2, §5.4–§5.6, §9). Their doc comments, now on the page, add text the draft doesn't have; the list is under "Every place v1 differs", item 6.
 
 ## Task 2: ADR-004 v1 (checked, then corrected)
 
@@ -67,23 +83,23 @@ Another engineer started this plan; their session ended on an account switch. Th
 | §2.2 | `EvidenceSink`; what the drain sends; rules 1–7; the name rule | §9.4 | Contract block: the test; the name rule against `src/evidence/sink.ts:61` |
 | §2.3 | `CheckpointStore`; rules 1–6, the case table, the fixed texts | §9.5 | Contract block: the test |
 | §2.4 | `Checkpoint`, closed | §9.6 | Contract block: the test |
-| §3.1–§3.6 | The suite: shipping, exports, options, the 45 checks, the node script, its limits | §14.1–§14.6 | Described, not copied: names and signatures read against `src/conformance/*.ts` (all match the draft) |
+| §3.1–§3.6 | The suite: shipping, exports, options, the 45 checks, the node script, its limits | §14.1–§14.6 | The 20 exports' blocks: the second check |
 | §4.1, §4.4 | The order of a run on approval; the §3.5 amendment; `principalKey`'s comment | §9.2; `CallerEvidenceRecord` block | Text against the draft; the block by the test |
 | §4.2 | `toolError` [PROVISIONAL] | §9.3 | Against the draft |
 | §4.3 | Late results (a), (b), the one-event rule | §6.3 | Against the draft, with the m10 correction |
-| §5.1 | `destroy(options?)`: the bound, the eight steps, the worst case | §15.1 | Signature against `src/types.ts:602` |
-| §5.2 | `mcpack manifest pins`, `manifestToolPins`, `ManifestToolEntry`, exit codes | §15.2 | Signature against `src/manifest/manifest.ts:626` |
+| §5.1 | `destroy(options?)`: the bound, the eight steps, the worst case | §15.1 | `MCPackHandle.destroy`: the second check (members) |
+| §5.2 | `mcpack manifest pins`, `manifestToolPins`, `ManifestToolEntry`, exit codes | §15.2 | Both declarations: the second check |
 | §5.3 | `mcpack keys init`, exit codes | §15.3 | Against the draft |
-| §5.4 | `readFileSinkRecords` | §15.4 | Signature against `src/evidence/file-sink-reader.ts:65` |
-| §5.5 | `ApproverClientOptions.journal`, B-20-13 | §7.1 | Against `src/approver/client.ts:67` |
-| §5.6 | `whenActive(signal?)` | §7.2 | Against `src/approver/listener.ts:549` |
+| §5.4 | `readFileSinkRecords` | §15.4 | The second check |
+| §5.5 | `ApproverClientOptions.journal`, B-20-13 | §7.1 | `ApproverClientOptions`, whole: the second check |
+| §5.6 | `whenActive(signal?)` | §7.2 | `MCPackApproverListener.whenActive`: the second check (members) |
 | §6.1, §6.2 | Ingress codes, statuses, the `id` rule, the suffix (prose [DOCUMENTED]); the grammar and 32 vectors | §4.3, §4.4 | Texts and vectors compared with the draft |
 | §7 | The eight identity limits, the check on principals, refusals, operator lines | §2.3, §2.4 | `PERSISTED_LIMITS` block: the test |
 | §7.1 | The webhook removal floor | §8.1 | Against the draft |
 | §8.1 | `quotaKey`, the read fallback, the check on read | §2.2; `Principal` block | The block by the test |
 | §8.2–§8.5 | `StateStore` internal; SHA-384 only; the self-approval wording; plan revoke | §11, §10, §6.2, §16 | Blocks (`HASH_ALGS`, `ApprovalEvidence`) by the test |
 | §8.6 | Record shapes [PUBLIC, STABLE]; rule IDs and fact names [DOCUMENTED] | §9.9 | Against the draft and 20-15c |
-| §9 | `clock.recordsLost`, `duties.*.fenceRefusals`, `v: 1` | §13.1 | Described; declared in `src/metrics.ts` |
+| §9 | `clock.recordsLost`, `duties.*.fenceRefusals`, `v: 1` | §13.1 | `MCPackMetrics.clock.recordsLost` and `.duties`: the second check (members) |
 | §10 | Appendix B | History, B.1 | Word for word |
 
 ## Every place v1 differs from the signed draft's wording, with its reason
@@ -115,15 +131,25 @@ Another engineer started this plan; their session ended on an account switch. Th
 **4. Editorial** (the plan's "v1 states the contract; the history holds how it got there"):
 - Sections follow research §4.2's order (§0 to §17), and cross-references are renumbered.
 - File and line citations, "Today …" paragraphs, plan numbers and review IDs are left out; §4.3 is in the present tense.
-- Code blocks are `src/contracts.ts`'s declarations, not the draft's excerpts, so their comments are the code's (for example `PERSISTED_LIMITS`' tenant comment has no line number). The suite's API, the helpers' signatures and the metrics fields are described in tables and prose, since they are declared outside `src/contracts.ts`.
+- Code blocks are `src/contracts.ts`'s declarations, not the draft's excerpts, so their comments are the code's (for example `PERSISTED_LIMITS`' tenant comment has no line number). The suite's API, the helpers' signatures and the metrics fields are copied from their own files in `src/`, whole or by member (the second check), where the draft had excerpts and v1 first had tables.
 - Draft §8.6's families of rule IDs and its nine fact names are left to the catalogue, which lists all eleven.
 
 **5. Code the draft doesn't cover, described as it is** (the checkpoint's exception): v1 §1 (the map), §2's and §3's introductions, §4.1 and §4.2, §5, §6.1, §7's and §8's introductions, §9's introduction and §9.7, §10's keys bullet (bar 20-FIX-1), §11's journal sentence, §12 (with 19-FORMAT-DRAFT's marks on configuration, the manifest and keys), §13.2's carry-26 lines (19-FIX-duties), §13.3 (19-FORMAT-DRAFT §9), §16's HTTP example (D-20-09, as the plan lists it) and §17 (the signed decisions, summarised).
 
+**6. The doc comments the second check brings onto the page** (the CTO's change 1). Each block is its declaration with its JSDoc, so v1 now carries the code's own wording beside the signed prose. None contradicts the draft; these say more than it does:
+- `formatReport` prints a heading line, then failures, then the checks that didn't run (20-05b deviation 7);
+- `callContext` computes `canonicalArgs` from `args` and throws on a given one that differs; the caller's objects are copied, never frozen; `planContext` defaults to no caps;
+- `checkRiskEngine` runs D4 after D5 and rejects an `engine` that isn't an object; `checkEvidenceSink` stops a run whose call doesn't settle within three times `sinkTimeoutMs` (20-05b deviation 4), and its subject is the first sink's name;
+- `sampleEvidenceRecords` takes a `count` from 1 to 1,000,000 and a `clockStepBackMs` of at most a day; its first record is a checkpoint, and `seq` and `evidenceSeq` differ;
+- `StorePlace`: a local store may ignore `deployment`; `ApproverClientOptions.timeoutMs` defaults to 30,000;
+- `manifestToolPins` sorts in UTF-16 code-unit order, freezes its result, and refuses a `tools` that isn't an array or an element that isn't an object (20-12a deviation 6);
+- `whenActive`: an active listener resolves before an already-aborted signal is looked at (20-11b's reading of §5.6, which orders only the closed case);
+- several comments cite planning text by the draft's numbers: "contracts draft §3.4", "20-CONTRACTS-DRAFT §5.1; B-20-2", "D-20-07", "D-20-23 (6)", "(carry 27)" (also in the signed §9), "(module comment; §5.4)". On the page, the draft's section numbers aren't v1's. Changing them means editing the comments in `src/`, outside this plan; not done.
+
 ## The board checkpoint
 
 - **Anything the draft doesn't say:** after this session's trims, every remaining difference is in the list above: a step 7 correction, a CTO note, a consequence of a signed rule, an editorial change, or code the draft doesn't cover. I judge none a new rule.
-- **A [PUBLIC, STABLE] item that can't be checked against `src/contracts.ts` (a judgment for the CTO).** The adapter types of draft §2 and everything else in `src/contracts.ts` are checked by the test. Other [PUBLIC, STABLE] items are declared elsewhere and so can't be: the suite's API (`src/conformance/`), `destroy()`'s options (`src/types.ts`), `ApproverClientOptions` and `whenActive` (`src/approver/`), `manifestToolPins` and `ManifestToolEntry`, `readFileSinkRecords`, and `MCPackMetrics`' fields. The plan expects this (Task 2 step 2: "other types are referred to, not copied"; draft §2 names only the adapter types for `src/contracts.ts`), so I didn't stop. I checked each by hand against its declaration (the checklist above); all match the draft. Putting them under the test would mean moving them into `src/contracts.ts` (20-14b's kind of change) or a second check in the test.
+- **A [PUBLIC, STABLE] item that can't be checked against `src/contracts.ts`.** Raised in the first report; the CTO decided: a second check in the test, no move. Done (above): every [PUBLIC, STABLE] declaration v1 copies is now held to its file.
 - **The independent review** (D-20-21) hasn't run; its findings and fixes go here.
 
 ## Deviations
@@ -132,18 +158,22 @@ Another engineer started this plan; their session ended on an account switch. Th
    - `docs/journal.md`: one line in the stopping-a-copy section with 20-11a's two operator texts, as `.planning/STATE.md` asks ("List both in `docs/contracts.md` and the stopping-a-copy docs").
    - `src/contracts.ts`: the file header comment only, naming `docs/contracts.md` as the page it is checked against (no declaration, no emitted code but the comment).
 2. **The 18-S numbering is this plan's.** The research gave no list (A.2's note).
-3. **v1 §12's analytics pointer**, so items 105–109 have a home in v1 (Appendix C sent them to v1).
+3. **After the CTO's review:** `.planning/phases/16-sdk2-identity-spike/ADR-003-plan-binding.md` (one paragraph in its Phase 20 revision, as directed) and `ADR-004-v1-APPENDIX-C.md` (20-15a's file: one row in C.2 for that paragraph, so the appendix lists every revision entry; not directed, kept minimal).
+4. **The test reads modifiers by their text** (`getText(file) === 'export'`, as the existing check does): TypeScript's name for the export keyword's syntax kind matches the private-terms list (20-13a met the same). Fixed before the branch left this machine, by folding the fix into the test commit.
+5. **v1 §12's analytics pointer**, so items 105–109 have a home in v1 (Appendix C sent them to v1).
 
 ## For the CTO
 
 - **20-FIX-2** is still open, so v1 §6.3 and §9.2 are as signed. If it merges, §6.3, §9.2 and perhaps B.2 change with it.
-- **A gap in Appendix C:** D-18-37's split between always-on and full-strict argument parsing (ADR-003 §5a, an 18-PHASE-GATE note) isn't in ADR-003's Phase 20 revision. A.2's 18-S9 row records it; ADR-003 itself wasn't touched (20-15a's file).
+- **D-18-37 (the CTO's change 2)** is now in ADR-003's Phase 20 revision, §5a, in that section's style; Appendix A's 18-S9 row points there. D-18-37 isn't in `18-CONTEXT.md` (its decision table has no D-18-37 row, and items 1–19 don't name it), so the paragraph cites where it is: `18-07-SUMMARY.md`, `18-CARRY.md` and `18-PHASE-GATE.md`'s change-log notes.
 - **The history's link to Appendix C and v1** uses relative paths inside `.planning/`; `docs/contracts.md` links the history by absolute GitHub URL (it is on the docs site's path).
 - **Rebase:** not needed: the phase branch is still `e55bfd9`.
 
 ## Gates
 
-Node 22.23.3, at `5621589` (the summary commit changes no code):
+**After the CTO's two changes** (Node 22.23.3, at the ADR-003 commit): `npm run typecheck`, `npm run typecheck:test` and `npm run build` exit 0; `npx vitest run test/contracts.test.ts` 142 passed; `cmp README.md docs/docs.md` no difference; `npm run check:invisible` 659 files clean; Task 3's counting command "items 1-139: one row each"; the secret-shape scan prints nothing; the private-terms grep gives 0 for every file in the diff and for `git log -p e55bfd9..HEAD`. Coverage wasn't rerun (no source change; the CTO's gate list for this round).
+
+**First round,** at `5621589`:
 - `npm run typecheck`, `npm run typecheck:test` and `npm run build` exit 0.
 - Task 1 and Task 2's verify: `npx vitest run test/contracts.test.ts`: 138 passed; `cmp README.md docs/docs.md`: no difference; `npm run check:invisible`: 658 files clean.
 - Task 3's verify: `node scripts/check-invisible-chars.mjs` clean, and the counting command prints "items 1-139: one row each".
