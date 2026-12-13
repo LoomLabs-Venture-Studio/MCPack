@@ -1,0 +1,269 @@
+# Phase 21: Response hook and watch-only mode - Context
+
+**Gathered:** 2026-12-13
+**Status:** Draft for the board. Q1 to Q14 below are open. Next: the board's answers, then `21-CONTRACTS-DRAFT.md` (plan 21-01), then the PLAN.md files.
+**Source:** `21-RESEARCH.md` (this folder), `20-PHASE-GATE.md` ("Phase 21 carry list", the Phase 22 list), `docs/contracts.md` (ADR-004 v1, sections 0.4, 3, 9.1, 9.3, 14), ADR-001 section 4.8 and decisions 10 and 11, ADR-002, ADR-003, REQUIREMENTS (R-34, FU-14, FU-15), STATE.md, `MCP-TASKS-FOR-HOLDS.md`, and the code at `main` a58cc87.
+
+**How to read the labels.** Decisions here are **D-21-01** onward; D-20-nn and earlier are earlier phases'. "Carry n" is item n of `20-PHASE-GATE.md`'s Phase 21 carry list. Section numbers (`RESEARCH 3.3`) point into `21-RESEARCH.md`. Check names T-J4 and so on are ADR-001's tests. Proposed test families: **EN** the enforcement check, **WT** watch mode, **RH** response hook, **SS** session state, **CT** cross-tool, **IV** invariants, **CF** conformance suite v2. Status values: **PROPOSED (CTO)**, a technical choice the CTO can accept; **BOARD**, a choice the board must make (questions below); **Decided (board, date)**.
+
+<domain>
+## Phase Boundary
+
+**Goal (ROADMAP.md):** responses can raise the risk of a session, a deployment can run the gate without blocking anything, and enforce mode is available only where the agent can't act as the gate's OS user.
+
+**In scope:**
+- Watch-only mode, with the end-to-end example run in it: a full evidence trail, zero calls blocked on risk, role-denied calls still denied, forwarded calls equal to a gate-off run byte for byte, tested separately from the verdicts (SC1).
+- The four invariant property tests: scores never decrease, floors hold, hard rules dominate, reach never shrinks (SC2).
+- The separate-OS-user start-up check, its fallback to watch mode (log line, metric, writer record), and the docs for the approval channel and the `sudo` condition (SC3; R-34, FU-14, FU-15).
+- The response hook (`evaluateResponse`), the per-principal session score, reach, data-class labels and the cross-tool-rules mechanism (REQ-v2-response-hook, REQ-v2-cross-tool-rules).
+- The `toolError` flag, the `argHash` decision, the rule IDs for `response` and `watch`, the conformance suite's next version.
+- ADR-004 final for 2.0.0 (SC4).
+- At the close, with the board's OK: `sameUserCheckReady` becomes `true`.
+
+**Out of scope:** the Phase 22 list (hardening, the migration guide, the release and docs deploy, durable-path performance); after 2.0: cluster mode, direct TLS, named pipes, incremental compaction, carry 30, a configurable hash method, plan revoke, an asynchronous response hook, charging quotas in watch mode.
+</domain>
+
+<decisions>
+## Implementation Decisions (draft)
+
+| ID | Decision | Status | Source |
+|---|---|---|---|
+| D-21-01 | **How Phase 21 runs.** Planned by hand in the usual layout (RESEARCH, CONTEXT, PLAN-OUTLINE or the outline in RESEARCH 10, PLAN files, PLAN-CHECK, SUMMARY files); GSD commands are not used. As in Phases 19 and 20: plan branches merge into the phase branch without asking; the phase PR's merge into `main` stops for the board; Slack DM for blockers; the standing stop list (destructive actions, a new dependency, a missed latency limit, a change to signed-off formats or decisions, npm publish). The board is asked to confirm this applies to Phase 21 | PROPOSED (CTO); board to confirm | Phase 19 and 20 precedent |
+| D-21-02 | **Scope and carry placement** as in RESEARCH 9: items 1 to 8 placed; the Phase 22 list stays out | PROPOSED (CTO) | `20-PHASE-GATE.md` |
+| D-21-03 | **Contracts draft first** (`21-CONTRACTS-DRAFT.md`, plan 21-01, signed by the board, with an independent review before sign-off, as 20-01). It covers every provisional part of v1 section 0.4: `ResultProjection`, `ResponseContext`, `CallContext.session`, the bounds, the watch evidence form, the enforcement report and its metric and log, `FlowDetector`, the `argHash` rule, the suite's added checks and the freeze text | PROPOSED (CTO) | 20-01 precedent |
+| D-21-04 | **Configured mode and effective mode.** `config.mode` (`'enforce'` default, or `'watch'`) is the *configured* mode and governs admission: rulebook completeness, keys, no static principal over HTTP, a journal. The *effective* mode governs blocking. A failed enforcement check lowers the effective mode to `'watch'` and never loosens admission. Configured `'watch'` skips the check. The effective mode is what contexts, the D9 buffer, the writer record and the metric carry | PROPOSED (CTO) | RESEARCH 2.3; `src/serve.ts:570-600`; `src/identity/static.ts:112` |
+| D-21-05 | **The enforcement check** lives in `src/enforce/` and runs in `startAssembled` before `openJournal`. Checks (fixed IDs): `root`, `ancestor_user`, `owner`, `mode`, `launcher`, `sudo`, `declaration`. Every result is `pass`, `fail`, `declared` or `unreadable`; `declared` and `unreadable` are never shown as `pass`. Injectable seams for unit tests; a real second user in CI. A new public config key `config.enforce` (launcher's fixed argument and environment names, extra paths to own-check, the operator's declaration) and an optional dry-run command `mcpack enforce check` | PROPOSED (CTO); config key and command BOARD (Q1, Q2) | ADR-001 section 4.8; RESEARCH 2.4 |
+| D-21-06 | **What a fallback records:** one `error`-level stderr line at start and every hour naming the first failed check; metrics `copy.mode` and `copy.enforcement { requested, reason }`; the existing writer-record `mode` field set to `'watch'`. **No new writer-record field**: the reason stays operational, so no signed format changes | PROPOSED (CTO) | RESEARCH 2.5; `src/journal/format.ts:168` |
+| D-21-07 | **Watch mode's pipeline** (RESEARCH 3.2): stages 1 and 2 enforced; stage 4 (`forbiddenFor`) and always-on argument checks enforced (Q4); stages 5 (strict), 6 and 7 evaluated read-only and recorded; stages 8 and 9 not run; every tool dispatched through the unreserved path; the approver listener refuses to start; `declare_intent` approves and records | PROPOSED (CTO); Q4 BOARD | RESEARCH 3.2 |
+| D-21-08 | **Watch mode forwards the arguments as sent**, for every tool. Whether it also forwards the caller's `_meta` is Q7. MCPack adds no `_meta` in watch mode | PROPOSED (CTO); `_meta` BOARD (Q7) | RESEARCH 3.3 |
+| D-21-09 | **Watch evidence** (Q6 (a)): an `authorized` record with `outcome: 'allow'` and the rule IDs that would have fired plus `watch.would_deny` or `watch.would_hold`; no new field and no new phase. D9's `gap` record keeps its shape. `MCPackMetrics.decisions` gains `wouldDeny` and `wouldHold` | PROPOSED (CTO); BOARD (Q6) | RESEARCH 3.6 |
+| D-21-10 | **Quotas in watch mode** (Q5 (a)): not charged, not reserved; cumulative caps aren't evaluated in 2.0; documented | PROPOSED (CTO); BOARD (Q5) | RESEARCH 3.5 |
+| D-21-11 | **Scores reach evidence.** A decision's `scores` (capped at 16) are written on the `authorized`, `denied` and `held` records; today none is (RESEARCH 0). The rule engine keeps returning none | PROPOSED (CTO) | `src/pipeline/stages.ts:768`; `src/holds/admit.ts:570` |
+| D-21-12 | **`evaluateResponse` contract** (RESEARCH 4.2): `ResponseContext = CallContext & { response: ResultProjection }`; no raw `result`; the output is `{ scores, rulesFired }`, checked as `evaluateCall`'s output without `outcome` and `hold`; core keeps the session and applies `max`; same timer and abort as `runEngine`; the result is never held back; a timeout, throw or malformed output adds `response.unscreened` and the rule `response.timeout` or `response.error`. Where it runs: Q8 | PROPOSED (CTO); timing BOARD (Q8) | RESEARCH 4.2 |
+| D-21-13 | **The projection's bounds:** text parts 8 KiB each and 64 KiB in all, binary parts as type, MIME type and size only, `structured` cut at depth 8 and 64 KiB; built only when a hook or a data class needs it | PROPOSED (CTO) | `src/pipeline/reserve.ts:104` |
+| D-21-14 | **Session state:** one record per principal in the `StateStore` (`drift` at most 16 names, `reach` at most 64 tools and 32 data classes, `unscreened`, `touchedAt`); written only on change; ends after 24 hours of inactivity, the only way a record shrinks; a run on approval re-evaluates with the current session | PROPOSED (CTO); BOARD (Q9) | RESEARCH 4.3 |
+| D-21-15 | **Data-class labels** on tool rules (`dataClasses`, at most 8, `[a-z0-9_.-]`, 64 bytes), sealed in the manifest. A rulebook condition on the session (reach) for the built-in engine: Q9 | PROPOSED (CTO); condition BOARD (Q9) | RESEARCH 4.4 |
+| D-21-16 | **Cross-tool rules:** core keeps keyed digests of result leaf values (bounded) and reports matches in `ctx.session.flow`; the adapter is `FlowDetector { name, version, extract(...) }`; the first user is a `flow` rulebook rule on the receiving tool | PROPOSED (CTO); BOARD (Q10) | RESEARCH 5 |
+| D-21-17 | **The four invariants** as defined in RESEARCH 6, as seeded property tests (`seeded()` in `src/conformance/seeded.ts`; no new dependency), at least 10,000 cases each in `npm test`, with a negative control per property | PROPOSED (CTO); definitions BOARD (Q11) | RESEARCH 6 |
+| D-21-18 | **`argHash`: one form per held call** (option A): the hold's content hash on the run's records too | PROPOSED (CTO); BOARD (Q12) | RESEARCH 7 |
+| D-21-19 | **The freeze:** status "Frozen for 2.0.0", no `PROVISIONAL` left in `docs/contracts.md` or `src/contracts.ts` (a test), `contracts: 'adr004-v1'` unchanged, `SUITE_VERSION` 2, "readers ignore an unknown phase" added to section 9.1. The 2.0.0 evidence-vocabulary fixture is written at the release | PROPOSED (CTO); BOARD (Q13) | RESEARCH 8 |
+| D-21-20 | **A judged latency run at close**, on the board machine (Node 22.23.3, idle): this phase adds per-call work (session read, scores in records, the response batch). Limits unchanged (D-18-47, D-19-08). If the margin erodes, Phase 22's items 2 and 3 are triggered (Phase 22 list, item 14) | PROPOSED (CTO) | D-20-20 precedent; standing stop list |
+| D-21-21 | **Independent reviews** (the board's standing preference): an independent AI review in an isolated clone, then a fresh Claude reviewer, on the contracts draft before sign-off and on the phase before the merge into `main`; at most 3 rounds each | PROPOSED (CTO) | Phases 19 and 20 |
+| D-21-22 | **The release switch:** `sameUserCheckReady` becomes `true` in plan 21-15 only, with the board's explicit OK, together with `test/release-guard.test.ts`'s case for the repository and the guard's two texts. Q14 says what evidence the board sees | PROPOSED (CTO); BOARD (Q14) | `20-PHASE-GATE.md` carry 1 |
+| D-21-23 | **MRTR and MCP-tasks checks** at Phase 21's start and close (`MCP-TASKS-FOR-HOLDS.md`; carry 8). `@modelcontextprotocol/server` 2.5.0 is the latest on 2026-12-13; no trigger is known to have fired | PROPOSED (CTO) | D-20-22 |
+
+### Claude's Discretion
+- File layout within `src/enforce/` and `src/session/`, the exact check and rule-ID names beyond those listed, the property tests' generators, the wording of the docs pages.
+- The order of plans touching `src/serve.ts`, fixed in the outline (RESEARCH 11).
+</decisions>
+
+<canonical_refs>
+## Canonical References
+- `.planning/ROADMAP.md` Phase 21; `.planning/REQUIREMENTS.md` REQ-v2-response-hook, REQ-v2-watch-mode, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze, R-34, FU-14, FU-15.
+- `../20-adapter-conformance-and-e2e-example/20-PHASE-GATE.md` (Phase 21 carry list, Phase 22 list, board checkpoint 7), `docs/contracts.md` (section 0.4 is the six provisional parts).
+- `../16-sdk2-identity-spike/ADR-001-session-identity-and-state.md` (section 4.8, decisions 10 and 11, T-J2, T-J4 to T-J6), ADR-003 (stages), ADR-004 v0 (superseded).
+- Code: `src/engine/`, `src/pipeline/stages.ts`, `src/gate.ts`, `src/serve.ts`, `src/evidence/buffer.ts`, `src/identity/config.ts`, `src/journal/dir.ts`, `src/keys/file-provider.ts`, `src/approver/listener.ts`, `examples/e2e/`, `scripts/release-guard.mjs`, `test/release-guard.test.ts`.
+</canonical_refs>
+
+<deferred>
+## Deferred Ideas
+- An asynchronous response hook (a `response` phase), after 2.0, if the freeze text allows unknown phases (Q8, Q13).
+- Charging quotas in watch mode after the answer (Q5 (b)); a shadow ledger (Q5 (c)).
+- A group-accessible approver socket for another account on the same machine (Q3 (b)); native TLS for the approver listener.
+- A typed `wouldBe` field on evidence records (Q6 (b)).
+- A reset of a session's drift by an operator (would be a way to lower a score; not planned).
+- A hash-method switch in watch mode, `mcpack enforce check --json` as a stable machine interface beyond the first version.
+</deferred>
+
+## Board-visible items
+
+Each needs the board's explicit OK; most are signed together with the contracts draft in 21-01.
+1. **New public API:** the `config.enforce` key, `mcpack enforce check`, `ResponseContext` and `ResultProjection`, `CallContext.session`, `FlowDetector`, `dataClasses` on tool rules and the rulebook's session and `flow` rules, `mode: 'watch'` (Q1 to Q3, Q8 to Q10).
+2. **Behavior changes on unreleased `main`:** every same-user run is watch mode unless the gate runs as another user (Q2); watch mode forwards arguments as sent (Q7); the `run` records' `argHash` (Q12).
+3. **Evidence changes:** scores written to records, `toolError`, the `watch.*` marker rules, `response.*` rules (Q6, Q8). No signed-format change is proposed (writer record unchanged).
+4. **The check's honesty:** `declared` and `unreadable` results, and what the operator's declaration commits to (Q1).
+5. **CI additions:** a job that creates a gate user and runs the example as it (Q2, plan 21-12); possibly on macOS.
+6. **The release switch** `sameUserCheckReady` (Q14), at the close.
+7. **ADR-004 final for 2.0.0** (Q13), at the close.
+8. **The judged latency run** (D-21-20).
+9. **Confirm D-21-01:** Phase 21 runs autonomously as Phases 19 and 20 did.
+
+## Questions for the board
+
+Each has options, trade-offs and a recommendation, and can be answered in one line ("Q1 a"). Q1 to Q3 are the separate-user check; Q4 to Q7 watch mode; Q8 to Q11 the hook, state and invariants; Q12 to Q14 the freeze and the release switch. The reasons are in `21-RESEARCH.md`; section numbers are given.
+
+### Q1. What does the separate-OS-user check verify, and what does it only declare? (RESEARCH 2.1 to 2.5)
+
+**Why it matters.** The check decides whether a gate may block anything. It runs on the board's WSL machine, on macOS and on servers. A non-root gate user can't read `sudoers`, and no process can tell which accounts run agents, so part of it can only be the operator's word.
+
+| Option | What it verifies | Consequence |
+|---|---|---|
+| **(a) The ADR's full list** | not root; no ancestor process (stdio) runs as the gate's user; the journal, locks, key file, approver socket directory, manifest, configuration files and upstream credential files named in `config.enforce` are owned by the gate user with no group or other access; argument and environment names match the launcher's declared set; `sudo` and `doas` files read when readable; a written declaration that no account of an agent can become the gate user, and that approvals come from elsewhere | Matches ADR-001 decision 11 and T-J4 to T-J6; honest about what it can't see: `declared` and `unreadable` are shown as such; the operator must write a declaration |
+| (b) (a) without the launcher check | as (a), the launcher left to the docs | Easier to adopt; T-J6 becomes documentation, and a caller could pass arguments or variables to the gate |
+| (c) Ownership only | owner and mode of the owned set, root, ancestors | Simple; says nothing about the launcher or `sudo`; weaker than the ADR the board signed |
+
+**Platforms** (in every option): Linux checks the process tree through `/proc`; macOS through `ps`; WSL is Linux, and the docs say a Windows-side process may reach any distro user (not verified, RESEARCH 13), so on WSL enforce needs the agent kept out of that distro. On a laptop where the agent shares the account, the result is watch mode, as ADR-001 says.
+
+**What a fallback records:** a stderr line at start and hourly, `copy.mode` and `copy.enforcement` in `metrics()`, and `mode: 'watch'` in the writer record; no new writer-record field (a signed format).
+
+**Recommendation: (a).** Fail to watch, never to silence.
+
+### Q2. Is there any way to run enforce as the same user? And how does CI prove enforce? (RESEARCH 2.7)
+
+**Why it matters.** After this phase the e2e example, CI and every developer's laptop run in watch mode, because the agent and the gate share a user. The runner's own passwordless `sudo` is FU-15's case.
+
+| Option | What it means | Consequence |
+|---|---|---|
+| **(a) No override; the operator's declaration in `config.enforce`; CI creates a real second user** | enforce needs a second user, a declaration and the owned files; tests use internal seams; the enforce proof is a CI job running the gate as another user | Keeps the guarantee honest; laptop users rehearse in watch mode, the example's enforce flow needs a second user (the docs give the commands); a CI job needs user creation |
+| (b) A public named override (for example `enforce: { unverified: true }`) that enforces as the same user and is marked in the log, metric and writer record | developers get holds and caps on a laptop | Contradicts decision 11: "enforce" would again run where the agent can forge the journal; the marking tells an auditor, it doesn't prevent |
+| (c) An environment variable for tests | quick | New env var (board approval needed); the same weakness as (b), and invisible in the config |
+
+**Recommendation: (a).**
+
+### Q3. Which channel serves approvals from another device or account? (FU-14; RESEARCH 2.6)
+
+**Why it matters.** With a separate gate user, the approver socket (inside the journal directory) is reachable only by the gate user, and a group-accessible directory is refused today. A person must approve from somewhere.
+
+| Option | What it means | Consequence |
+|---|---|---|
+| **(a) Docs only: verified approver tokens over loopback TCP behind a TLS proxy** (works today); the developer approver is a same-user convenience and is flagged | another device: this channel; another account on the same machine: the same channel through loopback | No code; needs an identity provider and a proxy, which a small deployment may not have |
+| (b) (a), plus a `socketGroup` option: directory 0750, socket 0660, a named group the approver account belongs to | another account on the same machine through the socket, with the CLI | Small code; the group is the only access control (Node can't check the connecting user); one more security-sensitive surface |
+| (c) Native TLS on the approver listener | direct | Out of scope for 2.0 (board: after 2.0) |
+
+**Recommendation: (a).** Revisit (b) with the first deployment that needs it; it is additive.
+
+### Q4. What does watch mode still block? (RESEARCH 3.2)
+
+**Why it matters.** "Blocks nothing on risk; identity and role checks still apply." The edges are stage 4 (a rule keyed to roles), the always-on argument checks, and the transport's raw scan.
+
+| Option | What still blocks | Consequence |
+|---|---|---|
+| **(a) Identity, role visibility, `forbiddenFor` (a role rule), always-on argument checks and the transport's limits** | everything else becomes `watch.would_deny` or `watch.would_hold` and is forwarded | Matches SC1 ("role-denied calls are still denied"); the always-on checks are about malformed input, not risk |
+| (b) Identity and role visibility only | `forbiddenFor` becomes would-deny | Watch shows more of what enforce would do; a role-forbidden tool is then callable, which SC1 says shouldn't be |
+| (c) Everything that is not a score | nothing blocks but identity | Not what the requirement says |
+
+**Recommendation: (a).**
+
+### Q5. Does watch mode charge quotas? (RESEARCH 3.5)
+
+**Why it matters.** Without charging, cumulative rules (rolling caps, a plan's call budget, window thresholds) never fire in watch mode, so the trail under-reports them; with it, watch needs its own accounting.
+
+| Option | Consequence |
+|---|---|
+| **(a) Not charged in 2.0** | Cheap, reuses the unreserved path, a switch to enforce starts clean; single-call rules and plan-required are shown, cumulative caps are not (documented) |
+| (b) Charged after the answer, no reservation (2.1) | Cumulative caps shown; new watch-only charge path; enforce starts with real usage |
+| (c) Shadow counters in separate keys | Most faithful; most code and a second state to compact |
+
+**Recommendation: (a)**, (b) as a 2.1 item.
+
+### Q6. How does a record say "would have denied"? (RESEARCH 3.6)
+
+| Option | Consequence |
+|---|---|
+| **(a) Marker rule IDs `watch.would_deny` and `watch.would_hold` in `rulesFired`, the real IDs beside them, `outcome: 'allow'`** | No format change; documented, add-only IDs; a reader greps a rule ID |
+| (b) An optional typed field `wouldBe` | Machine-readable, [PUBLIC, STABLE] for good, one more field for every sink |
+| (c) A new phase `would_deny` | Clearest in queries; changes the frozen phase list |
+
+**Recommendation: (a).** D9's `gap` record stays as built.
+
+### Q7. What does "byte-identical to a gate-off run" cover? (RESEARCH 3.3)
+
+**Why it matters.** Today the gate forwards canonical arguments and never the caller's `_meta` (RA-11). Watch can forward the arguments as sent. A gate-off client may also send `_meta` (a progress token, for one).
+
+| Option | Consequence |
+|---|---|
+| **(a) Tool name and arguments as sent; the caller's `_meta` still never forwarded; the test's agent sends none; the docs state the exception** | Keeps RA-11 in both modes; the claim is exact for requests without `_meta` |
+| (b) Also forward the caller's `_meta` minus `mcpack/*` in watch mode | Full byte identity; reverses RA-11 for watch and widens what reaches an upstream |
+
+**Recommendation: (a).**
+
+### Q8. When does the response hook run, what is a detector given, and what if it fails? (RESEARCH 4.2)
+
+| Option (timing) | Consequence |
+|---|---|
+| **(a) Inline, after the tool answers and before the result is returned, same 5 s bound as calls; scores and rule IDs ride the `completed` record** | The next call always sees the score; no new phase; a slow detector slows each call (bounded) |
+| (b) Inline, 1 s bound | Bounded cost; a detector needing seconds always times out |
+| (c) Off the call path (a `response` phase later) | No added latency; races or waits for the next call; a new phase |
+
+**Also decided with it (recommended):** a detector gets a bounded projection (8 KiB per text part, 64 KiB in all, binary as type and size, structured data cut at depth 8), never the raw result; a timeout, throw or malformed output doesn't block and adds `response.unscreened` to the session; every path that returns a result runs it (direct, run on approval, re-dispatch); a check-back doesn't. **Recommendation: (a)**, with "readers ignore an unknown phase" added to the freeze text (Q13) so (c) can come in 2.x.
+
+### Q9. Session drift, reach and data classes: how far does the built-in rule engine go? (RESEARCH 4.3, 4.4)
+
+**Why it matters.** The session record and data-class labels are core's. Whether the rulebook can *act* on them decides whether a deployment without an outside engine benefits.
+
+| Option | Consequence |
+|---|---|
+| **(a) Labels on tool rules, a session record per principal (idle for 24 h ends it), and one rulebook condition on reach, usable in `denyIf` and `hold.when`; a run on approval re-evaluates with the current session** | The built-in engine can say "hold if the session has touched `pii`"; a small addition to the sealed rulebook schema; approvals can end if a session turns bad (fail closed) |
+| (b) Labels and the session for configured engines only; no rulebook condition | Smaller; a rulebook-only deployment gets no use of the hook |
+| (c) (a) with a snapshot of the session taken when the hold was made | Approvals stay valid; an approved action can run in a session that has since gone bad |
+
+**Recommendation: (a).** Also confirm the 24-hour idle end and that there is no operator reset (a reset would lower a score).
+
+### Q10. The cross-tool-rules adapter: name and shape (RESEARCH 5)
+
+| Option | Consequence |
+|---|---|
+| **(a) Core keeps bounded keyed digests of result values and reports matches in `ctx.session.flow`; the adapter is `FlowDetector { name, version, extract(ctx, signal) }` choosing what to extract; first user: a `flow` rule on the receiving tool** | Small surface; state stays in core so engines and detectors stay deterministic and testable by the suite; exact-match copying only (paraphrase is a detector's job) |
+| (b) A full `CrossToolDetector { observe, check }` that keeps its own memory | Most flexible; the detector holds state, which breaks the determinism rule for runs on approval and can't be checked by the suite |
+| (c) A rulebook `flow` rule only, no adapter in 2.0 | Smallest; "detectors are adapters" waits for 2.x |
+
+**Recommendation: (a)**, named `FlowDetector`.
+
+### Q11. Are these the four invariants? (RESEARCH 6)
+
+**Why it matters.** "Floors" and "reach" are defined nowhere in the earlier documents.
+- **Scores never decrease:** per principal and score name, the stored value never drops until the session ends.
+- **Floors hold:** the final outcome is never milder than any component's (deny over hold over allow), in watch too (as the would-be outcome).
+- **Hard rules dominate:** `forbiddenFor`, `denyIf`, `critical` hits and D9 win over any engine, score, plan or session state.
+- **Reach never shrinks:** tools and data classes touched only grow within a session, across reopen, compaction, key switch and another copy's catch-up.
+
+**Method:** seeded generators already in `src/conformance/seeded.ts` (no `fast-check`, no new dependency), at least 10,000 cases per property in `npm test`, seeds printed on failure, a deliberately broken implementation per property that must fail.
+
+| Option | Consequence |
+|---|---|
+| **(a) Accept these definitions and the seeded method** | Testable as written; no dependency |
+| (b) Change a definition (say which) | Contract text changes before the draft |
+| (c) Add `fast-check` | Shrinking; a new dev dependency needs the board's OK |
+
+**Recommendation: (a).**
+
+### Q12. `argHash`: one form per held call, or keep two? (RESEARCH 7; carry 2; section 0.4 item 6)
+
+| Option | Consequence |
+|---|---|
+| **(A) The hold's content hash on every record of a held call, the run's included** | An auditor ties run to hold by `argHash` and by `holdId`; `statement.contentHash == held.argHash == run.argHash`; the example's auditor gains that check; smallest change |
+| (B) The argument hash everywhere, the content hash as a second field | One meaning for `argHash` across the journal; breaks the statement tie; more edits |
+| (C) Keep today's two forms as final | No code; auditors link by `holdId` only |
+
+**Recommendation: (A).** Nothing is released, so no stored value is migrated.
+
+### Q13. What does "ADR-004 frozen for 2.0.0" mean, and what version does the suite get? (RESEARCH 8)
+
+| Part | Proposal |
+|---|---|
+| **Status** | "Frozen for 2.0.0" from the Phase 21 merge: no change to a [PUBLIC, STABLE] item without a recorded board decision; from 2.0.0 the 2.x rule (add optional, never rename or remove) |
+| **Provisional marks** | All removed; a test fails if `PROVISIONAL` remains in `docs/contracts.md` or `src/contracts.ts` |
+| **Versions** | `contracts: 'adr004-v1'` unchanged; `SUITE_VERSION` 1 to 2 (new checks), typed `number`, so typed callers don't break |
+| **Unknown phases** | Add to section 9.1: readers ignore a phase they don't know, so a later phase (Q8 (c)) is a minor addition |
+| **Also frozen with it** | `metrics()` (including the new fields), the new CLI command and exit codes, `config.enforce` |
+| **Not here** | The 2.0.0 evidence-vocabulary fixture is written at the release (Phase 22) |
+
+Options: **(a) the proposal**; (b) without the unknown-phase rule (a later phase becomes a major change); (c) rename the contract `adr004-v2` (a version name for a freeze, not a change). **Recommendation: (a).**
+
+### Q14. What do you need to see before `sameUserCheckReady` becomes `true`? (RESEARCH 2.7; carry 1)
+
+| Option | Evidence | Consequence |
+|---|---|---|
+| **(a) CI: the separate-user job green (T-J4 (i) same user gives watch, (ii) gate user gives enforce), T-J5, T-J6, T-J2 in watch mode; plus one run by the board on its WSL machine and one on macOS, following `docs/enforce-mode.md`** | Automated proof and a person following the docs | Publishing stays refused until the board has run it; costs the board an hour |
+| (b) CI evidence only | Automated proof | Faster; the docs for WSL and macOS are untested by a person |
+| (c) (a) plus a real-client session (Claude Desktop or Claude Code) through a gate user | Closest to use | Another set of setup steps; the client must be able to launch a gate as another user |
+
+**Recommendation: (a).** The switch is flipped in one commit in plan 21-15, with `test/release-guard.test.ts` changed beside it, only on the board's explicit OK.
+
+## Risks
+- **Latency on the durable path.** Mitigation: zero cost when a feature is unused, a quick latency cell in plans 21-06 and 21-07, the judged run at close, Phase 22's items 2 and 3 as the fallback.
+- **The contracts change once more.** Mitigation: the draft is signed first and independently reviewed; the freeze test.
+- **Every same-user run becomes watch.** Mitigation: seams for tests, a real second user in CI, docs that make watch the laptop mode (Q2).
+- **A check that claims more than it proves.** Mitigation: `declared` and `unreadable` are never `pass`; the declaration is named in the docs.
+- **`src/serve.ts` contention.** Four plans touch it. Mitigation: a fixed merge order (RESEARCH 11).
+- **Detector privacy.** Mitigation: the bounded projection, no raw result, docs for adapter authors.
