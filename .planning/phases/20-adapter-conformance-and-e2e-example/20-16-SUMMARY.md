@@ -1,7 +1,7 @@
 ---
 phase: 20-adapter-conformance-and-e2e-example
 plan: 16
-status: complete except the board's checkpoint and the merge (PR #9 into `main`, squash)
+status: complete; Phase 20 merged to main 2026-12-12 (PR #9, squash 18b0466) at the board's approval; PR #8 closed as carried by #9
 requirements: [REQ-v2-conformance-suite, REQ-v2-e2e-example, REQ-v2-adr004-v1]
 ---
 
@@ -59,3 +59,7 @@ Branch `feat/20-conformance-e2e`, head `7c4f97c` (pushed), Node 22.23.3. **The r
 3. Approve removing the Stripe sentence from REQ-v2-e2e-example.
 4. Approve closing PR #8 as carried by PR #9.
 5. Approve the squash merge of PR #9 into `main`.
+
+## Task 4 done: the merge (2026-12-12)
+
+The board approved the phase-gate record and items 1 to 7, the removal of the Stripe sentence, the closing of PR #8 and the merge. Phase 20 was squash-merged to `main` as 18b0466 (PR #9); PR #8 was closed as carried by #9. ROADMAP.md (the Phase 20 and 20-16 ticks), STATE.md, PLAYBOOK.md and CLAUDE.md were updated after the merge.

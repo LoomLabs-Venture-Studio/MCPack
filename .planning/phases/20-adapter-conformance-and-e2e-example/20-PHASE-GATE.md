@@ -1,6 +1,6 @@
 # Phase 20: Phase Gate Record
 
-**Date:** 2026-12-12. **Branch:** `feat/20-conformance-e2e` (draft PR #9), head `7c4f97c` (pushed; 20-RV-13 merged). **Node:** 22.23.3. **Plan:** 20-16 Task 3. Written from the plans' and fixes' summaries, `20-CONTEXT.md`, the signed `20-CONTRACTS-DRAFT.md`, `.planning/STATE.md` and the review archive. The local gate, the judged and CI latency figures, the CI run and the MCP-tasks re-check below are for head `7c4f97c`. The board's approval and the merge remain.
+**Date:** 2026-12-12. **Branch:** `feat/20-conformance-e2e` (draft PR #9), head `7c4f97c` (pushed; 20-RV-13 merged). **Node:** 22.23.3. **Plan:** 20-16 Task 3. Written from the plans' and fixes' summaries, `20-CONTEXT.md`, the signed `20-CONTRACTS-DRAFT.md`, `.planning/STATE.md` and the review archive. The local gate, the judged and CI latency figures, the CI run and the MCP-tasks re-check below are for head `7c4f97c`. The board approved and the merge followed on 2026-12-12 (see "Merge" at the end).
 
 **What Phase 20 delivers.** Anyone can plug in their own risk engine, evidence sink or checkpoint store and prove it behaves, with the suite `@llvs/mcpack/conformance`. The whole flow (a declared plan, a held call, an approval, one run, the check-back, the verified evidence) runs without credentials in `npm run example:e2e` and in CI. ADR-004 v1 is on the page `docs/contracts.md`, written from the contracts draft the board signed on 2026-12-11. Along the way the phase built the Q3 helpers, the identity limits, the ingress refusal texts, the evidence order, one canonicaliser, the duty and checkpoint fixes, `quotaKey`, and fixes from three rounds of independent review.
 
@@ -361,6 +361,7 @@ From STATE.md, the summaries and the board's Q8 triage. Contract changes can't w
 **For the release itself**
 16. **The migration guide** takes Appendix B (B-20-1 to B-20-21) and every CHANGELOG known limit. The CHANGELOG's Phase 20 upgrade notes and known limits are to be read as one list at close; the board sees it with item 7.
 17. **Docs deploy** only on a published GitHub release; `docs/contracts.md` reaches the site then.
+18. **To check later and retest: CI's durable latency step is flaky on GitHub's runners** (incident, 2026-12-12 to 13). On the Phase 20 merge (`18b0466`, run 48996579163) the `latency` job failed: in one Gp′d N=32 repetition a single journal flush took 3,444.6 ms on the runner, 32 calls hit the 2 s durable wait and were refused (fail closed, by design), and the harness counts a refused call as a failed run. A rerun of the job passed (all 14 jobs green). PR #10 (docs only) failed the same job on a durable cell's upper bound (G0′d N=32: 60.8 ms against 51.7 ms; the runner's `fsync_p99` 0.84 ms), from flush stalls. The same code passed the job on `7c4f97c` and `4146e5c`. To do: rerun the job on `main` a few times to measure how often it fails; then decide with the board whether the CI step retries a cell once, reports instead of blocking, or excludes repetitions with a runner flush stall, so CI reflects MCPack rather than the runner's disk. Ties to item 15.
 
 **After 2.0** (not Phase 22): carry items 1 (incremental compaction), 30 (carry unconfirmed evidence at compaction), 4 (the hash method, when configurable), 6 (plan revoke, for 2.1), 15, and `checkpoints.jsonl` rotation; the Stripe scenario is not planned (D-20-10). A cluster mode is the first item after 2.0.
 
@@ -376,3 +377,7 @@ The board is asked to:
 ## Board decision
 
 **Approved by the board on 2026-12-12:** this record and board-visible items 1 to 7, ADR-004 v1 among them (with its wording additions, the §4.3 (b) correction, `argHash` added to §0.4's provisional list, and Appendix B's B-20-14 to B-20-21); the Stripe sentence removed from REQ-v2-e2e-example; PR #8 closed as carried by PR #9; and the squash merge of PR #9 into `main`.
+
+## Merge (2026-12-12)
+
+At the board's approval, Phase 20 was squash-merged to `main` as **18b0466** (PR #9). The PR's head (`7c4f97c`) had passed all 14 CI jobs (run 48942553614). PR #8 was closed as carried by PR #9. STATE.md, ROADMAP.md, PLAYBOOK.md and CLAUDE.md now show Phase 20 merged and Phase 21 next.
