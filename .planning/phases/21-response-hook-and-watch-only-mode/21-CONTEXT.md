@@ -301,3 +301,12 @@ The board answered Q1 to Q14 one at a time, after the CTO reconciled two indepen
 5. Watch-mode runtime: which duties run, the hourly fallback line's timer (steady clock, stopped by `destroy()`), the clock alarm in watch.
 6. Concurrent session updates merged with compare-and-set (scores by maximum, reach by union).
 7. D9 at dispatch, and `toolError: true` records in the analytics view.
+
+## Board decision: the split (2026-12-14)
+
+After three independent review rounds, the combined contracts draft (`21-CONTRACTS-DRAFT.md`, 738343b) still had blockers in both reviews, concentrated in sessions, markers, key rotation, cross-tool fingerprints and multi-step approvals. The board decided:
+
+1. **Phase 21 splits into 21A and 21B.** 21A: the separate-OS-user check, the mode pin and hand-over, watch mode, `_meta` with the progress relay, `argHash`, exact record fitting, the CI and board runs that unlock `sameUserCheckReady`. 21B: the response hook, sessions and pending markers, cross-tool rules, the four guarantees, and the ADR-004 freeze.
+2. **Multi-step approvals (A-18) move to 2.1.** In 2.0 a call two engines hold for different approver roles is refused (fail closed); the optional fields can be added in 2.1 without a break.
+3. **Each part gets its own contracts draft, review rounds (cap 3) and sign-off.** The combined draft stays as the starting material; its round-3 findings carry into the part they belong to. The board's answers Q1 to Q14 stand.
+4. **Fallback for 21B:** if its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the board's call then.

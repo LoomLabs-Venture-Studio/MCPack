@@ -306,14 +306,14 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 | REQ-v2-conformance-suite | Phase 20 | Met (board merge pending) |
 | REQ-v2-e2e-example | Phase 20 | Met (board merge pending) |
 | REQ-v2-adr004-v1 | Phase 20 | Met (board merge pending) |
-| REQ-v2-response-hook | Phase 21 | Pending |
-| REQ-v2-watch-mode | Phase 21 | Pending |
-| REQ-v2-cross-tool-rules | Phase 21 | Pending |
-| REQ-v2-invariant-properties | Phase 21 | Pending |
-| REQ-v2-adr004-freeze | Phase 21 | Pending |
-| R-34 | Phase 21 | Pending |
-| FU-14 | Phase 21 | Pending |
-| FU-15 | Phase 21 | Pending |
+| REQ-v2-response-hook | Phase 21B | Pending |
+| REQ-v2-watch-mode | Phase 21A | Pending |
+| REQ-v2-cross-tool-rules | Phase 21B | Pending |
+| REQ-v2-invariant-properties | Phase 21B | Pending |
+| REQ-v2-adr004-freeze | Phase 21B | Pending |
+| R-34 | Phase 21A | Pending |
+| FU-14 | Phase 21A | Pending |
+| FU-15 | Phase 21A | Pending |
 | REQ-v2-threat-audit | Phase 22 | Pending |
 | REQ-v2-perf-verify | Phase 22 | Pending |
 | REQ-v2-docs | Phase 22 | Pending |
