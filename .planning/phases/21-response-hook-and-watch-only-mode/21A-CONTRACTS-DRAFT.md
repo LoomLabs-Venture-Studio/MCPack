@@ -1,16 +1,16 @@
 # Phase 21A: Contracts draft (plan 21A-01)
 
-**Status:** DRAFT for the board, 2026-12-14. Written after the board split Phase 21 into 21A and 21B (`21-CONTEXT.md`, "Board decision: the split"). It takes the 21A sections of the combined draft (`21-CONTRACTS-DRAFT.md`, `738343b`) with their types, fields, rule IDs, fixed texts, limits, tests and vectors, and fixes what the third review round found in them (§11.1). The board's answers to Q1–Q7, Q12 and Q14 stand. Where this draft changes the behaviour of an answer or of signed text, §0.4 names it as an amendment.
+**Status:** DRAFT for the board, revised 2026-12-14 after review round 1 (§12) and the board's two simplifications for 21A (`21-CONTEXT.md`, "Board decision: two simplifications for 21A"; **S1** and **S2** below). It takes the 21A sections of the combined draft (`21-CONTRACTS-DRAFT.md`, `738343b`), first written as `cd8b3ec`. The board's answers to Q1–Q7, Q12 and Q14 stand, as S1 and S2 amend them. Where this draft changes the behaviour of an answer or of signed text, §0.4 names it as an amendment.
 **What this is:** every contract change 21A makes before its code is written:
-- the separate-OS-user check, its launch chain and credential, the startup order, the report, the mode pin and the generation hand-over (§1);
+- the separate-OS-user check, the launch chain and its credentials, the startup order, the report, and the mode across copies and generations (§1);
 - watch mode without sessions or response screening (§2);
 - the caller's and the upstream's `_meta`, with the progress relay (§3);
-- calls that two engines hold (§4; multi-step approvals move to 2.1);
+- calls and plans that two sources hold for different approver roles (§4; multi-step approvals move to 2.1);
 - `argHash`, scores in records, exact record fitting, `toolError` and rule IDs (§5);
-- Appendix B additions (§6), the tests 21A ships (§7), open items (§8), what the board signs (§9), what isn't verified (§10), and what was carried from the combined draft (§11).
+- Appendix B additions (§6), the tests 21A ships (§7), open items (§8), what the board signs (§9), what isn't verified (§10), what was carried from the combined draft (§11), and the response to review round 1 (§12).
 
 Plans 21A-02 onward build from this text. Where code and this text disagree after sign-off, the code changes, or the question goes back to the board.
-**Code baseline:** `plan/21-planning` at `3b7a3b0`, which is `main` at `a58cc87` plus planning files: no file under `src/`, `test/`, `scripts/`, `examples/` or `docs/` differs. File:line references are to that commit. MCP SDK facts are from the installed `@modelcontextprotocol/server`, `client` and `core` 2.4.0 (the peer floor), read in the main checkout's `node_modules`, since the worktree has none.
+**Code baseline:** `plan/21-planning` at `dc2d4a9`, which is `main` at `a58cc87` plus planning files: no file under `src/`, `test/`, `scripts/`, `examples/` or `docs/`, nor `package.json`, differs (`git diff 3b7a3b0 dc2d4a9` is empty for them). File:line references are to that commit. MCP SDK facts are from the installed `@modelcontextprotocol/server`, `client` and `core` 2.4.0 (the peer floor), read in the main checkout's `node_modules`, since the worktree has none.
 **Reads with:** `docs/contracts.md` (ADR-004 v1), `21-CONTEXT.md`, `21-RESEARCH.md`, the combined draft, ADR-001 §4.8 and decisions 10 and 11, ADR-003 §1 and §5, `docs/evidence-rules.md`, `docs/journal.md`.
 
 ---
@@ -19,80 +19,74 @@ Plans 21A-02 onward build from this text. Where code and this text disagree afte
 
 ### 0.1 What 21A settles, and what it leaves
 
-**21A** (this draft): the separate-OS-user check and the trusted launcher; `config.enforce`, `require` included; the mode pin and the generation hand-over; watch mode; `_meta` (Q7) with the progress relay; `argHash` (Q12); exact record fitting, with scores written into the existing records; `toolError` (§5.4 says why it is here); the CI and board runs that unlock `sameUserCheckReady` (Q14).
+**21A** (this draft): the separate-OS-user check and the trusted launch chain; `config.enforce`; the mode as a configuration choice; watch mode; `_meta` (Q7) with the progress relay; `argHash` (Q12); exact record fitting, with scores written into the existing records; `toolError` (§5.4 says why it is here); the CI and board runs that unlock `sameUserCheckReady` (Q14).
 
-**21B** (its own draft, review rounds and sign-off): the response hook, sessions, pending markers and loss flags, data classes and reach, cross-tool rules and `FlowDetector`, the four guarantees, and the ADR-004 freeze (unknown phases, `SUITE_VERSION` 2, the `PROVISIONAL`-free test). Watch mode in 21A therefore screens no response and keeps no session state; where a 21A behaviour would need 21B's state, this draft specifies the behaviour without it and names the hook point (§0.5).
+**21B** (its own draft, review rounds and sign-off): the response hook, sessions, pending markers and loss flags, data classes and reach, cross-tool rules and `FlowDetector`, the four guarantees, and the ADR-004 freeze (unknown phases, `SUITE_VERSION` 2, the `PROVISIONAL`-free test). Watch mode in 21A screens no response and keeps no session state; where a 21A behaviour would need 21B's state, this draft specifies it without that state and names the hook point (§0.5).
 
-**2.1:** multi-step approvals (combined amendment A-18). In 2.0 a call that two engines hold for different approver roles is refused (§4); the single-requirement path stays as it is today.
+**2.1:** multi-step approvals (combined amendment A-18). In 2.0 a call two engines hold for different approver roles is refused, and so is a plan its caps and its engine hold for different roles (§4).
 
 **v1 §0.4's six provisional parts:**
 
 | v1 §0.4 item | Where |
 |---|---|
-| 2. Watch-mode evidence: "would have denied", D9's watch `gap` record, quotas in watch | **Settled by 21A** (§2.2, §2.5, §2.7) |
+| 2. Watch-mode evidence: "would have denied", D9's watch `gap` record, quotas in watch | **Settled by 21A** (§2.2, §2.5, §2.7). D9 refuses in watch mode (S2), so there is no watch `gap` record |
 | 3. The separate-OS-user check's report: the writer-record field, the metric, the log line | **Settled by 21A** (§1.6) |
 | 6. What `argHash` covers | **Settled by 21A** (§5.1) |
 | 1. `evaluateResponse`, `ResponseContext`, the bounded projection, its timeout and throw rules, per-principal drift and reach, data-class labels | **Left for 21B** |
 | 4. The cross-tool-rules adapter's name and shape | **Left for 21B** |
-| 5. The `toolError` flag | **Left for 21B** as a provisional part. 21A builds the flag in the shape v1 §9.3 already fixes and changes nothing in it (§5.4); 21B's freeze settles it, together with the response hook's fields on the same `completed` record |
+| 5. The `toolError` flag | **Left for 21B** as a provisional part. 21A builds the flag in the shape v1 §9.3 already fixes (§5.4); 21B's freeze settles it, with the response hook's fields on the same `completed` record |
 
 "Settled" means the text here is final for 2.0 once signed. Every mark stays as v1 has it until 21B's freeze removes `[PROVISIONAL]`; nothing in 21A is marked `[PROVISIONAL]` that wasn't before.
 
 ### 0.2 Marks
 
-The marks of `docs/contracts.md` §0.1, unchanged:
+The marks of `docs/contracts.md` §0.1, unchanged: **[PUBLIC, STABLE]** (the 2.0.0 API or a format other software reads; after 2.0.0 it changes only in a major release, a minor one adding optional fields, union members only where readers must ignore unknown ones, and exports); **[DOCUMENTED]** (operators rely on it, software shouldn't parse its wording; a minor release may change it with a CHANGELOG note); **[INTERNAL]** (may change without notice).
 
-| Mark | Meaning |
-|---|---|
-| **[PUBLIC, STABLE]** | Part of the 2.0.0 API or a format other software reads. After 2.0.0 it changes only in a major release. A minor release may add optional fields, new union members only where the contract says readers must ignore unknown ones, and new exports |
-| **[DOCUMENTED]** | Operators see and rely on it (message wording, file names, rule IDs, heuristics), but software shouldn't parse its wording. A minor release may change it, with a CHANGELOG note |
-| **[INTERNAL]** | May change without notice |
+**Open and closed unions.** A union this draft marks **open** ends in `(string & {})`, and readers ignore a value they don't know: `WouldBeStage`, the items of `cumulativeSkipped` and of `cut`, the check IDs in `enforcement.failed`. Every other union is closed: `GateMode`, `Outcome`, `ApprovalRefusal` (which 21A changes, before the freeze), the record phases.
 
-**Open and closed unions.** A union this draft marks **open** ends in `(string & {})`, and readers ignore a value they don't know: `WouldBeStage`, the items of `cumulativeSkipped` and of `cut`, the enforcement check IDs in `reason`. Every other union is closed: `GateMode`, `Outcome`, `ApprovalRefusal` (which 21A changes, before the freeze), the record phases.
+### 0.3 The mode is a configuration choice (S1)
 
-### 0.3 Configured mode and effective mode
+The board's decision (2026-12-14) replaces the combined draft's configured and effective modes:
+- **`config.enforce` given: enforce mode.** The separate-OS-user check (§1) runs at startup and must pass; otherwise startup is refused with a fixed text naming every check that failed (§1.6). MCPack never falls back to watch mode.
+- **`config.enforce` not given: watch mode.** For a gated deployment (a rulebook, a manifest or a risk engine in the configuration) the check still runs, as a report: the startup line, `metrics().copy.enforcement` and the writer record say which checks failed, so the operator sees why enforce isn't available (§1.6).
+- **One rule for every deployment.** A deployment with neither rulebook nor risk engine blocks the same in both modes (identity and roles, §2.1); it differs only in what it forwards (§2.4, §3.2). Whether it follows this rule is a board choice (§8 N11; recommendation: yes).
+- **`config.mode` is removed** (A-25). Today it accepts only `'enforce'` (`resolveGateMode`, `src/identity/config.ts:150-159`, called at `src/serve.ts:578` and `src/identity/static.ts:92`; the key, `src/types.ts:49-54`). A configuration that names it is refused [DOCUMENTED]: `MCPack: config.mode is gone in 2.0: give config.enforce to enforce; without it, MCPack runs in watch mode. See docs/enforce-mode.md.`
+- **Admission is the same in both modes** (A-7, A-13; §2.9): one configuration starts in either mode, given or without `config.enforce`.
+- **Every copy reads the same configuration,** so copies of one generation share the mode. A change of mode is an ordinary configuration change: the mode is in the configuration fingerprint, and a new generation supersedes the old one under today's rules, with the generation fence (§1.7, A-9).
+- **What carries the mode:** `CallContext.mode` and `PlanContext.mode` (today hard-coded `'enforce'` at `src/pipeline/stages.ts:761`, `src/approvals/run.ts:375`, `src/plans/plan-store.ts:766`), the writer record's `mode` (`src/journal/file-store.ts:1549`), `metrics().copy.mode`, and the fingerprint.
 
-Every section uses these two words (D-21-04, kept by the board's answers):
-- **Configured mode:** `config.mode`, `'enforce'` (the default) or `'watch'`. It governs **admission**: what startup requires (a complete rulebook, keys, a sealed manifest, a journal, no static principal over HTTP). One configuration is valid in both modes (§2.9).
-- **Effective mode:** what this copy **blocks**. `'enforce'` only when the configured mode is `'enforce'` and the separate-OS-user check passed (§1), or the check doesn't apply (a roles-only deployment, §1.1). Otherwise `'watch'`, unless `config.enforce.require` is `true`: then a failed check refuses startup instead (A-19).
-- **One effective mode per deployment and generation** (A-9; §1.7): copies of one generation never mix modes, and a hand-over to a generation of the other mode completes only after every older copy has exited.
-- **A fallback never loosens admission.** A copy whose check failed starts in watch mode with everything enforce mode would have required.
-- **What carries the effective mode:** `CallContext.mode` and `PlanContext.mode` (today hard-coded `'enforce'` at `src/pipeline/stages.ts:761`, `src/approvals/run.ts:375`, `src/plans/plan-store.ts:766`), D9's buffer (`watch`, `src/serve.ts:615`, today a test seam), the writer record's `mode`, the mode record (§1.7), `metrics().copy.mode`.
-- **What carries the configured mode:** the configuration fingerprint (§1.7), `metrics().copy.enforcement.requested`, the writer record's `enforcement.requested`.
-- `resolveGateMode` (`src/identity/config.ts:150-159`) accepts `'watch'`; its refusal text goes.
+**S2, D9 refuses in watch too:** evidence before acting holds in both modes (§2.7).
 
-### 0.4 Amendments in 21A, mapped from the combined draft
+### 0.4 Amendments in 21A
 
-v1 §0.4 says Phase 21 may change the six parts "and nothing else". These need more, and each is named for the board's explicit OK. The combined draft's numbers are kept, so the board can compare; new ones start at A-21.
+v1 §0.4 says Phase 21 may change the six parts "and nothing else". These need more, and each is named for the board's explicit OK. The combined draft's numbers are kept; new ones start at A-21. S1 and S2 are the board's own decisions; A-25 is what S1 takes out of signed text.
 
-| # | Amendment | In the combined draft | In 21A | Section |
-|---|---|---|---|---|
-| A-1 | **Caller and result `_meta`.** The gate forwards some caller keys, relays progress with its own token, filters result `_meta`, and records what it did in a new optional caller-record field `meta`; a tool rule gains `meta`, the per-tool allow-list; build-mode handlers gain `ctx.meta` and `ctx.reportProgress`. Reverses RA-11 | A-1 | Kept. Its "flow matching reads forwarded values" sentence moves to 21B as a hook point | §3 |
-| A-5 | **Metrics:** `wouldDeny` and `wouldHold` in `decisions` and in `plans` | A-5 | Kept; the `responses` section moves to 21B | §2.8 |
-| A-7 | **ADR-001 amendments** (Appendix C): watch mode needs the journal (ADR-001 line 100 allowed the in-memory store for it); a `sudo` run-as list of `ALL` or root, or a `doas` rule `as root`, is an administrator's right covered by the declaration (FU-15); the writer record names the reason (the board's OK in Q14) | A-7 | Kept | §1.4, §2.9 |
-| A-8 | **The writer record gains `enforcement`.** Inside §0.4 item 3, listed because the writer record is a signed, closed format (`WRITER_KEYS`, `src/journal/format.ts:338-352`, `:578`) | A-8 | Kept | §1.6 |
-| A-9 | **One effective mode per deployment and generation.** A copy whose effective mode differs from its generation's refuses to start, in both directions; a solo copy still falls back | A-9 | **Changed:** the mode is reserved under the startup lock before the upstream starts, and pinned with the first writer record after the upstream and tool pins are validated; a hand-over to a generation of the other mode is announced, persisted, and completed only under exclusive presence; the "one quiet second" fence is withdrawn (G-R3-B1, G-R3-M3, C-R3-1) | §1.5, §1.7 |
-| A-10 | **A root-controlled launch chain** and a strict reading of `sudo` and `doas` grants | A-10 | **Changed:** the reference launcher reads a gate-readable private credential after replacing its environment, and no secret is in any process's arguments; what macOS (Homebrew's Node) and symbolic-linked package installs need; trusted code on WSL must be on Linux storage (G-R3-B2, C-R3-4) | §1.3, §1.4 |
-| A-13 | **Admission beyond watch:** the static principal over HTTP is refused in every mode, gated or not; the sealing check applies in both modes | A-13 | Kept, without `config.flowDetector` (21B) | §2.9 |
-| A-14 | **Watch copies and approvals:** `ApprovalRefusal` gains `'watch_mode'`; `listener.whenActive()` rejects at once in a watch copy; an enforce copy refuses the approver socket's temporary-directory fallback | A-14 | Kept | §2.6, §1.9 |
-| A-15 | **Result `_meta` loses MCP-reserved keys too**, beyond Q7's "MCPack keys and host-action keys" | A-15 | Kept | §3.7 |
-| A-16 | **Journal format additions** | A-16 | **Reduced** to the mode record `mcpack/mode` and watch's own admission keys. The paged carry index, the `session/`, `pending/` and `flow/` keys, `mcpack/watch-loss` and the marker files move to 21B | §1.7, §2.3 |
-| A-17 | **Public types** | A-17 | **Split:** `EnforceConfig`, `WouldBeStage`, `MetaEvidence`, `MetaKeyRule` and the new required `MCPackMetrics` members are here; `UnknownPhaseRecord`, `EvidenceWireRecord`, `isKnownEvidenceRecord`, sink input typing, `RiskEngine.flowFingerprints` and the rule that new metrics members are optional from 2.0.0 move to 21B with the freeze | §1.2, §2.2, §3 |
-| A-19 | **`config.enforce.require`:** a failed check refuses startup instead of falling back. Off by default | A-19 | Kept | §1.2, §1.6 |
-| A-21 | **Two engines holding one call for different approver roles are refused** (`hold.approvers_incompatible`); the approval re-check refuses such a run (`rules.other_hold`). Replaces A-6 and A-18 for 2.0 | New (board, 2026-12-14) | New | §4 |
-| A-22 | **The configuration fingerprint leaves out the policy hash, and the generation's pin binds it.** The policy hash depends on the served tools' schemas (§1.5), which a proxy upstream gives only once started; the fingerprint must exist before the journal is opened | New (G-R3-B1) | New | §1.5, §1.7 |
-| A-23 | **Exact record fitting:** each record sized by the fields it carries, rule IDs and score names at their real escaping; a new optional caller-record field `cut`; hold admission proves the later records by their own fields | New (G-R3-M2, C-R3-2); combined §10.2 rewritten | New | §5.3 |
-| A-24 | **A watch episode of unrecorded dispatches opens with a `gap` record** written before its first unrecorded dispatch, then `gap` records with counts, each under a stable ID | New (C-R3-8); replaces the combined draft's session repairs and marker files | New | §2.7 |
+| # | Amendment | Changed since `cd8b3ec` | Section |
+|---|---|---|---|
+| A-1 | **Caller and result `_meta`:** some caller keys forwarded, progress relayed with MCPack's own token, result `_meta` filtered on every path, a new optional caller-record field `meta`, a per-tool allow-list `meta`, `ctx.meta` and `ctx.reportProgress` in build mode. Reverses RA-11 | Counts over the keys the SDK hands the gate; values MCPack can't canonicalise dropped; filtering in `toBackend` | §3 |
+| A-5 | **Metrics:** `wouldDeny` and `wouldHold` in `decisions` and `plans` | — | §2.8 |
+| A-7 | **ADR-001 amendments** (Appendix C): watch mode needs the journal (ADR-001 line 100 allowed the in-memory store for it); a `sudo` run-as list of `ALL` or root, or a `doas` rule `as root`, is an administrator's right the declaration covers (FU-15); the writer record carries the check's report (the board's OK in Q14) | — | §1.4, §1.6, §2.9 |
+| A-8 | **The writer record gains `enforcement` `{ checked, failed }`.** Inside §0.4 item 3; listed because the record is signed and closed (`WRITER_KEYS`, `src/journal/format.ts:338-352`) | The failed check IDs, not a requested mode and a reason | §1.6 |
+| A-9 | **The mode is the configuration's:** in the fingerprint, so copies of one generation share it; the generation fence | No pin, reservation, lease, hand-over or mode record (S1) | §1.7 |
+| A-10 | **A root-controlled launch chain;** a strict reading of `sudo` and `doas` grants | The launcher holds no secret; the gate reads a proxy upstream's credentials with the key file's checks (`secretFiles`); the upstream's executable and code trusted (`upstreamCode`); `wrapper` required; code-loading Node flags refused | §1.2–§1.4 |
+| A-13 | **Admission beyond watch:** the static principal over HTTP refused in every mode; the sealing check in both modes | — | §2.9 |
+| A-14 | **Watch copies and approvals:** `ApprovalRefusal` gains `'watch_mode'`; `whenActive()` rejects at once in watch; an enforce copy refuses the approver socket's temporary-directory fallback | The approver API's ordinary refusal body | §1.9, §2.6 |
+| A-15 | **Result `_meta` loses MCP-reserved keys too,** beyond Q7's list | — | §3.7 |
+| A-16 | **Journal format:** watch's plan-admission keys under `admission/watch/` | Reduced: no mode record, no simulated keys | §2.3 |
+| A-17 | **Public types:** `EnforceConfig`, `WouldBeStage`, `MetaEvidence`, `MetaKeyRule`, `upstreams[].secretFiles`, the new required `MCPackMetrics` members; `config.mode` and `metrics().evidence.unrecorded` removed. The freeze's types are 21B's | Updated | §1.2, §1.3, §2.2, §2.7, §3 |
+| A-21 | **Two sources holding for different approver roles are refused** (`hold.approvers_incompatible`, `plan.approvers_incompatible`); FU-13 compares every holder's rules; a rule's alternates approve only under its own role. Replaces A-6 and A-18 for 2.0 | Plans, the union and the alternates added | §4 |
+| A-23 | **Exact record fitting:** each record sized by its own fields at their real escaping; the new field `cut`; hold admission proves the later records by their fields | Fitting stops at the first fit; plan refusals fitted; engine names and execution IDs bounded; `worstHold` with the stored fields | §5.3 |
+| A-25 | **`config.mode` is removed;** `config.enforce` declares enforce (S1) | New | §0.3 |
 
-**Moved out of 21A:** A-2, A-3, A-4, A-11, A-12, A-20 to 21B; A-6 and A-18 to 2.1 (A-21 is 2.0's behaviour instead).
+**Withdrawn:** A-19 (`config.enforce.require`: under S1, refusing on a failed check is the only behaviour); A-22 (the fingerprint keeps the policy hash: nothing needs the journal before the upstream, §1.5); A-24 (watch's unrecorded dispatches and their `gap` records: S2). **Moved out of 21A:** A-2, A-3, A-4, A-11, A-12, A-20 to 21B; A-6 and A-18 to 2.1 (A-21 is 2.0's behaviour instead).
 
 ### 0.5 Hook points for 21B
 
 21A leaves these places for 21B to fill, and builds nothing of 21B's in them:
 1. **The response hook** runs on a call a watch copy forwarded once that call reached stage 7 (§2.1). In 21A no hook runs; a configured engine's `evaluateResponse` is never called, as today.
-2. **The result's `_meta`** is filtered at settlement, before anything else reads the result (§3.7). 21B's projection and fingerprints read the filtered result.
+2. **The result's `_meta`** is filtered in `toBackend`, before anything else reads the result (§3.7). 21B's projection and fingerprints read the filtered result.
 3. **Forwarded caller `_meta` values** (§3.2) are the outgoing values 21B's flow extraction reads. In 21A no `_meta` key changes a decision.
-4. **Sessions:** the pipeline reads no session in 21A. 21B adds the session read at stage 7 and the pending marker at dispatch; in watch mode, the unrecorded dispatch of §2.7 is where 21B's session repair goes, before the dispatch.
+4. **Sessions:** the pipeline reads no session in 21A. 21B adds the session read at stage 7 and the pending marker at dispatch.
 5. **The `completed` record** gains the response hook's scores and rules in 21B; §5.3's fitting order reserves their step.
 6. **Rule-ID prefixes:** `response` and `watch` are already reserved (`src/contracts.ts:105`); 21B adds `flow` and `session`.
 7. **Unknown phases and the validated reader path** (combined §11.3; C-R3-12) are the freeze's, so 21B's. 21A adds no phase and no reader type.
@@ -104,296 +98,241 @@ v1 §0.4 says Phase 21 may change the six parts "and nothing else". These need m
 
 ### 1.1 When it runs, and what it decides
 
-- **It runs** at startup in every mode of serving (build, wrap, proxy) when the configured mode is `'enforce'` and the deployment is gated: it has a rulebook (inline, or the sealed manifest's) or a risk engine. Gating is known from the pre-flight (§1.5 step 2), before any upstream starts. Today `gated` is computed in `assemble` (`src/serve.ts:588`), after the upstream started.
-- **It doesn't run** when the configured mode is `'watch'` (the effective mode is `'watch'`), or for a roles-only deployment, which blocks the same in both modes (identity and roles; §2.1). Both report `checked: false`.
-- **It decides the effective mode:** `'enforce'` when no check below is `fail`; otherwise `'watch'`, naming the first failed check in the order of §1.4's table (ADR-001 §4.8 step 3), **unless `config.enforce.require` is `true`,** when a failed check refuses startup instead (A-19; off by default, so Q1's fallback stands).
-- **What refuses startup,** in either mode: what refuses it today (a journal directory, key file or manifest this user can't use: `src/journal/dir.ts:107-119`, `src/keys/file-provider.ts:56-74`, `src/manifest/manifest.ts:443-462`; the tamper alarm, ADR-001 §4.8 step 4: a declared checkpoint store that can't be reached or doesn't verify refuses startup in watch mode as in enforce mode; T-J2, T-J4 (v)–(vii)); and, new: a malformed `config.enforce` (§1.2), a failed check under `require: true`, and the mode record (§1.7).
-- **Statuses.** Each check ends `pass`, `fail`, `declared` or `unreadable`:
-  - `pass`: the check saw what it needs to see, and it was right;
-  - `fail`: it saw something wrong, or something it can't judge (a readable `sudoers` line it doesn't understand);
-  - `declared`: it saw something only the operator's declaration can answer (an administrator's grant, WSL's Windows side);
-  - `unreadable`: it couldn't see (a `sudoers` file or a process table it can't read).
+- **It runs** at startup in every mode of serving, right after the configuration snapshot and before anything starts or any credential is read (§1.5), when `config.enforce` is given or the configuration names a rulebook, a manifest or a risk engine. It reads only the configuration's own fields and the filesystem, so it needs no tool definitions (today `gated` is computed in `assemble`, `src/serve.ts:588`, after a proxy upstream started). Otherwise it doesn't run: `checked: false`.
+- **In enforce mode** startup goes on only when no check is `fail`; otherwise it is refused, naming every failed check (§1.6). **In watch mode** its results are the report and nothing else.
+- **Also refused at startup, in both modes:** what is refused today (a journal directory, key file or manifest this user can't use: `src/journal/dir.ts:107-119`, `src/keys/file-provider.ts:55-77`, `src/manifest/manifest.ts:443-462`; the tamper alarm, ADR-001 §4.8 step 4; T-J2, T-J4 (v)–(vii)); and, new, `config.mode` (§0.3), a malformed `config.enforce` (§1.2), and a proxy upstream's secret file that fails its checks (§1.3).
+- **Statuses:** `pass` (it saw what it needs, and it was right); `fail` (something wrong; something it can't judge, such as a readable `sudoers` line it doesn't understand; or, for all but two checks, something it couldn't see); `declared` (only the operator's declaration answers it: an administrator's grant, WSL's Windows side); `unreadable` (it couldn't see), **only** for `sudo` (the gate's user usually can't read `/etc/sudoers`, mode 0440 root) and `ancestor_user` (`/proc` mounted `hidepid`), each covered by a named statement (`agentCannotBecomeGateUser`, `noAgentRunsAsGateUser`). Every other check fails closed (G21A-4, C21A-6). `declared` and `unreadable` are never shown as `pass`, and don't refuse on their own: `declaration`, which must pass, covers them.
 
-  `declared` and `unreadable` are never shown as `pass`, in the log line, the CLI or the docs. They don't lower the mode on their own: the `declaration` check, which must pass for enforce, is what covers them.
-
-### 1.2 `config.enforce` **[PUBLIC, STABLE]** (A-10, A-19)
+### 1.2 `config.enforce` **[PUBLIC, STABLE]** (A-10)
 
 A new key of the shared configuration (`MCPackConfig`, `MCPackServerConfig`, `MCPackProxyConfig`; `src/types.ts`; exported from `@llvs/mcpack`). Unknown keys inside it are refused at startup, as everywhere (v1 §12).
 
 ```ts
 /**
- * The separate-OS-user check's configuration (docs/contracts.md §13.4; ADR-001 §4.8). Checked whenever it is given;
- * used when config.mode is 'enforce' (the default) and the deployment has a rulebook or a risk engine. Without it,
- * such a deployment starts in watch mode, its `launcher` and `declaration` checks failing.
+ * Enforce mode and the separate-OS-user check's configuration (docs/contracts.md §13.4; ADR-001 §4.8). Given: MCPack
+ * enforces, and refuses to start when a check fails; it never falls back to watch mode. Not given: watch mode.
  *
  * @since v2.0 (Phase 21)
  */
 export interface EnforceConfig {
-  /**
-   * true: a failed check refuses startup instead of falling back to watch mode. Default false (ADR-001's fallback).
-   * Recommended for every deployment whose upstream acts on real systems with real credentials.
-   */
-  readonly require?: boolean;
-  /**
-   * How the gate is started. The guarantee is the root-controlled launch chain's: root-owned files that fix the
-   * working directory, the environment and the command line before Node runs anything. The gate compares what it
-   * sees with these fields to confirm it; that comparison can't replace the chain, because a preload
-   * (`--require`, `--import`, NODE_OPTIONS) would run before it.
-   */
+  /** How the gate is started: a root-controlled chain fixes the working directory, environment and command line before Node runs; the gate compares what it sees with these fields. */
   readonly launcher: {
-    /** The launcher's absolute path: a root-owned executable that a sudo or doas grant names (§1.4). Required unless a system service manager starts the gate directly. */
-    readonly wrapper?: string;
-    /** The system service manager's unit file or property list that starts the gate or the launcher, when one does: absolute, root-owned. */
+    /** The launcher: absolute, root-owned; replaces the environment and execs Node (§1.3). A sudo or doas grant names it; a service file starts it. */
+    readonly wrapper: string;
+    /** The root-owned unit file or property list that starts the launcher, when a system service manager does. */
     readonly serviceFile?: string;
-    /** The working directory the launch chain sets: absolute. */
+    /** The working directory the launcher sets. */
     readonly cwd: string;
-    /**
-     * `[process.execPath, ...process.execArgv, ...process.argv.slice(1)]`, element by element: Node's absolute path
-     * as `process.execPath` reports it (resolved), then its flags, then the script's absolute path, then its arguments.
-     */
+    /** `[process.execPath, ...process.execArgv, ...process.argv.slice(1)]`, element by element. */
     readonly command: readonly string[];
-    /** Every environment variable, and no other. A string must equal the value; `true` accepts any value, and only for a name in `secretNames`. */
-    readonly env: Readonly<Record<string, string | true>>;
-    /**
-     * Inert values the launch chain supplies and the configuration can't fix: a credential for the upstream, a service
-     * manager's per-start variable. Never a name that changes what Node or the gate loads (docs/contracts.md §13.4).
-     */
-    readonly secretNames?: readonly string[];
+    /** Every environment variable the launcher sets, and no other, with its exact value; `PATH` and `HOME` required. */
+    readonly env: Readonly<Record<string, string>>;
   };
-  /**
-   * More paths the gate's user must own with no group or other access (docs/enforce-mode.md): configuration files
-   * the gate reads, a credential file the launcher reads, a relay's configuration. Absolute; at most 64. The launch
-   * chain's own files are root's, in the trusted set, not here.
-   */
+  /** More paths the gate's user must own with no group or other access (configuration files, a relay's). At most 64. */
   readonly paths?: readonly string[];
-  /** The operator's declaration of what the check can't see. Each statement must be `true`; docs/enforce-mode.md says what each commits to. */
+  /** Proxy mode: the files and directories the upstream runs as code, walked as a code tree (§1.4). At most 16. */
+  readonly upstreamCode?: readonly string[];
+  /** What the check can't see, in the operator's words; every statement `true` (docs/enforce-mode.md says what each commits to). */
   readonly declaration: {
-    /** No agent with a shell, nor any code an agent controls, runs as the gate's user. */
+    /** No agent with a shell, nor code an agent controls, runs as the gate's user. */
     readonly noAgentRunsAsGateUser: true;
-    /**
-     * No account an agent runs as can become the gate's user or root: no sudo, doas or su grant beyond the launcher
-     * with no arguments, no administrator or container-runtime group. Administrators keep that right; no agent runs as
-     * an administrator.
-     */
+    /** No account an agent runs as can become the gate's user or root: no grant beyond the launcher with no arguments, no administrator or container-runtime group, and on WSL no Windows account an agent uses. */
     readonly agentCannotBecomeGateUser: true;
-    /** The gate is started only through the launch chain in `launcher`. */
+    /** The gate is started only through `launcher`. */
     readonly startedOnlyThroughLauncher: true;
-    /**
-     * No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user: a proxy
-     * upstream runs as the gate's user, and so does a build-mode handler, so one that acts on this machine's files or
-     * runs commands for an agent runs as another user, or isn't served (docs/enforce-mode.md).
-     */
+    /** No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user (a proxy upstream and a build-mode handler run as that user). */
     readonly toolsCannotActAsGateUser: true;
-    /** Approvals come from another device, or another account than any agent's. */
+    /** Approvals come from another device, or an account no agent uses. */
     readonly approvalsFromElsewhere: true;
-    /** WSL only, and required there: every Windows account that can start processes in this distribution is trusted; no agent runs on the Windows side with access to it. */
+    /** WSL only, and required there: every Windows account that can start processes in this distribution is trusted. */
     readonly windowsSideTrusted?: true;
   };
 }
 ```
 
-- **`command`:** element 0 is `process.execPath`, absolute and resolved (Node reports the executable's real path, so a `/usr/bin/node` that is a link to `/usr/bin/nodejs` is given as the target); Node's flags follow; the script, absolute; then the script's arguments. Compared element by element.
-- **Bounds:** `command` 1–64 elements of 1–4,096 bytes; `env` at most 64 names matching `[A-Za-z_][A-Za-z0-9_]{0,127}`, string values at most 4,096 bytes, 64 KiB in all; `secretNames` at most 16 names of `env`'s syntax; `paths` at most 64 absolute paths of at most 4,096 bytes; `cwd`, `wrapper` and `serviceFile` absolute, at most 4,096 bytes; no lone surrogate, no NUL. A violation is a startup error (`MCPack: config.enforce…`) in either mode.
-- **Names that change what Node or the gate loads** [DOCUMENTED; the list only grows]: any name starting `NODE_`, `LD_`, `DYLD_` or `npm_`, and `PATH`, `HOME`, `TMPDIR`, `ENV`, `BASH_ENV`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`. They are never in `secretNames`: absent, or fixed.
-- **`require: true`** (A-19): recommended for production, where a fallback would forward calls on real credentials unguarded; off by default, so a misconfigured laptop or test still starts, in watch.
-- **`toolsCannotActAsGateUser`** is new in this draft (§8 item N5). In proxy mode the upstream is the gate's child and runs as the gate's user (`createProxyBackend`, `src/proxy.ts:241-256`), with the gate's file permissions: a filesystem or shell tool served through the gate could otherwise reach the journal and the key file on an agent's request, inside the rules the rulebook allows.
-- **In the fingerprint** (§1.7): a digest of `config.enforce`, with `true` entries as `true` and string values as given. No secret is in the configuration, so none is in the fingerprint.
+- **`command`:** element 0 is `process.execPath`, absolute and resolved (a `/usr/bin/node` link to `/usr/bin/nodejs` is given as the target); then Node's flags, the script's absolute path and its arguments. **Refused at startup** [DOCUMENTED; the list only grows] (G21A-7): a Node flag that loads code, reads an environment file or opens a debugger (`-r`, `--require`, `--import`, `--loader`, `--experimental-loader`, `-e`, `--eval`, `-p`, `--print`, `-i`, `--interactive`, `--env-file`, `--env-file-if-exists`, every `--inspect*` and `--debug*`), and a script element that isn't absolute. At startup `process.argv[1]` must name a regular file (`-e`, `-p` and the REPL have none), else `launcher` fails.
+- **`env`** is compared exactly with `process.env`. Each `PATH` entry is an absolute directory in the trusted set, since a proxy upstream and its children search it.
+- **Launch-sensitive names** [DOCUMENTED; the list only grows]: any name starting `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, and `TMPDIR`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES` (G21A-7): never in `launcher.env`, kept by a grant (§1.4) or named by `secretFiles`.
+- **Bounds:** `command` 1–64 elements of 1–4,096 bytes; `env` at most 64 names of `[A-Za-z_][A-Za-z0-9_]{0,127}`, values at most 4,096 bytes, 64 KiB in all; every path absolute, at most 4,096 bytes; no lone surrogate, no NUL. A violation is a startup error (`MCPack: config.enforce…`) in both modes. No secret is in `config.enforce`, so none is in the fingerprint's digest of it (§1.7).
+- **`toolsCannotActAsGateUser`** (N5): a proxy upstream is the gate's child and runs as its user (`createProxyBackend`, `src/proxy.ts:241-256`), so a filesystem or shell tool served through the gate could otherwise reach the journal and the key file within the rulebook's rules.
 
-### 1.3 The launch chain, the credential, and the reference launchers (A-10; G-R3-B2, C-R3-4)
+### 1.3 The launch chain and its credentials (A-10; G-R3-B2, C-R3-4, C21A-5)
 
-**The launch chain is root's.** `launcher.wrapper`, `launcher.serviceFile`, Node (`process.execPath`), the script (`process.argv[1]`, resolved) and the code it loads are the **trusted set** (§1.4): owned by root, not writable by group or others, under directories the same. The gate's own files (the journal, the key file's directory, the manifest, `paths`) are the **private set**. A unit file or property list owned by the gate would let the gate's user change how it is started, and a service manager refuses non-root property lists anyway.
+**The trusted set is root's** (§1.4): `launcher.wrapper`, `launcher.serviceFile`, Node, the script and the code it loads, the `PATH` directories and, in proxy mode, the upstream's executable and `upstreamCode`. A unit file or property list the gate's user owned would let it change how it is started (a system service manager refuses non-root property lists anyway). **The launcher holds no secret:** it replaces the environment, fixes the working directory and the umask, and execs Node; no credential passes through the caller, the configuration, a process's arguments or a shell.
 
-**The credential** the upstream needs never passes through the caller, the configuration or a process's arguments. Two deliveries are supported:
-1. **A gate-readable private credential file:** owned by the gate's user, mode 0600, in a directory of the gate's user's with mode 0700, outside the code tree, listed in `config.enforce.paths` (so the private-set checks cover it). The launcher reads it **after** it has replaced the environment.
-2. **Service-manager delivery:** a system service manager that reads a root-only file as root and hands it to the service, such as systemd's `LoadCredential=` (the source root:root 0600; the service reads `$CREDENTIALS_DIRECTORY/<name>`). The same two-stage start as below reads it. Not tried here (§10).
-
-A root-owned credential file that the launcher reads under `sudo` or `doas` is **not** supported: both run the launcher as the gate's user (`-u mcpack-gate`), so the read fails with `EACCES` (the combined draft's launcher did this).
-
-**The reference launcher** for `sudo` and `doas` [the docs' text; DOCUMENTED]. `/usr/local/sbin/mcpack-gate-launcher`, root:root, mode 0755, in a root-owned directory:
+**The reference launcher** [DOCUMENTED], `/usr/local/sbin/mcpack-gate-launcher`, root:root, mode 0755, in a root-owned directory:
 
 ```sh
 #!/bin/sh
-# Run by sudo or doas as mcpack-gate, with no arguments. Root-owned; so is everything it runs.
+# Run as mcpack-gate, with no arguments, by sudo or doas, or by a system service manager. Root-owned; so is everything it runs.
 [ "$#" -eq 0 ] || exit 64
 exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/srv/mcpack-gate /bin/sh -c '
 umask 077
 cd /srv/mcpack-gate || exit 1
-UPSTREAM_TOKEN=$(/bin/cat /srv/mcpack-gate/private/upstream-token) || exit 1
-export UPSTREAM_TOKEN
 exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /usr/bin/node /opt/mcpack-gate/gate.mjs'
 ```
 
-- **A trusted environment first:** `env -i` drops whatever `sudo` or `doas` passed before any shell of the gate's reads a variable; the inner shell starts from `PATH` and `HOME` alone.
-- **The credential:** read by `cat`, whose only argument is the path; held in a shell variable; exported. It is in no process's argument list (`/proc/<pid>/cmdline` is readable by other users; a process's environment is not).
-- **The shell's own variables:** after `cd`, `dash` and `bash` export `PWD` and `OLDPWD` (the caller's directory, which varies), and `bash` adds `SHLVL`; the final `env -u` removes them. Tested on this machine (its Linux distribution under WSL2, with `dash` and `bash` as the shell, run from another directory with extra variables set): Node's environment was exactly `PATH`, `HOME` and `UPSTREAM_TOKEN`, its working directory the fixed one, and a call with an argument exited 64. Not tried under `sudo` itself, or on macOS (§10).
-- **The matching configuration:**
-
-  ```js
-  enforce: {
-    require: true,
-    launcher: {
-      wrapper: '/usr/local/sbin/mcpack-gate-launcher',
-      cwd: '/srv/mcpack-gate',
-      command: ['/usr/bin/node', '/opt/mcpack-gate/gate.mjs'],
-      env: { PATH: '/usr/bin:/bin', HOME: '/srv/mcpack-gate', UPSTREAM_TOKEN: true },
-      secretNames: ['UPSTREAM_TOKEN'],
-    },
-    paths: ['/srv/mcpack-gate/private/upstream-token', '/srv/mcpack-gate/gate.config.json'],
-    declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true,
-                   toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
-  }
-  ```
-
-- **The grant** (one line in a root-owned file under `/etc/sudoers.d`): `mcpack-agent ALL=(mcpack-gate) NOPASSWD: /usr/local/sbin/mcpack-gate-launcher ""`. The stdio client starts `sudo -n -u mcpack-gate /usr/local/sbin/mcpack-gate-launcher`. `doas`: `permit nopass mcpack-agent as mcpack-gate cmd /usr/local/sbin/mcpack-gate-launcher args`.
+- `env -i` drops whatever `sudo`, `doas` or a service manager passed, before any shell of the gate's reads a variable; the final `env -u` removes the `PWD`, `OLDPWD` and `SHLVL` that `dash` and `bash` export after `cd`. **Tested on this machine** (its Linux distribution under WSL2, with `dash` and with `bash`, run from another directory with `FOO`, `NODE_OPTIONS`, `BASH_ENV` and `IFS` set): Node's environment was exactly `HOME` and `PATH`, its working directory the fixed one, and a call with an argument exited 64. Not tried under `sudo` itself, or on macOS (§10).
+- **The grant** (one line in a root-owned file under `/etc/sudoers.d`): `mcpack-agent ALL=(mcpack-gate) NOPASSWD: /usr/local/sbin/mcpack-gate-launcher ""`; the stdio client starts `sudo -n -u mcpack-gate /usr/local/sbin/mcpack-gate-launcher`. `doas`: `permit nopass mcpack-agent as mcpack-gate cmd /usr/local/sbin/mcpack-gate-launcher args`. An HTTP gate starts the same launcher from a root-owned systemd unit or launchd property list that sets the gate's user (`docs/enforce-mode.md`).
 - **The layout:** the code (`/opt/mcpack-gate`, its `node_modules` included) is root's; the working directory and the private files (`/srv/mcpack-gate`: the journal, the manifest, the key file, `private/`) are the gate's user's, outside the code tree.
-- **A system service** (an HTTP gate) runs the same two-stage start from a root-owned unit or property list with the gate's user set in it; `docs/enforce-mode.md` gives a systemd unit (with `LoadCredential=`) and a launchd property list.
 
-**What enforce mode needs on macOS** [docs requirement; buildable]:
-- **Node root-owned.** Homebrew's Node fails `owner`: Homebrew's prefix and its files belong to the administrator who installed it, who can write them, so a process of that account could change the gate's Node. Install Node for the gate from the official release archive, unpacked by root into a root-owned directory: `sudo mkdir -p /opt/mcpack-gate/node && sudo tar -xzf node-v22.<n>-darwin-arm64.tar.gz -C /opt/mcpack-gate/node --strip-components 1 && sudo chown -R root:wheel /opt/mcpack-gate/node && sudo chmod -R go-w /opt/mcpack-gate/node`; then `command[0]` is `/opt/mcpack-gate/node/bin/node`.
-- **The code root-owned:** install it (as any user), then `sudo chown -R root:wheel /opt/mcpack-gate/app && sudo chmod -R go-w /opt/mcpack-gate/app`.
-- **The launcher's directory:** root-owned, such as `/opt/mcpack-gate/bin`. `/usr/local` is not one on a Mac where Homebrew lives under `/usr/local` (its directories there belong to the administrator).
-- **The private files** under a root-owned parent (`/Library/Application Support/MCPackGate`, or `/var/mcpack-gate`; `/var` is a root-owned link to `/private/var`, which the path check allows).
-- **Then** `mcpack enforce check --wrapper … --script … --path …`, run as the gate's user, before the first start (§1.8).
+**A proxy upstream's credentials: `upstreams[].secretFiles`** **[PUBLIC, STABLE]** (A-10; C21A-5). The gate reads them itself, with the key file's checks, and gives them to the upstream only:
 
-**Package-manager installs** [docs requirement]:
-- **npm:** `npm ci --omit=dev` into the code directory, then the ownership change above.
-- **pnpm:** its `node_modules/.pnpm` layout uses symbolic links inside the code tree, which the walk follows when they resolve inside the trusted roots (§1.4); install with `--package-import-method=copy`, so no file is a hard link into a store another user owns (changing a hard link's owner would change the store's file, and a link back to the store would fail `owner`).
-- **Yarn Plug'n'Play** is not supported in enforce mode in 2.0: there is no `node_modules` tree to walk, and its loader is a preload. Use `nodeLinker: node-modules`.
-- **A link leading outside the trusted roots** (a global store, a home directory) fails `owner`, naming the link.
+```ts
+// ProxyUpstreamConfig (src/types.ts; read by readUpstreams, src/proxy.ts:115) gains:
+  /**
+   * Variables the upstream receives whose values MCPack reads from files (docs/proxy.md): name → absolute path. Each
+   * file is read once, at startup, after the separate-OS-user check and before the upstream starts, with the key file's
+   * checks: not a symbolic link, opened with O_NOFOLLOW, its descriptor a regular file owned by this user with no group
+   * or other access; at most 4,096 bytes of UTF-8 without NUL; one trailing "\n" or "\r\n" removed, any other line break
+   * refused. The value goes into the upstream's environment only, never MCPack's own. At most 16; names as `env`'s,
+   * in neither `env` nor docs/enforce-mode.md's launch-sensitive list.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly secretFiles?: Readonly<Record<string, string>>;
+```
 
-**On WSL** the trusted set, like the private set, must be on the distribution's own Linux file system: code under `/mnt/c` (a `drvfs` or `9p` mount) reports owners and modes Linux doesn't enforce (C-R3-4).
+- **The descriptor check is the key provider's** (`checkStats` and `readKeyFile`, `src/keys/file-provider.ts:55-77`: `lstat`, then `open` with `O_RDONLY | O_NOFOLLOW`, then the same checks on the open descriptor's `fstat` before reading), in both modes. In enforce mode each file and its directories are also in the private set, so their parents are checked first (§1.4).
+- **A failure refuses startup** [DOCUMENTED]: `MCPack: upstream "<id>": secret file for <NAME> (<path>) <reason>; see docs/proxy.md.`, with `<reason>` the key file's (a symbolic link; not a regular file; mode `<octal>`; not owned by the user running MCPack), or `is over 4,096 bytes` or `holds a NUL or a line break`.
+- **Today** an upstream's variables are copied by name from MCPack's own environment (`upstreamEnv`, used at `src/proxy.ts:253`; names checked at `:157-163`). Under the reference launcher that environment is `PATH` and `HOME`, so a credential reaches a proxy upstream only through `secretFiles`. The route's digest in the fingerprint (`routeRef`, `src/manifest/fingerprint.ts:220`) gains each secret file's name and path, never its value.
+- **Build and wrap mode** run the operator's own code in the gate's process, which reads its own credentials; `docs/enforce-mode.md` says to read them as `secretFiles` does, from a file listed in `config.enforce.paths`.
+- **Not in the 2.0 contract:** service-manager delivery (systemd's `LoadCredential=`), whose files are unverified against the key file's checks (§10); and a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
+
+**The matching configuration** (a proxy gate):
+
+```js
+enforce: {
+  launcher: {
+    wrapper: '/usr/local/sbin/mcpack-gate-launcher',
+    cwd: '/srv/mcpack-gate',
+    command: ['/usr/bin/node', '/opt/mcpack-gate/gate.mjs'],
+    env: { PATH: '/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
+  },
+  paths: ['/srv/mcpack-gate/gate.config.json'],
+  upstreamCode: ['/opt/mcpack-upstream'],
+  declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true,
+                 toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
+},
+upstreams: [{ id: 'files', transport: 'stdio', command: '/usr/bin/node', args: ['/opt/mcpack-upstream/server.js'],
+              secretFiles: { UPSTREAM_TOKEN: '/srv/mcpack-gate/private/upstream-token' } }],
+```
+
+**A proxy upstream's launch chain** (C21A-5), in enforce mode, before it starts: its `command` an absolute path (no `PATH` search) in the trusted set; its `cwd`, when given, absolute, in the trusted or the private set; every argument that is an absolute path naming an existing file or directory within the trusted set, `upstreamCode` or the private set, else `owner` fails naming it (so `node /home/agent/server.js` is refused); `upstreamCode` walked as a code tree (§1.4). The tool pins check what the upstream says, not what runs.
+
+**Installs** [docs requirements; buildable]:
+- **macOS:** Homebrew's Node fails `owner` (Homebrew's prefix belongs to the administrator who installed it, who can write it): install Node for the gate from the official release archive, unpacked by root into a root-owned directory (`sudo tar -xzf node-v22.<n>-darwin-arm64.tar.gz -C /opt/mcpack-gate/node --strip-components 1`, then `chown -R root:wheel` and `chmod -R go-w`), so `command[0]` is `/opt/mcpack-gate/node/bin/node`; the code likewise; the launcher in a root-owned directory such as `/opt/mcpack-gate/bin` (not `/usr/local` where Homebrew lives there); the private files under a root-owned parent (`/var/mcpack-gate`: `/var` is a root-owned link to `/private/var`, which the path check allows); then `mcpack enforce check` as the gate's user (§1.8).
+- **npm:** `npm ci --omit=dev`, then the ownership change. **pnpm:** install with `--package-import-method=copy`, so no file is a hard link into a store another user owns; its `node_modules/.pnpm` links resolve inside the tree. **Yarn Plug'n'Play:** not supported in enforce mode in 2.0 (no `node_modules` tree to walk, and its loader is a preload); use `nodeLinker: node-modules`. A link leading out of the trusted roots fails `owner`, naming it.
+- **WSL:** both sets on the distribution's own Linux file system: code under `/mnt/c` (a `drvfs` or `9p` mount) reports owners and modes Linux doesn't enforce (C-R3-4).
 
 ### 1.4 The checks
 
-The order is the order of evaluation and of `reason`. **Fixed IDs [PUBLIC, STABLE]**, an open set: a later release may add one, and readers ignore IDs they don't know.
+The order is the order of evaluation and of `enforcement.failed`. **Fixed IDs [PUBLIC, STABLE]**, an open set (readers ignore IDs they don't know). Commands run by absolute path with argument arrays, never a shell.
 
-| ID | What it checks | `pass` | `fail` | `declared` | `unreadable` |
-|---|---|---|---|---|---|
-| `root` | The process's real, effective, saved and file-system user IDs: `process.getuid()`, `process.geteuid()`, and the four fields of `/proc/self/status` `Uid:` on Linux; on macOS the saved ID from `/bin/ps -o svuid= -p <pid>` (an absolute path, an argument array, never a shell) | None is 0, and all are equal | One is 0; they differ (a set-user-ID start); one can't be read (fail closed) | — | — |
-| `privileges` | The gate's groups as the system resolves them (`process.getgroups()` named through NSS on Linux, `/usr/bin/id -Gn` on macOS, argument arrays) and, on Linux, `CapEff:` in `/proc/self/status` | No administrator group (`root`, `sudo`, `wheel`, `admin`), no group of a container runtime or virtual-machine manager (the list in `docs/enforce-mode.md`; [DOCUMENTED], it only grows), no effective capability | One of those groups; a non-zero `CapEff` | — | The groups or `/proc/self/status` can't be read |
-| `ancestor_user` | Every ancestor process, from the parent to the top of the tree (PID 1, or the PID namespace's PID 1, excluded): its real, effective and saved user IDs | No ancestor has the gate's user ID among them | An ancestor runs as the gate's user: a stdio client of the gate's user (T-J4 (i)), a launcher that doesn't `exec`, a shell or user-level service manager of the gate's user; a process that vanished mid-walk three walks running | — | Ancestors' IDs can't be read (`hidepid`) |
-| `owner` | The private and trusted sets: owners of each path, of each component of the path as given and as resolved; on WSL, the file system each path of either set lives on | Private paths are the gate's user's, under components that are root's or the gate's user's; trusted paths, and every component above them, are root's; no private path inside the code tree; on WSL, every path of both sets on the distribution's own (Linux) file system | Another owner; a private leaf that is a symbolic link; a link in the code tree leading outside the trusted roots; a missing path (except the journal directory before its creation, whose parent is checked); on WSL, a path of either set on Windows storage (a `9p` or `drvfs` mount in `/proc/self/mountinfo`) | — | `lstat` failed with `EACCES` |
-| `mode` | The same sets' permissions, and on macOS their ACLs (`/bin/ls -lde`), the key file's included | Private paths have no group or other bit (`mode & 0o077 === 0`; on Linux this also masks every named ACL entry); trusted paths and every directory component aren't writable by group or others (`mode & 0o022 === 0`); no macOS ACL **allow** entry grants another user or group anything on a private path, or a write on a trusted one (**deny** entries, such as the system's own `group:everyone deny delete`, are ignored) | A group or other bit on a private path; a component or trusted path writable by group or others (a sticky directory such as `/tmp` included); such an ACL allow entry | — | as `owner`; ACLs that can't be listed |
-| `launcher` | `config.enforce.launcher` against the process (§1.2): `process.cwd()`, the command line, the environment | Equal | Any difference; a `true` value for a name not in `secretNames`; `config.enforce` missing | — | — |
-| `sudo` | `/etc/sudoers`, the files its `@include`, `#include`, `@includedir` and `#includedir` lines name, `/etc/doas.conf`: effective grants, after aliases, group membership (NSS) and the `Defaults` that apply (global, user-, run-as-, host- and command-scoped) | Every file readable and judged, and no grant lets another user run anything as the gate's user except `launcher.wrapper` with no arguments and no caller environment that changes what Node or the gate loads | A grant to run as the gate's user, its user ID, or a group it belongs to (`(:group)`), for anything else; a launcher grant that allows arguments (no `""`; `doas` without bare `args`), passes the caller's environment (`SETENV`, `doas` `keepenv` or `setenv`), or to which a `Defaults` applies `!env_reset`, `setenv`, or `env_keep` of a loader name (§1.2's list); a `doas` rule with no target; a readable line the reader can't judge | A grant whose run-as list is `ALL` or root, explicit or by default (`agent ALL=ALL`), or a `doas` rule `as root`: an administrator's right (FU-15) | A file that can't be read |
-| `wsl` | `/proc/sys/kernel/osrelease` contains `WSL` (any case; this machine: `6.6.87.2-…-WSL2`), or `/proc/sys/fs/binfmt_misc/` has an entry starting `WSLInterop` | Not WSL | WSL, and `declaration.windowsSideTrusted` not `true` | WSL with `windowsSideTrusted: true`: a Windows-side process may start a process in the distribution as a chosen user, so the trusted Windows accounts are the operator's word (§1.11 item 3) | `/proc` can't be read |
-| `developer_approver` | `config.developerApprover` | Not configured | Configured: a same-user convenience (TM-64; Q3: "the developer approver means watch mode") | — | — |
-| `declaration` | `config.enforce.declaration` | Present, every required statement `true` | Missing, or a statement not `true` | — | — |
+| ID | What it reads | `pass` | `fail` | `declared` / `unreadable` |
+|---|---|---|---|---|
+| `root` | Real, effective, saved and file-system user IDs: `getuid`, `geteuid`, `/proc/self/status` `Uid:`; on macOS `/bin/ps -o svuid= -p <pid>` | None is 0, all equal | One is 0; they differ (a set-user-ID start); one unreadable | — |
+| `privileges` | Group names (`/usr/bin/id -Gn`: NSS, or directory services on macOS); group IDs (`getgid`, `getegid`, `getgroups`, which may omit the primary group); on Linux `CapEff:`, `CapPrm:`, `CapAmb:` | No administrator group (`root`, `sudo`, `wheel`, `admin`, or ID 0), no container-runtime or virtual-machine-manager group (`docs/enforce-mode.md`'s list, [DOCUMENTED], it only grows), all three capability sets zero | Such a group; a non-zero set (a permitted set can restore effective privileges); any of them unreadable | — |
+| `ancestor_user` | Each ancestor's real, effective and saved user IDs, from the parent to the top (PID 1 or the namespace's excluded): `/proc/<pid>/status`; on macOS `/bin/ps -o ppid=,uid=,ruid=,svuid= -p <pid>` | No ancestor has the gate's user ID | One does: a stdio client of the gate's user (T-J4 (i)), a launcher that doesn't `exec`, the gate user's shell or user-level service manager; a process vanishing mid-walk three walks running | `unreadable`: IDs hidden (`hidepid`, under which the gate user's own processes stay visible); covered by `noAgentRunsAsGateUser` |
+| `owner` | Owners of the private and trusted sets' paths and of every component, as given and through every link hop; on WSL each path's file system (`/proc/self/mountinfo`) | Private paths the gate user's, under components root's or the gate user's; trusted paths and every component above them root's; no private path in a code tree; on WSL both sets on Linux storage | Another owner; a private leaf that is a link; a code-tree link leading out of the trusted roots; a missing path (but the journal directory before creation, whose parent is checked); a proxy upstream's path argument outside the sets; Windows storage (`9p`, `drvfs`) on WSL; a path, a code-tree listing or `mountinfo` unreadable | — |
+| `mode` | The same sets' permissions; macOS ACLs (`/bin/ls -lde`), components included | Private paths `mode & 0o077 === 0` (on Linux this also masks named ACL entries); trusted paths and every component `mode & 0o022 === 0`; no macOS ACL **allow** entry giving another user or group anything on a private path, or a write-class right (`write`, `append`, `writeattr`, `writeextattr`, `writesecurity`, `chown`, `delete`, `add_file`, `add_subdirectory`, `delete_child`) on a trusted path or any component (deny entries, such as the system's `group:everyone deny delete`, ignored) | Any of those; a world-writable component, sticky (`/tmp`) included; ACLs that can't be listed; a path that can't be examined | — |
+| `launcher` | `process.cwd()`, the command line, `process.env`, `process.argv[1]`, against §1.2 | Equal; `argv[1]` an absolute path of a regular file | Any difference; `config.enforce` not given (the watch report says so) | — |
+| `sudo` | `/etc/sudoers` and the files its `@include`, `#include`, `@includedir`, `#includedir` lines name, `/etc/doas.conf`, `/etc/nsswitch.conf`: effective grants after aliases, NSS groups, every applicable `Defaults` (global, user-, run-as-, host-, command-scoped) and `runas_default` | Every file judged; no grant lets another user run anything as the gate's user but `launcher.wrapper` with no arguments and no caller environment holding a launch-sensitive name | A grant to the gate's user, its ID or a group of its (`(:group)`) for anything else; a launcher grant allowing arguments (no `""`; `doas` without bare `args`) or the caller's environment (`SETENV`, `keepenv`, `setenv`, or a `Defaults` `!env_reset`, `setenv`, or `env_keep` naming or globbing a launch-sensitive name, `NODE_*` or `*`); an omitted run-as list where `runas_default` names a user other than root; a `doas` rule with no target; a readable line it can't judge | `declared`: a run-as list `ALL` or root, explicit or by default, or `doas` `as root`: an administrator's right (FU-15). `unreadable`: a file it can't read (the gate usually can't read `/etc/sudoers`, mode 0440 root), or a `sudoers:` source other than `files`; covered by `agentCannotBecomeGateUser` |
+| `wsl` | `osrelease` or `/proc/version` containing `WSL` or `microsoft` (any case; here `6.6.87.2-…-WSL2`), a `/proc/sys/fs/binfmt_misc/` entry starting `WSLInterop` (here `WSLInterop-late`), or `/run/WSL` | Not WSL | WSL without `windowsSideTrusted`; `/proc` unreadable | `declared`: WSL with `windowsSideTrusted` (a Windows process may start one here as any user; §1.11 item 3) |
+| `developer_approver` | `config.developerApprover` | Not set | Set: a same-user convenience (TM-64; Q3: "the developer approver means watch mode") | — |
+| `declaration` | `config.enforce.declaration` | Every required statement `true` | Not given, or a statement not `true` | — |
 
-**The private set** (owned by the gate's user, no group or other access; ADR-001 §4.8 (a); T-J5):
-- the journal directory (`journal.dir`, mode 0700) and **every existing entry** of it and of its `duties/` and `approver/` subdirectories (the journal file, lock and heartbeat files, the approver socket): not symbolic links, the gate's user's, files with no group or other bit, directories 0700;
-- the key file's **directories**, when the key provider is `fileKeyProvider`: the provider keeps its path internal, so core records it in an internal `WeakMap` when the provider is made. The key file itself stays the provider's to check: a bad owner or mode refuses startup as today (`src/keys/file-provider.ts:56-74`); its macOS ACLs are checked by `mode` beside that;
-- the manifest file (`config.manifest.file`);
-- every path in `config.enforce.paths`, the launcher's credential file among them.
+macOS has no capability sets and is `pass` for `wsl`; native Windows is refused already (`src/journal/dir.ts:73-77`, `src/serve.ts:592-594`). A kernel that hides WSL's marks isn't detected; `agentCannotBecomeGateUser` names the Windows host, so the declaration covers it (C21A-6). A gate reparented to PID 1 (or a subreaper) shows no starter, and one in a PID namespace sees only that namespace; the declaration covers both. The board's WSL and macOS runs stay the acceptance on those platforms (§1.11).
 
-**The trusted set** (owned by root, not writable by group or others, under directories the same): `process.execPath`; `launcher.wrapper`; `launcher.serviceFile`; the script (`process.argv[1]`, resolved); and **the code tree it loads:** the script's directory and the `node_modules` directories Node resolves the gate's imports from (MCPack's package among them, found from `import.meta.url`), walked in full: every file and directory root's and not writable by group or others; a symbolic link followed only when it resolves inside these trusted roots; at most 100,000 entries (more fails the check). The walk confirms at startup what the launch chain relied on.
+**The private set** (the gate user's, no group or other access; ADR-001 §4.8 (a); T-J5): the journal directory (0700) and every existing entry, recursively, of it and of each of its subdirectories (`JOURNAL_SUBDIRS`: `quarantine`, `locks`, `duties`, `evidence`, `approver`; `src/journal/dir.ts:31`): no links, files without group or other bits, directories 0700 (G21A-7); `fileKeyProvider`'s key-file directories (core records the provider's internal path in a `WeakMap` when it is made; the key file itself stays the provider's to check, as today, `src/keys/file-provider.ts:55-77`, with its macOS ACLs checked by `mode`); the manifest; each proxy upstream's `secretFiles` and their directories; `config.enforce.paths`.
 
-**How each path is checked:**
-- Each component of the path **as given** is `lstat`ed; a component that is a symbolic link must itself be root's (or, among the private set's parents, the gate's user's), in a checked directory. Then each component of the path **as resolved** (`realpath`) is checked. Links among the parents (macOS `/var`, `/tmp`) are allowed this way.
-- A private leaf is `lstat`ed: not a symbolic link.
-- **Where MCPack reads the file** (the manifest; the key file through its provider), it opens it with `O_NOFOLLOW` and checks the descriptor with `fstat` (owner, mode) before reading, as `fileKeyProvider` already does (`src/keys/file-provider.ts:69-74`). The manifest reader today checks only "is a regular file" (`src/manifest/manifest.ts:452`). For the manifest, `O_NOFOLLOW` and the descriptor check apply only while the configured mode is `'enforce'`: a symbolic-linked manifest (`ELOOP`) is then read without them, and the copy runs in watch, `reason: 'owner'` (or refuses under `require`); a configured-watch deployment reads it as today.
+**The trusted set** (root's, not writable by group or others, under directories the same): `process.execPath`; `launcher.wrapper` and `serviceFile`; each `PATH` directory; each proxy upstream's `command`; and the **code trees**, walked in full: the script's directory; every existing `node_modules` in the script's directory and each of its ancestors up to `/`, and likewise from MCPack's package directory (found from `import.meta.url`); CommonJS's global folders (`$HOME/.node_modules`, `$HOME/.node_libraries`, `<prefix>/lib/node`) when present; each `upstreamCode` root. A link is followed only into the trusted roots; a directory that can't be listed fails; at most 100,000 entries in all.
 
-**The `sudo` and `doas` reader** [code INTERNAL, behaviour as stated]. It judges effective grants: user, run-as, host and command aliases defined in the files read are resolved; group lists (`%group`, `(:group)`) are matched through NSS; included files are followed; every `Defaults` that applies to a grant is evaluated for it. Test vectors (gate user `mcpack-gate`, uid 997, in group `mcpack-gate`; `launcher.wrapper` `/usr/local/sbin/mcpack-gate-launcher`):
+**Each path:** every component as given is `lstat`ed; a link component must be root's (or, among private parents, the gate user's) and is followed one hop at a time (`readlink`, at most 40 hops), each hop's target checked the same way, so an intermediate link's target is checked too (C21A-6); macOS's `/var` and `/tmp` pass this way. A private leaf isn't a link. **A file MCPack reads** is opened `O_NOFOLLOW` and its descriptor checked by `fstat` before reading, as `fileKeyProvider` does (`src/keys/file-provider.ts:69-77`): the key file and secret files in both modes, the manifest in enforce mode (today it checks only "a regular file", `src/manifest/manifest.ts:452`); a failure refuses startup naming `owner` or `mode`.
+
+**The `sudo` and `doas` reader** [code INTERNAL, behaviour as stated] resolves user, run-as, host and command aliases from the files read, matches `%group` and `(:group)` through NSS, follows includes and evaluates every applicable `Defaults`. **Order isn't modelled** (C21A-7): both tools let the last match decide, and a negation (`!cmd`) or a later `doas` `deny` can narrow a grant; the reader judges each grant as if nothing later removed it, so a superseded grant still fails: write a policy that needs no later exception. Vectors (gate user `mcpack-gate`, uid 997, group `mcpack-gate`; `<L>` is `launcher.wrapper`, `/usr/local/sbin/mcpack-gate-launcher`; rows 14–19 and 24 are `doas.conf`, the rest `sudoers`):
 
 | # | Line | Result |
 |---|---|---|
 | 1 | `%sudo ALL=(ALL:ALL) ALL` | `declared` (administrators) |
 | 2 | `alice ALL=(ALL) NOPASSWD: ALL` | `declared` |
-| 3 | `agent ALL=(mcpack-gate) NOPASSWD: /usr/local/sbin/mcpack-gate-launcher ""` | `pass`: the launcher, with an explicit empty argument string |
-| 4 | `agent ALL=(mcpack-gate) NOPASSWD: /usr/local/sbin/mcpack-gate-launcher` | `fail`: no `""`, so any arguments are allowed |
-| 5 | `agent ALL=(mcpack-gate) NOPASSWD:SETENV: /usr/local/sbin/mcpack-gate-launcher ""` | `fail`: `SETENV` passes the caller's environment |
+| 3 | `agent ALL=(mcpack-gate) NOPASSWD: <L> ""` | `pass`: an explicit empty argument string |
+| 4 | `agent ALL=(mcpack-gate) NOPASSWD: <L>` | `fail`: any arguments allowed |
+| 5 | `agent ALL=(mcpack-gate) NOPASSWD:SETENV: <L> ""` | `fail`: the caller's environment passes |
 | 6 | `agent ALL=(mcpack-gate) NOPASSWD: /usr/bin/node` | `fail` |
 | 7 | `agent ALL=(#997) ALL` | `fail` |
-| 8 | `agent ALL=(:mcpack-gate) ALL` | `fail`: a run-as group the gate's user belongs to |
-| 9 | `Runas_Alias GATE = mcpack-gate` then `agent ALL=(GATE) ALL` | `fail` (the alias resolved) |
-| 10 | `agent ALL=(OTHERS) ALL`, `OTHERS` defined in no file read | `fail`: readable, and the reader can't judge it |
-| 11 | `Defaults env_reset`; `Defaults env_keep += "LANG LANGUAGE LC_*"` (a common distribution default) | ignored: no loader name kept |
-| 12 | `Defaults:agent !env_reset`; `Defaults env_keep += "NODE_OPTIONS"`; `Defaults!/usr/local/sbin/mcpack-gate-launcher setenv` | `fail` |
+| 8 | `agent ALL=(:mcpack-gate) ALL` | `fail`: a run-as group of the gate's user |
+| 9 | `Runas_Alias GATE = mcpack-gate`, then `agent ALL=(GATE) ALL` | `fail` (the alias resolved) |
+| 10 | `agent ALL=(OTHERS) ALL`, `OTHERS` defined in no file read | `fail`: readable, and it can't be judged |
+| 11 | `Defaults env_reset`; `Defaults env_keep += "LANG LANGUAGE LC_*"` (a common default) | ignored: nothing launch-sensitive kept |
+| 12 | `Defaults:agent !env_reset`; `Defaults env_keep += "NODE_OPTIONS"`; `Defaults!<L> setenv` | `fail` |
 | 13 | `#includedir /etc/sudoers.d`, one file in it unreadable | `unreadable` |
-| 14 | `permit nopass agent as mcpack-gate cmd /usr/local/sbin/mcpack-gate-launcher args` (doas) | `pass`: bare `args` allows no argument |
-| 15 | `permit nopass agent as mcpack-gate cmd /usr/local/sbin/mcpack-gate-launcher` (doas) | `fail`: any arguments are allowed |
-| 16 | `permit keepenv agent as mcpack-gate cmd /usr/local/sbin/mcpack-gate-launcher args`, or `permit setenv { NODE_OPTIONS } agent as mcpack-gate cmd … args` (doas) | `fail` |
-| 17 | `permit agent as mcpack-gate` (doas, any command) | `fail` |
-| 18 | `permit :wheel` (doas, no target: every user) | `fail` |
-| 19 | `permit :wheel as root` (doas) | `declared` |
+| 14 | `permit nopass agent as mcpack-gate cmd <L> args` | `pass`: bare `args` allows no argument |
+| 15 | `permit nopass agent as mcpack-gate cmd <L>` | `fail`: any arguments allowed |
+| 16 | `permit keepenv agent as mcpack-gate cmd <L> args`, or `permit setenv { NODE_OPTIONS } agent as mcpack-gate cmd <L> args` | `fail` |
+| 17 | `permit agent as mcpack-gate` (any command) | `fail` |
+| 18 | `permit :wheel` (no target: every user) | `fail` |
+| 19 | `permit :wheel as root` | `declared` |
 | 20 | `/etc/sudoers` mode 0440 root (this machine), the gate not root | `unreadable` |
-| 21 | `agent ALL=ALL` (no run-as list: root by default) | `declared` |
+| 21 | `agent ALL=ALL` (no run-as list, no `runas_default`: root) | `declared` |
+| 22 | `Defaults runas_default=mcpack-gate`, then `agent ALL=ALL` | `fail`: the omitted list resolves to the gate's user |
+| 23 | `Defaults env_keep += "NODE_*"`, or `Defaults env_keep += "*"` | `fail`: the glob matches a launch-sensitive name |
+| 24 | `permit nopass agent as mcpack-gate`, then `deny agent as mcpack-gate` | `fail`: a later exception isn't modelled |
+| 25 | `agent ALL=(mcpack-gate) ALL, !/bin/sh` | `fail`: nor is a negation |
+| 26 | `/etc/nsswitch.conf`: `sudoers: files sss` | `unreadable` |
 
 The worst result across lines and files wins: `fail` over `unreadable` over `declared` over `pass`.
 
-**Platforms:**
+### 1.5 Startup order (not covered, item 4)
 
-| Check | Linux | macOS | WSL |
-|---|---|---|---|
-| `root` | `getuid`, `geteuid`, `/proc/self/status` | `getuid`, `geteuid`; `/bin/ps -o svuid=` | as Linux |
-| `privileges` | `process.getgroups()`, names through NSS, `CapEff:` | `/usr/bin/id -Gn` (no capabilities) | as Linux |
-| `ancestor_user` | `/proc/<pid>/status` (`PPid:`, `Uid:`) | `/bin/ps -o ppid=,uid=,ruid=,svuid= -p <pid>` up the chain | as Linux, inside the distribution |
-| `owner`, `mode` | `lstat`, `fstat`, `realpath` | the same, and `/bin/ls -lde` for ACLs | as Linux; both sets on the distribution's own file system (`/proc/self/mountinfo`) |
-| `launcher` | `process.cwd()`, `execPath`, `execArgv`, `argv`, `env` | the same | the same |
-| `sudo` | `/etc/sudoers`, its includes, `/etc/doas.conf`, NSS | `/etc/sudoers`, `/usr/bin/id` | as Linux |
-| `wsl` | `pass` | `pass` | `declared` with `windowsSideTrusted`, else `fail` |
-| Native Windows | refused already (`src/journal/dir.ts:73-77`, `src/serve.ts:592-594`) | — | — |
+**Today:** proxy mode snapshots the configuration and checks its keys (`src/proxy.ts:335-336`), reads the upstream (`:337`), starts it (`:338`) and assembles (`:340`); wrap mode snapshots (`src/wrap.ts:68`), connects the wrapped server (`:71`) and assembles (`:74`); build mode snapshots (`src/build.ts:47`) and assembles (`:68`). `assemble` checks the options (`src/serve.ts:577`), seals the manifest (`:580-582`), computes `gated` (`:588`) and validates the rulebook against the served tools, whose normalised form the policy hash digests (`src/rulebook/validate.ts:247`, `:838-840`). `startAssembled` then loads the keys (`src/serve.ts:2217`), computes the fingerprint (`:2225`) and opens the journal (`:2238`), whose startup batch commits the writer record (`src/journal/file-store.ts:1540-1552`).
 
-**Known limits** (`docs/enforce-mode.md`): a gate whose parent exited before the check was reparented to PID 1 (or a subreaper) and shows no starter; a gate in a PID namespace sees only that namespace's ancestors. The declaration covers both. The board's runs on WSL and macOS (§1.11) stay the acceptance for those platforms; seams don't replace them.
+**With S1 nothing is pinned, so nothing needs the journal before the upstream:** the policy hash is made before the fingerprint and the journal, the fingerprint keeps it (A-22 withdrawn), and the writer record is written after the upstream passed the pins, all as today. **Today's order is right, with one insertion:** the check runs before anything starts or any credential is read, because a proxy upstream runs as the gate's user with its credentials, and the key file and secret files are credentials.
 
-### 1.5 Startup order (G-R3-B1, C-R3-1; not covered, item 4)
-
-**Today:** proxy mode starts its upstream first (`src/proxy.ts:338`) and wrap mode connects the wrapped server first (`src/wrap.ts:71`); then `assemble` validates the configuration against the served tools (`src/serve.ts:577-706`); only then does `startAssembled` load the keys, compute the fingerprint and open the journal (`:2217-2238`), whose startup batch commits the writer record (`src/journal/file-store.ts:1667-1702`). The combined draft moved the journal ahead of the upstream, but the fingerprint and the policy hash are made from what `assemble` builds, and its writer record was committed before the upstream could fail.
-
-**What the policy hash depends on.** The normalised rulebook holds each measure's, target's and condition's argument as a JSON pointer resolved through the tool's `inputSchema` (`resolveSchema`, `src/rulebook/validate.ts:247`, used at `:356`, `:484`, `:500`, `:527`), and the policy hash is the digest of that form (`:838-840`). A proxy upstream gives its schemas only once it is running. The manifest pins each tool's schema by digest (`src/manifest/manifest.ts:125`), and the served tools must match the pins exactly, both ways (`checkToolSurface`, `:719-753`). So the policy hash is fixed by the sealed manifest once the tools pass that check, but it can't be computed before the upstream starts. The fingerprint leaves it out and the pin binds it (A-22; §1.7).
-
-**The order, in all three modes:**
-1. **The configuration snapshot and its unknown-key check,** before anything else (`src/proxy.ts:335-336` already; build and wrap mode move theirs, `readOptions` at `src/serve.ts:577`, ahead of the backend).
-2. **The pre-flight** (synchronous; no tool definitions): the configured mode; the manifest, read (with §1.4's descriptor checks in configured enforce) and sealed (`src/serve.ts:579-582`); the journal and evidence configuration; `gated`; the store guard and the sealing check, in both modes (§2.9); keys required; the identity snapshot and the static principal's rules; the role snapshot against the tool names the manifest pins for this deployment's upstream (`'local'`, `'wrap'`, or the proxy upstream's ID); **the rulebook's shape pass:** everything `normaliseRulebook` checks except what resolves through a schema (tool names, roles, approvers, caps, admission, dead letters); the developer approver; hold events; the risk engine's shape; hook versions (`checkHookVersions`); `config.enforce`. Everything the fingerprint reads is known now (`fingerprintInput`, `src/manifest/fingerprint.ts:205-227`, without `policyHash`).
-   - **Build mode:** the tools are local, so the pre-flight also checks them against the pins.
-   - **Without a manifest** (a roles-only deployment, which has no journal; a test with an injected store): no pins and no journal step, so the order stays as today's.
-3. **The separate-OS-user check** (asynchronous, metadata only), when configured enforce and gated. Under `require: true` a failed check stops here.
-4. **The keys** (moved from `startAssembled`, `src/serve.ts:2217`; the key file's descriptor checks as today), then **the fingerprint**, from the pre-flight and the keys.
-5. **The journal's checks and the reservation** (`openJournal`'s first part): the filesystem check, the directory, the lock files, the shared presence lock, the lock self-check, the `fsync` probe, the checkpoint store's anchor; then `open`: recovery, the generation and fingerprint checks (`src/journal/file-store.ts:1588-1594`), **the mode record's checks** (§1.7 R1), the switch path (`:1596-1602`; exclusive presence, closings, the announcement, which fixes the mode, R6); and, under the startup lock, **the reservation** (R2), in one batch with the first checkpoint and a `gap` record when those are due (today's startup batch, `:1667-1702`, without the writer record). Then the anchor's extension (ADR-001 §4.5 step 3, `src/serve.ts:1872`), now before the writer record on every startup, as on a switch startup today. **A copy refused here has started nothing.**
-6. **The upstream starts** (proxy mode, `createProxyBackend`), or the wrapped server connects (wrap mode, `createWrapBackend`), and its tools are listed. Build mode: nothing.
-7. **The tool-dependent assembly** (`assemble`'s remainder): the served tools against the pins (drift refuses), the rulebook resolved through the served schemas, **the policy hash**, the engine and the gate.
-8. **Activation** (§1.7 R3–R5): under the startup lock, the writer record and the pin, with the policy hash, in one batch; for a hand-over to the other mode, first the announcement and exclusive presence.
-   - **A refusal in steps 6–8** withdraws this copy's reservation (best effort), closes the journal and stops the upstream, in that order.
-9. **The rest of `startAssembled`** as today (`src/serve.ts:2240-2291`): the clock reset, evidence, hold events, duties.
-10. **The startup lines** (§1.6), once the copy is ready to serve; the hourly timer starts.
-- **Files created after the check** (the journal directory when missing, its lock and heartbeat files, the approver socket) are created by this user, 0700 or 0600, under checked directories.
-- **The keyless early return** (`src/serve.ts:2214`): a deployment without keys has no rulebook and no journal, so it is ungated and the check doesn't run. It still reports `copy.mode` and `copy.enforcement`.
+1. The configuration snapshot and its unknown-key check: proxy as today (`src/proxy.ts:335-337`); build and wrap move theirs (`readOptions`, `src/serve.ts:577`) ahead of the backend.
+2. **The check** (§1.1). In enforce mode a failure refuses startup here, with nothing started and no credential read.
+3. Proxy: the secret files are read (§1.3), then the upstream starts. Wrap: the server connects. Build: nothing.
+4. `assemble` and `startAssembled`, as today: the manifest read with §1.4's descriptor checks in enforce mode; keys; fingerprint; the journal's generation and fingerprint checks (`src/journal/file-store.ts:1588-1594`) and the writer record; evidence, hold events, duties. A refusal stops what step 3 started, as today (`src/proxy.ts:350-351`, `src/wrap.ts:76-78`).
+5. The startup line (§1.6). Files created after the check (a missing journal directory, lock and heartbeat files, the approver socket) are this user's, 0700 or 0600, under checked directories.
 
 ### 1.6 The report: log lines, metric, writer record
 
-**The startup line [DOCUMENTED],** stderr, never stdout (stdio's stdout is the protocol), once per copy when the check ran:
+**Enforce mode, startup line [DOCUMENTED],** stderr, never stdout (stdio's stdout is the protocol), once per copy:
 
 ```
-MCPack: enforce check: root pass; privileges pass; ancestor_user pass; owner pass (12 paths); mode pass; launcher pass; sudo unreadable (the declaration covers it); wsl pass; developer_approver pass; declaration pass. Tamper alarm: remote. This copy enforces.
+MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass (12 paths); mode pass; launcher pass; sudo unreadable (config.enforce.declaration covers it); wsl pass; developer_approver pass; declaration pass. Tamper alarm: remote.
 ```
 
 `Tamper alarm:` is `remote`, `local (not off-machine)` or `none` (T-J4 (iv), (vi)): a local store never counts (ADR-001 §4.8 (b)), and no store changes the mode.
 
-**The fallback line [DOCUMENTED],** `error` level, stderr, at startup and then every hour while the copy runs:
+**Enforce mode, a failed check [DOCUMENTED]:** startup is refused with every failed check, in table order:
 
 ```
-MCPack: error: enforce mode was requested, but this copy runs in WATCH MODE and blocks nothing on risk: the separate-OS-user check "<id>" failed (<detail>). See docs/enforce-mode.md.
+MCPack: config.enforce is given, but the separate-OS-user check failed: <id> (<detail>); <id> (<detail>). MCPack doesn't fall back to watch mode: fix these, or remove config.enforce to run in watch mode. See docs/enforce-mode.md.
 ```
 
-**Under `require: true`** the same `<id>` and `<detail>` refuse startup instead [DOCUMENTED]: `MCPack: enforce mode is required (config.enforce.require), but the separate-OS-user check "<id>" failed (<detail>). See docs/enforce-mode.md.`
+**Watch mode, startup line [DOCUMENTED],** once, when the check ran (a gated deployment):
+
+```
+MCPack: watch mode (config.enforce isn't given): this copy records what enforce mode would do and blocks nothing on risk. The separate-OS-user check as enforce mode would run it: root pass; …; ancestor_user fail (<detail>); …; launcher fail (config.enforce isn't given); declaration fail (config.enforce isn't given). Tamper alarm: none. See docs/enforce-mode.md.
+```
+
+There is no hourly line: no copy falls back, so there is nothing to keep warning about. A deployment the check didn't run for logs no mode line.
 
 `<detail>` is fixed text per check, operator paths display-escaped, no secret and no environment value:
 
 | ID | `<detail>` |
 |---|---|
-| `root` | `the gate runs as root` / `the gate's real, effective, saved and file-system users differ` / `the gate's saved user can't be read` |
-| `privileges` | `the gate's user is in group "<group>"` / `the gate has effective capabilities` |
+| `root` | `the gate runs as root` / `the gate's real, effective, saved and file-system users differ` / `the gate's user IDs can't be read` |
+| `privileges` | `the gate's user is in group "<group>"` / `the gate has capabilities (<set>)` / `the gate's groups can't be read` / `/proc/self/status can't be read` |
 | `ancestor_user` | `process <pid> ("<name>"), an ancestor, runs as the gate's user <uid>; start the gate through the launcher, which must exec Node` |
-| `owner` | `<path> belongs to user <uid>, not <expected owner>` / `<path> is a symbolic link` / `<component> belongs to user <uid>` / `<link> in the code tree leads outside it` / `<path> is on Windows storage` / `the code tree under <dir> has more than 100,000 entries` |
-| `mode` | `<path> has mode <octal>; it must have no group or other access` / `<component> is writable by group or others` / `<path> has an ACL entry allowing another user or group` |
-| `launcher` | `the working directory isn't config.enforce.launcher.cwd` / `the command line differs from config.enforce.launcher.command at element <n>` / `the environment has <n> names config.enforce.launcher.env doesn't list` / `…lacks <n> it lists` / `…has <n> values that differ` / `<name> may take any value but isn't in config.enforce.launcher.secretNames` |
+| `owner` | `<path> belongs to user <uid>, not <expected owner>` / `<path> is a symbolic link` / `<component> belongs to user <uid>` / `<link> in the code tree leads outside it` / `<path> is on Windows storage` / `<argument>, an argument of upstream "<id>", is outside the trusted and private sets` / `<path> can't be examined (<code>)` / `the code trees have more than 100,000 entries` |
+| `mode` | `<path> has mode <octal>; it must have no group or other access` / `<component> is writable by group or others` / `<path> has an ACL entry allowing another user or group` / `the ACLs of <path> can't be listed` |
+| `launcher` | `config.enforce isn't given` / `the working directory isn't config.enforce.launcher.cwd` / `the command line differs from config.enforce.launcher.command at element <n>` / `the environment has <n> names config.enforce.launcher.env doesn't list` / `…lacks <n> it lists` / `…has <n> values that differ` / `the script isn't an absolute path of a regular file` |
 | `sudo` | `<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user` / `<file>:<line> can't be judged` |
-| `wsl` | `this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true` |
+| `wsl` | `this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true` / `/proc can't be read` |
 | `developer_approver` | `config.developerApprover is set; the developer approver is a same-user convenience` |
-| `declaration` | `config.enforce.declaration is missing or not every statement is true` |
-
-- **The hourly timer** runs on Node's monotonic timers (never `Date.now`; D-18-51, WSL2's clock steps), is `unref()`ed, and stops in `destroy()` step 1 (v1 §15.1).
-- **Configured watch** logs once at startup, never hourly: `MCPack: watch mode (config.mode): this copy records what enforce mode would do and blocks nothing on risk.`
+| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` |
 
 **The metric [PUBLIC, STABLE]** (`MCPackMetrics.copy`, `src/metrics.ts:34`; `v` stays 1):
 
@@ -402,15 +341,13 @@ readonly copy: {
   readonly writer: number | null;
   readonly generation: number | null;
   readonly startedAt: number;
-  /** What this copy blocks (docs/contracts.md §13.4): 'watch' when configured so, or when the separate-OS-user check failed. */
+  /** 'enforce' when config.enforce is given, else 'watch' (docs/contracts.md §13.4). */
   readonly mode: GateMode;
   readonly enforcement: {
-    /** config.mode. */
-    readonly requested: GateMode;
-    /** Whether the separate-OS-user check ran: false for configured watch and for a deployment with neither rulebook nor risk engine. */
+    /** Whether the separate-OS-user check ran: false for a deployment with neither config.enforce nor a rulebook, manifest or risk engine. */
     readonly checked: boolean;
-    /** The first check that failed, by ID (docs/contracts.md §13.4); null when none failed or it didn't run. An open set: readers ignore IDs they don't know. */
-    readonly reason: string | null;
+    /** Every check that failed, by ID, in docs/contracts.md §13.4's order; empty in enforce mode. An open set: readers ignore IDs they don't know. */
+    readonly failed: readonly string[];
   };
 };
 ```
@@ -418,166 +355,84 @@ readonly copy: {
 **The writer record [signed journal format; A-8].** `WriterRecord` (`src/journal/format.ts:154-174`) keeps `mode` and gains `enforcement`:
 
 ```ts
-/** The copy's effective mode: what it blocks. */
+/** 'enforce' when config.enforce was given, else 'watch'. */
 readonly mode: 'enforce' | 'watch';
 /** The separate-OS-user check as this copy ran it: as metrics().copy.enforcement. */
-readonly enforcement: { readonly requested: 'enforce' | 'watch'; readonly checked: boolean; readonly reason: string | null };
+readonly enforcement: { readonly checked: boolean; readonly failed: readonly string[] };
 ```
 
-- **The shape check** (`format.ts:578`, `checkWriter` `:393-411`) accepts exactly the new keys (`WRITER_KEYS`) or exactly the old ones (`WRITER_KEYS_V0`, a writer record written on unreleased `main` before Phase 21, read as `{ requested: mode, checked: false, reason: null }`), and refuses an inconsistent report:
-  - `mode` is `'enforce'` or `'watch'`; `reason` is null or 1–64 bytes of `[a-z_]`;
-  - `requested: 'watch'` needs `mode: 'watch'`, `checked: false` and `reason: null`;
-  - `mode: 'enforce'` needs `requested: 'enforce'` and `reason: null`;
-  - `requested: 'enforce'` with `mode: 'watch'` needs `checked: true` and a `reason`: only a failed check makes it.
-- A journal written by 21A can't be read by earlier code from `main` (the record is closed; B-21A-4).
-- `reason` is an ID only, never a path or detail: the log line has those.
+- **The shape check** (`checkWriter`, `src/journal/format.ts:393-411`; today `mode` is any string, `:407`) accepts exactly the new keys or exactly the old ones (`WRITER_KEYS_V0`, a writer record written on unreleased `main` before Phase 21, whose `mode` was always `'enforce'`; `journal verify` prints its report as `not recorded`), and refuses an inconsistent report:
+  - `mode` is `'enforce'` or `'watch'`;
+  - `failed` holds at most 16 IDs, each 1–64 bytes of `[a-z_]`, no repeats;
+  - `mode: 'enforce'` needs `checked: true` and `failed: []`.
+- A journal written by 21A can't be read by earlier code from `main` (the record is closed; B-21A-5).
+- `failed` holds IDs only, never a path or detail: the log line has those.
 
-### 1.7 One effective mode per generation: the reservation, the pin and the hand-over (A-9, A-22; G-R3-B1, G-R3-M3, C-R3-1)
+### 1.7 The mode across copies and generations (A-9)
 
-**The mode record** [journal format; A-16]: one state key, `mcpack/mode`, written only under the startup lock (the journal's write lock, `lockForStartup`, `src/journal/file-store.ts:1492-1495`) by compare-and-set on its version, and restated by compaction as `mcpack/writers` is:
-
-```ts
-// [journal format] The value of the state key mcpack/mode.
-interface ModeRecord {
-  readonly v: 0;
-  /** The highest generation that has activated: its effective mode, and the policy hash its copies decide under. */
-  readonly pinned: {
-    readonly generation: number; readonly mode: 'enforce' | 'watch'; readonly policyHash: Digest;
-    readonly writer: number; readonly at: number;
-  } | null;
-  /** A newer generation on its way: reserved before its first copy's upstream started, or announced once it can't go back. */
-  readonly next: {
-    readonly generation: number; readonly mode: 'enforce' | 'watch'; readonly writer: number;
-    readonly state: 'reserved' | 'announced';
-    /** 'reserved' only: the gate time the reservation lapses. null when announced. */
-    readonly until: number | null;
-    readonly at: number;
-  } | null;
-}
-```
-
-`next.generation` is always above `pinned.generation`. A journal always has a manifest (`JOURNAL_NEEDS_MANIFEST`, `src/serve.ts:1507`), so a generation is never null. A journal written before Phase 21 has no record: its highest generation counts as pinned `'enforce'`, the only mode `resolveGateMode` allowed (`src/identity/config.ts:150-159`), and as no 21A copy shares its fingerprint (B-21A-5), only its mode is ever read.
-
-Gate times are the gate clock's (shared across copies, never below its high-water mark), never `Date.now`. For a copy of generation `g` whose effective mode is `m`:
-
-- **R1, the checks** (step 5, read-only, after the generation and fingerprint checks and before the switch path; and again at activation). Refused, in this order:
-  - (a) `pinned.generation` is `g` and `pinned.mode` isn't `m`;
-  - (b) `next` is `'announced'` for a generation above `g`: as a lower generation, with today's refusal (`lowerGenerationRefusal`, `src/journal/file-store.ts:1592`) naming that generation;
-  - (c) `next` is `'announced'` for `g` with another mode;
-  - (d) `next` is `'reserved'` for `g` with another mode, and its `until` hasn't passed.
-- **R2, the reservation** (step 5, under the startup lock, once R1 passes, when `pinned.generation` isn't `g`): `next` becomes `{ g, m, writer: this copy's, 'reserved', until: now + 120,000 ms }` [the lease: DOCUMENTED, `MODE_RESERVATION_MS`] when `next` is absent, a lapsed reservation, a reservation of a lower generation, or a reservation of `(g, m)`. An announcement of `(g, m)` stays as it is (R4 resumes it). When `next` is a live reservation of a higher generation, this copy writes none and goes on as it would without one. When `next` announces a lower generation, this copy first waits for exclusive presence as R4 step 2 does; holding it, the announcement is stale (its copies are gone) and is replaced. **A refusal in steps 6–8** deletes this copy's own reservation under the startup lock, best effort; otherwise the lease ends it. **So a copy whose upstream fails, or whose tools drifted, never pins a mode** (G-R3-B1).
-- **R3, activation** (step 8, under the startup lock, after catching up): R1 again, then:
-  - `pinned.generation` is `g`: its `policyHash` must equal this copy's, or startup is refused (a copy of another MCPack version that normalises differently, or a rulebook resolved against other tools, can't decide beside it). This copy writes its writer record alone.
-  - **The first activation of `g`,** when the previous generation's mode (`pinned.mode` for a lower `pinned.generation`; `'enforce'` for a journal from before Phase 21) is `m`, or there is no previous generation: one batch: the writer record, `pinned = { g, m, policyHash, writer, at }`, and `next` cleared when it named `g`. Older copies learn of it at their next catch-up and drain, as today (`docs/journal.md` "A newer configuration"), fenced by R5.
-  - **The first activation of `g` when the previous generation's mode isn't `m`:** R4.
-  - A copy of `g` whose reservation lapsed and was taken by a copy of the other mode is refused by R1 here, and stops its upstream (fail closed).
-- **R4, a hand-over to the other mode** (C-R3-1; replaces the combined draft's one quiet second, G-R3-M3):
-  1. **Announce** (skipped when `next` already announces `(g, m)`: after a crash, or on a key-switch startup, R6): under the startup lock, `next` becomes `{ g, m, writer, 'announced', until: null }`. From this record on, older copies are superseded exactly as by a newer writer record (`onSuperseded`, `src/journal/file-store.ts:1276-1286`, now also on an announcement): each drains (`startDrain`, `src/serve.ts:1740-1765`): no new gated call (`journal.superseded`), its dispatched calls and runs on approval finish, its journal flushes, it exits with code 75. An older copy that starts is refused (R1 (b)). An announcement is never withdrawn: to leave a hand-over unfinished, start a newer generation (R2's last case).
-  2. **Wait for every other copy to exit:** release the shared presence lock and take it exclusively, retrying as a key switch does (`takePresenceForSwitch`, `src/journal/switch.ts:103`), for up to 60,000 ms [DOCUMENTED, `HANDOVER_WAIT_MS`]; on each busy retry the mode record is read again, and once `pinned` names `(g, m)`, another copy of `g` completed the hand-over: take presence shared and activate as R3's first case. Every running copy holds `presence` shared (`takePresence`, `src/serve.ts:1724-1728`), so holding it exclusively means every older copy has exited: its dispatched calls have settled (the drain waits for every backend call, recorded or not: each is counted, `src/serve.ts:736`, and the drain waits for the count to reach 0, `:1751`), its queued batches have been written or refused (`destroy` closes the journal last), and no unrecorded watch dispatch (§2.7) is in flight.
-  3. **Activate:** with exclusive presence, under the startup lock: the writer record, `pinned = { g, m, policyHash, … }` and `next` cleared, in one batch; then presence goes back to shared, and the copy serves.
-  - **Past the wait,** startup is refused with the hand-over text; the announcement stays durable, so the older copies keep draining, and the next start of a copy of `g` in mode `m` continues from step 2.
-  - **The cost** [documented]: from the announcement until activation no copy serves gated calls: older copies refuse them (`journal.superseded`), and the new generation doesn't serve yet. It lasts until every older copy has finished its calls in flight, bounded by their handler timeouts (30 s by default).
-- **R5, the fence for ordinary batches** (every hand-over, same mode or not): a batch that lets a call run or holds it (`isOrdinaryBatch`, `src/evidence/buffer.ts:124-133`) is refused with `journal.superseded` once the writer's catch-up under the write lock (`beforeWrite`, `src/journal/file-store.ts:1414-1449`) has found a newer generation's writer record or announcement. Today such a batch, queued before its copy learnt of the newer generation, is still written after it: the drain refuses only later commits (`src/serve.ts:1658`), and the writer takes its queue after catching up (`src/journal/writer.ts:528-535`). The refusal is never read as D9 in watch (the draining hook answers `watch: false`, `src/serve.ts:782`). A watch copy dispatching unrecorded (§2.7) catches up at most once a second before such a dispatch, so it learns of an announcement within about a second though it writes nothing.
-- **R6, key-switch startups:** the switch path holds exclusive presence (`src/serve.ts:1837-1847`) and defers the writer record (`src/journal/file-store.ts:1676`, `:1998-2003`). Its announcement batch (`announceSwitch`, `:1980-1996`) also writes `next = { g, m, 'announced' }`: the switch can't be undone, so the intended generation and mode survive a crash between the announcement and activation (C-R3-1). Activation (step 8, after the upstream) writes the writer record and the pin as the deferred batch, then exclusive presence becomes shared (`src/serve.ts:1890-1894`). The copy keeps exclusive presence while its upstream starts; another copy starting meanwhile waits for shared presence for 10 s and is refused (`PRESENCE_BUSY`, `src/serve.ts:1515`), as during a switch today.
-
-**The races,** each decided under the startup lock by R1's re-check:
-- two first copies of `g` in one mode: both reserve; the first to activate pins; the other writes its writer record alone;
-- two first copies of `g` in different modes: the later is refused by R1 (d) before its upstream starts; if the earlier's lease had lapsed, the later reserves, and the earlier is refused at activation;
-- a copy of `g+1` while `g`'s hand-over waits: it waits for exclusive presence before reserving; whichever activates first is pinned, and the other re-checks: a `g` copy finding `g+1` announced is refused (R1 (b)); a `g+1` copy finding `g` pinned takes `g`'s mode as the previous one.
-
-**The texts** [DOCUMENTED]:
-- **(a), (c):** `MCPack: generation <g> of this deployment runs in <pinned> mode (<pinned by writer <n> | announced by writer <n>>), but this copy would run in <mine> mode (<the failed check's ID, or "config.mode">); copies of one generation never mix modes. Start it as the first copy was started, or start a new generation. See docs/enforce-mode.md.`
-- **(d):** `MCPack: a copy of generation <g> (writer <n>) is starting in <other> mode, and this copy would run in <mine> mode; copies of one generation never mix modes. Start it as that copy was started, or start a new generation. See docs/enforce-mode.md.`
-- **The policy hash:** `MCPack: generation <g> decides under policy <pinned>, but this copy's rulebook, resolved against the tools it serves, hashes to <mine>; every copy of a generation runs the same MCPack version and rulebook. Start a new generation. See docs/journal.md.`
-- **The hand-over:** `MCPack: generation <g> is taking this deployment over in <m> mode from generation <p> (<p's mode> mode), and older copies are still finishing their calls; this copy stopped waiting after 60 s. Start it again: the older copies exit by themselves when their calls in flight settle, or stop them. See docs/enforce-mode.md.`
-
-**The fingerprint** (A-22; B-21A-5): `fingerprintInput` becomes `fingerprint: 2`, leaves out `policyHash` (`src/manifest/fingerprint.ts:212-214`), and gains `mode` (the configured mode) and `enforce` (§1.2's digest).
-- **The configured mode is fingerprinted,** so copies of one generation share it, and changing `config.mode` is a configuration change: a new generation, as for any other (`docs/journal.md` "Configuration generations").
-- **The effective mode is pinned, not fingerprinted:** the journal refuses another fingerprint at the highest generation (`src/journal/file-store.ts:1593`), so an effective mode there would refuse a solo fallback too, which Q1 says falls back.
-- **The policy hash is pinned, not fingerprinted:** it can only be computed after the upstream (§1.5); the pin compares it at activation, which keeps today's protection against two copies of one generation deciding under different policies.
-
-**Why one mode** (both earlier reviews asked for it; the CTO chose the pin): a caller reaching a fallen-back copy gets the protected upstream action at once, and nothing an enforce copy checks later undoes it; watch plans would take enforce's deployment-wide admission slots (`admission/deployment`, `src/plans/plan-store.ts:100`). **Rehearsals:** a watch rehearsal of a protected deployment runs as its own deployment (its own `deployment.id`, journal, keys and, where the upstream acts on real systems, test credentials), or as a configured-watch generation before the enforce one, never beside it.
-
-**Getting back to enforce** after a fallback pinned `'watch'`: fix the cause and start a new generation (a mode change, so through R4). The pin is never cleared in place.
+- **The fingerprint** (`fingerprintInput`, `src/manifest/fingerprint.ts:205-227`) becomes `fingerprint: 2` and gains `mode` and `enforce` (the SHA-384 hex of `config.enforce`'s canonical JSON, or null); its route gains the secret files' names and paths (§1.3); the policy hash stays.
+- **Two copies of one generation in different modes:** the second is refused by today's check (`sameGenerationRefusal`, `src/journal/file-store.ts:1593`). **A new generation of the other mode** supersedes the older copies as any new generation does: each learns of its writer record at its next catch-up (`noteWriterRecord`, `:1276-1286`), drains (`startDrain`, `src/serve.ts:1740-1765`) and exits 75 once its dispatched calls settle (`:1751`).
+- **The generation fence** (the combined draft's R5, kept; C21A-8). Today a batch queued before its copy learnt of a newer generation is still written after the newer writer record: the drain refuses only later commits (`src/serve.ts:1656-1658`), and the writer takes its queue after catching up (`src/journal/writer.ts:528-535`). From 21A, an ordinary batch (`isOrdinaryBatch`, `src/evidence/buffer.ts:124-133`) is refused `journal.superseded` once the writer's catch-up under the write lock (`beforeWrite`, `src/journal/file-store.ts:1412-1449`) has found a newer generation's writer record. Every call's `authorized` record is durable before it runs (S2), so **no call an older generation authorises is ordered after the newer generation's first writer record:** from there a change of mode applies to every new call. Calls authorised before it may still be running; their copy waits for them.
+- **No handler timeout in watch** (N14): every watch call takes the unreserved path (`authorizeUnreserved`, `src/pipeline/reserve.ts:902-924`, `timeoutMs: undefined`), and wrap and proxy's client allows `2_147_483_647` ms (`WRAP_CALL_TIMEOUT_MS`, `src/backend.ts:436`), as a gate-off run has no timeout; so a superseded watch copy exits only when its calls settle.
+- **Rehearsals:** a watch rehearsal forwards every call, so rehearse a protected deployment as its own deployment (`deployment.id`, journal, keys) with test credentials where the upstream acts on real systems, or as a watch generation before the enforce one, never beside it. **From watch to enforce:** give `config.enforce`, raise the manifest's generation (`docs/journal.md`, "Configuration generations"), start.
 
 ### 1.8 `mcpack enforce check` **[PUBLIC, STABLE]** exit codes; output [DOCUMENTED]
 
 ```
-mcpack enforce check [--journal <dir>] [--keys <file>] [--manifest <file>] [--wrapper <file>] [--service-file <file>] [--script <file>] [--path <p>]... [--json]
+mcpack enforce check [--journal <dir>] [--keys <file>] [--manifest <file>] [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--json]
 ```
 
-- **A dry run of the file and account checks,** run as the user who runs it, meant to be run as the gate's user before the first start: `root`, `privileges`, `owner`, `mode`, `sudo` (judged against `--wrapper`), `wsl`, over the paths given (`--wrapper`, `--service-file`, and `--script` with its code tree, in the trusted set; the rest private).
+- **A dry run of the file and account checks,** run as the user who runs it, meant to be run as the gate's user before the first start (and as root, to judge `sudoers`): `root`, `privileges`, `owner`, `mode`, `sudo` (judged against `--wrapper`), `wsl`, over the paths given (`--wrapper`, `--service-file`, `--script` with its code tree and `--upstream-code` roots in the trusted set; the rest private).
 - **It can't run** `ancestor_user`, `launcher`, `developer_approver` or `declaration`: they are about the gate's own process and configuration. It prints them as `not run here`, a CLI-only word that never appears in the gate's report.
-- **Exit codes** (v1 §13.3's shared set): 0 no check it ran is `fail`; 1 a check failed; 2 usage error; 4 I/O error other than a permission refusal (which is `unreadable`). **Exit 0 still lists** every `unreadable`, `declared` and `not run here` item, each on its own line, so a clean exit never reads as "everything verified".
+- **Exit codes** (v1 §13.3's shared set): 0 no check it ran is `fail`; 1 a check failed (an unreadable path, listing or ACL included, §1.1); 2 usage error; 4 I/O error other than a permission refusal. **Exit 0 still lists** every `unreadable`, `declared` and `not run here` item, each on its own line, so a clean exit never reads as "everything verified".
 - `--json`: `{ "checks": [{ "id", "status", "detail" }] }`, [DOCUMENTED] in 2.0 (a stable machine interface is deferred, `21-CONTEXT.md` "Deferred Ideas").
-- **`mcpack journal verify`** gains, additively: one `writer:` line per writer record in the file (`writer 3, generation 7, mode watch, requested enforce, reason ancestor_user`), one `mode:` line for the mode record (`mode: generation 7 pinned watch (writer 3); next: generation 8 enforce announced (writer 5)`), and `writers` and `mode` keys in `--json`. No command prints writer records today (`docs/journal.md`, "`journal verify`").
+- **`mcpack journal verify`** gains, additively: one `writer:` line per writer record in the file (`writer 3, generation 7, mode watch, failed ancestor_user launcher declaration`; `report not recorded` for an old one), and a `writers` key in `--json`. No command prints writer records today (`docs/journal.md`, "`journal verify`").
 
 ### 1.9 Approvals from another device or account (Q3; FU-14)
 
-- **The channel:** verified approver tokens (the approver audience, `src/approver/listener.ts:51-56`) to the approver listener.
-- **A connector beside MCPack** (a chat tool's bot; `runApprovalConnector`, `src/approver/connector.ts`) runs as the gate's user and uses the **Unix socket** in the journal directory. The client checks, before each request, that the socket is its own user's, not a symbolic link, in a mode-0700 directory of its own (v1 §7.1): that authenticates the listener before any token is sent.
-- **From another machine,** a TLS-terminating proxy, run as the gate's user, whose backend is **the same Unix socket,** never a loopback port: the socket's directory is the gate's alone, so across a restart or a listener-duty failover nothing else can take the backend (TM-62), and the proxy can't hand an approver's token to an impostor. The proxy's certificate authenticates it to the approver.
-- **The listener's TCP mode** (loopback, `src/approver/listener.ts:612-624`) stays for tests and same-user development; `docs/enforce-mode.md` says a real approver token never goes to a loopback port, which any local process can take first, also after a restart.
-- **The temporary-directory fallback is refused in enforce** (A-14): when `<journal.dir>/approver/approver.sock` would be over 103 bytes, the listener falls back to `<tmpdir>/mcpack-<uid>/<deployment.id>.sock` (`src/approver/listener.ts:151-166`), under a world-writable parent the check rejects. An enforce copy's `createApproverListener()` refuses it [DOCUMENTED]: `MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.` A given `socketPath`'s directory is held to the private set's rules there.
-- **The developer approver means watch mode** (`developer_approver`, §1.4).
-- **A guide and an end-to-end test from a separate account** (§1.11's CI job): an approval from a third account through the TLS proxy and the socket with a verified approver token; a caller's MCP token and a self-approval refused (AP-6); a listener-duty failover between two copies (the socket replaced by rename, `src/approver/listener.ts:19-30`) never makes the proxy or the client send a token to anything but the gate; a process that tries to take the backend during a restart receives no credential.
+- **The channel:** verified approver tokens (the approver audience, `src/approver/listener.ts:51-56`). A connector beside MCPack (`runApprovalConnector`, `src/approver/connector.ts`) runs as the gate's user on the journal directory's **Unix socket**, checking before each request that it is its own user's, not a link, in a 0700 directory of its own (v1 §7.1), which authenticates the listener before a token is sent. **From another machine:** a TLS-terminating proxy run as the gate's user with **the same socket** as its backend, never a loopback port, so across a restart or a listener failover nothing else can take the backend (TM-62). The listener's loopback TCP mode (`src/approver/listener.ts:612-624`) stays for tests and same-user development; `docs/enforce-mode.md` says a real token never goes to a loopback port.
+- **The temporary-directory fallback is refused in enforce mode** (A-14): past 103 bytes the socket falls back to `<tmpdir>/mcpack-<uid>/<deployment.id>.sock` (`src/approver/listener.ts:151-166`), under a world-writable parent; an enforce copy refuses it [DOCUMENTED]: `MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.` A given `socketPath`'s directory is held to the private set's rules.
+- **The developer approver is refused in enforce mode** (`developer_approver`, §1.4).
+- **A guide and an end-to-end test from a separate account** (§1.11): an approval from a third account through the TLS proxy and the socket; a caller's MCP token and a self-approval refused (AP-6); a listener failover between two copies (the socket replaced by rename, `src/approver/listener.ts:19-30`) never sends a token to anything but the gate.
 
 ### 1.10 Internal test seams [INTERNAL]
 
-As `journalIo` and `evidenceIo` (`src/serve.ts:569-572`), an `enforceIo` seam on the pre-flight's input, for tests only:
+As `journalIo` and `evidenceIo` (`src/serve.ts:569-572`), an `enforceIo` seam on the check's input, for tests only, replaces each operating-system read: the user IDs, the groups and their IDs, the capability sets, the ancestors, `lstat`, `readlink`, directory listings, macOS ACLs (none, deny only, allowing another a write-class right, allowing another anything, unreadable), mount types, the process's working directory, command line, environment and whether its script is a regular file, text files (`sudoers` and its includes, `doas.conf`, `nsswitch.conf`, `/proc` files) and NSS group members. Each can answer `'unreadable'`, `'missing'` or `'vanished'` where §1.4 distinguishes them.
 
-```ts
-interface EnforceIo {
-  readonly ids?: () => { readonly uid: number; readonly euid: number; readonly suid: number | 'unreadable'; readonly fsuid: number | 'unreadable' };
-  readonly privileges?: () => { readonly groups: readonly string[] | 'unreadable'; readonly capEff: bigint | 'unreadable' | 'none' };
-  readonly ancestors?: () => Promise<readonly { readonly pid: number; readonly name: string; readonly uids: readonly number[] }[] | 'unreadable' | 'vanished'>;
-  readonly lstat?: (path: string) => Promise<{ uid: number; mode: number; kind: 'file' | 'dir' | 'link' | 'socket' | 'other' } | 'missing' | 'unreadable'>;
-  readonly realpath?: (path: string) => Promise<string>;
-  readonly listDir?: (path: string) => Promise<readonly string[] | 'unreadable'>;
-  readonly acl?: (path: string) => Promise<'none' | 'deny_only' | 'allows_other' | 'unreadable'>;   // macOS
-  readonly mountType?: (path: string) => Promise<string | 'unreadable'>;                              // WSL storage
-  readonly process?: () => { readonly cwd: string; readonly command: readonly string[]; readonly env: Readonly<Record<string, string>> };
-  readonly readText?: (path: string) => Promise<string | 'unreadable'>;   // sudoers and its includes, doas.conf, /proc/sys/kernel/osrelease
-  readonly groupMembers?: (group: string) => Promise<readonly string[] | 'unreadable'>;   // NSS
-  readonly timerMs?: number;   // the fallback line's interval (default 3,600,000)
-}
-```
-
-The mode record's waits take the journal's existing seams (`journalIo.switchWaitMs` and its sleep), and two new ones: `reservationMs` and `handoverWaitMs`. No public option enforces as the same user (Q2 (a)): no override, no environment variable, no test-only public flag. `require` only makes a failed check refuse; it never makes one pass. The example and every same-user run are watch mode, and say so (Q2).
+No public option enforces as the same user (Q2 (a)): no override, no environment variable, no test-only public flag. MCPack's own tests reach enforce mode through this seam. The example and every same-user run are watch mode, and say so (Q2).
 
 ### 1.11 Tests, the CI job, and what unlocks `sameUserCheckReady` (Q14)
 
-**Unit tests through the seams (EN):** every row of §1.4's table and each status of each check; the `sudo` and `doas` vectors 1–21; the private and trusted sets; path components as given and resolved; journal entries; the code-tree walk, a link inside the trusted roots followed and one leading out refused, and the entry limit; WSL storage for a private and for a trusted path; macOS ACL allow and deny entries; `ELOOP` on a manifest; the order of `reason`; the startup, fallback, `require`, mode-record and hand-over texts; the hourly repeat on a fake timer, stopped by `destroy()`; the metric; the writer record (old and new; each inconsistent report refused); the keyless early return; a descriptor check that lowers the mode after the path check passed; `mcpack enforce check`'s exit codes and its listing of unverified items on exit 0; `journal verify`'s `writer:` and `mode:` lines.
+**Through the seams (EN):** every row and status of §1.4's table, `unreadable` only for `sudo` and `ancestor_user` and every other check failing when it can't see; vectors 1–26; both sets, every link hop (an intermediate link whose target another user owns), each journal subdirectory's entries, the code-tree roots up to `/`, links in and out of the trusted roots, an unlistable directory, the entry limit; a proxy upstream's command, `cwd`, path arguments and `upstreamCode`; the `PATH` directories; WSL marks and storage; macOS ACLs on paths and on components; the refused Node flags; the order of `failed`; the three lines; the metric; the writer record (old and new, each inconsistent report refused); `config.mode` refused; `mcpack enforce check`'s exit codes and its unverified items on exit 0; `journal verify`'s `writer:` lines.
 
-**The launcher (LA):** the reference launcher run by a test as another user (the CI job) and through the seams: Node's environment is exactly `PATH`, `HOME` and the token; no process's arguments contain the token (the CI job reads `/proc/<pid>/cmdline` of every process the launch made); an argument exits 64; a root-owned credential file is unreadable to it (the documented failure); the configuration of §1.3 passes `launcher` as it starts.
+**The launcher and `secretFiles` (LA):** run by the CI job as another user, and through the seams: Node's environment is exactly `PATH` and `HOME`; an argument exits 64; §1.3's configuration passes `launcher`. The secret is in the upstream's environment, not in MCPack's `process.env`, and in no process's arguments (the job reads `/proc/<pid>/cmdline` of every process the launch made); a symbolic link, mode 0644, another owner, an over-long file and an inner line break each refuse startup with their text; in enforce mode, a secret file whose directory others can write fails `owner` before the file is opened.
 
-**The startup order and the mode record (PIN):** a refused journal step starts no upstream (a counting upstream: zero starts); a failed upstream start and a tool drift each leave no writer record and no pin, and withdraw the reservation; a reservation's lease lapsing, then taken by the other mode, refusing the first copy at activation; a live reservation of the other mode refusing a second copy before its upstream starts; two copies started at once in each mode; the policy-hash comparison at activation; a hand-over in both directions, with a call in flight in an older copy (a handler held for 5 s): the new generation serves only after that call settled and its copy exited, and the older copy's queued batch after the announcement is refused (`journal.superseded`); a watch copy in D9 dispatching unrecorded learns of an announcement within a second; the hand-over wait timing out and a second start completing it; a crash after the announcement (the next start continues it; a copy of the other mode is refused); a key-switch startup (the announcement fixes the mode; a crash before activation keeps it); a torn startup batch; a copy killed after the reservation's `fsync`; compaction restating the record; a journal from before Phase 21 read as pinned `'enforce'`.
+**The mode across copies and the startup order (MODE):** a failed enforce check starts no upstream and opens no key or secret file (a counting upstream: zero starts); two copies of one generation, one given `config.enforce`: the second refused; a new generation of the other mode supersedes, both directions; the generation fence: an older copy's `authorized` batch queued before it learnt of the newer generation is refused `journal.superseded`, and the counting upstream sees no such call; the fingerprint's form 2.
 
 **The ADR-001 tests:**
 
 | Test | How |
 |---|---|
-| T-J2 | A rewritten journal with a declared remote store (a test store, `location: 'remote'`): startup refuses in configured watch, in a fallback to watch, and in enforce |
-| T-J4 (i) | The CI job: the gate started by a client of its own user, over a private fixture of that user's (so it reaches startup): watch, `reason: 'ancestor_user'`; the log line, metric and writer record captured; with `require: true`, startup refused |
-| T-J4 (ii) | The CI job: gate user `mcpack-gate`, unprivileged agent user `mcpack-agent`; private files owned by the gate user, code and launch chain owned by root; the reference launcher started through the grant of §1.3: enforce |
-| T-J4 (iii) | The gate as a service account started by the system service manager from a root-owned unit (a transient system service where the runner allows it; else through the seams, and in the board's runs): enforce |
-| T-J4 (iv) | A verified remote store and the same user: watch; `Tamper alarm: remote` |
-| T-J4 (v) | A declared store unreachable, or failing the comparison: startup refused in all three modes (configured watch, fallback, enforce) |
-| T-J4 (vi) | The reference file sink's store: `Tamper alarm: local (not off-machine)`; the mode unchanged |
-| T-J4 (vii) | A store with no checkpoint and a journal with records: refused until `enableCheckpointsAtSeq`, in all three modes |
-| T-J5 | The manifest, a `paths` entry (the credential file included) or the key file's directory owned by another user or with group or other access; a launch-chain or code file not root's, or writable by others; a directory component writable by others: watch, the path named. **The key file itself** with a bad owner or mode refuses startup, as `fileKeyProvider` does today |
-| T-J6 | An argument or variable outside the launcher's set (`--require`, `NODE_OPTIONS`); a `sudo` or `doas` grant naming the gate's user for another command, or the launcher with arguments or the caller's environment (through the seams: the gate's user can't read `sudoers` on the runner): watch, the reason named |
+| T-J2 | A rewritten journal with a declared remote store (`location: 'remote'`): startup refused in both modes |
+| T-J4 (i) | The CI job: the gate started by a client of its own user, over a private fixture of that user's: with `config.enforce`, refused naming `ancestor_user`; without it, watch, the report in the line, the metric and the writer record |
+| T-J4 (ii) | The CI job: gate user `mcpack-gate`, unprivileged agent `mcpack-agent`, private files the gate user's, code and launch chain root's, the reference launcher started through §1.3's grant: enforce |
+| T-J4 (iii) | A service account started by the system service manager from a root-owned unit (a transient service where the runner allows it; else the seams and the board's runs): enforce |
+| T-J4 (iv) | A verified remote store and the same user, without `config.enforce`: watch, `Tamper alarm: remote` |
+| T-J4 (v), (vii) | A declared store unreachable or failing the comparison; a store with no checkpoint over a journal with records, until `enableCheckpointsAtSeq`: refused in both modes |
+| T-J4 (vi) | The reference file sink's store: `Tamper alarm: local (not off-machine)`, the mode unchanged |
+| T-J5 | With `config.enforce`: the manifest, a `paths` entry, a secret file's or the key file's directory with another owner or group or other access; a launch-chain or code file not root's or writable by others; a component writable by others: refused, the path named. The key file itself refuses in both modes, as today |
+| T-J6 | An argument or variable outside the launcher's set (`--require`, `NODE_OPTIONS`); a grant naming the gate's user for another command, or the launcher with arguments or the caller's environment (through the seams: the gate's user can't read `sudoers` on the runner): refused, the check named |
 
-**The CI job** (`separate-user`, Linux; a new job in `.github/workflows/ci.yml`): creates `mcpack-gate`, `mcpack-agent` and `mcpack-approver`; installs the example's code, Node's link target and the reference launcher root-owned; puts the private files and the credential file (`/srv/mcpack-gate/private/upstream-token`, `mcpack-gate`, 0600, in a 0700 directory) in place; adds the one grant of §1.3; runs the example's agent as `mcpack-agent`. The runner's own passwordless `sudo` is an administrator's right (FU-15; the board's note on Q2), and the agent never runs as the runner, so the declaration is true. The enforce example's approver uses a verified approver token for `mcpack-approver`, through the TLS proxy and the socket, not the developer approver. macOS user creation in CI is a spike in the CI plan; the board's macOS run covers macOS either way.
+**The CI job** (`separate-user`, Linux, a new job in `.github/workflows/ci.yml`): creates `mcpack-gate`, `mcpack-agent` and `mcpack-approver`; installs the example's code, Node's link target and the launcher root-owned; places the private files and the upstream's secret file (`mcpack-gate`, 0600, in a 0700 directory); adds §1.3's one grant; runs the example's agent as `mcpack-agent`. The runner's own passwordless `sudo` is an administrator's right (FU-15; the board's note on Q2) and the agent never runs as the runner, so the declaration is true. The enforce example's approver uses a verified token for `mcpack-approver` through the TLS proxy and the socket. **The privilege readers against the real tools** (C21A-7): as root, the job installs each vector in a scratch `sudoers.d` file and a scratch `doas.conf` (OpenDoas installed for the job), runs `mcpack enforce check`, and compares each verdict with the tool's own (`sudo -n -l -U mcpack-agent`; `doas -C <file>` with the command). macOS user creation in CI is a spike in the CI plan; the board's macOS run covers macOS either way.
 
-**The example says what it runs in** (Q2): `npm run example:e2e` prints `watch mode: this run's agent and gate share a user, so the gate records and blocks nothing on risk (docs/enforce-mode.md)` before its checks. Its watch run has its own ready condition: `metrics().copy.mode` is `'watch'`, so it doesn't wait for an approver listener (today the example waits for `whenActive()`, `examples/e2e/gate.ts:169-175`, which rejects in watch, §2.6). Its enforce flow runs in the CI job.
+**The example says what it runs in** (Q2): `npm run example:e2e` prints `watch mode: this run's agent and gate share a user, so the gate records and blocks nothing on risk (docs/enforce-mode.md)` first, and its watch run is ready when `metrics().copy.mode` is `'watch'` instead of awaiting `whenActive()` (`examples/e2e/gate.ts:169-175`), which rejects in watch (§2.6). Its enforce flow runs in the CI job.
 
-**What the board sees before `sameUserCheckReady` becomes `true`** (Q14, carry 1). This acceptance is separate from the live test after the phases (§7.2), and the platform runs are judged separately from the seam tests:
+**What the board sees before `sameUserCheckReady` becomes `true`** (Q14, carry 1), separate from the live test after the phases (§7.2), the platform runs judged apart from the seams:
 1. The `separate-user` CI job green, with an unprivileged agent account.
 2. T-J2, T-J4 (i)–(vii), T-J5 and T-J6 passing.
-3. **An early check, before `docs/enforce-mode.md` claims anything for WSL:** whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password (`wsl.exe -u <user>`). Until it is done, the guide says "unverified", and WSL needs `windowsSideTrusted`.
-4. **One run by the board on its WSL machine and one on macOS,** each following `docs/enforce-mode.md` from a clean account: the gate user created, the launcher and grant installed (on macOS, with a root-owned Node as §1.3 says), `mcpack enforce check` run, then the gate started by the agent's account through the grant (C-R3-4: the grant verified on all three platforms, Linux being the CI job). Each run captures: the requested and effective mode, the reason, the startup or fallback line, `metrics().copy`, the writer record and the mode record (`mcpack journal verify`), and the launcher's environment check.
-5. Then, only on the board's explicit acceptance, one commit in 21A's last plan: `package.json:30-33` (`sameUserCheckReady: true`), `test/release-guard.test.ts:188-196` (the repository's expectation), and the guard's `sameUserCheckReady` texts (`scripts/release-guard.mjs:48-56`), which say the check "doesn't exist yet".
+3. **Before `docs/enforce-mode.md` claims anything for WSL:** whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password (`wsl.exe -u <user>`). Until then the guide says "unverified", and WSL needs `windowsSideTrusted`.
+4. **One board run on its WSL machine and one on macOS,** each following `docs/enforce-mode.md` from a clean account (on macOS with a root-owned Node), `mcpack enforce check` run, the gate started by the agent's account through the grant. **Each must reach a copy serving in enforce mode** (C21A-7, N13), and captures the startup line, `metrics().copy`, the writer record (`mcpack journal verify`) and the launcher's environment check.
+5. Then, only on the board's explicit acceptance, one commit in 21A's last plan: `package.json:30-33` (`sameUserCheckReady: true`), `test/release-guard.test.ts:188-196`, and the guard's texts (`scripts/release-guard.mjs:48-56`, which say the check "doesn't exist yet"). **The switch certifies the separate-OS-user check only** (G21A-13): with both switches `true` the guard can't tell 21A from 2.0.0. Publishing stays behind the board's publish checkpoint, which the guard names as the control (`scripts/release-guard.mjs:29-31`), and Phase 22's release; npm also refuses to publish `package.json`'s 1.1.1 again.
 
 ---
 
@@ -585,32 +440,31 @@ The mode record's waits take the journal's existing seams (`journalIo.switchWait
 
 21A's watch mode screens no response and keeps no session. Where 21B adds those, §0.5 names the place.
 
-### 2.1 What still blocks, stage by stage (Q4)
+### 2.1 What still blocks, stage by stage (Q4, S2)
 
-A copy whose effective mode is `'watch'` runs ADR-003 §1's stages. What enforce mode would refuse on risk, it records and forwards.
+A watch copy runs ADR-003 §1's stages. What enforce mode would refuse on risk, it records and forwards.
 
 | Stage | Enforce | Watch |
 |---|---|---|
-| Before the stages: a closing copy (`gate.closing`, v1 §15.1), or a superseded one (its commits refused, `src/serve.ts:1658`; its check-backs and searches, `src/gate.ts:911-917`, `:1287`) | Refused | **Refused**, the same answer. A superseded copy's refused commit looks like D9's (`evidence_unavailable`), but the draining hook answers `watch: false` (`src/serve.ts:782`), so the watch branch never dispatches for it |
-| 1 Raw scan, identity, transport limits (byte limit, `Host`, `Origin`, batch) | Refused | **Refused**, the same answer |
+| Before the stages: a closing copy (`gate.closing`, v1 §15.1), or a superseded one (its commits refused, `src/serve.ts:1658`, §1.7; its check-backs and searches, `src/gate.ts:911-917`, `:1287`) | Refused | **Refused**, the same answer |
+| 1 Raw scan, identity, transport limits (byte limit, `Host`, `Origin`, batch) | Refused | **Refused** |
 | 2 Role visibility (`role.not_visible`, `src/pipeline/stages.ts:603-605`) | `Unknown tool` | **The same** |
 | 3 `hold_id` check-back (`:608-617`) | Answered | **The same**: read-only, nothing runs. A watch generation makes no holds |
-| 4 `forbiddenFor` (`rules.forbidden`, `:620-623`) | Refused | **Refused** (a role rule, SC1) |
+| 4 `forbiddenFor` (`rules.forbidden`, `:620-622`) | Refused | **Refused** (a role rule, SC1) |
 | 5 Always-on argument checks: `parseLoose`'s `args.not_object`, `args.forbidden_key`, `args.too_deep`, `args.not_finite`, `args.wrong_type` (a non-JSON value), and `args.unknown_key` where the schema sets `additionalProperties: false` (`:925-976`) | Refused | **Refused**, always before the strict parse, so nothing malformed is forwarded |
-| 5 Strict parse of a rulebook tool's arguments (`parseStrict`: `required`, types, enums, patterns, lengths, unknown keys of an open schema), `target.*`, `measure.*` (`:651-675`) | Refused | `wouldBe: { outcome: 'deny', stage: 'arguments' }`; forwarded as sent (§2.4) |
+| 5 Strict parse of a rulebook tool's arguments (`parseStrict`), `target.*`, `measure.*` (`:651-670`) | Refused | `wouldBe: { outcome: 'deny', stage: 'arguments' }`; stages 6 and 7 skipped (§2.4) |
 | 6 The clock alarm (`clock.unavailable`, `:678-682`) | Refused | `wouldBe` deny, `'clock'` |
-| 6 Plan checks (`plan.*`, `:711-728`), `plan.watch_only` included | Refused, with the plan hint | `wouldBe` deny, `'plan'` |
+| 6 Plan checks (`plan.*`, `:711-728`), and a plan a watch copy approved that enforce would have held or denied (§2.3) | Refused, with the plan hint | `wouldBe` deny, `'plan'`; `plan.pending` for a would-be held plan, `plan.unknown` for a would-be denied one (enforce would have no plan) |
 | 6 or 9 Rolling caps (`quota.rolling_cap`, `:732-734`) | Refused | Evaluated for this call alone (§2.5); `wouldBe` deny, `'rolling_cap'` |
 | 7 The rule engine (`denyIf`, `hold.when`, the threshold), then the configured engine (`:743-770`) | `deny` refuses; `hold` goes to stage 8 | `wouldBe` deny or hold, `'rules'` or `'engine'`, whichever gave the strictest outcome (deny over hold) |
-| 8 Hold admission | Held, or refused | **Not run:** nothing is held. Its checks that need no stored state are evaluated: `hold.no_approver`, `hold.approvers_incompatible` (§4), `hold.request_too_large`, `hold.facts_unshowable` give `wouldBe` deny, `'hold'`. Its admission limits and the store aren't: such a call is `wouldBe` hold |
-| 9 Reservation, then dispatch | Reserved | **Not run:** every tool goes through the unreserved path (`authorizeUnreserved`, `src/pipeline/reserve.ts:902-924`): an `authorized` record durable before dispatch, a `completed` record after, no reservation, no operation ID, so no idempotency key and none of MCPack's `_meta` keys (`src/gate.ts:1104`) |
-| D9 | Refused | Dispatched unrecorded, under an opening `gap` record (§2.7) |
+| 8 Hold admission | Held, or refused | **Not run:** nothing is held. Its checks that need no stored state give `wouldBe` deny, `'hold'`: `hold.no_approver`, `hold.approvers_incompatible` (§4), `hold.request_too_large`, `hold.facts_unshowable`, and `record_too_large` for a `held` record §5.3 can't fit. Its admission limits and the store aren't evaluated: such a call is `wouldBe` hold |
+| 9 Reservation, then dispatch | Reserved | **Not run:** every tool takes the unreserved path (`authorizeUnreserved`, `src/pipeline/reserve.ts:902-924`): an `authorized` record durable before dispatch, a `completed` record after, no reservation, no operation ID, so no idempotency key, none of MCPack's `_meta` keys (`src/gate.ts:1104-1113`), no reconcile (only MCPack sets an operation ID, §3.1) and no handler timeout (§1.7) |
+| The record | `record_too_large` refuses (§5.3) | `wouldBe` deny, `'record'`, when enforce's fitting (steps 1–5) couldn't fit the `authorized` record; the watch record is fitted and the call forwarded |
+| D9 | Refused | **Refused,** the same answer (S2, §2.7) |
 
-- **Evaluation order is enforce's.** The first stage that would refuse decides `wouldBe`, and no later stage is evaluated, as in enforce (ADR-003 §1; PH-3: an engine is never evaluated for a call without a usable plan). At stage 7 a `deny` stops the loop and a `hold` doesn't, as today (`stages.ts:769-770`).
-- **Never refused on risk.** A forwarded call is refused only by the rows marked **Refused**, never by D9, and never by its own record's size (§5.3: a watch record's core always fits).
-- **Watch takes no person's turn** (D-18-46): there is nothing to reserve, so no `quota.queue_full`.
-- **Configured watch and a fallback** behave the same here.
-- **Hook point (21B):** the response hook runs on a forwarded call that reached stage 7; in 21A none runs.
+- **Evaluation order is enforce's:** the first stage that would refuse decides `wouldBe`, and no later stage is evaluated (ADR-003 §1; PH-3: no engine runs for a call without a usable plan). At stage 7 a `deny` stops the loop and a `hold` doesn't (`stages.ts:769-770`).
+- **An engine's verdict is its answer when told `mode: 'watch'`** (`CallContext.mode`, `src/contracts.ts:238`): an engine that branches on the mode makes the prediction its own (C21A-13).
+- **Never refused on risk:** only the rows marked **Refused**. Every forwarded call carries its arguments as sent (§2.4; G21A-11). Watch takes no person's turn (D-18-46), so no `quota.queue_full`. **Hook point (21B):** the response hook on a forwarded call that reached stage 7.
 
 ### 2.2 `wouldBe` and `cumulativeSkipped` **[PUBLIC, STABLE]** (Q6, Q5)
 
@@ -624,8 +478,8 @@ Two optional fields on `CallerEvidenceRecord` (`src/contracts.ts:409-433`), and 
  * @since v2.0 (Phase 21)
  */
 export type WouldBeStage =
-  | 'arguments' | 'clock' | 'plan' | 'rolling_cap' | 'rules' | 'engine' | 'hold'   // calls
-  | 'plan_targets' | 'plan_caps' | 'plan_engine' | 'plan_admission'                // declare_intent
+  | 'arguments' | 'clock' | 'plan' | 'rolling_cap' | 'rules' | 'engine' | 'hold' | 'record'   // calls
+  | 'plan_targets' | 'plan_caps' | 'plan_engine'                                               // declare_intent
   | (string & {});
 
 // CallerEvidenceRecord gains:
@@ -638,20 +492,19 @@ export type WouldBeStage =
   readonly wouldBe?: { readonly outcome: 'deny' | 'hold'; readonly stage: WouldBeStage };
   /**
    * Watch mode only (docs/contracts.md §9.10): enforce mode's cumulative checks that this decision evaluated for this
-   * call alone, because watch mode charges no quota. Sorted; absent when none applied. An open set of values: readers
-   * ignore one they don't know.
+   * call or plan alone, because watch mode charges no quota and simulates no admission. Sorted; absent when none
+   * applied. An open set of values: readers ignore one they don't know.
    *
    * @since v2.0 (Phase 21)
    */
-  readonly cumulativeSkipped?: readonly ('approval_window' | 'plan_usage' | 'rolling_cap' | (string & {}))[];
+  readonly cumulativeSkipped?: readonly ('approval_window' | 'plan_usage' | 'rolling_cap' | 'plan_admission' | (string & {}))[];
 ```
 
-- **Stages are names, not numbers,** so a later release can move or split a stage without breaking a reader (ADR-003's numbers stay the docs' way to explain them).
-- **On which records:** `wouldBe` on the `authorized` record of a call a watch copy forwarded, and on a watch copy's `plan` record of an approved `declare_intent`; never on `completed`, `denied` or any other record; never in enforce mode. `cumulativeSkipped` on `authorized` records only, listing the checks that applied to the call (§2.5) and that it reached: a call refused, or would-refused, before stage 6 lists none. A D9 gap has neither: its decisions have no record (§2.7).
-- **One decision record per call** (the board's Q6 answer), followed by its completion record. The `authorized` record says what happened (`outcome: 'allow'`) and what enforce would have done (`wouldBe`). No second decision record, no new phase, no marker rule IDs: core writes no `watch.*` rule ID.
-- **`rulesFired`** holds the rules that fired, as enforce would record them: the refusing stage's rule (`plan.required`, `args.missing_required`, `clock.unavailable`), or every engine's hits. Under the 16-rule cap (`src/state/records.ts:99-100`) the verdict can't be lost: it is in `wouldBe`, and fitting keeps the deciding rule first (§5.3).
-- **The strictest outcome wins:** a stage-7 `hold` from the rule engine and a `deny` from the configured engine give `{ outcome: 'deny', stage: 'engine' }`.
-- **Readers** ignore both fields until they use them. A sink stores them as given (v1 §9.4 rule 4).
+- **Stages are names, not numbers,** so a later release can move or split a stage (ADR-003's numbers stay the docs' way to explain them).
+- **On which records:** `wouldBe` on a watch call's `authorized` record and on a watch `plan` record of an approved `declare_intent`, never elsewhere and never in enforce mode. `cumulativeSkipped` on the same records: on `authorized`, the checks of §2.5 the call reached (none for a call refused, or would-refused, before stage 6); on a watch `plan` record, always `plan_admission` (§2.3).
+- **One decision record per call** (Q6), then its completion record: `outcome: 'allow'` says what happened, `wouldBe` what enforce would have done. No second record, no new phase, no `watch.*` rule ID.
+- **`rulesFired`** holds what enforce would record: the refusing stage's rule, or every engine's hits. The verdict can't be lost to the 16-rule cap (`src/state/records.ts:99-100`): it is in `wouldBe`, and fitting keeps the deciding rule first (§5.3).
+- **The strictest outcome wins:** a rule-engine `hold` and a configured engine's `deny` give `{ outcome: 'deny', stage: 'engine' }`. Readers ignore both fields until they use them; a sink stores them as given (v1 §9.4 rule 4).
 
 ### 2.3 Plans in watch mode
 
@@ -664,23 +517,20 @@ export type WouldBeStage =
 | 3 Every tool's refusing checks (`:601-622`): visibility and `forbiddenFor`, measures and targets | `plan.tool_not_visible`, `plan.tool_forbidden`, `plan.no_measure`, `plan.no_target`, `plan.target_shape`, `plan.target_pattern` | Refused. **In watch the loop runs over every tool before anything is recorded as would-be:** today it returns at the first failing check, `plan.sensitive_without_targets` included (`:626-628`), which in watch would skip later tools' refusing checks |
 | 4 Sensitive targets | `plan.sensitive_without_targets` | `wouldBe` deny, `'plan_targets'` |
 | 5 Caps | `plan.above_cap`, `plan.no_cap`, `plan.no_measure_cap` (a hold) | `wouldBe` hold, `'plan_caps'` |
-| 6 The engine (`:750-779`) | `plan.engine_deny`, `plan.no_approver`; an engine `hold` | `wouldBe` deny or hold, `'plan_engine'`; an engine deny overrides a caps hold |
-| 7 Simulated admission: what enforce's admission would have said | `plan.deployment_limit`, `plan.above_cap_limit`, `plan.pending_hold_limit` | `wouldBe` deny, `'plan_admission'`, judged by `admit` (`src/plans/admission.ts:231-272`) against **simulated** records (`admission/watch-sim/…`), where a plan enforce would have held weighs 2 deployment-wide, counts as a pending hold until its expiry or the minimum hold lifetime (`PLAN_HOLD_MIN_COUNT_MS`, 15 minutes, `:35`), whichever is later, and, when above a cap, counts in the day's above-cap window, exactly as enforce counts them (`:240-258`) |
-| 8 Actual admission (bounds on stored state) | `plan.deployment_limit`, `plan.rate_limit`, `plan.open_limit` | Refused, judged against **actual** records (`admission/watch/…`), where a watch plan weighs 1 and holds nothing |
-| 9 The record and the store | `record_too_large` (`:811-826`), `plan.seal_limit`, `plan.store_contention`, `plan.store_refused` | Refused, as in enforce. Plan records are never cut, in either mode |
+| 6 The engine (`:750-779`) | `plan.engine_deny`, `plan.no_approver`, `plan.approvers_incompatible` (§4); an engine `hold` | `wouldBe` deny or hold, `'plan_engine'`; an engine deny overrides a caps hold |
+| 7 Admission, over watch's own records | `plan.deployment_limit`, `plan.rate_limit`, `plan.open_limit`, `plan.above_cap_limit`, `plan.pending_hold_limit` | Refused, judged by `admit` (`src/plans/admission.ts:231-272`) against `admission/watch/user/<person digest>` and `admission/watch/deployment`, where a watch plan weighs 1 and holds nothing; a refusal takes a creation-rate token as in enforce (`plan-store.ts:925`). These bound what watch stores; they don't predict enforce's admission, which `cumulativeSkipped: ['plan_admission']` says |
+| 8 The record and the store | `record_too_large`, `plan.seal_limit`, `plan.store_contention`, `plan.store_refused` | Refused, as in enforce (§5.3 on plan records) |
 
-- **The engine's rule IDs are kept** on a `plan` record whose engine denied, in both modes. Today `plan.engine_deny` drops them (`:769-771`: the hits are pushed, then `deny` records only its own rule), against Q6's "the triggering rule IDs kept".
-- **Watch's own admission records** (A-16): the actual (`admission/watch/user/<person digest>`, `admission/watch/deployment`), which bound what watch stores, and the simulated (`admission/watch-sim/user/<person digest>`, `admission/watch-sim/deployment`), which say what enforce would have refused. So a simulated hold never takes actual storage, and actual storage never hides a would-be refusal. Watch plans never take enforce's capacity (`admission/deployment`, `src/plans/plan-store.ts:100`), in a generation or across one. Actual admission refuses whatever the simulation said; the simulation counts a plan only when enforce would have admitted it.
-- **A content-key switch doesn't carry** watch's per-person admission records (§8 item N7): its carried list is one state record today (`mcpack/carried`, `announceSwitch`, `src/journal/file-store.ts:1980-1996`), which 21A doesn't grow. The deployment-wide records aren't keyed by person, so they survive the switch and keep bounding watch's storage.
-- **A refused plan blocks no tool call in watch:** a call without a usable plan is forwarded with `wouldBe: { outcome: 'deny', stage: 'plan' }`.
-- **A plan declared in watch never works in enforce.** Its internal plan record is marked `watch: true` [INTERNAL]. Every enforce path that uses a plan refuses it, **after** the principal check (a foreign handle still gets the unknown-handle answer first, PH-2), with the hint an unknown handle gets and the rule `plan.watch_only` (§5.5): stage 6's plan check, the run on approval's plan re-check (`src/approvals/run.ts`), and a reconcile retry's plan check (`src/pipeline/reserve.ts:1117-1125`).
+- **The engine's rule IDs are kept** on a `plan` record whose engine denied, in both modes; today `plan.engine_deny` drops them (`:769-771`), against Q6's "the triggering rule IDs kept".
+- **Watch's admission records** (A-16) never take enforce's capacity (`admission/deployment`, `src/plans/plan-store.ts:100`). Being under `admission/`, they are carried by a content-key switch while live (`src/journal/switch.ts:357-362`) and tagged and dropped by compaction (`src/journal/compaction.ts:318`, `:341-349`, `:484`) exactly as enforce's per-person records (C21A-11). The combined draft's simulated admission is withdrawn (C21A-13).
+- **The disposition is stored** [INTERNAL]: a watch plan record carries `watch: { wouldBe: 'deny' | 'hold' | null }`, which a watch copy's stage 6 reads (§2.1). A call without a usable plan is still forwarded, with `wouldBe` deny `'plan'`.
+- **`plan.watch_only`, enforce mode only** (G21A-6). Still needed: plans outlive generations and bind only to the policy hash (`plan.policy_changed`, `src/plans/plan-store.ts:554`), which the mode doesn't change, so an enforce generation would otherwise accept a plan no person approved. The plan check (`check`, `:542-560`, used by stage 6, `src/pipeline/stages.ts:720`, and the run's re-check, `src/approvals/run.ts:342`) refuses a plan whose record has `watch`, right after the policy check, with the hint `expired`, as `plan.policy_changed`: the agent declares again. The reconcile's own plan check (`src/pipeline/reserve.ts:1120-1125`) refuses it the same.
 
-### 2.4 A strict-parse failure in watch (Q4)
+### 2.4 What a watch call forwards, and a strict-parse failure (Q4)
 
 - **The always-on checks first** (§2.1): a call they refuse is refused.
-- **Forwarded as sent:** the copy the always-on checks made (`parseSent(schema, raw, true)`, as the P1-5 path does today, `stages.ts:635`, `:940-942`), reserved arguments (`plan_handle`, `hold_id`) removed, keys in the parsed object's order (§3.9).
-- **Recorded:** `authorized` with `wouldBe: { outcome: 'deny', stage: 'arguments' }` and the failed rule (`args.<reason>`, `target.<reason>`, `measure.missing` or `measure.invalid`). `argHash` is the argument hash of the canonical form of that copy (§5.1).
-- **Skipped:** stages 6 and 7 (no strictly validated arguments to give an engine; v1 §3.1 says `CallContext.args` is "already strictly validated").
+- **Every forwarded call carries the arguments as sent:** the copy the always-on checks made (`parseSent(schema, raw, true)`, as the P1-5 path does today, `stages.ts:634-640`, `:940-942`), reserved arguments (`plan_handle`, `hold_id`) removed, keys in the parsed object's order (§3.9). Stage 7 and `argHash` read the canonical form, as in enforce. **A request that omits `arguments`** is forwarded without them by wrap and proxy mode (today the pipeline substitutes `{}`, `src/pipeline/stages.ts:625`, and the client backend always sends `arguments`, `src/backend.ts:601`; both change in watch mode); a build-mode handler still receives `{}` (C21A-16).
+- **A strict-parse failure** is forwarded as sent and recorded: `authorized` with `wouldBe: { outcome: 'deny', stage: 'arguments' }` and the failed rule (`args.<reason>`, `target.<reason>`, `measure.missing` or `measure.invalid`). Its `argHash` is the argument hash of the canonical form of the copy forwarded (§5.1). Stages 6 and 7 are skipped (no strictly validated arguments to give an engine; v1 §3.1 says `CallContext.args` is "already strictly validated").
 
 ### 2.5 Quotas in watch: not charged (Q5)
 
@@ -703,41 +553,34 @@ export type WouldBeStage =
 |---|---|
 | `drain`, `compaction` | Run as in enforce: the trail must reach the sink, and the journal still grows |
 | `sweep`, `events` | Run as in enforce: plans expire, and holds left by an earlier enforce generation still expire and have their events delivered |
-| `listener` | **Not taken.** `createApproverListener()` resolves a listener that never binds (a fallback must not crash a script that only creates one); `active` stays false; **`whenActive()` rejects at once** with `Error('MCPack: this copy runs in watch mode, so its approver listener never listens.')`, so a script that waits for readiness learns why. One operator line [DOCUMENTED]: `MCPack: this copy runs in watch mode, so its approver listener doesn't listen: a watch copy approves nothing.` |
-| `handle.approvals` | `decide` and `act` answer `{ ok: false, reason: 'watch_mode' }` before reading or writing. **`'watch_mode'` is a new `ApprovalRefusal` member** (`src/approvals/rule-ar.ts:70-89`): "this copy runs in watch mode; approve from a copy of an enforce generation". The approver API answers HTTP 409 `{"error":"watch_mode"}`. `list`, `get`, `deadLetters` and `deadLetter` answer as in enforce |
+| `listener` | **Not taken.** `createApproverListener()` resolves a listener that never binds, so one script serves a deployment in either mode; `active` stays false; **`whenActive()` rejects at once** with `Error("MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.")`. One operator line [DOCUMENTED]: `MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.` |
+| `handle.approvals` | `decide` and `act` answer `{ ok: false, reason: 'watch_mode' }` before reading or writing. **`'watch_mode'` is a new `ApprovalRefusal` member** (`src/approvals/rule-ar.ts:70-89`; so of `DeadLetterRefusal`, `src/approvals/dead-letter.ts:196`): "this deployment runs in watch mode; nothing is approved here". The approver API answers it as every refusal but `journal_unavailable`: `REFUSAL_STATUS` gains `watch_mode: 409`, and the body is `{"ok":false,"reason":"watch_mode"}` (`refusalAnswer`, `src/approver/routes.ts:69-87`, `:220-223`; G21A-12). `list`, `get`, `deadLetters` and `deadLetter` answer as in enforce |
 | The clock alarm (D-18-51) | Raised, cleared, recorded (`clock` records) and logged as in enforce; sweeps pause as in enforce. A call enforce would refuse `clock.unavailable` is forwarded with `wouldBe` deny `'clock'`; `metrics().clock.refusals` and `decisions.refusedClock` don't count it. A plan is refused (§2.3) |
-| The fallback line | Hourly, as §1.6 |
 
-### 2.7 D9 in watch, and D9 at dispatch (Q11's D9 part; not covered, item 7; A-24; C-R3-8)
+### 2.7 D9 in both modes (S2; Q11's D9 part as amended; not covered, item 7)
 
-**Before dispatch** (the pipeline's question, `hooks.journal`, `stages.ts:641-642`, `:777`, `:792`): `watch: true` comes from the effective mode (`src/serve.ts:615` reads `evidenceIo.watch` today, a test seam). The call is dispatched with nothing recorded, and counted.
+**D9 refuses in watch mode as in enforce** (S2, amending Q4's list and Q11's "D9 in watch writes a gap record"): when evidence can't be recorded (the buffer at its limit, low disk, a journal failure), a call that would run and a plan that would be approved get the generic refusal under the cause's rule. Evidence before acting holds in both modes; nothing is dispatched unrecorded.
 
-**How an unrecorded dispatch is reported** (no 21B mechanism):
-- **The opening `gap` record** (A-24): before the first unrecorded dispatch of an episode (the first since the copy started, or since a `gap` record that ended an episode), the copy commits, durably, a `gap` record with `cause: 'unrecorded'` and `gapCount: 0`: "unrecorded dispatches start here". It is a gate record with no outcome, so D9 lets it through (`isOrdinaryBatch`, `src/evidence/buffer.ts:124-133`), and under the `buffer` and `disk` causes it is written. Calls that arrive while it is being written wait for it, at most the durable-wait timeout, then dispatch. Watch never blocks on D9: if it can't be written (the journal failed, or its wait timed out), the copy dispatches anyway and logs once per episode [DOCUMENTED]: `MCPack: error: watch mode forwarded calls that couldn't be recorded, and the journal couldn't note it either; if this copy stops before the journal recovers, its count of them is lost.`
-- **Counting `gap` records:** while the episode lasts, every 60 s on the steady clock, and once D9 ends, a `gap` record with the count since the last one (`gapCount` at least 1). The episode ends with the record written after D9 ended.
-- **Stable IDs, and the ultimate outcome awaited:** each `gap` record is built once, with its decision ID (`gap_…`) and its count frozen, and committed with its evidence key expected absent (`withRecords`, `src/state/records.ts:168-190`). A retry commits the same record again: a version conflict on its key means an earlier attempt landed, which counts as written. A durable-wait timeout is waited out (`onLate`, `src/state/store.ts:139-140`) or retried with the same record, never under a new ID. Dispatches after the freeze go to the next record. Today `writeGap` makes a new ID on every attempt (`src/evidence/buffer.ts:392`) and, after a timeout, retries the same count under a new one, so a late landing and the retry would both count.
-- **`gapCount` is a lower bound:** a copy that stops loses its count since its last `gap` record; the opening record still says the episode began. `metrics().evidence.unrecorded` counts this copy's unrecorded dispatches and `gapRecords` its `gap` records (`src/metrics.ts:112-113`); the D9 alert line says `calls continue unrecorded` (`d9AlertLine`, `src/evidence/buffer.ts:108-110`).
-- **The `gap` record keeps its shape** (v1 §9.1): §0.4 item 2's second bullet closes with no change of shape. `gapCount: 0` is a new value (B-21A-17).
-- **A superseded copy** refuses instead (§1.7 R5), and a watch copy dispatching unrecorded catches up at most once a second before such a dispatch.
-- **Hook point (21B):** a session repair goes here, before the dispatch.
+**Deleted** (G21A-5 and C21A-4 dissolve with them): D9's internal watch branch (D-19-25): the buffer's `watch` option, go-ahead and `gap` writer (`src/evidence/buffer.ts:40-44`, `:148-149`, `:188`, `:220`, `:333-345`, `:375-408`), the pipeline's unrecorded dispatches (`src/pipeline/stages.ts:641-643`, `:793`, `:797`), the `evidenceIo.watch` seam (`src/serve.ts:273-274`, `:615`) and the draining hook's `watch: false` (`:782`); the `gap` cause `'unrecorded'` (`src/contracts.ts:447`, `:452`; `src/journal/format.ts:97`; `docs/contracts.md:975-980`); `metrics().evidence.unrecorded` (`src/metrics.ts:113`); `d9AlertLine`'s watch wording (`src/evidence/buffer.ts:108-110`). `evidence.gapRecords` stays: it also counts a repaired torn tail's `gap` record (`:432-434`).
 
-**At the commit of the `authorized` record,** after the question passed (D9 can start in between). The commit's cause is captured when it is refused:
+**At the commit of the `authorized` record,** after the pipeline's question passed (D9 can start in between). The commit's cause is captured when it is refused; both modes:
 
-| The commit's answer | Enforce | Watch |
-|---|---|---|
-| `evidence_unavailable` (D9 refused the batch; `buffer.ts:113`, `:357`) | Refused with the cause's rule as it stood at the refusal (`evidence.buffer_full`, `journal.disk_low`, `journal.failed`), counted in `refusedD9`. **Today it is `quota.store_refused`** (`D9_RULES` maps only `durable_timeout` and `journal_failed`, `src/pipeline/reserve.ts:422-425`, `:912`): fixed | Dispatched unrecorded, as above; a superseded copy refuses instead |
-| `journal_failed` | Refused `journal.failed`, counted in `refusedD9` | Dispatched unrecorded |
-| `durable_timeout` | Refused `journal.durable_timeout` (today) | Dispatched once. The batch stays queued and may still land, or fail later. **Its ultimate outcome is tracked by decision ID:** the copy holds the call's `completed` record until then; if the `authorized` batch lands (`onLate`), the `completed` follows; if it fails, the `completed` is dropped and the dispatch counted, once, in a `gap` record (the episode's next one, or one written for it alone when no episode is open). No `completed` record is ever written without its `authorized` |
-| `record_too_large` | Refused `record_too_large` | Not reached: a watch `authorized` record is fitted before it is committed (§5.3) |
+| The commit's answer | Both modes |
+|---|---|
+| `evidence_unavailable` (D9 refused the batch; `buffer.ts:113`, `:353-358`) | Refused with the cause's rule as it stood at the refusal (`evidence.buffer_full`, `journal.disk_low`, `journal.failed`), counted in `refusedD9`. **Today it is `quota.store_refused`** (`D9_RULES` maps only `durable_timeout` and `journal_failed`, `src/pipeline/reserve.ts:422-425`, used at `:912`): fixed |
+| `journal_failed` | Refused `journal.failed`, counted in `refusedD9` |
+| `durable_timeout` | Refused `journal.durable_timeout` (today) |
+| `record_too_large` | Enforce: refused `record_too_large`. Watch: not reached, since the record is fitted first (§5.3) |
+| A superseded copy | Refused `journal.superseded` (the draining hook, `src/serve.ts:782`; the generation fence, §1.7) |
 
-- **One dispatch.** Every row dispatches the tool at most once; a test drives each row and counts deliveries.
+- **One dispatch at most,** and none without its durable `authorized` record; a test drives each row and counts deliveries.
 - **A `completed` record** is never refused by D9 (`completed` and `uncertain` aren't ordinary, `buffer.ts:116`); a journal failure loses it as a crash would.
 
 ### 2.8 Analytics and metrics in watch
 
-- **Analytics** (`src/evidence/analytics-view.ts`): a forwarded call is a `call` event (its `completed` record, outcome `allow`), whatever `wouldBe` says; role and `forbiddenFor` refusals are `denial` events.
+- **Analytics** (`src/evidence/analytics-view.ts`): a forwarded call is a `call` event (its `completed` record, outcome `allow`), whatever `wouldBe` says; refusals are `denial` events.
 - **`metrics().decisions`:** `allowed` counts forwarded calls; `denied` counts refusals; `held` stays 0 in watch.
-- **`wouldDeny` and `wouldHold` [PUBLIC, STABLE]** (A-5; required members, B-21A-13):
+- **`wouldDeny` and `wouldHold` [PUBLIC, STABLE]** (A-5; required members, B-21A-14):
 
   ```ts
   readonly decisions: {
@@ -754,30 +597,29 @@ export type WouldBeStage =
   };
   ```
 
-  Both are 0 in an enforce copy. `v` stays 1.
+  Both are 0 in an enforce copy. `v` stays 1. `evidence.unrecorded` is removed (§2.7).
 
 ### 2.9 Admission in watch, and a journal with enforce usage (Q5; A-7, A-13)
 
-- **Configured watch admits what configured enforce admits:** a gated deployment needs `journal.dir`, `keys` and a sealed manifest, and its rulebook an entry for every tool. So one configuration runs in both modes, and the watch trail is durable. `gated` (`src/serve.ts:588`, today enforce only), `assertStoreAllowed` (`src/state/test-only.ts:48`), the sealing check (`assertSealed`, `src/serve.ts:958-968`, today enforce only) and the rulebook's completeness (`src/rulebook/validate.ts:792-803`) apply in both modes. **ADR-001 amendment** (A-7): ADR-001 line 100 allows the in-memory store "for tests, and watch mode"; from Phase 21 it is for tests only.
-- **The static principal over HTTP is refused in every mode, gated or not** (A-13), as enforce refuses it today (`src/identity/static.ts:105-117`); `identity.allowStaticOverHttp: true` no longer opens it in 2.0. The developer approver's HTTP refusal already ignores the mode (`src/serve.ts:1152-1157`).
-- **A roles-only deployment** (no rulebook, no engine) runs without a journal in either mode, as today (D-19-04), and blocks the same in both.
-- **Over a journal an earlier enforce generation used** (a deployment switched to watch by a new generation, through §1.7 R4):
-  - stored usage windows, rolling caps and plan counters are neither read for watch's decisions nor changed; they expire with their windows, and a later enforce generation finds them as they were left;
-  - an enforce plan still alive is checked as enforce checks it, its `used` read as zero (§2.5);
-  - pending holds stay pending; no listener runs in watch, so they expire at their deadline. Dead letters wait for an operator, and a watch copy refuses their actions (`'watch_mode'`): settle them before switching.
+- **Watch admits what enforce admits** (A-7): a gated deployment needs `journal.dir`, `keys`, a sealed manifest and a complete rulebook, so one configuration runs in both modes and the watch trail is durable. `gated` (`src/serve.ts:588`), `assertStoreAllowed` (`src/state/test-only.ts:48`), `assertSealed` (`src/serve.ts:958-968`) and the completeness check (`src/rulebook/validate.ts:792-803`), today enforce's, apply in both modes. ADR-001 line 100's "for tests, and watch mode" for the in-memory store becomes "for tests only".
+- **The role rules are the same:** `snapshotRoleConfig` takes the mode but already gives every mode enforce's rules (`src/roles.ts:16-19`, `:160`; called at `src/serve.ts:640`); default deny stays.
+- **The static principal over HTTP is refused in every mode, gated or not** (A-13), as enforce refuses it today (`src/identity/static.ts:105-117`); `identity.allowStaticOverHttp: true` no longer opens it. The developer approver's HTTP refusal already ignores the mode (`src/serve.ts:1152-1157`).
+- **A deployment with neither rulebook nor risk engine** runs without a journal in either mode, as today (D-19-04).
+- **Over a journal an enforce generation used** (§1.7): usage windows, rolling caps and plan counters are neither read for watch's decisions nor changed, and expire with their windows; a live enforce plan is checked as enforce checks it, its `used` read as zero (§2.5); pending holds expire at their deadline (no listener runs in watch); dead letters wait for an operator, and a watch copy refuses their actions (`'watch_mode'`), so settle them before switching.
 
 ---
 
 ## 3. `_meta` (Q7; amendments A-1 and A-15, reversing RA-11)
 
-**Today** the gate never forwards the caller's `_meta` (RA-11; D-18-17): the wire handler doesn't pass it to `callTool` (`src/gate.ts:1370-1377`), and the backends send only MCPack's two keys (`src/backend.ts:24-38`, `:589-605`; `docs/proxy.md:63`). `stripMcpackMeta` (`src/canonical.ts:455-468`) exists, but nothing in `src/` calls it. Results pass back unchanged, `_meta` included (`checkedResult`, `src/backend.ts:295-297`). **From Phase 21** this section is the rule, in a new v1 §4.5. RA-11's own test (an agent's `mcpack/` keys never reach the upstream, ADR-003 line 315) still holds. Both round-3 reviews signed this section; it is carried as signed, with its 21B references turned into hook points.
+**Today** the gate never forwards the caller's `_meta` (RA-11; D-18-17): the wire handler doesn't pass it to `callTool` (`src/gate.ts:1370-1377`), and the backends send only MCPack's two keys (`src/backend.ts:24-38`, `:589-605`; `docs/proxy.md:63`). `stripMcpackMeta` (`src/canonical.ts:455-468`) exists, but nothing in `src/` calls it. Results pass back unchanged, `_meta` included (`checkedResult`, `src/backend.ts:295-297`). **From Phase 21** this section is the rule, in a new v1 §4.5. RA-11's own test (an agent's `mcpack/` keys never reach the upstream, ADR-003 line 315) still holds. Both round-3 reviews signed this section, and both round-1 reviews signed it with changes, which are in it.
 
 ### 3.1 Where the caller's `_meta` enters [INTERNAL plumbing, behaviour as stated]
 
-- **The wire handler** passes the request's `_meta` (`ctx.mcpReq._meta`, `@modelcontextprotocol/server` 2.4.0, `dist/src-DdvbAHrR.mjs:6526`) to `callTool` as a new internal option, `callerMeta`.
+- **What the gate sees:** the request's `_meta` as the SDK hands it to the handler (`ctx.mcpReq._meta`, `@modelcontextprotocol/server` 2.4.0, `dist/src-DdvbAHrR.mjs:6526`). The SDK has already lifted the envelope keys `protocolVersion`, `clientInfo`, `clientCapabilities` and `logLevel` (each under `io.modelcontextprotocol/`) out of it (`liftWireOnlyMaterial` and `RESERVED_ENVELOPE_META_KEYS`, `:6077-6082`, `:6100-6126`), and has validated the request against its wire schema (`:6863-6869`), so from the wire a `_meta` that isn't an object never reaches the gate. Every count below (`received`, `dropped`) is over the keys the gate sees (C21A-12). A `_meta` that isn't a plain object is treated as none.
+- **The wire handler** passes it to `callTool` as a new internal option, `callerMeta`.
 - **The internal operation ID is separate.** Today `callTool` reads `mcpack/operation-id` from `opts.meta` (`src/gate.ts:1280-1283`, `OPERATION_META_KEY` `:637`). It becomes its own internal option, `operationId?: string`, which only MCPack's code and tests set. Nothing read from `callerMeta` can set an operation ID, an idempotency key or an execution ID.
 - **`call_tool`:** the outer request's `_meta` is the inner call's, judged by the resolved inner tool's rule.
-- **The copy.** A `_meta` that isn't a plain object counts as none: its record is `{ received: [], dropped: 1, hash: null }` (§3.5). Otherwise its own enumerable keys are copied, in the parsed object's own-key order (integer-like keys first, ascending, then the rest as sent: how every JavaScript object, the SDK's included, orders them), into a null-prototype object. The raw scan has already refused duplicate keys, `__proto__`, `constructor`, `prototype` and depth over 64 in the whole message (stage 1).
+- **The copy:** its own enumerable keys, in the parsed object's own-key order (integer-like keys first, ascending, then the rest as sent: how every JavaScript object, the SDK's included, orders them), into a null-prototype object. The raw scan has already refused duplicate keys, `__proto__`, `constructor`, `prototype`, lone surrogate escapes and depth over 64 in the whole message (stage 1).
 - **The outgoing `_meta`** is built fresh, as a plain object: the caller keys that pass §3.2, then MCPack's own keys (`mcpack/idempotency-key`, `mcpack/execution-id`) last, so a caller key can never set one.
 
 ### 3.2 Which keys pass **[PUBLIC, STABLE]** behaviour
@@ -788,9 +630,10 @@ Each received key is judged once, in this order; the first rule that applies dec
 |---|---|---|---|
 | 1 | **Count:** past the first 32 keys, in order (§3.1). `received` lists only those 32 | Dropped | Dropped |
 | 2 | **Syntax:** not 1–64 bytes of ASCII `[A-Za-z0-9._/-]`. This removes every Unicode lookalike, zero-width and full-width form of a name below | Dropped | Dropped |
+| 2a | **Value:** a value MCPack can't put in canonical JSON: a number that parsed to an infinity (`1e999`, which the raw scan doesn't refuse, `src/transport/raw-scan.ts:86-99`, and the canonicaliser does, `src/canonical.ts:305-307`), at any depth; or, from an in-process caller, a lone surrogate or a non-JSON value (C21A-15, G21A-13) | Dropped | Dropped |
 | 3 | **MCPack's family:** the name, lowercased, starts with `mcpack`, or a dot-separated label of its prefix is `mcpack` (`io.mcpack/x`, `mcpack.dev/x`). The prefix is the part before the first `/`; a name with no `/` is all prefix | Stripped | Stripped |
-| 4 | **MCP-reserved:** a label of the prefix, lowercased, is `mcp` or `modelcontextprotocol` (`io.modelcontextprotocol/*`, `mcp/*`, `api.mcp.example/*`). The SDK 2.4.0 packages use `io.modelcontextprotocol/` `protocolVersion`, `clientInfo`, `clientCapabilities`, `logLevel`, `related-task`, `serverInfo`, `subscriptionId` and `skills`; each hop sets its own. Wider than the specification's reserved-prefix rule on purpose | Stripped | Stripped |
-| 5 | **`progressToken`:** never forwarded as sent; the gate relays progress with its own token (§3.4). A string of 1–256 UTF-8 bytes with no lone surrogate, or a safe integer, is relayed and not counted as dropped; any other value isn't relayed and is counted | Relayed | Relayed |
+| 4 | **MCP-reserved:** a label of the prefix, lowercased, is `mcp` or `modelcontextprotocol` (`io.modelcontextprotocol/*`, `mcp/*`, `api.mcp.example/*`). The SDK 2.4.0 packages use `io.modelcontextprotocol/` `protocolVersion`, `clientInfo`, `clientCapabilities`, `logLevel` (lifted before the gate, §3.1), `related-task`, `serverInfo`, `subscriptionId` and `skills`; each hop sets its own. Wider than the specification's reserved-prefix rule on purpose | Stripped | Stripped |
+| 5 | **`progressToken`:** never forwarded as sent; the gate relays progress with its own token (§3.4). A string of 1–256 UTF-8 bytes, or a safe integer, that gets a relay slot is relayed and not counted as dropped; any other value, or one that gets no slot, isn't relayed and is counted | Relayed | Relayed |
 | 6 | **`traceparent`:** version `00`: exactly `00-` + 32 lowercase hex digits, not all zero + `-` + 16 lowercase hex digits, not all zero + `-` + 2 lowercase hex digits (55 bytes). Versions `01` to `fe`: the same first 55 bytes, then nothing or `-` and more, at most 512 bytes (forward-compatible, as the Trace Context recommendation asks). `ff`, upper case, anything else: invalid | Forwarded when valid, as sent; else dropped | Forwarded as sent; `wouldDrop` when invalid |
 | 7 | **`tracestate`:** a string of at most 512 bytes, at most 32 comma-separated members, each `key=value` by the Trace Context grammar (a key `[a-z][a-z0-9_*/-]{0,255}` or `[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13}`; a value of 1–256 printable ASCII characters other than `,` and `=`, not ending in a space), spaces and tabs allowed around commas, **no key twice** | Forwarded when valid, else dropped | Forwarded as sent; `wouldDrop` when enforce would drop it |
 | 8 | **`baggage`** (Q7: "baggage dropped") | **Dropped**, always; no allow-list can name it | Forwarded as sent; `wouldDrop` |
@@ -799,7 +642,7 @@ Each received key is judged once, in this order; the first rule that applies dec
 | 11 | **Size, after classification:** the keys rules 5–10 would forward are added in order while the canonical JSON of the forwarded caller part stays within 8 KiB; one that would pass it is dropped (and then rule 10 again) | Dropped | Dropped |
 
 - **No `_meta` key changes a decision in 21A:** the pipeline's rules read only arguments (v1 §3.1). `_meta` is in neither the argument hash, the hold's content hash, the hold dedupe key (`src/holds/admit.ts:419-420`) nor the reconcile comparison (`src/pipeline/reserve.ts:1096`). `docs/contracts.md` says so, and that a key which changes what a tool does belongs in its arguments. **Hook point (21B):** the forwarded values are outgoing values for cross-tool rules.
-- **A roles-only deployment** has no rulebook, so no allow-list: rules 6 and 7 are all that is forwarded in enforce.
+- **A deployment without a rulebook** has no allow-list: rules 6 and 7 are all that is forwarded in enforce.
 - **Limits** (a new constant `META_LIMITS` in `src/contracts.ts`, not exported; its values part of the contract): 32 keys, 64-byte names, an 8 KiB forwarded part, a 256-byte progress token.
 
 ### 3.3 The per-tool allow-list in the rulebook **[PUBLIC, STABLE]** (A-1)
@@ -841,19 +684,15 @@ export interface MetaKeyRule {
 
 ### 3.4 The progress relay **[PUBLIC, STABLE]** behaviour
 
-- **When:** a live call, direct or through `call_tool`, that is dispatched, whose request carries a relayable `progressToken` (rule 5), in either mode.
-- **Its own token per call.** Wrap and proxy mode pass `onprogress` to the inner client's `callTool`; the SDK client then sends its own token, the inner request's message ID (`@modelcontextprotocol/client` 2.4.0, `dist/src-CeKsbNLO.mjs:6188-6194`). The caller's token never reaches the upstream, and two callers on one shared upstream connection can't collide on a token.
-- **Scoped to the originating request.** Each relay is a closure over that request's own `ctx.mcpReq.notify` (`@modelcontextprotocol/server` 2.4.0, `dist/src-DdvbAHrR.mjs:6521-6540`) and the caller's token, unchanged in type and value (a string stays a string; 0 stays 0). No table maps tokens across requests, connections or copies; a reconnected client that reuses a request ID gets nothing of the old request's relay.
-- **One active token per connection:** a second live call on one connection with the same token as a call still relaying isn't relayed.
-- **Lifetime:** from dispatch until the call settles (its result, the handler timeout, an abort, the caller's cancellation, the connection's close). Then the closure is released, and later notifications are dropped.
-- **Bounds:**
-  - per notification: `progress` and `total` finite and at least 0, `progress` above the last relayed value; **`message` dropped in 2.0** (upstream text no screen has read); the notification's own `_meta` dropped;
-  - per call: at most 10 a second (a burst of 10), 1,000 in all, 32 sends queued (past that, new ones are dropped while the call goes on);
-  - per principal (`quotaKey`), across its calls: at most 16 calls relaying at once (a seventeenth isn't relayed), 50 notifications a second;
-  - a send that fails (a closed stream; an HTTP client that took a plain JSON response) is dropped quietly; a slow consumer only fills its call's queue.
-- **A known limit:** a shared upstream sees every inner token on its connection, so a misbehaving upstream can send progress numbers for another of its live calls. The relay carries numbers only, and the docs say to put upstreams of different trust behind different gates.
-- **Not relayed:** runs on approval and re-dispatches (no live request, `src/types.ts:406-412`), held calls, check-backs, refused calls.
-- **Build mode:** `ctx.reportProgress` (§3.8). **No evidence** per notification.
+- **When:** a dispatched live call, direct or through `call_tool`, whose request carries a relayable `progressToken` (rule 5), in either mode.
+- **Its own token per call:** wrap and proxy mode pass `onprogress` to the inner client's `callTool`, whose SDK sends the inner request's message ID as the token (`@modelcontextprotocol/client` 2.4.0, `dist/src-CeKsbNLO.mjs:6188-6194`); the caller's token never reaches the upstream, and two callers on one upstream connection can't collide.
+- **Scoped to the request:** each relay is a closure over that request's `ctx.mcpReq.notify` (`@modelcontextprotocol/server` 2.4.0, `dist/src-DdvbAHrR.mjs:6521-6540`) and the caller's token, unchanged in type and value (a string stays a string; 0 stays 0); no table maps tokens across requests, connections or copies.
+- **The slot first:** the call's relay slot (the limits below) is taken before its `authorized` record is built, so `meta.dropped` counts a token that got none (C21A-12).
+- **One active token per stdio connection:** a second live call with a token still relaying on that connection isn't relayed. Over HTTP each request has its own server instance (`src/serve.ts:2767-2768`) and its notifications go on its own response, so the rule has nothing to judge.
+- **Lifetime:** from dispatch until the call settles (result, abort, the caller's cancellation, the connection's close); then the closure is released, queued sends discarded, later notifications dropped.
+- **Bounds,** per copy: per notification, `progress` and `total` finite, at least 0, `progress` increasing, **`message` dropped in 2.0** (upstream text no screen has read) and the notification's `_meta` dropped; per call, 10 a second (a burst of 10), 1,000 in all, 32 queued (newer ones dropped); per principal (`quotaKey`) in this copy, 16 calls relaying at once (a seventeenth gets no slot) and 50 notifications a second; a failed send (a closed stream; a client that took a plain JSON response) dropped quietly.
+- **A known limit:** a shared upstream sees every inner token on its connection, so a misbehaving one can send numbers for another of its calls; the relay carries numbers only, and the docs say to put upstreams of different trust behind different gates.
+- **Not relayed:** runs on approval and re-dispatches (no live request, `src/types.ts:406-412`), held calls, check-backs, refusals. Build mode: `ctx.reportProgress` (§3.8). No evidence per notification.
 
 ### 3.5 Evidence: `CallerEvidenceRecord.meta` **[PUBLIC, STABLE]** (A-1)
 
@@ -865,7 +704,7 @@ export interface MetaKeyRule {
  * @since v2.0 (Phase 21)
  */
 export interface MetaEvidence {
-  /** The names received among the first 32 that pass docs/contracts.md §4.5's key syntax, sorted, at most 16. */
+  /** The names received among the first 32 that pass docs/contracts.md §4.5's key syntax, sorted, at most 16. Emptied, never removed, to fit the record (`cut`). */
   readonly received: readonly string[];
   /** Received keys the gate didn't forward: past the count, invalid, stripped, not allowed, over the size, a progress token it couldn't relay, or on a decision that forwards nothing (a hold, a refusal). A relayed progress token isn't counted. */
   readonly dropped: number;
@@ -894,12 +733,10 @@ export interface MetaEvidence {
 | `facts` (default) | `received`, `dropped`, `wouldDrop` (watch), `hash`, `truncated`; `values` and `redacted` removed |
 | `raw` | The same, plus `values` and `redacted` |
 
-- **Caller values never sit where a gate tag sits.** `values` holds scalars only; anything else, and any value under a name that looks like a credential, goes to `redacted` as a `TruncatedFact` the gate made (`{ truncated: true, hash, bytes }`, the content key; v1 §9.1). A caller object shaped like a `TruncatedFact` therefore lands in `redacted` as a hash of itself: it can't be taken for a gate hash or make a record fail the tag check.
-- **Credential-like names** (lowercased, containing `auth`, `token`, `secret`, `passw`, `cookie`, `credential`, `session`, `signature`, `apikey`, `api-key` or `api_key`): redacted at the top level; nothing nested is kept in clear, because objects and arrays are redacted whole.
-- **Where:** the `authorized` record of a live call (direct, `call_tool`, watch); the `held` record (`hash` null, every received key counted in `dropped`: a hold forwards nothing, and its run never does, §3.6); a `denied` record whose request was parsed (stage 2 on; `hash` null). **Never** on a raw-scan refusal (`tool: null`), `completed`, `uncertain`, a run's or re-dispatch's records, `plan` records, `approval`, `dead_letter` or gate records. §5.3's size proof relies on this list (G-R3-M2).
-- **Caps:** the field is at most 4 KiB as the writer measures it (`metaEvidenceBytes: 4096`, a new `PERSISTED_LIMITS` key), escaping included: `received` and `wouldDrop` at most 16 names each (ASCII by rule 2, so nothing escapes), `hash` about 120 bytes, `values` and `redacted` together at most 1 KiB. The whole record is fitted as §5.3 says.
-- **Tag checks.** `evidenceTags` (`src/journal/chain.ts:262-285`) adds `meta.hash` and each `meta.redacted` hash under the content key, and nothing from `meta.values`, so a key or hash switch is checked on the gate's own tags only (R-19). A record carrying a malformed gate tag is a writer bug, refused at commit (`src/journal/file-store.ts:1121`), never a caller's doing.
-- **Readers** ignore the field until they use it.
+- **Caller values never sit where a gate tag sits:** `values` holds scalars only; anything else, and any value under a credential-like name (lowercased, containing `auth`, `token`, `secret`, `passw`, `cookie`, `credential`, `session`, `signature`, `apikey`, `api-key` or `api_key`), goes to `redacted` whole, as a `TruncatedFact` the gate made (`{ truncated: true, hash, bytes }`, the content key; v1 §9.1). A caller object shaped like one lands there as a hash of itself.
+- **Where:** a live call's `authorized` record (direct, `call_tool`, watch); the `held` record (`hash` null, every key counted in `dropped`: nothing is forwarded, §3.6); a `denied` record from stage 2 on (`hash` null). **Never** on a raw-scan refusal, the gate's `tool.unknown` and `call_tool.shape` records (`src/gate.ts:1231-1233`, `:1298-1303`; G21A-13), `completed`, `uncertain`, a run's or re-dispatch's records, `plan`, `approval`, `dead_letter` or gate records. §5.3's size proof relies on this list.
+- **Caps:** at most 4 KiB as the writer measures it (`metaEvidenceBytes: 4096`, a new `PERSISTED_LIMITS` key): 16 ASCII names in each list, `hash` about 120 bytes, `values` and `redacted` at most 1 KiB together.
+- **Tag checks:** `evidenceTags` (`src/journal/chain.ts:262-285`) adds `meta.hash` and each `redacted` hash under the content key, nothing from `values` (R-19); a malformed gate tag is a writer bug, refused at commit (`src/journal/file-store.ts:1121`). Readers ignore the field until they use it.
 
 ### 3.6 Held calls never replay the caller's `_meta`
 
@@ -912,9 +749,9 @@ The sealed request holds the tool, the arguments, the principal and MCPack's own
   - MCPack's family (rule 3);
   - MCP-reserved keys (rule 4): the upstream hop's own `io.modelcontextprotocol/serverInfo`, `related-task` and the rest; the SDK sets the outer hop's own. Q7 named only MCPack's keys and host-action keys, so this is A-15;
   - **host-action keys:** a key whose last `/`-separated segment, lowercased, is `www_authenticate` or `www-authenticate`, a bare `www_authenticate` included. Some hosts start an authorization flow on `mcp/www_authenticate` (which rule 4 also removes). The list is [DOCUMENTED] and only grows.
-- **Where:** the result's own `_meta`, each content part's `_meta`, and each embedded resource's `_meta` (`part.resource._meta`). `structuredContent` is the tool's data and is untouched.
-- **When:** at settlement, before the result is kept (a reconcile's kept result, a held call's sealed result for its check-back) or answered; and **again at delivery,** so a result kept before Phase 21, unfiltered, is filtered when a reconcile or a check-back returns it. In all three modes. **Hook point (21B):** the response hook's projection and the fingerprints read the filtered result.
-- **Provenance first.** Whether a result is MCPack's own no-answer failure (`isNoAnswer`, `src/backend.ts:247-273`) is read from the original object before it is filtered or copied, since the mark is kept by object identity; a tool's text that looks like a gate failure is still the tool's answer.
+- **Where in the result:** the result's own `_meta`, each content part's `_meta`, and each embedded resource's `_meta` (`part.resource._meta`). `structuredContent` is the tool's data and is untouched.
+- **Where in the code** (G21A-9): in `toBackend` (`src/gate.ts:1042-1052`), which every backend call passes (`backend.call`, `:1047`; from the live dispatch, `:1105`, and the run on approval, `:1144`), so a call dispatched without a settler (a deployment without evidence, `src/pipeline/stages.ts:586-588`) is filtered too; then again **at delivery** of a kept result (a reconcile's, a held call's sealed result for its check-back), so a result kept before Phase 21, unfiltered, is filtered when returned. In all three modes. **Hook point (21B):** the response hook's projection and the fingerprints read the filtered result.
+- **Provenance first.** Whether a result is MCPack's own no-answer failure (`isNoAnswer`, `src/backend.ts:247-273`) is read from the original object before it is filtered, since the mark is kept by object identity; a result with nothing to remove is returned as the same object. A tool's text that looks like a gate failure is still the tool's answer.
 - **MCPack adds nothing** to a result's `_meta`, and records nothing about it.
 - **Not a screen:** a tool can still put any value in its text. Removing a key stops only a host's action on it.
 
@@ -945,48 +782,47 @@ The sealed request holds the tool, the arguments, the principal and MCPack's own
 
 **The claim:** for a request a watch copy forwards, the upstream receives what it would have received from the same client with the gate off, compared at the upstream as the counting upstream's ledger records `params` (`examples/e2e/counting-upstream.mjs:103-117`), in this exact scope:
 - **`params.name`:** equal.
-- **`params.arguments`:** `JSON.stringify` equal, key order included, when the request carries no reserved argument (`plan_handle`, `hold_id`), which the gate removes. The SDK on each side parses what it receives, so the comparison is of parsed JSON: `-0` and `0`, integers past 2^53, integer-like keys (ordered first on both sides) and escape spelling come out the same.
-- **`params._meta`:** equal **after removing**, on both sides, `progressToken` (the gate relays with its own, §3.4), the keys rules 1–4 drop or strip, the keys rules 10 and 11 drop (the trace dependency and the 8 KiB fit), and the SDK's own per-request envelope keys (`io.modelcontextprotocol/*`, which each hop's SDK sets on the 2026-07-28 era, apart from any a caller sent, which rule 4 strips).
+- **`params.arguments`:** `JSON.stringify` equal, key order included, absence included (the ledger records `arguments ?? null`, `:112`; §2.4), when the request carries no reserved argument (`plan_handle`, `hold_id`), which the gate removes. The SDK on each side parses what it receives, so the comparison is of parsed JSON: `-0` and `0`, integers past 2^53, integer-like keys (ordered first on both sides) and escape spelling come out the same.
+- **`params._meta`:** equal **after removing**, on both sides, `progressToken` (the gate relays with its own, §3.4), the keys rules 1–4 drop or strip (2a included), the keys rules 10 and 11 drop (the trace dependency and the 8 KiB fit), and the SDK's own per-request envelope keys (`io.modelcontextprotocol/*`, which each hop's SDK sets, apart from any a caller sent, which rule 4 strips).
 - **Not covered:** the JSON-RPC `id`, whitespace and the wire's escape spelling, the transport's framing, and anything the upstream's SDK adds.
 
 **The tests,** kept apart from the verdict tests (SC1):
-- **WT-bytes (the example):** the example's agent script runs twice against the counting upstream, once directly and once through a watch gate (proxy mode, stdio), with every request carrying a `_meta` of an extension key, a valid `traceparent` and `tracestate`, and `baggage`; one request also carries reserved keys (`mcpack/execution-id`, `io.modelcontextprotocol/related-task`) and one has 40 keys. The ledgers are compared line by line in the scope above; the reserved-key and many-key requests show the documented difference and nothing else.
-- **WT-ordered:** arguments whose canonical order differs from the order sent (nested objects, integer-like keys, a target that `onVariant: 'forward'` would canonicalise): equal in watch, and different in enforce (canonical), so the test can tell the two paths apart.
-- **WT-seeded:** 10,000 seeded calls (`seeded()`, `src/conformance/seeded.ts:33`) through wrap mode and build mode into an echo upstream and an echo handler, with generated key orders, nesting, text outside the BMP, large integers and `_meta`; compared in the same scope, with the gate and without it.
+- **WT-bytes (the example):** the agent script runs twice against the counting upstream, directly and through a watch gate (proxy, stdio), every request carrying an extension key, a valid `traceparent` and `tracestate`, and `baggage`, each value unique to its request (so a key the SDK also sets is told apart by value); one request also carries reserved keys (`mcpack/execution-id`, `io.modelcontextprotocol/related-task`), one 40 keys, one a `1e999` extension value, one no `arguments`. The ledgers match line by line in the scope above; the reserved, many-key and infinite-value requests show the documented difference only.
+- **WT-ordered:** arguments whose canonical order differs from the order sent (nesting, integer-like keys, a target `onVariant: 'forward'` would canonicalise): equal in watch, canonical in enforce, so the test tells the paths apart.
+- **WT-seeded:** 10,000 seeded calls (`seeded()`, `src/conformance/seeded.ts:33`) through wrap and build mode into an echo upstream and handler (key orders, nesting, text outside the BMP, large integers, `_meta`), compared in the same scope with and without the gate.
 
 ### 3.10 Tests (MT)
 
 | ID | Asserts |
 |---|---|
-| MT-1 | Every rule of §3.2's table, in both modes, including each lookalike class (Unicode confusables, zero-width, full-width `／`, upper-case `MCPack/`, `io.mcpack/`, `mcpack.dev/`, `mcpack-idempotency-key`, a name with no `/`) and every SDK 2.4.0 reserved key; the 32-key cut and `received`'s view of it; a `_meta` that isn't an object |
-| MT-2 | An agent's `mcpack/operation-id`, `mcpack/idempotency-key` and `mcpack/execution-id` reach no upstream, set no handler-context field, and start no reconcile (RA-11 unchanged; `callerMeta` is never read for an operation ID) |
-| MT-3 | `traceparent` and `tracestate` vectors: valid `00`; a valid `01` with a suffix; upper-case hex; all-zero IDs; version `ff`; 54 and 56 bytes for `00`; 33 members; a repeated member; a 513-byte state; a state whose parent was dropped by the size fit |
-| MT-4 | The allow-list: forwarded when the value passes, dropped when it fails each format rule, a startup error for each malformed rule (`baggage` and the trace keys refused as keys); `chars` checked linearly on a 1,024-byte value; a rulebook without `meta` keeps its policy hash |
-| MT-5 | The progress relay: two callers with the same token on one proxy upstream each get only their own call's progress; type and value kept (string, 0); a 257-byte token and a non-integer number not relayed and counted; one active token per connection; dropped after settlement, abort and cancellation; per-call, per-principal and queue limits, with a slow consumer; a reconnect reusing a request ID; no relay for a run on approval or a held call; `message` dropped |
-| MT-6 | Evidence per profile, enforced at commit; `values` scalars only, objects and credential-like names in `redacted`; a caller value shaped like a `TruncatedFact` commits and verifies; `evidenceTags` covers `meta.hash` and `redacted`; no `meta` on any record §3.5 excludes |
-| MT-7 | Result `_meta`: each removed class, in the result's, a content part's and an embedded resource's `_meta`; a bare `www_authenticate`; kept and check-back results filtered at delivery, an unfiltered result kept before the change included; a tool text equal to a gate failure's is the tool's; build, wrap and proxy |
-| MT-8 | Held calls: the run's upstream request has only MCPack's two keys, whatever the held request carried |
+| MT-1 | Every rule of §3.2 in both modes: each lookalike class (confusables, zero-width, full-width `／`, `MCPack/`, `io.mcpack/`, `mcpack.dev/`, `mcpack-idempotency-key`, no `/`), every SDK 2.4.0 reserved key, rule 2a with a nested infinite number; the 32-key cut, counted after the envelope lift; a `_meta` that isn't an object |
+| MT-2 | An agent's `mcpack/operation-id`, `idempotency-key` and `execution-id` reach no upstream, set no context field, start no reconcile (RA-11 unchanged) |
+| MT-3 | `traceparent` and `tracestate`: valid `00`; `01` with a suffix; upper-case hex; all-zero IDs; `ff`; 54 and 56 bytes; 33 members; a repeated member; 513 bytes; a state whose parent the size fit dropped |
+| MT-4 | The allow-list: each format rule passing and failing; each malformed rule a startup error (`baggage` and the trace keys refused); `chars` linear on 1,024 bytes; no `meta`, same policy hash |
+| MT-5 | The relay: two callers with one token on one proxy upstream each get only their own progress; type and value kept (string, 0); a 257-byte token and a non-integer not relayed and counted; a seventeenth call of one principal gets no slot and its record counts the token; one token per stdio connection; independent HTTP requests relayed; dropped after settlement, abort and cancellation with sends queued; the per-call, per-principal and queue limits with a slow consumer; none for a run or a held call; `message` dropped |
+| MT-6 | Per profile, enforced at commit; `values` scalars only, objects and credential-like names in `redacted`; a value shaped like a `TruncatedFact` commits and verifies; `evidenceTags` covers `meta.hash` and `redacted`; no `meta` on any record §3.5 excludes |
+| MT-7 | Result `_meta`: each removed class in the result's, a part's and an embedded resource's `_meta`; a bare `www_authenticate`; a deployment without evidence, a run, kept and check-back results (one kept before the change) all filtered; nothing to remove returns the same object; a tool text equal to a gate failure's is the tool's; three modes |
+| MT-8 | A run's upstream request has only MCPack's two keys |
 | MT-9 | Both protocol eras over stdio, and HTTP; direct and `call_tool` |
-| MT-10 | Build mode: `ctx.meta` is a deep frozen copy; `ctx.reportProgress` after settlement or abort does nothing |
+| MT-10 | `ctx.meta` deep and frozen; `ctx.reportProgress` inert after settlement or abort |
 
 The board's live test of this design, after the phases: §7.2.
 
 ---
 
-## 4. Two engines holding one call (A-21; A-18 moved to 2.1)
+## 4. Two sources holding for different approver roles (A-21; A-18 moved to 2.1)
 
-**Today** stage 7 runs the rule engine, then the configured engine, and keeps the first holder's decision (`held ??= decision`, `src/pipeline/stages.ts:770`); hold admission takes that decision's role, else the rule's (`src/holds/admit.ts:395-397`), and records that decision's rule IDs as `holdRules` (`:423`). A second engine that holds for another approver role is ignored, and so are its reasons. The run's re-check (FU-13) compares the first holder's rules and role only (`src/approvals/run.ts:384-393`).
+**Today** stage 7 keeps the first holder's decision (`held ??= decision`, `src/pipeline/stages.ts:770`); hold admission takes its role, else the rule's (`src/holds/admit.ts:395-397`), stores its rule IDs as `holdRules` (`:423`), and stores the rule's `alsoApprovedBy` whatever the role (`:512`), which the approver check accepts beside the role (`src/approvals/queue.ts:261`). The run's re-check (FU-13) compares the first holder's rules and role only (`src/approvals/run.ts:378-393`). A plan's engine hold is ignored when the caps already hold (`!held`, `src/plans/plan-store.ts:772-778`).
 
-**In 2.0** [PUBLIC, STABLE behaviour; the rule ID DOCUMENTED]:
-- **Each holding engine's approver role** is its `hold.approverRole`, else the tool rule's `hold.approverRole`, as today.
-- **At hold admission** (stage 8), before anything is stored, in this order:
-  - a holding engine with no role, where the rule names none: refused `hold.no_approver`, as today for the first holder (`admit.ts:397`), now for every holder;
-  - two holding engines whose roles differ: refused **`hold.approvers_incompatible`** (new; `denied`): "two engines would hold the call for different approver roles; MCPack 2.0 asks one". The `denied` record's `rulesFired` is `hold.approvers_incompatible`, then every engine's hits in firing order (§5.3 keeps the first first); its `argHash` is the content hash, as for every refusal at hold admission (§5.1).
-  - **The same role from both:** one hold, one approval, as today: the stored hold keeps the role, the first holder's `holdRules`, and the rule's `alsoApprovedBy` (`admit.ts:512`). Nothing new is stored.
-- **At the re-check** (a run's check 7, `run.ts:362-394`): the same comparison on the engines' fresh output: two holders with different roles end the hold `rules.other_hold`, as a different role from one engine does today.
-- **In watch:** `wouldBe: { outcome: 'deny', stage: 'hold' }`, `hold.approvers_incompatible` first in `rulesFired` (§2.1, row 8).
-- **2.1** adds required approvals for such calls (one per engine's obligation; the combined draft's A-6 and A-18, with both round-3 reviews' findings: retries, merged requirements, notifications, grant sweeping, migration). `HoldStatement`, `HoldView` and the hold events change only then, by optional fields, so 2.1 breaks nothing.
-- **Tests (AP):** the rule engine and a configured engine holding with the same role (held, one approval runs it); with different roles (refused, the record's rules and `argHash`); a configured engine holding with no role and no rule role (`hold.no_approver`); the re-check with the second engine's role changed after approval (`rules.other_hold`, nothing runs); the same in watch (`wouldBe` deny `'hold'`); a single engine's path byte for byte as today (the existing approval tests unchanged).
+**In 2.0** [PUBLIC, STABLE behaviour; the rule IDs DOCUMENTED]:
+- **Each holding engine's role** is its `hold.approverRole`, else the tool rule's, as today.
+- **At hold admission** (stage 8), before anything is stored: a holder with no role where the rule names none is refused `hold.no_approver` (today the first holder only, `admit.ts:397`); two holders whose roles differ are refused **`hold.approvers_incompatible`** (new; `denied`: "two engines would hold the call for different approver roles; MCPack 2.0 asks one"; `rulesFired` that rule, then every engine's hits in firing order; `argHash` the content hash, §5.1); **the same role from every holder** gives one hold and one approval, and **its `holdRules` is the union of every holder's rule IDs,** in firing order without repeats, at most 32 (two engines of 16, `src/engine/risk-engine.ts:264-269`, `src/engine/rule-engine.ts:77`), so a second holder's reasons are part of what the approver answered (G21A-8, C21A-9). The stored hold is measured with that list (§5.3).
+- **Alternates only under the rule's own role** (N6): the hold keeps the rule's `alsoApprovedBy` only when its role is the rule's `hold.approverRole`; an engine-chosen role approves alone.
+- **At the re-check** (`run.ts:362-394`), on every engine's fresh output: differing holder roles end the hold `rules.other_hold`; so does a union of fresh rule IDs that differs from the stored `holdRules` as a set, or a role other than the stored one. A hold stored before 21A holds only the first holder's rules, so with two holders its run ends `rules.other_hold` (fail closed; development journals only).
+- **Plans** (C21A-9): when the caps hold a plan and the engine holds it naming role X, it is held once only when the caps' approver roles are exactly `[X]`; otherwise refused **`plan.approvers_incompatible`** (new; a `plan` record with outcome `deny`, the engine's rule IDs kept). An engine hold naming no role defers to the caps' roles; without a caps hold, today's rule stands (`plan-store.ts:774-777`). The caps' own roles across several tools (`:651-653`) are unchanged in 2.0.
+- **In watch:** a call is `wouldBe` deny `'hold'`, `hold.approvers_incompatible` first (§2.1); a plan `wouldBe` deny `'plan_engine'` (§2.3).
+- **2.1** adds required approvals per obligation (the combined draft's A-6 and A-18, with both round-3 reviews' findings); `HoldStatement`, `HoldView` and the hold events change only then, by optional fields.
+- **Tests (AP):** same role (held, `holdRules` the union, one approval runs it); different roles (refused, the record's rules and `argHash`); no role anywhere (`hold.no_approver`); after approval, the second engine's role changed, or its rules (`rules.other_hold`, nothing runs); an engine-chosen role refusing the rule's alternate, the rule's own role accepting it; a pre-21A two-holder hold ending `rules.other_hold`; a plan held by caps for R and by the engine for X (refused) or R (held once); watch; a single engine's path as today.
 
 ---
 
@@ -1005,12 +841,11 @@ The board's live test of this design, after the phases: §7.2.
 | `plan` records; a plan hold's `approval` and `expired` | The plan's request hash: unchanged |
 | A check-back's `denied` (`hold.check_back`) | `null` (no staged call, `src/gate.ts:1025`): unchanged |
 
-- **Two hashes in the reserve path, named apart.** For a run, `reserve` keeps computing the operation's argument hash (`opArgHash`), which the operation record stores, the reconcile compares (`reserve.ts:1096`) and the sealed result binds (`sealAd('result', opKey, argHash)`, `:518`, `:527`); it writes `evidenceArgHash`, the hold's content hash through `fittingArgHash`, into the `authorized` record only. A run's own settlement writes its records through `evidenceFor`, as today.
-- **`fittingArgHash` is given the method,** not a fixed one: today it tests the prefix `hmac-sha384:<key ID>:` (`hold-store.ts:227-229`), which a later method would miss. The key ring has no method field (`LoadedKeyRing`, `src/keys/provider.ts:137-142`; `keyedDigest` takes the algorithm from its caller, `src/crypto/digest.ts:49-55`), so the caller passes the journal's active hash setting's algorithm beside the active key ID, and the prefix is `hmac-<alg>:<key ID>:`.
-- **So** `HoldStatement.contentHash === held.argHash === the run's authorized.argHash === its completed.argHash`, under one content key. **The example's auditor** asserts it: today its check lists the approval, completion and refusal records and leaves the run out (`examples/e2e/run.ts:679`); the run is added.
-- **Across a content-key switch** (only dead letters outlive one, v1 §10): a re-dispatch after the switch carries `null` on every record whose hash was made under the earlier key, and records link by `holdId`. **A cross-key test:** a dead letter re-dispatched before the switch carries the content hash; one re-dispatched after carries `null` and the same `holdId`; a late result after the switch likewise.
-- **v1 §9.1's table** "What `argHash` covers" is rewritten: two forms for calls (a direct call's argument hash; a held call's content hash, on every one of its records) and the plan form; the paragraph "So one held call's records carry two values" goes. The `CallerEvidenceRecord.argHash` comment (`src/contracts.ts:416`) names the forms.
-- **No migration:** nothing is released; a development journal's old values stay as written (`mcpack journal verify` reads no `argHash` value).
+- **Two hashes in the reserve path, named apart:** for a run, `reserve` keeps the operation's argument hash (`opArgHash`), which the operation record stores, the reconcile compares (`reserve.ts:1096`) and the sealed result binds (`sealAd('result', opKey, argHash)`, `:518`, `:527`), and writes `evidenceArgHash`, the hold's content hash through `fittingArgHash`, into the `authorized` record only. Its settlement records go through `evidenceFor`, as today.
+- **`fittingArgHash` is given the method:** today it tests the prefix `hmac-sha384:<key ID>:` (`hold-store.ts:227-229`); the key ring has no method field (`LoadedKeyRing`, `src/keys/provider.ts:137-142`; `keyedDigest` takes the algorithm from its caller, `src/crypto/digest.ts:49-55`), so the caller passes the active hash setting's algorithm, and the prefix is `hmac-<alg>:<key ID>:`.
+- **So** `HoldStatement.contentHash === held.argHash ===` the run's `authorized.argHash` `===` its `completed.argHash`, under one content key; the example's auditor asserts it (today its check leaves the run out, `examples/e2e/run.ts:679`).
+- **Across a content-key switch** (only dead letters outlive one, v1 §10), a re-dispatch's records carry `null` where the hash was made under the earlier key, and link by `holdId`. A cross-key test covers a re-dispatch before and after the switch and a late result after it.
+- **v1 §9.1's table** "What `argHash` covers" is rewritten (a direct call's argument hash; a held call's content hash on every record; the plan form), its "two values" paragraph goes, and the `CallerEvidenceRecord.argHash` comment (`src/contracts.ts:416`) names the forms. **No migration:** nothing is released, and `mcpack journal verify` reads no `argHash` value.
 
 ### 5.2 Scores in records (not covered, item 3) **[PUBLIC, STABLE]**
 
@@ -1019,53 +854,36 @@ The board's live test of this design, after the phases: §7.2.
 - **Absent when empty.** Never on a refusal before stage 7.
 - **Values:** any finite number, as v1 accepts from an engine today (`src/engine/risk-engine.ts:222-226`); 21B's rule refusing negative scores is the response hook's.
 
-### 5.3 Fitting records into 16 KiB **[PUBLIC, STABLE]** behaviour (A-23; G-R3-M2, C-R3-2)
+### 5.3 Fitting records into 16 KiB **[PUBLIC, STABLE]** behaviour (A-23; G-R3-M2, C-R3-2, G21A-10, C21A-10, C21A-14)
 
-**Measured exactly, as committed.** A record is measured as the writer measures it: the UTF-8 of `JSON.stringify([key, value])`, escaping included (`recordBytesOf`, `src/state/records.ts:157-159`; the writer's `recordBytes`, `src/journal/file-store.ts:646-648`, `:1089-1090`), with the chain placeholders the builder sets (`src/state/records.ts:79`), and **after** the changes the commit makes: the `upstream` stamp and the evidence profile (`mapEvidence`, `src/state/records.ts:215`; `withEvidenceProfile`, `src/evidence/profile.ts:100-109`). The fitting code applies both itself before measuring, so what it measures is what the writer gets. **The limit is 16,384 bytes, inclusive** (`PERSISTED_LIMITS.recordBytes`): 16,384 is written, 16,385 is not. No headroom is subtracted.
+**Measured as committed:** the UTF-8 of `JSON.stringify([key, value])`, escaping included (`recordBytesOf`, `src/state/records.ts:157-159`; the writer's `recordBytes`, `src/journal/file-store.ts:646-648`, `:1089-1090`), with the builder's chain placeholders (`src/state/records.ts:79`), after the commit's `upstream` stamp and evidence profile (`mapEvidence`, `:215`; `withEvidenceProfile`, `src/evidence/profile.ts:100-109`), which the fitting code applies itself before measuring. **The limit is 16,384 bytes, inclusive** (`PERSISTED_LIMITS.recordBytes`): 16,384 is written, 16,385 isn't; no headroom.
 
-**Each record is sized by the fields it carries.** In 21A:
+**Each record is sized by the fields it carries** beyond the common and caller fields (`principalKey`, `role`, the tool, `argHash`, `outcome`, `planId`, `holdId`, `policyHash`, `facts`, `upstream`). No builder sets `delegation` (the type allows it, `src/contracts.ts:415`), so none is budgeted.
 
-| Record | What it carries beyond the common fields and the caller's (`principalKey`, `role`, the tool, `argHash`, `outcome`, `planId`, `holdId`, `policyHash`, `facts`, `upstream`) | How its size is bounded |
+| Record | Carries | Bounded by |
 |---|---|---|
-| A direct call's `authorized` (enforce) | `rulesFired` (one MCPack rule, `quota.reserved`, or none), `scores`, `meta`, `args` under `raw` | Measured exactly at its decision; fitted by steps 1–5 |
-| A watch call's `authorized` | the would-be `rulesFired` (up to 16 engine hits), `scores`, `meta` with `wouldDrop`, `wouldBe`, `cumulativeSkipped`, `args` under `raw` | Fitted by steps 1–7; its core always fits (vector W) |
-| `held` | the first holder's `rulesFired` (up to 16), `scores`, `meta` (`hash` null), `engine`, `args` under `raw` | Measured exactly at admission; fitted by steps 1–5 |
-| `denied` | the refusing rule and the hits beside it, `scores` (stage 7), `meta`, `args` under `raw` | Fitted by steps 1–7; its core always fits (vector D) |
-| A run's or re-dispatch's `authorized` | `rulesFired: ['hold.run']`, `approval`, `args` under `raw`; **no `scores`, `meta` or `engine`** (`src/pipeline/reserve.ts:1018-1034`) | Proven at hold admission (below; vectors R) |
-| `approval` | MCPack's own rule, `approval`, the hold's facts; no `args` (`src/approvals/queue.ts:283-310`) | Bounded by its fields (vector A) |
-| `completed`, `uncertain`, `expired` | MCPack's own rule or two, the facts, `toolError` on `completed` (`evidenceFor`, `src/holds/hold-store.ts:820-845`; `reserve.ts:905-909`) | Bounded by its fields (vector S) |
-| `dead_letter` | MCPack's own rules, the operator's `approval` (an override's reason included) (`src/approvals/dead-letter.ts:578-596`) | Bounded by its fields (vector L) |
-| `plan` | the plan's own fields, `wouldBe` in watch | Measured exactly; never cut; refused `record_too_large`, in both modes (`src/plans/plan-store.ts:811-826`) |
+| A direct call's `authorized` (enforce) | one MCPack rule or none, `scores`, `meta`, `args` under `raw` | Measured at its decision; steps 1–5 |
+| A watch call's `authorized` | up to 16 would-be rules, `scores`, `meta` with `wouldDrop`, `wouldBe`, `cumulativeSkipped`, `args` | Steps 1–7; its core always fits (W) |
+| `held` | every engine's rules (up to 16), `scores`, `meta` (`hash` null), `engine`, `args` | Measured at admission; steps 1–5 |
+| `denied` | the refusing rule and the hits beside it, `scores` (stage 7), `meta`, `args` | Steps 1–7; its core always fits (D) |
+| A run's or re-dispatch's `authorized` | `['hold.run']`, `approval`, `args`; no `scores`, `meta` or `engine` (`src/pipeline/reserve.ts:1018-1034`) | Proven at admission (R) |
+| `approval` | its rule, `approval`, the hold's facts; no `args` (`src/approvals/queue.ts:283-310`) | Its fields (A) |
+| `completed`, `uncertain`, `expired` | one or two rules, the facts, `toolError` on `completed` (`evidenceFor`, `src/holds/hold-store.ts:820-845`; `reserve.ts:905-909`) | Its fields (S) |
+| `dead_letter`, accepted or refused | its rules, the operator's `approval` (`evidenceOf`, `src/approvals/dead-letter.ts:601-614`), an accepted override's reason | Its fields (L), once `executionId` is bounded |
+| An approved or held plan's `plan` record | the plan's fields; `wouldBe` and `cumulativeSkipped` in watch | Measured; **never cut;** refused `record_too_large` in both modes (`src/plans/plan-store.ts:823-826`) |
+| A refused plan's record; an unused burst's alert | the plan's fields and the rule | Fitted without `args`, with `cut: ['args']` (`:711-713`, `:819-822`; the admission refusal at `:926`, written whole today whatever its size, fitted the same) |
 
-No record carries `delegation` (the type allows it, `src/contracts.ts:415`, but no builder sets it), so none is budgeted.
+**Bounded at their source** (G21A-10, C21A-10): `config.riskEngine.name` and `version`, 1–64 UTF-8 bytes without a lone surrogate, else a startup error (today `readRiskEngine` checks only that they are strings, `src/serve.ts:1179-1195`; they go into `held` records, `src/holds/admit.ts:570`, and the fingerprint); a dead-letter action's `executionId`, 1–64 bytes of `[A-Za-z0-9_-]` (MCPack mints `exe_` and 22 base64url characters, `src/approvals/run.ts:318`), else the action's shape error (HTTP 400) before anything is read or recorded (today any string, `src/approvals/dead-letter.ts:330`, which a refused action writes into its record, `:601-635`).
 
-**Escaping counts, at the fields' real bounds:**
-- a rule ID or a score name is any string of 1–64 UTF-8 bytes without a lone surrogate (`idOk`, `src/engine/risk-engine.ts:141-151`; score names at `:222`): a C0 control character is 1 byte of UTF-8 and 6 of JSON (`\u0001`), so one ID can take 386 bytes with its quotes;
-- a role name: at most 64 bytes, any characters (`refuseBadRoleName`, `src/roles.ts:243-253`): 386;
-- a tool name in clear: at most 128 bytes (`toolRefOf`, `src/state/records.ts:69-77`): 770; a longer one is its keyed hash;
-- `facts`: at most 1,024 bytes of JSON (`bytesOf`, `src/holds/admit.ts:138`; the profile bounds every other record's);
-- an override's reason: at most 500 characters, display-escaped (`src/approvals/dead-letter.ts:345-348`; `escapeForDisplay`, `src/display.ts:38-40`): up to 10 JSON bytes a character (`\\u{e01ef}`);
-- an attestation: base64url, at most 4,096 bytes (`src/contracts.ts:334`), so nothing escapes;
-- `meta`'s names: ASCII by §3.2 rule 2, so nothing escapes;
-- a score value: up to 25 bytes (`-0.0000012345678901234567`);
-- keyed digests: `hmac-sha384` with a 32-character key ID, 141 bytes: 2.0's only method (`src/serve.ts:1791`); a later method re-runs these vectors.
+**Escaping at the fields' real bounds:** a rule ID, score name, engine name or version: 1–64 UTF-8 bytes (`idOk`, `src/engine/risk-engine.ts:141-151`; score names at `:222`), a C0 control character 6 JSON bytes (`\u0001`), so 386 with quotes; a role: 64 bytes of any characters (`refuseBadRoleName`, `src/roles.ts:243-253`), 386; a tool in clear: 128 bytes (`toolRefOf`, `src/state/records.ts:69-77`), 770, a longer one its keyed hash; `facts`: 1,024 bytes of JSON (`bytesOf`, `src/holds/admit.ts:138`); an override's reason: 500 characters, display-escaped (`src/approvals/dead-letter.ts:345-348`; `escapeForDisplay`, `src/display.ts:38-40`), up to 10 JSON bytes each (`\\u{e01ef}`); an attestation: 4,096 base64url bytes (`src/contracts.ts:334`); `meta` names and execution IDs: ASCII; a score value: up to 25 bytes (`-0.0000012345678901234567`); a keyed digest: 141 bytes (`hmac-sha384` with a 32-character key ID, 2.0's only method, `src/serve.ts:1791`; a later method re-runs these vectors).
 
-**The fitting order is fixed:**
-1. `meta.values` and `meta.redacted` (`raw` only);
-2. `meta.wouldDrop` (watch only);
-3. `meta.received`;
-4. `scores` past the first 4 names in sorted order;
-5. the rest of `scores`;
-6. `args` (only in a `denied` or a watch `authorized` record);
-7. `rulesFired` past its first 4 (only in a `denied` or a watch `authorized` record).
+**The fitting order, stopping at the first step after which the record fits** (C21A-10): 1. `meta.values` and `meta.redacted` (`raw` only); 2. `meta.wouldDrop` (watch only); 3. `meta.received`, emptied to `[]` (the field is required); 4. `scores` past the first 4 names in sorted order; 5. the rest of `scores`; 6. `args` (a `denied` or watch `authorized` record only); 7. `rulesFired` past its first 4 (the same two only). The step for the response hook's fields on `completed` is 21B's (§0.5).
 
-The step for the response hook's fields on `completed` is 21B's (§0.5).
+**Never cut:** the record's own fields, `wouldBe`, `cumulativeSkipped`, `toolError`, `meta.dropped`, `meta.hash`, `facts`, and **the deciding rules:** before step 7, `rulesFired` puts the rule that decided first (the refusing stage's rule, the winning engine's first critical hit, `hold.approvers_incompatible`), then the other critical hits in firing order, then the rest; step 7 keeps the first 4 of that order (v1 §3.3 rule 6 already orders one engine's hits critical first).
 
-**What is never cut:** the record's own fields, `wouldBe`, `cumulativeSkipped`, `toolError`, `meta.dropped` and `meta.hash`, `facts`, and **the deciding rules.** Before step 7, `rulesFired` is ordered with the rule that decided the outcome first (the refusing stage's rule, the first critical hit of the engine whose outcome won, `hold.approvers_incompatible`), then the other critical hits in firing order, then the rest; step 7 keeps the first 4 of that order, so a decisive critical hit is kept wherever it fired. (v1 §3.3 rule 6 already orders one engine's hits critical first.)
+**Enforce `authorized` and `held`:** steps 1–5 only, so an audited call keeps its arguments and its deciding rules, or doesn't run: still too large, it is refused `record_too_large` at its decision, as today (`src/evidence/profile.ts:26-31`; `src/holds/admit.ts:590`), and its `denied` record is written, fitted. **In watch** the same test on the watch `authorized` record (steps 1–5, as enforce would fit it) gives `wouldBe: { outcome: 'deny', stage: 'record' }` when it fails (§2.1); the record is then fitted by steps 1–7 and the call forwarded (C21A-13).
 
-**Enforce `authorized` and `held`:** steps 1–5 only. `args` and `rulesFired` are never cut there: an audited call keeps its arguments and every rule that decided it, or doesn't run. Still too large: the call is refused `record_too_large` at its decision, as today (the writer refuses the `authorized` batch, `src/evidence/profile.ts:26-31`; a `held` record, `src/holds/admit.ts:590`), and its `denied` record is written, fitted.
-
-**The `cut` field** [PUBLIC, STABLE] (A-23), so a reader can tell a fitted record from a whole one:
+**The `cut` field** [PUBLIC, STABLE] (A-23):
 
 ```ts
 // CallerEvidenceRecord gains:
@@ -1079,38 +897,39 @@ The step for the response hook's fields on `completed` is 21B's (§0.5).
   readonly cut?: readonly ('args' | 'meta' | 'rulesFired' | 'scores' | (string & {}))[];
 ```
 
-Today's silent cut, a `denied` record re-committed without its arguments (`commitDenied`, `src/state/records.ts:194-203`), and an unused burst's alert without them (`src/plans/plan-store.ts:819-822`), now set `cut: ['args']`.
+Today's silent cuts set `cut: ['args']` from 21A: a `denied` record re-committed without its arguments (`commitDenied`, `src/state/records.ts:194-203`), a refused plan's record and an unused burst's alert (`src/plans/plan-store.ts:711-713`, `:819-822`).
 
-**At hold admission** (replaces `worstAuthorized`'s budget, `src/holds/admit.ts:193-231`, which counts 16 rule IDs, 16 scores, an engine and the call's delegation hops that no run's `authorized` record carries; with real escaping it would refuse every hold, C-R3-2). A call hold is admitted only when:
-1. its sealed request fits, as today (`admit.ts:528-529`); in practice this is the binding limit (`docs/contracts.md:234`: about 7,302 bytes of arguments with an ordinary principal);
-2. its `held` record fits, measured exactly as built, fitted by steps 1–5; otherwise it is refused `record_too_large`;
-3. its run's `authorized` record fits at its largest for this call: the call's tool and, under `raw`, its arguments; its facts; `rulesFired: ['hold.run']`; the hold's ID; the longest `upstream` the configuration allows; and the largest `ApprovalEvidence` a run's or re-dispatch's record can carry (`'redispatch'` with both execution IDs, a 64-byte approver role at worst escaping, two digests, a 4,096-byte attestation). By vectors R it never refuses a call the held-request bound admits; the check stays as a guard against a later change;
-4. the stored hold at its largest (`worstHold`, `admit.ts:237-262`), as today.
-- **The other records of a held call** (`approval`, `completed`, `uncertain`, `expired`, `dead_letter`) carry nothing from the call but its tool, digests and facts, so their bound is the vectors' below; a unit test pins each one, so a change that grows them fails before it can make an admitted hold's later record unwritable.
-- A plan hold proves its `plan`, `approval` and `expired` records as today (`plan-store.ts:811-826`).
+**At hold admission** (replacing `worstAuthorized`'s budget, `src/holds/admit.ts:197-230`, which counts 16 rule IDs, 16 scores, an engine and delegation hops no run's `authorized` record carries, and with real escaping would refuse every hold, C-R3-2), a call hold is admitted only when:
+1. its sealed request fits, as today (`admit.ts:528-529`);
+2. its `held` record fits, measured as built and fitted by steps 1–5; else it is refused `record_too_large`;
+3. its run's `authorized` record fits at its largest: the tool, the arguments under `raw`, the facts, `['hold.run']`, the hold's ID, the longest configured `upstream`, and the largest `ApprovalEvidence` (`'redispatch'` with both execution IDs, the configured role with the longest JSON form as the approver's, two digests, a 4,096-byte attestation). By vectors R it never refuses within the held-request bound; it stays as a guard against a later change;
+4. the stored hold fits at its largest (`worstHold`, `admit.ts:237-262`) with the fields as stored: today it substitutes 64 ASCII bytes for `callerRole` and `decided.approverRole`, while a real role can take 386 (C21A-10). From 21A `callerRole`, `approverRole`, `alsoApprovedBy` and `holdRules` (§4's union) are the hold's own, and `decided.approverRole` is the configured role with the longest JSON form (roles are fixed at startup).
+- **The binding limit** is measured by the RC tests through sealing and the real admission; the "about 7,302 bytes of arguments" in `docs/contracts.md:231-234` predates this proof and is rewritten from the tests.
+- **The other records of a held call** (`approval`, `completed`, `uncertain`, `expired`, `dead_letter`) carry only its tool, digests and facts, so the vectors bound them, each pinned by a test, so a change that grows one fails before an admitted hold's later record can become unwritable. A plan hold proves its records as today (`plan-store.ts:808-826`).
 
-**Vectors** (computed here by a script over the layouts above, measured as the writer measures, with the chain placeholders, the 64-character `upstream` and worst escaping in every free-text field; the RC tests rebuild each with the real builders):
+**Vectors** (computed by a script over these layouts, measured as the writer measures, with the chain placeholders, a 64-character `upstream` and worst escaping in every free-text field; the RC tests rebuild each with the real builders):
 
 | # | Record | Bytes | Result |
 |---|---|---|---|
 | R1 | A run's `authorized`, `raw`, arguments at the 8,192-byte held-request bound, tool `x` | 15,865 | fits |
-| R2 | The same with a tool name of 128 control characters (the tool and the arguments share the held-request bound) | 15,865 | fits |
+| R2 | The same with a tool name of 128 control characters (the tool and the arguments share the bound) | 15,865 | fits |
 | R3 | A run's `authorized`, `facts`, the 128-control-character tool | 8,452 | fits |
 | A | `approval`, a 4 KiB attestation, worst escaping | 8,365 | fits |
-| L | `dead_letter` of an override: 500 characters each escaped to 10 bytes, a 256-byte proof reference | 13,776 | fits |
+| L | `dead_letter` of an accepted override: 500 characters each escaped to 10 bytes, a 256-byte proof reference. A refused action's record carries a subset (no reason), its execution ID now at most 64 bytes | 13,776 | fits |
 | S | `completed` (with `toolError`), `uncertain`, `expired`, worst escaping | 3,420; 3,403; 3,395 | fit |
 | H1 | `held`, `facts`, 16 ASCII rule IDs and 16 ASCII score names of 64 bytes, `meta` with 16 names | 6,246 | fits |
-| H2 | `held`, `facts`, rule IDs and score names at worst escaping | 16,446 before fitting; 9,760 after steps 1–5 even with the tool and role at worst escaping | fits, `cut: ['meta', 'scores']` |
+| H2 | `held`, `facts`, rule IDs and score names at worst escaping, `meta` with 16 names of 64 bytes | 16,446 before; 15,375 after step 3 (the 16 names are 1,071 bytes of JSON) | fits, `cut: ['meta']`, scores kept |
 | H3 | `held`, `raw` at the held-request bound, ASCII throughout | 14,299 | fits |
-| H4 | `held`, `raw` at the held-request bound, rule IDs at worst escaping | 24,499 before; 16,853 after steps 1–5 | refused `record_too_large`: fails closed, nothing is held. Its line: arguments of at most 7,703 bytes |
+| H4 | `held`, `raw` at the held-request bound, rule IDs at worst escaping | 24,499 before; 16,853 after steps 1–5 | refused `record_too_large`: fails closed, nothing held. Its line: arguments of at most 7,703 bytes |
 | H5 | `held`, `raw` at the held-request bound, ASCII rule IDs, after steps 1–5 | 11,753 | fits |
 | E | A direct enforce `authorized`, `facts`, 16 scores at worst escaping, `meta` | 11,206 | fits |
 | W | A watch `authorized`, `facts`, worst-escaped rules and scores, full `meta` | 18,565 before; its core 5,229 | fits after fitting |
 | D | A `denied` record's core: 4 worst-escaped rules, `meta` reduced | 4,963 | fits: a `denied` record is always written |
 
-**So a legal held call fits:** every held call within the held-request bound whose engines' rule IDs don't escape is admitted with all its later records (H1, H3, H5 with R, A, L, S); escaping-heavy score names cost the `held` record its scores (H2), never the hold; only under `raw`, with arguments near the bound and rule IDs at worst escaping, is the call refused (H4), at admission, before anything is stored.
+- **Engine names at their new bound** add at most 772 bytes to a `held` record (two strings of 386); every verdict stands (H2 at most 16,147 after step 3; H3 at most 15,071; H4 still refused).
+- **So a legal held call fits:** within the held-request bound, one whose engines' rule IDs don't escape is admitted with all its later records (H1, H3, H5 with R, A, L, S); escape-heavy names cost the `held` record its `meta` names (H2), never the hold; only `raw` arguments near the bound with rule IDs at worst escaping are refused, at admission, before anything is stored (H4).
 
-**Tests (RC):** for each phase that grows, records at 16,383, 16,384 and 16,385 bytes as the writer measures them, built with legal escaped fields (control characters in rule IDs, score names, roles and tool names), the profile and the `upstream` stamp applied: 16,384 written, 16,385 refused or cut exactly as the table says, `cut` set to exactly what was cut; an enforce `raw` call one byte over refused, its `args` in no record; every vector above rebuilt with the real builders; a held call admitted at H4's line whose later `approval`, run `authorized` and settlement records are written; a decisive critical hit fired fifth, kept after step 7; the pinned bounds of `approval` and the settlements.
+**Tests (RC):** for the records that can reach the limit (an enforce or watch `authorized`, `held`, `denied`, a `plan` record), records at 16,383, 16,384 and 16,385 bytes as the writer measures them, built with legal escaped fields, the profile and stamp applied: 16,384 written, 16,385 refused or cut as the table says, fitting stopping at the first step that fits, `cut` exact; an enforce `raw` call one byte over refused, its `args` in no record; a watch call one byte over enforce's fit carrying `wouldBe` `'record'`; an oversized refused plan (an admission refusal included) still recorded with `cut: ['args']`; every vector rebuilt with the real builders, accepted and refused dead-letter actions and late settlements included; a held call at H4's line admitted through the real `admitHold` with all its later records written; `worstHold` with roles at worst escaping; a decisive critical hit fired fifth, kept. Records that can't reach the limit (settlements, `approval`, `dead_letter`) are pinned at their attainable maxima (S, A, L; C21A-14).
 
 ### 5.4 The `toolError` flag (v1 §0.4 item 5; carry 4): built here, settled in 21B
 
@@ -1122,9 +941,10 @@ Today's silent cut, a `denied` record re-committed without its arguments (`commi
 
 **The shape, v1 §9.3's, unchanged:** `toolError?: true` on `completed` records only, when **the tool's own result** had `isError: true`:
 - the reserved settlement (`src/pipeline/reserve.ts:841-855`): `completed` with `allow` for a tool with side effects, with `deny` (`quota.failed`) for one without;
+- a direct call's late completion (`quota.completed_late`, `:821-836`), when the late result was an error (G21A-11);
 - the unreserved path (`:916-918`), every watch call included;
 - a run on approval of a `sideEffects: 'none'` tool that failed (`hold.failed`; `src/approvals/run.ts:472-487`);
-- v1 §6.3 (b)'s after-settled `completed` records, when the result was an error.
+- v1 §6.3 (b)'s after-settled `completed` records of a run, when the result was an error.
 
 **By origin, not by text:** a failure MCPack made itself (`isNoAnswer`) never sets it, whatever its text; a build-mode handler's own throw and an upstream's `isError` result do, being the tool's answer (v1 §6.3). Never `false`; never on `uncertain` (the rule `hold.tool_error` says it there). **Analytics:** a `completed` record with outcome `allow` is a `call` event whatever `toolError` says, as v1.1 and Phase 19 decided (`src/evidence/analytics-view.ts:18-21`), late tool errors included; documented in `docs/analytics.md` (not covered, item 7).
 
@@ -1133,9 +953,10 @@ Today's silent cut, a `denied` record re-committed without its arguments (`commi
 | ID | Phases | Meaning |
 |---|---|---|
 | `hold.approvers_incompatible` | `denied` | New. Two engines would hold the call for different approver roles; MCPack 2.0 asks one (§4) |
-| `plan.watch_only` | `denied`; `completed`, `dead_letter` (deny) | New. An enforce copy refused a plan declared in watch mode (a run on approval or a retry included) |
-| `evidence.buffer_full`, `journal.disk_low`, `journal.failed` | `denied` | Existing; now also on a refusal at the `authorized` commit when D9 began after the pipeline's question, in place of `quota.store_refused` (§2.7) |
-| `journal.superseded` | `denied` | Existing; now also on a batch queued before its copy learnt of a newer generation (§1.7 R5) |
+| `plan.approvers_incompatible` | `plan` (deny) | New. The caps and the engine would hold the plan for different approver roles (§4) |
+| `plan.watch_only` | `denied`; `completed`, `dead_letter` (deny) | New. An enforce copy refused a plan declared in watch mode (a run on approval or a retry included; §2.3) |
+| `evidence.buffer_full`, `journal.disk_low`, `journal.failed` | `denied` | Existing; now also on a refusal at the `authorized` commit when D9 began after the pipeline's question, in place of `quota.store_refused`, in both modes (§2.7) |
+| `journal.superseded` | `denied` | Existing; now also on a batch queued before its copy learnt of a newer generation (§1.7) |
 
 - **No `watch.*` ID** (Q6). `response` and `watch` stay reserved (`src/contracts.ts:105`); 21B adds `flow` and `session`.
 - `docs/evidence-rules.md` and `test/evidence-vocabulary.test.ts` gain each change in the plan that first writes it.
@@ -1144,34 +965,36 @@ Today's silent cut, a `denied` record re-committed without its arguments (`commi
 
 ## 6. Appendix B additions: breaking changes on unreleased `main` in 21A
 
-For Phase 22's migration guide, after B-20-1 to B-20-21 (`ADR-004-v1-HISTORY.md`, Appendix B). They replace the combined draft's B-21-1 to B-21-27; 21B numbers its own. None affects 1.1.x users beyond the CHANGELOG's "Upgrade notes (2.0.0 in progress)". The 21A plan outline assigns each to a plan.
+For Phase 22's migration guide, after B-20-1 to B-20-21 (`ADR-004-v1-HISTORY.md`, Appendix B). They replace the combined draft's B-21-1 to B-21-27 and `cd8b3ec`'s list; 21B numbers its own. None affects 1.1.x users beyond the CHANGELOG's "Upgrade notes (2.0.0 in progress)". The 21A plan outline assigns each to a plan.
 
 | # | Change | Who notices | From |
 |---|---|---|---|
-| B-21A-1 | **A gated deployment configured for enforce runs in watch mode unless the separate-OS-user check passes** (§1): every run where the agent and the gate share a user (laptops, the example, CI, tests through the public API); a gate not started through a root-owned launch chain that `exec`s Node; a gate in an administrator or container-runtime group; private files that aren't the gate's user's alone, or are symbolic links; code or launch-chain files that aren't root's, or are writable by others | Every deployment that enforced as the agent's user | B-21-1 |
-| B-21A-2 | **`config.enforce` is needed to enforce:** `launcher` and a five-statement `declaration` (six on WSL); without it the `launcher` and `declaration` checks fail, and the copy runs in watch, or, with `require: true`, refuses to start | Every deployment meant to enforce | B-21-2 |
-| B-21A-3 | **The developer approver makes an enforce deployment fall back to watch** | stdio deployments with `config.developerApprover` | B-21-3 |
-| B-21A-4 | **The writer record gains `enforcement`,** and its `mode` is the effective mode. The record is closed, so a journal written by 21A can't be opened by earlier code from `main` | Anyone opening a 21A journal with an older `main` build | B-21-4 |
-| B-21A-5 | **The configuration fingerprint is `fingerprint: 2`:** it gains the configured mode and `config.enforce`, and loses the policy hash, which the mode record's pin binds instead (A-22). A development deployment upgraded from Phase 20's `main` needs a new generation | Development deployments on `main` | B-21-5, changed |
-| B-21A-6 | **The startup order:** the keys load and the journal opens before a proxy upstream starts or a wrapped server connects; a copy refused there starts nothing, and one whose upstream fails leaves no writer record; the checkpoint anchor is extended before the writer record on every startup | Tests and tools that relied on the old order; operators reading startup errors | New |
-| B-21A-7 | **Caller `_meta` reaches upstreams:** valid `traceparent` and `tracestate` in both modes, allow-listed keys in enforce, every key not always stripped in watch; progress relayed with MCPack's own token (RA-11 reversed) | Upstreams that assumed no caller `_meta`; the example's ledger check in watch | B-21-7 |
-| B-21A-8 | **Result `_meta` is filtered:** MCPack's family, MCP-reserved keys and host-action keys are removed from a result's, its content parts' and its embedded resources' `_meta`, at settlement and again at delivery | Clients that read an upstream's `io.modelcontextprotocol/*` or `mcp/*` result keys | B-21-8 |
-| B-21A-9 | **A held call's run `authorized` record carries the hold's content hash** as `argHash`; it carried the argument hash | Evidence readers that compared a run's `authorized` `argHash` with a direct call's | B-21-9 |
-| B-21A-10 | **A call two engines hold for different approver roles is refused** `hold.approvers_incompatible`, and a run whose re-check finds that is ended `rules.other_hold`; it was held for the first holder's role alone | Deployments with a rulebook and a risk engine that both hold | Replaces B-21-10, B-21-23 |
-| B-21A-11 | **A D9 refusal at the `authorized` commit records its cause's rule** (`evidence.buffer_full`, `journal.disk_low`, `journal.failed`) and counts in `refusedD9`; it was `quota.store_refused` | Operators counting `quota.store_refused` | B-21-13 |
-| B-21A-12 | **In a watch copy, `createApproverListener()` resolves a listener that never listens, `whenActive()` rejects at once, and `handle.approvals.decide` and `act` answer `'watch_mode'`,** a new `ApprovalRefusal` member (HTTP 409) | Scripts that await a listener in a copy that fell back; code that switches exhaustively over `ApprovalRefusal` | B-21-14 |
-| B-21A-13 | **`MCPackMetrics` gains required members:** `copy.mode`, `copy.enforcement`, `decisions.wouldDeny`, `decisions.wouldHold`, `plans.wouldDeny`, `plans.wouldHold` | Code that constructs `MCPackMetrics` objects (test fixtures) | B-21-16, without `responses` |
-| B-21A-14 | **Copies of one generation never mix effective modes,** and a generation of the other mode serves only after every older copy has exited (§1.7): a copy that would mix refuses to start; during a hand-over between modes no copy serves gated calls | Deployments of several copies where one would fall back; operators changing mode between generations | B-21-17, changed |
-| B-21A-15 | **The static principal over HTTP is refused in every mode,** gated or not; `identity.allowStaticOverHttp: true` no longer opens it | Deployments that planned to use it in watch | B-21-18 |
-| B-21A-16 | **In an enforce copy, the approver socket's temporary-directory fallback is refused** | Deployments with a long `journal.dir` path that relied on the fallback | B-21-20 |
-| B-21A-17 | **Watch's unrecorded episodes:** a `gap` record with `gapCount: 0` opens each, before its first unrecorded dispatch; counting `gap` records follow every 60 s and at its end, under stable IDs | Readers of `gap` records that assumed one per episode, or a count above 0 | New |
-| B-21A-18 | **A `plan` record whose engine denied keeps the engine's rule IDs** beside `plan.engine_deny` | Evidence readers that expected one rule | B-21-21 |
-| B-21A-19 | **The launch chain must be root's, and the credential reaches the gate by a private file or the service manager** (§1.3): a gate started from a unit or property list its own user owns, a user-level service manager, Homebrew's Node, a code tree with links leading out of it, or code on Windows storage under WSL, fails `owner` or `ancestor_user`; a root-only credential file read under `sudo` can't work | Operators of a user-level service; macOS installs with Homebrew's Node; pnpm installs with hard links into a store | B-21-24, widened |
-| B-21A-20 | **A superseded copy's batch queued before it learnt of the newer generation is refused** `journal.superseded`; it was written | Nobody, unless a test relied on the overlap | New |
-| B-21A-21 | **Hold admission sizes the later records by their own fields** (§5.3): some calls `worstAuthorized` refused are now held; a `held` record may lose `meta` details and `scores` to fit (`cut`); a `denied` record that loses its arguments says so (`cut: ['args']`) | Callers with long delegation chains (now admitted); evidence readers | New |
-| B-21A-22 | **The example runs in watch mode** and says so; in watch, its agent's own `_meta` key passes through and is recorded, so its ledger check changes there; its watch run doesn't wait for a listener | Readers of the walkthrough | B-21-15 |
+| B-21A-1 | **A gated deployment runs in watch mode unless `config.enforce` is given; with it, the check must pass or startup is refused** (§0.3): every same-user run is watch (laptops, the example, CI, tests through the public API; MCPack's own tests reach enforce through the seam) | Every deployment that enforced as the agent's user | B-21-1, changed (S1) |
+| B-21A-2 | **`config.mode` is removed,** refused with a fixed text (A-25) | Configurations and tests that set `mode` | New (S1) |
+| B-21A-3 | **`config.enforce` is needed to enforce:** `launcher` (`wrapper` required, `env` exact) and the declaration | Deployments meant to enforce | B-21-2, changed |
+| B-21A-4 | **The developer approver refuses an enforce start** | stdio deployments with `config.developerApprover` | B-21-3, changed (S1) |
+| B-21A-5 | **The writer record gains `enforcement`,** and `mode` is `'enforce'` or `'watch'`; a 21A journal can't be opened by earlier `main` code | Older `main` builds | B-21-4, changed |
+| B-21A-6 | **`fingerprint: 2`:** the mode, `config.enforce`, the secret files' names and paths; a development deployment from Phase 20's `main` needs a new generation | Development deployments | B-21-5, changed |
+| B-21A-7 | **The check runs before a proxy upstream starts, a wrapped server connects, or a key or secret file is read;** build and wrap check unknown keys before the backend | Tests that relied on the old order | New |
+| B-21A-8 | **Caller `_meta` reaches upstreams** (RA-11 reversed), and progress is relayed with MCPack's own token | Upstreams that assumed none; the example's ledger in watch | B-21-7 |
+| B-21A-9 | **Result `_meta` is filtered on every path** (MCPack's family, MCP-reserved and host-action keys) | Clients reading an upstream's `io.modelcontextprotocol/*` or `mcp/*` result keys | B-21-8 |
+| B-21A-10 | **A run's `authorized` record carries the hold's content hash** as `argHash` | Readers comparing it with a direct call's | B-21-9 |
+| B-21A-11 | **Two sources holding for different roles are refused** (`hold.approvers_incompatible`, `plan.approvers_incompatible`); FU-13 compares every holder's rules; alternates approve only under the rule's own role | Deployments with a rulebook and an engine that both hold; users of alternates for an engine-chosen role | Replaces B-21-10, B-21-23 |
+| B-21A-12 | **A D9 refusal at the `authorized` commit records its cause's rule** and counts in `refusedD9`; it was `quota.store_refused` | Operators counting `quota.store_refused` | B-21-13 |
+| B-21A-13 | **In watch, the listener never listens, `whenActive()` rejects, and `decide` and `act` answer `'watch_mode'`** (HTTP 409, `{"ok":false,"reason":"watch_mode"}`) | Scripts awaiting a listener; exhaustive switches over `ApprovalRefusal` | B-21-14 |
+| B-21A-14 | **`MCPackMetrics` gains required members** (`copy.mode`, `copy.enforcement`, `decisions` and `plans` `wouldDeny` and `wouldHold`) **and loses `evidence.unrecorded`** | Code that builds or reads `MCPackMetrics` (fixtures) | B-21-16, changed |
+| B-21A-15 | **The static principal over HTTP is refused in every mode** | Deployments that planned it for watch | B-21-18 |
+| B-21A-16 | **An enforce copy refuses the approver socket's temporary-directory fallback** | Long `journal.dir` paths | B-21-20 |
+| B-21A-17 | **D9 refuses in watch; its internal watch branch and the `gap` cause `'unrecorded'` are gone** (a journal holding one, which only the test seam wrote, no longer opens) | Tests using `evidenceIo.watch` | New (S2) |
+| B-21A-18 | **A `plan` record whose engine denied keeps the engine's rule IDs** | Readers expecting one rule | B-21-21 |
+| B-21A-19 | **The launch chain must be root's, and a proxy upstream's credentials come from `secretFiles`:** a unit its own user owns, a user-level service manager, Homebrew's Node, links out of a code tree, code on Windows storage under WSL, an untrusted upstream executable or code, or a code-loading Node flag refuses an enforce start | User-level services; Homebrew Node; pnpm with store hard links; proxies passing credentials by environment | B-21-24, widened |
+| B-21A-20 | **A superseded copy's queued batch is refused** `journal.superseded` (the fence); it was written | Tests relying on the overlap | New |
+| B-21A-21 | **Hold admission sizes later records by their own fields:** some calls `worstAuthorized` refused are held, some with escape-heavy roles `worstHold` admitted are refused; fitted records say `cut` (refused plans and alerts included) | Long delegation chains; evidence readers | New |
+| B-21A-22 | **The example runs in watch mode** and says so; its ledger check changes there; its watch run doesn't await a listener | Readers of the walkthrough | B-21-15 |
+| B-21A-23 | **`config.riskEngine.name` and `version` are 1–64 bytes; a dead-letter action's `executionId` is 1–64 bytes of `[A-Za-z0-9_-]`** | Long engine names; other execution IDs | New |
+| B-21A-24 | **A watch call forwards its arguments as sent,** an omitted `arguments` kept omitted (wrap, proxy) | Upstreams relying on canonical arguments or `{}` in watch | New |
 
-**Additive, not breaking:** configuration: `config.mode: 'watch'`, `config.enforce`, the rulebook's `meta`; types: `EnforceConfig`, `WouldBeStage`, `MetaEvidence`, `MetaKeyRule`, `MCPackHandlerContext.meta` and `reportProgress`; evidence: `wouldBe`, `cumulativeSkipped`, `toolError`, `meta`, `cut`, and `scores` on the records of §5.2; the rule IDs of §5.5; the CLI: `mcpack enforce check`, `journal verify`'s `writer:` and `mode:` lines; `PERSISTED_LIMITS.metaEvidenceBytes`, `META_LIMITS`.
+**Additive, not breaking:** `config.enforce`, `upstreams[].secretFiles`, the rulebook's `meta`; `EnforceConfig`, `WouldBeStage`, `MetaEvidence`, `MetaKeyRule`, `MCPackHandlerContext.meta` and `reportProgress`; `wouldBe`, `cumulativeSkipped`, `toolError`, `meta`, `cut`, and `scores` on §5.2's records; §5.5's rule IDs; `mcpack enforce check` and `journal verify`'s `writer:` lines; `PERSISTED_LIMITS.metaEvidenceBytes`, `META_LIMITS`.
 
 ---
 
@@ -1181,16 +1004,13 @@ For Phase 22's migration guide, after B-20-1 to B-20-21 (`ADR-004-v1-HISTORY.md`
 
 | Family | What | Section |
 |---|---|---|
-| EN | The check through its seams: every row and status; the `sudo` and `doas` vectors 1–21; the private and trusted sets, links in the code tree, WSL storage of both sets, macOS ACLs; the lines, the timer, the metric, the writer record (old and new, each inconsistent report refused); `require: true` refusing; `mcpack enforce check` and `journal verify` | §1.4, §1.6, §1.8, §1.11 |
-| LA | The reference launcher: the exact environment, no token in any process's arguments, an argument refused, a root-only credential unreadable, `launcher` passing with §1.3's configuration | §1.3, §1.11 |
-| PIN | The startup order and the mode record: nothing started on a refused journal step; no pin from a failed upstream or a drift; leases, both modes started at once; the policy hash at activation; hand-overs in both directions with a call in flight, the queued batch refused, the wait timing out and resuming, a crash after the announcement, a key-switch startup, a torn batch, compaction, a pre-21 journal | §1.5, §1.7, §1.11 |
-| T-J | T-J2, T-J4 (i)–(vii), T-J5, T-J6; the `separate-user` CI job; the board's WSL and macOS runs, judged apart from the seams | §1.11 |
-| WT | WT-bytes, WT-ordered, WT-seeded (§3.9). **WT-verdicts:** a scripted call for each stage enforce would refuse (`'arguments'`, `'clock'`, `'plan'`, `'rolling_cap'`, `'rules'`, `'engine'`, `'hold'`, `plan.watch_only`) forwarded with its `wouldBe`, rules and `cumulativeSkipped`; role, `forbiddenFor`, closing and superseded refusals and always-on failures refused; zero calls blocked on risk over the script and 10,000 seeded calls; plans by §2.3's table (the loop over every tool, the engine's rules kept, actual and simulated admission apart, a would-be held plan weighing 2 and counted for 15 minutes in the simulation only); watch over an earlier enforce generation's usage, plans and holds (§2.9); duties, the listener (`whenActive` rejects) and `'watch_mode'` (§2.6); an enforce copy refusing a watch plan with `plan.watch_only` dispatching nothing (a counting upstream: zero) on a direct call, a run on approval and a reconcile retry | §2, §3.9 |
-| D9 | Each row of §2.7's table with one dispatch, the cause captured and `refusedD9` counted; the opening `gap` record before the first unrecorded dispatch, under the `buffer` and `disk` causes, and the once-per-episode line when it can't be written; counting records every 60 s on a fake steady clock; a gap write whose durable wait timed out, landing late and retried with the same ID: counted once; a timed-out `authorized` batch that lands (its `completed` follows) and one that fails (counted once in a gap, no `completed`) | §2.7 |
+| EN, LA, MODE, T-J | The check, the launcher and `secretFiles`, the mode across copies and the startup order, the ADR-001 tests, the CI job (real `sudo` and `doas` included) and the board's runs, each reaching enforce | §1.11 |
+| WT | WT-bytes, WT-ordered, WT-seeded (§3.9). **WT-verdicts:** a scripted call per stage enforce would refuse (`'arguments'`, `'clock'`, `'plan'` with would-be held and denied plans, `'rolling_cap'`, `'rules'`, `'engine'`, `'hold'`, `'record'`) forwarded with its `wouldBe`, rules and `cumulativeSkipped`; an engine branching on `mode`; every **Refused** row of §2.1 refused; zero calls blocked on risk over the script and 10,000 seeded calls; arguments as sent, omission kept; plans by §2.3's table, watch's admission records carried and compacted as enforce's; §2.9 over an enforce generation's state; §2.6's duties, listener and `'watch_mode'` answer; `plan.watch_only` dispatching nothing on a direct call, a run and a reconcile retry | §2, §3.9 |
+| D9 | Each row of §2.7's table in both modes: at most one dispatch, none without its durable `authorized` record, the cause captured, `refusedD9` counted | §2.7 |
 | MT | `_meta` | §3.10 |
-| AP | Two engines holding one call | §4 |
-| RC | Record fitting at 16,383, 16,384 and 16,385 bytes; the vectors; `cut`; the admission proof; `argHash` (the cross-key test, `fittingArgHash` under each hash setting, the example auditor's run check); scores merged; `toolError` on each of its four paths and never on `uncertain`; analytics on a late tool error | §5 |
-| Latency | A quick latency cell in the `_meta` and records plans (the per-call work 21A adds: scores and `meta` in records, the relay) | §8 N9 |
+| AP | Two sources holding for different roles, the union in FU-13, alternates | §4 |
+| RC | Fitting at the limit for the records that reach it; the vectors; `cut`; the admission proof and `worstHold`; the source bounds; `argHash` (cross-key, `fittingArgHash` per hash setting, the auditor's run check); merged scores; `toolError` on its five paths, never on `uncertain` | §5 |
+| Latency | A quick cell in the `_meta` and records plans | §8 N9 |
 
 The MRTR and MCP-tasks checks run at 21A's start and close (D-21-23).
 
@@ -1202,7 +1022,7 @@ The MRTR and MCP-tasks checks run at 21A's start and close (D-21-23).
   1. a long call's progress shows in the client;
   2. a `traceparent` the client sends arrives at the upstream;
   3. an extension key is dropped in enforce unless allow-listed, and passes and is recorded (`wouldDrop`) in watch;
-  4. an agent's `mcpack/…` and `io.modelcontextprotocol/…` keys never arrive; the test upstream logs every `_meta` key with its source, so the client SDK's own envelope keys are told apart from the agent's;
+  4. an agent's `mcpack/…` and `io.modelcontextprotocol/…` keys never arrive; the test upstream logs every `_meta` key with its value, and the agent's values are unique per request, so the client SDK's own envelope keys are told apart from the agent's (C21A-12);
   5. a result carrying `mcp/www_authenticate` arrives without it, shown by the client-side harness's log against the control;
   6. a held call's run carries none of the caller's keys.
 - **The record:** client versions, each step's result, the control's, and the evidence records produced. A failure goes to the board before the release.
@@ -1211,53 +1031,44 @@ The MRTR and MCP-tasks checks run at 21A's start and close (D-21-23).
 
 ## 8. Open items for the board
 
-Items keep the combined draft's numbers where they stay in 21A; new items are N1–N10. **(decided)** means the CTO decided on the reviews and only the board's OK is asked.
+Items keep the combined draft's numbers where they stay in 21A; new items are N1 onward. **(decided)** means the CTO decided on the reviews and only the board's OK is asked. Withdrawn since `cd8b3ec`: 3 (one mode per generation: S1; the fence is N12), 26 (`require`: S1), 29 (unrecorded watch dispatches: S2), N2 (A-22), N3 (the waits), N7 (watch admission across a switch: handled as enforce's, §2.3).
 
-1. **The launch chain** (§1.3; A-10) **(decided, changed).** **Recommendation:** a root-controlled chain whose reference launcher replaces the environment first, reads a gate-readable private credential (or the service manager delivers one), keeps the token out of every process's arguments, and removes the shell's own variables before exec'ing Node; Node and the code root-owned on every platform (on macOS from the official archive, not Homebrew); links in the code tree only within the trusted roots; both sets on Linux storage under WSL.
-2. **The gate's own privileges** (§1.4). **Recommendation:** fail on an administrator or container-runtime group, or an effective capability.
-3. **One mode per generation** (§1.7; A-9) **(decided, changed).** **Recommendation:** reserve before the upstream; pin with the first writer record after validation, with the policy hash; a hand-over between modes announced, persisted, and completed under exclusive presence; queued older batches fenced.
-4. **Privilege rules** (§1.4) **(decided).** **Recommendation:** as combined item 4: `""` and no `SETENV` for `sudo`, bare `args` and no `keepenv` or `setenv` for `doas`; every applicable `Defaults` evaluated; `env_keep` fails only for a loader name; an administrator's `ALL` or root `declared`.
-5. **Progress `message`** (§3.4). **Recommendation:** dropped in 2.0; revisit after the live test.
-6. **Result `_meta`** (§3.7; A-15). **Recommendation:** filter the result's, content parts' and embedded resources' `_meta`, MCP-reserved keys included, at settlement and again at delivery.
-7. **Build mode** (§3.8). **Recommendation:** `ctx.meta` (a deep frozen copy) and `ctx.reportProgress` (a no-op once settled).
-8. **The listener in a watch copy** (§2.6). **Recommendation:** it resolves and never listens; `whenActive()` rejects at once.
-9. **Approvals in a watch copy** (§2.6; A-14) **(decided).** **Recommendation:** the new `'watch_mode'` refusal.
-12. **`mcpack enforce check`** (§1.8). **Recommendation:** ship it as a dry run listing every unverified item even on exit 0.
-13. **Skipped cumulative checks** (§2.2). **Recommendation:** the typed, open `cumulativeSkipped` field.
-15. **Merged scores** (§5.2). **Recommendation:** the call side here: by maximum per name, the first 16 names sorted; the response side is 21B's.
-17. **Fitting records** (§5.3; A-23) **(decided, changed).** **Recommendation:** exact measurement after the profile and stamp, 16,384 inclusive; each record sized by its own fields, escaping at the fields' real bounds; enforce `authorized` and `held` lose only `meta` details and scores, never `args` or rules; the run's `authorized` proven at admission by its real fields; the vectors as tests.
-18. **Key limits in watch** (§3.2). **Recommendation:** rules 1, 2, 10 and 11 apply in watch too, and the byte-identity claim is scoped to match (§3.9).
-19. **Plans in watch** (§2.3). **Recommendation:** as §2.3, with actual and simulated admission apart.
-20. **`ancestor_user`** (§1.4). **Recommendation:** walk the whole tree; state the PID-namespace and reparented-orphan limits.
-23. **The static principal over HTTP** (§2.9; A-13). **Recommendation:** refused in every mode.
-25. **Approvals from another machine** (§1.9) **(decided).** **Recommendation:** the TLS proxy to the protected Unix socket, never a loopback port.
-26. **`config.enforce.require`** (§1.2; A-19) **(decided; the board's option).** **Recommendation:** off by default, recommended for production.
-29. **Watch dispatches nothing could record** (§2.7; A-24) **(changed: no sessions).** **Recommendation:** the opening `gap` record before the first unrecorded dispatch, counting records under stable IDs, the once-per-episode line when nothing can be written; the session repair is 21B's.
-- **N1. `toolError` in 21A** (§5.4). **Recommendation:** build it here, with the records; settle its mark in 21B's freeze. The alternative is to leave it wholly to 21B, as v1 §9.3's "changes once" sentence assumed.
-- **N2. The fingerprint without the policy hash** (§1.5, §1.7; A-22). **Recommendation:** accept it, with the pin binding the policy hash at activation. The alternative, the manifest carrying the policy hash, changes the sealed manifest's format and the `mcpack manifest` commands.
-- **N3. The waits** (§1.7). **Recommendation:** a 120 s reservation lease and a 60 s hand-over wait, both [DOCUMENTED] constants, not configuration; accept that a hand-over between modes stops gated calls until every older copy has finished its calls in flight.
-- **N4. The `cut` field** (§5.3; A-23). **Recommendation:** add it, so a fitted record can be told from a whole one, today's silent `args` cut on `denied` records included.
-- **N5. `toolsCannotActAsGateUser`** (§1.2). **Recommendation:** add the statement: a proxy upstream and a build-mode handler run as the gate's user, so a tool that acts on the machine for an agent could otherwise reach the journal and the keys within the rules. Neither review named it.
-- **N6. A rule's alternates under an engine's role** (§4). Today a hold whose role a configured engine chose still stores the rule's `alsoApprovedBy` as alternates (`src/holds/admit.ts:512`), so the rule's alternates may approve a hold the engine sent to another role. **Recommendation:** keep today's behaviour in 2.0, as the board's split asked ("the single-requirement path stays as it is today"), document it, and change it with 2.1's approvals; or, the board's choice, store the alternates only when the hold's role is the rule's own, a one-line change with a B entry.
-- **N7. Watch's per-person admission across a content-key switch** (§2.3). **Recommendation:** not carried in 2.0, since the carried list is one record today; the deployment-wide records still bound watch's storage. The paged carry index is 21B's.
-- **N8. Hold admission's stateless checks in watch** (§2.1, §4). **Recommendation:** evaluate `hold.no_approver`, `hold.approvers_incompatible`, `hold.request_too_large` and `hold.facts_unshowable` in watch as `wouldBe` deny `'hold'`; record the rest as `wouldBe` hold.
-- **N9. The judged latency run** (D-21-20). **Recommendation:** quick cells in 21A's plans, and one judged run at 21B's close covering both parts, unless a 21A quick cell shows a gated p99 within 20% of a limit, which triggers a judged run at 21A's close.
-- **N10. The conformance suite** (§0.5). **Recommendation:** `SUITE_VERSION` stays 1 through 21A; 21B raises it once, with its checks and samples carrying 21A's fields.
+**Changed after round 1:**
+1. **The launch chain and its credentials** (§1.2, §1.3; A-10) **(decided).** **Recommendation:** the reference launcher replaces the environment and execs Node, holding no secret; `launcher.wrapper` required; code-loading Node flags refused; a proxy upstream's credentials read by the gate with the key file's descriptor checks (`upstreams[].secretFiles`, new public API) and given to the upstream only; the upstream's executable, `cwd`, path arguments and code (`config.enforce.upstreamCode`, new) trusted; Node and the code root-owned (on macOS from the official archive); links only within the trusted roots; both sets on Linux storage under WSL.
+2. **The gate's own privileges** (§1.4). **Recommendation:** fail on an administrator or container-runtime group (`id -Gn`, and group ID 0 among the numeric IDs), on any effective, permitted or ambient capability, and when any of them can't be read.
+4. **Privilege rules** (§1.4) **(decided).** **Recommendation:** `""` and no `SETENV` for `sudo`, bare `args` and no `keepenv` or `setenv` for `doas`; every applicable `Defaults`, `runas_default` included; `env_keep` fails for a launch-sensitive name or a glob matching one; later exceptions not modelled (a superseded grant fails); a non-`files` `sudoers` source `unreadable`; an administrator's `ALL` or root `declared`; verdicts checked against real `sudo` and `doas` in CI.
+6. **Result `_meta`** (§3.7; A-15). **Recommendation:** filter the result's, parts' and embedded resources' `_meta`, MCP-reserved keys included, in `toBackend` (every path) and again at delivery.
+9. **Approvals in a watch copy** (§2.6; A-14) **(decided).** **Recommendation:** `'watch_mode'`, answered with the API's ordinary refusal body at HTTP 409.
+13. **Skipped cumulative checks** (§2.2). **Recommendation:** the open `cumulativeSkipped` field, also on a watch `plan` record (`plan_admission`).
+17. **Fitting records** (§5.3; A-23) **(decided).** **Recommendation:** exact measurement after the profile and stamp, 16,384 inclusive; each record sized by its own fields at real escaping; fitting stops at the first fit; enforce `authorized` and `held` lose only `meta` details and scores; admitted plans never cut, refused plans and alerts fitted with `cut`; engine names and execution IDs bounded at their source; `worstHold` with the stored fields; the vectors as tests.
+19. **Plans in watch** (§2.3). **Recommendation:** watch's admission over its own records only, marked as skipped for enforce's; the would-be disposition stored and read by later watch calls; `plan.watch_only` in enforce only.
+- **N1. `toolError` in 21A** (§5.4). **Recommendation:** build it here, a direct call's late completion included; settle its mark in 21B's freeze.
+- **N4. The `cut` field** (§5.3). **Recommendation:** add it, today's silent `args` cuts included; `meta.received` emptied, never removed.
+- **N6. A rule's alternates under an engine's role** (§4) **(decided; both reviews).** **Recommendation:** store `alsoApprovedBy` only when the hold's role is the rule's own.
+- **N8. Hold admission's stateless checks in watch** (§2.1). **Recommendation:** `hold.no_approver`, `hold.approvers_incompatible`, `hold.request_too_large`, `hold.facts_unshowable` and the `held` record's size as `wouldBe` deny `'hold'`; the rest `wouldBe` hold.
 
-**Combined items not in 21A:** 10, 11, 14, 16, 21, 22, 24, 28, 30 go to 21B; 27 (required approvals) goes to 2.1, and §4 is 2.0's behaviour.
+**Unchanged from `cd8b3ec`; both reviews recommended adopting:** 5 (progress `message` dropped in 2.0, revisited after the live test); 7 (`ctx.meta` a deep frozen copy, `ctx.reportProgress` a no-op once settled); 8 (the watch listener resolves and never listens, `whenActive()` rejects at once); 12 (`mcpack enforce check` as a dry run listing every unverified item); 15 (call-side scores merged by maximum per name, the first 16 names sorted); 18 (rules 1, 2, 2a, 10 and 11 in watch too, the byte-identity claim scoped to match); 20 (`ancestor_user` walks the whole tree, its limits stated); 23 (static over HTTP refused in every mode); 25 (approvals from another machine through a TLS proxy to the Unix socket); N5 (`toolsCannotActAsGateUser`); N9 (quick latency cells, one judged run at 21B's close unless a 21A cell is within 20% of a limit); N10 (`SUITE_VERSION` 1 through 21A).
 
-**For the board's attention** (decided by its answers, but changing something signed): RA-11 is reversed (A-1); the writer record gains a field, and the journal a mode record and watch admission keys (A-8, A-16); watch needs a journal (A-7); Q1's fallback changes for several copies and for hand-overs between modes, and a deployment may refuse it altogether (A-9, A-19).
+**New:**
+- **N11. A deployment without a rulebook or risk engine** (§0.3) **(board choice).** Its modes block the same and differ only in what is forwarded: in watch, arguments as sent and every caller `_meta` key not always stripped; in enforce, canonical arguments and valid trace keys only. **(a), recommended:** the same rule as every deployment: watch unless it gives `config.enforce`; no mode line, no check. **(b):** it always forwards as enforce does, without the check, reporting `copy.mode: 'enforce'` with `checked: false`: one more rule, and an "enforce" label no check backs.
+- **N12. The generation fence** (§1.7; A-9) **(decided).** **Recommendation:** keep it, so a change of mode applies to every call authorised after the newer generation's first writer record (B-21A-20).
+- **N13. The board's runs reach enforce** (§1.11) **(decided).** **Recommendation:** each run must end with a copy serving in enforce mode.
+- **N14. No handler timeout in watch** (§1.7) **(decided).** **Recommendation:** document it: watch forwards as a gate-off run does, so a superseded watch copy exits when its calls settle; enforce's timeouts would change results.
+
+**Combined items not in 21A:** 10, 11, 14, 16, 21, 22, 24, 28, 30 go to 21B; 27 (required approvals) to 2.1, with §4 as 2.0's behaviour.
+
+**For the board's attention** (changing something signed): RA-11 reversed (A-1); `config.mode` removed (A-25); a writer-record field and watch's admission keys (A-8, A-16); watch needs a journal (A-7); Q1's fallback gone (S1); Q4's and Q11's D9 wording changed (S2).
 
 ---
 
 ## 9. What the board signs in 21A-01
 
-1. **The separate-OS-user check** (§1): `config.enforce` with `require` and the five-statement declaration; the launch chain, the credential delivery and the reference launcher; what macOS and package-manager installs need; the checks, statuses and vectors; the startup order; the lines, the metric and the writer record's field; the mode record (reservation, pin, hand-over, fence); the CLI; the approval channel; the seams; the tests, the CI job and the evidence that unlocks `sameUserCheckReady`. With **amendments A-9, A-10, A-19 and A-22**.
-2. **Watch mode** (§2): what still blocks, `wouldBe` and `cumulativeSkipped`, plans, quotas, duties and approvals, D9 and unrecorded episodes, admission. With **amendments A-5, A-7, A-13, A-14, A-16 and A-24**.
+1. **The separate-OS-user check** (§1): `config.enforce` and the five-statement declaration; the launch chain, `upstreams[].secretFiles`, `upstreamCode` and the reference launcher; what macOS and package-manager installs need; the checks, statuses (`unreadable` only for `sudo` and `ancestor_user`) and vectors; the startup order; the lines, the metric and the writer record's field; the fingerprint and the generation fence; the CLI; the approval channel; the seams; the tests, the CI job and the evidence that unlocks `sameUserCheckReady`. With **amendments A-8, A-9, A-10 and A-25**, and the board's own S1.
+2. **Watch mode** (§2): what still blocks, `wouldBe` and `cumulativeSkipped`, plans, quotas, duties and approvals, D9 in both modes, admission. With **amendments A-5, A-7, A-13, A-14 and A-16**, and the board's own S2.
 3. **`_meta`** (§3), with **amendments A-1 and A-15**.
-4. **Two engines holding one call** (§4), with **amendment A-21**, and multi-step approvals moved to 2.1.
-5. **Records** (§5): `argHash`, scores, exact fitting with `cut`, `toolError` built here, rule IDs. With **amendments A-8, A-17 (21A's part) and A-23**.
-6. **Appendix B** (§6), **the tests** (§7) and **the open items** (§8).
+4. **Two sources holding for different approver roles** (§4), with **amendment A-21**, and multi-step approvals moved to 2.1.
+5. **Records** (§5): `argHash`, scores, exact fitting with `cut`, `toolError` built here, rule IDs. With **amendments A-17 (21A's part) and A-23**.
+6. **Appendix B** (§6), **the tests** (§7), **the open items** (§8), N11 among them, and **the review response** (§12).
 
 *Format: 21A-01 records the sign-off by changing this file's status to SIGNED OFF with the date and any changes, as 20-01 did.*
 
@@ -1265,93 +1076,68 @@ Items keep the combined draft's numbers where they stay in 21A; new items are N1
 
 ## 10. Not verified here
 
-- **WSL interop:** whether a Windows-side process can start a process in the distribution as a chosen user without a password. §1.11 item 3 is the board's early check; until then `wsl` is `declared` and the guide says "unverified". Verified here: this machine's kernel release (`6.6.87.2-…-WSL2`).
-- **The reference launcher under real `sudo` and `doas`:** tested here only as the shell pattern, run directly on this machine (its Linux distribution under WSL2; `dash` and `bash`; `sudo` 1.9.15p5 installed, not run, and no `doas`). The CI job (LA) and the board's runs test it for real.
-- **macOS:** the `ps` keyword for the saved user ID (`svuid`), `/bin/ls -lde`'s ACL output and its `deny` entries, `/usr/bin/id -Gn` for directory-service groups, `sudoers`' mode and `""` semantics there, a launchd property list's ownership rule, user creation in CI (`sysadminctl`), who owns Homebrew's prefix on each chip family and `/usr/local`, the official Node archive's layout, and whether `process.execPath` is a resolved path there. Verified here: `/etc/sudoers` is mode 0440, owned by root, on this Linux machine.
-- **systemd's `LoadCredential=`:** the credential directory's owner and mode as the gate's user sees them, and the systemd version that the docs' unit needs.
-- **Package managers:** that pnpm's `--package-import-method=copy` layout keeps every link inside the project, and how Yarn Plug'n'Play's loader appears in `execArgv`.
-- **`sudo` and `doas` semantics** the vectors rest on (an explicit `""` allows no arguments, `SETENV`, `doas`'s bare `args`, `keepenv`, `setenv`, a rule with no target meaning every user, a run-as list left out meaning root, command-scoped `Defaults`, the distribution default `env_keep` of locale names): taken from the reviews and the manual pages they cite, not run against real `sudo` or `doas`; the CI job checks them against both.
-- **Linux ACLs:** that a mode with no group bits masks every named ACL entry is the POSIX rule, not tested here.
-- **The host-action key** `mcp/www_authenticate`: its meaning comes from the reviews, not the SDK 2.4.0 (which defines no such key) or the specification. §3.7 removes it either way.
-- **The Trace Context forward-compatibility rule** for `traceparent` versions above `00`, and the specification's reserved-prefix wording, weren't re-read.
-- **SDK 2.5.0** (the latest on 2026-12-13): the facts here are 2.4.0's. The relay's `onprogress` and `ctx.mcpReq.notify` are rechecked against the installed version when the `_meta` plan starts.
-- **The record vectors** (§5.3) were computed by a script over the records' stated layouts and the builders' field lists read here, not by the code that will write them; the RC tests rebuild them with the real builders.
-- **An upstream's startup time:** MCPack sets no timeout of its own on the upstream's `initialize` (`src/proxy.ts:220-224`), so the 120 s lease may lapse for a slow upstream; that only risks a refusal at activation (fail closed), never a mixed generation.
-- **The latency cost** of 21A's per-call work (scores and `meta` in records, the relay): not measured; the quick cells decide (N9).
-- **Whether the CI runner can start a transient system service** for T-J4 (iii): a spike in the CI plan; the seams and the board's runs cover it otherwise.
-- **The code-tree walk's cost** at startup (up to 100,000 entries) is not measured.
+- **WSL interop:** whether a Windows-side process can start a process in the distribution as a chosen user without a password (§1.11 item 3). Verified here: this machine's kernel release (`6.6.87.2-…-WSL2`), `/proc/version` naming `microsoft` and `WSL`, the `WSLInterop-late` entry and `/run/WSL`; not that every WSL2 release has these marks.
+- **The reference launcher under real `sudo` and `doas`:** the pattern was run directly here (§1.3; `sudo` 1.9.15p5 installed, not run; no `doas`). The CI job and the board's runs test it for real.
+- **macOS:** the `svuid` keyword, `/bin/ls -lde`'s ACL output and right names, `/usr/bin/id -Gn` with directory services, `sudoers` there, a launchd property list's ownership rule, CI user creation (`sysadminctl`), Homebrew's prefix owners, the Node archive's layout, a resolved `process.execPath`. Verified on this Linux machine: `/etc/sudoers` 0440 root, `/usr/bin/id`, and the `CapPrm:` and `CapAmb:` fields.
+- **systemd's `LoadCredential=`** against the key file's checks; outside the contract until then.
+- **Package managers:** pnpm's `--package-import-method=copy` keeping every link inside, and Yarn Plug'n'Play's loader in `execArgv`.
+- **`sudo` and `doas` semantics** the vectors rest on (`""`, `SETENV`, bare `args`, `keepenv`, `setenv`, a rule with no target, `runas_default`, `env_keep` globs, last-match order, command-scoped `Defaults`, locale `env_keep`), and `doas -C <file>` with a command reporting the invoking user's verdict: from the reviews and the manual pages they cite; the CI job checks both tools.
+- **Linux ACLs:** a mode with no group bits masking every named entry is the POSIX rule, not tested here.
+- **The host-action key** `mcp/www_authenticate`: its meaning is the reviews', not the SDK 2.4.0's or the specification's; §3.7 removes it either way. **Trace Context's** forward-compatibility rule and the specification's reserved-prefix wording weren't re-read.
+- **SDK 2.5.0:** the facts here are 2.4.0's; the envelope lift, `onprogress` and `ctx.mcpReq.notify` are rechecked when the `_meta` plan starts.
+- **The record vectors** (§5.3) come from a script over the stated layouts; H2's correction and the engine-name margin are arithmetic over them; the RC tests rebuild them with the real builders.
+- **Costs not measured:** 21A's per-call work (N9), and the check at startup (a walk of up to 100,000 entries, in watch mode too, for the report).
+- **A transient system service** on the CI runner for T-J4 (iii): a spike in the CI plan.
 
 ---
 
 ## 11. Carried from the combined draft
 
-### 11.1 The third review round's findings
+**The third review round** (`G-R3-` the first review's, `C-R3-` the second's, as in the combined draft's §18):
+- **Fixed here:** G-R3-B2 and C-R3-4 (the launcher and its credential: §1.3's launcher and `secretFiles`; WSL storage for both sets; the grant in the CI job and the board's runs); G-R3-M2 (each record sized by its own fields, §3.5, §5.3); C-R3-2 (fields at their real escaping, the run's `authorized` proven by its fields, `worstHold` with the stored fields, §5.3).
+- **Dissolved by S1 or S2:** G-R3-B1 (nothing is pinned, the journal opens after the policy hash, §1.5); G-R3-M3 and C-R3-1 (no hand-over; the fence orders every new call after the newer writer record, §1.7); C-R3-8's gap part (no watch `gap` record, §2.7).
+- **Moved to 21B:** G-R3-M1, C-R3-3 (watch's admission records are carried as enforce's, §2.3), C-R3-5, C-R3-7, C-R3-8's loss state, C-R3-9, C-R3-10, C-R3-11, C-R3-12. **To 2.1:** G-R3-B3, C-R3-6 (with §4 and N6 in 2.0). **Done:** both reviews' scope rows (the split, §0.1).
 
-`G-R3-` rows are the first review's round-3 findings, `C-R3-` rows the second review's, as `G-` and `C-` were in the combined draft's §18.
+**Earlier rounds:** every row of the combined draft's §18 whose subject is in 21A is carried in the section its subject belongs to: the grant and effective grants (G-B2, C-2: §1.2, §1.4); `_meta` (G-B3, C-8, G-M4, C-9, G-m3: §3); the approver socket and channel (G-M1, C-7, C-R2-8: §1.9); T-J5, `O_NOFOLLOW`, the saved ID, path components, ACLs, the code tree, NSS groups, WSL (G-M2, G-n1, C-3, C-R2-3, G-R2-M2: §1.3, §1.4); watch's early stops, plans, stages, `'watch_mode'`, `'rolling_cap'` (G-M5, G-M6, C-15, G-M8, G-R2-m2, C-13, C-R2-5: §2); `argHash` and the writer record's old form (G-m2, G-m4, C-R2-12, C-14: §5.1, §1.6); fitting (C-12, G-R2-M4, C-R2-9: §5.3); named tests and the rest of C-17 (G-m1, C-18, C-17: §7, §0.4, §6); `env_keep` of locale names (G-R2-n1: vector 11). **Dissolved by S1:** G-B6, C-1, G-R2-M3, C-R2-1 (no fallback, no pin). The other rows are 21B's or 2.1's, as the combined draft's §18 lists.
 
-| ID | Finding | Where it went | How |
+**Found in writing these drafts, named by neither review** (each checked in the code): no evidence record carries `delegation`, which `worstAuthorized` budgets (`src/holds/admit.ts:205`), and a run's `authorized` record carries no scores, no engine and one rule (`src/pipeline/reserve.ts:1018-1034`); a proxy upstream runs as the gate's user (`src/proxy.ts:241-256`; N5); shells export `PWD`, `OLDPWD` and `SHLVL` (§1.3); a superseded copy's queued batch is written after the newer writer record (`src/journal/writer.ts:528-535`; the fence); the role rules already take the mode (`src/roles.ts:16-19`); plans bind to the policy hash, not the mode (`src/plans/plan-store.ts:554`), and the reconcile checks a plan inline (`src/pipeline/reserve.ts:1120-1125`); the SDK lifts four envelope keys before the handler (§3.1).
+
+---
+
+## 12. Review response (21A round 1)
+
+Two independent reviews of `cd8b3ec`: `G21A-n` is the first review's finding Fn, `C21A-n` the second's finding n. Verdicts: **dissolved** (by S1 or S2), **adopted**, **adopted with change**, **declined**. Both reviews' open-item recommendations match §8, N6 included (both asked for the one-line fix, now decided).
+
+| ID | Finding | Verdict | Reason, and where |
 |---|---|---|---|
-| G-R3-B1 | The fingerprint and policy hash can't exist before the upstream as ordered; a failed startup pins the mode | **Fixed here** | The pre-flight without tool schemas; the fingerprint without the policy hash, the pin binding it (A-22); read-only checks, a reservation before the upstream, the writer record and pin only after validation (§1.5, §1.7 R1–R3) |
-| G-R3-B2 | The reference launcher can't read a root-only credential under `sudo` or `doas`; Homebrew's Node and symbolic-linked installs fail the walk | **Fixed here** | A gate-readable private credential read after `env -i`, or service-manager delivery; macOS and package-manager requirements, buildable (§1.3) |
-| G-R3-B3 | A-18's required approvals break `'repeat'` retries and contradict `ApprovalRequirement.engine` | **Moved to 2.1** | 2.0 refuses differing roles (§4, A-21); the single-requirement path, its `'repeat'` included, is unchanged |
-| G-R3-M1 | `screen_lost` in `unscreened` outlives the 24-hour flag and mixes response and flow losses | **Moved to 21B** | Sessions |
-| G-R3-M2 | Phantom `meta` in the run's and approvals' size proof | **Fixed here** | Each record sized by its own fields; no `meta` on runs, re-dispatches, approvals or settlements (§3.5, §5.3) |
-| G-R3-M3 | One quiet second doesn't wait for older dispatches | **Fixed here** | The announced hand-over under exclusive presence (§1.7 R4) |
-| G-R3 scope | Split the phase; defer A-18 | **Done** (the board, 2026-12-14) | §0.1 |
-| C-R3-1 | The hand-over: dispatches outlast a quiet second; a writer before validation supersedes a healthy generation; no reservation; the intended mode lost in a crash between the switch announcement and the deferred writer | **Fixed here** | R2 before the upstream; R3 after validation; R4 with exclusive presence, covering queued batches and D9's unrecorded dispatches; R6 fixing the mode in the switch announcement; R5's fence (§1.7) |
-| C-R3-2 | The admission proof rules out every hold: rule IDs and score names escape sixfold | **Fixed here** | Fields at their real escaping, each record sized by what it carries, the run's `authorized` proven by its real fields, settlements bounded with their action evidence; vectors (§5.3) |
-| C-R3-3 | The paged carry publication overwrites the active index's pages | **Moved to 21B** | The paged carry index goes with sessions; 21A doesn't grow the carried list (§2.3, N7) |
-| C-R3-4 | The launcher can't read its credential, puts the token in arguments; WSL's trusted code; the grant on all three platforms | **Fixed here** | §1.3's launcher (tested as a pattern); WSL storage for both sets (§1.4); the grant in the CI job and the board's WSL and macOS runs (§1.11 item 4) |
-| C-R3-5 | A full default extraction can look complete | **Moved to 21B** | `FlowDetector` |
-| C-R3-6 | The approval lifecycle of required approvals | **Moved to 2.1** | §4; N6 records the one part that is today's behaviour (alternates under an engine's role) |
-| C-R3-7 | Marker deadlines and capacity | **Moved to 21B** | Pending markers |
-| C-R3-8 | Watch loss can expire early or count twice; gap writes need stable IDs | **Fixed here** for gaps; **moved to 21B** for the loss state | Stable IDs, outcomes awaited, the opening record (§2.7, A-24); the 24-hour loss state and 1,024-person list are sessions' |
-| C-R3-9 | A sweep can't re-key an absent caller | **Moved to 21B** | Key rotation of sessions |
-| C-R3-10 | Detector upgrades | **Moved to 21B** | `FlowDetector` |
-| C-R3-11 | The projection's enumeration | **Moved to 21B** | The response hook |
-| C-R3-12 | The public guard can't validate file input | **Moved to 21B** | The unknown-phase reader types go with the freeze; 21A adds none (§0.5 item 7) |
-| C-R3 scope | Split A-18 into its own phase; refuse differing roles meanwhile | **Done** | §0.1, §4 |
+| G21A-1 | Step 5 writes policy-hash-bearing records and runs the switch before the policy hash, engine and gate exist | **Dissolved** (S1) | The journal opens where it does today, after `assemble` made the policy hash; only the check moves earlier (§1.5) |
+| G21A-2 | No re-check at activation of a higher pin or of the writers' fingerprint | **Dissolved** (S1) | No pin or activation; today's generation and fingerprint checks precede the writer record (§1.7) |
+| G21A-3 | A lock-order deadlock in R2; presence starvation in a hand-over | **Dissolved** (S1) | No reservation, hand-over or exclusive-presence wait |
+| G21A-4 | `unreadable` fails open for `owner`, `mode`, `privileges`, `wsl` | **Adopted** | `unreadable` only for `sudo` and `ancestor_user`, each under a named statement; every other check fails when it can't see; the CLI exits 1 (§1.1, §1.4, §1.8) |
+| G21A-5 | Gap dedupe and a timed-out batch's late failure don't work on the file store | **Dissolved** (S2) | No unrecorded dispatch or watch `gap` record; a durable-wait timeout refuses in both modes (§2.7) |
+| G21A-6 | `plan.watch_only` in watch blocks every plan-needing call | **Adopted** | Enforce only; still needed (plans outlive generations and bind only to the policy hash); watch reads the stored disposition instead (§2.1, §2.3) |
+| G21A-7 | Optional launch-chain files; `runas_default`, `env_keep` globs, shell variables; primary group, `CapPrm`, `CapAmb`; journal subdirectories; component ACLs, `argv[1]`, `node_modules` roots | **Adopted** | `wrapper` required; vectors 22–23, the wider launch-sensitive list; `id -Gn`, group IDs, three capability sets; every `JOURNAL_SUBDIRS` entry; component ACL rights, `argv[1]` a regular file, code-loading flags refused, roots up to `/` (§1.2, §1.4) |
+| G21A-8 | FU-13 misses a second same-role engine's rules; alternates approve an engine's role | **Adopted** | `holdRules` is every holder's rules, compared as a set; alternates only under the rule's role (§4) |
+| G21A-9 | Result `_meta` unfiltered on dispatches without a settler | **Adopted** | Filtered in `toBackend`, on every backend call, provenance read first; again at delivery (§3.7) |
+| G21A-10 | Plan refusal cuts contradict "never cut"; the admission refusal unfitted; engine name and version unbounded | **Adopted** | Admitted plans never cut; refused plans and alerts fitted with `cut`, the admission refusal included; engine names 1–64 bytes (§5.3) |
+| G21A-11 | "As sent" only on strict-parse failure; `quota.completed_late` missing from `toolError` | **Adopted** | Every forwarded watch call as sent (§2.4); the late completion is `toolError`'s fifth path (§5.4) |
+| G21A-12 | The `'watch_mode'` HTTP body differs from the route's | **Adopted** | `watch_mode: 409` with the ordinary body (§2.6) |
+| G21A-13 | `meta` on `tool.unknown` and `call_tool.shape`; non-canonical in-process values; the switch unlocks the guard before 21B | **Adopted with change** | No `meta` there (§3.5); rule 2a (§3.2); the switch stays in 21A as Q14 decided, stated as certifying the check only, publishing behind the board's checkpoint and Phase 22 (§1.11) |
+| C21A-1 | Pre-activation records need a policy identity | **Dissolved** (S1) | As G21A-1 |
+| C21A-2 | A newer reservation can replace an announcement; no announced floor | **Dissolved** (S1) | No reservation or announcement; floors are today's writer records |
+| C21A-3 | Two joiners can allocate one writer number before activation | **Dissolved** (S1) | Writers allocated at the journal's opening, as today |
+| C21A-4 | A queued gap retry can land twice; late failures unresolved; a crash after a timed-out dispatch | **Dissolved** (S2) | Nothing is dispatched after a timed-out authorisation (§2.7) |
+| C21A-5 | The credential opened before its path is checked; the proxy executable and scripts untrusted; optional launch-chain files; systemd's credentials after `env -i` | **Adopted with change** | The gate, not the launcher, reads a proxy upstream's credentials with the key provider's descriptor checks, parents in the private set (`secretFiles`); the upstream's command, `cwd`, path arguments and `upstreamCode` trusted; `wrapper` required; service-manager delivery left out as unverified (§1.3, §10) |
+| C21A-6 | Unreadable ACLs, ownership, privileges allow enforce; link hops skipped; `CapPrm`; WSL marks a custom kernel hides | **Adopted with change** | Fail closed; every hop checked; `CapPrm` and `CapAmb`; wider WSL marks, and a hidden WSL covered by `agentCannotBecomeGateUser`, which names the Windows host, instead of a new statement (§1.2, §1.4) |
+| C21A-7 | `runas_default`; last-match order; policy sources; real tools in CI; enforce in the board's runs | **Adopted** | Vectors 21–22, 24–26; order not modelled, so a superseded grant fails, naming the line; a non-`files` source `unreadable`; CI compares with real `sudo` and `doas`; each board run must reach enforce (§1.4, §1.11; N13) |
+| C21A-8 | An old watch copy dispatches after the announcement; no handler timeout in watch; pre-21 copies miss announcements | **Dissolved** (S1), two parts kept | No announcement. Kept: the fence, which with S2 orders every new call after the newer writer record (§1.7, N12); the missing timeout, documented (N14) |
+| C21A-9 | Alternates authorise an engine's role; a second holder's reasons evade FU-13; a plan's engine role ignored under a caps hold | **Adopted** | As G21A-8; pre-21A two-holder holds end `rules.other_hold`; `plan.approvers_incompatible` (§4) |
+| C21A-10 | Engine identification and a refused action's execution ID unbounded; `worstHold` budgets ASCII roles; H4 and the 7,302-byte figure; H2 keeps its scores | **Adopted** | Source bounds; `worstHold` with the stored fields and the longest configured role; the limit measured through real admission, the figure rewritten; fitting stops at the first fit, so H2 keeps its scores (§5.3) |
+| C21A-11 | Compaction restates old-key watch admission records | **Adopted with change** | Watch's per-person records sit under `admission/`, so the switch carries them and compaction tags and drops them as enforce's; no special case (§2.3) |
+| C21A-12 | Counts over the SDK's post-envelope input; distinguishable control values; relay limits per copy; HTTP scope; the slot before the record | **Adopted** | §3.1, §3.4, §3.9, §7.2; MT-5 adds cancellation with queued sends |
+| C21A-13 | The simulation misses pending plans and refusal charges; a watch record fits where enforce refuses; predictions depend on the mode | **Adopted with change** | The simulation withdrawn (watch's admission bounds its own storage, marked `plan_admission`); the disposition stored; `wouldBe` `'record'`; predictions are the engine's answer under `mode: 'watch'` (§2.1, §2.3, §5.3) |
+| C21A-14 | Raw plan denials already cut arguments; boundary tests unreachable for settlements | **Adopted** | As G21A-10; boundary tests only where the limit is reachable, the rest at their maxima (§5.3) |
+| C21A-15 | An extension value parsing to infinity breaks the fit and the hash | **Adopted** | Rule 2a, both modes, any depth (§3.2) |
+| C21A-16 | Omitted arguments become `{}` | **Adopted** | Kept omitted in watch by wrap and proxy; a build handler still gets `{}` (§2.4, §3.9) |
 
-### 11.2 Earlier rounds' rows that apply to 21A
-
-Every row of the combined draft's §18 whose subject is in 21A, with where 21A carries it. The rest (G-B1, G-B4, G-M3, G-M7, C-4, C-5, C-10, C-11, C-16, G-R2-B2, G-R2-M1, G-R2-m1, C-R2-4, C-R2-6, C-R2-7, C-R2-10, C-R2-11) are 21B's; G-B5, C-6, G-R2-B1 and C-R2-2 (multi-engine approvals) are 2.1's, with §4 in 2.0.
-
-| Row | Subject | In 21A |
-|---|---|---|
-| G-B2, C-2 | The launcher's grant: `""`, `SETENV`, `keepenv`, `setenv`, `launcher.wrapper`, effective grants | §1.2, §1.4 vectors |
-| G-B3, C-8 | `meta.values` as gate tags; nested credentials; key order; the trace dependency; duplicate members; progress tokens | §3.1, §3.2, §3.5 |
-| G-B6, C-1 | A fallback beside enforce copies | §1.7 (A-9) |
-| G-M1 | The approver socket's temporary-directory fallback | §1.9 |
-| G-M2 | T-J5 and the key file; `O_NOFOLLOW` on the manifest; gating before the manifest; the saved ID | §1.4, §1.5, §1.11 |
-| G-M4, C-9 | Progress tokens bounded; the relay's per-call and per-principal limits; `reportProgress` after settlement | §3.2, §3.4, §3.8 |
-| G-M5 | Watch's early stops; 64 and 16 attempts | §2.1; the hook's part is 21B's |
-| G-M6, C-15 | The sealing check in both modes; static over HTTP; `declare_intent` in watch | §2.3, §2.9; the detector's part is 21B's |
-| G-M8 | Stages as names; open `cumulativeSkipped`; `'watch_mode'`; `traceparent` versions | §2.2, §2.6, §3.2; `EvidencePhase` is 21B's |
-| G-m1, C-18 | Named tests | §7 |
-| G-m2, C-R2-12 | `opArgHash` and `evidenceArgHash`; `fittingArgHash` given the method | §5.1 |
-| G-m3 | `_meta` ambiguities | §3.1, §3.2, §3.9 |
-| G-m4, C-R2-12 | The writer record's old form and consistency | §1.6 |
-| G-n1 | `fsuid`; result `_meta` locations; less `args` room | §1.4, §3.7, §5.3 |
-| C-3, C-R2-3, G-R2-M2 | Path components; journal entries; ACLs; the code tree; descriptors; NSS groups and `id -Gn`; `svuid`; WSL | §1.3, §1.4 |
-| C-7, C-R2-8 | The approver channel; the TLS proxy to the socket | §1.9 |
-| C-12, G-R2-M4, C-R2-9 | Record fitting | §5.3 (rewritten for C-R3-2) |
-| C-13, C-R2-5 | Watch plans; simulated admission; D9 causes; a timed-out authorisation | §2.3, §2.7; the lost in-memory list is 21B's |
-| C-14 | `argHash`; the example's watch readiness; acceptance apart from the live test | §5.1, §1.11, §7.2; the reader types are 21B's |
-| C-17 | `chars` without regular expressions; A-7 and A-8; metrics members; import paths | §3.3, §0.4, §2.8, §6 |
-| G-R2-M3 | The pin on a switch startup | §1.7 R6; the carried pages are 21B's |
-| G-R2-m2 | `'rolling_cap'` before stage 7 | §2.1 |
-| G-R2-n1 | `env_keep` of locale names | §1.4 vector 11 |
-| C-R2-1 | A fallback with production credentials; supersession; null generations | §1.2 (`require`), §1.7 |
-| Combined §18.4 and §18.9 | A superseded copy's commit looks like D9's; the example awaits `whenActive()`; a run's `completed` already has the content hash; state-only batches pass D9; a held plan weighs 2 for 15 minutes; an engine's role falls back to the rule's | §2.1, §1.11, §5.1, §2.7, §2.3, §4 |
-
-### 11.3 Found in this draft, named by neither review (each checked in the code)
-
-- **The policy hash depends on the served schemas** (`src/rulebook/validate.ts:247`, `:527`, `:838-840`), so it can't precede a proxy upstream; hence A-22.
-- **No evidence record carries `delegation`,** though `worstAuthorized` budgets the call's hops (`src/holds/admit.ts:205`; the builders, `src/pipeline/reserve.ts:567-583`, `src/gate.ts:1018-1032`, `src/holds/admit.ts:558-572`, set none); and **a run's `authorized` record carries no scores, no engine and one rule** (`reserve.ts:1018-1034`), so today's admission budget over-counts.
-- **A proxy upstream runs as the gate's user** (`src/proxy.ts:241-256`), so a tool that acts on the machine could reach the gate's files: the new declaration statement (N5).
-- **Shells export `PWD` and `OLDPWD` after `cd`, and `bash` `SHLVL`,** which would fail the launcher's exact environment; tested, and the reference launcher removes them.
-- **`writeGap` mints a new ID on every attempt** (`src/evidence/buffer.ts:392`), so a late landing and a retry would both count (C-R3-8's gap part).
-- **A queued batch of a superseded copy is written after the newer writer record** (`src/journal/writer.ts:528-535`; the drain's refusal covers only later commits, `src/serve.ts:1658`): R5.
-- **A rule's alternates are stored under an engine's role** (`src/holds/admit.ts:512`): N6.
-- **`process.execPath` is a resolved path,** so `command[0]` names a link's target.
-- **The combined draft's `parseSent` reference** (`stages.ts:950-952`) pointed at another function's lines; the call is at `stages.ts:635`, the function at `:940-942`.
+**Counts:** 29 findings. **Dissolved 9:** G21A-1, -2, -3, -5; C21A-1, -2, -3, -4, -8 (the last with two parts kept). **Adopted 15:** G21A-4, -6, -7, -8, -9, -10, -11, -12; C21A-7, -9, -10, -12, -14, -15, -16. **Adopted with change 5:** G21A-13, C21A-5, -6, -11, -13. **Declined:** none.
