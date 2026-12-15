@@ -349,6 +349,10 @@ Independent-review fixes (D-20-21), three rounds:
   2. The release candidate meets the latency budget on Linux CI storage and on the reference machine, on protocol 2026-07-28.
   3. The README leads with control; the docs and the v1 → v2 migration guide cover every breaking change and every documented limit; the v1.1.x maintenance policy is published.
   4. After the board checkpoint, `@llvs/mcpack@2.0.0` and the open-source adapter packages are published, with core at zero runtime dependencies.
+**Open-source security hygiene** (board, 2026-12-14; the repository stays public, MIT):
+  - `SECURITY.md` with private vulnerability reporting through GitHub security advisories: a vulnerability in a released version is fixed before it is described in public, never first in an open issue, plan or state file.
+  - A publishing rule for the public repository, written into the docs and the contributor guidance: design reviews of unbuilt work may be public; a known, unfixed hole in a released version stays out of `.planning/` and other public files until patched; deployment material (real rulebooks, manifests, keys, custom risk engines and detectors) never enters the repository.
+  - `package.json` gains its `license` field (`MIT`), so npm and GitHub show the license.
 **Plans**: TBD
 
 ### Board inputs on the critical path

@@ -63,6 +63,8 @@ Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-
 
 ## Accumulated Context
 
+- **Phase 22 (board, 2026-12-14): open-source security hygiene.** `SECURITY.md` with private reporting (GitHub security advisories); a publishing rule for the public repo (no unfixed holes in released versions in public files until patched; no deployment rulebooks, keys or private detectors in the repo); the `license` field in `package.json`. The repository stays public and MIT: the guarantees don't depend on secrecy, and the evadable heuristics (risk scoring, flow detection) are pluggable so deployments can keep their own private. See `ROADMAP.md`, Phase 22.
+
 - **LIVE TEST AFTER THE PHASES (board, 2026-12-13):** once Phase 21's `_meta` design is built (Q7: progress relay, tracing keys, per-tool allow-list in enforce, pass-through in watch, reserved keys stripped, results cleaned), test it live with real clients (Claude Code, Claude Desktop and others) after the 2.0 phases are finished, before the release.
 
 - **TO CHECK LATER AND RETEST (board, 2026-12-13): CI's durable latency step is flaky on GitHub's runners.** The Phase 20 merge's run (48996579163) failed `latency` on a 3.4 s runner flush (32 calls refused by the 2 s durable wait) and passed on rerun; PR #10 (docs only) failed the same job on a durable cell's upper bound (G0′d N=32, 60.8 against 51.7 ms). Retest on `main` several times to measure the failure rate, then decide the fix with the board. Details: `20-PHASE-GATE.md`, Phase 22 carry list item 18.
