@@ -310,3 +310,10 @@ After three independent review rounds, the combined contracts draft (`21-CONTRAC
 2. **Multi-step approvals (A-18) move to 2.1.** In 2.0 a call two engines hold for different approver roles is refused (fail closed); the optional fields can be added in 2.1 without a break.
 3. **Each part gets its own contracts draft, review rounds (cap 3) and sign-off.** The combined draft stays as the starting material; its round-3 findings carry into the part they belong to. The board's answers Q1 to Q14 stand.
 4. **Fallback for 21B:** if its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the board's call then.
+
+## Board decision: two simplifications for 21A (2026-12-14)
+
+After the first review round of `21A-CONTRACTS-DRAFT.md` (cd8b3ec), both reviewers rejected the startup and watch sections; most blockers came from the per-copy mode fallback (the mode pin, the hand-over, generation floors, writer allocation) and from unrecorded watch dispatches (gap accounting). The board decided:
+
+1. **The mode is a configuration choice, not a per-copy outcome.** If the configuration declares enforce (`config.enforce`), MCPack enforces, or refuses to start with a fixed text naming the checks that failed; it never falls back. If enforce isn't declared, it runs in watch mode and the log (and the writer record) carries the check's report, so the operator sees why enforce isn't available. No mode pin, no hand-over: every copy reads the same configuration, and a change of mode is an ordinary configuration change under the existing generation rules. This replaces Q1's "a failed check means watch" for a declared-enforce deployment, and makes `config.enforce.require` (A-19) the only behaviour.
+2. **D9 refuses in watch mode too.** Evidence before acting holds in both modes: when evidence can't be recorded (buffer limit, low disk, a journal failure), a call that would run gets the generic refusal in watch as in enforce. No unrecorded watch dispatch, no gap accounting. This amends Q4's list of what watch still blocks and Q11's D9 wording.
