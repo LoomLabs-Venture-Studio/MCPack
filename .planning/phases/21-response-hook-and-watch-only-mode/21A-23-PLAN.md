@@ -134,3 +134,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-17b's review): vector W without `meta` measures 16,063 bytes and fits uncut, so the plan's "cut: ['scores']" for W only holds once this plan adds the `meta` field; assert W (and W-raw) here, with `meta`, at the draft's figures.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-21b's review): in watch a caller's extension `_meta` keys reach the upstream as sent, values included (credentials too, by the byte-identity design). So the `meta` field this plan adds to records carries key names only, never a value; assert it with a credential-shaped value built at run time that appears in no record, in either mode. Also delete `stripMcpackMeta` in `src/canonical.ts` (unused since 21A-21b; its comment is stale).
+</cto_notes>

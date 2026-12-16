@@ -146,3 +146,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-15's review): rewrite `CHANGELOG.md`'s Phase 21 section once, so it describes what shipped (21A-09a's line still says every check is a stub; later plans added lines rather than rewriting). In `docs/enforce-mode.md`, say that `mcpack enforce check` judges declarations only from `config.enforce` (the command has no flag to declare one, so on WSL `wsl` fails there unless the configuration it reads declares `windowsSideTrusted`), and that run unprivileged it reads `sudo` as `unreadable` (listed, not a failure); run as root it reads `sudoers`.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-21b's review), for the `_meta` docs: in watch the upstream receives the caller's `_meta` as sent (MCPack's own keys aside), values included, credentials too, and a request's bare `www_authenticate` or `x/WWW-Authenticate` key is forwarded (the host-action rule, §3.7, applies to results going back to the client). In enforce only the rulebook's allow-listed keys pass. Say so where watch is described, so operators don't put secrets in `_meta` expecting watch to strip them.
+</cto_notes>
