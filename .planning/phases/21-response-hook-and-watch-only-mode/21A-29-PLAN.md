@@ -138,3 +138,8 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16: Q3 sent to the board (Slack thread with Q1 and Q2), from 21A-13b's summary. The draft's reference layout (§1.3: `HOME=/srv/mcpack-gate`, that directory the gate user's) fails 12a's `owner`, because `$HOME/.node_modules` and `$HOME/.node_libraries` are code trees whose components must be root's. Recommended (a): `/srv/mcpack-gate` root's 0755 (working directory and `HOME`), the journal, manifest and key file in a gate-owned `/srv/mcpack-gate/private/`. Alternative (b): an absent optional code folder passes when only root and the gate user could create it. Needed before 21A-24b installs the reference layout, and 27c's docs follow it.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-17a's review): two things for the gate.
+  - The developer approver approves nothing in 2.0: the board's Q3 ("the developer approver means watch mode") puts it in watch, and a watch copy makes no holds (17a; 20 makes its listener never bind). `config.developerApprover` then only changes the report. A subtraction candidate for the board: remove it in 2.0 (a breaking change while 2.0 is unreleased costs nothing) or keep it, documented as inert, until 2.1's same-user story.
+  - `npm run example:e2e` and the `e2e-example` CI job (both platforms, the 11 faults) are red on the phase branch from 21A-17a until 21A-24b moves the example's enforce flow to the `separate-user` job and its watch run to watch: expected red, tracked here; every other CI job must stay green meanwhile.
+</cto_notes>
