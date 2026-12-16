@@ -34,6 +34,7 @@ import type { IdentityConfig, StaticPrincipalConfig } from '../src/identity/conf
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { HEALTHY_IO, assembleEnforcing } from './support/enforce.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { GateClock } from '../src/state/memory-store.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
@@ -61,7 +62,7 @@ const ODD: Principal = Object.freeze({
   issuer: IDP,
   subject: `agent${ESC}[31m-\u202e1`,
   clientId: `app${ESC}]8;;https://evil.example.com${ESC}\\`,
-  tenant: 'local',
+  tenant: 'a/tenant-1',
   delegation: Object.freeze([Object.freeze({ subject: 'bot\u2066-2', issuer: IDP })]),
   scopes: Object.freeze([]),
   quotaKey: JSON.stringify([IDP, 'local', 'odd', '']),
@@ -202,8 +203,11 @@ async function deployment(input: DeploymentInput = {}) {
     roleMapping: (principal) => ROLE_OF.get(principal.subject),
     ...input.extra,
   };
+  // B-21A-4: the developer approver refuses an enforce start, so a deployment that sets it (and has nothing to hold)
+  // runs in watch; every other deployment enforces, through the seam, and approves as a verified approver.
+  const assembleInput = { ...createBuildBackend(tools), serverInfo: { name: 'cli-approve-test', version: '1.0.0' }, store: memory };
   const assembled = await startAssembled(
-    assemble(config, { ...createBuildBackend(tools), serverInfo: { name: 'cli-approve-test', version: '1.0.0' }, store: memory }),
+    config.developerApprover === undefined ? assembleEnforcing(config, assembleInput) : assemble(config, { ...assembleInput, enforceIo: HEALTHY_IO }),
   );
   const surface = servingSurface(assembled);
   cleanups.push(() => surface.handle.destroy());
@@ -241,14 +245,23 @@ async function deployment(input: DeploymentInput = {}) {
   return d;
 }
 
-/** A deployment with the developer approver, and the CLI arguments that reach it. */
-async function developerDeployment(extra: Partial<MCPackConfig> = {}, clock?: GateClock) {
-  const file = await tokenFile();
+/**
+ * An enforcing deployment with a static caller and the approver API for verified approvers, and the CLI arguments that
+ * reach it. The approver is BOB (finance) and his JWT for the approver API's audience is in the token file: a
+ * deployment that enforces has no developer approver (B-21A-4; a watch copy holds and approves nothing, 21A-17a).
+ */
+async function developerDeployment(extra: Partial<MCPackConfig> = {}, clock?: GateClock, listener?: ApproverListenerOptions) {
+  const jwt = token(BOB);
+  const file = await tokenFile(0o600, jwt);
   const d = await deployment({
-    extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path }, ...extra },
+    // The approver's tenant is the issuer's (namespace a, label tenant-1); the static caller joins it, as approvers see their own tenant's holds.
+    identity: { ...httpIdentity(), resources: { approver: AUDIENCE_APPROVER }, static: { ...CALLER, tenant: 'a/tenant-1' } },
+    extra,
     ...(clock === undefined ? {} : { clock }),
+    ...(listener === undefined ? {} : { listener }),
   });
-  return { d, file, args: [...d.socket(), '--token-file', file.path], developer: d.assembled.developer!.principal };
+  const developer = await d.assembled.runtime.authenticate('approver', `Bearer ${jwt}`);
+  return { d, file, args: [...d.socket(), '--token-file', file.path], developer: developer! };
 }
 
 // ─── Running the CLI ───────────────────────────────────────────────────────────
@@ -333,7 +346,7 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
         '  status:            pending',
         '  requested by:      stdio via no client ID (issuer static, static)',
         '  approver role:     finance',
-        '  tenant:            local',
+        '  tenant:            a/tenant-1',
         `  expires:           ${new Date(view.statement!.expiresAt).toISOString()}`,
         '  facts (computed by MCPack):',
         ...Object.entries(view.statement!.facts).map(([name, value]) => `    ${name}: ${String(value)}`),
@@ -542,7 +555,7 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     }
   });
 
-  it('CLI-4: the evidence of an approval and of a denial made with mcpack-approve says approverKind static', async () => {
+  it('CLI-4: the evidence of an approval and of a denial made with mcpack-approve says the approver\'s kind (verified: a deployment that enforces has no developer approver, B-21A-4)', async () => {
     const { d, args } = await developerDeployment();
     const approvedId = await d.held(d.assembled.runtime.staticPrincipal!);
     const deniedId = await d.held(d.assembled.runtime.staticPrincipal!, { invoice_id: 'inv-43' });
@@ -551,11 +564,11 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     await d.assembled.gate.runsIdle();
     const approvals = (await d.evidence()).filter((e) => e.phase === 'approval').map((e) => e.approval!);
     expect(approvals.sort((a, b) => a.decision.localeCompare(b.decision))).toEqual([
-      expect.objectContaining({ decision: 'approve', approverKind: 'static', approverRole: 'finance' }),
-      expect.objectContaining({ decision: 'deny', approverKind: 'static', approverRole: 'finance' }),
+      expect.objectContaining({ decision: 'approve', approverKind: 'verified', approverRole: 'finance' }),
+      expect.objectContaining({ decision: 'deny', approverKind: 'verified', approverRole: 'finance' }),
     ]);
     const authorized = (await d.evidence()).find((e) => e.phase === 'authorized' && e.approval !== undefined)!;
-    expect(authorized.approval).toMatchObject({ decision: 'approve', approverKind: 'static' });
+    expect(authorized.approval).toMatchObject({ decision: 'approve', approverKind: 'verified' });
   });
 
   it('--url: the same over the listener\'s opt-in loopback TCP; the client\'s URL rule refuses anything else (exit 2)', async () => {
@@ -585,8 +598,7 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     const uid = process.getuid!();
     const socketPath = defaultApproverSocketPath({ uid, tmpdir: base });
     expect(socketPath).toBe(join(base, `mcpack-${uid}`, 'approver.sock'));
-    const file = await tokenFile();
-    const d = await deployment({ extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path } }, listener: { socketPath } });
+    const { d, file } = await developerDeployment({}, undefined, { socketPath });
     const holdId = await d.held(d.assembled.runtime.staticPrincipal!);
     expect(await cli(['list', '--token-file', file.path], linux({ tmpdir: base }))).toMatchObject({ code: 0, stdout: `${holdId}  pending  issue_refund (call hold)  by stdio\n` });
     expect(defaultApproverSocketPath({ uid: undefined, tmpdir: base })).toBe(join(base, 'mcpack-user', 'approver.sock'));

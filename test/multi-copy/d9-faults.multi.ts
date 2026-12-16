@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { JournalProcess } from '../support/journal-process.js';
+import { HEALTHY_IO_SOURCE } from '../support/enforce.js';
 
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
 
@@ -84,9 +85,15 @@ const assembled = assemble(
     keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
     manifest: { file: cfg.manifestFile, hash: loadManifest(cfg.manifestFile).hash },
     journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
+    // 21A-17a: this child enforces, through the internal seam (watch no longer reserves usage); no public option does this.
+    enforce: {
+      launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
+      declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
+    },
   },
   {
     ...createBuildBackend(tools), serverInfo: { name: 'd9-faults', version: '1.0.0' },
+    enforceIo: ${HEALTHY_IO_SOURCE},
     journalIo: { allowTmpfsForTests: true },
     evidenceIo: { log: () => {}, ...(cfg.reserveFreeBytes === null ? {} : { reserveFreeBytes: cfg.reserveFreeBytes }) },
   },

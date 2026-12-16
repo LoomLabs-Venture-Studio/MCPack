@@ -1001,26 +1001,21 @@ describe('AP-12 (server side): a static approver only with the developer approve
     expect(await d.surface.handle.approvals.list(staticApprover)).toEqual({ holds: [] });
   });
 
-  it('AP-12: enabled, the developer approver\'s token over the local socket approves; evidence says approverKind static; a wrong token is 401', async () => {
+  it('AP-12: enabled, the developer approver\'s token over the local socket is accepted (a wrong token is 401); a watch copy makes no hold, so there is nothing for it to decide', async () => {
     const file = await tokenFile();
     const d = await deployment({
       identity: { static: CALLER },
       extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path } },
     });
-    const holdId = await d.held(d.assembled.runtime.staticPrincipal);
+    // 21A-17a: a watch copy holds nothing (draft 2.1), and enforce refuses the developer approver (B-21A-4), so the
+    // developer approver's token is judged here, and no longer an approval it makes.
+    expect(textOf(await d.assembled.gate.callTool(d.assembled.runtime.staticPrincipal, 'issue_refund', { invoice_id: 'inv-1', amount: 20_000 }, new AbortController().signal))).not.toContain('hold_id');
     expect((await d.api('GET', '/v0/holds', { token: randomBytes(32).toString('base64url') })).status).toBe(401);
     for (const authorization of [`Bearer ${file.token}x`, `Basic ${file.token}`, `Bearer  ${file.token}`, file.token]) {
       expect((await d.api('GET', '/v0/holds', { authorization })).status).toBe(401);
     }
-    expect((await d.api('GET', '/v0/holds', { authorization: `bearer ${file.token}` })).status).toBe(200);
-    const view = (await d.api('GET', `/v0/holds/${holdId}`, { token: file.token })).body as HoldView;
-    expect(view.statement!.resource).toBe(DEFAULT_APPROVER_RESOURCE);
-    const reply = await d.api('POST', `/v0/holds/${holdId}/decision`, { token: file.token, body: { decision: 'approve', statementDigest: view.statementDigest } });
-    expect(reply).toMatchObject({ status: 200, body: { ok: true, status: 'executing' } });
-    await d.assembled.gate.runsIdle();
-    expect(d.calls).toHaveLength(1);
-    const approval = (await d.evidence()).find((e) => e.phase === 'approval' && e.outcome === 'allow')!;
-    expect(approval.approval).toMatchObject({ approverKind: 'static', approverRole: 'finance' });
+    expect(await d.api('GET', '/v0/holds', { authorization: `bearer ${file.token}` })).toMatchObject({ status: 200, body: { holds: [] } });
+    expect((await d.api('GET', '/v0/holds/hld_unknown', { token: file.token })).status).toBe(404);
 
     // Opt-in loopback TCP takes it too; verified tokens are refused here, with no verifier configured.
     const tcp = await d.surface.createApproverListener({ tcp: {} });

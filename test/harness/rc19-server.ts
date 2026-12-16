@@ -16,9 +16,9 @@
  * listener duty (19-12). Claude Desktop and Cursor start two copies of one
  * configured server; they need no launcher and no flag.
  *
- * What it serves: watch mode (21A-11, B-21A-4: the developer approver is a
- * same-user convenience, so it refuses an enforce start; this server has no
- * `config.enforce`), a sealed rulebook (in the manifest), and three no-op
+ * What it serves: enforce mode (through the test seam, 21A-17a: watch no
+ * longer holds, and enforce has no developer approver, so the approver is a
+ * separate verified principal), a sealed rulebook (in the manifest), and three no-op
  * tools (nothing is deployed, sent or restarted anywhere).
  * - `deploy_service(service, env, image)` needs a plan; its target is the
  *   composite `[/service, /env]`; a call with env `prod` is held (`hold.when`,
@@ -120,7 +120,9 @@ import { fileKeyProvider } from '../../src/keys/file-provider.js';
 import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
-import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import { servingSurface, startAssembled } from '../../src/serve.js';
+import { assembleEnforcing } from '../support/enforce.js';
+import { tokenApprover } from '../support/separate-approver.js';
 import type { Assembled } from '../../src/serve.js';
 import { CALLER_PHASES } from '../../src/state/store.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
@@ -988,14 +990,13 @@ async function serve(root: string): Promise<number> {
       keys: fileKeyProvider({ path: paths.keys }),
       manifest: { file: paths.manifest, hash: manifestHash as `sha384:${string}` },
       journal: { dir: paths.journal },
-      identity: { static: CALLER },
-      developerApprover: { principal: APPROVER, tokenFile: paths.token },
+      ...tokenApprover({ token: readFileSync(paths.token, 'utf8').trim(), subject: APPROVER.subject, role: APPROVER_ROLE, caller: CALLER }),
       holdEvents: { subscribers: [subscriber] },
       holdPrompt: 'none',
     };
     const tools = testTools(paths, log, () => status.writer);
     assembled = await startAssembled(
-      assemble(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
+      assembleEnforcing(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
     );
     const writer = assembled.journal?.store()?.writerNumber ?? assembled.handle.metrics().copy.writer;
     status.writer = writer;
