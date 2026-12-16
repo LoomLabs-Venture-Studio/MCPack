@@ -273,9 +273,9 @@ export function fingerprintInput(
   const sealed = source.manifest?.manifest;
   return Object.freeze({
     fingerprint: 2,
-    // Fixed until 21A-09a: the gate's mode and the digest of `config.enforce` (draft §1.7) take their values then.
-    mode: 'enforce',
-    enforce: null,
+    // The gate's mode and the digest of `config.enforce`'s canonical JSON (draft §1.7; 21A-09a). No secret is in it.
+    mode: source.config.enforce === undefined ? 'watch' : 'enforce',
+    enforce: source.config.enforce === undefined ? null : sha384Hex(canonicalise(source.config.enforce)),
     generation: sealed?.deployment.generation ?? null,
     policyHash: source.policyHash ?? null,
     hashAlg: options.hashAlg ?? DEFAULT_HASH_ALG,

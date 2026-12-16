@@ -3,7 +3,7 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
 import { toolFailure } from './backend.js';
 import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
-import type { CallToolArguments, Principal } from './contracts.js';
+import type { CallToolArguments, GateMode, Principal } from './contracts.js';
 import type { MCPackEngine } from './core.js';
 import { isUsablePrincipal, principalAtEntry } from './identity/resolver.js';
 import { isToolAllowed } from './roles.js';
@@ -205,6 +205,8 @@ export interface GateOptions {
   /** The normalised rulebook and its policy hash (18-06). */
   readonly rulebook?: NormalisedRulebook | undefined;
   readonly policyHash?: Digest | undefined;
+  /** The gate's mode, from `config.enforce` (21A-09a; draft §0.3): what `CallContext.mode` and `PlanContext.mode` carry. Default `'enforce'` (a gate built directly, in tests). */
+  readonly mode?: GateMode | undefined;
   /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
   readonly riskEngine?: RiskEngine | undefined;
   /** Stage 6's plan lookup; default: the gate's own plan store (18-08). A test may inject another. */
@@ -893,6 +895,7 @@ export function createGate(opts: GateOptions): Gate {
     evidenceProfile: profile,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    mode: opts.mode ?? 'enforce',
     riskEngine: opts.riskEngine,
     engineOptions,
     isVisible,
@@ -1105,6 +1108,7 @@ export function createGate(opts: GateOptions): Gate {
     isVisible,
     rulebook,
     policyHash: opts.policyHash,
+    mode: opts.mode ?? 'enforce',
     riskEngine: opts.riskEngine,
     engineOptions,
     plans: opts.plans ?? planStore,
@@ -1152,6 +1156,7 @@ export function createGate(opts: GateOptions): Gate {
     plans: opts.plans ?? planStore,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    mode: opts.mode ?? 'enforce',
     riskEngine: opts.riskEngine,
     engineOptions,
     isVisible,

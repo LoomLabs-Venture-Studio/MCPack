@@ -48,7 +48,6 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-const ENFORCE = { mode: 'enforce' } as const;
 const EMOJI = '\ud83d\ude00';
 
 /** One of each kind: a lone high, a lone low, a reversed pair, and half of an emoji. */
@@ -106,7 +105,6 @@ function identityFor(issuer: string, person: PersonSource = { claim: 'oid' }) {
       issuers: [{ issuer, namespace: 'corp', tenant: { claim: 'tid' }, person, claims: ['dept'] }],
       resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
     },
-    ENFORCE,
   );
 }
 
@@ -220,8 +218,8 @@ function customRuntime(principal: Principal) {
   const verifier = {
     verifyAccessToken: async (token: string) => ({ token, clientId: '', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 300, resource: new URL(AUDIENCE_MCP) }),
   };
-  const identity = snapshotIdentityConfig({ resolver: () => principal, verifier, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } }, ENFORCE);
-  return createIdentityRuntime(identity, ENFORCE);
+  const identity = snapshotIdentityConfig({ resolver: () => principal, verifier, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } });
+  return createIdentityRuntime(identity);
 }
 
 describe('a custom identity.resolver: a principal with a lone surrogate in any string is refused', () => {

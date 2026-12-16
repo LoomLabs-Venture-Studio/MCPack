@@ -58,7 +58,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { isNoAnswer } from '../backend.js';
 import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '../canonical.js';
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
-import type { Principal, RuleHit } from '../contracts.js';
+import type { GateMode, Principal, RuleHit } from '../contracts.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
@@ -437,6 +437,8 @@ export interface PipelineConfig {
   isVisible(tool: string, role: string | undefined): boolean;
   readonly rulebook?: NormalisedRulebook | undefined;
   readonly policyHash?: Digest | undefined;
+  /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
+  readonly mode?: GateMode | undefined;
   readonly riskEngine?: RiskEngine | undefined;
   readonly plans?: PlanLookup | undefined;
   readonly hooks?: PipelineHooks | undefined;
@@ -559,6 +561,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
   const plans = config.plans ?? NO_PLANS;
   const hooks = config.hooks ?? {};
   const policy = config.policyHash ?? NO_RULEBOOK_POLICY_HASH;
+  const mode = config.mode ?? 'enforce';
   const ruleEngine = rulebook === undefined ? undefined : createRuleEngine(rulebook);
   const engines: readonly RiskEngine[] = [ruleEngine, riskEngine].filter((e): e is RiskEngine => e !== undefined);
   const engineOptions = config.engineOptions ?? {};
@@ -766,7 +769,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               ...(read?.view.target === undefined ? {} : { target: read.view.target }),
               usedInWindow: read?.view.usedInWindow ?? 0,
               policyHash: policy,
-              mode: 'enforce' as const,
+              mode,
               now,
             });
             const scored: Readonly<Record<string, number>>[] = [];

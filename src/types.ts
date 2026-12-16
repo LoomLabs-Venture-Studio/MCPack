@@ -1,6 +1,6 @@
 import type { Server as HttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
-import type { GateMode, Principal, RoleMapping } from './contracts.js';
+import type { Principal, RoleMapping } from './contracts.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import type { ApprovalQueue } from './approvals/queue.js';
@@ -32,6 +32,51 @@ import type { EvidenceSink } from './evidence/sink.js';
 export type EmbeddingProvider = (texts: string[]) => Promise<number[][]>;
 
 /**
+ * Enforce mode and the separate-OS-user check's configuration (docs/contracts.md §13.4; ADR-001 §4.8). Given: MCPack
+ * enforces, and refuses to start when a check fails; it never falls back to watch mode. Not given: watch mode.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface EnforceConfig {
+  /** How the gate is started: a root-controlled chain fixes the working directory, environment and command line before Node runs; the gate compares what it sees with these fields. */
+  readonly launcher: {
+    /** The launcher: absolute, root-owned; replaces the environment and execs Node (§1.3). A sudo or doas grant names it; a service file starts it. */
+    readonly wrapper: string;
+    /** The root-owned unit file or property list that starts the launcher, when a system service manager does. */
+    readonly serviceFile?: string;
+    /** The working directory the launcher sets. */
+    readonly cwd: string;
+    /** `[process.execPath, ...process.execArgv, ...process.argv.slice(1)]`, element by element. */
+    readonly command: readonly string[];
+    /** Every environment variable the launcher sets, and no other, with its exact value; `PATH` and `HOME` required. */
+    readonly env: Readonly<Record<string, string>>;
+  };
+  /** More paths the gate's user must own with no group or other access (configuration files, a relay's). At most 64. */
+  readonly paths?: readonly string[];
+  /**
+   * Proxy mode, and required there: the root-owned code the upstream runs (§1.3, §1.4). A directory is walked as a code
+   * tree. A file names a program: a Node entry point, a native executable or a Node runtime other than the gate's; naming
+   * a native executable or another Node here is what lets the upstream run it, and the file's directory is walked too. 1–16.
+   */
+  readonly upstreamCode?: readonly string[];
+  /** What the check can't see, in the operator's words; every statement `true` (docs/enforce-mode.md says what each commits to). */
+  readonly declaration: {
+    /** No agent with a shell, nor code an agent controls, runs as the gate's user. */
+    readonly noAgentRunsAsGateUser: true;
+    /** No account an agent runs as can become the gate's user or root: no grant beyond the launcher with no arguments, no administrator or container-runtime group, and on WSL no Windows account an agent uses. */
+    readonly agentCannotBecomeGateUser: true;
+    /** The gate is started only through `launcher`. */
+    readonly startedOnlyThroughLauncher: true;
+    /** No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user (a proxy upstream and a build-mode handler run as that user). */
+    readonly toolsCannotActAsGateUser: true;
+    /** Approvals come from another device, or an account no agent uses. */
+    readonly approvalsFromElsewhere: true;
+    /** WSL only, and required there: every Windows account that can start processes in this distribution is trusted. */
+    readonly windowsSideTrusted?: true;
+  };
+}
+
+/**
  * Configuration for MCPack wrap mode.
  */
 export interface MCPackConfig {
@@ -46,12 +91,13 @@ export interface MCPackConfig {
   allowAll?: boolean;
   defaultRole?: string;
   /**
-   * The gate mode. Only `'enforce'`, the default, is available; `'watch'` is
-   * refused at startup until watch-only mode exists (D-17-20).
+   * Enforce mode and the separate-OS-user check's configuration (docs/contracts.md §13.4; ADR-001 §4.8). Given:
+   * MCPack enforces, and refuses to start when a check fails; it never falls back to watch mode. Not given: watch
+   * mode. `config.mode` is gone (Phase 21): naming it is a startup error.
    *
-   * @since v2.0 (Phase 17)
+   * @since v2.0 (Phase 21)
    */
-  mode?: GateMode;
+  enforce?: EnforceConfig;
   /**
    * Caller identity: trusted issuers, the token verifier and each endpoint's
    * audience for HTTP, and the static principal for stdio. Without it, stdio

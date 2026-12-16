@@ -21,6 +21,7 @@ import type { EvidenceFingerprint, FingerprintSource, SecretFileInput } from '..
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
+import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
@@ -141,7 +142,7 @@ describe('configuration fingerprint (FP-1)', () => {
     expect(configFingerprint(a, a.keys)).toBe(a.fingerprint);
     expect(input).toMatchObject({
       fingerprint: 2,
-      mode: 'enforce',
+      mode: 'watch',
       enforce: null,
       generation: 7,
       policyHash: a.policyHash,
@@ -497,7 +498,7 @@ describe('fingerprint: 2 (21A-03)', () => {
     ...over,
   });
 
-  it('golden: the input\'s member names, the fixed mode and enforce, and the evidence member\'s canonical form', async () => {
+  it('golden: the input\'s member names, the mode and enforce (watch, none), and the evidence member\'s canonical form', async () => {
     const base = await started(BASE);
     const input = fingerprintInput(base, base.keys, { evidence: evidence() });
     expect(Object.keys(input).sort()).toEqual([
@@ -508,10 +509,36 @@ describe('fingerprint: 2 (21A-03)', () => {
     expect(canonicalise({ mode: input.mode, enforce: input.enforce, evidence: input.evidence })).toBe(
       '{"enforce":null,"evidence":{"checkpoints":{"declared":false,"destination":"file:/var/mcpack/evidence/checkpoints.jsonl","location":"local"},' +
         '"d9":{"bufferLimitBytes":268435456,"reserveFreeBytes":67108864},"durableWaitTimeoutMs":2000,' +
-        '"sink":{"destination":"file:/var/mcpack/evidence","directory":"/var/mcpack/evidence","name":"file"}},"mode":"enforce"}',
+        '"sink":{"destination":"file:/var/mcpack/evidence","directory":"/var/mcpack/evidence","name":"file"}},"mode":"watch"}',
     );
     // No checkpointStore member any more: the evidence member replaces it.
     expect(input).not.toHaveProperty('checkpointStore');
+  });
+
+  it('21A-09a: the mode and the digest of config.enforce are in the fingerprint; the digest is over its canonical JSON', async () => {
+    const enforce = enforceFixture();
+    const watch = await started(BASE);
+    const enforcing = await started({ ...BASE, enforce }, { enforceIo: ENFORCE_IO });
+    const a = fingerprintInput(watch, watch.keys);
+    const b = fingerprintInput(enforcing, enforcing.keys);
+    expect([a.mode, a.enforce]).toEqual(['watch', null]);
+    expect(b.mode).toBe('enforce');
+    expect(b.enforce).toBe(`sha384:${createHash('sha384').update(canonicalise(enforce)).digest('hex')}`);
+    // Identical but for config.enforce: another fingerprint; the same config.enforce: the same one.
+    expect(enforcing.fingerprint).not.toBe(watch.fingerprint);
+    const again = await started({ ...BASE, enforce: enforceFixture() }, { enforceIo: ENFORCE_IO });
+    expect(again.fingerprint).toBe(enforcing.fingerprint);
+    // Any member of it is another fingerprint, and key order isn't one.
+    const other = enforceFixture();
+    const changed = await started({ ...BASE, enforce: { ...other, launcher: { ...other.launcher, cwd: '/opt/other' } } }, { enforceIo: ENFORCE_IO });
+    expect(changed.fingerprint).not.toBe(enforcing.fingerprint);
+    const reordered = await started(
+      { ...BASE, enforce: { declaration: enforce.declaration, launcher: { env: enforce.launcher.env, command: enforce.launcher.command, cwd: enforce.launcher.cwd, wrapper: enforce.launcher.wrapper } } },
+      { enforceIo: ENFORCE_IO },
+    );
+    expect(reordered.fingerprint).toBe(enforcing.fingerprint);
+    // No value of it is held in the input beyond the digest.
+    expect(JSON.stringify(b)).not.toContain(enforce.launcher.wrapper);
   });
 
   it('every part of the evidence member changes the fingerprint, and equal ones do not', async () => {

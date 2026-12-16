@@ -84,7 +84,7 @@ import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
-import type { Principal } from '../contracts.js';
+import type { GateMode, Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { open } from '../crypto/seal.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
@@ -137,6 +137,8 @@ export interface RunnerOptions {
   readonly plans: PlanLookup;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
+  /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
+  readonly mode?: GateMode | undefined;
   readonly riskEngine?: RiskEngine | undefined;
   readonly engineOptions?: RunEngineOptions | undefined;
   /** Whether the role sees the tool (the gate's stage-2 check). */
@@ -287,6 +289,7 @@ export async function openStoredRequest(
  */
 export function createRunner(opts: RunnerOptions): Runner {
   const { holds, quotas, plans, rulebook, policyHash, queue } = opts;
+  const mode = opts.mode ?? 'enforce';
   const ruleEngine = rulebook === undefined ? undefined : createRuleEngine(rulebook);
   const engines: readonly RiskEngine[] = [ruleEngine, opts.riskEngine].filter((e): e is RiskEngine => e !== undefined);
   const engineOptions = opts.engineOptions ?? {};
@@ -375,7 +378,7 @@ export function createRunner(opts: RunnerOptions): Runner {
         ...(read.view.target === undefined ? {} : { target: read.view.target }),
         usedInWindow: read.view.usedInWindow ?? 0,
         policyHash,
-        mode: 'enforce' as const,
+        mode,
         now,
       });
       let held: Decision | undefined;

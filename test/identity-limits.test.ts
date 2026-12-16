@@ -594,9 +594,8 @@ describe('ID-L-15: a custom identity.resolver\'s principal goes through the chec
     };
     const identity = snapshotIdentityConfig(
       { resolver: () => answer() as Principal, verifier, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } },
-      { mode: 'enforce' },
     );
-    return createIdentityRuntime(identity, { mode: 'enforce' });
+    return createIdentityRuntime(identity);
   }
 
   async function refusedByAuthenticate(pending: Promise<unknown>): Promise<void> {
