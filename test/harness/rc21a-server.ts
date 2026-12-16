@@ -23,7 +23,8 @@
  *   upstream.jsonl   every `tools/call` the upstream received: the request's `_meta` with every key and value as it
  *                    arrived (`meta`), the handler context's (`ctxMeta`), the arguments. The agent's values are
  *                    unique per request, so the client SDK's own envelope keys are told apart from the agent's.
- *   wire.jsonl       the client-facing wire of the gate (or, for the control, of the upstream): the client's
+ *   wire.jsonl       (each line tagged with the server's `pid`: a client may start two copies) the client-facing wire
+ *                    of the gate (or, for the control, of the upstream): the client's
  *                    name and version, each `tools/call` request's `_meta` as the client sent it, each result's
  *                    `_meta` keys (the result's, each part's, each embedded resource's) and the progress
  *                    notifications the client was sent.
@@ -295,7 +296,7 @@ function tappedStdio(wireFile: string): { input: Transform; output: Transform } 
       return;
     }
     const event = wireEvent(direction, message, pending);
-    if (event !== undefined) appendLine(wireFile, JSON.stringify(event));
+    if (event !== undefined) appendLine(wireFile, JSON.stringify({ ...event, pid: process.pid }));
   };
   const input = lineTap(log('in'));
   const output = lineTap(log('out'));
@@ -688,21 +689,26 @@ function printConfig(dir: string): number {
   out(`deployment directory: ${dir}`);
   out(`node selection: ${nvm ? 'nvm, 22.23.3' : `none (no ~/.nvm/nvm.sh); this shell runs node ${process.version}`}`);
   out('');
-  const entries = {
-    mcpServers: {
-      'mcpack-meta-watch': { command: 'bash', args: ['-c', line('--gate watch')] },
-      'mcpack-meta-enforce': { command: 'bash', args: ['-c', line('--gate enforce')] },
-      'mcpack-meta-control': { command: 'bash', args: ['-c', line('--control')] },
-    },
-  };
-  out('1. A client that reads an "mcpServers" JSON file (Claude Desktop, Cursor): merge these entries (a Windows client with the');
-  out('   server in WSL prefixes each entry with "command": "wsl.exe" and "-e", "bash", "-c" instead of "bash", "-c"):');
-  for (const text of JSON.stringify(entries, null, 2).split('\n')) out(`   ${text}`);
+  const distro = process.env.WSL_DISTRO_NAME;
+  const wslArgs = [...(distro === undefined || distro === '' ? [] : ['-d', distro]), '-e', 'bash', '-c'];
+  const names = { watch: 'mcpack-meta-watch', enforce: 'mcpack-meta-enforce', control: 'mcpack-meta-control' } as const;
+  const roles = { watch: '--gate watch', enforce: '--gate enforce', control: '--control' } as const;
+  const entries = (command: string, lead: readonly string[]): Json => ({
+    mcpServers: Object.fromEntries((['watch', 'enforce', 'control'] as const).map((key) => [names[key], { command, args: [...lead, line(roles[key])] }])),
+  });
+  const wsl = distro !== undefined && distro !== '';
+  out(`WSL distribution: ${wsl ? distro : '(not in WSL)'}`);
+  out('');
+  out('1. A client that reads an "mcpServers" JSON file (Claude Desktop, Cursor): merge these entries into "mcpServers":');
+  for (const text of JSON.stringify(entries('bash', ['-c']), null, 2).split('\n')) out(`   ${text}`);
+  if (wsl) {
+    out('');
+    out('   A client on Windows starts the server inside WSL: use these entries instead:');
+    for (const text of JSON.stringify(entries('wsl.exe', wslArgs), null, 2).split('\n')) out(`   ${text}`);
+  }
   out('');
   out('2. Claude Code, from a terminal, one command per server:');
-  out(`   claude mcp add mcpack-meta-watch -- bash -c '${line('--gate watch')}'`);
-  out(`   claude mcp add mcpack-meta-enforce -- bash -c '${line('--gate enforce')}'`);
-  out(`   claude mcp add mcpack-meta-control -- bash -c '${line('--control')}'`);
+  for (const key of ['watch', 'enforce', 'control'] as const) out(`   claude mcp add ${names[key]} -- bash -c '${line(roles[key])}'`);
   return 0;
 }
 
