@@ -506,8 +506,14 @@ describe("IE-8: the request _meta goes on only as the rules let through, and the
       for (const ctx of wrappedContexts()) expect(ctx.mcpReq._meta).toEqual({ 'example.com/canary': canary });
       expectWrappedHasNoAuth();
     } else {
-      for (const ctx of buildContexts()) expectFourKeyContext(ctx);
-      expectNoCanaryIn('the build handler', runs, canary);
+      // A build handler gets the passed key as `ctx.meta` (21A-22; watch passes every key not always stripped), and
+      // nothing of MCPack's own forged keys.
+      for (const ctx of buildContexts()) {
+        expect(Object.isFrozen(ctx)).toBe(true);
+        expect(Reflect.ownKeys(ctx).sort()).toEqual(['meta', 'principal', 'role', 'signal', 'toolName']);
+        expect({ ...ctx.meta }).toEqual({ 'example.com/canary': canary });
+      }
+      expectNoCanaryIn('the build handler', runs, forged);
     }
   };
 

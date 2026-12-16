@@ -39,7 +39,7 @@ export interface MetaClassification {
 const EMPTY: readonly string[] = Object.freeze([]);
 
 /** Whether a value can be a relayed progress token: a string of 1–256 UTF-8 bytes, or a safe integer (rule 5). */
-function isRelayableToken(value: unknown): boolean {
+export function isRelayableToken(value: unknown): boolean {
   if (typeof value === 'number') return Number.isSafeInteger(value);
   if (typeof value !== 'string' || value.length === 0) return false;
   if (value.length > META_LIMITS.progressTokenBytes) return false;

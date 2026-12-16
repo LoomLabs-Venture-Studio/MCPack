@@ -523,6 +523,22 @@ export interface MCPackHandlerContext {
    * @since v2.0 (Phase 18)
    */
   readonly decisionId?: string;
+  /**
+   * The caller's `_meta` keys this call passes on (docs/contracts.md §4.5): in enforce mode the valid trace keys and
+   * the tool's allow-list; in watch mode every key the gate doesn't always strip. A deep, frozen copy; absent when
+   * there are none, and on a run on approval.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly meta?: Readonly<Record<string, unknown>>;
+  /**
+   * Present on a live call whose caller asked for progress: tells the caller (docs/contracts.md §4.5). A value that
+   * isn't finite, is negative or doesn't increase is dropped, as is a call past the relay's limits, and any call once
+   * the request has settled or aborted. Never throws.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly reportProgress?: (progress: number, total?: number) => void;
 }
 
 /**

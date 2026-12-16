@@ -25,6 +25,8 @@
  *   key as sent and none of MCPack's own keys the caller forged. These apps
  *   give no `config.enforce`, so they run in watch mode; enforce's half is
  *   `test/meta-wire.test.ts`.
+ * - MT-5 (21A-22): a tool's progress (build mode's `ctx.reportProgress`, a wrapped server's notifications) reaches an
+ *   SDK 2.x client under the client's own token in both eras, over stdio and HTTP, direct and through `call_tool`.
  *
  * Every client connect asserts its negotiated protocol (test/support/clients.ts),
  * so a silent era fallback fails the test (F-7). Every token is minted per run
@@ -32,6 +34,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { McpServer } from '@modelcontextprotocol/server';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
@@ -691,5 +694,196 @@ describe('MT-9 (watch): the wrapped server receives the caller\'s keys the rules
       { tool: 'a1', meta: { 'example.com/run': 'eras-run-7' } },
       { tool: 'a2', meta: { 'example.com/run': 'eras-run-7' } },
     ]);
+  });
+});
+
+// ─── MT-5: the progress relay, every era, both transports (21A-22) ─────────────
+
+describe('MT-5: a tool\'s progress reaches the caller in both eras, over stdio and HTTP, direct and through call_tool', () => {
+  const ERAS = ['sdk2-modern', 'sdk2-legacy'] as const;
+  const CASES = (['stdio', 'http'] as const).flatMap((transport) =>
+    MODES.flatMap((mode) => ERAS.map((kind) => [transport, mode, kind] as const)),
+  );
+  const PROGRESS_TOOL = 'prog';
+  const apps = new Map<string, MCPackServer>();
+  const urls = new Map<string, URL>();
+
+  /** A wrapped SDK 2.x server whose tool sends two progress notifications, under the token its request carried. */
+  function progressServer(): McpServer {
+    const server = new McpServer({ name: 'eras-progress', version: '1.0.0' });
+    server.registerTool(PROGRESS_TOOL, { description: 'Reports progress' }, async (ctx) => {
+      const progressToken = (ctx.mcpReq._meta as { progressToken?: string | number } | undefined)?.progressToken as number;
+      await ctx.mcpReq.notify({ method: 'notifications/progress', params: { progressToken, progress: 1, total: 3, message: 'upstream text' } });
+      await ctx.mcpReq.notify({ method: 'notifications/progress', params: { progressToken, progress: 2, total: 3 } });
+      return { content: [{ type: 'text', text: 'done' }] };
+    });
+    return server;
+  }
+
+  beforeAll(async () => {
+    for (const mode of MODES) {
+      for (const transport of ['stdio', 'http'] as const) {
+        const identity = transport === 'http' ? { identity: httpIdentity() } : {};
+        const app =
+          mode === 'build'
+            ? await createMCPackServer({
+                name: 'eras-progress',
+                version: '1.0.0',
+                allowAll: true,
+                ...identity,
+                tools: [
+                  {
+                    name: PROGRESS_TOOL,
+                    description: 'Reports progress',
+                    inputSchema: { type: 'object' as const, properties: {} },
+                    handler: (_args, ctx) => {
+                      ctx.reportProgress?.(1, 3);
+                      ctx.reportProgress?.(2, 3);
+                      return 'done';
+                    },
+                  },
+                ],
+              })
+            : await mcpack(progressServer(), { allowAll: true, ...identity });
+        destroys.push(() => app.handle.destroy());
+        apps.set(`${mode}-${transport}`, app);
+        if (transport === 'http') urls.set(mode, await listen(app));
+      }
+    }
+  });
+
+  it.for(CASES)('MT-5: over %s, %s mode, %s client', async ([transport, mode, kind]) => {
+    const app = apps.get(`${mode}-${transport}`)!;
+    const client =
+      kind === 'sdk2-modern' ? new Client({ name: 'eras-progress', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } }) : new Client({ name: 'eras-progress', version: '1' });
+    let served: { close(): Promise<void> } | undefined;
+    if (transport === 'stdio') {
+      const pair = createStdioPair();
+      served = await app.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+      await client.connect(pair.client);
+    } else {
+      await client.connect(
+        new StreamableHTTPClientTransport(urls.get(mode)!, { requestInit: { headers: { Authorization: `Bearer ${mint('alice')}` } } }),
+      );
+    }
+    try {
+      expect(client.getNegotiatedProtocolVersion()).toBe(EXPECTED_PROTOCOL[kind]);
+      const direct: unknown[] = [];
+      await client.callTool({ name: PROGRESS_TOOL, arguments: {} }, { onprogress: (p) => direct.push(p) });
+      // The numbers only: the tool's `message` is not relayed in 2.0.
+      expect(direct).toEqual([{ progress: 1, total: 3 }, { progress: 2, total: 3 }]);
+      const through: unknown[] = [];
+      await client.callTool({ name: 'call_tool', arguments: { name: PROGRESS_TOOL, arguments: {} } }, { onprogress: (p) => through.push(p) });
+      expect(through).toEqual(direct);
+    } finally {
+      await client.close();
+      await served?.close();
+    }
+  });
+});
+
+describe('MT-5: one token per stdio connection; independent HTTP requests each relayed', () => {
+  const started = new Set<string>();
+  const releases = new Map<string, () => void>();
+  const waitTool = {
+    name: 'wait',
+    description: 'Reports progress, waits, reports again',
+    inputSchema: { type: 'object' as const, properties: { id: { type: 'string' } } },
+    handler: async (args: Record<string, unknown>, ctx: { reportProgress?: (progress: number, total?: number) => void }) => {
+      const id = String(args['id']);
+      ctx.reportProgress?.(1);
+      const released = new Promise<void>((resolve) => releases.set(id, resolve));
+      started.add(id);
+      await released;
+      ctx.reportProgress?.(2);
+      return 'done';
+    },
+  };
+  let stdioApp: MCPackServer;
+  let httpApp: MCPackServer;
+  let httpUrl: URL;
+
+  beforeAll(async () => {
+    stdioApp = await createMCPackServer({ name: 'eras-wait', version: '1.0.0', allowAll: true, tools: [waitTool] });
+    httpApp = await createMCPackServer({ name: 'eras-wait', version: '1.0.0', allowAll: true, identity: httpIdentity(), tools: [waitTool] });
+    destroys.push(() => stdioApp.handle.destroy(), () => httpApp.handle.destroy());
+    httpUrl = await listen(httpApp);
+  });
+
+  async function untilStarted(...ids: string[]): Promise<void> {
+    for (let i = 0; i < 400 && !ids.every((id) => started.has(id)); i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(ids.every((id) => started.has(id))).toBe(true);
+  }
+
+  /** The progress numbers in a stream of JSON-RPC lines or SSE frames, for one token. */
+  function progressIn(text: string, token: string): number[] {
+    const out: number[] = [];
+    for (const line of text.split('\n')) {
+      const json = line.startsWith('data:') ? line.slice(5).trim() : line.trim();
+      if (!json.startsWith('{')) continue;
+      const message = JSON.parse(json) as { method?: string; params?: { progressToken?: unknown; progress?: number } };
+      if (message.method === 'notifications/progress' && message.params?.progressToken === token) out.push(message.params.progress!);
+    }
+    return out;
+  }
+
+  it.for(['sdk2-modern', 'sdk2-legacy'] as const)('over stdio with an %s client, a second call with a token still relaying on the connection is not relayed', async (kind) => {
+    const client =
+      kind === 'sdk2-modern' ? new Client({ name: 'eras-wait', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } }) : new Client({ name: 'eras-wait', version: '1' });
+    const pair = createStdioPair();
+    let wire = '';
+    pair.serverOutput.on('data', (chunk: Buffer) => void (wire += chunk.toString('utf8')));
+    const served = await stdioApp.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    await client.connect(pair.client);
+    try {
+      const ids = [`${kind}-1`, `${kind}-2`, `${kind}-3`];
+      const first = client.callTool({ name: 'wait', arguments: { id: ids[0] }, _meta: { progressToken: 'dup' } });
+      await untilStarted(ids[0]!);
+      const second = client.callTool({ name: 'wait', arguments: { id: ids[1] }, _meta: { progressToken: 'dup' } });
+      await untilStarted(ids[1]!);
+      releases.get(ids[0]!)!();
+      releases.get(ids[1]!)!();
+      await Promise.all([first, second]);
+      // Only the first call relayed: its 1 and its 2; the second's are not (and no other token is on the wire).
+      expect(progressIn(wire, 'dup')).toEqual([1, 2]);
+      // The token is free once the first call settled: a third call on the connection relays.
+      const third = client.callTool({ name: 'wait', arguments: { id: ids[2] }, _meta: { progressToken: 'dup' } });
+      await untilStarted(ids[2]!);
+      releases.get(ids[2]!)!();
+      await third;
+      expect(progressIn(wire, 'dup')).toEqual([1, 2, 1, 2]);
+    } finally {
+      await client.close();
+      await served.close();
+    }
+  });
+
+  it.for(['sdk2-modern', 'sdk2-legacy'] as const)('over HTTP with an %s client, two requests with one token at once are each relayed', async (kind) => {
+    const bodies: Array<Promise<string>> = [];
+    const client =
+      kind === 'sdk2-modern' ? new Client({ name: 'eras-wait', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } }) : new Client({ name: 'eras-wait', version: '1' });
+    await client.connect(
+      new StreamableHTTPClientTransport(httpUrl, {
+        requestInit: { headers: { Authorization: `Bearer ${mint('alice')}` } },
+        // Each response's body, read from a clone, so the SSE frames can be told apart by the request they answer.
+        fetch: async (input, init) => {
+          const response = await fetch(input, init);
+          if (typeof init?.body === 'string' && init.body.includes('"tools/call"')) bodies.push(response.clone().text());
+          return response;
+        },
+      }),
+    );
+    try {
+      const ids = [`${kind}-h1`, `${kind}-h2`];
+      const calls = ids.map((id) => client.callTool({ name: 'wait', arguments: { id }, _meta: { progressToken: 'dup' } }));
+      await untilStarted(...ids);
+      for (const id of ids) releases.get(id)!();
+      await Promise.all(calls);
+      const texts = await Promise.all(bodies);
+      expect(texts).toHaveLength(2);
+      for (const text of texts) expect(progressIn(text, 'dup')).toEqual([1, 2]);
+    } finally {
+      await client.close();
+    }
   });
 });
