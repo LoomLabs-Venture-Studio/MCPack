@@ -124,3 +124,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-14's review): add `/etc/sudo.conf` to the native comparison's inputs if the harness can stage it; at the least, one case where `sudo.conf` names `sudoers_policy sudoers.so sudoers_file=<staged file>` and the staged file grants the launcher with arguments: real sudo uses the staged file, and the check must say `unreadable`, never `pass`.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (board decision Q3, `21-CONTEXT.md`): build the `separate-user` job's layout to the reference layout as decided: `HOME` `/srv/mcpack-gate` root's, mode 0755; the gate's private files (journal directory, key file, approver socket directory, any token file) in `/srv/mcpack-gate/private/`, the gate user's, mode 0700. The job asserts the layout passes `owner` and `mode` as built (no relaxed check). 21A-24b runs the example in watch mode, so this layout is first built here. Also cover a declared program (`config.enforce.declaredPrograms`, 21A-13c): one upstream started through a real interpreter on the runner, reported `upstream declared`, with its `code` folders judged.
+</cto_notes>
