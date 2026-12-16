@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# The separate-user job's installation (plan 21A-25, task 1; contracts draft §1.3; CTO note 2, Q3's layout). CI runners
+# only.
+#
+# 1. enforce-example.ts `stage` places the files: Node copied to /opt/mcpack-node/bin/node and /usr/bin/node linked
+#    to it; the reference launcher at /usr/local/sbin/mcpack-gate-launcher; the gate's code in /opt/mcpack-gate
+#    (gate.mjs, the counting upstream, @llvs/mcpack and its SDK closure); the Perl upstream in /opt/mcpack-perl;
+#    HOME /srv/mcpack-gate (0755) and its private directory (0700: the manifests, the token table's digests, the
+#    upstream's secret file); and, root's only, the harness's own secrets and the grant.
+# 2. Then what needs root: the code and HOME root's, the private directory the gate user's; the grant checked with
+#    visudo and installed as /etc/sudoers.d/mcpack-gate; the deployment keys made by the gate's user
+#    (`mcpack keys init`, its key IDs kept for the auditor).
+#
+# It refuses to run unless CI=true and it runs as root. `--dry-run --root <dir>` places the same files under <dir> as
+# the current user (the launcher rewritten to them, the gate's import shim passing MCPack's check seam) and prints
+# each privileged step instead of running it. Never run it without --dry-run on a workstation.
+#
+# Usage: install-fixture.sh [--node <path>] [--dry-run --root <dir>]
+set -euo pipefail
+
+dry=0
+root=""
+node="$(command -v node || true)"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry=1 ;;
+    --root)
+      [ "$#" -ge 2 ] || { echo "install-fixture: --root needs a directory" >&2; exit 2; }
+      root="$2"
+      shift
+      ;;
+    --node)
+      [ "$#" -ge 2 ] || { echo "install-fixture: --node needs a path" >&2; exit 2; }
+      node="$2"
+      shift
+      ;;
+    *) echo "usage: install-fixture.sh [--node <path>] [--dry-run --root <dir>]" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ "$dry" -eq 1 ]; then
+  [ -n "$root" ] && [ -d "$root" ] || { echo "install-fixture: --dry-run needs --root <an existing directory>" >&2; exit 2; }
+  root="$(cd "$root" && pwd -P)"
+else
+  if [ "${CI:-}" != "true" ] || [ "$(id -u)" -ne 0 ]; then
+    echo "install-fixture: this installs into /usr, /opt, /srv and /etc/sudoers.d; it runs only on a CI runner as root (CI=true, user 0). Use --dry-run --root <dir> here." >&2
+    exit 2
+  fi
+  [ -z "$root" ] || { echo "install-fixture: --root is for --dry-run only" >&2; exit 2; }
+fi
+[ -n "$node" ] && [ -x "$node" ] || { echo "install-fixture: no Node to run the harness with (give --node <path>)" >&2; exit 2; }
+
+here="$(cd "$(dirname "$0")" && pwd -P)"
+repo="$(cd "$here/../../.." && pwd -P)"
+loader="file://$repo/node_modules/tsx/dist/loader.mjs"
+priv="$root/srv/mcpack-gate/private"
+secrets="$root/root/mcpack-separate-user"
+
+privileged() {
+  if [ "$dry" -eq 1 ]; then
+    echo "install: (dry run, not run) $*"
+  else
+    echo "install: $*"
+    "$@"
+  fi
+}
+
+# 1. The files.
+if [ "$dry" -eq 1 ]; then
+  "$node" --import "$loader" "$here/enforce-example.ts" stage --root "$root" --dry-run
+else
+  "$node" --import "$loader" "$here/enforce-example.ts" stage
+fi
+
+# 2. Owners: the code and HOME root's, the private directory the gate user's.
+privileged chown -R root:root "$root/opt/mcpack-node" "$root/opt/mcpack-gate" "$root/opt/mcpack-perl" "$root/usr/local/sbin/mcpack-gate-launcher"
+privileged chown root:root "$root/srv" "$root/srv/mcpack-gate"
+privileged chown -R mcpack-gate:mcpack-gate "$priv"
+
+# 3. The grant (§1.3): checked, then installed.
+privileged /usr/sbin/visudo -cf "$secrets/sudoers-grant"
+privileged install -o root -g root -m 0440 "$secrets/sudoers-grant" /etc/sudoers.d/mcpack-gate
+if [ "$dry" -eq 1 ]; then
+  mkdir -p "$root/etc/sudoers.d"
+  cp "$secrets/sudoers-grant" "$root/etc/sudoers.d/mcpack-gate"
+  echo "install: the grant placed at $root/etc/sudoers.d/mcpack-gate (dry run)"
+fi
+
+# 4. The deployment keys, made by the gate's user in its private directory; their IDs (not the keys) for the auditor.
+if [ "$dry" -eq 1 ]; then
+  "$node" "$repo/dist/bin/mcpack.js" keys init "$priv/keys.json" --json > "$secrets/key-ids.json"
+else
+  /usr/bin/setpriv --reuid=mcpack-gate --regid=mcpack-gate --init-groups -- /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ \
+    "$root/opt/mcpack-node/bin/node" "$repo/dist/bin/mcpack.js" keys init "$priv/keys.json" --json > "$secrets/key-ids.json"
+fi
+chmod 0600 "$secrets/key-ids.json"
+if [ "$dry" -eq 1 ]; then who="this user"; else who="mcpack-gate"; fi
+echo "install: mcpack keys init $priv/keys.json (as $who): key IDs kept in $secrets/key-ids.json"
+
+# 5. What was built, for the log.
+for path in "$root/opt/mcpack-node/bin/node" "$root/usr/bin/node" "$root/usr/local/sbin/mcpack-gate-launcher" "$root/opt/mcpack-gate" \
+  "$root/opt/mcpack-gate/gate.mjs" "$root/opt/mcpack-gate/deployment.json" "$root/opt/mcpack-perl/server.pl" "$root/srv/mcpack-gate" "$priv" \
+  "$priv/keys.json" "$priv/manifest-flow.json" "$priv/manifest-perl.json" "$priv/tokens.json" "$priv/upstream-token"; do
+  echo "install: $(stat -c '%A %U:%G' "$path") $path"
+done
+if [ "$dry" -eq 0 ]; then
+  echo "install: $(stat -c '%A %U:%G' /etc/sudoers.d/mcpack-gate) /etc/sudoers.d/mcpack-gate"
+fi

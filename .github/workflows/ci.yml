@@ -562,3 +562,110 @@ jobs:
           test "$code" -eq 1
           grep -qF 'FAIL  gate      exited with code 0; no MCPack: line' "$log"
           grep -qF 'MCPack: at shutdown, the final drain failed' "$log"
+
+  # The separate-user job (plan 21A-25; contracts draft §1.3, §1.4's vectors, §1.11, T-J4, LA, FU-14): the evidence the
+  # board reads before it sets sameUserCheckReady (Q14 item 1). Real accounts on a throwaway runner: the gate's user,
+  # the agent, the approver and an administrator; the gate installed as §1.3 says (root's code, Q3's private
+  # directory, the one grant); the policy vectors against real sudo and OpenDoas. No step is optional and none passes
+  # by skipping: a missing doas, a query form the runner's tools don't accept, or any FAIL line fails the job. Only
+  # T-J4 (iii), a transient system service, is a spike: its leg says SPIKE OUTCOME when the runner can't start one.
+  separate-user:
+    name: separate-user (ubuntu-24.04, Node 22.13.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the gate runs the built package)
+        run: npm run build
+
+      - name: OpenDoas (required; the doas rows are never skipped)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y opendoas
+          test -u /usr/bin/doas
+          ls -l /usr/bin/doas /usr/bin/sudo /usr/bin/setpriv /usr/bin/perl
+
+      - name: The accounts (mcpack-gate, mcpack-agent, mcpack-approver, mcpack-admin)
+        run: sudo --preserve-env=CI ./test/harness/separate-user/setup-accounts.sh --workspace "$GITHUB_WORKSPACE"
+
+      - name: The native query forms (sudo -n -l -U … -u mcpack-gate; doas -C <file> -u mcpack-gate) are accepted
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/policy-vectors.ts --native-forms
+
+      - name: Install the gate (§1.3's layout, Q3's private directory, the one grant)
+        run: sudo --preserve-env=CI ./test/harness/separate-user/install-fixture.sh --node "$(command -v node)"
+
+      - name: The sudo and doas vectors against real sudo and OpenDoas (and CTO note 1's sudo.conf case)
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/policy-vectors.ts --run
+
+      - name: 'Leg installed: mcpack enforce check on the installed layout, the launcher and the grant''s limits'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg installed
+
+      - name: 'Leg flow: T-J4 (ii), LA, an approval through TLS, AP-6, the listener failover, the ledger and the auditor'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg flow
+
+      - name: 'Self-test: --fault view-differs fails the flow (exit 1)'
+        run: |
+          log="$(mktemp)"
+          code=0
+          sudo --preserve-env=CI "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg flow --fault view-differs > "$log" 2>&1 || code=$?
+          cat "$log"
+          echo "--fault view-differs: exit $code"
+          test "$code" -eq 1
+          grep -qF "FAIL  approver  the approver's view of the hold is the sealed request" "$log"
+          grep -qF 'the view shows request {"tool":"issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}' "$log"
+
+      - name: 'Leg own-user: T-J4 (i), a client of the gate''s own user (enforce refused; watch reports it)'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg own-user
+
+      - name: 'Leg service: T-J4 (iii), a transient system service (spike: SPIKE OUTCOME when the runner has none)'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg service
+
+      - name: 'Leg declared: a declared program (Perl), its code folders judged'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg declared
+
+  # The macOS spike (plan 21A-25): whether a macOS runner can create a separate account with sysadminctl and run a
+  # process as it. Reported in the 21A-25 summary whatever the outcome; it never gates CI (continue-on-error), and the
+  # separate-user job above doesn't depend on it.
+  separate-user-macos-spike:
+    name: separate-user macOS spike (macos-15; reported, never gating)
+    runs-on: macos-15
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: 'Spike: sysadminctl -addUser, then a process as that user'
+        run: |
+          password="$(openssl rand -hex 24)"
+          sudo sysadminctl -addUser mcpack-gate -UID 1990 -shell /usr/bin/false -home /var/empty -password "$password"
+          id mcpack-gate
+          test "$(sudo -n -u mcpack-gate /usr/bin/id -un)" = mcpack-gate
+          echo "SPIKE OUTCOME: sysadminctl created mcpack-gate (uid $(id -u mcpack-gate)), and sudo -u mcpack-gate runs as it" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: 'Spike: mcpack enforce check --gate-user mcpack-gate (reported; exit 1 is expected with nothing installed)'
+        run: |
+          code=0
+          sudo "$(command -v node)" dist/bin/mcpack.js enforce check --gate-user mcpack-gate > check.txt 2>&1 || code=$?
+          cat check.txt
+          echo "SPIKE OUTCOME: mcpack enforce check --gate-user mcpack-gate on macOS exits $code; its lines are above" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$code" -le 1
