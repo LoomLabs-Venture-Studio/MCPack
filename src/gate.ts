@@ -14,7 +14,7 @@ import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
-import { genericRefusal, newDecisionId } from './pipeline/refusals.js';
+import { genericRefusal, isUnavailable, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
 import type { LoadedKeyRing } from './keys/provider.js';
 import { D9_CAUSE_RULES } from './evidence/buffer.js';
@@ -900,6 +900,8 @@ export function createGate(opts: GateOptions): Gate {
     unusedBurst: opts.unusedBurst,
     now,
     clockRefuses,
+    // `declare_intent` asks the journal's question first, as a call does (draft 2.3 row 0).
+    journalRefuses: () => opts.hooks?.journal?.(),
     holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
   const admitHold = createHoldAdmission(holdStore, {
@@ -1068,14 +1070,18 @@ export function createGate(opts: GateOptions): Gate {
     ...hooks,
     admitHold: async (call, decision) => {
       admitting.set(call.decisionId, undefined);
+      let result: CallToolResult | undefined;
       try {
-        return await admit(call, decision);
+        return (result = await admit(call, decision));
       } finally {
         const refused = admitting.get(call.decisionId);
         admitting.delete(call.decisionId);
         if (refused !== undefined) {
           decisionCounts.denied += 1;
           if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
+        } else if (result !== undefined && isUnavailable(result)) {
+          // A commit that didn't resolve (draft 2.7): no record, and the call isn't held now; counted as not run.
+          decisionCounts.denied += 1;
         } else {
           decisionCounts.held += 1;
         }

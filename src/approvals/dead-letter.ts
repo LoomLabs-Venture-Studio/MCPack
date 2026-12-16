@@ -84,6 +84,7 @@ import type { LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, requesterOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
+import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
@@ -228,6 +229,9 @@ export const DEAD_LETTER_PAGE = 50;
 export const DEAD_LETTER_PAGE_MAX = 100;
 /** Compare-and-set passes of one action before it gives up, as for a decision. */
 export const DEAD_LETTER_ATTEMPTS = 128;
+
+/** The answer when the journal can't take an action (D9, a newer generation, an unresolved commit): the hold is unchanged. */
+const JOURNAL_UNAVAILABLE: DeadLetterActionResponse = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
 
 /**
  * What the dead-letter actions are built from, once per gate.
@@ -699,9 +703,13 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const op = await store.get(execution.opKey, { fresh: true });
     if (op === undefined) {
       // No operation to settle (none was kept): the hold alone.
-      const committed = await store.commit(withRecords({ expect: parts.expect, put }, parts));
+      const committed = await store.commit(withRecords({ expect: parts.expect, put }, parts)).catch((error: unknown) => {
+        if (rejectionConflict(error) === 'journal_failed') return { ok: false as const, conflict: 'journal_failed' };
+        throw error;
+      });
       if (committed.ok) return { ok: true, status: next.status };
       if (committed.conflict.startsWith('version:')) return undefined;
+      if (decisionUnavailable(committed.conflict)) return JOURNAL_UNAVAILABLE;
       throw new Error('MCPack: the action could not be recorded: the state store refused it.');
     }
     // An uncertain execution's operation is still reserved (they change together, and nothing but
@@ -714,6 +722,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       usage: () => (done ? 'keep' : 'release'),
       extra: async () => ((await store.get(key, { fresh: true }))?.version === version ? parts : undefined),
     });
+    if (ok === 'unavailable') return JOURNAL_UNAVAILABLE;
     return ok ? { ok: true, status: next.status } : undefined;
   };
 
@@ -835,6 +844,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
         case 'retry':
           continue;
         case 'refuse':
+          // The journal couldn't take the run's reservation: nothing is written, the hold stays uncertain (draft 2.7).
+          if (verdict.reason === 'journal_unavailable') return JOURNAL_UNAVAILABLE;
           return refused(verdict.reason, verdict.rule, ctx, { actionDigest: base.actionDigest });
         case 'started':
           return { ok: true, status: 'executing', newExecutionId: verdict.executionId };

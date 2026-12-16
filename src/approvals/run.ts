@@ -93,7 +93,7 @@ import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } fr
 import { matchesContentHash, readStoredPrincipal, requestKeyOf } from '../holds/hold-store.js';
 import type { BatchParts, CallHoldRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
-import { operationKeyOf } from '../pipeline/reserve.js';
+import { D9_RULES, operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
 import { CallMemo, dispatchReserved } from '../pipeline/stages.js';
 import type { PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, StagedCall } from '../pipeline/stages.js';
@@ -234,6 +234,9 @@ function planRefusal(check: Extract<PlanCheck, { ok: false }> | undefined): Hold
 
 /** A promise outcome nobody waits for. */
 const ignore = (): undefined => undefined;
+
+/** The rules a reservation is refused under when the journal can't take it: D9's causes, and a newer generation. */
+const JOURNAL_RULES: ReadonlySet<string> = new Set([...Object.values(D9_RULES), 'journal.superseded']);
 
 /** Whether a decision is `runEngine`'s fail-closed answer to an engine error or timeout. */
 function engineFailed(decision: Decision): boolean {
@@ -439,6 +442,10 @@ export function createRunner(opts: RunnerOptions): Runner {
       // Past an expiry at the lock: check again from check 1, which names it.
       if (outcome.rule === 'plan.expired_at_commit') return { kind: 'retry' };
       if (outcome.rule === 'record_too_large') return { kind: 'refuse', reason: 'record_too_large', rule: 'record_too_large' };
+      // The journal couldn't take the reservation (a D9 cause, a newer generation, a durable wait that timed out, a failed
+      // journal; draft 2.7's table): nothing runs and nothing is thrown. A start batch that lands late leaves an executing
+      // hold with nothing running, which the sweep marks `uncertain` at its deadline.
+      if (JOURNAL_RULES.has(outcome.rule)) return { kind: 'refuse', reason: 'journal_unavailable', rule: outcome.rule };
       throw new Error('MCPack: the approval could not be recorded: the state store refused it.');
     }
     return {

@@ -51,6 +51,9 @@ import { configKeyProvider, keyCheckValue, loadDeploymentKeys } from '../src/key
 import type { LoadedKey, LoadedKeyRing } from '../src/keys/provider.js';
 import { planKeyOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
+import { isFencedBatch } from '../src/evidence/buffer.js';
+import { JournalFailedError } from '../src/journal/fileops.js';
+import { ANSWERS, runRoute } from '../src/approver/routes.js';
 import { createQuotas } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
 import { bucketWidth, sumWindow } from '../src/pipeline/rolling.js';
@@ -1892,5 +1895,91 @@ describe('21A-05: a dead letter\'s records', () => {
     }
     // A minted ID passes.
     expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+  });
+});
+
+// ─── 21A-08b: D9 and the generation fence at a dead-letter action and a re-dispatch ───
+
+describe('an operator action the journal can not take answers journal_unavailable (21A-08b)', () => {
+  const CAUSES = ['evidence_unavailable:buffer', 'evidence_unavailable:disk', 'evidence_unavailable:failed', 'journal_failed', 'durable_timeout', 'superseded'] as const;
+  const armed = { on: false };
+  const landed: CommitBatch[] = [];
+  afterEach(() => {
+    armed.on = false;
+    landed.length = 0;
+  });
+  /** Answers `cause` to every batch the fence covers once armed; a timed-out batch is kept, as the journal keeps it. */
+  const failing = (cause: (typeof CAUSES)[number]) => (memory: MemoryStateStore): StateStore =>
+    around(memory, async (batch) => {
+      if (!armed.on || !isFencedBatch(batch)) return undefined;
+      if (cause === 'journal_failed') throw new JournalFailedError({ op: 'append', code: 'EIO' } as never);
+      if (cause === 'durable_timeout') landed.push(batch);
+      return { ok: false, conflict: cause };
+    });
+  const UNAVAILABLE = { ok: false, reason: 'journal_unavailable' } as const;
+  const route = async (f: ReturnType<typeof fixture>, holdId: string, action: Json) => {
+    const record = await f.record(holdId);
+    return runRoute(f.gate.approvals, OPERATOR, { name: 'action', holdId }, { executionId: record.executions.at(-1)!.id, statementDigest: record.statementDigest, ...action });
+  };
+
+  it.each(CAUSES)('%s: a settlement answers journal_unavailable (and 503 with the fixed body); the hold stays uncertain', async (cause) => {
+    const f = fixture({ wrap: failing(cause) });
+    const { holdId } = await f.deadLetter();
+    const before = await f.record(holdId);
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual(UNAVAILABLE);
+    const answer = await route(f, holdId, { action: 'settle_done' });
+    expect(answer).toBe(ANSWERS.journalUnavailable);
+    expect([answer.status, answer.body]).toEqual([503, '{"error":"journal_unavailable"}']);
+    expect(await f.record(holdId)).toEqual(before);
+  });
+
+  it.each(CAUSES)('%s: a re-dispatch answers journal_unavailable (and 503); nothing runs', async (cause) => {
+    const f = fixture({ wrap: failing(cause) });
+    const { holdId } = await f.deadLetter();
+    const before = await f.record(holdId);
+    const runs = f.calls.length;
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual(UNAVAILABLE);
+    const answer = await route(f, holdId, { action: 'redispatch' });
+    expect([answer.status, answer.body]).toEqual([503, '{"error":"journal_unavailable"}']);
+    await f.settled();
+    expect(f.calls).toHaveLength(runs);
+    expect(await f.record(holdId)).toEqual(before);
+  });
+
+  it('a settlement that finds no operation to settle answers the same (the hold alone is committed)', async () => {
+    const f = fixture({ wrap: failing('superseded') });
+    const { holdId } = await f.deadLetter();
+    const op = (await f.record(holdId)).executions[0]!.opKey;
+    await f.memory.commit({ expect: { [op]: (await f.memory.get(op))!.version }, put: { [op]: null } });
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual(UNAVAILABLE);
+    armed.on = false;
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
+
+  it('a refusal that only writes evidence is still written by a superseded copy', async () => {
+    const f = fixture({ wrap: failing('superseded') });
+    const { holdId } = await f.deadLetter();
+    armed.on = true;
+    expect(await f.act(BOB, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.evidence('dead_letter')).length).toBeGreaterThan(0);
+  });
+
+  it('a re-dispatch start batch that lands late leaves an executing hold with nothing running; the sweep marks it uncertain at its deadline', async () => {
+    const f = fixture({ wrap: failing('durable_timeout') });
+    const { holdId } = await f.deadLetter();
+    const runs = f.calls.length;
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual(UNAVAILABLE);
+    armed.on = false;
+    expect(await f.memory.commit(landed[0]!)).toMatchObject({ ok: true });
+    expect((await f.record(holdId)).status).toBe('executing');
+    expect(f.calls).toHaveLength(runs);
+    f.advance(2_000 + RUN_DEADLINE_MARGIN_MS + 60_000);
+    await f.sweep();
+    expect((await f.record(holdId)).status).toBe('uncertain');
+    expect(f.calls).toHaveLength(runs);
   });
 });
