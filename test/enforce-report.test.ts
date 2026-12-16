@@ -16,6 +16,7 @@ import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckResult, EnforceCheckStatus } from '../src/enforce/check.js';
 import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import { enforceFailText, enforcePassLine, enforcementOf, neutralise, watchLine } from '../src/enforce/report.js';
+import { readEnforceConfig } from '../src/enforce/config.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
@@ -112,7 +113,8 @@ describe('21A-10 §1.6: the three lines', () => {
   it('the report: checked when results exist, failed holds the failed IDs in order, none otherwise', () => {
     expect(enforcementOf(undefined)).toEqual({ checked: false, failed: [] });
     expect(enforcementOf(PASSING)).toEqual({ checked: true, failed: [] });
-    const failing = runEnforceCheck({ enforce: undefined }, HEALTHY_IO);
+    // Every check but `sudo` fails: the stubs, and `owner` and `mode` on a platform the walk doesn't judge (21A-12a).
+    const failing = runEnforceCheck({ enforce: undefined }, { ...HEALTHY_IO, pathFacts: { platform: 'aix' } });
     expect(enforcementOf(failing)).toEqual({ checked: true, failed: CHECK_IDS.filter((id) => id !== 'sudo') });
     expect(Object.isFrozen(enforcementOf(failing).failed)).toBe(true);
   });
@@ -213,7 +215,7 @@ async function start(
   };
 }
 
-const ALL_PASS = /^MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass; mode pass; launcher pass; upstream pass; sudo pass; wsl pass; developer_approver pass; declaration pass\. Tamper alarm: /;
+const ALL_PASS = /^MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass \(\d+ paths?\); mode pass; launcher pass; upstream pass; sudo pass; wsl pass; developer_approver pass; declaration pass\. Tamper alarm: /;
 
 describe('21A-10 §1.6: a start reports once, to the operator log, and the metric and the record agree with it', () => {
   it('enforce, the reference file sink: one line, the alarm is local, metric and writer record say checked and nothing failed (T-J4 (vi))', async () => {
@@ -328,8 +330,10 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     } catch (error) {
       message = (error as Error).message;
     }
-    expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: undefined })));
-    for (const id of CHECK_IDS.filter((one) => one !== 'sudo')) expect(message).toContain(`${id} (not built)`);
+    expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(config.enforce), config })));
+    // `owner` and `mode` (21A-12a) judge this machine's paths: whatever they find, never `not built`; `sudo` (21A-14) too.
+    for (const id of CHECK_IDS.filter((one) => one !== 'sudo')) expect(message).toContain(id === 'owner' || id === 'mode' ? `${id} (` : `${id} (not built)`);
+    expect(message).not.toContain('owner (not built)');
     expect(message.indexOf('root (')).toBeLessThan(message.indexOf('declaration ('));
   });
 });

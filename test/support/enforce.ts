@@ -47,8 +47,18 @@ export const HEALTHY_IO = Object.freeze({
   processUser: () => ({ name: 'mcpack-gate', uid: 1990 }),
 } satisfies EnforceIo);
 
+/**
+ * 21A-12a's healthy answer for `owner` and `mode`: on Linux outside WSL, as user 0, every path a directory of that
+ * user's with mode 0700 and nothing in it, so both sets pass. 21A-15 replaces it with its degrade helper.
+ */
+export const HEALTHY_PATHS = Object.freeze({
+  pathFacts: Object.freeze({ platform: 'linux', wsl: false, uid: 0 }),
+  lstat: () => Object.freeze({ type: 'directory', uid: 0, mode: 0o40700 }),
+  readdir: () => Object.freeze([]),
+} satisfies EnforceIo);
+
 /** The seam every enforcing test passes: the healthy reads, and the checks no plan has built yet passing. */
-export const ENFORCE_IO: EnforceIo = Object.freeze({ unbuiltChecksPass: true, ...HEALTHY_IO });
+export const ENFORCE_IO: EnforceIo = Object.freeze({ unbuiltChecksPass: true, ...HEALTHY_IO, ...HEALTHY_PATHS });
 
 /** A valid `config.enforce`: the launcher block with absolute fixtures and the five declaration statements `true`. */
 export function enforceFixture(): EnforceConfig {

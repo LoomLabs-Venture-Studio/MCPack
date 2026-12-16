@@ -23,7 +23,7 @@ import { MAX_INCLUDE_DEPTH, parseSudoers } from '../src/enforce/sudo/sudoers.js'
 import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
-import { ENFORCE_IO, FIXTURE_USERS, HEALTHY_IO, enforceFixture, fixtureLookup } from './support/enforce.js';
+import { ENFORCE_IO, FIXTURE_USERS, HEALTHY_IO, HEALTHY_PATHS, enforceFixture, fixtureLookup } from './support/enforce.js';
 import { GRANT, SECURE_PATH, SUDO_VECTORS, fillVector } from './support/sudo-vectors.js';
 
 const L = '/usr/local/sbin/mcpack-gate-launcher';
@@ -50,6 +50,8 @@ function seam(policy: Policy, over: Partial<EnforceIo> = {}): EnforceIo & { read
   const reads: string[] = [];
   return {
     unbuiltChecksPass: true,
+    // 21A-12a: a test of the sudo check never walks this machine's paths.
+    ...HEALTHY_PATHS,
     readTextFile: (path) => {
       reads.push(path);
       const file = policy.files?.[path];
@@ -183,7 +185,8 @@ describe('EN-14b: the statuses: worst wins; unreadable and declared never pass a
   it('every other check stays a stub: closed without the seam\'s shortcut, open with it', () => {
     const results = runEnforceCheck({ enforce: SNAPSHOT }, HEALTHY_IO);
     expect(results.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    expect(results.filter((result) => result.id !== 'sudo').every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
+    // `owner` and `mode` (21A-12a) are built: they judge the paths, never `not built`.
+    expect(results.filter((result) => !['sudo', 'owner', 'mode'].includes(result.id)).every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
     expect(sudoOf(results)).toEqual(PASS);
     expect(Object.isFrozen(sudoOf(results))).toBe(true);
     expect(runEnforceCheck({ enforce: SNAPSHOT }, ENFORCE_IO).every((result) => result.status === 'pass')).toBe(true);
