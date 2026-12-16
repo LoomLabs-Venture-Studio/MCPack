@@ -264,6 +264,7 @@ export const PERSISTED_LIMITS = {
   principalClaims: 64,           // keys in claims
   claimNameBytes: 256,           // UTF-8 bytes per claims key
   heldPrincipalBytes: 2048,      // UTF-8 bytes of JSON.stringify(principal) on a call hold; a larger principal is refused hold.request_too_large (@since v2.0, Phase 21)
+  metaEvidenceBytes: 4096,       // UTF-8 bytes of JSON.stringify(meta) on a caller record, 3,911 at its caps; the writer refuses a larger one as a writer bug (@since v2.0, Phase 21)
 } as const;
 ```
 
@@ -947,6 +948,29 @@ export type WouldBeStage =
   | 'plan_targets' | 'plan_caps' | 'plan_engine'                                               // declare_intent
   | (string & {});
 
+/**
+ * What a caller record says about the request's `_meta` (docs/contracts.md §4.5), as the evidence profile allows:
+ * absent under 'minimal', and when the request had no `_meta` or an empty one.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface MetaEvidence {
+  /** The names received among the first 32 that pass docs/contracts.md §4.5's key syntax, sorted, at most 16. Emptied, never removed, to fit the record (`cut`). */
+  readonly received: readonly string[];
+  /** Received keys the gate didn't forward: past the count, invalid, stripped, not allowed, over the size, a progress token it couldn't relay, or on a decision that forwards nothing (a hold, a refusal). A relayed progress token isn't counted. */
+  readonly dropped: number;
+  /** Watch mode: names the gate forwarded that enforce mode would have dropped, sorted, at most 16. */
+  readonly wouldDrop?: readonly string[];
+  /** Keyed hash (content key, label `mcpack-meta-v1`) of the canonical JSON of the caller keys the gate forwarded; null when it forwarded none. */
+  readonly hash: KeyedDigest | null;
+  /** 'raw' profile only: the forwarded keys whose values are scalars, by name, as forwarded; never a credential-like name's. At most 768 bytes of JSON, in name order; the rest omitted, marked by `cut` (docs/contracts.md §4.5). */
+  readonly values?: Readonly<Record<string, string | number | boolean | null>>;
+  /** 'raw' profile only: the forwarded keys whose value is an object or an array, whose name looks like a credential, or whose scalar entry would pass 256 bytes: the gate's own TruncatedFact of the value's canonical JSON. At most 768 bytes of JSON, in name order; the rest omitted, marked by `cut` (docs/contracts.md §4.5). */
+  readonly redacted?: Readonly<Record<string, TruncatedFact>>;
+  /** True when more than 16 names were received, or would be dropped. Never removed to fit the record: it stays when `received` is emptied (docs/contracts.md §2.4). A cut to fit the record is the record's `cut` (docs/contracts.md §9.1). */
+  readonly truncated?: true;
+}
+
 /** A decision about someone's request. */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
@@ -974,6 +998,13 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly approval?: ApprovalEvidence;
   /** [PROVISIONAL] (docs/contracts.md §0.4), expected to be settled when 21B freezes the record: on a `completed` record only, `true` when the tool's own result was an error (`isError`). Never set for a failure MCPack made itself, never `false`, never on `uncertain`. */
   readonly toolError?: true;
+  /**
+   * The request's `_meta` as the gate judged it (docs/contracts.md §4.5): on `authorized`, `held` and `denied` records
+   * of a parsed request.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly meta?: MetaEvidence;
   /**
    * The fields this record lost to a byte limit, sorted: the record's (docs/contracts.md §2.4) or `meta`'s own
    * (docs/contracts.md §4.5). 'args', 'meta' (any of its names or values), 'rulesFired' (past the first 4 to fit the

@@ -280,6 +280,9 @@ export function judgeCallerMeta(
     received: Object.freeze(judged.received),
     dropped: judged.dropped,
     wouldDrop: Object.freeze(judged.wouldDrop),
+    ...(judged.enforced === undefined
+      ? {}
+      : { enforced: Object.freeze({ forwarded: Object.freeze(judged.enforced.forwarded), dropped: judged.enforced.dropped }) }),
     keys: Object.keys(received as object).length,
     ...(relay === undefined ? {} : { relay }),
   });
@@ -296,6 +299,17 @@ const NO_NAMES: readonly string[] = Object.freeze([]);
  */
 export function forwardingNothing(meta: CallerMeta): CallerMeta {
   return Object.freeze({ forwarded: NOTHING_FORWARDED, received: meta.received, dropped: meta.keys, wouldDrop: NO_NAMES, keys: meta.keys });
+}
+
+/**
+ * The caller's `_meta` as enforce mode would have judged it (21A-23; contracts draft 5.3, "Watch's `'record'`
+ * prediction"): in watch, enforce's forwarded keys and count and no `wouldDrop`; in enforce, the judgement itself.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function enforceView(meta: CallerMeta): CallerMeta {
+  if (meta.enforced === undefined) return meta;
+  return Object.freeze({ forwarded: meta.enforced.forwarded, received: meta.received, dropped: meta.enforced.dropped, wouldDrop: NO_NAMES, keys: meta.keys });
 }
 
 /** The call as a decision that forwards nothing sees it (a hold, a refusal): every received `_meta` key dropped. */
@@ -807,7 +821,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       evaluate: {
         // Nothing reads the arguments but the tool (P1-5): the copy as sent is the call.
         if (rule === undefined && engines.length === 0) {
-          staged = { decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), measure: 1, plan: undefined, now, operationId };
+          staged = { decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), measure: 1, plan: undefined, now, operationId, ...carried };
           break evaluate;
         }
         // Stage 5: the strict parse, the target and the measure. A failure is the verdict `'arguments'`; stages 6 and 7 are skipped.
@@ -837,7 +851,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         // What a failed parse records is the canonical form of the copy forwarded (draft 2.4).
         const args = frozen ?? Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
         const memo = new CallMemo();
-        staged = Object.freeze({ decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo });
+        // The caller's `_meta` rides along from here (21A-23): stage 8's and the record's predictions build the records
+        // enforce would write, `meta` included (contracts draft 5.3).
+        staged = Object.freeze({ decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo, ...carried });
         if (failed !== undefined) {
           would = { outcome: 'deny', stage: 'arguments', rules: [failed] };
           break evaluate;

@@ -788,6 +788,33 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
   });
 });
 
+describe('JR-4 (21A-23, MT-6): `meta` tags', () => {
+  it('evidenceTags reads meta.hash and each redacted tag under the content key, nothing from values; a tag under another key, or a redacted entry that is not a tag, is refused', () => {
+    const tags = evidenceTags({
+      principalKey: 'p', argHash: null, tool: 't', facts: null,
+      meta: { received: ['a', 'b', 'c'], dropped: 0, hash: 'h', values: { a: 'looks like a tag' }, redacted: { c: { truncated: true, hash: 'r2' }, b: { truncated: true, hash: 'r1' } } },
+    });
+    expect(tags.map((t) => `${t.field}:${t.purpose}:${String(t.value)}`)).toEqual([
+      'principalKey:principal:p', 'meta.hash:content:h', 'meta.redacted:content:r1', 'meta.redacted:content:r2',
+    ]);
+    // A null hash (nothing forwarded) is no tag.
+    expect(evidenceTags({ principalKey: 'p', meta: { received: [], dropped: 2, hash: null } }).map((t) => t.field)).toEqual(['principalKey']);
+
+    const ok = { meta: { received: ['a', 'b'], dropped: 0, hash: keyedTag('sha384', 'c1'), values: { a: keyedTag('sha384', 'c2') }, redacted: { b: { truncated: true, hash: keyedTag('sha384', 'c1'), bytes: 9 } } } };
+    const c = new JournalBuilder();
+    c.add([firstCheckpoint()]);
+    expect(() => c.add([callRecord(SETTING, 'dec_meta_ok', { extra: ok })])).not.toThrow();
+    for (const [meta, field] of [
+      [{ ...ok.meta, hash: keyedTag('sha384', 'c2') }, 'meta.hash'],
+      [{ ...ok.meta, hash: keyedTag('sha384', 'p1') }, 'meta.hash'],
+      [{ ...ok.meta, redacted: { b: { truncated: true, hash: keyedTag('sha384', 'c2'), bytes: 9 } } }, 'meta.redacted'],
+      [{ ...ok.meta, redacted: { b: 'not a tag' } }, 'meta.redacted'],
+    ] as const) {
+      expect(() => c.add([callRecord(SETTING, 'dec_meta_bad', { extra: { meta } })])).toThrow(`(${field})`);
+    }
+  });
+});
+
 function linksHash(record: JournalRecord): Digest {
   return record.kind === 'evidence' ? record.record.hash : record.hash;
 }

@@ -24,8 +24,20 @@ export const worstText = (n: number): string => '\u0001'.repeat(n);
 /** A keyed digest as long as a record can hold one: `hmac-sha384` with a 32-character key ID, 141 bytes. */
 export const longDigest = (fill = '0'): KeyedDigest => `hmac-sha384:${'k'.repeat(32)}:${fill.repeat(96)}` as KeyedDigest;
 
-/** A rule ID or score name of 64 bytes, worst escaping, made distinct by `i` (kept within the 64 bytes). */
-export const worstName = (i: number): string => `${i.toString(36).padStart(2, '\u0002')}${'\u0001'.repeat(62)}`;
+/** The C0 control characters JSON writes as six bytes each (`\u0001`), in code order: all but NUL and the five with short escapes. */
+const SIX_BYTE: readonly string[] = Array.from({ length: 0x20 }, (_, c) => String.fromCharCode(c)).filter(
+  (ch) => ch !== '\u0000' && JSON.stringify(ch).length === 8,
+);
+
+/**
+ * A rule ID or score name of 64 bytes at the true legal maximum: 64 control characters, 386 bytes of JSON with its
+ * quotes. Its first two characters make it distinct by `i` (up to 676 names) and sort the names in `i`'s order.
+ */
+export const worstName = (i: number): string => {
+  const n = SIX_BYTE.length;
+  if (!Number.isInteger(i) || i < 0 || i >= n * n) throw new RangeError(`worstName: ${i} is outside 0 to ${n * n - 1}`);
+  return `${SIX_BYTE[Math.floor(i / n)]}${SIX_BYTE[i % n]}${'\u001f'.repeat(62)}`;
+};
 
 /** The legal-record builder's fields. */
 export interface WorstOptions {

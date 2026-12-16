@@ -651,6 +651,15 @@ function toJson(value: unknown): string | undefined {
   }
 }
 
+/**
+ * Whether a caller record's `meta` is over `PERSISTED_LIMITS.metaEvidenceBytes` of JSON (21A-23; Phase 21 contracts
+ * draft 3.5): its builder caps every part, so at most 3,911 bytes; a larger one is a writer bug, refused at commit.
+ */
+function metaTooLarge(record: Readonly<Record<string, unknown>>): boolean {
+  const meta = record['meta'];
+  return meta !== undefined && Buffer.byteLength(JSON.stringify(meta), 'utf8') > PERSISTED_LIMITS.metaEvidenceBytes;
+}
+
 /** A record's size as the record limit measures it: the UTF-8 of `JSON.stringify([key, value])`. */
 function recordBytes(key: string, json: string): number {
   return Buffer.byteLength(JSON.stringify(key), 'utf8') + Buffer.byteLength(json, 'utf8') + 3;
@@ -1127,7 +1136,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           // Indexed by its own decision ID and phase, so the key survives a restart.
           if (item.key !== evidenceKey(item.value as unknown as EvidenceRecord)) return settledBoth(conflict('record_invalid'));
           const probe = { v: 0, kind: 'evidence', record: { ...item.value, seq: 1, prev: zero, evidenceSeq: 1, evidencePrev: zero, hash: zero } };
-          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, activeSetting) !== null) return settledBoth(conflict('record_invalid'));
+          // A malformed gate tag, `meta`'s included, or a `meta` past its limit is a writer bug (21A-23; draft 3.5).
+          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, activeSetting) !== null || metaTooLarge(item.value)) {
+            return settledBoth(conflict('record_invalid'));
+          }
           if (DECIDING_PHASES.has(String(item.value['phase']))) decides = true;
           unchained = { kind: 'evidence', record: item.value as unknown as EvidenceBody };
         } else {
