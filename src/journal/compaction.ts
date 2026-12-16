@@ -483,7 +483,14 @@ export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snaps
         // Its executions' operation records (keepUntil null: the sweep deletes them with the tombstone, 19-15 fix).
         for (const opKey of hold.executions) drop.add(opKey);
       }
-    } else if (WINDOW_PREFIXES.some((p) => key.startsWith(p)) && !stateFits(key, value, setting) && windowSpent(value, at)) {
+    } else if (
+      WINDOW_PREFIXES.some((p) => key.startsWith(p)) &&
+      !stateFits(key, value, setting) &&
+      (windowSpent(value, at) || (key.startsWith('admission/') && !carried.has(key)))
+    ) {
+      // A window with nothing left, or (21A-18) an admission record under a retired key the carried list doesn't name:
+      // nothing reads it (`carriedAdmission` reads only what is listed), and restating it under its old tag would not seal.
+      // A pre-21A snapshot has none (that restatement was refused), so rebuilding one drops nothing.
       drop.add(key);
     } else if (key.startsWith('op/') && isObject(value) && typeof value['keepUntil'] === 'number' && value['keepUntil'] <= at) {
       // An operation record past its retention, which the sweep deletes too (19-15 fix; ADR-001 §4.6). Records

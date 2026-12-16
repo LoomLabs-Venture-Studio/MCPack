@@ -163,4 +163,28 @@ describe('21A-fix1: the startup content-key switch over real OS locks (T-M5, swi
     expect(verified.json).toMatchObject({ damage: null });
     expect((verified.json['settings'] as { contentKeyId: string }[]).map((s) => s.contentKeyId)).toEqual(['c1', 'c2']);
   }, 120_000);
+
+  it('21A-18: after the switch the person\'s carried admission record is read, not written; a copy compacts over the real locks, another starts over the snapshot, and the journal verifies', async () => {
+    const d = copyDeployment(root(), { compactionTimers: false });
+    const old = await start(d);
+    expect((await old.request<{ status: string }>('declare', { tool: 'pay', calls: 2 })).status).toBe('approved');
+    await old.close();
+    const b = await start(d, SWITCHED());
+    expect(await b.request<Switched>('switched')).toMatchObject({ to: { contentKeyId: 'c2' }, carried: expect.any(Number) });
+    const open = async (proc: CopyProcess): Promise<number[]> =>
+      (await proc.request<Entry[]>('scan', { prefix: 'admission/user/' })).map(([, record]) => (record['open'] as unknown[]).length).sort();
+    // The old key's record keeps its one plan; nothing is written to it.
+    expect(await open(b)).toEqual([1]);
+    expect((await b.request<{ status: string }>('declare', { tool: 'pay', calls: 2 })).status).toBe('approved');
+    // The new key's record holds the new plan only; the carried one counts, but stays where it is.
+    expect(await open(b)).toEqual([1, 1]);
+    expect(await b.request('compact')).toMatchObject({ done: true });
+    // A second copy started over the snapshot reads the carried record from it and serves.
+    const c = await start(d, SWITCHED());
+    expect(await open(c)).toEqual([1, 1]);
+    await serves(c);
+    await b.close();
+    await c.close();
+    expect((await journalVerify(d.journalDir)).json).toMatchObject({ damage: null });
+  }, 120_000);
 });

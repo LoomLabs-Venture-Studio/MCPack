@@ -66,12 +66,14 @@ import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import { inspectJournal } from '../src/journal/recover.js';
+import { runStartupSwitch } from '../src/journal/switch.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { createRecordSizes, NEAR_CAP_BYTES, NEAR_CAP_MIN_SAMPLES, nearCapWarning } from '../src/journal/sizes.js';
 import { requesterOf } from '../src/plans/plan-store.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, buildGateEvidence, evidenceKey } from '../src/state/records.js';
 import type { HashSetting } from '../src/state/store.js';
+import { priorBuildDist } from './support/prior-build.js';
 import { ALICE, BOB, journalBytes, journalHome, key, memoryLocks, OPS, ring, startGate, T0 } from './support/journal-gate.js';
 import type { GateKeys, JournalHome } from './support/journal-gate.js';
 
@@ -1714,12 +1716,14 @@ describe('compaction: edges', () => {
     );
     const keys = snap.records.flatMap((r) => (r.kind === 'state' ? [r.key] : []));
     for (const gone of ['hold/x', 'hold-request/x', 'hold-result/x', 'hold-action/x', 'hold-grant/x/0', 'hold-dedupe/k', `rolling/${old}`]) expect(keys).not.toContain(gone);
-    for (const kept of ['hold/y', 'hold/z', 'hold-grant/z/0', `usage/${old}`, `admission/${old}`]) expect(keys).toContain(kept);
+    // 21A-18: an old-key admission record the carried list doesn't name goes too, nothing reads it.
+    expect(keys).not.toContain(`admission/${old}`);
+    for (const kept of ['hold/y', 'hold/z', 'hold-grant/z/0', `usage/${old}`]) expect(keys).toContain(kept);
     const firstEvent = head.seq + 1 + keys.length + 1;
     const cursor = (name: string) => (snap.records.find((r) => r.kind === 'state' && r.key === `outbox-cursor/${name}`) as { value: { seq: number } }).value.seq;
     expect(cursor('w')).toBe(firstEvent + 1);
     expect(cursor('v')).toBe(head.seq + 1);
-    expect(snap.dropped).toEqual({ keys: 7, events: 0 });
+    expect(snap.dropped).toEqual({ keys: 8, events: 0 });
     expect(sealSnapshot([], head, SETTING, T0, 1).batches).toEqual([]);
     expect(readCompactionRecord({ v: 0, at: 1, restatementSeq: 2, throughSeq: 'x', eventsFloor: 0, kept: null })).toBeUndefined();
     expect(carriedIds(undefined)).toEqual(new Set());
@@ -2717,5 +2721,169 @@ describe('carry 28 (20-10): the compaction duty reports a commit refused on its 
     expect(reports).toHaveLength(1);
     await a.close();
     await b.close();
+  });
+});
+
+// ─── 21A-18: admission records across a content-key switch ───────────────────
+
+describe('21A-18: compaction and admission records under a retired content key', () => {
+  const K2: HashSetting = Object.freeze({ ...SETTING, contentKeyId: 'k2' });
+  /** A person's record after a refused declaration: a token taken, nothing listed. */
+  const refused = { open: [], holds: [], rate: { tokens: 1, at: T0 }, aboveCap: [], unused: [] };
+  const listed = { open: [], holds: [T0 + 3_600_000], rate: { tokens: 1, at: T0 }, aboveCap: [], unused: [] };
+  const UNCARRIED = [`admission/user/${tag('k1', 'a1')}`, `admission/watch/user/${tag('k1', 'b2')}`];
+  const CARRIED = `admission/user/${tag('k1', 'c3')}`;
+  const NEW_KEY = `admission/user/${tag('k2', 'd4')}`;
+
+  /** Opens the journal as a copy under `setting`, its checkpoints through the checkpoint store `cps`. */
+  async function reopenAs(h: JournalHome, cps: CheckpointStore, setting: HashSetting, extra: Partial<Parameters<typeof createFileStateStore>[0]> = {}): Promise<FileStateStore> {
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { setting, startupCheck: anchor, ...extra });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    return store;
+  }
+
+  /** A journal with two refused declarations and one listed record under k1 and one under k2; switched k1 to k2, copy still open. */
+  async function switched(): Promise<{ h: JournalHome; cps: ReturnType<typeof checkpointStore>; store: FileStateStore }> {
+    const h = await home();
+    const cps = checkpointStore();
+    const first = await reopenAs(h, cps, SETTING);
+    expect(await first.commit({ put: { [UNCARRIED[0]!]: refused, [UNCARRIED[1]!]: refused, [CARRIED]: listed, 'admission/deployment': { buckets: {} } } })).toEqual({ ok: true });
+    await first.close();
+    const sw = storeOf(h, { setting: K2 });
+    await sw.open({ switching: true });
+    expect(await runStartupSwitch(sw, { now: () => T0 })).toMatchObject({ carried: 1 });
+    await sw.writeWriterRecord();
+    expect(await sw.commit({ put: { [NEW_KEY]: refused } })).toEqual({ ok: true });
+    return { h, cps, store: sw };
+  }
+
+  it('a refused declaration, a switch, a compaction and a reopen: the record the carried list does not name is dropped (a watch record too), the listed one kept, the journal verifies', async () => {
+    const { h, cps, store } = await switched();
+    const carried = (await store.get<{ items: Record<string, unknown> }>(CARRIED_KEY))!.value.items;
+    expect(Object.keys(carried).filter((k) => k.startsWith('admission/'))).toEqual([CARRIED]);
+    await sinkAcked(store);
+    dayLater(h);
+    await dutyOf(store, h, cps).tick();
+    expect(readCompactionRecord((await store.get(COMPACTION_KEY))?.value)).toBeDefined();
+    for (const gone of UNCARRIED) expect(await store.get(gone)).toBeUndefined();
+    for (const kept of [CARRIED, NEW_KEY, 'admission/deployment']) expect(await store.get(kept)).toBeDefined();
+    await store.close();
+    expect((await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps())).damage).toBeNull();
+    // Reopened: the kept file reproduces the snapshot (checkBeforeJournal), and the state is as compacted.
+    const again = await reopenAs(h, cps, K2);
+    expect(await again.get(UNCARRIED[0]!)).toBeUndefined();
+    expect((await again.get(CARRIED))?.value).toEqual(listed);
+    await again.close();
+  });
+
+  it('checkBeforeJournal passes after two compactions by different copies and after a restart under another policy (other admission limits)', async () => {
+    const { h, cps, store } = await switched();
+    await sinkAcked(store);
+    dayLater(h);
+    await dutyOf(store, h, cps).tick();
+    await store.close();
+    // A second copy compacts again (the first snapshot's records are restated and the carried list is now short).
+    const second = await reopenAs(h, cps, K2);
+    await sinkAcked(second);
+    dayLater(h);
+    await dutyOf(second, h, cps).tick();
+    expect(await second.get(CARRIED)).toBeDefined();
+    await second.close();
+    // Restarted under another policy hash, as after a rulebook change: the rule reads the state, not the limits.
+    const other = await reopenAs(h, cps, K2, { policyHash: `sha384:${'5c'.repeat(48)}` });
+    expect(await other.get(CARRIED)).toBeDefined();
+    expect(await other.get(UNCARRIED[1]!)).toBeUndefined();
+    await other.close();
+    expect((await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps())).damage).toBeNull();
+  });
+
+  it('the snapshot keeps every old-key admission record the carried list names, drops those it does not, and leaves the active key\'s and the deployment record', () => {
+    const named = `admission/user/${tag('k0')}`;
+    const unnamed = `admission/user/${tag('k0', '8d')}`;
+    const watch = `admission/watch/user/${tag('k0', '9e')}`;
+    const state = new Map<string, unknown>([
+      [CARRIED_KEY, { v: 0, items: { [named]: { alg: 'sha384', contentKeyId: 'k0', principalKeyId: 'p1' } } }],
+      [named, listed],
+      [unnamed, refused],
+      [watch, refused],
+      [`admission/user/${tag('k1')}`, refused],
+      ['admission/deployment', { buckets: {} }],
+    ]);
+    const head = { seq: 20, hash: `sha384:${'a'.repeat(96)}` as const, evidenceSeq: 3, evidenceHash: `sha384:${'c'.repeat(96)}` as const };
+    const snap = buildSnapshot(
+      { state, events: [], writers: { v: 0, maxWriter: 1, generation: null, fingerprint: null } },
+      { head, setting: SETTING, at: T0, policyHash: POLICY, decisionId: 'cp_a', eventsFloor: 0, kept: null },
+    );
+    const keys = snap.records.flatMap((r) => (r.kind === 'state' ? [r.key] : []));
+    expect(keys).toEqual(expect.arrayContaining([named, `admission/user/${tag('k1')}`, 'admission/deployment', CARRIED_KEY]));
+    expect(keys).not.toContain(unnamed);
+    expect(keys).not.toContain(watch);
+    const carriedRecord = snap.records.find((r) => r.kind === 'state' && r.key === CARRIED_KEY);
+    expect(carriedRecord?.kind === 'state' && carriedIds(carriedRecord.value)).toEqual(new Set([named]));
+  });
+});
+
+describe('21A-18: a snapshot a Phase 20 build wrote', () => {
+  it('startup rebuilds it, with the carried admission record kept: the new rule drops nothing from a pre-21A snapshot', async (ctx) => {
+    const dist = priorBuildDist();
+    if (dist === null) return ctx.skip();
+    const prior = {
+      store: (await import(`${dist}journal/file-store.js`)) as { createFileStateStore: typeof createFileStateStore },
+      ops: (await import(`${dist}journal/fileops.js`)) as { createFileOps: typeof createFileOps },
+      clock: (await import(`${dist}state/memory-store.js`)) as { createGateClock: typeof createGateClock },
+      sw: (await import(`${dist}journal/switch.js`)) as { runStartupSwitch: typeof runStartupSwitch },
+      compaction: (await import(`${dist}journal/compaction.js`)) as { createCompactionDuty: typeof createCompactionDuty },
+    };
+    const h = await home();
+    const cps = checkpointStore();
+    const open = (setting: HashSetting, anchor?: Awaited<ReturnType<typeof readStartupAnchor>>) =>
+      prior.store.createFileStateStore({
+        dir: h.dir,
+        fileOps: prior.ops.createFileOps(),
+        locks: memoryLocks(),
+        clock: prior.clock.createGateClock({ wall: () => h.clock.t }),
+        setting,
+        identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
+        policyHash: POLICY,
+        idleFlushMs: 1,
+        log: (line) => h.logs.push(line),
+        ...(anchor === undefined ? {} : { startupCheck: anchor }),
+      });
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const first = open(SETTING, anchor);
+    await first.open();
+    await anchor.extend({ commit: (put) => first.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    const named = `admission/user/${tag('k1', 'c3')}`;
+    expect(await first.commit({ put: { [named]: { open: [], holds: [T0 + 3_600_000], rate: { tokens: 1, at: T0 }, aboveCap: [], unused: [] }, 'admission/deployment': { buckets: {} } } })).toEqual({ ok: true });
+    await first.close();
+    const next: HashSetting = { ...SETTING, contentKeyId: 'k2' };
+    const sw = open(next);
+    await sw.open({ switching: true });
+    expect(await prior.sw.runStartupSwitch(sw, { now: () => T0 })).toMatchObject({ carried: 1 });
+    await sw.writeWriterRecord();
+    await sinkAcked(sw as never);
+    dayLater(h);
+    const duty = prior.compaction.createCompactionDuty({
+      store: sw,
+      checkpoints: cps,
+      deployment: DEPLOYMENT,
+      subscribers: () => [],
+      gateNow: () => sw.clock.now(),
+      policyHash: POLICY,
+      timers: false,
+      log: (line: string) => h.logs.push(line),
+    } as never);
+    duty.start(handle());
+    await duty.tick();
+    await sw.close();
+    expect(existsSync(keptPath(h))).toBe(true);
+    // This build reads it: checkBeforeJournal rebuilds the snapshot under today's rule and finds the same records.
+    const anchor2 = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const again = storeOf(h, { setting: next, startupCheck: anchor2 });
+    await again.open();
+    expect((await again.get(named))?.value).toMatchObject({ holds: [T0 + 3_600_000] });
+    await again.close();
   });
 });

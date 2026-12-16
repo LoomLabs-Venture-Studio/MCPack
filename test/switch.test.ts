@@ -9,7 +9,7 @@
  * batches; the only waits are on outcomes.
  */
 import { randomBytes } from 'node:crypto';
-import { readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,10 +36,13 @@ import {
 } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
+import { encodeRecord, MAX_FRAME_BYTES, MAX_SEQ } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
+import { userAdmissionKeyOf } from '../src/plans/plan-store.js';
+import type { UserAdmission } from '../src/plans/admission.js';
 import { openJournalLocks, probeExclusiveInChild } from '../src/journal/locks.js';
 import { inspectJournal } from '../src/journal/recover.js';
-import { CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceForSwitch } from '../src/journal/switch.js';
+import { carriedFrameBytes, carriedTooLargeMessage, CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceForSwitch } from '../src/journal/switch.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -52,7 +55,7 @@ import type { HashSetting } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
 import { ALICE, BOB, journalEvidence, journalHome, json, key, lockTable, memoryLocks, OPS, person, ring, RULEBOOK as RULEBOOK_GATE, startGate, T0 } from './support/journal-gate.js';
 import { textOf } from './support/counting-upstream.js';
-import type { GateKeys, JournalHome } from './support/journal-gate.js';
+import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
 import { smallJournal, withNewerBatch } from './support/journal-builder.js';
 
 const homes: JournalHome[] = [];
@@ -1203,5 +1206,167 @@ describe('security: rule AR after a switch', () => {
     expect(callerKeysFor(ring(C2, [C1]), ALICE, stored)).toEqual(stored);
     expect(callerKeysFor(ring(C1), ALICE, stored)).toEqual(stored);
     expect(callerKeysFor(ring(C2), ALICE, stored)).toBeUndefined();
+  });
+});
+
+// ─── 21A-18: admission records across a content-key switch ───────────────────
+
+describe('21A-18: plan admission counts the counters a content-key switch carried, and the merged balance is what is spent', () => {
+  /** Burst `burst`, one token a minute and a frozen clock: no refill. */
+  const limited = (burst: number, extra: { openPlans?: number; pendingHolds?: number } = {}): Rulebook =>
+    ({ ...RULEBOOK_GATE, admission: { openPlans: 10, pendingHolds: 10, perMinute: 1, burst, deploymentWide: 1_000, ...extra } }) as Rulebook;
+  const declare = (g: JournalGate, principal = ALICE) => g.call(principal, 'declare_intent', { goal: 'run it', tools: ['issue_refund'] });
+  const approved = (r: Awaited<ReturnType<typeof declare>>): boolean => !r.isError && json(r).status === 'approved';
+  const userKeyUnder = (keys: GateKeys, content: 'c1' | 'c2') => userAdmissionKeyOf(content === 'c1' ? ring(C1) : keys.content, ALICE.userKey);
+
+  it('burst 2, one token left under the old key: one plan is admitted after the switch, not two, and the active record holds the merged balance', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before(), rulebook: limited(2) });
+    expect(approved(await declare(g))).toBe(true);
+    expect(((await g.store.get<UserAdmission>(userKeyUnder(g.keys, 'c1')))!.value).rate.tokens).toBe(1);
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched(), rulebook: limited(2) });
+    expect(approved(await declare(g))).toBe(true);
+    // The merged bucket after the token, in the active record; the old record is read only.
+    const own = (await g.store.get<UserAdmission>(userKeyUnder(g.keys, 'c2')))!.value;
+    expect(own.rate.tokens).toBe(0);
+    expect(own.open).toHaveLength(1);
+    expect(((await g.store.get<UserAdmission>(userKeyUnder(g.keys, 'c1')))!.value).rate.tokens).toBe(1);
+    expect((await declare(g)).isError).toBe(true);
+    await g.close();
+  });
+
+  it('burst 3: a plan and a call hold after the switch share the one merged balance, so a second hold is refused', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before(), rulebook: limited(3) });
+    expect(approved(await declare(g))).toBe(true);
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched(), rulebook: limited(3) });
+    const handle = await g.planHandle();
+    await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: handle });
+    expect(((await g.store.get<UserAdmission>(userKeyUnder(g.keys, 'c2')))!.value).rate.tokens).toBe(0);
+    const refused = await g.call(ALICE, 'issue_refund', { invoice_id: 'inv-2', amount: 15_000, plan_handle: handle });
+    expect([refused.isError, textOf(refused).startsWith('Refused.')]).toEqual([true, true]);
+    await g.close();
+  });
+
+  it('burst 2: a refusal that takes a token takes it from the merged balance, so the next declaration is refused for rate', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before(), rulebook: limited(2) });
+    expect(approved(await declare(g))).toBe(true);
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched(), rulebook: limited(2) });
+    // An invalid request is refused and takes a token (the one left, merged).
+    expect((await g.call(ALICE, 'declare_intent', {})).isError).toBe(true);
+    expect(((await g.store.get<UserAdmission>(userKeyUnder(g.keys, 'c2')))!.value).rate.tokens).toBe(0);
+    expect((await declare(g)).isError).toBe(true);
+    await g.close();
+  });
+
+  it('a carried record with expired plans and holds and one recent above-cap instant: the declaration is judged without them; a live carried plan still counts', async () => {
+    const stale: UserAdmission = {
+      open: [{ key: 'plan/old', expiresAt: T0 - 1_000, auto: false }],
+      holds: [T0 - 1_000],
+      rate: { tokens: -1, at: 0 },
+      aboveCap: [T0 - 500],
+      unused: [],
+    };
+    const run = async (record: UserAdmission): Promise<boolean> => {
+      const h = await home();
+      let g = await startGate(h, { keys: before(), rulebook: limited(10, { openPlans: 1, pendingHolds: 1 }) });
+      expect(await g.store.commit({ put: { [userKeyUnder(g.keys, 'c1')]: record } })).toEqual({ ok: true });
+      await g.close();
+      g = await startGate(h, { keys: contentSwitched(), rulebook: limited(10, { openPlans: 1, pendingHolds: 1 }) });
+      expect(Object.keys((await g.store.get<{ items: object }>(CARRIED_KEY))!.value.items)).toContain(userKeyUnder(g.keys, 'c1'));
+      const ok = approved(await declare(g));
+      await g.close();
+      return ok;
+    };
+    expect(await run(stale)).toBe(true);
+    // The same record with the plan still open (and the instant recent): it counts against `openPlans`.
+    expect(await run({ ...stale, open: [{ key: 'plan/old', expiresAt: T0 + 3_600_000, auto: false }] })).toBe(false);
+  });
+});
+
+describe('21A-18: a switch whose carried list does not fit one journal record is refused at startup', () => {
+  const S = S384;
+  const usageTag = (i: number) => `hmac-sha384:c1:${i.toString(16).padStart(96, '0')}`;
+  const window = { v: 1, buckets: [[T0, 1, 0]], windowSeconds: 86_400 };
+
+  it('the measured maxima: 95 usage, 94 rolling, 90 admission/user and 88 admission/watch/user entries fit one frame (key IDs c1 and p1); one more does not', () => {
+    expect(MAX_FRAME_BYTES).toBe(17_408);
+    const maximum: Record<string, number> = {};
+    for (const prefix of ['usage/', 'rolling/', 'admission/user/', 'admission/watch/user/']) {
+      const items: Record<string, HashSetting> = {};
+      let n = 0;
+      for (;; n += 1) {
+        items[`${prefix}${usageTag(n)}`] = S;
+        if (carriedFrameBytes(items, 'sha384') > MAX_FRAME_BYTES) break;
+      }
+      maximum[prefix] = n;
+    }
+    expect(maximum).toEqual({ 'usage/': 95, 'rolling/': 94, 'admission/user/': 90, 'admission/watch/user/': 88 });
+  });
+
+  /** A journal under c1 with `windows` live usage windows and one dead letter whose key length sets the carried frame to `target` bytes. */
+  async function journalWith(target: number): Promise<{ h: JournalHome; items: number }> {
+    const h = await home();
+    const s = storeOf(h, S384);
+    await s.open();
+    const put: Record<string, unknown> = {};
+    const items: Record<string, HashSetting> = {};
+    for (let i = 0; i < 90; i += 1) {
+      put[`usage/${usageTag(i)}`] = window;
+      items[`usage/${usageTag(i)}`] = S;
+    }
+    // The dead letter's key name is padded until the list measures `target` bytes (one byte per character).
+    let name = 'hold/d';
+    while (carriedFrameBytes({ ...items, [name]: S }, 'sha384') < target) name += 'x';
+    expect(carriedFrameBytes({ ...items, [name]: S }, 'sha384')).toBe(target);
+    put[name] = { kind: 'call', status: 'uncertain', contentHash: `hmac-sha384:c1:${'1'.repeat(96)}` };
+    expect(await s.commit({ put })).toEqual({ ok: true });
+    await s.close();
+    return { h, items: Object.keys(items).length + 1 };
+  }
+
+  it('a list of 17,409 bytes is refused with the text before any closing batch, the file as it was; one of 17,408 switches and the record is as measured', async () => {
+    const over = await journalWith(MAX_FRAME_BYTES + 1);
+    const sw = storeOf(over.h, { ...S384, contentKeyId: 'c2' });
+    await sw.open({ switching: true });
+    const bytes = readFileSync(join(over.h.dir, JOURNAL_FILE));
+    await expect(runStartupSwitch(sw, { now: () => T0 })).rejects.toThrow(carriedTooLargeMessage(over.items, MAX_FRAME_BYTES + 1));
+    expect(readFileSync(join(over.h.dir, JOURNAL_FILE))).toEqual(bytes);
+    expect(carriedTooLargeMessage(91, 17_409)).toBe(
+      'MCPack: the content-key switch would carry 91 items made under the current key, more than one journal record holds (17,409 bytes; the limit is 17,408). ' +
+        'The switch changed nothing. Keep the current content key; a later release lifts this limit. See docs/journal.md ("Switching keys or the hash method").',
+    );
+    await sw.close();
+
+    const fits = await journalWith(MAX_FRAME_BYTES);
+    const ok = storeOf(fits.h, { ...S384, contentKeyId: 'c2' });
+    await ok.open({ switching: true });
+    expect(await runStartupSwitch(ok, { now: () => T0 })).toMatchObject({ carried: fits.items });
+    await ok.writeWriterRecord();
+    await ok.close();
+    // The record the writer made is the size measured at the largest sequence number, less the digits its real seq lacks.
+    const carried = (await records(fits.h)).find((r) => r.kind === 'state' && r.key === CARRIED_KEY)!;
+    const seq = (carried as { seq: number }).seq;
+    expect(encodeRecord(carried).length + (String(MAX_SEQ).length - String(seq).length)).toBe(MAX_FRAME_BYTES);
+  });
+
+  it('a running call counts as a dead letter in the measure, as the closing batches make it one', async () => {
+    const h = await home();
+    const s = storeOf(h, S384);
+    await s.open();
+    const put: Record<string, unknown> = {};
+    for (let i = 0; i < 95; i += 1) put[`usage/${usageTag(i)}`] = window;
+    put[`hold/${'r'.repeat(60)}`] = { kind: 'call', status: 'executing', contentHash: usageTag(999), executions: [] };
+    expect(await s.commit({ put })).toEqual({ ok: true });
+    await s.close();
+    const sw = storeOf(h, { ...S384, contentKeyId: 'c2' });
+    await sw.open({ switching: true });
+    // 95 usage entries alone fit; with the running call's hold as the 96th item the list does not.
+    await expect(runStartupSwitch(sw, { now: () => T0 })).rejects.toThrow(/would carry 96 items/);
+    await sw.close();
   });
 });
