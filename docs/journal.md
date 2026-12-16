@@ -499,8 +499,11 @@ Every line printed is escaped for the terminal: control, BiDi and invisible char
 ```
 $ mcpack journal verify /var/lib/mcpack/payments
 journal: 18,224 records in 2,113 batches, seq 1–18224, evidence 1–6031; setting sha384 c3/p1 since seq 1
+writer: writer 3, generation 7, mode watch, failed ancestor_user launcher declaration
 damage: none
 ```
+
+One `writer:` line follows the summary for each writer record in the file: the copy's number, the configuration generation (`none` without a manifest), the mode (`enforce` or `watch`) and the separate-OS-user check as that copy ran it: `failed` and the IDs of the checks that failed (`failed none` when it ran and none did), or `check not run` when the deployment had nothing for it to check. A record written before Phase 21 reads `report not recorded`.
 
 After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, then sha384 c3/p1 since seq 9001`. An incomplete last batch adds a `tail:` line and still exits 0: while copies run it is a write in progress, and after a crash it is a torn tail the next start repairs. If compaction replaces the journal during the read, the read starts again (at most three times). With damage, the summary is followed by the damage, the discard list batch by batch with its IDs, the digest and both commands, and the exit code is 3.
 
@@ -516,7 +519,10 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
     { "fromSeq": 1, "alg": "sha384", "contentKeyId": "c3", "principalKeyId": "p1", "reason": "first" }
   ],
   "tail": null,
-  "damage": null
+  "damage": null,
+  "writers": [
+    { "seq": 2, "writer": 3, "generation": 7, "mode": "watch", "enforcement": { "checked": true, "failed": ["ancestor_user", "launcher", "declaration"] } }
+  ]
 }
 ```
 
@@ -527,6 +533,7 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
 | `settings` | The hash-setting history: the file's first setting, then each switch from the seq it applies (`reason` is `first`, `restatement` or `switch`) |
 | `tail` | `{ offset, bytes, afterSeq }` of an incomplete last batch, or `null` |
 | `damage` | `null`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
+| `writers` | Every writer record in the valid batches read, in order: `seq`, `writer`, `generation` (or `null`), `mode` and `enforcement` (`{ checked, failed }`, or `null` for a record written before Phase 21) |
 
 ### `manifest hash` and `manifest check`
 

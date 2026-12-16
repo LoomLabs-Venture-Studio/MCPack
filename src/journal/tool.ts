@@ -798,8 +798,24 @@ export interface JournalVerifyJson {
    * else to act on: no `discard` and no `discardDigest`.
    */
   readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | JournalDamage | null;
+  /** Every writer record in the valid batches read, in order (21A-10; §1.8). */
+  readonly writers: readonly JournalVerifyWriter[];
   /** Only with `--checkpoints` (19-13): the comparison with the checkpoints file. */
   readonly checkpoints?: JournalVerifyCheckpointsJson;
+}
+
+/**
+ * One writer record in the file, for `journal verify`'s `writers` (21A-10; contracts draft §1.6, §1.8): an additive key.
+ * `enforcement` is `null` for a record written before Phase 21 (`report not recorded`).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface JournalVerifyWriter {
+  readonly seq: number;
+  readonly writer: number;
+  readonly generation: number | null;
+  readonly mode: 'enforce' | 'watch';
+  readonly enforcement: { readonly checked: boolean; readonly failed: readonly string[] } | null;
 }
 
 /**
@@ -846,7 +862,7 @@ export const JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS: readonly string[] = Object.fr
  *
  * @since v2.0 (Phase 19)
  */
-export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage']);
+export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage', 'writers']);
 
 /** How often verify reads again when the journal was replaced (compaction) during a read. */
 const VERIFY_ATTEMPTS = 3;
@@ -855,25 +871,39 @@ const VERIFY_ATTEMPTS = 3;
 interface Verified {
   readonly report: JournalReport;
   readonly start: { readonly seq: number; readonly evidenceSeq: number } | null;
+  /** The writer records read, in order (21A-10). */
+  readonly writers: readonly JournalVerifyWriter[];
 }
 
 /** One read of the journal, or `null` when the file at `path` was replaced during it. `matcher` sees every record read. */
 async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatcher): Promise<Verified | null> {
   const before = await ops.stat(path);
   let start: Verified['start'] = null;
+  const writers: JournalVerifyWriter[] = [];
   const report = await inspectJournal(path, ops, {
     onBatch: ({ header, records }) => {
       // The file's first record is a checkpoint, an evidence record (§2.4).
       const head = records[0];
       start ??= { seq: header.firstSeq, evidenceSeq: head?.kind === 'evidence' ? head.record.evidenceSeq : 0 };
-      if (matcher !== undefined) for (const record of records) matcher.observe(record);
+      for (const record of records) {
+        matcher?.observe(record);
+        if (record.kind === 'writer') {
+          writers.push({
+            seq: record.seq,
+            writer: record.writer,
+            generation: record.generation,
+            mode: record.mode,
+            enforcement: record.enforcement === undefined ? null : { checked: record.enforcement.checked, failed: [...record.enforcement.failed] },
+          });
+        }
+      }
     },
   });
   const after = await ops.stat(path);
-  return before.dev === after.dev && before.ino === after.ino ? { report, start } : null;
+  return before.dev === after.dev && before.ino === after.ino ? { report, start, writers } : null;
 }
 
-function verifyJson({ report, start }: Verified): JournalVerifyJson {
+function verifyJson({ report, start, writers }: Verified): JournalVerifyJson {
   return {
     records: report.records,
     batches: report.batches,
@@ -887,6 +917,7 @@ function verifyJson({ report, start }: Verified): JournalVerifyJson {
         : report.damage.kind === 'newer_format'
           ? report.damage
           : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard! },
+    writers,
   };
 }
 
@@ -911,6 +942,20 @@ function summaryLine({ report, start }: Verified): string {
     `journal: ${plural(report.records, 'record', 'records')} in ${plural(report.batches, 'batch', 'batches')}, ` +
     `seq ${seqRange(start.seq, report.headSeq)}, evidence ${seqRange(start.evidenceSeq, report.evidenceSeq)}; ${settings}`
   );
+}
+
+/**
+ * "writer 3, generation 7, mode watch, failed ancestor_user launcher declaration" (§1.8); `failed none` when the check
+ * ran and nothing failed, `check not run` when it didn't, `report not recorded` for a record from before Phase 21.
+ */
+function writerLine(w: JournalVerifyWriter): string {
+  const report =
+    w.enforcement === null
+      ? 'report not recorded'
+      : !w.enforcement.checked
+        ? 'check not run'
+        : `failed ${w.enforcement.failed.length === 0 ? 'none' : w.enforcement.failed.join(' ')}`;
+  return `writer: writer ${w.writer}, generation ${w.generation ?? 'none'}, mode ${w.mode}, ${report}`;
 }
 
 /** Distinct IDs across batches. */
@@ -988,7 +1033,7 @@ function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
  */
 function verifyText(root: string, verified: Verified): string[] {
   const { report } = verified;
-  const lines = [summaryLine(verified)];
+  const lines = [summaryLine(verified), ...verified.writers.map(writerLine)];
   // A newer format goes to stderr in journalVerify, in place of the damage and option lines.
   if (isNewerFormat(report)) return lines;
   if (report.damage === null) {
