@@ -143,3 +143,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
   - Node rejects the `--name value` spelling of `--max-old-space-size`, `--max-semi-space-size` and `--stack-size`; write `--name=value`.
   - The two refusal reasons 21A-13a added for a secret file beyond the draft's list: `isn't UTF-8` and `can't be read (<code>)`.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-15's review): rewrite `CHANGELOG.md`'s Phase 21 section once, so it describes what shipped (21A-09a's line still says every check is a stub; later plans added lines rather than rewriting). In `docs/enforce-mode.md`, say that `mcpack enforce check` judges declarations only from `config.enforce` (the command has no flag to declare one, so on WSL `wsl` fails there unless the configuration it reads declares `windowsSideTrusted`), and that run unprivileged it reads `sudo` as `unreadable` (listed, not a failure); run as root it reads `sudoers`.
+</cto_notes>
