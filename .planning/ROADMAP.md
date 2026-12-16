@@ -334,6 +334,7 @@ Independent-review fixes (D-20-21), three rounds:
 **Depends on**: Phase 21A
 **Requirements**: REQ-v2-response-hook, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze
 **Board decisions**: answers Q8 to Q11 and Q13 (`21-CONTEXT.md`) apply here; its own contracts draft and review rounds. If its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the fallback (board's call then).
+**Agent identity review** (board, 2026-12-16): before ADR-004 is frozen, 21B's contracts draft answers whether `Principal` and the evidence records need an agent field, apart from the person (`userKey`) and quota (`quotaKey`) keys, for agents with their own identity (Anthropic's Workload Authorization Grant and agent identity tokens). Changes of shape land before the freeze; additions can wait for 2.x. Input: `.planning/AGENT-IDENTITY-SPIKE.md`.
 **Success Criteria** (what must be TRUE):
   1. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
   2. The cross-agent data-flow tests pass: grouped agents are caught, the ungrouped gap is shown and documented.
@@ -353,6 +354,7 @@ Independent-review fixes (D-20-21), three rounds:
   - `SECURITY.md` with private vulnerability reporting through GitHub security advisories: a vulnerability in a released version is fixed before it is described in public, never first in an open issue, plan or state file.
   - A publishing rule for the public repository, written into the docs and the contributor guidance: design reviews of unbuilt work may be public; a known, unfixed hole in a released version stays out of `.planning/` and other public files until patched; deployment material (real rulebooks, manifests, keys, custom risk engines and detectors) never enters the repository.
   - `package.json` gains its `license` field (`MIT`), so npm and GitHub show the license.
+**Agent identity in the docs** (board, 2026-12-16): how to serve agents with their own identity (a Workload Authorization Grant exchanged at the operator's authorization server, or a self-hosted agent identity token) with 2.0's configuration: the person claim or a person resolver, and what each choice means for quotas and self-approval. Input: `.planning/AGENT-IDENTITY-SPIKE.md`.
 **Plans**: TBD
 
 ### Board inputs on the critical path
