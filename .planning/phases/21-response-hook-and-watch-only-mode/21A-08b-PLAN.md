@@ -131,3 +131,8 @@ Draft §2.7 from "At every commit" to the end, §1.7 part 3's last sentences, §
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-08b-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-08a's review): 08a extended `D9_RULES` with `evidence_unavailable:<cause>`, so a run on approval whose reservation meets D9 now records the cause's rule (`evidence.buffer_full`, `journal.disk_low`, `journal.failed`) instead of `quota.operation_in_flight`. `superseded` stays out of `D9_RULES`, so the run path is untouched by the fence. This plan owns the approver column: confirm that every such case still answers the approver `journal_unavailable` (HTTP 503, its fixed body), as §2.7's table says, and assert it.
+- 21A-04's tests assert the queue's old "could not be recorded" exception for a fenced decision; replace them with `journal_unavailable` here.
+</cto_notes>

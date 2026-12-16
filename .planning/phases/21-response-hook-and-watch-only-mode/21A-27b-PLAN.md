@@ -102,3 +102,7 @@ ADR-004 v1's page is complete for 21A and tested against the code.
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-27b-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-08a's review): the `gap` record lost `gapCount` with the `'unrecorded'` cause (the draft's "Deleted" list cites both lines, `src/contracts.ts:447` and `:452`). Record it in `ADR-004-v1-HISTORY.md` with the cause.
+</cto_notes>

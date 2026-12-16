@@ -120,4 +120,5 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-03's review): the default sink's `directory` and `destination` come from `journal.dir` resolved with `path.resolve`, not `realpath`. The operator docs say to give every copy of a deployment the same spelling of `journal.dir`: a symlinked or `..`-spelled path is a different fingerprint, so the second copy is refused.
 - CTO, 2026-12-16 (from 21A-21a's review): the rulebook's `meta` list refuses `progressToken`, `traceparent`, `tracestate` and `baggage` in any letter case. Say so where the allow-list is documented.
+- CTO, 2026-12-16 (from 21A-08a's review): `docs/evidence.md` (about lines 296 and 300) still describes watch mode's `unrecorded` gap; D9's watch branch is deleted, so rewrite those lines.
 </cto_notes>
