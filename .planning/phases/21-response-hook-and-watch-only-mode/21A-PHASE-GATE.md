@@ -27,7 +27,7 @@ The signed draft (`21A-CONTRACTS-DRAFT.md`) is never edited. This section says w
 | 25. Approvals from another machine through a TLS proxy | 21A-25 (CI job), 21A-27c (docs) | (21A-29) |
 | N1. `toolError` in 21A | 21A-05 | (21A-29) |
 | N4. The `cut` field | 21A-07a | (21A-29) |
-| N5. `toolsCannotActAsGateUser` | 21A-11 (the `declaration` check; no plan names the statement: 21A-29 confirms) | (21A-29) |
+| N5. `toolsCannotActAsGateUser` | 21A-11 (the `declaration` check covers `DECLARATION_NAMES`, `toolsCannotActAsGateUser` among them) | (21A-29) |
 | N6. A rule's alternates under an engine's role | 21A-16a | (21A-29) |
 | N8. Hold admission's stateless checks in watch | 21A-17a | (21A-29) |
 | N9. Quick latency cells; one judged run | each plan's quick gate; 21A-29 (judged gated and durable runs, unconditional by CTO decision) | (21A-29) |

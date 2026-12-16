@@ -9,11 +9,13 @@
 - **`21A-PHASE-GATE.md`** is a stub with the "Closed in build" table (every §8 item, N11 as option (a)). Owners come from the outline; commit hashes are left for 21A-29. N5 (`toolsCannotActAsGateUser`) is named in no plan; I assigned it to 21A-11's `declaration` check, for 21A-29 to confirm.
 - ADR-003 is not edited.
 
-## Contradictions found and not fixed (S1 against ADR-001 text outside the named lines)
-- §4.8, "On a single-user laptop ... MCPack watches but doesn't enforce" (about line 370): true of watch by choice, but reads as a fallback.
-- T-J4 (iv) (about line 428): "no separate user: watch mode" holds only without `config.enforce`; with it, startup is refused.
-- §8 decision 11 (about line 476) and the superseded RT-01 note (about lines 534 and 536): "Without (a), the gate runs in watch mode".
-The Revision section points readers to these.
+## CTO, 2026-12-16: decision (a) extended to three more S1 sentences
+Conformance to S1, not a new decision. Each carries an inline "revised Phase 21A (S1)" note; the decisions' history is not rewritten. Named in C.4's S1 row.
+- §4.8's "watches but doesn't enforce" bullet: without `config.enforce` it watches; with it and a failed check, startup is refused.
+- T-J4 (iv): watch holds only without `config.enforce`; given and failing, startup is refused.
+- §8 decision 11 and the RT-01 note (Revision 2026-12-05 list): from Phase 21 the outcome without (a) is watch only if `config.enforce` isn't given; refused if it is.
+
+N5 stays with 21A-11 (`declaration` covers `DECLARATION_NAMES`, `toolsCannotActAsGateUser` among them).
 
 ## Checks
 `npm run check:invisible`: 780 files clean. Private-terms grep: 0 on every changed file.

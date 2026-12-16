@@ -148,4 +148,4 @@ For 20-15b's Appendix A, which gives each its disposition. **Went to ADR-004 v1 
 | A-7 (a) | ADR-001 §4.2 | The in-memory store is for tests only; watch mode needs the journal (the one in-place edit, line 100) | Draft §0.4 A-7, §2.9 |
 | A-7 (b) | ADR-001 §4.8 (a) | A `sudo` run-as list of `ALL` or root, or a `doas` rule `as root`, is an administrator's right the declaration covers (FU-15) | Draft §0.4 A-7, §1.4 |
 | A-7 (c) | ADR-001 §4.7 item 10 | The writer record carries the check's report (`enforcement: { checked, failed }`) | Draft §0.4 A-7, §1.6 (Q14) |
-| S1 | ADR-001 §4.8, T-J4 (i) | Watch mode is a choice, never a fallback: `config.enforce` given and a failed check refuses startup | Draft §0.3 (S1); CTO decision (a), `21A-PLAN-CHECK.md` |
+| S1 | ADR-001 §4.8, T-J4 (i) and (iv), §8 decision 11, the RT-01 note (Revision 2026-12-05) | Watch mode is a choice, never a fallback: `config.enforce` given and a failed check refuses startup. The "watches but doesn't enforce" bullet, T-J4 (iv), decision 11 and the RT-01 note got inline notes (CTO decision (a), extended) | Draft §0.3 (S1); CTO decision (a), `21A-PLAN-CHECK.md` |
