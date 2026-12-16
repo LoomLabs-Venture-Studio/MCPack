@@ -4,7 +4,11 @@
  *
  * Two processes open one journal. Copy A holds the sweep duty; it is
  * `SIGSTOP`'d, copy B takes the duty over, and A is resumed before it
- * notices: both believe they hold it. An executing hold's run is past its
+ * notices: both believe they hold it. A is stopped right after its own
+ * write, so only while a lock helper holds the journal's write lock
+ * (`stopOutsideWriteLock`, 21A-fix10): stopped before its lock worker has
+ * carried out the flush's release, A would keep the lock, and B's takeover
+ * would wait on it. An executing hold's run is past its
  * deadline (its copy died), and both sweep:
  * - the new holder first, then the old one, whose view still has the
  *   execution running (T3a's order);
@@ -29,7 +33,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { inspectJournal } from '../../src/journal/recover.js';
-import { DIST, startLockHelper } from '../support/copy-runner.js';
+import { DIST, startLockHelper, stopOutsideWriteLock } from '../support/copy-runner.js';
 import type { CopyProcess } from '../support/copy-runner.js';
 
 const SWEEPER = String.raw`
@@ -125,7 +129,7 @@ interface Report {
 }
 
 /** A journal directory, its keys, and a way to start a sweeper on it. */
-function deployment(): { readonly journalDir: string; start(retryMs: number): Promise<CopyProcess> } {
+function deployment(): { readonly root: string; readonly journalDir: string; start(retryMs: number): Promise<CopyProcess> } {
   const root = mkdtempSync(join(tmpdir(), 'mcpack-mc-sw-'));
   roots.push(root);
   const script = join(root, 'sweeper.mjs');
@@ -134,6 +138,7 @@ function deployment(): { readonly journalDir: string; start(retryMs: number): Pr
   const keys = Object.fromEntries(['c1', 'p1', 'r1'].map((id) => [id, randomBytes(32).toString('base64url')]));
   let n = 0;
   return {
+    root,
     journalDir,
     async start(retryMs) {
       n += 1;
@@ -154,8 +159,9 @@ async function overlap(): Promise<{ readonly journalDir: string; readonly a: Cop
   const b = await d.start(150);
   expect((await b.request<Duty>('duty')).held).toBe(false);
   await a.request('seed', { name: 'died' });
-  // A pauses; B takes the duty over (no lock: A still holds it), and A resumes holding it too.
-  a.signal('SIGSTOP');
+  // A pauses; B takes the duty over (no lock: A still holds it), and A resumes holding it too. Not while A's lock
+  // worker still holds the write lock its seed's flush asked it to release (21A-fix10).
+  await stopOutsideWriteLock(a, d);
   await vi.waitFor(async () => expect(await b.request<Duty>('duty')).toMatchObject({ held: true, epoch: 2, lockHeld: false }), { timeout: 15_000, interval: 100 });
   a.signal('SIGCONT');
   expect(await a.request<Duty>('duty')).toMatchObject({ held: true, epoch: 1 });
