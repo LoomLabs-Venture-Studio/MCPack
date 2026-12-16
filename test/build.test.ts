@@ -967,6 +967,148 @@ describe('createMCPackServer() on SDK 2.x', () => {
   });
 });
 
+// ─── MT-10 (21A-22): ctx.meta and ctx.reportProgress in build mode (draft 3.8) ──
+
+describe('MT-10: a build handler\'s ctx.meta and ctx.reportProgress', () => {
+  const TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+
+  /** One tool whose handler runs `body` with its context, served over stdio to an SDK 2.x client. */
+  async function connectTool(body: (ctx: MCPackHandlerContext) => void | Promise<void>): Promise<{
+    client: Client;
+    contexts: MCPackHandlerContext[];
+    close: () => Promise<void>;
+  }> {
+    const contexts: MCPackHandlerContext[] = [];
+    const tools: MCPackToolDefinition[] = [
+      {
+        name: 'ctx_tool',
+        description: 'Tool to capture context',
+        inputSchema: { type: 'object', properties: {} },
+        handler: async (_args, ctx: MCPackHandlerContext) => {
+          contexts.push(ctx);
+          await body(ctx);
+          return 'ok';
+        },
+      },
+    ];
+    const result = await createMCPackServer(makeConfig({ tools, roles: { admin: '*' }, defaultRole: 'admin' }));
+    const pair = createStdioPair();
+    const served = await result.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'build-test', version: '1.0.0' });
+    await client.connect(pair.client);
+    return {
+      client,
+      contexts,
+      close: async () => {
+        await client.close();
+        await served.close();
+        await result.handle.destroy();
+      },
+    };
+  }
+
+  it('ctx.meta is a deep, frozen copy of the keys passed on, direct and through call_tool; absent when there are none', async () => {
+    const t = await connectTool(() => undefined);
+    try {
+      const sent = { 'example.com/run': { nested: { list: [1, { deep: 'x' }] } }, traceparent: TRACEPARENT, 'mcpack/idempotency-key': 'forged' };
+      await t.client.callTool({ name: 'ctx_tool', arguments: {}, _meta: sent });
+      await t.client.callTool({ name: 'call_tool', arguments: { name: 'ctx_tool', arguments: {} }, _meta: sent });
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} });
+      await t.client.callTool({ name: 'ctx_tool', arguments: {}, _meta: { 'mcpack/idempotency-key': 'forged', baggage: 'x=1' } });
+      expect(t.contexts).toHaveLength(4);
+      // Watch passes every key the gate doesn't always strip; MCPack's family never.
+      const passed = { 'example.com/run': { nested: { list: [1, { deep: 'x' }] } }, traceparent: TRACEPARENT };
+      for (const ctx of t.contexts.slice(0, 2)) {
+        expect({ ...ctx.meta }).toEqual(passed);
+        const meta = ctx.meta as Record<string, { nested: { list: Array<number | { deep: string }> } }>;
+        // Frozen all the way down: a write throws (a module is strict), and so does a delete or a push.
+        expect(Object.isFrozen(meta)).toBe(true);
+        expect(() => void ((meta as Record<string, unknown>)['traceparent'] = 'x')).toThrow(TypeError);
+        expect(() => void ((meta as Record<string, unknown>)['added'] = 1)).toThrow(TypeError);
+        expect(() => delete (meta as Record<string, unknown>)['traceparent']).toThrow(TypeError);
+        const inner = meta['example.com/run']!;
+        expect(Object.isFrozen(inner)).toBe(true);
+        expect(Object.isFrozen(inner.nested)).toBe(true);
+        expect(Object.isFrozen(inner.nested.list)).toBe(true);
+        expect(Object.isFrozen(inner.nested.list[1])).toBe(true);
+        expect(() => inner.nested.list.push(2)).toThrow(TypeError);
+        expect(() => void ((inner.nested.list[1] as { deep: string }).deep = 'y')).toThrow(TypeError);
+      }
+      // The two calls got two copies: nothing is shared between them.
+      expect(t.contexts[0]!.meta).not.toBe(t.contexts[1]!.meta);
+      // No key passed on (none sent; only MCPack's family and nothing else): no `meta`.
+      expect(Object.keys(t.contexts[2]!)).not.toContain('meta');
+      expect({ ...t.contexts[3]!.meta }).toEqual({ baggage: 'x=1' });
+      expect(Object.keys(t.contexts[2]!).sort()).toEqual(['principal', 'role', 'signal', 'toolName']);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('ctx.reportProgress is present only when the caller asked, and tells the caller the numbers', async () => {
+    const t = await connectTool((ctx) => {
+      ctx.reportProgress?.(1, 4);
+      ctx.reportProgress?.(2);
+    });
+    try {
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} });
+      const seen: unknown[] = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p) });
+      expect(t.contexts[0]!.reportProgress).toBeUndefined();
+      expect(t.contexts[1]!.reportProgress).toBeTypeOf('function');
+      expect(seen).toEqual([{ progress: 1, total: 4 }, { progress: 2 }]);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('a report that is NaN, negative, infinite, lower, equal or has a bad total sends nothing and never throws', async () => {
+    const t = await connectTool((ctx) => {
+      const report = ctx.reportProgress!;
+      for (const bad of [Number.NaN, -1, Infinity, -Infinity, '3' as unknown as number, null as unknown as number]) expect(() => report(bad, 5)).not.toThrow();
+      for (const total of [-1, Infinity, Number.NaN, '5' as unknown as number, null as unknown as number]) expect(() => report(1, total)).not.toThrow();
+      report(2, 10);
+      expect(() => report(1)).not.toThrow();
+      expect(() => report(2)).not.toThrow();
+      report(3);
+    });
+    try {
+      const seen: unknown[] = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p) });
+      expect(seen).toEqual([{ progress: 2, total: 10 }, { progress: 3 }]);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('a call past the relay\'s limits sends only what it allows: 10 in one burst', async () => {
+    const t = await connectTool((ctx) => {
+      for (let i = 1; i <= 25; i += 1) ctx.reportProgress!(i);
+    });
+    try {
+      const seen: Array<{ progress: number }> = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p as { progress: number }) });
+      expect(seen.map((p) => p.progress)).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('after the call settles, a report sends nothing and does not throw', async () => {
+    const t = await connectTool(() => undefined);
+    try {
+      const seen: unknown[] = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p) });
+      const ctx = t.contexts[0]!;
+      expect(() => ctx.reportProgress!(5, 6)).not.toThrow();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(seen).toEqual([]);
+    } finally {
+      await t.close();
+    }
+  });
+});
+
 // ─── 21A-09b: the startup order (draft §1.5; MODE) ──────────────────────────────
 
 describe('21A-09b: build mode refuses an unknown key and runs the check before it reads the tools or loads a key', () => {

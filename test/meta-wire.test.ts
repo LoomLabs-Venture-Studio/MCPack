@@ -234,7 +234,11 @@ describe("MT-2: a caller's key can never be one of MCPack's", () => {
     expect(textOf(await gate.callTool(ALICE, 'plain', {}, signal(), { callerMeta }))).toBe('plain ok');
     expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'plain', arguments: {} }, signal(), { callerMeta }))).toBe('plain ok');
     expect(contexts).toHaveLength(2);
-    for (const ctx of contexts) expect(Object.keys(ctx).sort()).toEqual(['principal', 'role', 'signal', 'toolName']);
+    // Watch hands the handler the keys it doesn't always strip (21A-22: `ctx.meta`); enforce without a rulebook, none.
+    for (const ctx of contexts) {
+      expect(Object.keys(ctx).sort()).toEqual(mode === 'watch' ? ['meta', 'principal', 'role', 'signal', 'toolName'] : ['principal', 'role', 'signal', 'toolName']);
+    }
+    if (mode === 'watch') for (const ctx of contexts) expect({ ...ctx.meta }).toEqual({ 'example.com/x': 'y' });
     expect(deepContains(contexts, 'forged')).toBeUndefined();
   });
 
@@ -309,6 +313,17 @@ describe('the request\'s _meta is judged once, where the tool resolves, by that 
 
 // ─── What the upstream receives ────────────────────────────────────────────────
 
+/**
+ * What the upstream saw on the wire minus its own progress token: the inner client's (a message ID, a number), never the
+ * caller's (21A-22; draft 3.4). A request whose only key was that token had no other `_meta`.
+ */
+function metaWithoutOwnToken(meta: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (meta === undefined) return undefined;
+  const { progressToken, ...rest } = meta;
+  if (progressToken !== undefined) expect(typeof progressToken).toBe('number');
+  return Object.keys(rest).length === 0 ? undefined : rest;
+}
+
 describe('what the upstream receives', () => {
   const CALLER = Object.freeze({
     traceparent: TRACEPARENT,
@@ -325,7 +340,7 @@ describe('what the upstream receives', () => {
     await client.callTool({ name: 'call_tool', arguments: { name: 'plain', arguments: {} }, _meta: { ...CALLER } });
     // An upper-case traceparent is invalid: it is dropped, and the tracestate with it (rule 10).
     await client.callTool({ name: 'plain', arguments: {}, _meta: { ...CALLER, traceparent: TRACEPARENT.toUpperCase() } });
-    expect(f.seen.map((call) => call.meta)).toEqual([
+    expect(f.seen.map((call) => metaWithoutOwnToken(call.meta))).toEqual([
       { traceparent: TRACEPARENT, tracestate: TRACESTATE },
       { traceparent: TRACEPARENT, tracestate: TRACESTATE },
       undefined,
@@ -338,7 +353,7 @@ describe('what the upstream receives', () => {
     await client.callTool({ name: 'plain', arguments: {}, _meta: { ...CALLER } });
     await client.callTool({ name: 'plain', arguments: {}, _meta: { ...CALLER, traceparent: TRACEPARENT.toUpperCase() } });
     const { progressToken: _token, ...rest } = CALLER;
-    expect(f.seen.map((call) => call.meta)).toEqual([rest, { ...rest, traceparent: TRACEPARENT.toUpperCase() }]);
+    expect(f.seen.map((call) => metaWithoutOwnToken(call.meta))).toEqual([rest, { ...rest, traceparent: TRACEPARENT.toUpperCase() }]);
   });
 
   it('enforce with a rulebook: baggage and an unlisted extension dropped, the listed key forwarded only when its value passes', async () => {

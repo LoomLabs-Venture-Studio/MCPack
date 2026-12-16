@@ -159,6 +159,12 @@ interface Upstream {
   exit(): Promise<void>;
 }
 
+/** Every context a build handler was given, in order (21A-22: `meta` and `reportProgress`); cleared after each test. */
+const seenContexts: GateHandlerContext[] = [];
+afterEach(() => {
+  seenContexts.length = 0;
+});
+
 /** Build mode: handlers that ignore the gate's signal; `late` answers when the test releases it. */
 function buildUpstream(tool: string, behaviour: Behaviour): Upstream {
   const counts = new Map<string, number>();
@@ -171,6 +177,9 @@ function buildUpstream(tool: string, behaviour: Behaviour): Upstream {
     handler: (_args: Record<string, unknown>, ctx: GateHandlerContext) => {
       counts.set(name, (counts.get(name) ?? 0) + 1);
       signals.push(ctx.signal);
+      seenContexts.push(ctx);
+      // The progress a live call asked for: one report now (21A-22); `ctx.reportProgress` is absent on a run.
+      ctx.reportProgress?.(1, 2);
       if (name !== tool) return `done ${name}`;
       if (behaviour === 'never') return new Promise<never>(() => undefined);
       if (behaviour === 'late') return new Promise<string>((resolve) => waiting.push(() => resolve(`late ${name}`)));
@@ -852,5 +861,80 @@ describe('20-FIX-2 and 20-FIX-3: the client backend marks only its own failures 
     const failed = await backend.call('echo', {}, ctx);
     expect(failed).toEqual({ content: [{ type: 'text', text: 'Tool "echo" failed: Unknown error' }], isError: true });
     expect(isNoAnswer(failed)).toBe(true);
+  }, TEST_TIMEOUT);
+});
+
+// ─── MT-10 (21A-22): `ctx.reportProgress` is inert once the call has settled or aborted; a run has neither member ──
+
+describe('21A-22: ctx.reportProgress and ctx.meta against the handler timeout, the caller\'s abort and a run on approval', () => {
+  const REGION = 'example.com/run';
+  const META_RULE = [{ key: REGION, type: 'string' as const, chars: 'a-z0-9-', maxBytes: 16 }];
+
+  /** What a caller's `notify` was asked to send. */
+  function channel(): { progress: { notify: (n: unknown) => Promise<void>; active: Set<string> }; sent: unknown[] } {
+    const sent: unknown[] = [];
+    return { sent, progress: { active: new Set(), notify: async (notification) => void sent.push(notification) } };
+  }
+
+  it('after the handler timeout has settled the call, the handler\'s late report sends nothing and does not throw', async () => {
+    const upstream = buildUpstream('echo', 'never');
+    const f = fixture(upstream, { echo: { meta: META_RULE } });
+    const { progress, sent } = channel();
+    const answer = await f.gate.callTool(ALICE, 'echo', { text: 'hi' }, new AbortController().signal, {
+      operationId: 'op-p1',
+      callerMeta: { progressToken: 'tok', [REGION]: 'r-1' },
+      progress,
+    });
+    expect(plain(textOf(answer))).toBe(QUOTA_TEXTS.uncertain);
+    await quiet();
+    const ctx = seenContexts.at(-1)!;
+    expect(ctx.reportProgress).toBeTypeOf('function');
+    // The one report made while the call was live went out; the handler keeps its context and reports again.
+    expect(sent).toEqual([{ method: 'notifications/progress', params: { progressToken: 'tok', progress: 1, total: 2 } }]);
+    expect(() => ctx.reportProgress!(2, 2)).not.toThrow();
+    await quiet();
+    expect(sent).toHaveLength(1);
+    // The same context carries the passed key, a deep frozen copy.
+    expect(ctx.meta).toEqual({ [REGION]: 'r-1' });
+    expect(Object.isFrozen(ctx.meta)).toBe(true);
+  }, TEST_TIMEOUT);
+
+  it('after the caller aborted, a report sends nothing', async () => {
+    const upstream = buildUpstream('echo', 'stop');
+    const f = fixture(upstream);
+    const { progress, sent } = channel();
+    const controller = new AbortController();
+    const call = f.gate.callTool(ALICE, 'echo', { text: 'hi' }, controller.signal, { operationId: 'op-p2', callerMeta: { progressToken: 7 }, progress });
+    await quiet();
+    controller.abort();
+    await call.catch(() => undefined);
+    await quiet();
+    const ctx = seenContexts.at(-1)!;
+    expect(() => ctx.reportProgress!(5)).not.toThrow();
+    await quiet();
+    expect(sent).toEqual([{ method: 'notifications/progress', params: { progressToken: 7, progress: 1, total: 2 } }]);
+  }, TEST_TIMEOUT);
+
+  it('a run on approval has neither ctx.meta nor ctx.reportProgress, and relays nothing, though the held call carried both', async () => {
+    const upstream = buildUpstream('echo', 'never');
+    const f = fixture(upstream, { issue_refund: { meta: META_RULE } });
+    const { progress, sent } = channel();
+    const reply = JSON.parse(
+      textOf(
+        await f.gate.callTool(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount: 1 }, new AbortController().signal, {
+          callerMeta: { progressToken: 'tok', [REGION]: 'r-1' },
+          progress,
+        }),
+      ),
+    ) as { status: string; hold_id: string };
+    expect(reply.status).toBe('held');
+    expect(seenContexts).toEqual([]);
+    await f.approve(reply.hold_id);
+    await f.runsSettled();
+    const ctx = seenContexts.at(-1)!;
+    expect(ctx.trigger).toBe('approval');
+    expect(Object.keys(ctx)).not.toContain('meta');
+    expect(Object.keys(ctx)).not.toContain('reportProgress');
+    expect(sent).toEqual([]);
   }, TEST_TIMEOUT);
 });
