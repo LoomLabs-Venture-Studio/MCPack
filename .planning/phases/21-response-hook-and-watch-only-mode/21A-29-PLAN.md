@@ -161,3 +161,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-27b's review), for the gate: `PERSISTED_LIMITS`' doc comment in `src/contracts.ts` is stale (it says a call whose worst-case `authorized` record wouldn't fit is denied at hold time; admission now measures exact sizes). Fix it in the close-out, with `docs/contracts.md` word for word if the comment sits in a compared block. Appendix B.5's 18 stricter-than-draft items go on the board's list with the ones already noted here.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from fix11): the MCP SDK client drops a progress notification that arrives in the same read as its request's result (found by the rc21a harness; the rc21a self-check now allows one report short of four). MCPack's proxy uses that client to the upstream, so the relay (21A-22) can lose an upstream's last progress report. Before the gate: confirm the cause in the SDK (2.4 floor and latest 2.x) with a minimal reproduction, file it upstream, and say whether MCPack's own path adds any loss; progress is advisory, so this is a known limit for the docs, not a blocker, unless MCPack's code is at fault. Restore the self-check's exact count once the SDK is fixed.
+</cto_notes>
