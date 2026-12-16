@@ -76,7 +76,8 @@ import {
   PLAN_HELD_TEXT,
   planResultToWire,
 } from './declare.js';
-import { clockUnavailable } from '../pipeline/refusals.js';
+import { clockUnavailable, unavailable } from '../pipeline/refusals.js';
+import { commitUnresolved, neverWrittenRule, rejectionConflict } from '../evidence/buffer.js';
 
 /** Plan handle prefix (ADR-003 §1). */
 export const PLAN_HANDLE_PREFIX = 'pln_';
@@ -289,6 +290,12 @@ export interface PlanStoreOptions {
    * with `CLOCK_UNAVAILABLE`. Default: never.
    */
   clockRefuses?(): boolean;
+  /**
+   * The journal's question (draft 2.3 row 0, 2.7), asked before anything is read, as a call asks it: the rule under
+   * which the journal can't take a decision now (D9's cause, or a newer generation), or undefined. The gate passes
+   * `PipelineHooks.journal`. Default: never.
+   */
+  journalRefuses?(): { readonly rule: string } | undefined;
   /**
    * Plan holds (18-11): the approver API's resource, which statements name
    * (default {@link DEFAULT_APPROVER_RESOURCE}), and the sealing of a plan
@@ -727,6 +734,17 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
     const now = clock();
+    // D9 and a newer generation, before anything is read (draft 2.3 row 0): no creation-rate token is taken, the refusal
+    // is counted under its rule, and only its record is written (a refusal that only writes evidence isn't fenced).
+    const blocked = opts.journalRefuses?.();
+    if (blocked !== undefined) {
+      refusals[blocked.rule] = (refusals[blocked.rule] ?? 0) + 1;
+      if (recording) {
+        const record = evidence({ decisionId, principal, role, now, argHash: null, canonical: null, outcome: 'deny', rulesFired: [blocked.rule] });
+        await commitDenied(store, record);
+      }
+      return planDenied(decisionId);
+    }
     // D-18-51: no plan is made while the clock alarm is active; nothing is read or taken, and only the
     // refusal's record is written (board Q2 (a); 19-05).
     if (opts.clockRefuses?.() === true) {
@@ -971,10 +989,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       }
       const committed = await store
         .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }))
-        .catch(() => ({ ok: false as const, conflict: 'error' }));
+        .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
       if (!committed.ok) {
         if (unusedBurst) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
+        // A batch that may still land (a timed-out durable wait, a failed journal): neither a refusal nor a plan, and no
+        // record or token of ours (draft 2.7, round 4). If it lands it is an ordinary plan or plan hold.
+        if (commitUnresolved(committed.conflict)) return unavailable(decisionId);
+        // Never written (D9's causes, a newer generation): refused under the cause's rule.
+        const never = neverWrittenRule(committed.conflict);
+        if (never !== undefined) return deny(ring, base, never);
         // The writer's own refusal of a record (a measure here that fell short) is the rule's, as a hold's is.
         if (committed.conflict === 'record_too_large') {
           if (!held) planRecordTooLarge += 1;

@@ -76,7 +76,8 @@ import {
   userAdmissionKeyOf,
 } from '../plans/plan-store.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
-import { genericRefusal } from '../pipeline/refusals.js';
+import { genericRefusal, unavailable } from '../pipeline/refusals.js';
+import { commitUnresolved, neverWrittenRule, rejectionConflict } from '../evidence/buffer.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
 import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, toolRefOf, withRecords } from '../state/records.js';
@@ -640,10 +641,14 @@ export function createHoldAdmission(
       );
       const committed = await store
         .commit(withRecords({ expect, put, notAfter: expiresAt }, { evidence, events }))
-        .catch(() => ({ ok: false as const, conflict: 'error' }));
+        .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
       if (committed.ok) return heldResult(holdId, call.decisionId, expiresAt);
       if (committed.conflict.startsWith('version:')) continue;
-      return deny(call, committed.conflict === 'record_too_large' ? 'record_too_large' : 'hold.store_refused', facts);
+      // A batch that may still land (a timed-out durable wait, a failed journal): neither a refusal nor a hold, no
+      // record, no `hold_id` and no retry advice (draft 2.7, rounds 4 and 5). If it lands, it is an ordinary pending hold.
+      if (commitUnresolved(committed.conflict)) return unavailable(call.decisionId);
+      // Never written (D9's causes, a newer generation): refused under the cause's rule.
+      return deny(call, committed.conflict === 'record_too_large' ? 'record_too_large' : (neverWrittenRule(committed.conflict) ?? 'hold.store_refused'), facts);
     }
     return deny(call, 'hold.store_contention', facts);
   };

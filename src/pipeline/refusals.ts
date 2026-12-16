@@ -41,6 +41,15 @@ export const GENERIC_REFUSAL_TEXT = 'Refused.';
  */
 export const CLOCK_UNAVAILABLE_TEXT = "CLOCK_UNAVAILABLE: The server's clock is being checked. Try this call again later.";
 
+/**
+ * The answer to a call hold, a plan or a plan hold whose commit didn't resolve (a durable wait that timed out, or a
+ * journal that failed; draft 2.7, round 4 and 5). Not a refusal: the batch isn't cancelled and may land, so the call
+ * may still be held for approval and run. It gives no retry advice (a retry after the hold was approved would make a
+ * second hold), no `hold_id`, handle or token, and no record is written for it.
+ */
+export const UNAVAILABLE_TEXT =
+  "UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run.";
+
 /** Random bytes per decision ID: 128 bits. */
 const DECISION_ID_BYTES = 16;
 /** Random bytes drawn at once for decision IDs (P1-4): 256 IDs per draw. */
@@ -89,4 +98,19 @@ export function planHint(hint: PlanHint, decisionId: string): CallToolResult {
 /** @since v2.0 (Phase 18) */
 export function clockUnavailable(decisionId: string): CallToolResult {
   return refusal(CLOCK_UNAVAILABLE_TEXT, decisionId);
+}
+
+/**
+ * The answer for a commit that didn't resolve: {@link UNAVAILABLE_TEXT} and the decision ID, `isError: true`.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function unavailable(decisionId: string): CallToolResult {
+  return refusal(UNAVAILABLE_TEXT, decisionId);
+}
+
+/** Whether `result` is {@link unavailable}'s answer (its text starts with `UNAVAILABLE:` and it is an error). */
+export function isUnavailable(result: CallToolResult): boolean {
+  const first = result.content[0];
+  return result.isError === true && first?.type === 'text' && first.text.startsWith('UNAVAILABLE:');
 }

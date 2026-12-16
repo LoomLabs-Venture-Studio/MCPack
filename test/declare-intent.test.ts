@@ -27,7 +27,11 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { CallerEvidenceRecord } from '../src/state/store.js';
+import type { CallerEvidenceRecord, CommitBatch, StateStore } from '../src/state/store.js';
+import type { PipelineHooks } from '../src/pipeline/stages.js';
+import { isFencedBatch } from '../src/evidence/buffer.js';
+import { JournalFailedError } from '../src/journal/fileops.js';
+import { UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { quotaFixture } from './support/counting-upstream.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 
@@ -125,7 +129,7 @@ function spyableStore(): MemoryStateStore {
   };
 }
 
-function fixture(rulebook: Rulebook = RULEBOOK): Fixture {
+function fixture(rulebook: Rulebook = RULEBOOK, extra: { readonly wrap?: (store: MemoryStateStore) => StateStore; readonly hooks?: PipelineHooks } = {}): Fixture {
   const ran: string[] = [];
   const tools: BuildToolDefinition[] = NAMES.map((name) => ({
     name,
@@ -152,7 +156,8 @@ function fixture(rulebook: Rulebook = RULEBOOK): Fixture {
     schemas: new Map(Object.entries(SCHEMAS)),
     rulebook: rb,
     policyHash: policyHash(rb),
-    store,
+    store: extra.wrap === undefined ? store : extra.wrap(store),
+    ...(extra.hooks === undefined ? {} : { hooks: extra.hooks }),
   });
   const signal = new AbortController().signal;
   return {
@@ -872,5 +877,135 @@ describe('review round 1 (R1-C)', () => {
     expect(textOf(await call(calls, 1))).toBe('ran delete_rows');
     expect(norm(textOf(await call(calls, 1)))).toBe(hint('over_limits'));
     expect(f.ran).toHaveLength(3);
+  });
+});
+
+// ─── 21A-08b: D9 and the fence at a plan's commit; `declare_intent` asks the journal first (draft 2.3 row 0, 2.7) ───
+
+describe('declare_intent and the journal (21A-08b)', () => {
+  const UNAVAILABLE = `${UNAVAILABLE_TEXT} (decision dec_X)`;
+  const planBatch = (b: CommitBatch): boolean => Object.keys(b.put).some((k) => k.startsWith('plan/'));
+  const admissionKeys = async (store: MemoryStateStore): Promise<string[]> => {
+    const out: string[] = [];
+    for await (const [key] of store.scan('admission/')) out.push(key);
+    return out;
+  };
+
+  it.each(['evidence.buffer_full', 'journal.disk_low', 'journal.failed', 'journal.superseded'])(
+    'under %s a declaration is refused before anything is read: no token is taken, it counts under its rule, and its record is written',
+    async (rule) => {
+      const f = fixture(RULEBOOK, { hooks: { journal: () => ({ rule }) } });
+      expect(norm(textOf(await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })))).toBe(PLAN_DENIED);
+      // A request that wouldn't parse is refused for the journal's reason, not its own: nothing was read.
+      expect(norm(textOf(await f.declare(AGENT, 'garbage')))).toBe(PLAN_DENIED);
+      expect(await admissionKeys(f.store)).toEqual([]);
+      expect(await records(f.store, 'plan/')).toEqual([]);
+      expect(f.gate.planMetrics().refusals).toEqual({ [rule]: 2 });
+      const denied = (await records<CallerEvidenceRecord>(f.store, 'evidence/')).filter((r) => r.phase === 'plan' && r.outcome === 'deny');
+      expect(denied.map((r) => r.rulesFired)).toEqual([[rule], [rule]]);
+    },
+  );
+
+  it('sixteen refused declarations leave the principal its creation-rate tokens', async () => {
+    let blocked = true;
+    const f = fixture(RULEBOOK, { hooks: { journal: () => (blocked ? { rule: 'evidence.buffer_full' } : undefined) } });
+    for (let i = 0; i < 16; i += 1) await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] });
+    blocked = false;
+    expect(await admissionKeys(f.store)).toEqual([]);
+    expect(bodyOf(await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('approved');
+  });
+
+  const SIMPLE = { goal: 'g', tools: ['delete_rows'] };
+  const timeoutOnPlan = (landed: CommitBatch[]) => (memory: MemoryStateStore): StateStore => ({
+    ...memory,
+    get: memory.get.bind(memory),
+    scan: memory.scan.bind(memory),
+    commit: async (batch, opts) => {
+      if (!planBatch(batch)) return memory.commit(batch, opts);
+      landed.push(batch);
+      return { ok: false as const, conflict: 'durable_timeout' as const };
+    },
+  });
+
+  it('a commit that timed out answers UNAVAILABLE: no record, no token, no handle; the batch landing later is an ordinary plan', async () => {
+    const landed: CommitBatch[] = [];
+    const f = fixture(RULEBOOK, { wrap: timeoutOnPlan(landed) });
+    const answer = await f.declare(AGENT, SIMPLE);
+    expect(answer.isError).toBe(true);
+    expect(norm(textOf(answer))).toBe(UNAVAILABLE);
+    expect(textOf(answer)).not.toMatch(/again|retry|plan_handle|hold_id/i);
+    expect(await records(f.store, 'plan/')).toEqual([]);
+    expect(await records(f.store, 'evidence/')).toEqual([]);
+    expect(await admissionKeys(f.store)).toEqual([]);
+    expect(f.gate.planMetrics().refusals).toEqual({});
+    // It lands after all (the store was never told to cancel it): a plan like any other, with the batch's own record.
+    expect(await f.store.commit(landed[0]!)).toMatchObject({ ok: true });
+    expect(await records(f.store, 'plan/')).toHaveLength(1);
+    expect((await records<CallerEvidenceRecord>(f.store, 'evidence/')).map((r) => r.phase)).toEqual(['plan']);
+  });
+
+  it('a plan hold whose commit timed out answers the same text; once landed it is a pending hold with one hold.created', async () => {
+    const landed: CommitBatch[] = [];
+    const f = fixture(RULEBOOK, { wrap: timeoutOnPlan(landed) });
+    const answer = await f.declare(AGENT, { goal: 'g', tools: ['send_email'], limits: { send_email: { max_calls: 50 } } });
+    expect(norm(textOf(answer))).toBe(UNAVAILABLE);
+    expect(await records(f.store, 'hold/')).toEqual([]);
+    expect(await f.store.commit(landed[0]!)).toMatchObject({ ok: true });
+    expect(await records(f.store, 'hold/')).toHaveLength(1);
+    const created = (await records<{ type: string }>(f.store, 'outbox/')).filter((e) => e.type === 'hold.created');
+    expect(created).toHaveLength(1);
+  });
+
+  it('a rejection with JournalFailedError answers the same text', async () => {
+    const f = fixture(RULEBOOK, {
+      wrap: (memory) => ({
+        ...memory,
+        get: memory.get.bind(memory),
+        scan: memory.scan.bind(memory),
+        commit: async (batch, opts) => {
+          if (planBatch(batch)) throw new JournalFailedError({ op: 'append', code: 'EIO' } as never);
+          return memory.commit(batch, opts);
+        },
+      }),
+    });
+    expect(norm(textOf(await f.declare(AGENT, SIMPLE)))).toBe(UNAVAILABLE);
+    expect(await records(f.store, 'plan/')).toEqual([]);
+  });
+
+  it.each([
+    ['evidence_unavailable:buffer', 'evidence.buffer_full'],
+    ['evidence_unavailable:disk', 'journal.disk_low'],
+    ['evidence_unavailable:failed', 'journal.failed'],
+    ['superseded', 'journal.superseded'],
+    ['notAfter', 'plan.store_refused'],
+    ['something_else', 'plan.store_refused'],
+  ])('a commit answering %s is a refusal under %s, with its record (the batch was never written)', async (conflict, rule) => {
+    const f = fixture(RULEBOOK, {
+      wrap: (memory) => ({
+        ...memory,
+        get: memory.get.bind(memory),
+        scan: memory.scan.bind(memory),
+        commit: async (batch, opts) => (planBatch(batch) ? { ok: false as const, conflict: conflict as never } : memory.commit(batch, opts)),
+      }),
+    });
+    expect(norm(textOf(await f.declare(AGENT, SIMPLE)))).toBe(PLAN_DENIED);
+    expect(f.gate.planMetrics().refusals).toEqual({ [rule]: 1 });
+    expect(await records(f.store, 'plan/')).toEqual([]);
+    const denied = (await records<CallerEvidenceRecord>(f.store, 'evidence/')).filter((r) => r.phase === 'denied' || r.phase === 'plan');
+    expect(denied.map((r) => r.rulesFired)).toEqual([[rule]]);
+  });
+
+  it("a refusal that takes a creation-rate token, fenced as superseded, still answers its fixed text and is still counted", async () => {
+    const f = fixture(RULEBOOK, {
+      wrap: (memory) => ({
+        ...memory,
+        get: memory.get.bind(memory),
+        scan: memory.scan.bind(memory),
+        commit: async (batch, opts) => (isFencedBatch(batch) ? { ok: false as const, conflict: 'superseded' as const } : memory.commit(batch, opts)),
+      }),
+    });
+    expect(norm(textOf(await f.declare(AGENT, { goal: 'g', tools: ['no_such_tool'] })))).toBe(PLAN_DENIED);
+    expect(Object.values(f.gate.planMetrics().refusals).reduce((a, b) => a + b, 0)).toBe(1);
+    expect(await admissionKeys(f.store)).toEqual([]);
   });
 });

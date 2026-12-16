@@ -48,7 +48,8 @@ import type { LockName } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admission.js';
 import { personDigest, principalDigest } from '../src/plans/plan-store.js';
-import { GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
+import { GENERIC_REFUSAL_TEXT, UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
+import { JournalFailedError } from '../src/journal/fileops.js';
 import { OPERATION_RETENTION_MS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
@@ -1151,7 +1152,7 @@ describe('the sweep and an execution past its deadline (19-FIX-duties I-2)', () 
   };
 
   /** The run's own settlement at its handler timeout (`src/approvals/run.ts`, a tool with side effects): the operation and the execution in one batch. */
-  const timeoutSettles = (f: HoldFixture, run: Running): Promise<boolean> =>
+  const timeoutSettles = (f: HoldFixture, run: Running): Promise<boolean | 'unavailable'> =>
     f.quotas.settleOperation({
       opKey: run.opKey,
       now: f.now(),
@@ -1857,3 +1858,115 @@ const FIGURES = {
   R3: 8500,
   P_SPARE: 1230,
 };
+
+describe('a call hold whose commit did not resolve (21A-08b; draft 2.7)', () => {
+  const UNAVAILABLE = (text: string): string => text.replace(DEC, '');
+  const isHoldBatch = (b: CommitBatch): boolean => Object.keys(b.put).some((k) => k.startsWith('hold/'));
+  const heldCall = async (f: HoldFixture) => f.call(ALICE, 'push', { ...PUSH, plan_handle: await f.plan(ALICE, ['push']) });
+
+  /** The store answers `durable_timeout` for the hold's batch and keeps it: it may land later. */
+  const timingOut = async () => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    const original = f.store.commit.bind(f.store);
+    const queued: CommitBatch[] = [];
+    vi.spyOn(f.store, 'commit').mockImplementation(async (b, o) => {
+      if (!isHoldBatch(b)) return original(b, o);
+      queued.push(b);
+      return { ok: false, conflict: 'durable_timeout' };
+    });
+    return { f, plan, queued, original, call: () => f.call(ALICE, 'push', { ...PUSH, plan_handle: plan }) };
+  };
+
+  it('answers UNAVAILABLE, isError, with no hold_id and no retry advice; no record, no hold, nothing runs', async () => {
+    const t = await timingOut();
+    const outcome = await t.call();
+    expect(outcome).toMatchObject({ stage: 8, outcome: 'hold' });
+    expect(outcome.result.isError).toBe(true);
+    expect(UNAVAILABLE(textOf(outcome.result))).toBe(UNAVAILABLE_TEXT);
+    expect(textOf(outcome.result)).toMatch(DEC);
+    expect(textOf(outcome.result)).not.toMatch(/hold_|again|retry|try/i);
+    expect(await callHolds(t.f)).toHaveLength(0);
+    expect((await evidenceOf(t.f, 'denied')).length + (await evidenceOf(t.f, 'held')).length).toBe(0);
+    expect(t.f.upstream.received).toHaveLength(0);
+  });
+
+  it('a JournalFailedError rejection answers the same', async () => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    const original = f.store.commit.bind(f.store);
+    vi.spyOn(f.store, 'commit').mockImplementation(async (b, o) => {
+      if (isHoldBatch(b)) throw new JournalFailedError({ op: 'append', code: 'EIO' } as never);
+      return original(b, o);
+    });
+    const outcome = await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan });
+    expect(UNAVAILABLE(textOf(outcome.result))).toBe(UNAVAILABLE_TEXT);
+    expect(await callHolds(f)).toHaveLength(0);
+    expect(await evidenceOf(f, 'denied')).toHaveLength(0);
+  });
+
+  it('a batch that lands late is an ordinary pending hold: one held record and hold.created; a retry after the landing gets its hold_id', async () => {
+    const t = await timingOut();
+    expect(UNAVAILABLE(textOf((await t.call()).result))).toBe(UNAVAILABLE_TEXT);
+    expect(await t.original(t.queued[0]!)).toMatchObject({ ok: true });
+    const [[, hold]] = await callHolds(t.f);
+    expect(hold.status).toBe('pending');
+    expect((await evidenceOf(t.f, 'held')).length).toBe(1);
+    const created = (await t.f.records('outbox/')).filter(([, v]) => (v as HoldEvent).type === 'hold.created');
+    expect(created).toHaveLength(1);
+    vi.restoreAllMocks();
+    const retried = heldOf((await t.call()).result);
+    expect(retried.status).toBe('held');
+    expect(await callHolds(t.f)).toHaveLength(1);
+    expect(t.f.upstream.received).toHaveLength(0);
+  });
+
+  it('a retry before the batch lands makes the one pending hold; the late batch then cannot land (a version conflict)', async () => {
+    const t = await timingOut();
+    expect(UNAVAILABLE(textOf((await t.call()).result))).toBe(UNAVAILABLE_TEXT);
+    vi.restoreAllMocks();
+    expect(heldOf((await t.call()).result).status).toBe('held');
+    expect(await t.original(t.queued[0]!)).toMatchObject({ ok: false });
+    expect(await callHolds(t.f)).toHaveLength(1);
+  });
+
+  it('a dedupe hit that read a batch that never lands checks back as an unknown hold, and nothing runs', async () => {
+    const t = await timingOut();
+    await t.call();
+    // The retry reads the queued batch (reads include queued writes), as the journal's own store does.
+    const batch = t.queued[0]!;
+    const realGet = t.f.store.get.bind(t.f.store);
+    const overlay = (on: boolean) =>
+      vi.spyOn(t.f.store, 'get').mockImplementation(async (key: string, o?: { readonly fresh?: boolean }) => {
+        if (on && key in batch.put && batch.put[key] !== null) return { value: batch.put[key], version: 1 } as never;
+        return realGet(key, o);
+      });
+    const spy = overlay(true);
+    vi.mocked(t.f.store.commit).mockRestore();
+    const hit = heldOf((await t.call()).result);
+    expect(hit.status).toBe('held');
+    spy.mockRestore();
+    const checked = await t.f.call(ALICE, 'push', { hold_id: hit.hold_id });
+    expect(plain(textOf(checked.result))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(t.f.upstream.received).toHaveLength(0);
+    expect(await callHolds(t.f)).toHaveLength(0);
+  });
+
+  it.each([
+    ['evidence_unavailable:buffer', 'evidence.buffer_full'],
+    ['evidence_unavailable:disk', 'journal.disk_low'],
+    ['evidence_unavailable:failed', 'journal.failed'],
+    ['superseded', 'journal.superseded'],
+    ['notAfter', 'hold.store_refused'],
+    ['record_too_large', 'record_too_large'],
+  ])('%s is a refusal under %s with its denied record (the batch was never written)', async (conflict, rule) => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    const original = f.store.commit.bind(f.store);
+    vi.spyOn(f.store, 'commit').mockImplementation(async (b, o) => (isHoldBatch(b) ? { ok: false, conflict: conflict as never } : original(b, o)));
+    const outcome = await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan });
+    expect(plain(textOf(outcome.result))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired[0])).toEqual([rule]);
+    expect(await callHolds(f)).toHaveLength(0);
+  });
+});

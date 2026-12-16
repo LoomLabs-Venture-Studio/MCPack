@@ -113,6 +113,33 @@ export const EVIDENCE_UNAVAILABLE = 'evidence_unavailable';
 /** The conflict of a batch refused for `cause` (see {@link EVIDENCE_UNAVAILABLE}). */
 export const evidenceUnavailable = (cause: Exclude<D9Cause, 'slow'>): string => `${EVIDENCE_UNAVAILABLE}:${cause}`;
 
+/**
+ * The rule a plan's or a call hold's commit is refused under for a conflict that means the batch was never written
+ * (draft 2.7's table): a D9 cause's rule, or `journal.superseded`. Undefined for any other conflict.
+ */
+export function neverWrittenRule(conflict: string): string | undefined {
+  if (conflict === 'superseded') return 'journal.superseded';
+  const prefix = `${EVIDENCE_UNAVAILABLE}:`;
+  if (!conflict.startsWith(prefix)) return undefined;
+  const cause = conflict.slice(prefix.length);
+  return Object.hasOwn(D9_CAUSE_RULES, cause) ? D9_CAUSE_RULES[cause as keyof typeof D9_CAUSE_RULES] : undefined;
+}
+
+/**
+ * Whether a commit's answer leaves it unknown whether the batch will land (draft 2.7, round 4): a durable wait that
+ * timed out (the batch stays queued) or a journal that failed.
+ */
+export const commitUnresolved = (conflict: string): boolean => conflict === 'durable_timeout' || conflict === 'journal_failed';
+
+/**
+ * Whether an approver's decision or action whose commit answered `conflict` is answered `journal_unavailable` (draft 2.7's
+ * table, last column): a D9 cause, a newer generation, a durable wait that timed out or a failed journal.
+ */
+export const decisionUnavailable = (conflict: string): boolean => commitUnresolved(conflict) || neverWrittenRule(conflict) !== undefined;
+
+/** A store's rejection as a conflict name: the journal's failed state, or any other error. */
+export const rejectionConflict = (error: unknown): string => (error instanceof JournalFailedError ? 'journal_failed' : 'error');
+
 /** Phases a call that already ran leaves behind: never ordinary. */
 const AFTER_DISPATCH: ReadonlySet<string> = new Set(['completed', 'uncertain']);
 
@@ -419,9 +446,11 @@ const JOURNAL_UNAVAILABLE = Object.freeze({ ok: false as const, reason: 'journal
  * The approval queue, through D9 (§11.2): while ordinary batches are refused,
  * `decide` and `act` answer `journal_unavailable` before the queue reads or
  * writes anything, so the hold stays pending; one the store refused (D9
- * started meanwhile, or the journal failed) gets the same answer. A durable
- * wait that timed out is not this case (the decision may still land), and
- * keeps the queue's own answer. Reads pass through.
+ * started meanwhile, or the journal failed) gets the same answer. So does a
+ * durable wait that timed out and a newer generation's fence (21A-08b; draft
+ * 2.7's table): the queue and the dead-letter actions answer `journal_unavailable`
+ * themselves for every such conflict, the decision unchanged (it may still land,
+ * as a run's start batch may; the sweep settles what that leaves). Reads pass through.
  *
  * @since v2.0 (Phase 19)
  */
