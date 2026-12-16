@@ -74,6 +74,7 @@ import type { SealBlock, SealedBlob } from '../crypto/seal.js';
 import { fittingArgHash, stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
 import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
+import { filterResultMeta } from '../meta/result.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
@@ -546,12 +547,15 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       return null;
     }
   };
-  /** A kept result, or undefined when none is kept or its seal doesn't open. */
+  /**
+   * A kept result, or undefined when none is kept or its seal doesn't open. Its `_meta` is filtered at delivery
+   * (21A-24a; contracts draft 3.7): a result kept before Phase 21 was kept as the tool answered it.
+   */
   const openResult = (opKey: string, op: OperationRecord): CallToolResult | undefined => {
     if (op.result === null) return undefined;
     try {
       const plain = open(requestKey(), op.result, sealAd('result', opKey, op.argHash));
-      return JSON.parse(Buffer.from(plain).toString('utf8')) as CallToolResult;
+      return filterResultMeta(JSON.parse(Buffer.from(plain).toString('utf8')) as CallToolResult);
     } catch {
       return undefined;
     }

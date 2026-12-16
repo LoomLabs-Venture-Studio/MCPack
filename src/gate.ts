@@ -1,6 +1,6 @@
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
-import { toolFailure } from './backend.js';
+import { filteredResult, toolFailure } from './backend.js';
 import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
 import type { CallToolArguments, GateMode, Principal } from './contracts.js';
@@ -1081,9 +1081,9 @@ export function createGate(opts: GateOptions): Gate {
   };
 
   /**
-   * Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure.
-   * Analytics count the call from its `completed` record (19-11), whatever the tool answered (without
-   * evidence, from the pipeline's dispatch below).
+   * Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure. The
+   * result comes back with its `_meta` filtered (draft 3.7). Analytics count the call from its `completed` record
+   * (19-11), whatever the tool answered (without evidence, from the pipeline's dispatch below).
    */
   const toBackend = async (
     call: StagedCall,
@@ -1101,9 +1101,14 @@ export function createGate(opts: GateOptions): Gate {
             ? (call.args as Record<string, unknown>)
             : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
       // The caller's `_meta` keys the rules let through (21A-21b; draft 3.1, 3.2), only on a live call that has some.
-      return await (callerKeys === undefined || Object.keys(callerKeys).length === 0
+      const result = await (callerKeys === undefined || Object.keys(callerKeys).length === 0
         ? backend.call(call.tool, args, ctx)
         : backend.call(call.tool, args, ctx, callerKeys));
+      // The result's `_meta` (21A-24a; draft 3.7, A-15), filtered here, where every backend call passes (the live
+      // dispatch, a call without a settler, the run on approval), before anything else reads the result; whether it is
+      // MCPack's own no-answer failure is read from the original first. Hook point (21B; draft 0.5 item 2): the
+      // response hook's projection and fingerprints read this filtered result.
+      return filteredResult(result);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
     }
