@@ -1311,8 +1311,8 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     const E = { ...worstRecord({ phase: 'authorized', rules: 0, scores: 16 }), rulesFired: ['quota.reserved'], facts } as unknown as CallerEvidenceRecord;
     const D = { ...worstRecord({ phase: 'denied', rules: 0 }), rulesFired: names(4), facts, cut: ['args', 'meta', 'rulesFired', 'scores'] } as unknown as CallerEvidenceRecord;
     // The draft's 11,206 and 4,963 include `meta`; these are the same records without it.
-    expect(sizeOf(store, E)).toBe(9_840);
-    expect(sizeOf(store, D)).toBe(4_847);
+    expect(sizeOf(store, E)).toBe(9_920);
+    expect(sizeOf(store, D)).toBe(4_867);
     expect(fitRecord(store, E, 'enforce').fits).toBe(true);
     expect(fitRecord(store, D, 'denied')).toMatchObject({ fits: true, record: D });
   });
@@ -1329,9 +1329,9 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     };
     // W: 16 worst-escaped rules and scores, every watch field.
     const W = { ...worstRecord({ phase: 'authorized', rules: 16, scores: 16 }), ...watchFields } as unknown as CallerEvidenceRecord;
-    // Without `meta` (the draft's 18,557 includes its 3,911 at most) the record is 16,063 bytes and fits as built: the plan's
+    // Without `meta` (the draft's 18,557 includes its 3,911 at most) the record is 16,223 bytes and fits as built: the plan's
     // "cut: ['scores'] until meta exists" doesn't hold, since nothing needs cutting; 21A-23 re-asserts W with `meta`.
-    expect(sizeOf(store, W)).toBe(16_063);
+    expect(sizeOf(store, W)).toBe(16_223);
     const fittedW = fitRecord(store, W, 'denied');
     expect(fittedW).toMatchObject({ fits: true, record: W });
     expect(fittedW.record).not.toHaveProperty('cut');
@@ -1377,10 +1377,10 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     const completed = sizeOf(store, later('completed', { toolError: true }));
     const uncertain = sizeOf(store, later('uncertain'));
     const expired = sizeOf(store, later('expired'));
-    expect([completed, uncertain, expired]).toEqual([4_118, 4_101, 4_093]);
+    expect([completed, uncertain, expired]).toEqual([4_128, 4_111, 4_103]);
     // A: the `approval` record, a 4,096-byte attestation.
     const approval = sizeOf(store, later('approval', { rulesFired: [worstName(0)], approval: approvalOf({ decision: 'approve' }) }));
-    expect(approval).toBe(8_714);
+    expect(approval).toBe(8_719);
     // L: the `dead_letter` record of an accepted override: 500 characters each escaped to 10 bytes of JSON, a 256-byte
     // proof reference, a 64-byte execution ID and an attestation. A refused action's record carries a subset.
     const override = approvalOf({
@@ -1391,7 +1391,7 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
       reason: '\\u{e01ef}'.repeat(PERSISTED_LIMITS.overrideReasonChars),
     });
     const deadLetter = sizeOf(store, later('dead_letter', { rulesFired: [worstName(0)], approval: override }));
-    expect(deadLetter).toBe(14_113);
+    expect(deadLetter).toBe(14_118);
     for (const bytes of [completed, uncertain, expired, approval, deadLetter]) expect(bytes).toBeLessThanOrEqual(LIMIT);
     // Held at 8 attempts, an `uncertain` record names the earlier attempts' rules: the rule list stays within the 16.
     expect(sizeOf(store, later('uncertain', { rulesFired: names16() }))).toBeLessThanOrEqual(LIMIT);

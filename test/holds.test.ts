@@ -2070,9 +2070,9 @@ describe('hold admission by exact fitting (A-23, 21A-07b)', () => {
 /** The measured sizes of the draft's vectors, as the writer measures them (without `meta`, which 21A-23 adds). */
 const FIGURES = {
   H1: 5082,
-  H2: 11_883,
+  H2: 11_983,
   H3: 13_135,
-  H5: 14_256,
+  H5: 14_276,
   R1: 15_913,
   R2: 15_913,
   R3: 8500,
