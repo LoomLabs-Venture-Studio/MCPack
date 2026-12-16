@@ -529,13 +529,12 @@ describe('EN-11e: developer_approver and declaration read the configuration, not
 describe('EN-11f: the six are real in the registry; unreadable only from ancestor_user, declared only from wsl', () => {
   const MINE: readonly EnforceCheckId[] = ['root', 'privileges', 'ancestor_user', 'wsl', 'developer_approver', 'declaration'];
 
-  it('the six judge through the seam even without the stub shortcut; the four of 21A-12a, 21A-13a and 21A-14 pass on the healthy seam, and upstream stays a stub', () => {
+  it('the six judge through the seam even without the stub shortcut; the five of 21A-12a, 21A-13a, 21A-13b and 21A-14 pass on the healthy seam', () => {
     const results = runEnforceCheck(FIXTURE_INPUT, linux());
     expect(results.map((r) => r.id)).toEqual([...CHECK_IDS]);
     for (const result of results) {
-      const stub = result.id === 'upstream';
       if (result.id === 'owner' || result.id === 'mode') expect(result, result.id).toMatchObject({ status: 'pass', detail: '' });
-      else expect(result, result.id).toEqual(stub ? fail(result.id, 'not built') : pass(result.id));
+      else expect(result, result.id).toEqual(pass(result.id));
     }
     expect(Object.isFrozen(results)).toBe(true);
     expect(runEnforceCheck(FIXTURE_INPUT, ENFORCE_IO).every((r) => r.status === 'pass')).toBe(true);

@@ -24,6 +24,8 @@
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fileSinkDirectory } from '../evidence/file-sink.js';
+import { judgeUpstreams } from './checks/upstream.js';
+import type { UpstreamIo, UpstreamLaunch } from './checks/upstream.js';
 import type { EnforceSnapshot } from './config.js';
 import { scanNodeOptions } from './node-options.js';
 import { snapshotFacts } from './snapshot.js';
@@ -132,11 +134,15 @@ export interface PathSetBuilder {
   addTrustedRoots(entries: readonly TrustedPath[]): void;
 }
 
-/** What a contributor reads: the snapshot, `config.enforce` as normalised, and the gate process's facts. */
+/**
+ * What a contributor reads: the snapshot, `config.enforce` as normalised, the gate process's facts, and the `upstream`
+ * check's judgment of each proxy upstream (21A-13b; undefined: nothing to add).
+ */
 export interface PathContext {
   readonly config: Readonly<Record<string, unknown>>;
   readonly enforce: EnforceSnapshot | undefined;
   readonly gate: PathFacts;
+  readonly upstream?: UpstreamLaunch;
 }
 
 /** One contributor to the sets. */
@@ -219,6 +225,18 @@ const upstreamSecretFiles: PathContributor = ({ config }, builder) => {
 };
 
 /**
+ * Each proxy upstream's code trees and operands (21A-13b; draft §1.3 "A proxy upstream's launch chain", §1.4): the
+ * `upstreamCode` roots and the directories of the files it names, the entry point and its directory, the selected
+ * Node's `<prefix>/lib/node`, the CommonJS global folders under the upstream's `HOME`, and the upstream's `cwd` and
+ * existing arguments by owner. The `upstream` check found them (`src/enforce/checks/upstream.ts`).
+ */
+const upstreamLaunchPaths: PathContributor = ({ upstream }, builder) => {
+  if (upstream === undefined) return;
+  builder.addTrustedRoots(upstream.trusted);
+  builder.addPrivatePaths(upstream.private);
+};
+
+/**
  * Everything that adds to the sets, in the order judged. 21A-13a and 21A-13b each add one entry here.
  *
  * @since v2.0 (Phase 21)
@@ -227,6 +245,7 @@ export const PATH_CONTRIBUTORS: readonly PathContributor[] = Object.freeze([
   gatePrivatePaths,
   gateTrustedPaths,
   upstreamSecretFiles,
+  upstreamLaunchPaths,
 ]);
 
 /**
@@ -250,6 +269,29 @@ const NO_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({});
 /** Each check run's verdicts, so `owner` and `mode` share one walk: by input, then by seam. */
 const VERDICTS = new WeakMap<object, WeakMap<object, PathVerdicts>>();
 
+/** Each check run's judgment of the proxy upstreams, so the walk and the `upstream` check share it: by input, then by seam. */
+const LAUNCHES = new WeakMap<object, WeakMap<object, UpstreamLaunch>>();
+
+/**
+ * The `upstream` check's judgment for one check run (21A-13b), made once: the walk adds what it found to the sets,
+ * and the check reports its failure. `gate`: the process's facts when the caller has read them.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function upstreamLaunch(input: PathCheckInput, io: UpstreamIo, gate?: PathFacts): UpstreamLaunch {
+  let byIo = LAUNCHES.get(input);
+  if (byIo === undefined) {
+    byIo = new WeakMap();
+    LAUNCHES.set(input, byIo);
+  }
+  let launch = byIo.get(io);
+  if (launch === undefined) {
+    launch = judgeUpstreams(input, io, () => gate ?? pathFactsOf(io));
+    byIo.set(io, launch);
+  }
+  return launch;
+}
+
 function codeOf(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' ? code : 'error';
@@ -267,7 +309,7 @@ function walk(input: PathCheckInput, io: PathCheckIo): PathVerdicts {
     const uid = input.subject?.uid ?? gate.uid;
     if (uid === undefined) return unexaminable('no user ID');
     const config = (input.config ?? NO_CONFIG) as Readonly<Record<string, unknown>>;
-    const sets = gatePathSets({ config, enforce: input.enforce, gate });
+    const sets = gatePathSets({ config, enforce: input.enforce, gate, upstream: upstreamLaunch(input, io, gate) });
     return judgePaths(sets, { uid }, { platform: gate.platform, wsl: gate.wsl }, io);
   } catch (error) {
     // A check never throws: a read that threw instead of answering fails both, as one that can't be examined.

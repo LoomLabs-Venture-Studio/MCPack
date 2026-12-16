@@ -535,7 +535,14 @@ describe('fingerprint: 2 (21A-03)', () => {
     const changed = await started({ ...BASE, enforce: { ...other, launcher: { ...other.launcher, wrapper: '/opt/other/launch' } } }, { enforceIo: ENFORCE_IO });
     expect(changed.fingerprint).not.toBe(enforcing.fingerprint);
     const reordered = await started(
-      { ...BASE, enforce: { declaration: enforce.declaration, launcher: { env: enforce.launcher.env, command: enforce.launcher.command, cwd: enforce.launcher.cwd, wrapper: enforce.launcher.wrapper } } },
+      {
+        ...BASE,
+        enforce: {
+          declaration: enforce.declaration,
+          upstreamCode: enforce.upstreamCode,
+          launcher: { env: enforce.launcher.env, command: enforce.launcher.command, cwd: enforce.launcher.cwd, wrapper: enforce.launcher.wrapper },
+        },
+      },
       { enforceIo: ENFORCE_IO },
     );
     expect(reordered.fingerprint).toBe(enforcing.fingerprint);
