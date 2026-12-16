@@ -282,7 +282,7 @@ describe('signed values (contracts draft §7, §8.1)', () => {
     expect(text).not.toContain('budgetKey');
   });
 
-  it('PERSISTED_LIMITS is v0\'s 19 limits and the eight signed identity limits (§7), exactly', () => {
+  it('PERSISTED_LIMITS is v0\'s 19 limits, the eight signed identity limits (§7) and Phase 21\'s heldPrincipalBytes, exactly', () => {
     expect({ ...PERSISTED_LIMITS }).toEqual({
       toolNameBytes: 128,
       goalChars: 500,
@@ -311,6 +311,7 @@ describe('signed values (contracts draft §7, §8.1)', () => {
       principalKeyBytes: 2048,
       principalClaims: 64,
       claimNameBytes: 256,
+      heldPrincipalBytes: 2048,
     });
   });
 });

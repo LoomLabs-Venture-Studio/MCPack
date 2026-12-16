@@ -138,7 +138,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.plan_expired` | `completed`, `dead_letter` (deny) | A run on approval was refused: the hold's plan is gone, closed, expired or not the hold's. With the plan check's rule. |
 | `hold.policy_changed` | `completed`, `dead_letter` (deny) | A run on approval was refused: the rulebook changed since the call was held. With `plan.policy_changed`. |
 | `hold.rate_limit` | `denied` | The call would be held, but the person's creation rate is used up. |
-| `hold.request_too_large` | `denied` | The call would be held, but its tool name and arguments are over 8 KiB in canonical form. The record's facts are `{"hold.request_too_large": true}`. |
+| `hold.request_too_large` | `denied` | The call would be held, but its tool name and arguments are over 8 KiB in canonical form, or its principal is over 2,048 bytes of JSON. The record's facts are `{"hold.request_too_large": true}`. |
 | `hold.request_unreadable` | `completed`, `dead_letter` (deny) | A run on approval was refused: the sealed request is gone, doesn't open, or doesn't match the hold. It is its own rule, so the record names it once. |
 | `hold.rules_changed` | `completed`, `dead_letter` (deny) | A run on approval was refused: the rules no longer allow the call exactly as approved. With the rule that decided it (`rules.forbidden`, `rules.deny`, `rules.other_hold`, or a usage refusal). |
 | `hold.run` | `authorized` | A run on approval may go ahead. The record names the hold, carries the approval, and is on the disk before the tool sees the call. |
@@ -147,6 +147,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.store_refused` | `denied` | The store refused to create the hold, or taking seals failed. |
 | `hold.switch` | `uncertain` | A run on approval was still running when a content-key or hash-method switch closed what the old setting made. A switch runs at a start, with every other copy stopped, so the copy running it had stopped. It becomes a dead letter. With `hold.uncertain`. |
 | `hold.threshold` | `held` | The rulebook holds the call: its measure plus the person's usage in the window is over the tool's `approvalThreshold` (0 holds every call). |
+| `hold.too_many_rules` | `denied` | The call would be held, but more than 16 distinct rules fired for the hold, counted on the engine's full list before its own cap of 16. The record names this rule first, then the hits the engine kept (cut to 16, with `cut: ["rulesFired"]`). |
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error: an error result, a build-mode handler's own throw, or a JSON-RPC error from the wrapped server or upstream. The error is kept for the operator, and the run becomes a dead letter. |
 | `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
 | `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |

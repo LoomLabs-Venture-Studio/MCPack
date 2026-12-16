@@ -971,7 +971,8 @@ describe('re-dispatching a dead letter', () => {
   });
 
   it('RD-14: a hold re-dispatched until it has 8 executions, with facts at their cap and a full delegation chain, stays under the record limit; a ninth is attempt_limit; every execution can still be settled, and the request goes when the latest is final', async () => {
-    const hops = Array.from({ length: 8 }, (_, i) => ({ issuer: ISS, subject: `${'h'.repeat(250)}-${i}` }));
+    // Eight hops, the longest a hold's principal (2,048 bytes of JSON) leaves room for (21A-07b).
+    const hops = Array.from({ length: 8 }, (_, i) => ({ issuer: ISS, subject: `${'h'.repeat(60)}-${i}` }));
     const caller = person('person-a', { delegation: hops });
     const f = fixture();
     const { holdId } = await f.deadLetter({ principal: caller });

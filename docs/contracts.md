@@ -251,6 +251,7 @@ Every limit on what MCPack stores, in one constant. Engine output over the rule 
  * or a resolver's gets 401 invalid_token, one given to createGate or handle.approvals is unusable, and a configured
  * static or developer-approver principal stops startup.
  * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (docs/contracts.md §2.3).
+ * A call hold's principal is at most heldPrincipalBytes of JSON, else the call is denied hold.request_too_large (docs/contracts.md §2.3).
  */
 export const PERSISTED_LIMITS = {
   toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, resultRefBytes: 256, factsBytes: 1024, attempts: 8, planTargets: 10, targetBytes: 128, overrideReasonChars: 500, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64,
@@ -262,6 +263,7 @@ export const PERSISTED_LIMITS = {
   principalKeyBytes: 2048,       // UTF-8 bytes of quotaKey, and of userKey
   principalClaims: 64,           // keys in claims
   claimNameBytes: 256,           // UTF-8 bytes per claims key
+  heldPrincipalBytes: 2048,      // UTF-8 bytes of JSON.stringify(principal) on a call hold; a larger principal is refused hold.request_too_large (@since v2.0, Phase 21)
 } as const;
 ```
 

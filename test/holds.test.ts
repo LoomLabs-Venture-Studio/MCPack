@@ -17,6 +17,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
+import { canonicalise } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
@@ -57,13 +58,19 @@ import { assemble, createSweepDuty, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import { noteEngineHits } from '../src/engine/rule-engine.js';
+import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
+import type { NormalisedRulebook } from '../src/rulebook/types.js';
+import { buildCallerEvidence, committedBytesOf } from '../src/state/records.js';
+import type { EvidenceProfile } from '../src/evidence/profile.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { deepContains } from './support/canary.js';
 import { testPrincipal } from './support/gate-harness.js';
-import { lockTable } from './support/journal-gate.js';
+import { key as keyOf, lockTable, ring as ringOf } from './support/journal-gate.js';
+import { longDigest, shapedStore, worstName, worstText } from './support/record-limits.js';
 
 const ALICE = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
 const BOB = testPrincipal({ subject: 'person-b' });
@@ -352,15 +359,16 @@ describe('hold admission (stage 8)', () => {
     expect(plain(textOf(big))).toBe(GENERIC_REFUSAL_TEXT);
     expect(await callHolds(f)).toHaveLength(0);
     expect(await evidenceOf(f, 'denied')).toEqual([expect.objectContaining({ rulesFired: ['hold.request_too_large'], facts: { 'hold.request_too_large': true } })]);
-    // Under the limit, but too big for the worst-case authorized record with raw arguments: record_too_large instead.
+    // Under the limit, and held: the run's authorized record is sized by its own fields (the profile writes no
+    // arguments here), where the old worst case counted them and refused it record_too_large (21A-07b, B-21A-21).
     const near = 'n'.repeat(PERSISTED_LIMITS.heldRequestBytes - 200);
-    expect(plain(textOf(await f.call(ALICE, 'export_report', { name: 'r', note: near, plan_handle: plan })))).toBe(GENERIC_REFUSAL_TEXT);
-    expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired[0]).sort()).toEqual(['hold.request_too_large', 'record_too_large']);
+    expect(heldOf((await f.call(ALICE, 'export_report', { name: 'r', note: near, plan_handle: plan })).result).status).toBe('held');
+    expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired[0])).toEqual(['hold.request_too_large']);
     const fits = 'n'.repeat(6 * 1024);
     expect(heldOf((await f.call(ALICE, 'export_report', { name: 'r', note: fits, plan_handle: plan })).result).status).toBe('held');
   });
 
-  it('RA-10: a call whose worst-case authorized record would not fit is denied at hold time (record_too_large)', async () => {
+  it('A-29: a principal over heldPrincipalBytes (eight 256-byte delegation hops) is denied at hold time (hold.request_too_large), small arguments or not', async () => {
     const f = holdFixture();
     const note = 'n'.repeat(7 * 1024);
     const deep = testPrincipal({
@@ -372,20 +380,21 @@ describe('hold admission (stage 8)', () => {
     const plan = await f.plan(deep, ['export_report']);
     const out = await f.call(deep, 'export_report', { name: 'r', note, plan_handle: plan });
     expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
-    expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired)).toEqual([['record_too_large']]);
+    expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired)).toEqual([['hold.request_too_large']]);
     expect(await callHolds(f)).toHaveLength(1);
     // Every held call's records fit with a maximum-size attestation: the real hold record is well under the limit.
     for (const [, record] of await callHolds(f)) expect(Buffer.byteLength(JSON.stringify(record))).toBeLessThan(PERSISTED_LIMITS.recordBytes);
   });
 
-  it('RA-10: a sealed request that would not fit the record limit is denied (record_too_large)', async () => {
+  it('A-29: a principal of 600 scopes (over heldPrincipalBytes) is denied at hold time, before anything is sealed', async () => {
     const f = holdFixture();
     const wide = testPrincipal({ subject: 'person-e', scopes: Array.from({ length: 600 }, (_, i) => `scope.${i}.${'s'.repeat(12)}`) });
     const plan = await f.plan(wide, ['export_report']);
     const out = await f.call(wide, 'export_report', { name: 'r', note: 'n'.repeat(4 * 1024), plan_handle: plan });
     expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
-    expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired)).toEqual([['record_too_large']]);
+    expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired)).toEqual([['hold.request_too_large']]);
     expect(await callHolds(f)).toHaveLength(0);
+    expect(await f.records('hold-request/')).toHaveLength(0);
   });
 
   it('VW-3 (deny part): a call whose target cannot be shown in full is denied, not held (hold.facts_unshowable)', async () => {
@@ -1466,3 +1475,385 @@ describe('the sweep duty in a served copy (19-FIX-duties N-3)', () => {
     expect(s.started.gate.holdMetrics()).toMatchObject({ windows: 1, errors: 0 });
   });
 });
+
+// ─── Hold limits and admission by exact fitting (21A-07b; contracts draft §5.3) ───────────────────────────────
+
+/**
+ * A hold admission over a store that stamps a 64-character `upstream` and applies the profile, as the gate's does,
+ * with 32-character key IDs (the longest) and a hand-built rulebook entry: the tool's name, the caller's role, the
+ * engine's strings, the rule IDs and the scores are the test's, at the escaping bounds of the draft's section 5.3.
+ * The call goes through the real `createHoldAdmission`, sealing and store; the records it writes are read back.
+ */
+function limitsHarness(input: { readonly profile?: EvidenceProfile; readonly tool?: string; readonly alsoApprovedBy?: readonly string[]; readonly roles?: readonly string[]; readonly effectBytes?: number; readonly upstream?: string } = {}) {
+  const T = Date.UTC(2026, 11, 16, 12);
+  const tool = input.tool ?? 'x';
+  const profile = input.profile ?? 'raw';
+  const store = shapedStore(profile, input.upstream ?? 'u'.repeat(64));
+  const content = ringOf(keyOf('c'.repeat(32)));
+  const principalRing = ringOf(keyOf('p'.repeat(32)));
+  const request = ringOf(keyOf('r'.repeat(32)));
+  const holdStore = createHoldStore({ store, contentKey: () => content, principalKey: () => principalRing, requestKey: () => request, now: () => T });
+  // `{"effect":"…"}`: 13 bytes of JSON around the text, so the facts are exactly `effectBytes` (1,024 by default).
+  const effect = 'e'.repeat((input.effectBytes ?? PERSISTED_LIMITS.factsBytes) - 13);
+  const rule = {
+    needsPlan: false,
+    effect,
+    hold: { windowSeconds: 0, when: [], approverRole: 'lead', alsoApprovedBy: input.alsoApprovedBy ?? [] },
+    forbiddenFor: [],
+    denyIf: [],
+    sideEffects: 'once',
+    handlerTimeoutMs: 1000,
+  };
+  const rulebook = { version: 1, tools: { [tool]: rule }, planCaps: {}, planApproverRole: 'lead', rollingCaps: [], admission: { ...DEFAULT_ADMISSION, perRole: {} } } as unknown as NormalisedRulebook;
+  const policy = `sha384:${'0'.repeat(96)}` as const;
+  const admit = createHoldAdmission(holdStore, { rulebook, policyHash: policy, evidenceProfile: profile, ...(input.roles === undefined ? {} : { roles: input.roles }) });
+  const decisionId = 'dec_AAAAAAAAAAAAAAAAAAAAAA';
+  const staged = (args: Record<string, unknown>, extra: { principal?: Principal; role?: string; scores?: Record<string, number> } = {}): StagedCall =>
+    Object.freeze({
+      decisionId,
+      principal: extra.principal ?? ALICE,
+      role: 'role' in extra ? extra.role : 'agent',
+      tool,
+      args,
+      canonicalArgs: canonicalise(args),
+      measure: 1,
+      plan: undefined,
+      now: T,
+      operationId: 'op',
+      ...(extra.scores === undefined ? {} : { scores: extra.scores }),
+    }) as StagedCall;
+  const decision = (ids: readonly string[], engine = { name: 'engine', version: '1' }, found?: readonly string[]): Decision => {
+    const made = Object.freeze({
+      outcome: 'hold' as const,
+      decisionId,
+      policyHash: policy,
+      engine,
+      scores: {},
+      rulesFired: ids.map((id) => ({ id, severity: 'high' as const })),
+      hold: { reason: 'test', approverRole: 'lead' },
+    }) as Decision;
+    if (found !== undefined) noteEngineHits(made, found, ids);
+    return made;
+  };
+  const all = async <T>(prefix: string): Promise<T[]> => {
+    const out: T[] = [];
+    for await (const [, entry] of store.scan(prefix)) out.push(entry.value as T);
+    return out;
+  };
+  const phase = async (name: string): Promise<CallerEvidenceRecord[]> => (await all<CallerEvidenceRecord>('evidence/')).filter((r) => r.phase === name);
+  return {
+    T, tool, store, content, request, holdStore, admit, staged, decision, all, phase, decisionId,
+    /** What admission wrote: holds, sealed requests and hold.created events. */
+    written: async () => ({ holds: (await all('hold/')).length, requests: (await all('hold-request/')).length, events: (await all('outbox/')).length }),
+    /** A written record as the journal writer measures it. */
+    bytes: (record: CallerEvidenceRecord): number => committedBytesOf(store, record),
+  };
+}
+
+type LimitsHarness = ReturnType<typeof limitsHarness>;
+
+/** `n` rule IDs of 64 ASCII bytes, distinct. */
+const asciiRules = (n: number): string[] => Array.from({ length: n }, (_, i) => `${i.toString(36).padStart(2, '0')}${'r'.repeat(62)}`);
+/** `n` rule IDs of 64 worst-escaped bytes, distinct. */
+const worstRules = (n: number): string[] => Array.from({ length: n }, (_, i) => worstName(i));
+/** `n` scores named like `names(n)`, each value 25 bytes of JSON. */
+const scoresOf = (names: readonly string[]): Record<string, number> => Object.fromEntries(names.map((name) => [name, -0.0000012345678901234567]));
+/** Arguments `{ note }` whose canonical `{ tool, args }` is exactly `bytes` long. */
+const argsOfBytes = (tool: string, bytes: number): Record<string, unknown> => {
+  const base = Buffer.byteLength(canonicalise({ tool, args: { note: '' } }), 'utf8');
+  const args = { note: 'n'.repeat(bytes - base) };
+  expect(Buffer.byteLength(canonicalise({ tool, args }), 'utf8')).toBe(bytes);
+  return args;
+};
+const statusOf = (result: CallToolResult): string | undefined => (result.isError === true ? undefined : (JSON.parse(textOf(result)) as { status?: string }).status);
+const principalOfBytes = (bytes: number): Principal => {
+  const base = JSON.stringify(ALICE).length;
+  const made = testPrincipal({ subject: ALICE.subject, clientId: ALICE.clientId, userKey: `${ALICE.userKey}${'u'.repeat(bytes - base)}` });
+  expect(Buffer.byteLength(JSON.stringify(made), 'utf8')).toBe(bytes);
+  return made;
+};
+
+describe('hold limits (A-29; 21A-07b)', () => {
+  it('limit 1: 16 rule IDs held, 17 refused hold.too_many_rules, counted on the engine\'s full list before its cap; nothing sealed or stored', async () => {
+    const h = limitsHarness();
+    const args = { note: 'a' };
+    // 16 kept of 16 found.
+    const ok = await h.admit(h.staged(args), h.decision(asciiRules(16), undefined, asciiRules(16)));
+    expect(statusOf(ok)).toBe('held');
+    expect((await h.phase('held'))[0]).toMatchObject({ rulesFired: asciiRules(16) });
+    expect((await h.phase('held'))[0]!.cut).toBeUndefined();
+
+    // 16 kept of 17 found: the engine's cap hid the seventeenth.
+    const g = limitsHarness();
+    const refused = await g.admit(g.staged(args), g.decision(asciiRules(16), undefined, asciiRules(17)));
+    expect(plain(textOf(refused))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await g.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    const [denied] = await g.phase('denied');
+    expect(denied).toMatchObject({ outcome: 'deny', holdId: null });
+    // That rule first, then the engine's hits cut to 16, said so.
+    expect(denied!.rulesFired).toEqual(['hold.too_many_rules', ...asciiRules(15)]);
+    expect(denied!.cut).toEqual(['rulesFired']);
+    expect(denied!.argHash).toBe(contentHashOf(g.content, 'x', canonicalise(args)));
+    expect(await g.phase('held')).toEqual([]);
+
+    // A decision with no recorded full list counts what it lists.
+    const h2 = limitsHarness();
+    expect(plain(textOf(await h2.admit(h2.staged(args), h2.decision(asciiRules(17)))))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await h2.phase('denied'))[0]!.rulesFired[0]).toBe('hold.too_many_rules');
+    // Seventeen hits of one ID are one rule.
+    const h3 = limitsHarness();
+    expect(statusOf(await h3.admit(h3.staged(args), h3.decision(['same'], undefined, Array.from({ length: 17 }, () => 'same'))))).toBe('held');
+  });
+
+  it('limit 1, through the rule engine: a rulebook entry with 16 matching conditions and a crossed threshold fires 17 and is refused; with 15 it holds', async () => {
+    const conditions = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `c${String(i).padStart(2, '0')}`, arg: '/note', op: 'exists' as const }));
+    const withConditions = (n: number): Rulebook => ({
+      ...RULEBOOK,
+      tools: { ...RULEBOOK.tools, export_report: { ...RULEBOOK.tools.export_report!, hold: { approvalThreshold: 0, when: conditions(n), approverRole: 'lead' } } },
+    });
+    const sixteen = holdFixture({ rulebook: withConditions(16) });
+    const plan = await sixteen.plan(ALICE, ['export_report']);
+    const out = await sixteen.call(ALICE, 'export_report', { name: 'r', note: 'x', plan_handle: plan });
+    expect(out).toMatchObject({ stage: 8 });
+    expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
+    const denied = await evidenceOf(sixteen, 'denied');
+    expect(denied).toHaveLength(1);
+    expect(denied[0]!.rulesFired[0]).toBe('hold.too_many_rules');
+    expect(denied[0]!.rulesFired).toHaveLength(16);
+    expect(denied[0]!.cut).toEqual(['rulesFired']);
+    expect(await callHolds(sixteen)).toHaveLength(0);
+    // The threshold alone (no `note`, so no condition matches) holds.
+    expect(heldOf((await sixteen.call(ALICE, 'export_report', { name: 'r', plan_handle: plan })).result).status).toBe('held');
+
+    const fifteen = holdFixture({ rulebook: withConditions(15) });
+    const plan15 = await fifteen.plan(ALICE, ['export_report']);
+    expect(heldOf((await fifteen.call(ALICE, 'export_report', { name: 'r', note: 'x', plan_handle: plan15 })).result).status).toBe('held');
+    expect((await evidenceOf(fifteen, 'held'))[0]!.rulesFired).toHaveLength(16);
+  });
+
+  it('limit 3: a principal of 2,048 bytes of JSON is held, one of 2,049 refused hold.request_too_large with its fact, small arguments or not, before sealing', async () => {
+    const ok = limitsHarness();
+    expect(statusOf(await ok.admit(ok.staged({ note: 'a' }, { principal: principalOfBytes(2048) }), ok.decision(['r'])))).toBe('held');
+    const over = limitsHarness();
+    const out = await over.admit(over.staged({ note: 'a' }, { principal: principalOfBytes(2049) }), over.decision(['r']));
+    expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await over.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    expect(await over.phase('denied')).toEqual([expect.objectContaining({ rulesFired: ['hold.request_too_large'], facts: { 'hold.request_too_large': true } })]);
+    // The request bound still reads as before.
+    const big = limitsHarness();
+    expect(plain(textOf(await big.admit(big.staged(argsOfBytes('x', PERSISTED_LIMITS.heldRequestBytes + 1) as Record<string, unknown>), big.decision(['r']))))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await big.phase('denied'))[0]!.rulesFired).toEqual(['hold.request_too_large']);
+  });
+});
+
+describe('hold admission by exact fitting (A-23, 21A-07b)', () => {
+  const POLICY = `sha384:${'0'.repeat(96)}` as const;
+  const BOUND = PERSISTED_LIMITS.heldRequestBytes;
+  const WORST = worstText(PERSISTED_LIMITS.roleBytes);
+  /** The names the draft's worst vectors use: role, engine strings, the 16 rules and 16 scores, all at the escaping bound. */
+  const worst = { role: WORST, engine: { name: WORST, version: WORST }, rules: worstRules(16), scoreNames: worstRules(16) };
+  const ascii = { role: 'r'.repeat(64), engine: { name: 'e'.repeat(64), version: 'v'.repeat(64) }, rules: asciiRules(16), scoreNames: asciiRules(16).map((id) => `s${id.slice(1)}`) };
+
+  /** One admission, through the real code; the written `held` record, or the refusal. */
+  async function run(
+    h: LimitsHarness,
+    names: { role: string; engine: { name: string; version: string }; rules: readonly string[]; scoreNames: readonly string[] },
+    args: Record<string, unknown>,
+    scores = true,
+  ) {
+    const call = h.staged(args, { role: names.role, ...(scores ? { scores: scoresOf(names.scoreNames) } : {}) });
+    const result = await h.admit(call, h.decision(names.rules, names.engine, names.rules));
+    const [held] = await h.phase('held');
+    return { result, held, status: statusOf(result) };
+  }
+
+  it('H1: a held record of ASCII names (16 rules and scores, a 128-byte tool, role and engine of 64) fits whole', async () => {
+    const tool = 't'.repeat(128);
+    const h = limitsHarness({ profile: 'facts', tool, roles: [ascii.role] });
+    const out = await run(h, ascii, { note: 'a' });
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toBeUndefined();
+    expect(Object.keys(out.held!.scores!)).toHaveLength(16);
+    expect(h.bytes(out.held!)).toBe(FIGURES.H1);
+  });
+
+  it('H2: worst escaping everywhere (a 128-control-character tool, 16 rules, 16 scores) is held after step 4: cut scores, the first 4 kept', async () => {
+    const h = limitsHarness({ profile: 'facts', tool: worstText(128), roles: [WORST] });
+    const out = await run(h, worst, { note: 'a' });
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toEqual(['scores']);
+    expect(Object.keys(out.held!.scores!)).toEqual(worst.scoreNames.slice().sort().slice(0, 4));
+    expect(out.held!.rulesFired).toEqual(worst.rules);
+    expect(h.bytes(out.held!)).toBe(FIGURES.H2);
+    expect(h.bytes(out.held!)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+  });
+
+  it('H3: raw arguments at the held-request bound with ASCII names and tool x fit whole: held, nothing cut', async () => {
+    const h = limitsHarness({ roles: [ascii.role] });
+    const out = await run(h, ascii, argsOfBytes('x', BOUND));
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toBeUndefined();
+    expect(out.held!.args).toEqual(argsOfBytes('x', BOUND));
+    expect(h.bytes(out.held!)).toBe(FIGURES.H3);
+  });
+
+  it('H5: raw arguments at the bound, ASCII rule IDs, worst escaping elsewhere: held after step 4, cut scores, 4 kept', async () => {
+    const h = limitsHarness({ roles: [WORST] });
+    const out = await run(h, { ...worst, rules: ascii.rules }, argsOfBytes('x', BOUND));
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toEqual(['scores']);
+    expect(Object.keys(out.held!.scores!)).toHaveLength(4);
+    expect(h.bytes(out.held!)).toBe(FIGURES.H5);
+  });
+
+  it('H4: raw arguments at the bound with worst escaping everywhere is refused record_too_large, and nothing is held (B-21A-21: the old worst case, with ASCII roles, admitted it)', async () => {
+    const h = limitsHarness({ roles: [WORST] });
+    const out = await run(h, worst, argsOfBytes('x', BOUND));
+    expect(out.status).toBeUndefined();
+    expect(plain(textOf(out.result))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await h.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    expect(out.held).toBeUndefined();
+    const [denied] = await h.phase('denied');
+    expect(denied!.rulesFired).toEqual(['record_too_large']);
+    // Its denied record is written, as every refusal's is.
+    expect(h.bytes(denied!)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+  });
+
+  it('a call the old worst case refused is held: raw arguments at the bound under an ordinary role and principal', async () => {
+    const h = limitsHarness({ roles: ['lead', 'agent'] });
+    const call = h.staged(argsOfBytes('x', BOUND));
+    expect(statusOf(await h.admit(call, h.decision(['r'])))).toBe('held');
+    expect(await h.written()).toEqual({ holds: 1, requests: 1, events: 1 });
+  });
+
+  it('a held record of exactly 16,383 and 16,384 bytes is admitted with its later records fitting, and one of 16,385 is refused record_too_large (the padded fixture: tool x, 1,024-byte facts, worst-escaped names, raw arguments)', async () => {
+    const names = { ...worst, scoreNames: [] as string[] };
+    const admitted = async (target: number) => {
+      // The record grows one byte for each byte of `note`: measure with none, then pad to `target`.
+      const probe = limitsHarness({ roles: [WORST] });
+      const base = probe.bytes((await run(probe, names, { note: '' }, false)).held!);
+      const h = limitsHarness({ roles: [WORST] });
+      const args = { note: 'n'.repeat(target - base) };
+      return { h, args, ...(await run(h, names, args, false)) };
+    };
+    for (const target of [PERSISTED_LIMITS.recordBytes - 1, PERSISTED_LIMITS.recordBytes]) {
+      const { h, args, held, status } = await admitted(target);
+      expect(status).toBe('held');
+      expect(held!.cut).toBeUndefined();
+      expect(h.bytes(held!)).toBe(target);
+      expect(await h.written()).toEqual({ holds: 1, requests: 1, events: 1 });
+      // Every later record of the hold fits: the run's authorized record at its largest, and the sealed request and
+      // the stored hold, which admission measured on the way (the writer refused nothing).
+      expect(h.bytes(runAuthorized(h, 'x', args, FACTS))).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+    }
+    const over = await admitted(PERSISTED_LIMITS.recordBytes + 1);
+    expect(over.status).toBeUndefined();
+    expect(plain(textOf(over.result))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await over.h.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    expect((await over.h.phase('denied')).map((r) => r.rulesFired)).toEqual([['record_too_large']]);
+  });
+
+  it('step 5 is a guard on the longest configured upstream: a run\'s authorized record that would not fit (a 600-character upstream) is refused at admission', async () => {
+    const fits = limitsHarness({ roles: [WORST] });
+    expect(statusOf(await fits.admit(fits.staged(argsOfBytes('x', BOUND), { role: WORST }), fits.decision(['r'])))).toBe('held');
+    const long = limitsHarness({ roles: [WORST], upstream: 'u'.repeat(600) });
+    const out = await long.admit(long.staged(argsOfBytes('x', BOUND), { role: WORST }), long.decision(['r']));
+    expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await long.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    expect((await long.phase('denied')).map((r) => r.rulesFired)).toEqual([['record_too_large']]);
+    // The held record itself fitted: only the run's record decided it.
+    expect(long.bytes(runAuthorized(long, 'x', argsOfBytes('x', BOUND), FACTS))).toBeGreaterThan(PERSISTED_LIMITS.recordBytes);
+  });
+
+  it('step 6 counts the longest configured role by its JSON form: alsoApprovedBy lists the ASCII worst case admitted are refused when a role that JSON escapes is configured (B-21A-21)', async () => {
+    const approvers = (n: number): string[] => Array.from({ length: n }, (_, i) => `a${String(i).padStart(4, '0')}${'r'.repeat(59)}`);
+    const outcome = async (n: number, roles: readonly string[]) => {
+      const h = limitsHarness({ profile: 'facts', alsoApprovedBy: approvers(n), roles });
+      return statusOf(await h.admit(h.staged({ note: 'a' }, { role: 'agent' }), h.decision(['r'])));
+    };
+    // The largest list the ASCII worst case holds.
+    let n = 1;
+    while ((await outcome(n + 1, ['lead'])) === 'held') n += 1;
+    expect(n).toBeGreaterThan(10);
+    expect(await outcome(n, ['lead'])).toBe('held');
+    expect(await outcome(n + 1, ['lead'])).toBeUndefined();
+    // The same list, with a configured role of 64 control characters: its callerRole and two approver roles cost 322 bytes each more.
+    expect(await outcome(n, [WORST])).toBeUndefined();
+  });
+
+  // ─── The records a held call writes later: R1 to R3, and P, at the bounds ─────────────────────────────────
+
+  /** A run's `authorized` record at its largest, rebuilt here from the contracts draft's description (not from admission's code). */
+  const runAuthorized = (h: LimitsHarness, tool: string, args: unknown, facts: Record<string, unknown> | null): CallerEvidenceRecord =>
+    buildCallerEvidence({
+      ts: h.T,
+      phase: 'authorized',
+      decisionId: h.decisionId,
+      principalKey: longDigest('a'),
+      role: WORST,
+      tool,
+      argHash: longDigest('b'),
+      ...(args === undefined ? {} : { args }),
+      outcome: 'allow',
+      rulesFired: ['hold.run'],
+      planId: null,
+      holdId: `hold_${'h'.repeat(32)}`,
+      policyHash: POLICY,
+      facts: facts as never,
+      approval: {
+        decision: 'redispatch',
+        executionId: 'x'.repeat(64),
+        newExecutionId: 'x'.repeat(64),
+        approverKey: longDigest('c'),
+        approverRole: WORST,
+        approverKind: 'verified',
+        selfApproval: false,
+        statementDigest: POLICY,
+        actionDigest: POLICY,
+        attestation: 'A'.repeat(PERSISTED_LIMITS.attestationBytes),
+      },
+    });
+  const FACTS = { effect: 'e'.repeat(PERSISTED_LIMITS.factsBytes - 13) };
+
+  it('R1 and R2: a run\'s authorized record, raw arguments at the bound, the largest approval, fits with the tool x or a 128-control-character tool (they share the bound)', () => {
+    const h = limitsHarness();
+    const r1 = h.bytes(runAuthorized(h, 'x', argsOfBytes('x', BOUND), FACTS));
+    const r2 = h.bytes(runAuthorized(h, worstText(128), argsOfBytes(worstText(128), BOUND), FACTS));
+    expect(r1).toBe(FIGURES.R1);
+    // The tool's name is JSON-escaped in the record (770 bytes against 3), but it shares the bound's bytes with the arguments.
+    expect(r2).toBe(FIGURES.R2);
+    expect(Math.max(r1, r2)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+  });
+
+  it('R3: a run\'s authorized record with facts and no arguments fits with a 128-control-character tool', () => {
+    const h = limitsHarness({ profile: 'facts' });
+    expect(h.bytes(runAuthorized(h, worstText(128), undefined, FACTS))).toBe(FIGURES.R3);
+  });
+
+  it('P: the sealed request at the held-request bound with tool x, a worst-escaped role and a principal of 2,048 bytes fits with room to spare', async () => {
+    const h = limitsHarness({ roles: [WORST] });
+    const principal = principalOfBytes(PERSISTED_LIMITS.heldPrincipalBytes);
+    const call = h.staged(argsOfBytes('x', BOUND), { principal, role: WORST });
+    expect(statusOf(await h.admit(call, h.decision(['r'])))).toBe('held');
+    const sealedRequests: [string, unknown][] = [];
+    for await (const [k, entry] of h.store.scan('hold-request/')) sealedRequests.push([k, entry.value]);
+    expect(sealedRequests).toHaveLength(1);
+    // The sealed request's record, its 154-byte key (`hold-request/` and a keyed digest) included.
+    expect(sealedRequests[0]![0]).toHaveLength(154);
+    const recordBytes = Buffer.byteLength(JSON.stringify(sealedRequests[0]), 'utf8');
+    expect(recordBytes).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+    expect(PERSISTED_LIMITS.recordBytes - recordBytes).toBe(FIGURES.P_SPARE);
+  });
+});
+
+/** The measured sizes of the draft's vectors, as the writer measures them (without `meta`, which 21A-23 adds). */
+const FIGURES = {
+  H1: 5082,
+  H2: 11_883,
+  H3: 13_135,
+  H5: 14_256,
+  R1: 15_913,
+  R2: 15_913,
+  R3: 8500,
+  P_SPARE: 1230,
+};

@@ -1317,6 +1317,57 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     expect(fitRecord(store, D, 'denied')).toMatchObject({ fits: true, record: D });
   });
 
+  it('RC-V2: the later records of a held call, pinned at their attainable maxima (vectors S, A, L; draft §5.3): each fits with worst escaping, so a change that grows one fails here before an admitted hold\'s record can become unwritable', () => {
+    const store = shapedStore('raw', 'u'.repeat(64));
+    let n = 1_000;
+    while (Buffer.byteLength(JSON.stringify({ effect: worstText(n) })) > PERSISTED_LIMITS.factsBytes) n -= 1;
+    const facts = { effect: worstText(n) };
+    const digest = `sha384:${'0'.repeat(96)}` as const;
+    const key = `hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}` as KeyedDigest;
+    const later = (phase: string, extra: Record<string, unknown> = {}): CallerEvidenceRecord =>
+      ({
+        ...worstRecord({ phase: 'authorized', rules: 2 }),
+        phase,
+        decisionId: `dec_AAAAAAAAAAAAAAAAAAAAAA.${phase}`,
+        holdId: `hold_${'h'.repeat(32)}`,
+        facts,
+        ...extra,
+      }) as unknown as CallerEvidenceRecord;
+    const approvalOf = (extra: Record<string, unknown>) => ({
+      approverKey: key,
+      approverRole: worstText(PERSISTED_LIMITS.roleBytes),
+      approverKind: 'verified',
+      selfApproval: false,
+      statementDigest: digest,
+      actionDigest: digest,
+      attestation: 'A'.repeat(PERSISTED_LIMITS.attestationBytes),
+      ...extra,
+    });
+
+    // S: `completed` (with `toolError`), `uncertain` and `expired`, two worst-escaped rules each.
+    const completed = sizeOf(store, later('completed', { toolError: true }));
+    const uncertain = sizeOf(store, later('uncertain'));
+    const expired = sizeOf(store, later('expired'));
+    expect([completed, uncertain, expired]).toEqual([4_118, 4_101, 4_093]);
+    // A: the `approval` record, a 4,096-byte attestation.
+    const approval = sizeOf(store, later('approval', { rulesFired: [worstName(0)], approval: approvalOf({ decision: 'approve' }) }));
+    expect(approval).toBe(8_714);
+    // L: the `dead_letter` record of an accepted override: 500 characters each escaped to 10 bytes of JSON, a 256-byte
+    // proof reference, a 64-byte execution ID and an attestation. A refused action's record carries a subset.
+    const override = approvalOf({
+      decision: 'settle_not_done',
+      executionId: 'x'.repeat(64),
+      proofRef: 'p'.repeat(PERSISTED_LIMITS.resultRefBytes),
+      override: true,
+      reason: '\\u{e01ef}'.repeat(PERSISTED_LIMITS.overrideReasonChars),
+    });
+    const deadLetter = sizeOf(store, later('dead_letter', { rulesFired: [worstName(0)], approval: override }));
+    expect(deadLetter).toBe(14_113);
+    for (const bytes of [completed, uncertain, expired, approval, deadLetter]) expect(bytes).toBeLessThanOrEqual(LIMIT);
+    // Held at 8 attempts, an `uncertain` record names the earlier attempts' rules: the rule list stays within the 16.
+    expect(sizeOf(store, later('uncertain', { rulesFired: names16() }))).toBeLessThanOrEqual(LIMIT);
+  });
+
   it('RC-13: 10,000 seeded legal records: no record fitting returns as fitting is over 16,384 as the store commits it; what it cut is named in `cut`; the writer takes every one', async () => {
     const memory = createMemoryStateStore();
     const store = withUpstreamEvidence(memory, () => 'up');
@@ -1428,3 +1479,8 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     expect(Object.keys(denied!.scores!)).toHaveLength(4);
   });
 });
+
+/** 16 rule IDs of 64 worst-escaped bytes. */
+function names16(): string[] {
+  return Array.from({ length: 16 }, (_, i) => worstName(i));
+}

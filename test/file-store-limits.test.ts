@@ -294,22 +294,30 @@ describe('the batch limits', () => {
 describe('metrics().records: recordTooLargeAtHold', () => {
   const SCHEMAS: Record<string, StrictSchema> = {
     export_report: { type: 'object', properties: { name: { type: 'string' }, note: { type: 'string' } }, required: ['name'] },
+    // The same tool, approvable by 250 roles of 64 bytes: its stored hold can't fit the record limit (the guard of draft 5.3).
+    bulk_export: { type: 'object', properties: { name: { type: 'string' }, note: { type: 'string' } }, required: ['name'] },
     note: { type: 'object', properties: { text: { type: 'string' } } },
   };
   const NAMES = Object.keys(SCHEMAS);
+  const APPROVERS = Array.from({ length: 250 }, (_, i) => `ap${String(i).padStart(3, '0')}${'r'.repeat(59)}`);
   const RULEBOOK: Rulebook = {
     version: 1,
     tools: {
       export_report: { needsPlan: true, effect: 'export data', sideEffects: 'none', hold: { approvalThreshold: 0, approverRole: 'lead' } },
+      bulk_export: { needsPlan: true, effect: 'export data', sideEffects: 'none', hold: { approvalThreshold: 0, approverRole: 'lead', alsoApprovedBy: APPROVERS } },
       note: { needsPlan: false },
     },
     planApproverRole: 'lead',
-    planCaps: { '*': { tools: { export_report: { calls: 10 } }, maxExpiresInSeconds: 86_400 } },
+    planCaps: { '*': { tools: { export_report: { calls: 10 }, bulk_export: { calls: 10 } }, maxExpiresInSeconds: 86_400 } },
   };
-  const ROLES = { agent: { tools: ['export_report', 'note'] }, lead: { tools: ['note'] } };
+  const ROLES = {
+    agent: { tools: ['export_report', 'bulk_export', 'note'] },
+    lead: { tools: ['note'] },
+    ...Object.fromEntries(APPROVERS.map((name) => [name, { tools: ['note'] }])),
+  };
   const ALICE: Principal = testPrincipal({ kind: 'verified', issuer: 'https://issuer.test.invalid', subject: 'person-a', clientId: 'person-a-app', tenant: 'corp/t1' });
 
-  it('a held call whose worst-case authorized record would not fit is denied and counted; a call that fits is held', async () => {
+  it('a held call whose stored hold would not fit the record limit is denied and counted; a call that fits, near the request bound too, is held (21A-07b)', async () => {
     const tools: BuildToolDefinition[] = NAMES.map((name) => ({
       name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => `done ${name}`,
     }));
@@ -328,21 +336,25 @@ describe('metrics().records: recordTooLargeAtHold', () => {
     });
     cleanups.push(() => gate.destroy());
     const signal = new AbortController().signal;
-    const declared = JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'reports', tools: ['export_report'] }, signal))) as Record<string, unknown>;
+    const declared = JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'reports', tools: ['export_report', 'bulk_export'] }, signal))) as Record<string, unknown>;
     expect(declared.status).toBe('approved');
     const plan = declared.plan_handle as string;
 
-    // Under heldRequestBytes, but too large for the worst-case authorized record (raw arguments): record_too_large.
+    // Under heldRequestBytes the run's authorized record is sized by its own fields: nothing of the old worst case.
     const near = 'n'.repeat(PERSISTED_LIMITS.heldRequestBytes - 200);
-    const refused = await gate.callTool(ALICE, 'export_report', { name: 'r', note: near, plan_handle: plan }, signal);
+    const nearHeld = await gate.callTool(ALICE, 'export_report', { name: 'r', note: near, plan_handle: plan }, signal);
+    expect((JSON.parse(textOf(nearHeld)) as Record<string, unknown>).status).toBe('held');
+    expect(gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0 });
+    // A tool whose stored hold can't fit the limit (250 approver roles) is refused at admission, and counted.
+    const refused = await gate.callTool(ALICE, 'bulk_export', { name: 'r', note: 'x', plan_handle: plan }, signal);
     expect(refused.isError).toBe(true);
     expect(textOf(refused)).toMatch(/^Refused\./);
     expect(gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 1 });
-    expect(gate.decisionMetrics()).toMatchObject({ denied: 1, held: 0 });
+    expect(gate.decisionMetrics()).toMatchObject({ denied: 1, held: 1 });
 
     const fits = await gate.callTool(ALICE, 'export_report', { name: 'r', note: 'n'.repeat(1024), plan_handle: plan }, signal);
     expect((JSON.parse(textOf(fits)) as Record<string, unknown>).status).toBe('held');
     expect(gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 1 });
-    expect(gate.decisionMetrics()).toMatchObject({ denied: 1, held: 1 });
+    expect(gate.decisionMetrics()).toMatchObject({ denied: 1, held: 2 });
   });
 });
