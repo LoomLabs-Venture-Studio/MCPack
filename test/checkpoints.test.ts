@@ -109,6 +109,7 @@ interface ReferenceStore extends CheckpointStore {
 function memoryCheckpointStore(held: Checkpoint[] = []): ReferenceStore {
   const store: ReferenceStore = {
     location: 'remote',
+    destination: 'test:location-110',
     held,
     log: [],
     async latest() {
@@ -132,6 +133,7 @@ function memoryCheckpointStore(held: Checkpoint[] = []): ReferenceStore {
 function anchoredSink(store: CheckpointStore): EvidenceSink {
   return {
     name: 'anchored',
+    destination: 'test:name-133',
     checkpoints: store,
     write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }),
     close: async () => undefined,
@@ -140,7 +142,7 @@ function anchoredSink(store: CheckpointStore): EvidenceSink {
 
 /** A sink without checkpoints. */
 function plainSink(): EvidenceSink {
-  return { name: 'plain', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }), close: async () => undefined };
+  return { name: 'plain', destination: 'test:name-143', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }), close: async () => undefined };
 }
 
 // ─── A served deployment over a journal ────────────────────────────────────────
@@ -448,7 +450,7 @@ describe('T-C4: rollback and rewrite against the checkpoint store (ADR-001 §4.5
     const d = await deployment();
     const store = memoryCheckpointStore();
     let aborted: AbortSignal | undefined;
-    const never: CheckpointStore = { location: 'remote', append: store.append, latest: (s) => ((aborted = s), new Promise(() => undefined)) };
+    const never: CheckpointStore = { location: 'remote', destination: 'test:location-451', append: store.append, latest: (s) => ((aborted = s), new Promise(() => undefined)) };
     const timers: number[] = [];
     const checkpointTimer: CheckpointTimer = (ms, fire) => {
       timers.push(ms);
@@ -650,6 +652,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const appended: Checkpoint[] = [];
     const flaky: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-651',
       latest: store.latest,
       append: async (cp, s) => {
         appended.push(cp);
@@ -757,6 +760,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const signals: AbortSignal[] = [];
     const store: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-758',
       latest: async () => L0,
       // Never answers, and ignores its signal.
       append: (_cp, s) => {
@@ -786,6 +790,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const signals: AbortSignal[] = [];
     const store: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-787',
       latest: async () => L0,
       append: (_cp, s) => {
         signals.push(s);
@@ -1521,7 +1526,7 @@ describe('checkpoints: validation, the store read, the matcher and the file form
   });
 
   it('readLatestCheckpoint refuses an invalid answer, another deployment, a throw and a timeout; an empty store is null', async () => {
-    const store = (latest: () => Promise<unknown>): CheckpointStore => ({ location: 'remote', append: async () => ({ ok: true }), latest: latest as CheckpointStore['latest'] });
+    const store = (latest: () => Promise<unknown>): CheckpointStore => ({ location: 'remote', destination: 'test:location-1524', append: async () => ({ ok: true }), latest: latest as CheckpointStore['latest'] });
     const read = (s: CheckpointStore, timer?: CheckpointTimer) => readLatestCheckpoint(s, { deployment: DEPLOYMENT, ...(timer === undefined ? {} : { timer }) });
     expect(await read(store(async () => null))).toBeNull();
     expect(await read(store(async () => base))).toEqual(base);
@@ -1667,17 +1672,17 @@ describe('startup anchor: the extend step', () => {
     diverging.anchor.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
     await expect(diverging.anchor.extend(diverging.context)).rejects.toThrow('the journal was rewritten after the store anchored it');
 
-    const failing: CheckpointStore = { location: 'local', latest: async () => null, append: async () => ({ ok: false }) as never };
+    const failing: CheckpointStore = { location: 'local', destination: 'test:location-1670', latest: async () => null, append: async () => ({ ok: false }) as never };
     const failed = await anchorOver(failing);
     failed.anchor.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
     await expect(failed.anchor.extend(failed.context)).rejects.toThrow(checkpointAppendFailed(1, 'it answered an object'));
-    const throwing: CheckpointStore = { location: 'local', latest: async () => null, append: async () => Promise.reject('nope') };
+    const throwing: CheckpointStore = { location: 'local', destination: 'test:location-1674', latest: async () => null, append: async () => Promise.reject('nope') };
     const thrown = await anchorOver(throwing);
     thrown.anchor.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
     await expect(thrown.anchor.extend(thrown.context)).rejects.toThrow(checkpointAppendFailed(1, 'the string "nope"'));
     // An append that never answers: the timeout (through an injected timer) refuses.
     let appendSignal: AbortSignal | undefined;
-    const silent: CheckpointStore = { location: 'remote', latest: async () => null, append: (_cp, s) => ((appendSignal = s), new Promise(() => undefined)) };
+    const silent: CheckpointStore = { location: 'remote', destination: 'test:location-1680', latest: async () => null, append: (_cp, s) => ((appendSignal = s), new Promise(() => undefined)) };
     const timers: number[] = [];
     const quiet = new StartupAnchor({ store: silent, deployment: DEPLOYMENT, declared: true, timer: (ms, fire) => (timers.push(ms), setImmediate(fire), () => undefined) }, null);
     quiet.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
@@ -1717,7 +1722,7 @@ describe('I-10: a remote checkpoint store takes appends only from the drain duty
   it("I-10: before each append to a remote store the duty's fence is read fresh; a copy whose epoch was overtaken appends nothing", async () => {
     const dutyRecord = dutyKey('drain');
     const appended: number[] = [];
-    const remote: CheckpointStore = { location: 'remote', latest: async () => null, append: async (cp) => (appended.push(cp.seq), { ok: true }) };
+    const remote: CheckpointStore = { location: 'remote', destination: 'test:location-1720', latest: async () => null, append: async (cp) => (appended.push(cp.seq), { ok: true }) };
     const local: CheckpointStore = { ...remote, location: 'local' };
     const versions = new Map<string, number>([[dutyRecord, 5]]);
     const freshReads: string[] = [];

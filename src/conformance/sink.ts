@@ -207,7 +207,7 @@ function nameOf(sink: EvidenceSink): string {
 function nameTaken(sink: EvidenceSink): boolean {
   try {
     const name: unknown = sink.name;
-    readEvidenceConfig({ sink: { name, write: () => Promise.reject(new Error('unused')), close: () => Promise.resolve() } }, true);
+    readEvidenceConfig({ sink: { name, destination: 'conformance:name-check', write: () => Promise.reject(new Error('unused')), close: () => Promise.resolve() } }, true);
     return true;
   } catch {
     return false;
@@ -744,6 +744,7 @@ async function drains(run: CheckRun): Promise<CheckOutcome> {
     }));
   const observed: EvidenceSink = {
     name: 'conformance-b1',
+    destination: 'conformance:b1',
     write: async (batch, signal) => {
       const n = (writes += 1);
       const contiguous = batch.every((r, i) => r.evidenceSeq === batch[0]!.evidenceSeq + i);

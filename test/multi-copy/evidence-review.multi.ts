@@ -93,10 +93,12 @@ if (opt.sink === 'file') {
   let first = true;
   sink = {
     name: 'slow',
+    destination: file.destination,
     write: (batch, signal) => file.write(batch, signal),
     close: () => file.close(),
     checkpoints: {
       location: 'local',
+      destination: file.checkpoints.destination,
       latest: (signal) => file.checkpoints.latest(signal),
       append: async (cp, signal) => {
         if (first) {
@@ -109,7 +111,7 @@ if (opt.sink === 'file') {
     },
   };
 } else {
-  sink = { name: 'plain', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1].evidenceSeq }), close: async () => undefined };
+  sink = { name: 'plain', destination: 'memory:plain', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1].evidenceSeq }), close: async () => undefined };
 }
 let started;
 try {

@@ -590,6 +590,7 @@ async function servedHolding(
 function checkpointStore(): CheckpointStore & { held: Checkpoint[] } {
   const s = {
     location: 'remote' as const,
+    destination: 'test:switch',
     held: [] as Checkpoint[],
     async latest() {
       return s.held[s.held.length - 1] ?? null;
@@ -938,7 +939,7 @@ describe('switch: edges', () => {
   it('a switch with a sink that keeps no checkpoints logs that it isn\'t anchored outside the journal', async () => {
     const h = await home();
     const table = lockTable();
-    const sink = { name: 'plain', write: async (batch: readonly { evidenceSeq: number }[]) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }), close: async () => undefined };
+    const sink = { name: 'plain', destination: 'test:plain', write: async (batch: readonly { evidenceSeq: number }[]) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }), close: async () => undefined };
     const a = await served(h, table, 1, 'c1', {}, { sink });
     expect(a.journal!.compaction()).toBeDefined();
     await a.journal!.compaction()!.tick();

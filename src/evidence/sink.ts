@@ -29,6 +29,7 @@
  */
 
 import type { Checkpoint, CheckpointStore, EvidenceRecord, EvidenceSink } from '../contracts.js';
+import { hasLoneSurrogate } from '../canonical.js';
 import { describeValue } from '../roles.js';
 import { fileSinkReopen } from './file-sink.js';
 
@@ -131,6 +132,25 @@ export function readEvidenceConfig(value: unknown, hasJournal: boolean): Resolve
   });
 }
 
+/** The longest `destination`, in UTF-8 bytes (draft §1.7, A-32). */
+const DESTINATION_MAX_BYTES = 512;
+
+/**
+ * An adapter's `destination` (A-32), read once: a string of 1 to 512 UTF-8 bytes without a lone surrogate or a NUL,
+ * or the refusal. The refusal names what was given by kind, never its content (it may be a place the operator
+ * keeps private).
+ */
+function readDestination(value: unknown, label: string): string {
+  const rule = 'must be a string of 1 to 512 UTF-8 bytes, without a lone surrogate or a NUL';
+  if (typeof value !== 'string') throw new Error(`MCPack: ${label} ${rule}, but it is ${describeValue(value)}.`);
+  const bytes = Buffer.byteLength(value, 'utf8');
+  if (bytes < 1) throw new Error(`MCPack: ${label} ${rule}, but it is the string "".`);
+  if (bytes > DESTINATION_MAX_BYTES) throw new Error(`MCPack: ${label} ${rule}, but it is a string of ${bytes} bytes.`);
+  if (hasLoneSurrogate(value)) throw new Error(`MCPack: ${label} ${rule}, but it is a string with a lone surrogate.`);
+  if (value.includes('\u0000')) throw new Error(`MCPack: ${label} ${rule}, but it is a string with a NUL.`);
+  return value;
+}
+
 /**
  * `config.evidence.sink`: an `EvidenceSink`, each field read once into a
  * frozen adapter; undefined for the default. MCPack's own file sink
@@ -157,8 +177,10 @@ function readSink(value: unknown): EvidenceSink | undefined {
     throw new Error(`MCPack: config.evidence.sink must be ${shape}: write and close must be functions.`);
   }
   const store = checkpoints === undefined ? undefined : readCheckpointStore(checkpoints);
+  const destination = readDestination(sink.destination, 'config.evidence.sink.destination');
   return Object.freeze({
     name,
+    destination,
     write: (batch: readonly EvidenceRecord[], signal: AbortSignal) => (write as EvidenceSink['write']).call(sink, batch, signal),
     close: () => (close as EvidenceSink['close']).call(sink),
     ...(store === undefined ? {} : { checkpoints: store }),
@@ -178,8 +200,10 @@ function readCheckpointStore(value: unknown): CheckpointStore {
   if ((location !== 'local' && location !== 'remote') || typeof append !== 'function' || typeof latest !== 'function') {
     throw new Error(`MCPack: config.evidence.sink.checkpoints must be ${shape}.`);
   }
+  const destination = readDestination(store.destination, 'config.evidence.sink.checkpoints.destination');
   return Object.freeze({
     location,
+    destination,
     append: (cp: Checkpoint, signal: AbortSignal) => (append as CheckpointStore['append']).call(store, cp, signal),
     latest: (signal: AbortSignal) => (latest as CheckpointStore['latest']).call(store, signal),
   });

@@ -174,11 +174,13 @@ interface Checkpoint0 {
 }
 interface CheckpointStore0 {
   readonly location: 'local' | 'remote';
+  readonly destination: string;
   append(cp: Checkpoint0, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }>;
   latest(signal: AbortSignal): Promise<Checkpoint0 | null>;
 }
 interface EvidenceSink0 {
   readonly name: string;
+  readonly destination: string;
   write(batch: readonly root.EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   readonly checkpoints?: CheckpointStore0;
   close(): Promise<void>;

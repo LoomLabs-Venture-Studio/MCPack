@@ -77,6 +77,7 @@ const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url
 const file = fileEvidenceSink({ dir: cfg.evidenceDir });
 const sink = {
   name: 'logged',
+  destination: file.destination,
   write: async (batch, signal) => {
     if (opt.writeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, opt.writeDelayMs));
     const ack = await file.write(batch, signal);

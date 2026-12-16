@@ -109,6 +109,7 @@ function storeOf(h: JournalHome, extra: Partial<Parameters<typeof createFileStat
 function checkpointStore(): CheckpointStore & { held: Checkpoint[]; down: boolean } {
   const s = {
     location: 'remote' as const,
+    destination: 'test:compaction',
     held: [] as Checkpoint[],
     down: false,
     async latest() {

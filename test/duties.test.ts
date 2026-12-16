@@ -2082,6 +2082,7 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
     let hang: ((v: { ackedThroughSeq: number }) => void) | undefined;
     const sink: EvidenceSink = {
       name: 'test',
+      destination: 'test:name-2083',
       write: async (batch, signal) => {
         writes.push(batch.map((r) => r.evidenceSeq));
         if (hang !== undefined || signal.aborted) return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))));
@@ -2168,7 +2169,7 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
       },
       catchUp: async () => undefined,
     };
-    const sink: EvidenceSink = { name: 'test', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
+    const sink: EvidenceSink = { name: 'test', destination: 'test:name-2171', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
     await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 2 ** 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
     // The fence names version 5; the record was restated under 6 (another copy's compaction). A report renews it.
@@ -2444,6 +2445,7 @@ describe('checkpoints go with the drain duty (19-13 carry)', () => {
     let fail = false;
     const store = (location: 'local' | 'remote') => ({
       location,
+      destination: 'test:duties-store',
       latest: async () => null,
       append: async (cp: { seq: number }) => {
         if (fail) throw new Error('disk');
@@ -2510,7 +2512,7 @@ describe('checkpoints go with the drain duty (19-13 carry)', () => {
     // The record was restated (another copy's compaction): version 6 now.
     const journal = { get: async () => ({ version: 6, value: { v: 0, epoch: 1, writer: 2, at: 1 } }) };
     const appended: number[] = [];
-    const remote = { location: 'remote' as const, latest: async () => null, append: async (cp: { seq: number }) => (appended.push(cp.seq), { ok: true as const }) };
+    const remote = { location: 'remote' as const, destination: 'test:duties-remote', latest: async () => null, append: async (cp: { seq: number }) => (appended.push(cp.seq), { ok: true as const }) };
     const fenced = fencedCheckpoints(remote, { drainDuty: duty, store: journal } as unknown as Parameters<typeof fencedCheckpoints>[1]);
     const signal = new AbortController().signal;
     await expect(fenced.append({ seq: 1 } as never, signal)).rejects.toThrow('the drain duty has moved to another copy');
@@ -2739,6 +2741,7 @@ describe('served copies with duties', () => {
     // A sink that never acknowledges (a write waits until it is aborted): no position is stored until the test says so.
     const sink: EvidenceSink = {
       name: 'never',
+      destination: 'test:name-2740',
       write: (_batch, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')))),
       close: async () => undefined,
     };
@@ -2785,7 +2788,7 @@ describe('served copies with duties', () => {
   });
 
   it('carry 27: duties split across two served copies; one compacts; the other\'s drain, sweep and hold-event delivery report their refused commits and go on at once, with no beat or retry (timers off); one warning per duty', async () => {
-    const sink: EvidenceSink = { name: 'plain', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
+    const sink: EvidenceSink = { name: 'plain', destination: 'test:name-2788', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
     const s = await servedCopies({ holdEvents: true, sink });
     const a = await s.start();
     const logs: string[] = [];
@@ -2830,6 +2833,7 @@ describe('served copies with duties', () => {
     const sinkGate = { blocked: false, waiting: [] as (() => void)[] };
     const sink: EvidenceSink = {
       name: 'gated',
+      destination: 'test:name-2831',
       write: async (batch, signal) => {
         if (sinkGate.blocked) {
           await new Promise<void>((resolve, reject) => {
@@ -2912,6 +2916,7 @@ describe('served copies with duties', () => {
     let hung = 0;
     const sink: EvidenceSink = {
       name: 'hangs-once',
+      destination: 'test:name-2913',
       write: async (batch) => {
         if (hangNext) {
           hangNext = false;
@@ -2972,6 +2977,7 @@ describe('served copies with duties', () => {
     let top: Checkpoint | null = null;
     const checkpoints: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-2973',
       latest: async () => top,
       append: async (cp) => {
         if (hangNext) {
@@ -2985,6 +2991,7 @@ describe('served copies with duties', () => {
     };
     const sink: EvidenceSink = {
       name: 'plain-with-checkpoints',
+      destination: 'test:name-2986',
       write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }),
       close: async () => void (closed += 1),
       checkpoints,

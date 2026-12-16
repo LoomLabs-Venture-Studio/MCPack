@@ -198,6 +198,7 @@ function fakeSink(answer: (batch: readonly EvidenceRecord[], signal: AbortSignal
   const seen: number[][] = [];
   const sink: EvidenceSink & { seen: number[][] } = {
     name: 'fake',
+    destination: 'test:name-199',
     seen,
     write: async (batch, s) => {
       seen.push(batch.map((r) => r.evidenceSeq));
@@ -469,7 +470,7 @@ describe('fileEvidenceSink (§6.3)', () => {
     expect(fileSinkReopen(null)).toBeUndefined();
     expect(fileSinkReopen('file')).toBeUndefined();
     expect(Object.getOwnPropertySymbols(sink)).toEqual([]);
-    expect(Object.keys(sink).sort()).toEqual(['checkpoints', 'close', 'name', 'write']);
+    expect(Object.keys(sink).sort()).toEqual(['checkpoints', 'close', 'destination', 'name', 'write']);
   });
 
   it('cuts a torn last line (an unacknowledged write) when it opens', async () => {
@@ -1450,6 +1451,7 @@ describe('config.evidence (§6.1)', () => {
     const calls: string[] = [];
     const store = {
       location: 'remote' as const,
+      destination: 's3://store/chain',
       append: async function (this: unknown) {
         calls.push(this === store ? 'append on store' : 'append');
         return { ok: true as const };
@@ -1458,6 +1460,7 @@ describe('config.evidence (§6.1)', () => {
     };
     const sink = {
       name: 'mine',
+      destination: 's3://sink/records',
       checkpoints: store,
       write: async function (this: unknown, batch: readonly EvidenceRecord[]) {
         calls.push(this === sink ? 'write on sink' : 'write');
@@ -1477,7 +1480,9 @@ describe('config.evidence (§6.1)', () => {
     expect(read.checkpoints!.location).toBe('remote');
     await read.close();
     expect(calls).toEqual(['write on sink', 'append on store', 'close']);
-    expect(readEvidenceConfig({ sink: { name: 'x', write: async () => ({ ackedThroughSeq: 0 }), close: async () => undefined } }, true)!.sink!.checkpoints).toBeUndefined();
+    expect(read.destination).toBe('s3://sink/records');
+    expect(read.checkpoints!.destination).toBe('s3://store/chain');
+    expect(readEvidenceConfig({ sink: { name: 'x', destination: 'x:y', write: async () => ({ ackedThroughSeq: 0 }), close: async () => undefined } }, true)!.sink!.checkpoints).toBeUndefined();
 
     const shape = 'MCPack: config.evidence.sink must be an EvidenceSink { name, write, close, checkpoints? }';
     expect(() => readEvidenceConfig({ sink: 'file' }, true)).toThrow(`${shape}, but it is`);
@@ -1692,5 +1697,76 @@ describe('readFileSinkRecords (20-CONTRACTS-DRAFT §5.4)', () => {
     for (const [value, described] of [['', 'the string ""'], [undefined, 'undefined'], [7, 'number 7']] as const) {
       expect((await rejection(readFileSinkRecords(value as never))).message).toBe(`MCPack: readFileSinkRecords needs dir, the file sink's directory, but it is ${described}.`);
     }
+  });
+});
+
+// ─── `destination` (21A-03; contracts draft §1.7, A-32) ─────────────────────────
+
+describe('21A-03: EvidenceSink.destination and CheckpointStore.destination (A-32)', () => {
+  const store = (destination: unknown) => ({ destination, location: 'remote' as const, append: async () => ({ ok: true as const }), latest: async () => null });
+  const sinkWith = (destination: unknown, checkpoints?: unknown) => ({
+    name: 'mine',
+    destination,
+    write: async () => ({ ackedThroughSeq: 0 }),
+    close: async () => undefined,
+    ...(checkpoints === undefined ? {} : { checkpoints }),
+  });
+  /** Bad destinations of one length or content: a lone high or low surrogate, a NUL, empty, one byte over 512. */
+  const bad: readonly (readonly [unknown, string])[] = [
+    [undefined, 'undefined'],
+    [7, 'number 7'],
+    ['', 'the string ""'],
+    ['a'.repeat(513), 'a string of 513 bytes'],
+    ['é'.repeat(256) + 'a', 'a string of 513 bytes'],
+    ['bucket\ud800', 'a string with a lone surrogate'],
+    ['bucket\udc00x', 'a string with a lone surrogate'],
+    ['bucket\u0000x', 'a string with a NUL'],
+  ];
+  const rule = 'must be a string of 1 to 512 UTF-8 bytes, without a lone surrogate or a NUL';
+
+  it('a sink without a valid destination refuses startup with its own message; 512 bytes pass', () => {
+    for (const [value] of bad) {
+      expect(() => readEvidenceConfig({ sink: sinkWith(value) }, true)).toThrow(`MCPack: config.evidence.sink.destination ${rule}, but it is`);
+    }
+    expect(readEvidenceConfig({ sink: sinkWith('a'.repeat(512)) }, true)!.sink!.destination).toBe('a'.repeat(512));
+    expect(readEvidenceConfig({ sink: sinkWith('é'.repeat(256)) }, true)!.sink!.destination).toBe('é'.repeat(256));
+    expect(readEvidenceConfig({ sink: sinkWith('s3://bucket/prefix') }, true)!.sink!.destination).toBe('s3://bucket/prefix');
+  });
+
+  it('a store without a valid destination refuses startup with its own message; 512 bytes pass', () => {
+    for (const [value] of bad) {
+      expect(() => readEvidenceConfig({ sink: sinkWith('s3://x', store(value)) }, true)).toThrow(
+        `MCPack: config.evidence.sink.checkpoints.destination ${rule}, but it is`,
+      );
+    }
+    const read = readEvidenceConfig({ sink: sinkWith('s3://x', store('b'.repeat(512))) }, true)!.sink!;
+    expect(read.checkpoints!.destination).toBe('b'.repeat(512));
+  });
+
+  it('is read once: a getter that answers differently the second time changes nothing', () => {
+    let reads = 0;
+    let storeReads = 0;
+    const checkpoints = store('unused');
+    Object.defineProperty(checkpoints, 'destination', { get: () => `store-${(storeReads += 1)}`, enumerable: true });
+    const sink = sinkWith('unused', checkpoints);
+    Object.defineProperty(sink, 'destination', { get: () => `dest-${(reads += 1)}`, enumerable: true });
+    const adapted = readEvidenceConfig({ sink }, true)!.sink!;
+    expect([adapted.destination, adapted.destination]).toEqual(['dest-1', 'dest-1']);
+    expect([adapted.checkpoints!.destination, adapted.checkpoints!.destination]).toEqual(['store-1', 'store-1']);
+    expect([reads, storeReads]).toEqual([1, 1]);
+    expect(Object.isFrozen(adapted)).toBe(true);
+    expect(Object.isFrozen(adapted.checkpoints)).toBe(true);
+  });
+
+  it('fileEvidenceSink names its directory and its checkpoints file, with file:', () => {
+    const sink = fileEvidenceSink({ dir: '/var/lib/mcpack/evidence' });
+    expect(sink.destination).toBe('file:/var/lib/mcpack/evidence');
+    expect(sink.checkpoints!.destination).toBe('file:/var/lib/mcpack/evidence/checkpoints.jsonl');
+    expect(readEvidenceConfig({ sink }, true)!.sink!.destination).toBe('file:/var/lib/mcpack/evidence');
+  });
+
+  it('fileEvidenceSink refuses a directory too long to name in 512 bytes', () => {
+    expect(() => fileEvidenceSink({ dir: '/' + 'd'.repeat(500) })).toThrow("MCPack: fileEvidenceSink's dir is too long");
+    expect(fileEvidenceSink({ dir: '/' + 'd'.repeat(480) }).checkpoints!.destination).toHaveLength('file:/'.length + 480 + '/checkpoints.jsonl'.length);
   });
 });

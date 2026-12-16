@@ -2399,6 +2399,7 @@ export function fencedCheckpoints(
   };
   return Object.freeze({
     location: store.location,
+    destination: store.destination,
     latest: (signal: AbortSignal) => store.latest(signal),
     append: (cp: Parameters<CheckpointStore['append']>[0], signal: AbortSignal) => {
       const duty = slot.drainDuty;

@@ -87,6 +87,7 @@ function deploymentKeys(): DeploymentKeysConfig {
 function switchableSink(): EvidenceSink & { up: boolean; seen: number[] } {
   const sink = {
     name: 'switchable',
+    destination: 'test:d9',
     up: false,
     seen: [] as number[],
     write: async (batch: readonly EvidenceRecord[]) => {
