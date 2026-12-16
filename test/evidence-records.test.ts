@@ -1317,6 +1317,35 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     expect(fitRecord(store, D, 'denied')).toMatchObject({ fits: true, record: D });
   });
 
+  it('RC-W: vectors W and W-raw (draft §5.3) rebuilt with the real builders, without `meta` (21A-23 re-asserts both): a watch `authorized` record fits by steps 1 to 7, its watch fields and rules never cut', () => {
+    const store = shapedStore('raw', 'u'.repeat(64));
+    let n = 1_000;
+    while (Buffer.byteLength(JSON.stringify({ effect: worstText(n) })) > PERSISTED_LIMITS.factsBytes) n -= 1;
+    const facts = { effect: worstText(n) };
+    const watchFields = {
+      facts,
+      wouldBe: { outcome: 'hold', stage: 'hold' },
+      cumulativeSkipped: ['approval_window', 'plan_admission', 'plan_usage', 'rolling_cap'],
+    };
+    // W: 16 worst-escaped rules and scores, every watch field.
+    const W = { ...worstRecord({ phase: 'authorized', rules: 16, scores: 16 }), ...watchFields } as unknown as CallerEvidenceRecord;
+    // Without `meta` (the draft's 18,557 includes its 3,911 at most) the record is 16,063 bytes and fits as built: the plan's
+    // "cut: ['scores'] until meta exists" doesn't hold, since nothing needs cutting; 21A-23 re-asserts W with `meta`.
+    expect(sizeOf(store, W)).toBe(16_063);
+    const fittedW = fitRecord(store, W, 'denied');
+    expect(fittedW).toMatchObject({ fits: true, record: W });
+    expect(fittedW.record).not.toHaveProperty('cut');
+    // W-raw: the same under `raw`, with a 12,000-byte argument: the arguments go, then the scores.
+    const raw = { ...worstRecord({ phase: 'authorized', rules: 16, scores: 16, args: { text: 'x'.repeat(12_000) } }), ...watchFields } as unknown as CallerEvidenceRecord;
+    const fittedRaw = fitRecord(store, raw, 'denied');
+    expect(fittedRaw.fits).toBe(true);
+    expect(fittedRaw.record.cut).toEqual(['args', 'scores']);
+    expect(fittedRaw.record).not.toHaveProperty('args');
+    expect(fittedRaw.record.wouldBe).toEqual(watchFields.wouldBe);
+    expect(fittedRaw.record.cumulativeSkipped).toEqual(watchFields.cumulativeSkipped);
+    expect(fittedRaw.bytes).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+  });
+
   it('RC-V2: the later records of a held call, pinned at their attainable maxima (vectors S, A, L; draft §5.3): each fits with worst escaping, so a change that grows one fails here before an admitted hold\'s record can become unwritable', () => {
     const store = shapedStore('raw', 'u'.repeat(64));
     let n = 1_000;
@@ -1404,14 +1433,14 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
   });
 
   // A gate with no rulebook (the unreserved path) and a configured engine, under the raw profile.
-  function rawGate(engine: RiskEngine, profile: 'raw' | 'facts' = 'raw') {
+  function rawGate(engine: RiskEngine, profile: 'raw' | 'facts' = 'raw', mode: 'watch' | 'enforce' = 'enforce') {
     const memory = createMemoryStateStore();
     const { backend, toolDefinitions } = createBuildBackend([{ name: 'echo', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'echoed' }]);
     const eng = new MCPackEngine(toolDefinitions, { roles: undefined });
     cleanups.push(() => eng.destroy());
     const gate = createGate({
       engine: eng, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set(['echo']), serverInfo: { name: 'fit', version: '0' }, store: memory,
-      riskEngine: engine, evidenceProfile: profile, contentKey: () => ring('c1'), principalKey: () => ring('p1'),
+      riskEngine: engine, evidenceProfile: profile, contentKey: () => ring('c1'), principalKey: () => ring('p1'), mode,
     });
     cleanups.push(() => gate.destroy());
     return {
@@ -1465,6 +1494,47 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     const [capped] = await g.records();
     expect(capped!.rulesFired).toHaveLength(16);
     expect(capped!.cut).toEqual(['rulesFired']);
+  });
+
+  it('21A-17b RC: through a real gate, a watch call one byte over the fit of enforce\'s own record carries wouldBe record, and is forwarded with its arguments cut', async () => {
+    const probe = rawGate(decide('allow', []));
+    await probe.call('t'.repeat(100));
+    const small = (await probe.records()).find((r) => r.phase === 'authorized')!;
+    const n = 100 + LIMIT_BYTES - recordBytesOf(evidenceKey(small), small);
+    // Enforce: exactly 16,384 is written, one more is refused.
+    const fit = rawGate(decide('allow', []));
+    expect(textOf(await fit.call('t'.repeat(n)))).toBe('echoed');
+    const over = rawGate(decide('allow', []));
+    expect(textOf(await over.call('t'.repeat(n + 1)))).not.toBe('echoed');
+    // Watch: the same arguments are forwarded either way, the verdict only on the one that enforce would refuse.
+    const watchFit = rawGate(decide('allow', []), 'raw', 'watch');
+    expect(textOf(await watchFit.call('t'.repeat(n)))).toBe('echoed');
+    expect((await watchFit.records()).find((r) => r.phase === 'authorized')).not.toHaveProperty('wouldBe');
+    const watchOver = rawGate(decide('allow', []), 'raw', 'watch');
+    expect(textOf(await watchOver.call('t'.repeat(n + 1)))).toBe('echoed');
+    const record = (await watchOver.records()).find((r) => r.phase === 'authorized')!;
+    expect(record).toMatchObject({ wouldBe: { outcome: 'deny', stage: 'record' }, rulesFired: ['record_too_large'], cut: ['args'] });
+    expect(record).not.toHaveProperty('args');
+  });
+
+  it('21A-17b RC: through a real gate, a watch call over a stage 8 check is wouldBe deny hold, forwarded, and no hold is made', async () => {
+    // No role is configured here, so a holder can't name one: hold.no_approver, and 17 rules are hold.too_many_rules first.
+    const holds = (ids: number): RiskEngine => ({
+      name: 'h', version: '1',
+      evaluateCall: (ctx) => ({
+        decisionId: ctx.decisionId, policyHash: ctx.policyHash, outcome: 'hold', scores: {}, engine: { name: 'h', version: '1' },
+        rulesFired: Array.from({ length: ids }, (_, i) => ({ id: `h.${String(i).padStart(2, '0')}`, severity: 'low' as const })), hold: { reason: 'r' },
+      }),
+    });
+    for (const [ids, rule] of [[2, 'hold.no_approver'], [17, 'hold.too_many_rules']] as const) {
+      const g = rawGate(holds(ids), 'facts', 'watch');
+      expect(textOf(await g.call('x'))).toBe('echoed');
+      const records = await g.records();
+      const record = records.find((r) => r.phase === 'authorized')!;
+      expect(record.wouldBe).toEqual({ outcome: 'deny', stage: 'hold' });
+      expect(record.rulesFired[0]).toBe(rule);
+      expect(records.filter((r) => r.phase === 'held' || r.phase === 'denied')).toEqual([]);
+    }
   });
 
   it('21A-07a RC: a stage 7 denied record with 16 scores over the limit loses scores past 4 first and keeps its arguments and rules', async () => {
