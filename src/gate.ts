@@ -23,7 +23,7 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
-import { createHoldAdmission } from './holds/admit.js';
+import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
@@ -916,19 +916,22 @@ export function createGate(opts: GateOptions): Gate {
     journalRefuses: () => opts.hooks?.journal?.(),
     holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
-  const admitHold = createHoldAdmission(holdStore, {
+  const holdAdmission = {
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     approverResource: resource,
     evidenceProfile: profile,
     roles: roles === undefined ? [] : Object.keys(roles),
-  });
+  };
+  const admitHold = createHoldAdmission(holdStore, holdAdmission);
   const checkBack = createCheckBack(holdStore);
   // Plan 19-12: the check-back carries authority (a stored result), so it reads after a catch-up, and a
   // superseded copy answers it with the generic refusal.
   const authorityRead = opts.authorityRead;
   const holdHooks: PipelineHooks = {
     admitHold,
+    // A watch copy's stage 8 (21A-17b): the checks that need no stored state, nothing sealed or stored.
+    predictHold: createHoldPrediction(holdStore, holdAdmission),
     checkBack:
       authorityRead === undefined
         ? checkBack

@@ -308,7 +308,7 @@ export interface QuotaOptions {
  * @since v2.0 (Phase 18)
  */
 export interface Quotas {
-  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'usageAlone' | 'reserve' | 'authorize'>>;
+  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'usageAlone' | 'predictRecord' | 'reserve' | 'authorize'>>;
   /**
    * Stage 9 for an approved hold's run (18-11): the reservation, committed in
    * one batch with `run.parts`, under the earlier of `run.notAfter` and the
@@ -1008,6 +1008,23 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     };
   };
 
+  /**
+   * A watch copy's `'record'` prediction (21A-17b; contracts draft 5.3): whether the `authorized` record enforce would write
+   * for this call fits, built from enforce's own fields (its rule, `quota.reserved` for a rulebook tool, and the plan it
+   * names; its arguments, facts and scores) and none of watch's, then fitted by steps 1 to 5.
+   */
+  const enforceRecordFits = (call: StagedCall): boolean => {
+    if (!records) return true;
+    const ring = opts.contentKey();
+    const record = evidence(ring, {
+      phase: 'authorized', decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool,
+      argHash: argHashOf(ring, call), outcome: 'allow',
+      ...(ruleOf(call.tool) === undefined ? {} : { rule: 'quota.reserved' }),
+      planId: call.plan?.id ?? null, now: call.now, facts: factsOf(ring, call), scores: call.scores, ...argsOf(call),
+    });
+    return fitRecord(store, record as CallerEvidenceRecord, 'enforce').fits;
+  };
+
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
 
   /**
@@ -1313,6 +1330,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       reconcile,
       usage,
       usageAlone: (call: StagedCall) => usageOf(call, true),
+      predictRecord: enforceRecordFits,
       reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true),
       // A watch copy's calls (21A-17a): every tool takes the unreserved path; none without evidence (D-19-04).
       authorize: (call: StagedCall): ReserveOutcome | Promise<ReserveOutcome> => (records ? authorizeUnreserved(call) : true),

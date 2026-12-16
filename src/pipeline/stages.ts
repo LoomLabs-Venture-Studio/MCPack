@@ -378,6 +378,18 @@ export interface PipelineHooks {
    */
   journal?(): { readonly rule: string } | undefined;
   /**
+   * A watch copy's stage 8 (21A-17b; contracts draft 2.1 row 8): the first of stage 8's checks that need no stored state
+   * to refuse a call enforce would hold, as its rule and the rules recorded beside it; undefined when none refuses.
+   * Nothing is sealed, stored or counted. Default: none.
+   */
+  predictHold?(call: StagedCall, decision: Decision, runs?: readonly EngineRun[]): { readonly rule: string; readonly also: readonly string[] } | undefined;
+  /**
+   * A watch copy's `'record'` prediction (21A-17b; contracts draft 5.3): whether the `authorized` record enforce would
+   * write for this call, built from enforce's own fields and fitted by steps 1 to 5, fits the record limit.
+   * Default: it fits.
+   */
+  predictRecord?(call: StagedCall): boolean;
+  /**
    * A watch copy's stage 9 (21A-17a): the unreserved path for any tool. Its `authorized` record is durable before the
    * call runs, and a `completed` record follows; nothing is reserved. Default: nothing to record, dispatch only.
    */
@@ -818,11 +830,14 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         });
         const fired: string[] = [];
         const scored: Readonly<Record<string, number>>[] = [];
+        const runs: EngineRun[] = [];
+        let heldBy: Decision | undefined;
         let capped = false;
         for (const engine of engines) {
           const member = engine === ruleEngine ? 'rules' : 'engine';
           const decision = engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
           const before = fired.length;
+          runs.push({ member, decision });
           for (const hit of decision.rulesFired) fired.push(hit.id);
           scored.push(decision.scores);
           capped ||= engineHitsOf(decision)?.capped === true;
@@ -832,11 +847,21 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
             would = { outcome: 'deny', stage: member, rules: decidingFirst(fired, before, decision.rulesFired), capped };
             break;
           }
+          if (decision.outcome === 'hold') heldBy ??= decision;
           if (decision.outcome === 'hold' && would === undefined) would = { outcome: 'hold', stage: member, rules: fired, capped };
         }
         // A hold's rules are every engine's hits, whatever ran after the holder.
         if (would?.outcome === 'hold') would = { ...would, rules: fired, capped };
         staged = withScores(staged, scored);
+        // Stage 8 isn't run: nothing is held. Its checks that need no stored state predict a refusal (draft 2.1 row 8).
+        if (would?.outcome === 'hold' && heldBy !== undefined) {
+          const refused = hooks.predictHold?.(staged, heldBy, runs);
+          if (refused !== undefined) would = { outcome: 'deny', stage: 'hold', rules: [refused.rule, ...refused.also] };
+        }
+      }
+      // The record: only for a call no earlier stage would refuse or hold, on the record enforce would write (draft 5.3).
+      if (would === undefined && hooks.predictRecord?.(staged) === false) {
+        would = { outcome: 'deny', stage: 'record', rules: ['record_too_large'] };
       }
 
       // The one forward: D9, then the unreserved commit and the dispatch; what enforce would have done goes on the record.
