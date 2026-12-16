@@ -346,3 +346,13 @@ Anthropic's Workload Authorization Grant (an OAuth grant naming the agent and it
 3. **2.1:** budgets at more than one level at once (agent, person, accountable entity), and an example with an external authorization server.
 
 Research: `.planning/AGENT-IDENTITY-SPIKE.md`.
+
+## Board decision: Q1, the refused list's additions (2026-12-16)
+
+21A-13b's board checkpoint fired: the draft's §1.3 names two categories of the native form's refused list ("other JavaScript runtimes", "container runtimes' clients") without any programs, and the build machine had programs that run other code and slip past the named entries. The board adopted the proposed additions in full ("ok lets do the list as described"). The list only grows; each addition refuses, none loosens:
+- **Interpreters:** `perl*`, `ruby*`, `php*`, `lua*`, `tclsh*` (in place of the exact `perl`, `ruby`, `php`, `lua`, `tclsh`: supersets), `pypy*`, `mawk`, `nawk`; shells `ash`, `mksh`, `csh`, `tcsh`, `rbash`, `pwsh`.
+- **JavaScript runtimes:** `nodejs`, every name that starts with `node` and isn't exactly `node` (a renamed Node would skip the Node form's option allow-list; `node` itself is the Node form), `deno`, `bun`, `qjs`.
+- **Container runtimes' clients:** `docker`, `podman`, `nerdctl`, `ctr`, `crictl`, `runc`, `crun`, `kubectl`.
+- **Process wrappers:** `setarch`, `i386`, `x86_64`, `linux32`, `linux64`, `prlimit`, `script`, `watch`, `sg`, `newgrp`, `dbus-run-session`, `ip`, `find`, `capsh`, `pkexec`; on macOS `arch`, `sandbox-exec`, `caffeinate`, `osascript`.
+
+Q2 (the native form's header test) and Q3 (the reference layout's `HOME`) were open when this was recorded.
