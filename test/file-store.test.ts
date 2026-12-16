@@ -42,7 +42,6 @@ import { writeFileSync } from 'node:fs';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { createMCPackServer } from '../src/build.js';
-import { OPERATION_META_KEY } from '../src/gate.js';
 import { NATIVE_WINDOWS_REFUSAL } from '../src/journal/dir.js';
 import { LOCK_SELF_CHECK_REFUSAL } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry, UNSEALED_RULEBOOK } from '../src/manifest/manifest.js';
@@ -1198,7 +1197,7 @@ describe('reconcile and assembly edges', () => {
     const store = started.journal!.store()!;
     const retry = () =>
       started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: 'retry', plan_handle: handle }, signal(), {
-        meta: { [OPERATION_META_KEY]: 'op-retry-1' },
+        operationId: 'op-retry-1',
       });
     const statuses = async (): Promise<string[]> => {
       const out: string[] = [];

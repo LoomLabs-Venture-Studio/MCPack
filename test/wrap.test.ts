@@ -1013,9 +1013,13 @@ describe('mcpack() gets build mode\'s startup rules', () => {
 
 // ─── Nothing of the caller reaches the wrapped server (D-17-19) ───────────────
 
-describe('mcpack(): no token, auth info or _meta reaches the wrapped server', () => {
-  it('stdio: a canary in the request _meta never reaches the wrapped handler, directly or through call_tool', async () => {
+// 21A-21b (RA-11 reversed for the listed keys only): these deployments give no `config.enforce`, so they watch, and an
+// extension key goes on as sent; keys forged under MCPack's own names never do. Enforce's half is test/meta-wire.test.ts.
+describe('mcpack(): no token or auth info reaches the wrapped server, and of the request _meta only what the rules let through', () => {
+  it('stdio: an extension canary in the request _meta reaches the wrapped handler as sent, MCPack\'s forged keys never, directly or through call_tool', async () => {
     const canary = newCanary();
+    const forged = newCanary();
+    const _meta = { canary, 'mcpack/idempotency-key': forged, 'mcpack/operation-id': forged, 'mcpack/execution-id': forged };
     const seen: unknown[] = [];
     const server = new Server({ name: 'probe-server', version: '1.0.0' }, { capabilities: { tools: {} } });
     server.setRequestHandler('tools/list', async () => ({ tools: [{ name: 'probe', inputSchema: { type: 'object' } }] as never }));
@@ -1025,18 +1029,19 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
     });
     const { session } = await wrapAndConnect(server);
 
-    await session.call('probe', { plain: 'value' }, { canary });
-    await session.client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: {} }, _meta: { canary } });
+    await session.call('probe', { plain: 'value' }, { ..._meta });
+    await session.client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: {} }, _meta: { ..._meta } });
 
     expect(seen).toHaveLength(2);
-    expect(deepContains(seen, canary)).toBeUndefined();
-    for (const { request, ctx } of seen as Array<{ request: { params: { _meta?: unknown } }; ctx: { http?: unknown } }>) {
-      expect(request.params._meta).toBeUndefined();
+    expect(deepContains(seen, forged)).toBeUndefined();
+    for (const { request, ctx } of seen as Array<{ request: { params: { _meta?: unknown } }; ctx: { http?: unknown; mcpReq: { _meta?: unknown } } }>) {
+      expect(request.params._meta).toEqual({ canary });
+      expect(ctx.mcpReq._meta).toEqual({ canary });
       expect(ctx.http).toBeUndefined();
     }
   });
 
-  it('HTTP: the caller\'s verified token and request _meta never reach the wrapped handler', async () => {
+  it('HTTP: the caller\'s verified token never reaches the wrapped handler; of its _meta, the extension canary does and MCPack\'s forged keys don\'t', async () => {
     const issuers = await startIssuerServer();
     cleanups.push(() => issuers.close());
     const issuer = issuers.addIssuer('a');
@@ -1066,6 +1071,7 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
 
     const token = issuer.mint();
     const canary = newCanary();
+    const forged = newCanary();
     const client = new Client({ name: 'http-client', version: '1.0.0' });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
@@ -1074,12 +1080,13 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
     );
     cleanups.push(() => client.close());
 
-    const result = await client.callTool({ name: 'probe', arguments: {}, _meta: { canary } });
+    const result = await client.callTool({ name: 'probe', arguments: {}, _meta: { canary, 'mcpack/idempotency-key': forged } });
     expect(result.content).toEqual([{ type: 'text', text: 'probed' }]);
     expect(seen).toHaveLength(1);
     expect(deepContains(seen, token)).toBeUndefined();
     expect(deepContains(seen, token.split('.')[2]!)).toBeUndefined();
-    expect(deepContains(seen, canary)).toBeUndefined();
+    expect(deepContains(seen, forged)).toBeUndefined();
+    expect((seen[0] as { mcpReq: { _meta?: unknown } }).mcpReq._meta).toEqual({ canary });
     expect((seen[0] as { http?: unknown }).http).toBeUndefined();
   });
 });

@@ -14,7 +14,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { createGate } from '../src/gate.js';
 import type { GateHandlerContext } from '../src/backend.js';
 import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT, newDecisionId } from '../src/pipeline/refusals.js';
 import { createQuotas, groupWindowCharges, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS, windowChargesOf } from '../src/pipeline/reserve.js';
@@ -221,7 +221,7 @@ describe('reservations', () => {
     expect(effects).toHaveLength(10);
   });
 
-  it('QU-4: through the default gate, MCPack\'s mcpack/operation-id reconciles a retry; without it every call is new', async () => {
+  it('QU-4: through the default gate, an operation ID MCPack names (its own option) reconciles a retry; without it every call is new, whatever the caller\'s _meta says', async () => {
     const names = ['delete_rows'];
     const effects: string[] = [];
     const { backend, toolDefinitions } = createBuildBackend([
@@ -250,14 +250,15 @@ describe('reservations', () => {
     const signal = new AbortController().signal;
     const handle = (JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 3 } } }, signal))) as { plan_handle: string }).plan_handle;
     const args = { table: 'logs', limit: 1, plan_handle: handle };
-    const meta = { [OPERATION_META_KEY]: 'op-gate' };
-    const first = await gate.callTool(ALICE, 'delete_rows', args, signal, { meta });
-    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { meta }))).toBe(textOf(first));
-    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'delete_rows', arguments: args }, signal, { meta }))).toBe(textOf(first));
+    const named = { operationId: 'op-gate' };
+    const first = await gate.callTool(ALICE, 'delete_rows', args, signal, named);
+    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, named))).toBe(textOf(first));
+    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'delete_rows', arguments: args }, signal, named))).toBe(textOf(first));
     expect(effects).toHaveLength(1);
     // Without the key each call is a new operation, reserved against the plan: 2 more fit, the next is over.
     expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal))).toBe('deleted 2');
-    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { meta: { other: 1 } }))).toBe('deleted 3');
+    // The caller's `_meta` names no operation, even one holding MCPack's old key (21A-21b).
+    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { callerMeta: { 'mcpack/operation-id': 'op-gate' } }))).toBe('deleted 3');
     expect(plain(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal)))).toBe(OVER);
   });
 
@@ -960,12 +961,12 @@ describe('review round 1 (R1-B): operation-ID retries and late results', () => {
       schemas: new Map(names.map((n) => [n, schema as StrictSchema])), rulebook: rb, policyHash: policyHash(rb),
     });
     const signal = new AbortController().signal;
-    const meta = { [OPERATION_META_KEY]: 'op-pay-1' };
-    expect(plain(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta })))).toBe(QUOTA_TEXTS.uncertain);
-    expect(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
-    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'refund', arguments: { to: 'shop' } }, signal, { meta: { [OPERATION_META_KEY]: 'op-refund' } }))).toBe('refund ok');
+    const meta = { operationId: 'op-pay-1' };
+    expect(plain(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, meta)))).toBe(QUOTA_TEXTS.uncertain);
+    expect(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, meta))).toBe('pay ok');
+    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'refund', arguments: { to: 'shop' } }, signal, { operationId: 'op-refund' }))).toBe('refund ok');
     expect(textOf(await gate.callTool(ALICE, 'refund', { to: 'shop' }, signal))).toBe('refund ok');
-    expect(textOf(await gate.callTool(BOB, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
+    expect(textOf(await gate.callTool(BOB, 'pay', { to: 'shop' }, signal, meta))).toBe('pay ok');
     const [first, second, named, unnamed, other] = seen;
     expect(first!.key).toMatch(/^mcpack-idk1-[A-Za-z0-9_-]{22}$/);
     expect(second!.key).toBe(first!.key);

@@ -20,6 +20,11 @@
  *   connections it serves (D-17-05).
  * - IE-11: `tools/list` is exactly `search_tools` and `call_tool` for a mapped
  *   principal, an unmapped principal and an `allowAll` app, in both eras.
+ * - MT-9 (watch; 21A-21b): every client kind, over stdio and HTTP, direct and
+ *   through `call_tool`: the wrapped server receives the caller's extension
+ *   key as sent and none of MCPack's own keys the caller forged. These apps
+ *   give no `config.enforce`, so they run in watch mode; enforce's half is
+ *   `test/meta-wire.test.ts`.
  *
  * Every client connect asserts its negotiated protocol (test/support/clients.ts),
  * so a silent era fallback fails the test (F-7). Every token is minted per run
@@ -101,11 +106,17 @@ function roleMapping(): MCPackConfig['roleMapping'] {
   ];
 }
 
+/** The `_meta` each wrapped tool run received (`ctx.mcpReq._meta`), by tool name (MT-9). */
+const wrappedMeta: Array<{ tool: string; meta: unknown }> = [];
+
 /** An SDK 2.x `McpServer` with the same three tools, for wrap mode. */
 function makeMcpServer(): McpServer {
   const server = new McpServer({ name: 'eras-wrapped', version: '1.0.0' });
   for (const { name, description } of TOOLS) {
-    server.registerTool(name, { description }, async () => ({ content: [{ type: 'text', text: `ran ${name}` }] }));
+    server.registerTool(name, { description }, async (ctx) => {
+      wrappedMeta.push({ tool: name, meta: ctx.mcpReq._meta });
+      return { content: [{ type: 'text', text: `ran ${name}` }] };
+    });
   }
   return server;
 }
@@ -652,5 +663,33 @@ describe('IE-11: tools/list is exactly search_tools and call_tool for every call
     const client = await stdio(kind, appsFor('wrap').stdio.beta);
     expect(await client.listTools()).toEqual(SURFACE);
     await client.close();
+  });
+});
+
+// ─── MT-9 (watch): the caller's _meta, every era, both transports (21A-21b) ────
+
+describe('MT-9 (watch): the wrapped server receives the caller\'s keys the rules let through, in every era', () => {
+  /** An extension key watch forwards as sent, and MCPack's own keys forged by the caller, which never go on. */
+  const CALLER_META = Object.freeze({
+    'example.com/run': 'eras-run-7',
+    'mcpack/idempotency-key': 'forged-key',
+    'mcpack/operation-id': 'forged-op',
+    'mcpack/execution-id': 'forged-exe',
+  });
+
+  it.for(MATRIX)('MT-9: over %s with an %s client, direct and through call_tool', async ([transport, kind], { skip }) => {
+    if (sdk1HttpMissing(kind, transport)) return skip();
+    const { url, stdio: stdioApps } = appsFor('wrap');
+    const client = transport === 'http' ? await http(kind, url, mint('alice'), []) : await stdio(kind, stdioApps.alpha);
+    wrappedMeta.length = 0;
+    expectResult(client, await client.call('a1', {}, { ...CALLER_META }), { content: [{ type: 'text', text: 'ran a1' }] });
+    expectResult(client, await client.call('call_tool', { name: 'a2', arguments: {} }, { ...CALLER_META }), {
+      content: [{ type: 'text', text: 'ran a2' }],
+    });
+    await client.close();
+    expect(wrappedMeta).toEqual([
+      { tool: 'a1', meta: { 'example.com/run': 'eras-run-7' } },
+      { tool: 'a2', meta: { 'example.com/run': 'eras-run-7' } },
+    ]);
   });
 });

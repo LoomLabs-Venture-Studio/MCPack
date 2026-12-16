@@ -4,6 +4,8 @@ import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // loaded by createWrapBackend's dynamic import and nowhere else.
 import type { Client } from '@modelcontextprotocol/client';
 import { deepenConfig, isConfigSnapshot } from './enforce/snapshot.js';
+import { META_PROGRESS_TOKEN } from './meta/classify.js';
+import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from './meta/keys.js';
 import { describeValue } from './roles.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
@@ -23,8 +25,9 @@ export type GateHandlerContext = MCPackHandlerContext;
 
 /**
  * The `_meta` key under which wrap mode sends an operation's idempotency key
- * to the wrapped server (ADR-003 §5.4). Only MCPack sets it: the gate never
- * forwards the caller's `_meta` (RA-11).
+ * to the wrapped server (ADR-003 §5.4). Only MCPack sets it: a caller's key
+ * in MCPack's family is always stripped, and MCPack's own keys are written
+ * last on the outgoing `_meta` (RA-11; contracts draft 3.1, 3.2 rule 3).
  *
  * @since v2.0 (Phase 18)
  */
@@ -32,11 +35,44 @@ export const IDEMPOTENCY_META_KEY = 'mcpack/idempotency-key';
 
 /**
  * The `_meta` key under which wrap mode sends a held call's execution ID on a
- * run on approval (ADR-003 §5.4). Only MCPack sets it (RA-11).
+ * run on approval (ADR-003 §5.4). Only MCPack sets it (RA-11; draft 3.1).
  *
  * @since v2.0 (Phase 18)
  */
 export const EXECUTION_META_KEY = 'mcpack/execution-id';
+
+/**
+ * Whether a key can never be on the outgoing `_meta` as the caller's, in any mode (contracts draft 3.2 rules 2 to 5):
+ * a name that fails the key syntax, one in MCPack's family or MCP-reserved, or `progressToken`. The gate's classifier
+ * never forwards one; the client backend checks again as it builds the outgoing `_meta`.
+ */
+function neverForwarded(key: string): boolean {
+  return !isValidMetaKeySyntax(key) || isAlwaysStrippedMetaKey(key) || key === META_PROGRESS_TOKEN;
+}
+
+/**
+ * The outgoing `_meta` of a call (contracts draft 3.1), built fresh as a plain object: the caller's keys the gate
+ * forwards, in their order, each value a copy; then MCPack's own, `mcpack/idempotency-key` and `mcpack/execution-id`,
+ * written last, so a caller key can never set one. Undefined when there is nothing to send.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function outgoingMeta(
+  callerKeys: Readonly<Record<string, unknown>> | undefined,
+  ctx: Pick<GateHandlerContext, 'idempotencyKey' | 'executionId'>,
+): Record<string, unknown> | undefined {
+  const out: Record<string, unknown> = {};
+  if (callerKeys !== undefined) {
+    for (const key of Object.keys(callerKeys)) {
+      if (neverForwarded(key)) continue;
+      // A data property even for a name like `__proto__`: an assignment would set the object's prototype instead.
+      Object.defineProperty(out, key, { value: structuredClone(callerKeys[key]), enumerable: true, writable: true, configurable: true });
+    }
+  }
+  if (typeof ctx.idempotencyKey === 'string') out[IDEMPOTENCY_META_KEY] = ctx.idempotencyKey;
+  if (typeof ctx.executionId === 'string') out[EXECUTION_META_KEY] = ctx.executionId;
+  return Object.keys(out).length === 0 ? undefined : out;
+}
 
 /**
  * Where the gate sends a call it has allowed. Build mode dispatches to the
@@ -46,10 +82,21 @@ export const EXECUTION_META_KEY = 'mcpack/execution-id';
  * resolves to the tool's result, `isError: true` included; a rejection is
  * turned into a `Tool "<name>" failed: …` result by the gate.
  *
+ * `callerKeys` (21A-21b; contracts draft 3.1, 3.2): the caller's `_meta` keys
+ * the gate judged this call may pass on, never one of MCPack's own or an
+ * MCP-reserved one. Given only on a live call that has some; never on a run
+ * on approval or a re-dispatch (draft 3.6). Wrap and proxy mode put them on
+ * the outgoing `_meta`; build mode hands them to no handler yet (21A-22).
+ *
  * @since v2.0 (Phase 17)
  */
 export interface ToolBackend {
-  call(name: string, args: Record<string, unknown> | undefined, ctx: GateHandlerContext): Promise<CallToolResult>;
+  call(
+    name: string,
+    args: Record<string, unknown> | undefined,
+    ctx: GateHandlerContext,
+    callerKeys?: Readonly<Record<string, unknown>>,
+  ): Promise<CallToolResult>;
   close?(): Promise<void>;
 }
 
@@ -540,14 +587,15 @@ export async function loadClientClass(importClient: (() => Promise<unknown>) | u
  *    is ignored: the snapshot never changes, and the gate refuses any name
  *    outside it (D-17-36).
  * 3. The server's name and version, else `opts.defaultServerInfo`.
- * 4. Forward an allowed call as `callTool({ name, arguments })` with a
- *    structured clone of the arguments and nothing of the caller: no caller
- *    `_meta`, no auth info, no token (D-17-19). The inner client carries no
- *    authorization. The only `_meta` keys it may carry are MCPack's own: the
- *    context's `idempotencyKey`, on an operation MCPack named, as
+ * 4. Forward an allowed call as `callTool({ name, arguments, _meta })` with a
+ *    structured clone of the arguments, no auth info and no token (D-17-19);
+ *    the inner client carries no authorization. The `_meta` is built fresh
+ *    ({@link outgoingMeta}; contracts draft 3.1): the caller's keys the gate
+ *    let through (`callerKeys`), then MCPack's own last: the context's
+ *    `idempotencyKey`, on an operation MCPack named, as
  *    {@link IDEMPOTENCY_META_KEY}, and on a run on approval its
- *    `executionId` as {@link EXECUTION_META_KEY} (ADR-003 §5.4); any other
- *    call has no `_meta`.
+ *    `executionId` as {@link EXECUTION_META_KEY} (ADR-003 §5.4). A call with
+ *    neither has no `_meta`.
  *    The request carries the gate's abort signal, so a caller's cancellation
  *    reaches the server's handler, and {@link WRAP_CALL_TIMEOUT_MS}, so
  *    MCPack adds no timeout of its own (QA W7-M1).
@@ -595,19 +643,15 @@ export async function connectClientBackend(
         : { name: opts.defaultServerInfo.name, version: opts.defaultServerInfo.version };
 
     const backend: ToolBackend = {
-      async call(name, args, ctx) {
+      async call(name, args, ctx, callerKeys) {
         let result: unknown;
-        const key = ctx.idempotencyKey;
-        const execution = ctx.executionId;
-        const meta: Record<string, string> = {};
-        if (typeof key === 'string') meta[IDEMPOTENCY_META_KEY] = key;
-        if (typeof execution === 'string') meta[EXECUTION_META_KEY] = execution;
         try {
+          const meta = outgoingMeta(callerKeys, ctx);
           result = await inner.callTool(
             {
               name,
               ...(args === undefined ? {} : { arguments: structuredClone(args) }),
-              ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
+              ...(meta === undefined ? {} : { _meta: meta }),
             },
             { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
           );
@@ -644,8 +688,9 @@ const WRAP_NO_TOOLS = 'MCPack: no tools found on server. Ensure tools are regist
  * 3. The rest is {@link connectClientBackend}, shared with proxy mode: the
  *    paged tools snapshot (`fallbackTools` stand in when page 1 fails or
  *    lists nothing; with neither, throw "no tools found"), the server's name
- *    and version (default `mcpack-wrap` `0.0.0`), and forwarding with only
- *    MCPack's own `_meta`, no timeout of MCPack's own and checked results.
+ *    and version (default `mcpack-wrap` `0.0.0`), and forwarding with the
+ *    caller's `_meta` keys the gate let through and MCPack's own last, no
+ *    timeout of MCPack's own and checked results.
  *
  * Any failure during setup closes the inner client, which disconnects the
  * user's server again.

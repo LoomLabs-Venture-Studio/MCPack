@@ -20,9 +20,11 @@
  * - IE-8 and IG-9, fetch face: the same checks with the client driving the
  *   listener's public `fetch(Request)` entry point instead of its Node
  *   server (QA W8-L4).
- * - IE-8, `_meta`: a canary (and the token itself) sent in a request's
- *   `_meta` reaches neither the build handler nor the wrapped server, over
- *   HTTP and stdio.
+ * - IE-8, `_meta` (21A-21b, RA-11 reversed for the listed keys only): the
+ *   token from `Authorization` never appears in what a receiver gets as
+ *   `_meta`; keys forged under MCPack's own names never go on; in these
+ *   watch-mode apps an extension canary reaches the wrapped server, and no
+ *   build handler yet (21A-22). Over HTTP and stdio.
  * - IE-8, stdio: the static principal path carries no token at all.
  * - IG-9 (e2e): what the SDK itself sees through a full app. A spy around the
  *   edge records the server factory's `ctx` and the request the edge hands to
@@ -479,18 +481,47 @@ describe('IE-8: the caller token never reaches a handler, the wrapped server or 
   }
 });
 
-// ─── IE-8: request _meta never forwarded ───────────────────────────────────────
+// ─── IE-8: the request _meta (21A-21b) ─────────────────────────────────────────
 
-describe('IE-8: a canary in the request _meta reaches neither the build handler nor the wrapped server', () => {
+/**
+ * The caller's `_meta` reaches the wrapped server only as the rules let it through (21A-21b; contracts draft 3.1, 3.2;
+ * RA-11 reversed for the listed keys only). These apps give no `config.enforce`, so they run in watch mode: an
+ * extension key goes on as sent, while MCPack's own keys never do. Build mode hands the forwarded keys to no handler
+ * yet (21A-22). Whatever the mode, the token from `Authorization` never appears in `_meta`, the context or upstream
+ * (plan check M18); enforce mode's half is `test/meta-wire.test.ts`.
+ */
+describe("IE-8: the request _meta goes on only as the rules let through, and the caller's token never with it", () => {
+  /** An extension canary, and canaries forged under MCPack's own keys. */
+  const metaFor = (canary: string, forged: string): Record<string, unknown> => ({
+    'example.com/canary': canary,
+    'mcpack/idempotency-key': forged,
+    'mcpack/operation-id': forged,
+    'mcpack/execution-id': forged,
+  });
+
+  const expectMetaAsRulesAllow = (mode: Mode, canary: string, forged: string): void => {
+    expectNoCanaryIn(`the ${mode} receiver`, { runs, wrappedInbound }, forged);
+    if (mode === 'wrap') {
+      for (const call of wrappedCalls()) expect(call.params._meta).toEqual({ 'example.com/canary': canary });
+      for (const ctx of wrappedContexts()) expect(ctx.mcpReq._meta).toEqual({ 'example.com/canary': canary });
+      expectWrappedHasNoAuth();
+    } else {
+      for (const ctx of buildContexts()) expectFourKeyContext(ctx);
+      expectNoCanaryIn('the build handler', runs, canary);
+    }
+  };
+
   for (const mode of MODES) {
     for (const kind of SDK2_KINDS) {
-      it(`IE-8: ${mode} mode, ${kind} over HTTP: _meta carrying a canary and the token itself is not forwarded`, async () => {
+      it(`IE-8: ${mode} mode, ${kind} over HTTP: the Authorization token reaches no _meta, context or upstream; an extension key goes on in watch, MCPack's keys never`, async () => {
         const who = caller('custom claim');
+        const canary = newCanary();
+        const forged = newCanary();
         const transport = new StreamableHTTPClientTransport(appsFor(mode).url, {
           requestInit: { headers: { Authorization: `Bearer ${who.token}` } },
         });
         const client = track(await rawClient(kind, transport));
-        const _meta = { canary: who.canary, authorization: `Bearer ${who.token}` };
+        const _meta = metaFor(canary, forged);
         await client.callTool({ name: 'probe', arguments: { ...ARGS }, _meta });
         await client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: { ...ARGS } }, _meta });
         await client.close();
@@ -498,36 +529,28 @@ describe('IE-8: a canary in the request _meta reaches neither the build handler 
         expect(runs.filter((run) => run.mode === mode)).toHaveLength(2);
         expectNoToken(`the ${mode} receiver`, { runs, wrappedInbound }, who);
         expectNoCanaryIn(`the ${mode} receiver`, { runs, wrappedInbound }, who.canary);
-        if (mode === 'wrap') {
-          for (const call of wrappedCalls()) expect(call.params._meta).toBeUndefined();
-          for (const ctx of wrappedContexts()) expect(ctx.mcpReq._meta).toBeUndefined();
-          expectWrappedHasNoAuth();
-        } else {
-          for (const ctx of buildContexts()) expectFourKeyContext(ctx);
-        }
+        expectMetaAsRulesAllow(mode, canary, forged);
         expectUpstreamClean(who, 2);
+        expectNoCanaryIn('the upstream stub', upstreamHits, forged);
       });
 
-      it(`IE-8: ${mode} mode, ${kind} over stdio: _meta carrying a canary is not forwarded`, async () => {
+      it(`IE-8: ${mode} mode, ${kind} over stdio: an extension key goes on in watch, MCPack's keys never`, async () => {
         const canary = newCanary();
+        const forged = newCanary();
         const pair = createStdioPair();
         const served = await appsFor(mode).stdio.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
         closers.push(() => served.close());
         const client = track(await rawClient(kind, pair.client));
-        await client.callTool({ name: 'probe', arguments: { ...ARGS }, _meta: { canary } });
-        await client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: { ...ARGS } }, _meta: { canary } });
+        const _meta = metaFor(canary, forged);
+        await client.callTool({ name: 'probe', arguments: { ...ARGS }, _meta });
+        await client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: { ...ARGS } }, _meta });
         await client.close();
         await served.close();
 
         expect(runs.filter((run) => run.mode === mode)).toHaveLength(2);
-        expectNoCanaryIn(`the ${mode} receiver`, { runs, wrappedInbound }, canary);
-        if (mode === 'wrap') {
-          for (const call of wrappedCalls()) expect(call.params._meta).toBeUndefined();
-          for (const ctx of wrappedContexts()) expect(ctx.mcpReq._meta).toBeUndefined();
-          expectWrappedHasNoAuth();
-        }
+        expectMetaAsRulesAllow(mode, canary, forged);
         expectUpstreamClean(undefined, 2);
-        expectNoCanaryIn('the upstream stub', upstreamHits, canary);
+        expectNoCanaryIn('the upstream stub', upstreamHits, forged);
       });
     }
   }

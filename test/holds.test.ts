@@ -20,7 +20,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { canonicalise } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { createGate } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
@@ -933,8 +933,7 @@ describe('holds through the gate, and the hold sweep', () => {
     const g = gateFixture({ rulebook: false, riskEngine: allow });
     expect(g.timersStarted).toBe(1);
     // An operation MCPack named keeps its record for a reconcile; a spent usage window waits for the sweep.
-    const meta = { [OPERATION_META_KEY]: 'op-sweep' };
-    expect(textOf(await g.gate.callTool(ALICE, 'push', { ...PUSH, force: false }, new AbortController().signal, { meta }))).toBe('pushed');
+    expect(textOf(await g.gate.callTool(ALICE, 'push', { ...PUSH, force: false }, new AbortController().signal, { operationId: 'op-sweep' }))).toBe('pushed');
     expect(await g.records('op/')).toHaveLength(1);
     expect((await g.memory.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
     await g.tick();
