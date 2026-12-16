@@ -387,3 +387,28 @@ Where the draft's own arithmetic is off (found by 21A-07b, 21A-16a and 21A-23; n
 **Other contract-surface changes the plans made** (not in the draft's table):
 - The `gap` record lost its optional `gapCount` together with the cause `'unrecorded'` (21A-08a). Only that cause used the field, and no writer is left. The draft's "Deleted" list cites both lines (`src/contracts.ts:447` and `:452`). `gap` now has two causes: `'torn_tail'` and `'accepted_truncation'`. A journal holding a `gap` record of the removed cause, which only the test seam wrote, no longer opens (B-21A-17).
 - `docs/contracts.md` §2.3 quoted the old hold-size figures. Ordinary principals now hold up to the 8 KiB held-request bound (7,302 bytes of arguments before), a principal over `heldPrincipalBytes` (2,048 bytes of JSON) is refused `hold.request_too_large` with any arguments (a principal of 11,449 bytes could be held with tiny arguments before), and an escape-heavy role name can make admission refuse where the ASCII worst case admitted it (21A-07b).
+
+### B.5 Where the built code is stricter than the draft, or goes beyond it
+
+The page describes the code. Each place below is where the signed draft says less than the code does; none contradicts it, and none changes a signed format or a decision. The phase gate reads this list.
+
+| # | What the code does | Where |
+|---|---|---|
+| 1 | The `sudo` check treats `env_check` like `env_keep`, lets `env_file`, `restricted_env_file` and `runchroot`/`CHROOT=` loosen a grant, refuses a file with CRLF line ends, and refuses ("can't be judged") on constructs it can't read | `src/enforce/sudo/defaults.ts`, `src/enforce/sudo/sudoers.ts` |
+| 2 | `privileges` also reads the saved group ID on the `Gid:` line of `/proc/self/status`, and compares the runtime groups (docker, podman, lxd, kvm and the rest of the list) as a list, without regard to case | `src/enforce/checks/privileges.ts` (`RUNTIME_GROUPS`) |
+| 3 | `ancestor_user` is `unreadable` when `/proc` hides an ancestor's IDs (`hidepid`), and walks at most 4,096 ancestors | `src/enforce/checks/ancestor-user.ts` (`ANCESTOR_LIMIT`), `src/enforce/checks/account-io.ts` |
+| 4 | An enforce copy refuses any approver socket under the temporary directory, the no-journal default included; a given `socketPath` directory is judged by the same walk | `src/approver/listener.ts` (`APPROVER_SOCKET_UNDER_TMPDIR`), `src/enforce/socket.ts` |
+| 5 | A proxy upstream's native form is identified by a strict header test (the machine's own ELF or Mach-O file) and a refused list wider than the draft's (board decisions Q1 and Q2, 2026-12-16) | `src/enforce/binary.ts`, `src/enforce/refused-names.ts` |
+| 6 | `declaredPrograms` (the board's amendment) skips the refused list, the form test and Node's option allow-list, and reports `declared`; its detail is not printed anywhere in 2.0, and `mcpack enforce check` can't show it | `src/enforce/checks/upstream.ts` |
+| 7 | A secret file is refused when its bytes aren't UTF-8 or can't be read (`can't be read (<code>)`); an empty value is allowed; POSIX only | `src/proxy.ts` |
+| 8 | `launcher` never compares `argv[0]`; the script's index is `1 + execArgv.length`; a difference in the environment is reported by its count, never by a value | `src/enforce/checks/launcher.ts` |
+| 9 | A watch copy gives `CallContext.remaining` (an enforce copy never does); a watch open-plan entry's `auto` means "enforce mode would have approved it"; a watch `authorized` record of a planned call carries `planId: null` | `src/pipeline/stages.ts`, `src/plans/admission.ts`, `src/plans/plan-store.ts` |
+| 10 | The watch operator line is logged once per copy, at the first `createApproverListener()`; the watch listener checks its options but reads no developer token file | `src/approver/listener.ts` (`startWatchApproverListener`) |
+| 11 | The progress relay counts "32 queued" as 32 sends outstanding; a notification with a bad `total` is dropped whole; a token with no `progress` channel counts as dropped | `src/meta/relay.ts` |
+| 12 | A rulebook refuses reserved names in any letter case, and an empty `chars`; a safe integer, a negative one included, is a relayable progress token | `src/meta/keys.ts`, `src/meta/rule-format.ts`, `src/meta/classify.ts` |
+| 13 | A result's `_meta` is filtered on any content part with an object `resource`; an emptied `_meta` stays `{}`; a `_meta` that isn't a plain object is left alone | `src/meta/result.ts` |
+| 14 | `hold.too_many_rules` is checked before the other hold checks; a stage-8 `denied` record keeps `args` when it fits; `hold.approvers_incompatible` lists every engine's hits without de-duplication; the digest's members are named `rules` and `engine` | `src/holds/admit.ts`, `src/holds/hold-store.ts` |
+| 15 | A journal with a `gap` record of the cause `'unrecorded'` is refused as damaged, and `gapCount` is gone | `src/journal/format.ts` (`GAP_CAUSES`) |
+| 16 | `mcpack enforce check` fails `wsl` on WSL (it reads no declaration), reads groups with `id -Gn <user>`, and refuses a `--policy-root` that isn't a directory | `src/enforce/checks/wsl.ts`, `src/enforce/cli.ts` |
+| 17 | The tamper alarm in the report follows the checkpoint store in watch mode as in enforce mode | `src/serve.ts` (`tamperAlarmOf`), `src/enforce/report.ts` |
+| 18 | `PERSISTED_LIMITS`' own comment still says a call whose worst-case `authorized` record wouldn't fit is denied at hold time; admission now measures exact sizes (§2.4, "Fitting a record"). The comment is inside a block the page compares word for word, so changing it is a source edit and is left for the phase gate | `src/contracts.ts` |

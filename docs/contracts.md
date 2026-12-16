@@ -8,7 +8,7 @@ This page is ADR-004 v1: the contracts between MCPack 2.0 and the code you plug 
 
 ## 0. Status, marks and version rules
 
-**Status.** Accepted: the board signed the Phase 20 contracts draft, from which this page is written, on 2026-12-11. v1 is *published* once it is on `main`; the documentation site follows at the 2.0.0 release. Phase 21 may change only the parts marked **[PROVISIONAL]** (§0.4) before it freezes ADR-004 for 2.0.0.
+**Status.** Accepted: the board signed the Phase 20 contracts draft, from which this page is written, on 2026-12-11. v1 is *published* once it is on `main`; the documentation site follows at the 2.0.0 release. Phase 21B may change only the parts marked **[PROVISIONAL]** (§0.4) before it freezes ADR-004 for 2.0.0.
 
 ### 0.1 Stability marks
 
@@ -17,7 +17,7 @@ This page is ADR-004 v1: the contracts between MCPack 2.0 and the code you plug 
 | **[PUBLIC, STABLE]** | Part of the 2.0.0 API or a format other software reads. After 2.0.0 it changes only in a major release. A minor release may add optional fields, new union members only where this page says readers must ignore unknown ones, and new exports |
 | **[DOCUMENTED]** | Operators see and rely on it (message wording, file names, rule IDs and fact names), but software shouldn't parse its wording. A minor release may change it, with a CHANGELOG note, under the rules given per item |
 | **[INTERNAL]** | May change without notice |
-| **[PROVISIONAL]** | Phase 21 may change it before it freezes ADR-004 (§0.4) |
+| **[PROVISIONAL]** | Phase 21B may change it before it freezes ADR-004 (§0.4) |
 
 ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**: they are state records, and none is exported. The public views are `HoldView`, `PlanView` (the engine's) and `DeadLetterView`.
 
@@ -37,7 +37,7 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 - This page holds the whole of v1. Its history and Appendices A–C stay in the planning folder (links above).
 - `src/contracts.ts` is the source of truth for the types. Each type on this page is copied from it with its doc comment, and `test/contracts.test.ts` checks every block marked as a contract block against it.
-- The [PUBLIC, STABLE] declarations that live elsewhere in `src/` are copied from their own files, with their doc comments, and the test checks them too: whole (the conformance suite's API, `ApproverClientOptions`, `ManifestToolEntry` and `manifestToolPins`, `readFileSinkRecords`) or, where v1 adds members to a larger interface, by member (`MCPackHandle.destroy`, `MCPackApproverListener.whenActive`, `MCPackMetrics`' `clock.recordsLost` and `duties`). Other types (`HoldView`, the rest of `MCPackMetrics`) are named here and described, not copied: their declarations, with their doc comments, are in the package's type definitions.
+- The [PUBLIC, STABLE] declarations that live elsewhere in `src/` are copied from their own files, with their doc comments, and the test checks them too: whole (the conformance suite's API, `ApproverClientOptions`, `ManifestToolEntry` and `manifestToolPins`, `readFileSinkRecords`) or, where v1 adds members to a larger interface, by member (`MCPackHandle.destroy`, `MCPackApproverListener.whenActive`, `MCPackMetrics`' `clock.recordsLost`, `duties`, `copy` and the `wouldDeny` and `wouldHold` counts, `ToolRule.meta`, and `MCPackHandlerContext`'s `meta` and `reportProgress`). `test/contracts-doc.test.ts` checks the rest of what the page states about Phase 21A (the check IDs, the fixed texts, the exported names and the rule IDs) and that each of Appendix B's B-21A items still has its anchor in the code. Other types (`HoldView`, the rest of `MCPackMetrics`) are named here and described, not copied: their declarations, with their doc comments, are in the package's type definitions.
 
 ### 0.4 Provisional parts
 
@@ -460,7 +460,7 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 ```
 
 - `call_tool` is its own prefix: core writes `call_tool.shape`, and neither `call` nor `tool` matches it.
-- `watch` and `response` are reserved for Phase 21's watch mode and response hook. Core writes neither yet.
+- `watch` and `response` are reserved for Phase 21's watch mode and response hook. Core writes neither yet: a watch record says what enforce mode would have done in `wouldBe` (§9.10), with no `watch.*` rule ID.
 - **How the lists change.** From 2.0.0 entries are only added, never removed. Core puts a new rule ID under an existing prefix where it can. A new prefix is named in the CHANGELOG, because an engine rule ID under it becomes malformed.
 - **Put your engine's rule IDs under a prefix of your own,** such as its name.
 - **The built-in rule engine** is core's own and isn't checked.
@@ -1745,7 +1745,7 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
   - Checks run one after another, because D4 replaces `globalThis.Date` for the whole process while it runs.
   - The suite runs core's drain with fast timings of its own (no pacing, short backoff). They aren't options, so the drain's scheduling stays internal.
 - **One process.** Everything runs in the caller's process (§14.6).
-- **Versions.** `SUITE_VERSION` is `1` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21 raises the suite version when it adds response-hook and watch-mode checks.
+- **Versions.** `SUITE_VERSION` is `1` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check, so the version is unchanged; Phase 21B raises it when it adds response-hook and watch-mode checks.
 
 ### 14.2 Exports
 
@@ -2484,7 +2484,7 @@ export const META_LIMITS = {
 - **An HTTP end-to-end example.** The example (`npm run example:e2e`, [walkthrough](walkthrough.md)) runs over stdio with a static principal; a credential-free run over HTTP needs a test-only identity kit, and is logged for later.
 - **The storage contract** (`StateStore`, §11), published with cluster mode, after 2.0.
 - **A configurable hash method** (§10), later and additive.
-- **The [PROVISIONAL] parts** (§0.4), which Phase 21 settles.
+- **The [PROVISIONAL] parts** (§0.4), which Phase 21B settles.
 
 ## 17. Decisions and consequences
 
