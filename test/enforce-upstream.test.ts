@@ -6,6 +6,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import * as os from 'node:os';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,9 +36,54 @@ afterAll(() => {
 
 // ─── Headers, built at run time ────────────────────────────────────────────────
 
-/** An ELF header's first bytes: the magic, 64-bit, little-endian, version 1. */
+interface ElfParts {
+  readonly cls?: number;
+  readonly data?: number;
+  readonly version?: number;
+  readonly type?: number;
+  readonly machine?: number;
+  readonly big?: boolean;
+}
+
+/** An ELF header's first bytes, 64-bit little-endian x86-64 executable unless a part says otherwise. */
+function elfWith(parts: ElfParts = {}): Uint8Array {
+  const bytes = new Uint8Array(64);
+  const view = new DataView(bytes.buffer);
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, parts.cls ?? 2, parts.data ?? 1, parts.version ?? 1]);
+  const little = !parts.big;
+  view.setUint16(16, parts.type ?? 2, little);
+  view.setUint16(18, parts.machine ?? 62, little);
+  return bytes;
+}
+
+/** A thin 64-bit Mach-O header (little-endian), an executable for arm64 unless a part says otherwise. */
+function thinMachO(cpu = 0x0100000c, fileType = 2, magic = 0xfeedfacf): Uint8Array {
+  const bytes = new Uint8Array(32);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, magic, true);
+  view.setUint32(4, cpu, true);
+  view.setUint32(12, fileType, true);
+  return bytes;
+}
+
+/** A universal file: this magic, a count and one entry per cputype, big-endian. */
+function fat(cpus: readonly number[], magic = 0xcafebabe, count = cpus.length): Uint8Array {
+  const size = magic === 0xcafebabf ? 32 : 20;
+  const bytes = new Uint8Array(1024);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, magic, false);
+  view.setUint32(4, count, false);
+  cpus.forEach((cpu, index) => view.setUint32(8 + index * size, cpu, false));
+  return bytes;
+}
+
+/** An executable the running machine accepts (Linux: its ELF; macOS: its thin Mach-O). */
 function elf(): Uint8Array {
-  return Uint8Array.from([0x7f, ...Buffer.from('ELF', 'latin1'), 2, 1, 1, 0, ...new Array<number>(56).fill(0)]);
+  const arch = process.arch;
+  if (process.platform === 'darwin') return thinMachO(arch === 'arm64' ? 0x0100000c : 0x01000007);
+  const machines: Record<string, number> = { x64: 62, arm64: 183, ia32: 3, arm: 40, ppc64: 21, s390x: 22, riscv64: 243, loong64: 258 };
+  const narrow = arch === 'ia32' || arch === 'arm';
+  return elfWith({ cls: narrow ? 1 : 2, data: os.endianness() === 'LE' ? 1 : 2, big: os.endianness() === 'BE', machine: machines[arch] });
 }
 
 /** A Mach-O header with this magic number, written in this byte order. */
@@ -323,32 +369,30 @@ describe('EN-13b-1: positively identified, never inferred (§1.3)', () => {
     );
   });
 
-  it('a header: ELF, and Mach-O in each magic and byte order, is native; a script, text or a short file is not', () => {
+  it('a header: this machine\'s executable is native; a script, text, a short file or another machine\'s executable is not', () => {
     const command = '/opt/tools/files-server';
     const named = withCode(['/opt/mcpack-upstream', command]);
-    const headers: Array<[Uint8Array, boolean]> = [
-      [elf(), true],
-      [machO(0xfeedface, false), true],
-      [machO(0xfeedface, true), true],
-      [machO(0xfeedfacf, false), true],
-      [machO(0xfeedfacf, true), true],
-      [machO(0xcafebabe, false), true],
-      [machO(0xcafebabe, true), true],
-      [machO(0xcafebabf, false), true],
-      [machO(0xcafebabf, true), true],
-      [script(), false],
-      [new TextEncoder().encode('console.log(1)\n'), false],
-      [Uint8Array.from([0x7f, 0x45, 0x4c]), false],
-      [new Uint8Array(0), false],
+    const other = process.platform === 'darwin' ? machO(0xfeedface, true) : elfWith({ machine: process.arch === 'arm64' ? 62 : 183 });
+    const headers: Array<[Uint8Array, string]> = [
+      [elf(), 'pass'],
+      [script(), D.unsupported('files', command)],
+      [new TextEncoder().encode('console.log(1)\n'), D.unsupported('files', command)],
+      [Uint8Array.from([0x7f, 0x45, 0x4c]), D.unsupported('files', command)],
+      [new Uint8Array(0), D.unsupported('files', command)],
+      [other, D.wrongMachine('files', command, process.platform === 'darwin' ? 'arm64 Mach-O' : `${process.arch === 'arm64' ? 'AArch64' : 'x86-64'} ELF`)],
     ];
-    for (const [bytes, native] of headers) {
+    for (const [bytes, expected] of headers) {
       const fs = healthy().program(command, bytes);
-      expect(judge(fs, { command, args: [] }, named).upstream, Buffer.from(bytes.slice(0, 4)).toString('hex')).toBe(
-        native ? 'pass' : D.unsupported('files', command),
-      );
+      expect(judge(fs, { command, args: [] }, named).upstream, Buffer.from(bytes.slice(0, 4)).toString('hex')).toBe(expected);
     }
     // Not native and not named: the header decides the detail.
     expect(judge(healthy().program(command, script()), { command, args: [] }).upstream).toBe(D.unsupported('files', command));
+  });
+
+  it('the second-Node rule: a file named node must have this machine\'s header, a script or another machine\'s is refused', () => {
+    const second = withCode(['/opt/mcpack-upstream', '/opt/node20/bin/node']);
+    const wrong = healthy().program('/opt/node20/bin/node', elfWith({ machine: 0xffff }));
+    expect(judge(wrong, { command: '/opt/node20/bin/node' }, second).upstream).toMatch(/isn't an executable for this machine/);
   });
 });
 
@@ -773,14 +817,70 @@ describe('EN-13b-8: each upstream is judged; the first failure is the detail', (
 // ─── The header read ───────────────────────────────────────────────────────────
 
 describe('EN-13b-9: the header test and the system\'s read (src/enforce/binary.ts)', () => {
-  it('nativeHeader: ELF and each Mach-O magic; anything else is not native', () => {
-    expect(nativeHeader(elf())).toBe('elf');
-    for (const magic of [0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcafebabf]) {
-      expect(nativeHeader(machO(magic, false))).toBe('mach-o');
-      expect(nativeHeader(machO(magic, true))).toBe('mach-o');
+  it('nativeHeader on Linux: this processor\'s ELF passes; every other field fails closed', () => {
+    const ok = (bytes: Uint8Array, arch = 'x64', endianness = 'LE'): boolean => nativeHeader(bytes, 'linux', arch, endianness).native;
+    expect(ok(elfWith())).toBe(true);
+    expect(ok(elfWith({ type: 3 }))).toBe(true); // ET_DYN
+    for (const [arch, machine] of Object.entries({ arm64: 183, ia32: 3, arm: 40, ppc64: 21, s390x: 22, riscv64: 243, loong64: 258 })) {
+      const narrow = arch === 'ia32' || arch === 'arm';
+      expect(ok(elfWith({ cls: narrow ? 1 : 2, machine }), arch), arch).toBe(true);
+      expect(ok(elfWith({ cls: narrow ? 2 : 1, machine }), arch), arch).toBe(false);
     }
-    for (const bytes of [script(), machO(0xfeedfacd, false), Uint8Array.from([0x7f, 0x45, 0x4c]), new Uint8Array(0)]) expect(nativeHeader(bytes)).toBeUndefined();
-    expect(HEADER_BYTES).toBe(64);
+    expect(ok(elfWith({ machine: 183 }))).toBe(false);
+    expect(ok(elfWith({ cls: 1 }))).toBe(false);
+    expect(ok(elfWith({ data: 2 }))).toBe(false);
+    expect(ok(elfWith({ version: 2 }))).toBe(false);
+    expect(ok(elfWith({ type: 1 }))).toBe(false); // ET_REL
+    expect(ok(elfWith({ type: 4 }))).toBe(false); // ET_CORE
+    expect(ok(elfWith().slice(0, 19))).toBe(false);
+    expect(ok(elfWith(), 'mips')).toBe(false);
+    // Big-endian: the fields are read in the file's own order.
+    expect(ok(elfWith({ data: 2, big: true }), 's390x', 'BE')).toBe(false); // machine 62 isn't s390x
+    expect(ok(elfWith({ data: 2, big: true, machine: 22 }), 's390x', 'BE')).toBe(true);
+    expect(ok(elfWith({ data: 2, big: true, machine: 22 }), 's390x', 'LE')).toBe(false);
+    expect(ok(elfWith({ data: 1, machine: 22 }), 's390x', 'BE')).toBe(false);
+    expect(nativeHeader(elfWith({ machine: 183 }), 'linux', 'x64', 'LE')).toEqual({ native: false, wanted: 'x86-64 ELF' });
+    expect(nativeHeader(elfWith(), 'linux', 'mips', 'LE')).toEqual({ native: false });
+    expect(nativeHeader(script(), 'linux', 'x64', 'LE')).toEqual({ native: false });
+    expect(nativeHeader(thinMachO(), 'linux', 'x64', 'LE')).toEqual({ native: false });
+  });
+
+  it('nativeHeader on macOS: thin arm64 or x86-64 for this processor, or a fat file with its slice', () => {
+    const mac = (bytes: Uint8Array, arch = 'arm64'): ReturnType<typeof nativeHeader> => nativeHeader(bytes, 'darwin', arch, 'LE');
+    const ARM = 0x0100000c;
+    const X86 = 0x01000007;
+    expect(mac(thinMachO(ARM)).native).toBe(true);
+    expect(mac(thinMachO(X86), 'x64').native).toBe(true);
+    expect(mac(thinMachO(X86))).toEqual({ native: false, wanted: 'arm64 Mach-O' }); // Rosetta's program is refused
+    expect(mac(thinMachO(ARM), 'x64')).toEqual({ native: false, wanted: 'x86-64 Mach-O' });
+    expect(mac(thinMachO(ARM, 1)).native).toBe(false); // MH_OBJECT
+    expect(mac(thinMachO(ARM, 6)).native).toBe(false); // MH_DYLIB
+    expect(mac(thinMachO(ARM, 2, 0xfeedface)).native).toBe(false); // 32-bit
+    expect(mac(machO(0xfeedface, true)).native).toBe(false);
+    expect(mac(machO(0xfeedfacf, false)).native).toBe(false); // big-endian 64-bit
+    expect(mac(thinMachO(ARM).slice(0, 15)).native).toBe(false);
+    expect(mac(thinMachO(ARM), 'ppc64')).toEqual({ native: false });
+    expect(mac(fat([X86, ARM])).native).toBe(true);
+    expect(mac(fat([X86, ARM], 0xcafebabf)).native).toBe(true);
+    expect(mac(fat([X86, ARM]), 'x64').native).toBe(true);
+    expect(mac(fat([X86]))).toEqual({ native: false, wanted: 'arm64 Mach-O' });
+    expect(mac(fat([ARM]), 'ppc64')).toEqual({ native: false });
+    expect(mac(fat(new Array<number>(16).fill(X86).fill(ARM, 15), 0xcafebabf)).native).toBe(true); // 16 entries fit
+    // A Java class file (major version 52 where the count is), a count of 0 or over 16, or entries past the bytes read.
+    expect(mac(fat([ARM], 0xcafebabe, 52))).toEqual({ native: false });
+    expect(mac(fat([ARM], 0xcafebabe, 0))).toEqual({ native: false });
+    expect(mac(fat([ARM], 0xcafebabe, 17))).toEqual({ native: false });
+    expect(mac(fat([ARM]).slice(0, 20))).toEqual({ native: false });
+    expect(mac(Uint8Array.from([0xca, 0xfe, 0xba, 0xbe]))).toEqual({ native: false });
+    expect(mac(elfWith())).toEqual({ native: false });
+    expect(mac(new Uint8Array(0))).toEqual({ native: false });
+  });
+
+  it('nativeHeader on any other platform fails closed; the defaults are this machine\'s', () => {
+    expect(nativeHeader(elfWith(), 'win32', 'x64', 'LE')).toEqual({ native: false });
+    expect(nativeHeader(thinMachO(), 'freebsd', 'arm64', 'LE')).toEqual({ native: false });
+    expect(nativeHeader(elf()).native).toBe(true);
+    expect(HEADER_BYTES).toBe(1024);
   });
 
   it('systemCommandHeader on real files: the first bytes; a short file whole; a FIFO, a directory, a link and a missing path refused', () => {

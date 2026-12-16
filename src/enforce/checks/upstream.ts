@@ -9,7 +9,7 @@
  *   is the gate's; every operand is resolved against it, then through its links;
  * - the program is positively identified: the Node form (`command` resolves to `process.execPath`, or to a native file
  *   named `node` that `upstreamCode` names itself) or the native form (a file `upstreamCode` names itself that starts
- *   with an ELF or Mach-O header, `src/enforce/binary.ts`). Anything else is an unsupported loader;
+ *   with this machine's own ELF or Mach-O header, `src/enforce/binary.ts`). Anything else is an unsupported loader;
  * - the Node form's options are §1.2's allow-list, and its entry point, resolved as Node resolves it, is a regular file
  *   `upstreamCode` names or that lies inside a listed directory;
  * - each of the program's own arguments (after the entry point; every argument of the native form) that resolves to an
@@ -62,6 +62,8 @@ export const UPSTREAM_DETAIL = Object.freeze({
   relative: (id: string, command: string) => `upstream "${id}": its command ${command} isn't an absolute path`,
   unsupported: (id: string, command: string) =>
     `upstream "${id}" runs ${command}, which isn't Node or a native executable inside config.enforce.upstreamCode`,
+  wrongMachine: (id: string, command: string, wanted: string) =>
+    `upstream "${id}" runs ${command}, which isn't an executable for this machine (${wanted})`,
   notNamed: (id: string, command: string) => `upstream "${id}" runs ${command}, which config.enforce.upstreamCode doesn't name itself`,
   refused: (id: string, command: string) =>
     `upstream "${id}" runs ${command}, an interpreter, launcher or process wrapper MCPack refuses in enforce mode`,
@@ -165,7 +167,10 @@ class LaunchJudge {
     if (!node) {
       const header = this.header(program.physical);
       if (!(header instanceof Uint8Array)) throw new Unexaminable(program.physical, header.error);
-      if (nativeHeader(header) === undefined) return UPSTREAM_DETAIL.unsupported(id, shown);
+      const verdict = nativeHeader(header);
+      if (!verdict.native) {
+        return verdict.wanted === undefined ? UPSTREAM_DETAIL.unsupported(id, shown) : UPSTREAM_DETAIL.wrongMachine(id, shown, verdict.wanted);
+      }
       if (!roots.files.has(program.physical)) return UPSTREAM_DETAIL.notNamed(id, shown);
       node = posix.basename(program.physical) === 'node';
     }
