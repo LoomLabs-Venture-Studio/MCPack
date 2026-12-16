@@ -35,7 +35,8 @@ import { JournalWriter } from '../src/journal/writer.js';
 import type { WriterEntry } from '../src/journal/writer.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE, SUPERSEDED_READ } from '../src/serve.js';
+import { drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE, SUPERSEDED_READ } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, JournalIo, JournalSlot } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HashSetting } from '../src/state/store.js';
@@ -1492,7 +1493,7 @@ async function servedDeployment(): Promise<Served> {
         journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
       };
       const built = createBuildBackend(tools());
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         // A backend with close, as wrap and proxy mode have.
         backend: { call: (name, args, ctx) => built.backend.call(name, args, ctx), close: async () => undefined },
         toolDefinitions: built.toolDefinitions,

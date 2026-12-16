@@ -31,6 +31,7 @@ import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import type { DeploymentKeysConfig, KeyRing } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HoldEvent } from '../src/state/store.js';
@@ -194,7 +195,7 @@ async function deployment(input: DeploymentInput = {}) {
     developerApprover: { principal: DEVELOPER, tokenFile },
     ...(input.holdEvents === undefined ? {} : { holdEvents: input.holdEvents }),
   };
-  const assembledFirst = assemble(config, {
+  const assembledFirst = assembleEnforcing(config, {
     ...createBuildBackend(tools),
     serverInfo: { name: 'hold-events-served-test', version: '1.0.0' },
     store: memory,
@@ -383,7 +384,7 @@ describe('config.holdEvents is checked at startup; no refusal repeats a webhook 
     ({ name, scope, deliver: async () => ({ ackedThroughSeq: 0 }), ...extra }) as unknown as HoldEventSubscriber;
   /** With `keys: false`, no keys and no rulebook (which needs keys in enforce mode, and is checked first). */
   const assembleWith = (holdEvents: unknown, keys: boolean = true) => () =>
-    assemble(
+    assembleEnforcing(
       {
         roles: ROLES,
         ...(keys ? { keys: configKeys(), rulebook: RULEBOOK } : {}),

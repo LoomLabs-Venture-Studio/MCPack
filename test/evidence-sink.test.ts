@@ -35,7 +35,8 @@ import { JournalFailedError } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, evidenceFingerprint, startAssembled } from '../src/serve.js';
+import { evidenceFingerprint, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { CommitBatch, CommitOptions, EvidenceRecord, HashSetting, Versioned } from '../src/state/store.js';
@@ -122,7 +123,7 @@ async function deployment(): Promise<Deployment> {
         journal: { dir: d.journalDir, fsyncProbe: 'off', ...(over.durableWaitTimeoutMs === undefined ? {} : { durableWaitTimeoutMs: over.durableWaitTimeoutMs }) },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         ...createBuildBackend(tools(calls)),
         serverInfo: { name: 'sink-test', version: '1.0.0' },
         journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journal },
@@ -1828,7 +1829,7 @@ describe('21A-03: the evidence member of the fingerprint, as a served deployment
   });
 
   it('without a journal there is no evidence member', async () => {
-    const assembled = assemble({ allowAll: true }, { ...createBuildBackend(tools({ count: 0 })), serverInfo: { name: 'x', version: '1.0.0' } });
+    const assembled = assembleEnforcing({ allowAll: true }, { ...createBuildBackend(tools({ count: 0 })), serverInfo: { name: 'x', version: '1.0.0' } });
     cleanups.push(() => assembled.handle.destroy());
     expect(evidenceFingerprint(assembled)).toBeNull();
   });

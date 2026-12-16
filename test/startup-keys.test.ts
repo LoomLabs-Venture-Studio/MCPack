@@ -12,7 +12,8 @@ import { MCPackEngine } from '../src/core.js';
 import { createBuildBackend } from '../src/backend.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS } from '../src/keys/provider.js';
 import type { DeploymentKeysConfig, KeyProvider, KeyPurpose, KeyRing } from '../src/keys/provider.js';
-import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, startAssembled } from '../src/serve.js';
+import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig, MCPackServer, MCPackServerConfig } from '../src/types.js';
 import { mcpack } from '../src/wrap.js';
@@ -116,7 +117,7 @@ describe('KP-8: config.keys', () => {
   });
 
   it('KP-8: without keys, startup loads nothing and the assembly carries no keys', async () => {
-    const assembled = assemble(buildConfig() as MCPackConfig, {
+    const assembled = assembleEnforcing(buildConfig() as MCPackConfig, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
     });
@@ -126,7 +127,7 @@ describe('KP-8: config.keys', () => {
   });
 
   it('KP-8: the started assembly holds the loaded keys, frozen', async () => {
-    const assembled = assemble(buildConfig({ keys: configKeys() }) as MCPackConfig, {
+    const assembled = assembleEnforcing(buildConfig({ keys: configKeys() }) as MCPackConfig, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
     });
@@ -179,7 +180,7 @@ describe('KP-5 end to end: a failing or slow key provider rejects startup', () =
   });
 
   it('KP-5: startAssembled honours a custom timeout', async () => {
-    const assembled = assemble(buildConfig({ keys: hanging }) as MCPackConfig, {
+    const assembled = assembleEnforcing(buildConfig({ keys: hanging }) as MCPackConfig, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
     });
@@ -196,7 +197,7 @@ describe('KP-5 end to end: a failing or slow key provider rejects startup', () =
       rulebook: { version: 1, tools: { echo: { needsPlan: false } }, planApproverRole: 'lead', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 60 } } },
       keys: throwing,
     } as unknown as MCPackConfig;
-    const assembled = assemble(config, {
+    const assembled = assembleEnforcing(config, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
       store: createTestMemoryStateStore(),

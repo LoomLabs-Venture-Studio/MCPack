@@ -17,7 +17,7 @@ import { evaluateCondition } from '../src/rulebook/target.js';
 import type { NormalisedCondition, Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook } from '../src/rulebook/validate.js';
 import type { ToolBackend } from '../src/backend.js';
-import { assemble } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { ToolDefinition } from '../src/types.js';
 import { createPipeline } from '../src/pipeline/stages.js';
@@ -621,16 +621,16 @@ describe('config.riskEngine', () => {
   });
   it('a pluggable engine is accepted at startup; a malformed one is refused', () => {
     const custom = stub(() => ok({}));
-    const a = assemble({ allowAll: true, riskEngine: custom }, input());
+    const a = assembleEnforcing({ allowAll: true, riskEngine: custom }, input());
     // 21A-06: a frozen copy read once, not the object as given.
     expect(a.riskEngine).not.toBe(custom);
     expect(a.riskEngine).toMatchObject({ name: 'stub', version: '0' });
     a.handle.destroy();
-    const b = assemble({ allowAll: true }, input());
+    const b = assembleEnforcing({ allowAll: true }, input());
     expect(b.riskEngine).toBeUndefined();
     b.handle.destroy();
     for (const bad of [null, {}, { name: 'x', version: '1' }, { name: 'x', version: 1, evaluateCall: () => 1 }, { ...custom, evaluatePlan: 3 }]) {
-      expect(() => assemble({ allowAll: true, riskEngine: bad as unknown as RiskEngine }, input())).toThrow(
+      expect(() => assembleEnforcing({ allowAll: true, riskEngine: bad as unknown as RiskEngine }, input())).toThrow(
         'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
       );
     }
@@ -658,7 +658,7 @@ describe('config.riskEngine', () => {
       get version() { reads.version += 1; return reads.version === 1 ? '1.0' : 'later'; },
       evaluateCall: () => ok({ outcome: 'hold', rulesFired: [{ id: 'h' }], hold: { reason: 'r', approverRole: 'lead' } }),
     } as unknown as RiskEngine;
-    const a = assemble({ allowAll: true, riskEngine: getter }, input());
+    const a = assembleEnforcing({ allowAll: true, riskEngine: getter }, input());
     const frozen = a.riskEngine!;
     expect(Object.isFrozen(frozen)).toBe(true);
     expect([frozen.name, frozen.version, frozen.name, frozen.version]).toEqual(['first', '1.0', 'first', '1.0']);
@@ -671,11 +671,11 @@ describe('config.riskEngine', () => {
 
   it('21A-06: name and version are 1 to 64 UTF-8 bytes without a lone surrogate', () => {
     const accepted = (name: string, version: string) =>
-      assemble({ allowAll: true, riskEngine: stub(() => ok({}), { name, version }) }, input()).handle.destroy();
+      assembleEnforcing({ allowAll: true, riskEngine: stub(() => ok({}), { name, version }) }, input()).handle.destroy();
     for (const [name, version] of [['x'.repeat(64), 'v'], ['n', 'v'.repeat(64)], ['é'.repeat(32), '😀'.repeat(16)]] as const) {
       expect(() => accepted(name, version)).not.toThrow();
     }
-    const refused = (name: string, version: string) => () => assemble({ allowAll: true, riskEngine: stub(() => ok({}), { name, version }) }, input());
+    const refused = (name: string, version: string) => () => assembleEnforcing({ allowAll: true, riskEngine: stub(() => ok({}), { name, version }) }, input());
     expect(refused('x'.repeat(65), 'v')).toThrow('MCPack: config.riskEngine.name must be 1 to 64 UTF-8 bytes without a lone surrogate.');
     expect(refused('é'.repeat(33), 'v')).toThrow('config.riskEngine.name');
     expect(refused('', 'v')).toThrow('config.riskEngine.name');
@@ -685,11 +685,11 @@ describe('config.riskEngine', () => {
   });
 
   it('21A-06: the fingerprint uses the frozen identity', () => {
-    const a = assemble({ allowAll: true, riskEngine: stub(() => ok({}), { name: 'fp', version: '9' }) }, input());
+    const a = assembleEnforcing({ allowAll: true, riskEngine: stub(() => ok({}), { name: 'fp', version: '9' }) }, input());
     expect(a.riskEngine).toMatchObject({ name: 'fp', version: '9' });
     a.handle.destroy();
     // The built-in rule engine is already frozen and keeps its own standing: it is not copied.
-    const b = assemble({ allowAll: true, riskEngine: engine }, input());
+    const b = assembleEnforcing({ allowAll: true, riskEngine: engine }, input());
     expect(b.riskEngine).toBe(engine);
     b.handle.destroy();
   });

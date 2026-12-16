@@ -36,7 +36,8 @@ import { canonicalise } from '../src/canonical.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { servingSurface, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import { scanRawJson } from '../src/transport/raw-scan.js';
@@ -228,7 +229,7 @@ async function served() {
     roleMapping: () => 'finance',
     manifest: rawManifest(),
   };
-  const assembled = await startAssembled(assemble(config, { ...createBuildBackend(TOOLS), serverInfo: { name: 'surrogates', version: '1.0.0' }, store }));
+  const assembled = await startAssembled(assembleEnforcing(config, { ...createBuildBackend(TOOLS), serverInfo: { name: 'surrogates', version: '1.0.0' }, store }));
   const surface = servingSurface(assembled);
   cleanups.push(() => surface.handle.destroy());
   return {
@@ -436,11 +437,11 @@ const startupInput = () => ({ ...createBuildBackend(TOOLS), serverInfo: { name: 
 describe('lone surrogates: startup refuses a rulebook or a manifest with one', () => {
   it('a rulebook string with a lone surrogate is refused at startup; with a pair it starts', () => {
     const roles = { agent: { tools: '*' as const } };
-    const ok = assemble({ roles, keys: startupKeys, rulebook: { ...RULEBOOK, tools: { echo: { needsPlan: false, effect: `echo ${EMOJI}` } } } }, startupInput());
+    const ok = assembleEnforcing({ roles, keys: startupKeys, rulebook: { ...RULEBOOK, tools: { echo: { needsPlan: false, effect: `echo ${EMOJI}` } } } }, startupInput());
     ok.handle.destroy();
     for (const lone of ['\ud800', '\udfff', '\udc00\ud800']) {
       const rulebook: Rulebook = { ...RULEBOOK, tools: { echo: { needsPlan: false, effect: `echo ${lone}` } } };
-      expect(() => assemble({ roles, keys: startupKeys, rulebook }, startupInput())).toThrow(
+      expect(() => assembleEnforcing({ roles, keys: startupKeys, rulebook }, startupInput())).toThrow(
         'MCPack: config.rulebook.tools.echo.effect has a string with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.',
       );
     }
@@ -471,7 +472,7 @@ describe('lone surrogates: startup refuses a rulebook or a manifest with one', (
           `which canonical JSON (RFC 8785) refuses (in the manifest file ${JSON.stringify(file)}).`,
       );
       const hash = `sha384:${'0'.repeat(96)}` as const;
-      expect(() => assemble({ roles, keys: startupKeys, manifest: { file, hash } }, startupInput())).toThrow('lone (unpaired) UTF-16 surrogate');
+      expect(() => assembleEnforcing({ roles, keys: startupKeys, manifest: { file, hash } }, startupInput())).toThrow('lone (unpaired) UTF-16 surrogate');
     }
   });
 });

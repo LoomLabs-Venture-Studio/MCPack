@@ -31,7 +31,8 @@ import type { DeploymentKeysConfig, KeyProvider } from '../src/keys/provider.js'
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { createMCPackProxy } from '../src/proxy.js';
-import { assemble, clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import { clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { EVIDENCE_PREFIX } from '../src/state/records.js';
 import type { CallerEvidenceRecord, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -238,7 +239,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
       ...(options.evidence === undefined ? {} : { evidence: options.evidence }),
     };
   }
-  const assembled = assemble(config, {
+  const assembled = assembleEnforcing(config, {
     ...createBuildBackend(t.definitions),
     serverInfo,
     ...(store === undefined ? {} : { store }),

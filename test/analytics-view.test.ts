@@ -36,7 +36,8 @@ import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, buildGateEvidence, EVIDENCE_PREFIX, withRecords } from '../src/state/records.js';
@@ -618,7 +619,7 @@ async function deployment(): Promise<Deployment> {
   return {
     journalDir,
     async start() {
-      const assembled = assemble(
+      const assembled = assembleEnforcing(
         { roles: JOURNAL_ROLES, defaultRole: 'agent', keys, manifest, journal: { dir: journalDir, fsyncProbe: 'off' } },
         {
           ...createBuildBackend(journalTools()),
