@@ -1181,7 +1181,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(await count(f.memory, 'plan/')).toBe(0);
     const [denied, ...others] = await planRecords(f.memory);
     expect(others).toEqual([]);
-    expect(denied).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'] });
+    expect(denied).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'], cut: ['args'] });
     expect(Object.hasOwn(denied!, 'args')).toBe(false);
     expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: 1 });
   });
@@ -1197,10 +1197,15 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
       if (goal <= 365) {
         expect(statusOf(reply)).toBe('approved');
         expect(Object.hasOwn(record!, 'args')).toBe(true);
+        // An approved plan's record is never cut.
+        expect(Object.hasOwn(record!, 'cut')).toBe(false);
       } else {
         expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
         // With its arguments while they fit (it is a few bytes shorter than the plan's own record), else without.
         expect(record).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'] });
+        // Whatever it lost, it says: its arguments are cut exactly when they are not there.
+        expect(Object.hasOwn(record!, 'cut')).toBe(!Object.hasOwn(record!, 'args'));
+        if (Object.hasOwn(record!, 'cut')) expect(record!.cut).toEqual(['args']);
       }
       expect(f.refusedByStore).toEqual([]);
     }
@@ -1251,6 +1256,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(burst).toHaveLength(1);
     expect(recordBytesOf(evidenceKey(burst[0]!), burst[0]!)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
     expect(Object.hasOwn(burst[0]!, 'args')).toBe(false);
+    expect(burst[0]!.cut).toEqual(['args']);
     expect(f.refusedByStore).toEqual([]);
   });
 

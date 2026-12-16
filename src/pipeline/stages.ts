@@ -58,11 +58,11 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { isNoAnswer } from '../backend.js';
 import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '../canonical.js';
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
-import type { Principal } from '../contracts.js';
+import type { Principal, RuleHit } from '../contracts.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import { createRuleEngine } from '../engine/rule-engine.js';
+import { createRuleEngine, engineHitsOf } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
@@ -519,6 +519,8 @@ export interface PipelineOutcome {
    * its argument hash and facts.
    */
   readonly call?: StagedCall | undefined;
+  /** Internal (21A-07a): a stage 7 refusal where an engine's own cap dropped hits, so the record's `rulesFired` is not all of them (`cut`). */
+  readonly rulesCapped?: true;
 }
 
 /**
@@ -577,12 +579,13 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     // The gate clock when configured, never the caller's wall time (R1-A-14).
     const now = config.now !== undefined ? config.now() : input.now;
     if (now === undefined) throw new TypeError('MCPack: the decision pipeline has no clock: set config.now (the gate clock).');
-    const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[], call?: StagedCall): PipelineOutcome => ({
+    const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[], call?: StagedCall, rulesCapped = false): PipelineOutcome => ({
       stage,
       outcome: 'deny',
       rulesFired,
       result: genericRefusal(decisionId),
       ...(call === undefined ? {} : { call }),
+      ...(rulesCapped ? { rulesCapped: true as const } : {}),
     });
 
     /** Stage 9's end: refuse, return a recorded outcome, or dispatch (under the reservation's timeout). */
@@ -770,13 +773,18 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               now,
             });
             const scored: Readonly<Record<string, number>>[] = [];
+            let capped = false;
             for (const engine of engines) {
               // P1-6: the built-in rule engine runs directly; a configured RiskEngine keeps every guard.
               const decision =
                 engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
+              const before = fired.length;
               for (const hit of decision.rulesFired) fired.push(hit.id);
               scored.push(decision.scores);
-              if (decision.outcome === 'deny') return refuse(7, fired, withScores(staged, scored));
+              capped ||= engineHitsOf(decision)?.capped === true;
+              if (decision.outcome === 'deny') {
+                return refuse(7, decidingFirst(fired, before, decision.rulesFired), withScores(staged, scored), capped);
+              }
               if (decision.outcome === 'hold') held ??= decision;
             }
             // Hook point (21B): the response hook's scores join these on `completed`.
@@ -841,6 +849,23 @@ export function mergeScores(parts: readonly Readonly<Record<string, number>>[]):
   const merged: Record<string, number> = Object.create(null);
   for (const name of [...best.keys()].sort().slice(0, PERSISTED_LIMITS.scores)) merged[name] = best.get(name)!;
   return Object.freeze(merged);
+}
+
+/**
+ * A stage 7 refusal's rules in the order a record keeps them (contracts draft 5.3): the rule that decided first (the
+ * denying engine's first critical hit, else its first hit), then the other critical hits in firing order, then the
+ * rest. `fired` is every engine's hits in firing order and `from` where the denying engine's begin; v1 §3.3 rule 6
+ * already puts one engine's critical hits first.
+ */
+export function decidingFirst(fired: readonly string[], from: number, hits: readonly RuleHit[]): readonly string[] {
+  const deciding = hits.find((hit) => hit.severity === 'critical') ?? hits[0];
+  if (deciding === undefined) return fired;
+  const at = from + hits.indexOf(deciding);
+  const critical = new Set<number>();
+  hits.forEach((hit, index) => {
+    if (hit.severity === 'critical' && from + index !== at) critical.add(from + index);
+  });
+  return [fired[at]!, ...fired.filter((_, index) => critical.has(index)), ...fired.filter((_, index) => index !== at && !critical.has(index))];
 }
 
 /** The call with stage 7's scores; unchanged when there are none. */

@@ -82,10 +82,11 @@ import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
-import { buildCallerEvidence, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, fitRecord, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
 import type {
   ApprovalEvidence,
   CallerEvidencePhase,
+  CallerEvidenceRecord,
   CommitBatch,
   CommitResult,
   EvidenceRecord,
@@ -590,6 +591,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       ...(input.toolError === true ? { toolError: true as const } : {}),
     });
 
+  /**
+   * A call's own `authorized` record, fitted to the record limit by steps 1 to 5 (contracts draft §5.3): it loses
+   * only `meta` details and `scores`, never its arguments or its rule. Still too large, it is the store that refuses
+   * it (`record_too_large`), so the call doesn't run.
+   */
+  const fitted = (record: EvidenceRecord): EvidenceRecord => fitRecord(store, record as CallerEvidenceRecord, 'enforce').record;
+
   // ─── Usage (before stage 6) ──────────────────────────────────────────────────
 
   const usage = async (call: StagedCall): Promise<UsageRead> => {
@@ -920,7 +928,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21B).
         ...(phase === 'authorized' ? { scores: call.scores } : {}),
       });
-    const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [record('authorized', call.now, argsOf(call))] })).durable;
+    const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [fitted(record('authorized', call.now, argsOf(call)))] })).durable;
     if (!committed.ok) {
       return { kind: 'refused', rule: committed.conflict === 'record_too_large' ? 'record_too_large' : (D9_RULES[committed.conflict] ?? 'quota.store_refused') };
     }
@@ -1018,7 +1026,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const authorizedOf = (): EvidenceRecord =>
       run === undefined
         ? onceFor(call.memo, ring, `authorized\n${op.planId}\n${JSON.stringify(call.scores ?? null)}`, () =>
-            evidence(ring, {
+            fitted(evidence(ring, {
               phase: 'authorized',
               decisionId: call.decisionId,
               principal: call.principal,
@@ -1032,7 +1040,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
               facts: factsOf(ring, call),
               scores: call.scores,
               ...argsOf(call),
-            }),
+            })),
           )
         : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12); its role is the
           // caller's stored one, never the approver's (board Q6a).
