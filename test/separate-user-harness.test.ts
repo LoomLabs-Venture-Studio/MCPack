@@ -1,0 +1,262 @@
+/**
+ * The separate-user harness (plan 21A-25), checked where it can be without a runner.
+ *
+ * The `separate-user` CI job is the evidence the board reads before it sets `sameUserCheckReady`; it creates accounts
+ * and installs files, so it runs only on a throwaway runner. These tests check the rest:
+ * - the self-check: `SUDO_VECTORS` is the contracts draft's vectors table, the sets are the documented ones, the query
+ *   builders and answer readers are right, and every compared case gives its expected status through the check's code;
+ * - every script refuses to run for real outside a CI runner as root (exit 2), whatever it was asked;
+ * - the dry runs print what the job would do and change nothing outside the staging root;
+ * - the job itself runs every leg, skips nothing (no `continue-on-error`, no `|| true`) and has the self-test;
+ * - on Linux, a full dry run: the installer places the files under a staging root, and the flow (an approval through
+ *   the TLS proxy, the failover, the ledger and the auditor) and the declared program pass through MCPack's check seam;
+ *   the view-differs self-test fails the flow. The gate runs from `dist/` (build first).
+ */
+import { spawnSync } from 'node:child_process';
+import type { SpawnSyncReturns } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { IDENTITY, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
+import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
+import { selfCheck } from './harness/separate-user/self-check.js';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const HARNESS = join(ROOT, 'test/harness/separate-user');
+const LOADER = join(ROOT, 'node_modules/tsx/dist/loader.mjs');
+const FIXTURE_LAUNCHER = readFileSync(join(ROOT, 'test/fixtures/enforce/mcpack-gate-launcher'), 'utf8');
+/** Every multi-process test waits at least 30 s; the full dry run, three minutes. */
+const SLOW_MS = 180_000;
+const SCRIPT_MS = 60_000;
+
+/** The environment without `CI` (and without the workspace): every script must refuse, whoever runs the tests. */
+function outsideCi(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.CI;
+  delete env.GITHUB_WORKSPACE;
+  delete env.GITHUB_STEP_SUMMARY;
+  return env;
+}
+
+function run(argv: readonly string[], env: NodeJS.ProcessEnv = outsideCi()): SpawnSyncReturns<string> {
+  return spawnSync(argv[0]!, argv.slice(1), { encoding: 'utf8', env, cwd: ROOT, timeout: SLOW_MS });
+}
+
+const tsx = (file: string, ...args: string[]): string[] => [process.execPath, '--import', LOADER, join(HARNESS, file), ...args];
+const shell = (file: string, ...args: string[]): string[] => ['/bin/bash', join(HARNESS, file), ...args];
+const isRoot = process.getuid?.() === 0;
+
+describe('the self-check', () => {
+  it.each(selfCheck().map((item) => [item.name, item.problems] as const))('%s', (_name, problems) => {
+    expect(problems).toEqual([]);
+  });
+});
+
+describe('every script refuses to run for real outside a CI runner as root (exit 2)', () => {
+  const refusals: [string, string[], RegExp][] = [
+    ['setup-accounts.sh', shell('setup-accounts.sh'), /setup-accounts: this creates accounts; it runs only on a CI runner as root/],
+    ['install-fixture.sh', shell('install-fixture.sh'), /install-fixture: this installs into \/usr, \/opt, \/srv and \/etc\/sudoers\.d; it runs only on a CI runner as root/],
+    ['policy-vectors.ts --native-forms', tsx('policy-vectors.ts', '--native-forms'), /policy-vectors: --native-forms changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
+    ['policy-vectors.ts --run', tsx('policy-vectors.ts', '--run'), /policy-vectors: --run changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
+    ['enforce-example.ts stage', tsx('enforce-example.ts', 'stage'), /enforce-example: stage installs into \/ unless --dry-run; it runs only on a CI runner as root/],
+    ['enforce-example.ts run --leg flow', tsx('enforce-example.ts', 'run', '--leg', 'flow'), /enforce-example: run starts processes as other accounts .* it runs only on a CI runner as root/],
+  ];
+
+  it.each(refusals)('%s, without CI=true', (_name, argv, message) => {
+    const result = run(argv);
+    expect(result.status).toBe(2);
+    expect(`${result.stdout}${result.stderr}`).toMatch(message);
+  }, SCRIPT_MS);
+
+  // With CI=true but not root (never run as root: then CI=true would let the scripts act).
+  it.skipIf(isRoot).each(refusals)('%s, with CI=true as a user other than root', (_name, argv, message) => {
+    const result = run(argv, { ...outsideCi(), CI: 'true' });
+    expect(result.status).toBe(2);
+    expect(`${result.stdout}${result.stderr}`).toMatch(message);
+  }, SCRIPT_MS);
+
+  it('enforce-example.ts refuses an unknown leg, a fault on a leg other than flow, and a dry run with no root', () => {
+    for (const args of [
+      ['run', '--leg', 'nope'],
+      ['run', '--leg', 'installed', '--fault', 'view-differs'],
+      ['run', '--leg', 'flow', '--fault', 'nope'],
+      ['run', '--leg', 'flow', '--dry-run'],
+      ['stage', '--dry-run'],
+      ['--role', 'nobody'],
+    ]) {
+      const result = run(tsx('enforce-example.ts', ...args));
+      expect(result.status, args.join(' ')).toBe(2);
+      expect(result.stdout, args.join(' ')).toMatch(/^usage: enforce-example\.ts /);
+    }
+  }, SCRIPT_MS);
+});
+
+describe('the dry runs print what the job would do', () => {
+  it('setup-accounts.sh --dry-run lists the four accounts and the two groups, and runs nothing', () => {
+    const result = run(shell('setup-accounts.sh', '--dry-run'));
+    expect(result.status).toBe(0);
+    const lines = result.stdout.split('\n');
+    for (const account of ['mcpack-gate', 'mcpack-agent', 'mcpack-approver', 'mcpack-admin']) {
+      expect(lines.some((line) => line.startsWith('accounts: (dry run, not run) useradd --system ') && line.endsWith(` ${account}`))).toBe(true);
+    }
+    expect(lines).toContain('accounts: (dry run, not run) groupadd --system mcpack-admins');
+    expect(lines).toContain('accounts: (dry run, not run) groupadd --system mcpack-wheel');
+    expect(result.stdout).toContain('--home-dir /srv/mcpack-gate --no-create-home --shell /usr/sbin/nologin mcpack-gate');
+    expect(result.stdout).toContain('--groups mcpack-admins,mcpack-wheel mcpack-admin');
+    expect(lines.filter((line) => line.startsWith('accounts: ') && !line.includes('(dry run, not run)') && !line.includes('no --workspace'))).toEqual([]);
+  }, SCRIPT_MS);
+
+  it('install-fixture.sh --dry-run needs an existing --root', () => {
+    const result = run(shell('install-fixture.sh', '--dry-run'));
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--dry-run needs --root <an existing directory>');
+  }, SCRIPT_MS);
+
+  it('policy-vectors.ts --dry-run: each compared case staged under its own root, its questions, and the sudo.conf case', () => {
+    const result = run(tsx('policy-vectors.ts', '--dry-run'));
+    expect(result.status).toBe(0);
+    const cases = comparedCases();
+    expect(cases.every((item) => !PARSER_ONLY.includes(item.vector.n))).toBe(true);
+    for (const item of cases) {
+      expect(result.stdout).toContain(`vector ${item.vector.n} (${item.case.label}): stage `);
+    }
+    expect(result.stdout).toContain(`/usr/bin/sudo -n -l -U mcpack-agent -u mcpack-gate ${PROBE_PATH}`);
+    expect(result.stdout).toContain('/usr/bin/doas -C <root>/etc/doas.conf -u mcpack-gate');
+    expect(result.stdout).toMatch(/^sudo\.conf case: Plugin sudoers_policy sudoers\.so sudoers_file=<staged grant with arguments>; expect mcpack unreadable and real sudo allowed for <L> x$/m);
+  }, SCRIPT_MS);
+});
+
+describe("the installer's pieces", () => {
+  it('the launcher is the fixture byte for byte on the runner; under a staging root only its three paths move', () => {
+    expect(launcherText(FIXTURE_LAUNCHER, '')).toBe(FIXTURE_LAUNCHER);
+    const moved = launcherText(FIXTURE_LAUNCHER, '/stage');
+    expect(moved).toContain('HOME=/stage/srv/mcpack-gate ');
+    expect(moved).toContain('cd /stage/srv/mcpack-gate ');
+    expect(moved).toContain(' /stage/usr/bin/node /stage/opt/mcpack-gate/gate.mjs');
+    expect(moved.replaceAll('/stage', '')).toBe(FIXTURE_LAUNCHER);
+    expect(() => launcherText('#!/bin/sh\nexit 0\n', '/stage')).toThrow(/doesn't hold .* exactly once/);
+  });
+
+  it("the layout: Q3's private directory under the gate's root-owned HOME, the journal's socket within it", () => {
+    const layout = layoutOf('');
+    expect(layout.home).toBe('/srv/mcpack-gate');
+    expect(layout.priv).toBe('/srv/mcpack-gate/private');
+    expect(layout.socket).toBe('/srv/mcpack-gate/private/journal/approver/approver.sock');
+    expect(layout.launcher).toBe('/usr/local/sbin/mcpack-gate-launcher');
+    expect(layout.grant).toBe('/etc/sudoers.d/mcpack-gate');
+    expect(() => layoutOf('/a b')).toThrow(/must have no space/);
+  });
+
+  it("the gate's package closure: both SDK packages and what they need, found as Node finds them", () => {
+    const closure = packageClosure(ROOT, ['@modelcontextprotocol/server', '@modelcontextprotocol/client']);
+    expect(closure).toEqual(expect.arrayContaining(['@modelcontextprotocol/server', '@modelcontextprotocol/client', '@modelcontextprotocol/core', 'zod']));
+    expect(closure).not.toContain('@llvs/mcpack');
+    expect(() => packageClosure(ROOT, ['mcpack-no-such-package'])).toThrow(/isn't installed/);
+  });
+
+  it("the identities gate.mjs reads are the harness's: three audiences on .invalid names", () => {
+    expect(Object.values(IDENTITY).filter((value) => value.startsWith('https://')).every((url) => new URL(url).hostname.endsWith('.invalid'))).toBe(true);
+  });
+});
+
+/** A job's text in ci.yml: from its key to the next job's, without comment lines (the next job's lead in among them). */
+function job(name: string): string {
+  const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const start = ci.indexOf(`\n  ${name}:\n`);
+  expect(start, `a ${name} job in .github/workflows/ci.yml`).toBeGreaterThan(-1);
+  const rest = ci.slice(start + 1);
+  const next = rest.slice(1).search(/^ {2}[a-z0-9-]+:$/m);
+  const text = next === -1 ? rest : rest.slice(0, next + 1);
+  return text
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+describe('the separate-user job', () => {
+  it('runs every step in order, OpenDoas required, and passes nothing by skipping', () => {
+    const text = job('separate-user');
+    expect(text).not.toMatch(/continue-on-error|\|\| true|if: /);
+    const order = [
+      'sudo apt-get install -y opendoas',
+      'test -u /usr/bin/doas',
+      'setup-accounts.sh --workspace "$GITHUB_WORKSPACE"',
+      'policy-vectors.ts --native-forms',
+      'install-fixture.sh --node "$(command -v node)"',
+      'policy-vectors.ts --run',
+      'enforce-example.ts run --leg installed',
+      'enforce-example.ts run --leg flow\n',
+      'enforce-example.ts run --leg flow --fault view-differs',
+      'enforce-example.ts run --leg own-user',
+      'enforce-example.ts run --leg service',
+      'enforce-example.ts run --leg declared',
+    ];
+    const at = order.map((step) => text.indexOf(step));
+    expect(at.every((index) => index > -1), JSON.stringify(order.filter((_, i) => at[i] === -1))).toBe(true);
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+  });
+
+  it('the view-differs self-test expects exit 1 and finds its own FAIL line and detail', () => {
+    const text = job('separate-user');
+    expect(text).toContain('test "$code" -eq 1');
+    expect(text).toContain(`grep -qF "FAIL  approver  the approver's view of the hold is the sealed request" "$log"`);
+    expect(text).toContain(`grep -qF 'the view shows request {"tool":"issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}' "$log"`);
+  });
+
+  it('the macOS spike never gates CI, and is the only job that may fail as a whole', () => {
+    expect(job('separate-user-macos-spike')).toMatch(/^ {4}continue-on-error: true$/m);
+    const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+    expect(ci.match(/^ {4}continue-on-error: true$/gm)).toHaveLength(1);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('a full dry run under a staging root (Linux; build first)', () => {
+  it(
+    "installs, then the flow and the declared program pass through MCPack's check seam; view-differs fails the flow",
+    () => {
+      // Never under /tmp (sticky, writable by all: the walk refuses it) nor the repository (its node_modules would be
+      // walked as an ancestor's). The approver socket's path must stay within 103 bytes: a short name.
+      const cache = join(homedir(), '.cache');
+      mkdirSync(cache, { recursive: true });
+      const stage = realpathSync(mkdtempSync(join(cache, 'msu-')));
+      try {
+        const install = run(shell('install-fixture.sh', '--dry-run', '--root', stage, '--node', process.execPath));
+        expect(install.status, `${install.stdout}${install.stderr}`).toBe(0);
+        expect(install.stdout).toContain(`install: (dry run, not run) /usr/sbin/visudo -cf ${stage}/root/mcpack-separate-user/sudoers-grant`);
+        expect(install.stdout).toContain(`install: drwx------ `);
+        expect(install.stdout).toMatch(/stage: the grant, for visudo: Defaults secure_path="\/usr\/bin:\/bin" \/ mcpack-agent ALL=\(mcpack-gate\) NOPASSWD: \S+\/usr\/local\/sbin\/mcpack-gate-launcher ""/);
+
+        const flow = run(tsx('enforce-example.ts', 'run', '--leg', 'flow', '--dry-run', '--root', stage));
+        expect(flow.status, flow.stdout).toBe(0);
+        expect(flow.stdout).not.toMatch(/^FAIL/m);
+        for (const line of [
+          /^PASS {2}gate {6}copy A's startup line: MCPack: enforce mode: the separate-OS-user check passed: /m,
+          /^PASS {2}approver {2}that token approving the hold: refused, self_approval \(rule AR\); nothing run$/m,
+          /^PASS {2}failover {2}copy B took the approver listener/m,
+          /^PASS {2}ledger {4}issue_refund inv_1002: run on approval exactly once, by copy B/m,
+          /^PASS {2}auditor {3}21A-05's four-way argHash line on hold hold_\S+: its held, approval, authorized and completed records carry one argHash/m,
+          /^PASS {2}auditor {3}mcpack journal verify --json --checkpoints: no damage, the checkpoints agree; 2 writer records/m,
+          /^PASS {2}secrets {3}none of the 4 secrets appears in any of the \d+ lines the roles printed$/m,
+        ]) {
+          expect(flow.stdout).toMatch(line);
+        }
+
+        const fault = run(tsx('enforce-example.ts', 'run', '--leg', 'flow', '--fault', 'view-differs', '--dry-run', '--root', stage));
+        expect(fault.status, fault.stdout).toBe(1);
+        expect(fault.stdout).toContain("FAIL  approver  the approver's view of the hold is the sealed request");
+        expect(fault.stdout).toContain('the view shows request {"tool":"issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}');
+
+        const declared = run(tsx('enforce-example.ts', 'run', '--leg', 'declared', '--dry-run', '--root', stage));
+        expect(declared.status, declared.stdout).toBe(0);
+        expect(declared.stdout).toMatch(/^PASS {2}declared {2}a file writable by others in \S+ \(dry run: the script's folder\): startup refused by mode, naming it$/m);
+        expect(declared.stdout).toMatch(/^PASS {2}declared {2}the startup line says upstream declared /m);
+        expect(declared.stdout).toContain('PASS  declared  perl_echo through the gate: "perl says: hello from mcpack-agent"');
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
+    },
+    SLOW_MS * 2,
+  );
+});
