@@ -564,6 +564,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (record.status === 'pending') return { ok: false, hint: 'pending', rule: 'plan.pending' };
     if (query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };
     if (record.policyHash !== query.policyHash) return { ok: false, hint: 'expired', rule: 'plan.policy_changed' };
+    // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26): refused as an expired one.
+    if (record.v === 1) return { ok: false, hint: 'expired', rule: 'plan.legacy' };
     if (!record.tools.includes(query.tool)) return { ok: false, hint: 'not_in_plan', rule: 'plan.tool_not_in_plan' };
     const named = Object.hasOwn(record.targets, query.tool) ? record.targets[query.tool] : undefined;
     const rule = ruleOf(query.tool);

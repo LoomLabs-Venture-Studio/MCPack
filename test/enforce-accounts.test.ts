@@ -47,7 +47,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../src/types.js';
-import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
+import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
 
 const GATE = 1001;
 const AGENT = 1002;
@@ -111,6 +111,7 @@ const notHere = (what: string) => (): never => {
 /** A healthy Linux machine: the gate user 1001, group `mcpack-gate` only, no capability, no WSL mark, parent PID 1. */
 function linux(over: Partial<EnforceIo> = {}, tree: Readonly<Record<number, StatusAnswer>> = {}, parent = 1): EnforceIo {
   return {
+    ...HEALTHY_IO, // the sudo and path checks' reads (21A-12a, 21A-14): no seam here reads this machine's policy files or paths
     platform: 'linux',
     userIds: () => ({ real: GATE, effective: GATE }),
     groupIds: () => ({ real: GATE, effective: GATE, supplementary: [GATE] }),
@@ -132,6 +133,7 @@ const psLine = (ppid: number, uid: number, ruid: number, svuid: number, comm: st
 /** A healthy macOS machine: `ps` answers the saved ID and the ancestors; no `/proc` is read. */
 function darwin(over: Partial<EnforceIo> = {}, table: Readonly<Record<number, string | 'vanished' | 'error'>> = {}, parent = 1, svuid: string = `${GATE}\n`): EnforceIo {
   return {
+    ...HEALTHY_IO,
     platform: 'darwin',
     userIds: () => ({ real: GATE, effective: GATE }),
     groupIds: () => ({ real: 20, effective: 20, supplementary: [20, GATE] }),
@@ -527,11 +529,13 @@ describe('EN-11e: developer_approver and declaration read the configuration, not
 describe('EN-11f: the six are real in the registry; unreadable only from ancestor_user, declared only from wsl', () => {
   const MINE: readonly EnforceCheckId[] = ['root', 'privileges', 'ancestor_user', 'wsl', 'developer_approver', 'declaration'];
 
-  it('the six judge through the seam even without the stub shortcut; the other five stay stubs', () => {
+  it('the six judge through the seam even without the stub shortcut; the three of 21A-12a and 21A-14 pass on the healthy seam, and the other two stay stubs', () => {
     const results = runEnforceCheck(FIXTURE_INPUT, linux());
     expect(results.map((r) => r.id)).toEqual([...CHECK_IDS]);
     for (const result of results) {
-      expect(result, result.id).toEqual(MINE.includes(result.id) ? pass(result.id) : fail(result.id, 'not built'));
+      const stub = result.id === 'launcher' || result.id === 'upstream';
+      if (result.id === 'owner' || result.id === 'mode') expect(result, result.id).toMatchObject({ status: 'pass', detail: '' });
+      else expect(result, result.id).toEqual(stub ? fail(result.id, 'not built') : pass(result.id));
     }
     expect(Object.isFrozen(results)).toBe(true);
     expect(runEnforceCheck(FIXTURE_INPUT, ENFORCE_IO).every((r) => r.status === 'pass')).toBe(true);

@@ -120,3 +120,7 @@ Q14 items 1 and 2 have their evidence: the job green, and T-J2, T-J4 (i)-(vii), 
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-25-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-14's review): add `/etc/sudo.conf` to the native comparison's inputs if the harness can stage it; at the least, one case where `sudo.conf` names `sudoers_policy sudoers.so sudoers_file=<staged file>` and the staged file grants the launcher with arguments: real sudo uses the staged file, and the check must say `unreadable`, never `pass`.
+</cto_notes>

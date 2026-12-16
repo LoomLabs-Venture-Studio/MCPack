@@ -421,6 +421,38 @@ describe('plan checks', () => {
   });
 });
 
+describe('plans written before 21A (21A-16b; draft 4, A-26)', () => {
+  it('a v: 1 plan the first start missed is refused plan.legacy with the expired hint, before the tool-in-plan check; the same plan at v: 2 is used; a v: 1 plan hold and plan are ended by the pass with their records', async () => {
+    const { declare, call, store, gate } = fixture();
+    const handle = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 60 })).plan_handle as string;
+    const held = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 6 } } }));
+    expect(held.status).toBe('held');
+    const rewrite = async (patch: Record<string, unknown>, only: (plan: PlanRecord) => boolean): Promise<void> => {
+      for await (const [key, entry] of store.scan('plan/')) {
+        if (only(entry.value as PlanRecord)) await store.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as object), ...patch } } });
+      }
+    };
+    const approved = (plan: PlanRecord): boolean => plan.status === 'approved';
+    await rewrite({ v: 1 }, approved);
+    // A tool the plan doesn't name still reads `expired` first: the legacy check precedes the tool check.
+    expect(norm(textOf(await call(AGENT, 'send_email', { to: ['a@b'], plan_handle: handle })))).toBe(hint('expired'));
+    expect(norm(textOf(await call(AGENT, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle })))).toBe(hint('expired'));
+    const denied = (await records<{ phase: string; rulesFired: string[] }>(store, 'evidence/')).filter((r) => r.phase === 'denied');
+    expect(denied.map((r) => r.rulesFired)).toEqual([['plan.legacy'], ['plan.legacy']]);
+    await rewrite({ v: 2 }, approved);
+    expect(norm(textOf(await call(AGENT, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle })))).toBe('ran delete_rows');
+
+    // The pass: the held plan (pending) and its hold, both written by the earlier code.
+    await rewrite({ v: 1 }, () => true);
+    for await (const [key, entry] of store.scan('hold/')) await store.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as object), v: 1 } } });
+    expect(await gate.legacyPass()).toEqual({ holds: 0, planHolds: 1, plans: 2 });
+    expect((await records<PlanRecord>(store, 'plan/')).map((p) => p.status)).toEqual(['closed', 'closed']);
+    const evidence = await records<{ phase: string; rulesFired: string[]; planId: string | null }>(store, 'evidence/');
+    expect(evidence.filter((r) => r.phase === 'plan' && r.rulesFired[0] === 'plan.legacy')).toHaveLength(2);
+    expect(evidence.filter((r) => r.phase === 'expired').map((r) => r.rulesFired)).toEqual([['plan.legacy']]);
+  });
+});
+
 // ─── PH-5 ───────────────────────────────────────────────────────────────────────
 
 /** Every number in a JSON value. */

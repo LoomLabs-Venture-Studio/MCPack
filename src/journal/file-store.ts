@@ -793,7 +793,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const path = join(options.dir, JOURNAL_FILE);
   const stat = options.stat ?? nodeJournalStat;
   const ownsWriteLock = options.writeLock === undefined;
-  // Made at open (I-worker starts its thread then), and dropped again by a refused open, so a later open makes its own.
+  // Made at open (I-worker starts its thread then), and dropped again by a refused open, so a later open makes its own:
+  // the dropped worker's exit hands the lock file back before `close` resolves (21A-fix1), never two workers at once.
   let ownLock: WriteLock | undefined;
   const lockOf = (): WriteLock => options.writeLock ?? (ownLock ??= createWriteLock({ locks, dir: options.dir, timer }));
   const log = options.log ?? ((line: string) => console.error(line));

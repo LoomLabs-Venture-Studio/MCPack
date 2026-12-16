@@ -466,6 +466,30 @@ describe('hold-event scope', () => {
     expect(delivery.status()).toMatchObject({ unscoped: 3, readThroughSeq: 6 });
   });
 
+  it('21A-16b: a v: 1 hold\'s alternates hear its events only under the rule\'s own role (alternatesOf, as for who may decide it); a v: 2 hold stores them filtered and they always do', async () => {
+    const run = async (ruleRole: string | undefined, v: 1 | 2): Promise<string[]> => {
+      const h = synthetic();
+      const controller = recorder('controller', { tenant: T1, roles: ['controller'] });
+      const delivery = deliver(h.store, [controller.sub], {
+        contentKey: h.content,
+        now: h.now,
+        ...(ruleRole === undefined ? {} : { ruleOf: (tool: string) => (tool === 'issue_refund' ? { hold: { approverRole: ruleRole } } : undefined) }),
+      });
+      await h.emit({ holdId: 'hold_1', alsoApprovedBy: ['controller'], record: { v } });
+      await delivery.start();
+      await flush();
+      return controller.holds();
+    };
+    // The hold's role is the rule's own: the alternate hears it.
+    expect(await run('finance', 1)).toEqual(['hold_1']);
+    // An engine chose the role (the rule's differs), or there is no rule to ask: it doesn't.
+    expect(await run('treasury', 1)).toEqual([]);
+    expect(await run(undefined, 1)).toEqual([]);
+    // A v: 2 hold keeps only the alternates that count.
+    expect(await run('treasury', 2)).toEqual(['hold_1']);
+    expect(await run(undefined, 2)).toEqual(['hold_1']);
+  });
+
   it('a dead letter also reaches the tool\'s dead-letter and override roles: from hold.uncertain on, by the hold record as the duty reads it', async () => {
     const h = synthetic();
     const ops = recorder('operators', { tenant: T1, roles: ['ops'] });

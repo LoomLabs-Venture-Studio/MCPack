@@ -1,0 +1,286 @@
+/**
+ * The sets of paths the `owner` and `mode` checks judge (21A-12a; contracts draft §1.4, "The private set" and "The
+ * trusted set"), built from the configuration snapshot, and the one walk both checks share.
+ *
+ * The private set (the gate user's, no group or other access): the journal directory and every entry below it (its
+ * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's macOS ACLs; the manifest;
+ * `config.enforce.paths`; a reference file sink's directory and its entries when it lies outside the journal; and
+ * each proxy upstream's `secretFiles` (21A-13a, through {@link PATH_CONTRIBUTORS}).
+ *
+ * The trusted set (root's, not writable by group or others): `process.execPath`; `launcher.wrapper` and
+ * `serviceFile`; each `PATH` directory of `launcher.env`; each proxy upstream's absolute `command`; and the code trees,
+ * walked in full: the script's directory and MCPack's own package directory, with every existing `node_modules` in
+ * each and in each of their ancestors up to `/` and each ancestor's `package.json`; CommonJS's global folders
+ * (`$HOME/.node_modules`, `$HOME/.node_libraries`, `<prefix>/lib/node`) when present; and the code trees that depend on
+ * a proxy upstream (`upstreamCode`, a second Node: 21A-13b, through {@link PATH_CONTRIBUTORS}).
+ *
+ * The launch facts come from the snapshot: in enforce mode the `launcher` check requires the process's working
+ * directory, command line and environment to equal `config.enforce.launcher`'s, so `PATH`, `HOME` and the script are
+ * read there. Without `config.enforce` (watch mode) they aren't known, and the paths they name aren't judged; the
+ * `launcher` check fails for it.
+ *
+ * @since v2.0 (Phase 21)
+ */
+import { posix } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fileSinkDirectory } from '../evidence/file-sink.js';
+import type { EnforceSnapshot } from './config.js';
+import { snapshotFacts } from './snapshot.js';
+import { inside, judgePaths, systemLstat, systemReaddir, systemText } from './walk.js';
+import type { PathError, PathIo, PathSets, PathStat, PathSubject, PathVerdicts, PrivatePath, TrustedPath } from './walk.js';
+
+/**
+ * What the walk needs to know of the gate's process: each read from the process unless the seam gives it.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface PathFacts {
+  /** `process.platform`: the walk judges `linux` and `darwin`; any other fails both checks. */
+  readonly platform: string;
+  /** On Linux: whether WSL's marks are found (`'unreadable'`: a mark couldn't be read; judged as WSL). */
+  readonly wsl: boolean | 'unreadable';
+  /** `process.geteuid()`: the user the gate's files must belong to, unless the input names a subject. */
+  readonly uid: number | undefined;
+  /** `process.execPath`. */
+  readonly execPath: string;
+  /** `process.cwd()`: what a relative key-file path is read against. */
+  readonly cwd: string;
+  /** MCPack's own package directory, from `import.meta.url`. */
+  readonly packageDir: string;
+}
+
+/** The seam members the path checks read (`src/enforce/io.ts` declares them for the gate). */
+export interface PathCheckIo extends PathIo {
+  readonly pathFacts?: Partial<PathFacts>;
+}
+
+/** What the path checks read of the check's input. */
+export interface PathCheckInput {
+  readonly enforce: EnforceSnapshot | undefined;
+  /** The configuration snapshot (`src/enforce/snapshot.ts`); undefined: only `config.enforce`'s paths are known. */
+  readonly config?: object;
+  /** Whose the private set must be: the process's own user by default; `mcpack enforce check --gate-user`'s (21A-15). */
+  readonly subject?: PathSubject;
+}
+
+/** The Node options of the allow-list that take a value, which the `--x v` spelling gives as the next element (§1.2). */
+const VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  '--disable-warning',
+  '--max-old-space-size',
+  '--max-semi-space-size',
+  '--stack-size',
+  '--unhandled-rejections',
+  '--title',
+]);
+
+/**
+ * The script element of `config.enforce.launcher.command` (§1.2: element 0 is `process.execPath`, then Node's
+ * options, ended by `--` or by the first element that isn't one, then the script). Undefined when there is none; the
+ * `launcher` check judges the command itself.
+ */
+export function scriptOf(command: readonly string[]): string | undefined {
+  for (let index = 1; index < command.length; index++) {
+    const element = command[index] as string;
+    if (element === '--') return command[index + 1];
+    if (!element.startsWith('-')) return element;
+    if (!element.includes('=') && VALUE_OPTIONS.has(element)) index++;
+  }
+  return undefined;
+}
+
+/** The reads WSL's marks take. */
+export interface WslReads {
+  readonly text: (path: string) => string | PathError;
+  readonly readdir: (path: string) => readonly string[] | PathError;
+  readonly lstat: (path: string) => PathStat | PathError;
+}
+
+const SYSTEM_WSL_READS: WslReads = { text: systemText, readdir: systemReaddir, lstat: systemLstat };
+
+/**
+ * WSL's marks (as the `wsl` check reads them, draft §1.4): `osrelease` or `/proc/version` holding `WSL` or
+ * `microsoft`, an entry of `/proc/sys/fs/binfmt_misc/` starting `WSLInterop` (any case), or `/run/WSL`. A mark found is
+ * WSL; one that can't be read (other than missing) is `'unreadable'`, which the walk judges as WSL.
+ */
+export function detectWsl(reads: WslReads = SYSTEM_WSL_READS): boolean | 'unreadable' {
+  const absent = (code: string): boolean => code === 'ENOENT' || code === 'ENOTDIR';
+  let unreadable = false;
+  for (const path of ['/proc/sys/kernel/osrelease', '/proc/version']) {
+    const text = reads.text(path);
+    if (typeof text === 'string') {
+      if (/wsl|microsoft/i.test(text)) return true;
+    } else if (!absent(text.error)) unreadable = true;
+  }
+  const entries = reads.readdir('/proc/sys/fs/binfmt_misc');
+  if (Array.isArray(entries)) {
+    if ((entries as readonly string[]).some((name) => /^wslinterop/i.test(name))) return true;
+  } else if (!absent((entries as PathError).error)) unreadable = true;
+  const run = reads.lstat('/run/WSL');
+  if (!('error' in run)) return true;
+  return unreadable || !absent(run.error) ? 'unreadable' : false;
+}
+
+/** The process's facts, each replaced by the seam's when given. */
+export function pathFactsOf(io: PathCheckIo): PathFacts {
+  const given = io.pathFacts ?? {};
+  const platform = given.platform ?? process.platform;
+  return {
+    platform,
+    wsl: given.wsl ?? (platform === 'linux' ? detectWsl() : false),
+    uid: 'uid' in given ? given.uid : process.geteuid?.(),
+    execPath: given.execPath ?? process.execPath,
+    cwd: given.cwd ?? process.cwd(),
+    packageDir: given.packageDir ?? posix.resolve(fileURLToPath(new URL('../..', import.meta.url))),
+  };
+}
+
+/**
+ * Where a contributor adds to the sets. 21A-13a adds each proxy upstream's `secretFiles` and their directories with
+ * `addPrivatePaths`; 21A-13b the `upstreamCode` roots and an upstream's code trees with `addTrustedRoots`.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface PathSetBuilder {
+  addPrivatePaths(entries: readonly PrivatePath[]): void;
+  addTrustedRoots(entries: readonly TrustedPath[]): void;
+}
+
+/** What a contributor reads: the snapshot, `config.enforce` as normalised, and the gate process's facts. */
+export interface PathContext {
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly enforce: EnforceSnapshot | undefined;
+  readonly gate: PathFacts;
+}
+
+/** One contributor to the sets. */
+export type PathContributor = (context: PathContext, builder: PathSetBuilder) => void;
+
+function member(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+/** The gate's own private paths (draft §1.4, "The private set"). */
+const gatePrivatePaths: PathContributor = ({ config, enforce, gate }, builder) => {
+  const journalDir = nonEmpty(member(config.journal, 'dir'));
+  if (journalDir !== undefined) builder.addPrivatePaths([{ path: journalDir, kind: 'tree', mayBeMissing: true }]);
+  const keyFile = snapshotFacts(config).keyFilePath;
+  if (keyFile !== undefined) {
+    const absolute = posix.resolve(gate.cwd, keyFile);
+    builder.addPrivatePaths([
+      { path: posix.dirname(absolute), kind: 'leaf' },
+      { path: absolute, kind: 'acl' },
+    ]);
+  }
+  const manifest = nonEmpty(member(config.manifest, 'file'));
+  if (manifest !== undefined) builder.addPrivatePaths([{ path: manifest, kind: 'leaf' }]);
+  builder.addPrivatePaths((enforce?.paths ?? []).map((path) => ({ path, kind: 'leaf' as const })));
+  const sinkDir = fileSinkDirectory(member(config.evidence, 'sink'));
+  if (sinkDir !== undefined && (journalDir === undefined || !inside(posix.resolve(sinkDir), posix.resolve('/', journalDir)))) {
+    builder.addPrivatePaths([{ path: sinkDir, kind: 'tree' }]);
+  }
+};
+
+/** The gate's own trusted paths and code trees (draft §1.4, "The trusted set"). */
+const gateTrustedPaths: PathContributor = ({ config, enforce, gate }, builder) => {
+  builder.addTrustedRoots([{ path: gate.execPath, kind: 'leaf' }]);
+  const launcher = enforce?.launcher;
+  if (launcher !== undefined) {
+    builder.addTrustedRoots([{ path: launcher.wrapper, kind: 'leaf' }]);
+    if (launcher.serviceFile !== undefined) builder.addTrustedRoots([{ path: launcher.serviceFile, kind: 'leaf' }]);
+    const path = launcher.env.PATH;
+    if (path !== undefined) builder.addTrustedRoots(path.split(':').map((dir) => ({ path: dir, kind: 'leaf' as const })));
+  }
+  const upstreams = member(config, 'upstreams');
+  for (const upstream of Array.isArray(upstreams) ? upstreams : []) {
+    // A relative or bare command is the `upstream` check's to refuse (21A-13b).
+    const command = nonEmpty(member(upstream, 'command'));
+    if (command?.startsWith('/') === true) builder.addTrustedRoots([{ path: command, kind: 'leaf' }]);
+  }
+  const script = launcher === undefined ? undefined : scriptOf(launcher.command);
+  if (script !== undefined) builder.addTrustedRoots([{ path: posix.dirname(script), kind: 'tree', nodeScope: true }]);
+  builder.addTrustedRoots([{ path: gate.packageDir, kind: 'tree', nodeScope: true }]);
+  const home = nonEmpty(launcher?.env.HOME);
+  if (home !== undefined) {
+    builder.addTrustedRoots([
+      { path: posix.join(home, '.node_modules'), kind: 'tree', optional: true },
+      { path: posix.join(home, '.node_libraries'), kind: 'tree', optional: true },
+    ]);
+  }
+  builder.addTrustedRoots([{ path: posix.join(posix.resolve(gate.execPath, '..', '..'), 'lib', 'node'), kind: 'tree', optional: true }]);
+};
+
+/**
+ * Everything that adds to the sets, in the order judged. 21A-13a and 21A-13b each add one entry here.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const PATH_CONTRIBUTORS: readonly PathContributor[] = Object.freeze([gatePrivatePaths, gateTrustedPaths]);
+
+/**
+ * Both sets for one configuration snapshot.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function gatePathSets(context: PathContext, contributors: readonly PathContributor[] = PATH_CONTRIBUTORS): PathSets {
+  const privatePaths: PrivatePath[] = [];
+  const trusted: TrustedPath[] = [];
+  const builder: PathSetBuilder = {
+    addPrivatePaths: (entries) => privatePaths.push(...entries),
+    addTrustedRoots: (entries) => trusted.push(...entries),
+  };
+  for (const contribute of contributors) contribute(context, builder);
+  return Object.freeze({ private: Object.freeze(privatePaths), trusted: Object.freeze(trusted) });
+}
+
+const NO_CONFIG: Readonly<Record<string, unknown>> = Object.freeze({});
+
+/** Each check run's verdicts, so `owner` and `mode` share one walk: by input, then by seam. */
+const VERDICTS = new WeakMap<object, WeakMap<object, PathVerdicts>>();
+
+function codeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' ? code : 'error';
+}
+
+/** Both checks failed by one finding, before any path is judged. */
+function unexaminable(code: string): PathVerdicts {
+  const finding = Object.freeze({ kind: 'unexaminable' as const, path: '/', code });
+  return Object.freeze({ paths: 0, owner: finding, mode: finding });
+}
+
+function walk(input: PathCheckInput, io: PathCheckIo): PathVerdicts {
+  try {
+    const gate = pathFactsOf(io);
+    const uid = input.subject?.uid ?? gate.uid;
+    if (uid === undefined) return unexaminable('no user ID');
+    const config = (input.config ?? NO_CONFIG) as Readonly<Record<string, unknown>>;
+    const sets = gatePathSets({ config, enforce: input.enforce, gate });
+    return judgePaths(sets, { uid }, { platform: gate.platform, wsl: gate.wsl }, io);
+  } catch (error) {
+    // A check never throws: a read that threw instead of answering fails both, as one that can't be examined.
+    return unexaminable(codeOf(error));
+  }
+}
+
+/**
+ * The verdicts of one check run: both sets judged once, whichever of `owner` and `mode` asks first.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function pathVerdicts(input: PathCheckInput, io: PathCheckIo): PathVerdicts {
+  let byIo = VERDICTS.get(input);
+  if (byIo === undefined) {
+    byIo = new WeakMap();
+    VERDICTS.set(input, byIo);
+  }
+  let verdicts = byIo.get(io);
+  if (verdicts === undefined) {
+    verdicts = walk(input, io);
+    byIo.set(io, verdicts);
+  }
+  return verdicts;
+}
