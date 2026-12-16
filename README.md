@@ -22,7 +22,9 @@ This page describes MCPack 2.0, which is in progress and not yet published; `npm
 
 Roles decide which tools an agent may call. MCPack 2.0 also decides each call: whether it fits what the agent said it would do, whether it is too big to run without a person, and who that person is. Then, if approved, it runs the call itself, exactly once.
 
-> **Status: in progress, not on npm.** `npm install @llvs/mcpack` still installs 1.1.1. Built so far: verified callers and roles (Phase 17); the decision pipeline with declared plans, holds and approvals (Phase 18); and the durable journal, the sealed rulebook and the evidence chain (Phase 19). Still to come before 2.0.0: enforce mode's check that the gate runs as a different OS user from the agent, and watch-only mode (Phase 21), then release hardening (Phase 22). A release guard refuses to publish 2.0 until it is ready.
+> **Status: in progress, not on npm.** `npm install @llvs/mcpack` still installs 1.1.1. Built so far: verified callers and roles (Phase 17); the decision pipeline with declared plans, holds and approvals (Phase 18); the durable journal, the sealed rulebook and the evidence chain (Phase 19); adapter conformance and the end-to-end example (Phase 20); and, in Phase 21, enforce mode's check that the gate runs as a different OS user from the agent, and watch mode, which records what enforce would do and blocks nothing on risk. Still to come before 2.0.0: the rest of Phase 21 and release hardening (Phase 22). A release guard refuses to publish 2.0 until it is ready.
+
+**Two modes.** Give `config.enforce` and MCPack enforces: at every start it checks that the gate runs as an OS user the agent can't act as, from code and files the agent can't change, and it refuses to start if any check fails ([enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md)). Leave it out and MCPack runs in watch mode: the same pipeline decides every call, the evidence records what enforce would have refused or held, and the call is forwarded ([watch mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/watch-mode.md)). Watch is a record, not a block: an agent running as the gate's own user can bypass any gate.
 
 **What the gate does with each call:**
 
@@ -111,12 +113,14 @@ Read more:
 - [The journal](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/journal.md): storage, several copies on one machine, compaction, the gate's clock, recovery and the `mcpack` command.
 - [Evidence](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/evidence.md): what a record holds, sinks, checkpoints, and what happens when evidence can't be written.
 - [Adapter contracts](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/contracts.md) (ADR-004 v1): the interfaces a risk engine, an evidence sink or a checkpoint store implements, what each must do, the stability of every public type, format and message, and the conformance suite (`@llvs/mcpack/conformance`) that checks an adapter.
+- [Enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md): the reference layout (accounts, launcher, one `sudo` grant), the eleven startup checks and what each failure says, `mcpack enforce check`, upstream credentials in `secretFiles`, and what the check can't prove.
+- [Watch mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/watch-mode.md): what still blocks, `wouldBe` and `cumulativeSkipped` in the evidence, what isn't predicted, and what the upstream receives (including the caller's `_meta`).
 - [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one stdio upstream, the environment it gets, and its limits.
 - The [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) "Upgrade notes (2.0.0 in progress)": every new config key and export, the known limits, and what changes when you upgrade from 1.x.
 
 **Requirements and limits of the journal.** A local filesystem (network filesystems, tmpfs and ramfs are refused), Linux or macOS (on Windows, run the server inside WSL), the system clocks of all copies within 5 seconds of each other, and every copy of a deployment on one machine: a hosted server runs one copy. Each gated call waits for one disk flush, shared with the calls beside it, so the added latency depends on the disk: the gate measures `fsync` at startup and warns when 1 ms plus twice its p99 passes 25 ms.
 
-**Not in 2.0 yet:** watch-only mode and the separate-OS-user check for enforce mode (Phase 21); copies of one deployment on several machines (after 2.0).
+**Not in 2.0:** native Windows (run the server inside WSL) and copies of one deployment on several machines.
 
 ## What's New in v1.1 (Search & Observability)
 
@@ -346,7 +350,7 @@ Run it yourself: `STRIPE_SECRET_KEY=sk_test_... npm run harness`. `STRIPE_MCP_VE
 
 - **v1.0:** RBAC, keyword search, session tracking
 - **v1.1:** Semantic search, tool usage analytics
-- **v2.0 (in progress):** Secure MCP gate. Built: verified callers and roles on MCP SDK 2.x; the decision pipeline with declared plans, holds approved by a person and run once by MCPack, the approver API and proxy mode; the durable journal shared by every copy on a machine, the evidence chain with sinks and checkpoints, and a sealed rulebook. Next: adapter conformance and an end-to-end example (Phase 20), watch-only mode and the separate-OS-user check (Phase 21), then the 2.0.0 release
+- **v2.0 (in progress):** Secure MCP gate. Built: verified callers and roles on MCP SDK 2.x; the decision pipeline with declared plans, holds approved by a person and run once by MCPack, the approver API and proxy mode; the durable journal shared by every copy on a machine, the evidence chain with sinks and checkpoints, and a sealed rulebook; adapter conformance and an end-to-end example; enforce mode's separate-OS-user check and watch mode. Next: the rest of Phase 21 and release hardening (Phase 22), then the 2.0.0 release
 - **After 2.0:** copies of one deployment on several machines (a cluster mode)
 
 ## Specification
