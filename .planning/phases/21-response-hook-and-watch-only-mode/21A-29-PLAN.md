@@ -158,3 +158,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-24b's review), for the gate's list: a watch copy's `authorized` and `completed` records carry `planId: null` even for a call that presented a matching plan (`src/pipeline/reserve.ts`, the watch path); the draft doesn't say what a watch record names (§2.3 covers declaring, not using a plan). Candidate: record the plan the call would have used, for the audit trail. Also confirm 21A-23's vectors are enforce records so the field's size doesn't move them.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-27b's review), for the gate: `PERSISTED_LIMITS`' doc comment in `src/contracts.ts` is stale (it says a call whose worst-case `authorized` record wouldn't fit is denied at hold time; admission now measures exact sizes). Fix it in the close-out, with `docs/contracts.md` word for word if the comment sits in a compared block. Appendix B.5's 18 stricter-than-draft items go on the board's list with the ones already noted here.
+</cto_notes>

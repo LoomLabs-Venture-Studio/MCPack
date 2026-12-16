@@ -155,3 +155,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-13c's review): the declared-programs section must say what a declaration doesn't check (the draft's amendment lists it): paths written inside an option (`-I/some/lib`, `--path=/x`), a declared Node's options, and the interpreter on a `#!` script's first line; the operator writes those arguments in root's config and must list every such folder in `code`. `mcpack enforce check` doesn't run `upstream` (§1.8), and the startup line shows only `upstream declared`, as for `wsl`: say where an auditor sees which program was declared (the sealed config).
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-27b's review): `docs/contracts.md` names `docs/enforce-mode.md` only inside fixed texts and doesn't link it, since the page didn't exist; once this plan writes it, link it from `docs/contracts.md` §13.4 and §9.10 and add it to `mkdocs.yml`'s nav. Appendix B.5 lists 18 places the code is stricter than the draft, with file cites: the operator docs describe the code, so use that list.
+</cto_notes>
