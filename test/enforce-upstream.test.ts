@@ -5,7 +5,8 @@
  * this machine's ownership. The real header read is covered at the end on a temporary directory.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -13,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { HEADER_BYTES, nativeHeader, systemCommandHeader } from '../src/enforce/binary.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
-import type { EnforceCheckInput } from '../src/enforce/check.js';
+import type { EnforceCheckInput, EnforceCheckResult } from '../src/enforce/check.js';
 import { NO_ENTRY_POINT, UPSTREAM_DETAIL, judgeUpstreams, upstreamResult } from '../src/enforce/checks/upstream.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
 import type { EnforceIo } from '../src/enforce/io.js';
@@ -22,8 +23,10 @@ import type { PathFacts } from '../src/enforce/paths.js';
 import { REFUSED_PROGRAMS, refusedProgram } from '../src/enforce/refused-names.js';
 import { watchLine } from '../src/enforce/report.js';
 import type { PathError, PathType } from '../src/enforce/walk.js';
+import { runMcpackCli } from '../src/journal/tool.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { startProxy } from '../src/proxy.js';
-import type { EnforceConfig, MCPackProxyConfig } from '../src/types.js';
+import type { EnforceConfig, MCPackProxyConfig, ToolDefinition } from '../src/types.js';
 import { HEALTHY_IO, PROXY_FIXTURES, enforceFixture } from './support/enforce.js';
 
 /** At least 30 s for a test that starts a process (project rule). */
@@ -914,6 +917,321 @@ describe('EN-13b-9: the header test and the system\'s read (src/enforce/binary.t
   });
 });
 
+// ─── Declared programs (board decision of 2026-12-16) ──────────────────────────
+
+/** One `config.enforce.declaredPrograms` entry. */
+type Declared = NonNullable<EnforceConfig['declaredPrograms']>[number];
+
+/** The decision's example: Perl, by a link named `perl`, running a script, with its module folder and Perl's own library. */
+const BILLING = Object.freeze({ id: 'billing', transport: 'stdio', command: '/usr/bin/perl', args: ['/opt/billing/server.pl'] });
+const BILLING_DECLARED: Declared = Object.freeze({
+  upstream: 'billing',
+  program: '/usr/bin/perl5.38.2',
+  code: Object.freeze(['/opt/billing/server.pl', '/opt/billing/lib', '/usr/share/perl/5.38']),
+});
+
+/** A Python upstream: `healthy()`'s `/usr/bin/python3`, a link to `python3.12`, running a script with `-I`. */
+const REPORTS = Object.freeze({ id: 'reports', transport: 'stdio', command: '/usr/bin/python3', args: ['-I', '/opt/reports/server.py'] });
+const REPORTS_DECLARED: Declared = Object.freeze({ upstream: 'reports', program: '/usr/bin/python3.12', code: Object.freeze(['/opt/reports', '/usr/lib/python3.12']) });
+
+/** §1.3's `config.enforce` with these declared programs. */
+function declaring(...entries: Declared[]): EnforceConfig {
+  return { ...REFERENCE, declaredPrograms: entries };
+}
+
+/** A machine with Perl (`/usr/bin/perl` a link to `perl5.38.2`), the billing upstream's code and Perl's library, all root's. */
+function withPerl(fs: FakeFs = healthy()): FakeFs {
+  return fs
+    .program('/usr/bin/perl5.38.2')
+    .link('/usr/bin/perl', 'perl5.38.2')
+    .file('/opt/billing/server.pl')
+    .file('/opt/billing/lib/Billing/Invoice.pm')
+    .file('/usr/share/perl/5.38/strict.pm');
+}
+
+/** `healthy()`'s Python with the reports upstream's script and Python's library. */
+function withPython(fs: FakeFs = healthy()): FakeFs {
+  return fs.file('/opt/reports/server.py').file('/usr/lib/python3.12/json/__init__.py');
+}
+
+/** The `upstream` result for these upstreams under this `config.enforce`. */
+function upstreamOf(fs: FakeFs, upstreams: readonly unknown[], enforce: EnforceConfig): EnforceCheckResult {
+  return runEnforceCheck(inputOf(upstreams, enforce), fs.io())[CHECK_IDS.indexOf('upstream')]!;
+}
+
+describe('EN-13c-0: the declared programs\' texts', () => {
+  it('the declared detail and the program that leads elsewhere, with their placeholders filled', () => {
+    expect(D.declared('billing', '/usr/bin/perl5.38.2')).toBe(
+      'upstream "billing" runs /usr/bin/perl5.38.2, which the operator vouches for (config.enforce.declaredPrograms)',
+    );
+    expect(D.declaredElsewhere('billing', '/usr/bin/perl5.36.0', '/usr/bin/perl')).toBe(
+      'upstream "billing": config.enforce.declaredPrograms names /usr/bin/perl5.36.0, which doesn\'t lead to its command /usr/bin/perl',
+    );
+  });
+});
+
+describe('EN-13c-1: a declared program passes as declared; the same upstream without an entry fails as before', () => {
+  it('declared Perl: upstream is declared, naming the upstream and its program; owner and mode pass; no header is read', () => {
+    const fs = withPerl();
+    expect(upstreamOf(fs, [BILLING], declaring(BILLING_DECLARED))).toEqual({ id: 'upstream', status: 'declared', detail: D.declared('billing', '/usr/bin/perl5.38.2') });
+    expect(fs.headerReads).toEqual([]);
+    expect(judge(withPerl(), BILLING, declaring(BILLING_DECLARED))).toEqual({ upstream: D.declared('billing', '/usr/bin/perl5.38.2'), owner: 'pass', mode: 'pass' });
+  });
+
+  it('declared Python, whose header isn\'t this machine\'s executable: declared all the same (the header test is skipped)', () => {
+    const fs = withPython().program('/usr/bin/python3.12', elfWith({ machine: 0xffff }));
+    expect(upstreamOf(fs, [REPORTS], declaring(REPORTS_DECLARED))).toEqual({ id: 'upstream', status: 'declared', detail: D.declared('reports', '/usr/bin/python3.12') });
+    expect(fs.headerReads).toEqual([]);
+    expect(judge(withPython(), REPORTS, declaring(REPORTS_DECLARED))).toMatchObject({ owner: 'pass', mode: 'pass' });
+  });
+
+  it('without an entry, or with an entry for another upstream only, the same upstreams fail by name as before', () => {
+    expect(judge(withPerl(), BILLING).upstream).toBe(D.refused('billing', '/usr/bin/perl'));
+    expect(judge(withPerl(), BILLING, declaring({ ...BILLING_DECLARED, upstream: 'other' })).upstream).toBe(D.refused('billing', '/usr/bin/perl'));
+    expect(judge(withPython(), REPORTS).upstream).toBe(D.refused('reports', '/usr/bin/python3'));
+    expect(judge(withPython(), REPORTS, declaring(BILLING_DECLARED)).upstream).toBe(D.refused('reports', '/usr/bin/python3'));
+    // An entry is matched by the upstream's ID exactly.
+    expect(judge(withPerl(), BILLING, declaring({ ...BILLING_DECLARED, upstream: 'Billing' })).upstream).toBe(D.refused('billing', '/usr/bin/perl'));
+  });
+
+  it('a native program upstreamCode doesn\'t name itself, declared: declared (the "names itself" rule is skipped); undeclared: fails as before', () => {
+    const command = '/opt/tools/files-server';
+    const fs = (): FakeFs => healthy().program(command).dir('/opt/tools/lib');
+    const declared: Declared = { upstream: 'files', program: command, code: ['/opt/tools/lib'] };
+    expect(judge(fs(), { command, args: ['--stdio'] }, declaring(declared))).toEqual({ upstream: D.declared('files', command), owner: 'pass', mode: 'pass' });
+    expect(judge(fs(), { command, args: ['--stdio'] }).upstream).toBe(D.notNamed('files', command));
+  });
+
+  it('the paths it adds: the program as a leaf, each code path as a tree, a file entry\'s directory as a tree, the arguments by owner', () => {
+    const launch = upstreamLaunch(inputOf([BILLING], declaring(BILLING_DECLARED)), withPerl().io());
+    expect(launch).toEqual({
+      failure: undefined,
+      declared: D.declared('billing', '/usr/bin/perl5.38.2'),
+      trusted: [
+        { path: '/opt/mcpack-upstream', kind: 'tree' },
+        { path: '/usr/bin/perl5.38.2', kind: 'leaf' },
+        { path: '/opt/billing/server.pl', kind: 'tree' },
+        { path: '/opt/billing', kind: 'tree' },
+        { path: '/opt/billing/lib', kind: 'tree' },
+        { path: '/usr/share/perl/5.38', kind: 'tree' },
+        { path: '/opt/billing/server.pl', kind: 'leaf' },
+      ],
+      private: [],
+    });
+    expect(Object.isFrozen(launch)).toBe(true);
+    expect(upstreamResult(launch)).toEqual({ id: 'upstream', status: 'declared', detail: D.declared('billing', '/usr/bin/perl5.38.2') });
+  });
+
+  it('upstreamCode\'s own file entries are still resolved for a declared upstream: their directories are walked', () => {
+    const fs = withPerl().program('/opt/mcpack-upstream/bin/helper').file('/opt/mcpack-upstream/bin/plugin.so', AGENT);
+    const enforce = { ...declaring(BILLING_DECLARED), upstreamCode: ['/opt/mcpack-upstream/bin/helper'] };
+    expect(judge(fs, BILLING, enforce)).toMatchObject({ upstream: D.declared('billing', '/usr/bin/perl5.38.2'), owner: `/opt/mcpack-upstream/bin/plugin.so belongs to user ${AGENT}, not root` });
+  });
+});
+
+describe('EN-13c-2: the program must lead, through its links, to the file the command leads to', () => {
+  /** Perl 5.36 beside 5.38; a link to each, one relative. */
+  const fs = (): FakeFs =>
+    withPerl()
+      .program('/usr/bin/perl5.36.0')
+      .link('/usr/local/bin/perl', '/usr/bin/perl5.36.0')
+      .link('/usr/local/bin/perl-current', '../../bin/perl');
+  const as = (program: string, machine: FakeFs = fs()): string => judge(machine, BILLING, declaring({ ...BILLING_DECLARED, program })).upstream;
+
+  it('another file fails, by its path or through a link; a missing program and a directory lead nowhere it could be', () => {
+    expect(as('/usr/bin/perl5.36.0')).toBe(D.declaredElsewhere('billing', '/usr/bin/perl5.36.0', '/usr/bin/perl'));
+    expect(as('/usr/local/bin/perl')).toBe(D.declaredElsewhere('billing', '/usr/local/bin/perl', '/usr/bin/perl'));
+    expect(as('/usr/bin/perl6')).toBe(D.declaredElsewhere('billing', '/usr/bin/perl6', '/usr/bin/perl'));
+    expect(as('/opt/gone/perl')).toBe(D.declaredElsewhere('billing', '/opt/gone/perl', '/usr/bin/perl'));
+    expect(as('/usr/bin')).toBe(D.declaredElsewhere('billing', '/usr/bin', '/usr/bin/perl'));
+    // The command's link itself is not its file: a program equal to a link's target is judged by where the command leads.
+    const relinked = fs().link('/usr/bin/perl', 'perl5.36.0');
+    expect(as('/usr/bin/perl5.38.2', relinked)).toBe(D.declaredElsewhere('billing', '/usr/bin/perl5.38.2', '/usr/bin/perl'));
+  });
+
+  it('the same file through links passes: the command\'s own path, an absolute link, a relative link; the detail names the program as given', () => {
+    expect(as('/usr/bin/perl')).toBe(D.declared('billing', '/usr/bin/perl'));
+    expect(as('/bin/perl5.38.2')).toBe(D.declared('billing', '/bin/perl5.38.2'));
+    expect(as('/usr/local/bin/perl-current')).toBe(D.declared('billing', '/usr/local/bin/perl-current'));
+  });
+
+  it('a program that can\'t be examined fails closed; one that passes through an agent\'s link fails owner (it joins the trusted set)', () => {
+    const denied = fs();
+    denied.lstatErrors.set('/usr/local/bin', 'EACCES');
+    expect(as('/usr/local/bin/perl-current', denied)).toBe(D.unexaminable('billing', '/usr/local/bin', 'EACCES'));
+    const looping = fs().link('/usr/local/bin/loop', '/usr/local/bin/loop');
+    expect(as('/usr/local/bin/loop', looping)).toBe(D.unexaminable('billing', '/usr/local/bin/loop', 'ELOOP'));
+    const agents = fs().link('/home/agent/perl', '/usr/bin/perl5.38.2', AGENT);
+    expect(judge(agents, BILLING, declaring({ ...BILLING_DECLARED, program: '/home/agent/perl' }))).toMatchObject({
+      upstream: D.declared('billing', '/home/agent/perl'),
+      owner: `/home/agent belongs to user ${AGENT}`,
+    });
+  });
+});
+
+describe('EN-13c-3: a declared upstream keeps every rule that isn\'t about its program', () => {
+  const run = (over: Record<string, unknown>, fs: FakeFs = withPerl(), enforce: EnforceConfig = declaring(BILLING_DECLARED)): string =>
+    judge(fs, { ...BILLING, ...over }, enforce).upstream;
+
+  it('a launch-sensitive env name fails; HOME passes', () => {
+    for (const name of ['LD_PRELOAD', 'NODE_OPTIONS', 'PATH', 'BASH_ENV', 'DYLD_INSERT_LIBRARIES']) {
+      expect(run({ env: ['LANG', name] }), name).toBe(D.env('billing', name));
+    }
+    expect(run({ env: ['HOME', 'LANG'] })).toBe(D.declared('billing', '/usr/bin/perl5.38.2'));
+  });
+
+  it('an argument another user owns fails, the first included (the script Perl runs), as for the native form', () => {
+    expect(run({ args: ['/opt/billing/server.pl', '/home/agent/notes.txt'] })).toBe(D.argument('billing', '/home/agent/notes.txt', AGENT));
+    expect(run({ args: ['/home/agent/server.pl'] }, withPerl().file('/home/agent/server.pl', AGENT))).toBe(D.argument('billing', '/home/agent/server.pl', AGENT));
+    // Relative, against the working directory, both ways.
+    expect(run({ cwd: '/home/agent', args: ['server.pl'] }, withPerl().file('/home/agent/server.pl', AGENT))).toBe(
+      D.argument('billing', '/home/agent/server.pl', AGENT),
+    );
+    // The gate user's argument is private; root's trusted; neither fails.
+    expect(run({ args: ['/opt/billing/server.pl', '/srv/mcpack-gate/gate.config.json'] })).toBe(D.declared('billing', '/usr/bin/perl5.38.2'));
+  });
+
+  it('a relative or bare command fails, before anything is read', () => {
+    for (const command of ['perl', './perl', 'bin/perl5.38.2']) {
+      const fs = withPerl();
+      expect(upstreamLaunch(inputOf([{ ...BILLING, command }], declaring(BILLING_DECLARED)), fs.io()).failure, command).toBe(D.relative('billing', command));
+      expect(fs.lstats).toEqual([]);
+      expect(run({ command }), command).toBe(D.relative('billing', command));
+    }
+  });
+
+  it('a command that isn\'t a regular file fails: a directory, a FIFO, a missing path', () => {
+    expect(run({ command: '/opt/billing/lib' }, withPerl(), declaring({ ...BILLING_DECLARED, program: '/opt/billing/lib' }))).toBe(
+      D.unexaminable('billing', '/opt/billing/lib', 'directory'),
+    );
+    const fifo = withPerl().other('/opt/billing/pipe', 'fifo');
+    expect(run({ command: '/opt/billing/pipe' }, fifo, declaring({ ...BILLING_DECLARED, program: '/opt/billing/pipe' }))).toBe(
+      D.unexaminable('billing', '/opt/billing/pipe', 'fifo'),
+    );
+    expect(run({ command: '/usr/bin/perl7' })).toBe(D.unexaminable('billing', '/usr/bin/perl7', 'ENOENT'));
+  });
+
+  it('the working directory\'s rule and upstreamCode\'s still apply', () => {
+    expect(run({ cwd: 'opt/billing' })).toBe(D.unexaminable('billing', 'opt/billing', 'not an absolute path'));
+    expect(run({ cwd: '/opt/billing/server.pl' })).toBe(D.unexaminable('billing', '/opt/billing/server.pl', 'file'));
+    expect(judge(withPerl(), { ...BILLING, cwd: '/home/agent' }, declaring(BILLING_DECLARED)).owner).toBe(`/home/agent belongs to user ${AGENT}, not user ${GATE}`);
+    const { upstreamCode: _, ...noCode } = declaring(BILLING_DECLARED);
+    expect(run({}, withPerl(), noCode)).toBe(D.noCode);
+  });
+});
+
+describe('EN-13c-4: the program and each code path go through owner and mode as upstreamCode entries do', () => {
+  const run = (fs: FakeFs, declared: Declared = BILLING_DECLARED): Outcome => judge(fs, BILLING, declaring(declared));
+  /** The detail when the billing upstream passes (a function: the texts are read when a test runs). */
+  const passing = (): string => D.declared('billing', '/usr/bin/perl5.38.2');
+
+  it('a group-writable code path fails mode; one another user owns fails owner; a missing one fails owner', () => {
+    expect(run(withPerl().dir('/opt/billing/lib', 0, 0o775))).toEqual({ upstream: passing(), owner: 'pass', mode: '/opt/billing/lib is writable by group or others' });
+    expect(run(withPerl().dir('/opt/billing/lib', AGENT))).toEqual({ upstream: passing(), owner: `/opt/billing/lib belongs to user ${AGENT}, not root`, mode: 'pass' });
+    expect(run(withPerl().dir('/usr/share/perl/5.38', 0, 0o777))).toMatchObject({ mode: '/usr/share/perl/5.38 is writable by group or others' });
+    expect(run(withPerl(), { ...BILLING_DECLARED, code: [...BILLING_DECLARED.code, '/opt/billing/gone'] })).toEqual({
+      upstream: passing(),
+      owner: "/opt/billing/gone can't be examined (ENOENT)",
+      mode: "/opt/billing/gone can't be examined (ENOENT)",
+    });
+  });
+
+  it('a code tree is walked in full, and a file entry\'s directory too: another user\'s module or sibling fails owner', () => {
+    expect(run(withPerl().file('/opt/billing/lib/Billing/Invoice.pm', AGENT)).owner).toBe(`/opt/billing/lib/Billing/Invoice.pm belongs to user ${AGENT}, not root`);
+    expect(run(withPerl().file('/opt/billing/helper.pl', AGENT)).owner).toBe(`/opt/billing/helper.pl belongs to user ${AGENT}, not root`);
+    expect(run(withPerl().file('/opt/billing/server.pl', 0, 0o664)).mode).toBe('/opt/billing/server.pl is writable by group or others');
+    // The directories above a code path are judged as components.
+    expect(run(withPerl().dir('/opt/billing', 0, 0o777)).mode).toMatch(/^\/opt\/billing /);
+  });
+
+  it('the program: group-writable fails mode, another user\'s fails owner, and so does its directory', () => {
+    expect(run(withPerl().program('/usr/bin/perl5.38.2', elf(), AGENT)).owner).toBe(`/usr/bin/perl5.38.2 belongs to user ${AGENT}, not root`);
+    const writable = withPerl();
+    writable.nodes.set('/usr/bin/perl5.38.2', { type: 'file', uid: 0, mode: 0o100775 });
+    expect(run(writable).mode).toBe('/usr/bin/perl5.38.2 is writable by group or others');
+    // The program as given, beside the command: a link in a directory another user owns.
+    const linked = withPerl().dir('/opt/perl/bin', AGENT).link('/opt/perl/bin/perl', '/usr/bin/perl5.38.2');
+    expect(run(linked, { ...BILLING_DECLARED, program: '/opt/perl/bin/perl' })).toMatchObject({
+      upstream: D.declared('billing', '/opt/perl/bin/perl'),
+      owner: `/opt/perl/bin belongs to user ${AGENT}`,
+    });
+  });
+
+  it('a code path that can\'t be examined fails upstream, as an upstreamCode entry does', () => {
+    const denied = withPerl();
+    denied.lstatErrors.set('/opt/billing/lib', 'EACCES');
+    expect(run(denied).upstream).toBe(D.unexaminable('billing', '/opt/billing/lib', 'EACCES'));
+  });
+});
+
+describe('EN-13c-5: several upstreams: a failure in any is the check\'s; otherwise one declared makes it declared', () => {
+  const NATIVE = Object.freeze({ ...UPSTREAM, command: '/opt/mcpack-upstream/bin/files-server', args: ['--stdio'] });
+  const machine = (): FakeFs => withPython(withPerl()).program(NATIVE.command);
+  const enforce = (...entries: Declared[]): EnforceConfig => ({ ...declaring(...entries), upstreamCode: ['/opt/mcpack-upstream', NATIVE.command] });
+
+  it('one declared and one native: declared, naming only the declared one; a failing third: fail, with its detail', () => {
+    expect(upstreamOf(machine(), [BILLING, NATIVE], enforce(BILLING_DECLARED))).toEqual({
+      id: 'upstream',
+      status: 'declared',
+      detail: D.declared('billing', '/usr/bin/perl5.38.2'),
+    });
+    expect(upstreamOf(machine(), [NATIVE, BILLING, { ...UPSTREAM, id: 'third', command: 'node' }], enforce(BILLING_DECLARED))).toEqual({
+      id: 'upstream',
+      status: 'fail',
+      detail: D.relative('third', 'node'),
+    });
+    // The native one alone, with the declaration unused: pass.
+    expect(upstreamOf(machine(), [NATIVE], enforce(BILLING_DECLARED))).toEqual({ id: 'upstream', status: 'pass', detail: '' });
+  });
+
+  it('a declared upstream that fails is the check\'s failure; an undeclared Python beside a declared Perl fails', () => {
+    expect(upstreamOf(machine(), [{ ...BILLING, env: ['LD_PRELOAD'] }, NATIVE], enforce(BILLING_DECLARED))).toEqual({
+      id: 'upstream',
+      status: 'fail',
+      detail: D.env('billing', 'LD_PRELOAD'),
+    });
+    expect(upstreamOf(machine(), [BILLING, REPORTS], enforce(BILLING_DECLARED))).toEqual({ id: 'upstream', status: 'fail', detail: D.refused('reports', '/usr/bin/python3') });
+  });
+
+  it('two declared: both named, in order, joined by "; "', () => {
+    expect(upstreamOf(machine(), [REPORTS, NATIVE, BILLING], enforce(BILLING_DECLARED, REPORTS_DECLARED))).toEqual({
+      id: 'upstream',
+      status: 'declared',
+      detail: `${D.declared('reports', '/usr/bin/python3.12')}; ${D.declared('billing', '/usr/bin/perl5.38.2')}`,
+    });
+  });
+
+  it('the detail is display-escaped and bounded: the ID and program escaped, a long program cut at 128 characters, 16 entries at most', () => {
+    const odd = `/opt/te\u202est/${'p'.repeat(200)}`;
+    const fs = healthy().program(odd).dir('/opt/te\u202est/lib');
+    const declared: Declared = { upstream: 'a\u202eb', program: odd, code: ['/opt/te\u202est/lib'] };
+    const result = upstreamOf(fs, [{ id: 'a\u202eb', transport: 'stdio', command: odd, args: [] }], declaring(declared));
+    const escaped = `/opt/te\\u{202e}st/${'p'.repeat(200)}`;
+    expect(result).toEqual({ id: 'upstream', status: 'declared', detail: D.declared('a\\u{202e}b', `${escaped.slice(0, 127)}…`) });
+    // Sixteen upstreams, each declared with a program of 4,000 bytes: each part is bounded, so the detail is too.
+    const many = healthy();
+    const upstreams = Array.from({ length: 16 }, (_, index) => {
+      const program = `/opt/p${index}/${'x'.repeat(4_000)}`;
+      many.program(program).dir(`/opt/p${index}/lib`);
+      return { id: `u${index}`, transport: 'stdio', command: program, args: [] };
+    });
+    const entries = upstreams.map((upstream) => ({ upstream: upstream.id, program: upstream.command, code: [`/opt/${upstream.command.split('/')[2]}/lib`] }));
+    const sixteen = upstreamOf(many, upstreams, declaring(...entries));
+    expect(sixteen.status).toBe('declared');
+    expect(sixteen.detail.split('; ')).toHaveLength(16);
+    expect(sixteen.detail.length).toBeLessThan(16 * 256);
+  });
+});
+
+describe('EN-13c-6: watch mode has no config.enforce, so nothing is declared there', () => {
+  it('the same Perl upstream in watch mode\'s report fails upstream as before (upstreamCode isn\'t given), never declared', () => {
+    const watch = runEnforceCheck(inputOf([BILLING], 'watch'), withPerl().io());
+    expect(watch[CHECK_IDS.indexOf('upstream')]).toEqual({ id: 'upstream', status: 'fail', detail: D.noCode });
+    expect(watchLine(watch, 'none')).toContain(`upstream fail (${D.noCode})`);
+    expect(watchLine(watch, 'none')).not.toContain('declared');
+  });
+});
+
 // ─── A proxy start ─────────────────────────────────────────────────────────────
 
 const FIXTURE = join(PROXY_FIXTURES, 'proxy-upstream.mjs');
@@ -963,4 +1281,108 @@ describe('EN-13b-10: a proxy start (§1.5 steps 2 and 3): the upstream is judged
     expect(enforceFixture().upstreamCode).toEqual([PROXY_FIXTURES]);
     expect(PROXY_FIXTURES).toBe(fileURLToPath(new URL('./support', import.meta.url)));
   });
+});
+
+// ─── A proxy start with a declared program ─────────────────────────────────────
+
+/** The fixture upstream's tools as it declares them (test/manifest.test.ts and test/proxy.test.ts pin the same list). */
+function fixtureTools(): ToolDefinition[] {
+  const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object' as const, properties, required });
+  return [
+    { name: 'echo', description: 'Echo the request it received', inputSchema: object({ text: { type: 'string' } }) },
+    { name: 'env_report', description: 'Report its own environment', inputSchema: object({}) },
+    { name: 'die', description: 'Exit without answering', inputSchema: object({}) },
+    {
+      name: 'issue_refund',
+      description: 'Refund an invoice',
+      inputSchema: object({ invoice_id: { type: 'string' }, amount: { type: 'integer', minimum: 0 } }, ['invoice_id', 'amount']),
+    },
+    { name: 'note', description: 'Write a note', inputSchema: object({ text: { type: 'string' } }) },
+  ];
+}
+
+describe('EN-13c-7: a proxy start with a declared program (board decision of 2026-12-16)', () => {
+  it('enforce mode starts with upstream declared, in the report line, the metric, the writer record and journal verify; without the entry it is refused', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mcpack-declared-'));
+    dirs.push(root);
+    chmodSync(root, 0o700);
+    // The upstream is this Node under Perl's names, so the start needs no Perl; the check reads only the seam: the link
+    // and the file below, and HEALTHY_IO's answers for every other path.
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const program = join(bin, 'perl5.38.2');
+    const command = join(bin, 'perl');
+    symlinkSync(process.execPath, program);
+    symlinkSync('perl5.38.2', command);
+    const io: EnforceIo = {
+      ...HEALTHY_IO,
+      lstat: (path) =>
+        path === command ? { type: 'symlink', uid: 0, mode: 0o120777 } : path === program ? { type: 'file', uid: 0, mode: 0o100755 } : HEALTHY_IO.lstat!(path),
+      readlink: (path) => (path === command ? 'perl5.38.2' : { error: 'EINVAL' }),
+    };
+    const tools = fixtureTools();
+    const manifest = join(root, 'manifest.json');
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        mcpackManifest: 1,
+        deployment: { id: 'declared-programs', generation: 1 },
+        evidence: { profile: 'facts' },
+        hooks: {},
+        rulebook: { version: 1, tools: Object.fromEntries(tools.map((tool) => [tool.name, { needsPlan: false }])), planApproverRole: 'lead', planCaps: {} },
+        tools: tools.map((tool) => manifestToolEntry(tool, 'billing')),
+      }),
+      { mode: 0o600 },
+    );
+    const journal = join(root, 'journal');
+    const log = join(root, 'upstream.log');
+    const lines: string[] = [];
+    const key = (id: string) => ({ active: { id, key: randomBytes(32) } });
+    const config = (declaredPrograms: Declared[] | undefined): MCPackProxyConfig => ({
+      roles: { agent: { tools: ['echo', 'env_report', 'die', 'issue_refund'] }, lead: { tools: ['note'] } },
+      defaultRole: 'agent',
+      keys: { request: key('req-1'), requestState: key('rs-1'), content: key('ct-1'), webhook: key('wh-1'), principal: key('pr-1') },
+      manifest: { file: manifest, hash: loadManifest(manifest).hash },
+      journal: { dir: journal, fsyncProbe: 'off' },
+      enforce: { ...enforceFixture(), ...(declaredPrograms === undefined ? {} : { declaredPrograms }) },
+      upstreams: [{ id: 'billing', transport: 'stdio', command, args: [FIXTURE, `--log=${log}`] }],
+    });
+    const internal = {
+      enforceIo: io,
+      journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const },
+      evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, log: (line: string) => void lines.push(line) },
+    };
+
+    // Without the entry, Perl is refused by name, before it starts.
+    await expect(startProxy(config(undefined), internal)).rejects.toThrow(
+      `MCPack: config.enforce is given, but the separate-OS-user check failed: upstream (${D.refused('billing', command)}).`,
+    );
+    expect(startsIn(log)).toBe(0);
+
+    const surface = await startProxy(config([{ upstream: 'billing', program, code: [FIXTURE] }]), internal);
+    try {
+      const reports = lines.filter((line) => line.startsWith('MCPack: enforce mode'));
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toMatch(/^MCPack: enforce mode: the separate-OS-user check passed: root pass; .*; launcher pass; upstream declared; sudo pass; .*declaration pass\. /);
+      expect(surface.handle.metrics().copy).toMatchObject({ mode: 'enforce', enforcement: { checked: true, failed: [] } });
+      expect(startsIn(log)).toBe(1);
+    } finally {
+      await surface.handle.destroy();
+    }
+
+    // The writer record, read back by journal verify: enforce, nothing failed (declared isn't a failure, as wsl's isn't).
+    const verify = async (json: boolean): Promise<string> => {
+      let out = '';
+      const code = await runMcpackCli(['journal', 'verify', journal, ...(json ? ['--json'] : [])], {
+        stdout: { write: (text: string) => (out += text) },
+        stderr: { write: () => true },
+      });
+      expect(code).toBe(0);
+      return out;
+    };
+    expect((await verify(false)).split('\n').filter((line) => line.startsWith('writer:'))).toEqual(['writer: writer 1, generation 1, mode enforce, failed none']);
+    expect((JSON.parse(await verify(true)) as { writers: unknown[] }).writers).toEqual([
+      expect.objectContaining({ writer: 1, generation: 1, mode: 'enforce', enforcement: { checked: true, failed: [] } }),
+    ]);
+  }, SPAWN_TIMEOUT);
 });

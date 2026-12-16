@@ -59,6 +59,22 @@ export interface EnforceConfig {
    * a native executable or another Node here is what lets the upstream run it, and the file's directory is walked too. 1–16.
    */
   readonly upstreamCode?: readonly string[];
+  /**
+   * Proxy mode: programs the operator vouches for, at most one entry per upstream and 16 in all (an interpreter such
+   * as Perl or Python, or any program that isn't this machine's own native executable). For an upstream named here the
+   * `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list,
+   * and reports `declared`, not `pass`; the rest still applies (an absolute `command` that is a regular file, the
+   * `env` rule, the working directory, each argument's path root's or the gate user's, `upstreamCode` given). MCPack
+   * doesn't learn the program's search path or loader variables: the protection is only as good as `code`.
+   */
+  readonly declaredPrograms?: readonly {
+    /** The `id` of a `config.upstreams` entry; another value refuses startup. */
+    readonly upstream: string;
+    /** Absolute; it must lead, through its links, to the same file as that upstream's `command`, else `upstream` fails. */
+    readonly program: string;
+    /** 1–16 absolute paths the program loads code from (the script, its module folders, the runtime's own library folders), each judged as an `upstreamCode` entry is. */
+    readonly code: readonly string[];
+  }[];
   /** What the check can't see, in the operator's words; every statement `true` (docs/enforce-mode.md says what each commits to). */
   readonly declaration: {
     /** No agent with a shell, nor code an agent controls, runs as the gate's user. */
