@@ -25,12 +25,18 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
+  mergeAdmission,
   PLAN_HOLD_MIN_COUNT_MS,
+  pruneCarried,
   pruneDeployment,
   pruneUser,
+  USER_ADMISSION_PREFIX,
+  WATCH_USER_ADMISSION_PREFIX,
+  withMergedBalance,
 } from '../src/plans/admission.js';
+import type { UserAdmission } from '../src/plans/admission.js';
 import { snapshotRoleConfig } from '../src/roles.js';
-import { createPlanStore } from '../src/plans/plan-store.js';
+import { admissionKeyOfPerson, carriedAdmission, createPlanStore, personDigest, userAdmissionKeyOf } from '../src/plans/plan-store.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
@@ -1312,5 +1318,64 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(await count(f.memory, 'plan/')).toBe(plans);
     expect(f.refusedByStore).toEqual([]);
     expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
+  });
+});
+
+describe('21A-18: carried admission records: prefixes, pruning, the merged balance', () => {
+  const limits = { ...DEFAULT_ADMISSION, burst: 3, perMinute: 1 };
+  const burst = { count: 10, windowMs: 3_600_000 };
+  const NOW = 1_000_000_000;
+  const rec = (over: Partial<UserAdmission> = {}): UserAdmission => ({ ...EMPTY_USER, ...over });
+
+  it('a record key takes the enforce or the watch prefix, and the carried lookup follows the prefix it is given', async () => {
+    const k1 = key('c1');
+    const c1 = ring(k1);
+    const c2 = ring(key('c2'), [k1]);
+    expect(USER_ADMISSION_PREFIX).toBe('admission/user/');
+    expect(WATCH_USER_ADMISSION_PREFIX).toBe('admission/watch/user/');
+    const person = personDigest(c1, 'person-a');
+    expect(admissionKeyOfPerson(person)).toBe(`admission/user/${person}`);
+    expect(admissionKeyOfPerson(person, WATCH_USER_ADMISSION_PREFIX)).toBe(`admission/watch/user/${person}`);
+    expect(userAdmissionKeyOf(c1, 'person-a')).toBe(`admission/user/${person}`);
+    expect(userAdmissionKeyOf(c1, 'person-a', WATCH_USER_ADMISSION_PREFIX)).toBe(`admission/watch/user/${person}`);
+    // A watch record under the retired key, named on the carried list, is found under the watch prefix only.
+    const store = createMemoryStateStore();
+    const watchKey = userAdmissionKeyOf(c1, 'person-a', WATCH_USER_ADMISSION_PREFIX);
+    const listed = rec({ holds: [NOW + 1] });
+    const items = { [watchKey]: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } };
+    expect(await store.commit({ put: { [watchKey]: listed, 'mcpack/carried': { v: 0, items } } })).toEqual({ ok: true });
+    expect(await carriedAdmission(store, c2, 'person-a', WATCH_USER_ADMISSION_PREFIX)).toEqual([listed]);
+    expect(await carriedAdmission(store, c2, 'person-a')).toEqual([]);
+    // No retired key, nothing carried.
+    expect(await carriedAdmission(store, c1, 'person-a', WATCH_USER_ADMISSION_PREFIX)).toEqual([]);
+  });
+
+  it('carried records are pruned at now, every plan taken as used: an expired plan neither counts nor becomes an unused-burst instant', () => {
+    const old = rec({
+      open: [
+        { key: 'plan/a', expiresAt: NOW - 10, auto: true },
+        { key: 'plan/b', expiresAt: NOW + 10, auto: true },
+      ],
+      holds: [NOW - 1, NOW + 5],
+      aboveCap: [NOW - 25 * 3_600_000, NOW - 5],
+      rate: { tokens: 1, at: NOW - 60_000 },
+    });
+    const [pruned] = pruneCarried([old], NOW, burst);
+    expect(pruned!.open.map((o) => o.key)).toEqual(['plan/b']);
+    expect(pruned!.holds).toEqual([NOW + 5]);
+    expect(pruned!.aboveCap).toEqual([NOW - 5]);
+    expect(pruned!.unused).toEqual([]);
+    expect(pruned!.rate).toEqual(old.rate);
+  });
+
+  it('the merged bucket is the fewest tokens of any record at now, written after the token with the active record\'s own lists', () => {
+    const own = rec({ open: [{ key: 'plan/own', expiresAt: NOW + 1, auto: false }], rate: { tokens: 3, at: NOW } });
+    const older = rec({ open: [{ key: 'plan/old', expiresAt: NOW + 1, auto: false }], rate: { tokens: 1, at: NOW } });
+    const merged = mergeAdmission(own, [older], limits, NOW);
+    expect(merged.open.map((o) => o.key)).toEqual(['plan/own', 'plan/old']);
+    const written = withMergedBalance(own, { ...merged, rate: { tokens: 0, at: NOW } });
+    expect(written.open.map((o) => o.key)).toEqual(['plan/own']);
+    expect(written.rate).toEqual({ tokens: 0, at: NOW });
+    expect(own.rate).toEqual({ tokens: 3, at: NOW });
   });
 });
