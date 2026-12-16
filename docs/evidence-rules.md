@@ -84,6 +84,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
 | `plan.handle_not_string` | `denied` | The tool needs a plan, and the call's `plan_handle` isn't a string. |
 | `plan.invalid_request` | `plan` (deny) | The `declare_intent` arguments aren't a valid plan request. |
+| `plan.legacy` | `expired`, `plan` (deny); `denied` | A plan, or a plan hold, written by an earlier development build of 2.0 was still live at the first start of a build with this rule, so it was ended (a plan hold expired, a plan closed). A call naming such a plan the start missed is refused with this rule, and the agent declares again. |
 | `plan.no_approver` | `plan` (deny) | The risk engine held the plan, but no approver role is known: the engine named none, and there is no rulebook. |
 | `plan.no_cap` | `plan` (hold) | A tool in the plan needs a plan, but neither the caller's role nor `'*'` has a cap for it. |
 | `plan.no_measure` | `plan` (deny) | The plan sets `max_measure` for a tool whose rule has no measure. |
@@ -133,6 +134,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.facts_unshowable` | `denied` | The call would be held, but its target can't be read, or its facts are over 1 KiB, so an approver couldn't see them. |
 | `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Its usage is released; there is no dead letter. |
 | `hold.handler_timeout` | `uncertain` | A run on approval didn't answer within its handler timeout. It becomes a dead letter. With `hold.uncertain`. |
+| `hold.legacy` | `expired` | A call hold written by an earlier development build of 2.0 (a `v: 1` record) was still pending or approved at the first start of a build with this rule, so it was expired: MCPack can't tell how many engines held it. Its stored request is deleted. A hold already running or uncertain is left to settle. |
 | `hold.lost_reply` | `uncertain` | A run on approval failed without an answer: in wrap and proxy mode, the connection to the tool was lost mid-call. It becomes a dead letter. With `hold.uncertain`. A build-mode handler that throws gives a tool error instead (`hold.tool_error`), unless what it throws is the gate's own abort reason: that is no answer. |
 | `hold.no_approver` | `denied` | The call would be held, but neither the engine nor the tool's rule names an approver role. |
 | `hold.over_limits` | `completed`, `dead_letter` (deny) | A run on approval was refused: the plan's limits are spent, or a rolling cap has no room. With the rule that decided it. |

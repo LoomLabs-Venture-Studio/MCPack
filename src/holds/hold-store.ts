@@ -655,8 +655,12 @@ export interface HoldStore {
     readonly status: 'completed' | 'failed';
     readonly decisionId: string;
   }): Promise<boolean>;
-  /** The batch parts that move a pending hold to `expired`. */
-  expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string): ExpireParts;
+  /**
+   * The batch parts that move a pending (or, for the legacy pass, approved) hold to `expired`. The `expired` record
+   * names `hold.expired` (the sweep's and a late decision's), or `hold.legacy` with `legacy` (the first 21A start's
+   * pass, {@link ../holds/legacy.js}).
+   */
+  expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string, legacy?: boolean): ExpireParts;
   /**
    * The batch parts that end a pending plan hold as `expired` (review round
    * 1): the record final with its tombstone end, its sealed request deleted,
@@ -664,7 +668,7 @@ export interface HoldStore {
    * approver role (D-18-42). It keeps counting toward the person's pending
    * holds until its original end (D-18-49).
    */
-  planExpireParts(holdId: string, hold: ReadPlanHold, now: number, decisionId: string): BatchParts;
+  planExpireParts(holdId: string, hold: ReadPlanHold, now: number, decisionId: string, legacy?: boolean): BatchParts;
   /** A plan hold's final-state times ({@link planHoldFinalTimes}) under this store's margins. */
   planFinalTimes(record: Pick<PlanHoldRecord, 'expiresAt'>, finishedAt: number): { readonly finishedAt: number; readonly tombstoneUntil: number };
   /**
@@ -1104,7 +1108,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
 
   const planFinalTimes: HoldStore['planFinalTimes'] = (record, finishedAt) => planHoldFinalTimes(record, finishedAt, retention, margin);
 
-  const planExpireParts: HoldStore['planExpireParts'] = (holdId, hold, now, decisionId) => {
+  const planExpireParts: HoldStore['planExpireParts'] = (holdId, hold, now, decisionId, legacy = false) => {
     const { key, version, record } = hold;
     const next: PlanHoldRecord = { ...record, status: 'expired', ...planFinalTimes(record, now) };
     return {
@@ -1120,7 +1124,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           tool: record.tool,
           argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
           outcome: 'deny',
-          rulesFired: ['hold.expired'],
+          rulesFired: [legacy ? 'plan.legacy' : 'hold.expired'],
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,
@@ -1136,13 +1140,13 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     };
   };
 
-  const expireParts: HoldStore['expireParts'] = (holdId, hold, now, decisionId) => {
+  const expireParts: HoldStore['expireParts'] = (holdId, hold, now, decisionId, legacy = false) => {
     const { key, version, record } = hold;
     const next: CallHoldRecord = { ...record, status: 'expired', ...finalTimes(record, now, retention, margin) };
     return {
       expect: { [key]: version },
       put: { [key]: next, [requestKeyOf(key)]: null },
-      evidence: evidenceFor(holdId, record, 'expired', decisionId, now, 'hold.expired'),
+      evidence: evidenceFor(holdId, record, 'expired', decisionId, now, legacy ? 'hold.legacy' : 'hold.expired'),
       event: buildHoldEvent({
         eventId: eventId(),
         type: 'hold.expired',
