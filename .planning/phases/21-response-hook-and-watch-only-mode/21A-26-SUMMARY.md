@@ -36,7 +36,7 @@ Within `files_modified`: `test/harness/rc21a-server.ts`, `test/harness/rc21a-sel
 
 ## Gates (Node 22.23.3)
 
-- build, `typecheck`, `typecheck:test`, `check:invisible` (871 files): clean. (Two `​` escapes had been written raw by an edit; fixed before the first commit.)
+- build, `typecheck`, `typecheck:test`, `check:invisible` (871 files): clean. (Two `U+200B` escapes had been written raw by an edit; fixed before the first commit.)
 - `npm run test:coverage`: 142 files, 6,831 tests passed; all files 99.39% statements (floor 99%). The new test file adds 13 tests; `test/harness/` is outside coverage.
 - `rc21a-self-check.ts`: **32 passed, 0 failed** (about 7 s).
 - `rc18-self-check.ts`: 90 passed. `rc19-self-check.ts`: 83 passed. `npm run example:e2e`: all 23 checks.
