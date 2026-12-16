@@ -68,8 +68,8 @@ import { inspectJournal } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { confirmationNotWrittenLine, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled, writeUnwrittenConfirmation } from '../src/serve.js';
-import { assembleEnforcing } from './support/enforce.js';
+import { assemble, confirmationNotWrittenLine, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled, writeUnwrittenConfirmation } from '../src/serve.js';
+import { assembleEnforcing, HEALTHY_IO } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
@@ -177,7 +177,7 @@ interface Deployment {
   readonly journalDir: string;
   readonly journalPath: string;
   /** `generation`: a copy of another generation (a sink or store changed, so the fingerprint did: 21A-03), default the deployment's. */
-  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo; generation?: number }): Promise<Assembled>;
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo; generation?: number; watch?: boolean }): Promise<Assembled>;
 }
 
 async function deployment(options: { generation?: number; keys?: DeploymentKeysConfig } = {}): Promise<Deployment> {
@@ -207,12 +207,14 @@ async function deployment(options: { generation?: number; keys?: DeploymentKeysC
         journal: { dir: journalDir, fsyncProbe: 'off' },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
-      const assembled = assembleEnforcing(config, {
+      const input = {
         ...createBuildBackend(tools()),
         serverInfo: { name: 'cp-test', version: '1.0.0' },
-        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journal },
+        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, ...over.journal },
         evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, log: () => undefined, ...over.io },
-      });
+      };
+      // `watch`: the same deployment without `config.enforce` (21A-15: T-J2 and T-J4 (v) to (vii) in both modes).
+      const assembled = over.watch === true ? assemble(config, { ...input, enforceIo: HEALTHY_IO }) : assembleEnforcing(config, input);
       const started = await startAssembled(assembled);
       cleanups.push(() => stop(started));
       return started;
@@ -297,11 +299,11 @@ const hashOf = (r: JournalRecord): string => (r.kind === 'evidence' ? r.record.h
  * Two runs anchored in a reference store: a backup of the journal taken after the first (both copies
  * stopped), then more calls whose checkpoints the store acknowledged.
  */
-async function twoRuns() {
+async function twoRuns(watch = false) {
   const store = memoryCheckpointStore();
   const d = await deployment();
   const evidence = { sink: anchoredSink(store) };
-  const first = await d.start({ evidence });
+  const first = await d.start({ evidence, watch });
   await ping(first);
   await ping(first);
   const firstLast = await drained(first);
@@ -309,7 +311,7 @@ async function twoRuns() {
   await stop(first);
   expect(store.held[store.held.length - 1]!.seq).toBe(firstLast.seq);
   const backup = readFileSync(d.journalPath);
-  const second = await d.start({ evidence });
+  const second = await d.start({ evidence, watch });
   for (let i = 0; i < 4; i += 1) await ping(second);
   const secondLast = await drained(second);
   await stop(second);
@@ -896,6 +898,38 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     expect(readEnableCheckpointsAtSeq(undefined)).toBeUndefined();
     expect(readEnableCheckpointsAtSeq(7)).toBe(7);
     expect(() => readEnableCheckpointsAtSeq('7')).toThrow('enableCheckpointsAtSeq');
+  });
+});
+
+// ─── 21A-15: T-J2 and T-J4 (v) to (vii) in both modes ─────────────────────────
+
+describe.each([[false], [true]])('T-J2, T-J4 (v) and (vii) with a declared remote store: refused in both modes (watch: %s)', (watch) => {
+  it('T-J2: a journal restored from before the store\'s latest checkpoint is refused, and left untouched', async () => {
+    const { d, evidence, backup, latest } = await twoRuns(watch);
+    writeFileSync(d.journalPath, backup);
+    const { report } = await readJournal(d.journalPath);
+    await expect(d.start({ evidence, watch })).rejects.toThrow(behindCheckpointStore(report.headSeq, latest.seq));
+    expect(readFileSync(d.journalPath).equals(backup)).toBe(true);
+  });
+
+  it('T-J4 (v): a declared store that fails the read refuses startup, and nothing is created', async () => {
+    const d = await deployment();
+    const down: CheckpointStore = { location: 'remote', destination: 'test:location-down', append: async () => ({ ok: true }), latest: async () => Promise.reject(new Error('store down')) };
+    await expect(d.start({ evidence: { sink: anchoredSink(down) }, watch })).rejects.toThrow('store down');
+    expect(existsSync(d.journalPath)).toBe(false);
+  });
+
+  it('T-J4 (vii): an empty store over a journal with records is refused until enableCheckpointsAtSeq, then starts', async () => {
+    const d = await deployment();
+    const plain = await d.start({ evidence: { sink: plainSink() }, watch });
+    await ping(plain);
+    await drained(plain);
+    await stop(plain);
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const sink = anchoredSink(memoryCheckpointStore());
+    await expect(d.start({ generation: 2, evidence: { sink }, watch })).rejects.toThrow(emptyCheckpointStore(DEPLOYMENT, head));
+    await expect(d.start({ generation: 2, evidence: confirming({ sink }, head - 1), watch })).rejects.toThrow(enableCheckpointsMismatch(head - 1, head));
+    await stop(await d.start({ generation: 2, evidence: confirming({ sink }, head), watch }));
   });
 });
 
