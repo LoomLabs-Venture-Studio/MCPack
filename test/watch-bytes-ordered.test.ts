@@ -10,7 +10,6 @@ import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { GateHandlerContext, ToolBackend } from '../src/backend.js';
 import { connectClientBackend, createBuildBackend, WRAP_CALL_TIMEOUT_MS } from '../src/backend.js';
-import { OPERATION_META_KEY } from '../src/gate.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
@@ -102,8 +101,8 @@ async function deployment(mode: 'watch' | 'enforce', input: { rulebook?: boolean
     seen,
     store,
     assembled,
-    call: (tool: string, args: unknown, meta?: Record<string, unknown>) =>
-      assembled.gate.callTool(assembled.stdioPrincipal, tool, args, signal, meta === undefined ? undefined : { meta }),
+    call: (tool: string, args: unknown, operationId?: string) =>
+      assembled.gate.callTool(assembled.stdioPrincipal, tool, args, signal, operationId === undefined ? undefined : { operationId }),
   };
 }
 
@@ -225,23 +224,23 @@ describe('row 9: a watch call takes the unreserved path', () => {
 
   it('no idempotency key, execution ID or MCPack operation reaches the backend, even when an operation ID is offered', async () => {
     const watch = await deployment('watch');
-    await watch.call('refund', { invoice: 'inv-2', amount: 2 }, { [OPERATION_META_KEY]: 'op-offered' });
+    await watch.call('refund', { invoice: 'inv-2', amount: 2 }, 'op-offered');
     const ctx = watch.seen[0]!.ctx;
     expect(ctx.idempotencyKey).toBeUndefined();
     expect(ctx.executionId).toBeUndefined();
     expect(Object.keys(ctx).sort()).toEqual(['principal', 'role', 'signal', 'toolName']);
     // Enforce names the operation and gives the key.
     const enforce = await deployment('enforce');
-    await enforce.call('refund', { invoice: 'inv-2', amount: 2 }, { [OPERATION_META_KEY]: 'op-offered' });
+    await enforce.call('refund', { invoice: 'inv-2', amount: 2 }, 'op-offered');
     expect(typeof enforce.seen[0]!.ctx.idempotencyKey).toBe('string');
   });
 
   it('a retry carrying an operation ID is not reconciled: it runs again', async () => {
     const watch = await deployment('watch');
-    for (let i = 0; i < 2; i += 1) await watch.call('refund', { invoice: 'inv-3', amount: 3 }, { [OPERATION_META_KEY]: 'op-same' });
+    for (let i = 0; i < 2; i += 1) await watch.call('refund', { invoice: 'inv-3', amount: 3 }, 'op-same');
     expect(watch.seen).toHaveLength(2);
     const enforce = await deployment('enforce');
-    for (let i = 0; i < 2; i += 1) await enforce.call('refund', { invoice: 'inv-3', amount: 3 }, { [OPERATION_META_KEY]: 'op-same' });
+    for (let i = 0; i < 2; i += 1) await enforce.call('refund', { invoice: 'inv-3', amount: 3 }, 'op-same');
     expect(enforce.seen).toHaveLength(1);
   });
 });

@@ -1,6 +1,7 @@
 /**
  * Proxy mode with one stdio upstream (18-18; D-18-09, D-18-30; ADR-002 §2):
- * PX-1 to PX-5, RA-11 in its proxy form, RD-11's `_meta` in its proxy form
+ * PX-1 to PX-5, RA-11 in its proxy form (21A-21b: the caller's `_meta` as the
+ * rules let it through, never a key of MCPack's), RD-11's `_meta` in its proxy form
  * (the gate form is in dead-letter.test.ts), the upstream ID in evidence,
  * startup failures, the upstream's lifecycle, and MCPack's own upstream
  * transport.
@@ -548,12 +549,17 @@ const keys = (): MCPackConfig['keys'] => ({
   principal: { active: { id: 'pr-1', key: randomBytes(32) } },
 });
 
-/** A caller's `_meta` forging MCPack's keys, and one other key. */
+/** A valid W3C `traceparent`, which enforce mode forwards (contracts draft 3.2 rule 6). */
+const TRACEPARENT = '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01';
+
+/** A caller's `_meta` forging MCPack's keys, an extension key no rule allows, `baggage`, and a valid `traceparent`. */
 const FORGED = {
   [IDEMPOTENCY_META_KEY]: 'mcpack-idk2-forged',
   [EXECUTION_META_KEY]: 'exe_forged',
   'mcpack/operation-id': 'op-forged',
   'example.com/trace': 'caller-trace',
+  baggage: 'caller-baggage=1',
+  traceparent: TRACEPARENT,
 };
 
 interface Enforced {
@@ -610,8 +616,8 @@ async function enforced(up: Upstream): Promise<Enforced> {
 /** The canonical JSON the gate forwards: keys sorted, the target canonicalised. */
 const canonical = (invoice: string, amount: number): string => JSON.stringify({ amount, invoice_id: invoice });
 
-describe('RA-11 (proxy): canonical arguments and MCPack\'s own _meta only', () => {
-  it('RA-11 (proxy): the upstream receives exactly the canonical arguments, directly and through call_tool, and none of the caller\'s _meta', async () => {
+describe('RA-11 (proxy): canonical arguments, and of the caller\'s _meta only what the rules let through (21A-21b)', () => {
+  it('RA-11 (proxy): the upstream receives exactly the canonical arguments, directly and through call_tool, and of the caller\'s _meta only the valid traceparent: no forged key of MCPack\'s, no extension the tool doesn\'t allow, no baggage', async () => {
     const up = upstream();
     const d = await enforced(up);
     expect(textOf(await d.session.call('issue_refund', { amount: 500, invoice_id: '  INV-7 ' }, FORGED))).toBe('refunded inv-7 500');
@@ -620,9 +626,9 @@ describe('RA-11 (proxy): canonical arguments and MCPack\'s own _meta only', () =
     );
     const seen = callsTo(up.log, 'issue_refund');
     expect(seen.map((call) => call.argumentsJson)).toEqual([canonical('inv-7', 500), canonical('inv-8', 600)]);
-    // A direct call MCPack didn't name has no _meta at all: nothing of the caller's, no key of MCPack's.
-    expect(seen.map((call) => call.meta)).toEqual([null, null]);
-    expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace/);
+    // A direct call MCPack didn't name carries no key of MCPack's; enforce forwards the valid traceparent only.
+    expect(seen.map((call) => call.meta)).toEqual([{ traceparent: TRACEPARENT }, { traceparent: TRACEPARENT }]);
+    expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace|caller-baggage/);
   }, SPAWN_TIMEOUT);
 
   it('RA-11 (proxy): on a run on approval the upstream\'s _meta holds only MCPack\'s idempotency key (mcpack-idk2-…) and execution ID, never the caller\'s forged ones', async () => {
@@ -638,17 +644,19 @@ describe('RA-11 (proxy): canonical arguments and MCPack\'s own _meta only', () =
     expect(run!.meta![IDEMPOTENCY_META_KEY]).toMatch(/^mcpack-idk2-[A-Za-z0-9_-]+$/);
     expect(run!.meta![EXECUTION_META_KEY]).toMatch(/^exe_/);
     expect(run!.argumentsJson).toBe(canonical('inv-9', 20_000));
-    expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace/);
+    // The run replays none of the caller's _meta, not even the traceparent a live call forwards (draft 3.6).
+    expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace|caller-baggage/);
+    expect(JSON.stringify(events(up.log))).not.toContain(TRACEPARENT);
     // The check-back returns the upstream's answer.
     expect(textOf(await d.session.call('issue_refund', { hold_id: held.hold_id }))).toContain('refunded inv-9 20000');
   }, SPAWN_TIMEOUT);
 });
 
 describe('RD-11 (_meta), proxy form', () => {
-  it('RD-11 (_meta): the first run and a re-dispatch send the hold\'s one idempotency key and each execution\'s own ID in _meta, never in the arguments', async () => {
+  it('RD-11 (_meta): the first run and a re-dispatch send the hold\'s one idempotency key and each execution\'s own ID in _meta, never in the arguments, and none of the caller\'s keys', async () => {
     const up = upstream({ failFirst: 'issue_refund' });
     const d = await enforced(up);
-    const held = await d.session.json('issue_refund', { invoice_id: 'inv-42', amount: 20_000 });
+    const held = await d.session.json('issue_refund', { invoice_id: 'inv-42', amount: 20_000 }, FORGED);
     const holdId = held.hold_id as string;
     await d.approve(holdId);
 
@@ -666,6 +674,9 @@ describe('RD-11 (_meta), proxy form', () => {
     expect(view.idempotencyKey).toMatch(/^mcpack-idk2-/);
     expect(seen.map((call) => call.argumentsJson)).toEqual([canonical('inv-42', 20_000), canonical('inv-42', 20_000)]);
     expect(seen[0]!.argumentsJson).not.toContain(view.idempotencyKey!);
+    // A run and a re-dispatch send only MCPack's two keys (draft 3.6; MT-8).
+    for (const call of seen) expect(Object.keys(call.meta!).sort()).toEqual([EXECUTION_META_KEY, IDEMPOTENCY_META_KEY].sort());
+    expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace|caller-baggage/);
   }, SPAWN_TIMEOUT);
 });
 

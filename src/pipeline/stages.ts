@@ -66,6 +66,8 @@ import type { LoadedKeyRing } from '../keys/provider.js';
 import { createRuleEngine, engineHitsOf } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
+import { classify } from '../meta/classify.js';
+import type { MetaClassification, MetaRuleView } from '../meta/classify.js';
 import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { clockUnavailable, genericRefusal, planHint, planRequired } from './refusals.js';
@@ -192,7 +194,7 @@ export interface StagedCall {
   readonly now: number;
   /** The caller's `plan_handle` when stage 6 accepted it; internal, never echoed. */
   readonly planHandle?: string | undefined;
-  /** The operation ID: the one MCPack set on the request, else the decision ID. */
+  /** The operation ID: the one MCPack's own code set for the call (never anything the caller sent), else the decision ID. */
   readonly operationId: string;
   /** The usage stage 7 saw, when quotas are configured (hold facts, 18-10). */
   readonly usage?: UsageView | undefined;
@@ -229,6 +231,62 @@ export interface StagedCall {
    * record a fitted watch record. Internal.
    */
   readonly watch?: WatchCall | undefined;
+  /**
+   * The caller's `_meta` as the gate judged it (21A-21b; contracts draft 3.1, 3.2); absent when the request had none.
+   * No stage reads it: no `_meta` key changes a decision, and it is in neither hash, the hold's dedupe key nor the
+   * reconcile. Dispatch forwards `meta.forwarded`; a hold seals none of it, and a run of a hold has none (draft 3.6).
+   * Internal.
+   */
+  readonly meta?: CallerMeta | undefined;
+}
+
+/**
+ * The caller's `_meta` for one call, as the gate judged it (21A-21b; contracts draft 3.1, 3.2): once, where the tool
+ * resolved (for `call_tool`, the inner tool), in the gate's mode, by that tool's `meta` rule. Internal.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface CallerMeta extends MetaClassification {
+  /** Every key the gate saw (after the SDK lifted its envelope keys), past the 32 judged included (draft 3.1). */
+  readonly keys: number;
+}
+
+/**
+ * Judges a request's `_meta` for one call (contracts draft 3.1, 3.2): undefined when it had none, an empty one, or
+ * one that isn't a plain object (which is none). The progress relay's slot is 21A-22's: until then no token is
+ * relayed, and a token is counted as dropped.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function judgeCallerMeta(received: unknown, rule: MetaRuleView | undefined, mode: GateMode): CallerMeta | undefined {
+  const judged = classify(received, rule, mode, false);
+  // `classify` answers none for anything but a plain object; an empty one is none too.
+  if (judged.received.length === 0 && judged.dropped === 0) return undefined;
+  return Object.freeze({
+    forwarded: Object.freeze(judged.forwarded),
+    received: Object.freeze(judged.received),
+    dropped: judged.dropped,
+    wouldDrop: Object.freeze(judged.wouldDrop),
+    keys: Object.keys(received as object).length,
+  });
+}
+
+const NOTHING_FORWARDED: Readonly<Record<string, unknown>> = Object.freeze(Object.create(null) as Record<string, unknown>);
+const NO_NAMES: readonly string[] = Object.freeze([]);
+
+/**
+ * The caller's `_meta` on a decision that forwards nothing, a hold or a refusal (contracts draft 3.5, 3.6): every key
+ * the gate saw is dropped and counted, and nothing would have been dropped in watch's place.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function forwardingNothing(meta: CallerMeta): CallerMeta {
+  return Object.freeze({ forwarded: NOTHING_FORWARDED, received: meta.received, dropped: meta.keys, wouldDrop: NO_NAMES, keys: meta.keys });
+}
+
+/** The call as a decision that forwards nothing sees it (a hold, a refusal): every received `_meta` key dropped. */
+function nothingForwarded(call: StagedCall): StagedCall {
+  return call.meta === undefined ? call : Object.freeze({ ...call, meta: forwardingNothing(call.meta) });
 }
 
 /**
@@ -524,10 +582,13 @@ export interface PipelineInput {
    */
   readonly now?: number | undefined;
   /**
-   * The operation ID MCPack set on the request (an internal `_meta` key the
-   * caller can't set, RA-11); a retry carrying it reconciles (ADR-003 §5.9).
+   * The operation ID MCPack's own code set for the call (the gate's internal
+   * `operationId` option, 21A-21b; nothing the caller sends can set it); a
+   * retry carrying it reconciles (ADR-003 §5.9).
    */
   readonly operationId?: string | undefined;
+  /** The caller's `_meta` as the gate judged it (21A-21b): carried on the call as staged, read by no stage. */
+  readonly meta?: CallerMeta | undefined;
   /** The request's abort signal, passed to dispatch. */
   readonly signal: AbortSignal;
 }
@@ -615,6 +676,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
 
   return async (input: PipelineInput): Promise<PipelineOutcome> => {
     const { decisionId, principal, role, tool } = input;
+    // The caller's `_meta` rides on the call as staged (21A-21b), for its dispatch and its records; no stage reads it.
+    const carried = input.meta === undefined ? {} : { meta: input.meta };
     // The gate clock when configured, never the caller's wall time (R1-A-14).
     const now = config.now !== undefined ? config.now() : input.now;
     if (now === undefined) throw new TypeError('MCPack: the decision pipeline has no clock: set config.now (the gate clock).');
@@ -623,7 +686,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       outcome: 'deny',
       rulesFired,
       result: genericRefusal(decisionId),
-      ...(call === undefined ? {} : { call }),
+      ...(call === undefined ? {} : { call: nothingForwarded(call) }),
       ...(rulesCapped ? { rulesCapped: true as const } : {}),
     });
 
@@ -816,6 +879,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       // The one forward: D9, then the unreserved commit and the dispatch; what enforce would have done goes on the record.
       const call: StagedCall = Object.freeze({
         ...staged,
+        ...carried,
         watch: Object.freeze({
           forward: omitted ? undefined : copy,
           rulesFired: would?.rules ?? [],
@@ -838,7 +902,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       const copy = (sent as { readonly args: Record<string, unknown> }).args;
       const staged: StagedCall = Object.freeze({
         decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), argsAsSent: true,
-        measure: 1, plan: undefined, now, operationId: decisionId,
+        measure: 1, plan: undefined, now, operationId: decisionId, ...carried,
       });
       // D9 (19-09): a call the journal can't record isn't reserved or dispatched.
       const blocked = hooks.journal?.();
@@ -874,7 +938,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     // The call's memo: each keyed digest is computed once for every stage and attempt (P1-3).
     const memo = new CallMemo();
     const base: StagedCall = Object.freeze({
-      decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo,
+      decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo, ...carried,
     });
 
     // D-18-51: while the clock alarm is active, a call that needs a plan is refused before
@@ -1006,7 +1070,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       if (held !== undefined) {
         const d9 = hooks.journal?.();
         if (d9 !== undefined) return refuse(8, [d9.rule], staged);
-        const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held, runs);
+        // A hold forwards nothing and seals no `_meta` (draft 3.6): every received key is counted as dropped.
+        const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(nothingForwarded(staged), held, runs);
         return { stage: 8, outcome: 'hold', rulesFired: fired, result };
       }
       if (blocked !== undefined) return refuse(9, [blocked.rule], staged);

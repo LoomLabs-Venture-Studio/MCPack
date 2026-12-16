@@ -27,7 +27,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
-import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { createGate } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { createMCPackServer, mcpack } from '../src/index.js';
 import { createQuotas } from '../src/pipeline/reserve.js';
@@ -160,8 +160,8 @@ const plain = (text: string): string => text.replace(/\b(dec|pln|plan)_[A-Za-z0-
  */
 async function script(s: Side): Promise<unknown[]> {
   const answers: unknown[] = [];
-  const call = async (principal: Principal | null, name: string, args: unknown, meta?: Record<string, unknown>): Promise<void> => {
-    const result = await s.gate.callTool(principal, name, args, signal(), meta === undefined ? undefined : { meta });
+  const call = async (principal: Principal | null, name: string, args: unknown, operationId?: string): Promise<void> => {
+    const result = await s.gate.callTool(principal, name, args, signal(), operationId === undefined ? undefined : { operationId });
     answers.push([plain(textOf(result)), result.isError === true]);
   };
   // Calls: direct, through call_tool, a tool error, a handler that throws (both completed calls, 19-11).
@@ -184,8 +184,8 @@ async function script(s: Side): Promise<unknown[]> {
   answers.push((JSON.parse(textOf(declared)) as { status: string }).status);
   await call(ALICE, 'declare_intent', { goal: 1 });
   // An operation MCPack names: a call, its operation kept; the retry is answered from it, no second call.
-  await call(BOB, 'create_customer', {}, { [OPERATION_META_KEY]: 'op-1' });
-  await call(BOB, 'create_customer', {}, { [OPERATION_META_KEY]: 'op-1' });
+  await call(BOB, 'create_customer', {}, 'op-1');
+  await call(BOB, 'create_customer', {}, 'op-1');
   // An approver and an operator on a hold that can't exist here: refused.
   answers.push(await s.gate.approvals.decide(BOB, UNKNOWN_HOLD, { decision: 'approve', statementDigest: 'sha384:00' }));
   answers.push(await s.gate.approvals.act(BOB, UNKNOWN_HOLD, { action: 'settle_done', executionId: 'x', statementDigest: 'sha384:00' }));

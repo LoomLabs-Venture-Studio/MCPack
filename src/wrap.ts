@@ -24,9 +24,14 @@ import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
  * - **The tool list is fixed at startup.** A tool registered after wrapping
  *   is refused with `Unknown tool: <name>`, even for a role with `'*'` or
  *   `allowAll`, and `notifications/tools/list_changed` is ignored.
- * - **Nothing of the caller reaches your server**: no token, no auth info,
- *   no request `_meta`; arguments arrive as a copy. Your handlers see a
- *   client named `mcpack-wrap`.
+ * - **No token or auth info of the caller reaches your server**; arguments
+ *   arrive as a copy. Of the request's `_meta`, your server receives only
+ *   the keys MCPack lets through (docs/contracts.md §4.5): in enforce mode a
+ *   valid `traceparent` and `tracestate` and the keys the tool's rule lists
+ *   in `meta`; in watch mode every key it doesn't always strip (its own,
+ *   MCP-reserved keys and `progressToken`). MCPack's own idempotency key and
+ *   execution ID come last, and a run on approval carries only those. Your
+ *   handlers see a client named `mcpack-wrap`.
  * - **Cancellation is forwarded, and MCPack sets no timeout.** When a caller
  *   cancels a call, your handler's abort signal fires. How long a call may
  *   run is up to the caller's own timeout, as in build mode and v1.1.

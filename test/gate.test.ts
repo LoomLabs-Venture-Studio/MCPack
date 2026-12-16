@@ -8,14 +8,13 @@ import {
   CALL_TOOL_DEFINITION,
   assertNoReservedToolNames,
   createGate,
-  OPERATION_META_KEY,
   toSdkTools,
 } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { createBuildBackend, normalizeResult, toolFailure } from '../src/backend.js';
 import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../src/backend.js';
 import { snapshotRoleConfig } from '../src/roles.js';
-import type { Principal } from '../src/contracts.js';
+import type { GateMode, Principal } from '../src/contracts.js';
 import { admitPrincipal } from '../src/identity/limits.js';
 import { createStaticPrincipal } from '../src/identity/static.js';
 import type { RoleConfig, ToolDefinition } from '../src/types.js';
@@ -97,6 +96,7 @@ function makeGate(opts: {
   tools?: (recorded: Recorded[]) => BuildToolDefinition[];
   backend?: ToolBackend;
   toolNames?: readonly string[];
+  mode?: GateMode;
 } = {}): GateFixture {
   const recorded: Recorded[] = [];
   const tools = opts.tools?.(recorded) ?? [
@@ -122,6 +122,7 @@ function makeGate(opts: {
     toolNames: new Set(opts.toolNames ?? names),
     serverInfo: { name: 'gate-test', version: '0.0.0' },
     schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
+    ...(opts.mode === undefined ? {} : { mode: opts.mode }),
   });
   return { gate, engine, recorded, backendCall, toolDefinitions: built.toolDefinitions };
 }
@@ -371,7 +372,7 @@ describe('gate: what a handler receives', () => {
     }
   });
 
-  it('handler-context: no token, AuthInfo, session ID or request _meta reaches the handler', async () => {
+  it('handler-context: no token, AuthInfo, session ID or request _meta reaches the handler; of the _meta, enforce hands the backend nothing and watch the extension key, never the token (21A-21b)', async () => {
     const canary = newCanary();
     const authInfo: AuthInfo = { token: `token-${canary}`, clientId: `client-${canary}`, scopes: [canary], extra: { canary } };
 
@@ -386,19 +387,28 @@ describe('gate: what a handler receives', () => {
     await controlClient.callTool({ name: 'any', arguments: {}, _meta: { canary } });
     expect(deepContains(controlCtx, canary)).toBeDefined();
 
-    const { gate, recorded } = makeGate();
-    const client = await rawConnect(gate.newServer(BOB), authInfo);
-    await client.callTool({ name: 'list_payments', arguments: { note: 'plain' }, _meta: { canary } });
-    await client.callTool({
-      name: 'call_tool',
-      arguments: { name: 'list_payments', arguments: { note: 'plain' } },
-      _meta: { canary },
-    });
+    for (const mode of ['enforce', 'watch'] as const) {
+      const { gate, recorded, backendCall } = makeGate({ mode });
+      const client = await rawConnect(gate.newServer(BOB), authInfo);
+      await client.callTool({ name: 'list_payments', arguments: { note: 'plain' }, _meta: { canary } });
+      await client.callTool({
+        name: 'call_tool',
+        arguments: { name: 'list_payments', arguments: { note: 'plain' } },
+        _meta: { canary },
+      });
 
-    expect(recorded).toHaveLength(2);
-    expect(deepContains(recorded, canary)).toBeUndefined();
-    for (const key of ['token', 'authInfo', 'sessionId', '_meta', 'mcpReq', 'http']) {
-      expect(deepContains(recorded, key)).toBeUndefined();
+      // The handler's context has its four keys and nothing of the request (its `_meta` is 21A-22's).
+      expect(recorded).toHaveLength(2);
+      expect(deepContains(recorded, canary)).toBeUndefined();
+      for (const key of ['token', 'authInfo', 'sessionId', '_meta', 'mcpReq', 'http']) {
+        expect(deepContains(recorded, key)).toBeUndefined();
+      }
+      // What the gate hands the backend: enforce drops an extension no rule allows; watch forwards it as sent.
+      const forwarded = backendCall.mock.calls.map((call) => call[3]);
+      expect(forwarded).toEqual(mode === 'enforce' ? [undefined, undefined] : [{ canary }, { canary }]);
+      expect(deepContains(backendCall.mock.calls, `token-${canary}`)).toBeUndefined();
+      expect(deepContains(backendCall.mock.calls, `client-${canary}`)).toBeUndefined();
+      gate.destroy();
     }
   });
 
@@ -793,7 +803,7 @@ describe('review round 1 (R1-C)', () => {
     expect(config.now!()).toBe(wall);
     // A call reads that clock, never the wall clock of the process. (An operation ID makes this
     // call reach the reservation hook; a call that needs nothing but dispatch never does, P1-5.)
-    await gate.callTool(BOB, 'list_payments', {}, signal(), { meta: { [OPERATION_META_KEY]: 'op-clock' } });
+    await gate.callTool(BOB, 'list_payments', {}, signal(), { operationId: 'op-clock' });
     expect(seen).toEqual([wall]);
     gate.destroy();
   });

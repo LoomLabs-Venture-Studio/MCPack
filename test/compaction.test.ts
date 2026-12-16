@@ -2124,7 +2124,7 @@ describe('operation records: deleted when they can\'t be read again, dropped whe
     const h = await home();
     const g = await startGate(h, { keys: k1() });
     const signal = new AbortController().signal;
-    const named = () => g.gate.callTool(ALICE, 'deploy', { service: 'api' }, signal, { meta: { 'mcpack/operation-id': 'op-deploy-1' } });
+    const named = () => g.gate.callTool(ALICE, 'deploy', { service: 'api' }, signal, { operationId: 'op-deploy-1' });
     expect(textOf(await named())).toBe('done deploy');
     expect(g.calls).toHaveLength(1);
     // A replay gets the recorded outcome: nothing runs again.
@@ -2150,7 +2150,7 @@ describe('operation records: deleted when they can\'t be read again, dropped whe
     const h = await home();
     let g = await startGate(h, { keys: k1() });
     const signal = new AbortController().signal;
-    expect(textOf(await g.gate.callTool(ALICE, 'deploy', { service: 'api' }, signal, { meta: { 'mcpack/operation-id': 'op-deploy-2' } }))).toBe('done deploy');
+    expect(textOf(await g.gate.callTool(ALICE, 'deploy', { service: 'api' }, signal, { operationId: 'op-deploy-2' }))).toBe('done deploy');
     expect(await opKeys(g.store)).toHaveLength(1);
     // The fixture's sweep timer is off: only the compaction (the daily trigger, a day later) can remove it.
     await compactNow(g.store, h);

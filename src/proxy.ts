@@ -390,8 +390,9 @@ export interface ProxyBackend extends ClientBackend {
  * The proxy-mode backend: start `upstream` with MCPack's own stdio transport
  * and its D-18-30 environment, connect an SDK `Client` to it (the plain 2025
  * `initialize`, the client's default), and share wrap mode's client half
- * ({@link connectClientBackend}): the paged tools snapshot, only MCPack's
- * own `_meta`, no timeout of MCPack's own and checked results.
+ * ({@link connectClientBackend}): the paged tools snapshot, the caller's
+ * `_meta` keys the gate let through with MCPack's own last, no timeout of
+ * MCPack's own and checked results.
  *
  * Refused, with the child stopped (`close` resolves once it has exited):
  * - `@modelcontextprotocol/client` missing ({@link PROXY_PEER_MISSING}),
@@ -507,10 +508,14 @@ export async function createProxyBackend(
  * `SIGTERM` after 2 s, then `SIGKILL` after 2 s more.
  *
  * Calls reach the upstream with the gate's copy of the arguments (the
- * canonical form for a tool with a rulebook entry) and nothing of the
- * caller: no token, no `_meta` but MCPack's own idempotency key and
- * execution ID. Evidence records about the upstream's tools carry its `id`
- * as `upstream`. An upstream that exits after startup is not restarted:
+ * canonical form for a tool with a rulebook entry in enforce mode) and no
+ * token of the caller. Of the request's `_meta`, the upstream receives only
+ * the keys the gate lets through (docs/contracts.md §4.5: in enforce mode a
+ * valid `traceparent` and `tracestate` and the tool's `meta` allow-list; in
+ * watch mode every key it doesn't always strip), then MCPack's own
+ * idempotency key and execution ID; a run on approval carries only MCPack's
+ * two. Evidence records about the upstream's tools carry its `id` as
+ * `upstream`. An upstream that exits after startup is not restarted:
  * every call then fails as `Tool "<name>" failed: …`.
  *
  * @param config - The shared settings plus `upstreams: [{ id, transport: 'stdio', command, args?, env?, cwd? }]`

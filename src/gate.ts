@@ -12,7 +12,8 @@ import type { StrictSchema } from './canonical.js';
 import type { Digest } from './crypto/digest.js';
 import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
+import { createPipeline, createReservationQueue, judgeCallerMeta, reservedArgumentOf } from './pipeline/stages.js';
+import type { MetaRuleView } from './meta/classify.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { genericRefusal, isUnavailable, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
@@ -360,11 +361,17 @@ export interface Gate {
     opts?: {
       readonly implicitHandle?: string;
       /**
-       * MCPack's own `_meta` for this call, never the caller's: the wire
-       * handler doesn't pass the request's `_meta` here (RA-11).
-       * `mcpack/operation-id` makes a retry reconcile (ADR-003 §5.9).
+       * The request's `_meta` as the SDK hands it to the wire handler (`ctx.mcpReq._meta`, its envelope keys already
+       * lifted; contracts draft 3.1). Judged once, where the tool resolves (for `call_tool`, the inner tool) and by that
+       * tool's `meta` rule, in the gate's mode; anything but a plain object is none. Nothing read from it can set an
+       * operation ID, an idempotency key or an execution ID: MCPack's own keys go on the outgoing `_meta` last.
        */
-      readonly meta?: Readonly<Record<string, unknown>>;
+      readonly callerMeta?: unknown;
+      /**
+       * Internal (21A-21b; draft 3.1): the operation ID MCPack's own code names for this call; a retry carrying it
+       * reconciles (ADR-003 §5.9). Only MCPack's code and tests set it; the wire handler never does.
+       */
+      readonly operationId?: string;
       /** Internal (18-17): the wire request's MRTR material, only with `holdPrompt: 'mrtr'`. */
       readonly prompt?: HoldPromptCall;
     },
@@ -644,9 +651,6 @@ const D9_REFUSALS: ReadonlySet<string> = new Set([...Object.values(D9_RULES), ..
 /** Default interval of the hold sweep. */
 export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 
-/** MCPack's internal `_meta` key for an operation ID (set by MCPack only, never read from the wire). */
-export const OPERATION_META_KEY = 'mcpack/operation-id';
-
 /**
  * `store`, with each batch passed through `change` as it is committed: the
  * clock records' retry rides the next batch (D-19-18), and the clock reset's
@@ -722,6 +726,10 @@ export function createGate(opts: GateOptions): Gate {
 
   // search_tools advertises plan_handle on the tools that need a plan (ADR-003 §6, D-18-17).
   const rulebook = opts.rulebook;
+  const mode: GateMode = opts.mode ?? 'enforce';
+  /** A tool's caller `_meta` allow-list, if its rule has one (draft 3.3): what enforce forwards besides the trace keys. */
+  const metaRuleOf = (tool: string): MetaRuleView | undefined =>
+    rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
   if (rulebook !== undefined) {
     engine.advertisePlanHandle(Object.keys(rulebook.tools).filter((tool) => rulebook.tools[tool]!.needsPlan));
   }
@@ -1066,7 +1074,11 @@ export function createGate(opts: GateOptions): Gate {
    * Analytics count the call from its `completed` record (19-11), whatever the tool answered (without
    * evidence, from the pipeline's dispatch below).
    */
-  const toBackend = async (call: StagedCall, ctx: GateHandlerContext): Promise<CallToolResult> => {
+  const toBackend = async (
+    call: StagedCall,
+    ctx: GateHandlerContext,
+    callerKeys?: Readonly<Record<string, unknown>>,
+  ): Promise<CallToolResult> => {
     try {
       // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
       // that went straight to dispatch already has its own copy, as sent (P1-5).
@@ -1077,7 +1089,10 @@ export function createGate(opts: GateOptions): Gate {
           : call.argsAsSent === true
             ? (call.args as Record<string, unknown>)
             : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
-      return await backend.call(call.tool, args, ctx);
+      // The caller's `_meta` keys the rules let through (21A-21b; draft 3.1, 3.2), only on a live call that has some.
+      return await (callerKeys === undefined || Object.keys(callerKeys).length === 0
+        ? backend.call(call.tool, args, ctx)
+        : backend.call(call.tool, args, ctx, callerKeys));
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
     }
@@ -1139,7 +1154,10 @@ export function createGate(opts: GateOptions): Gate {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
       // deduplicate a retried run. A call without MCPack's operation ID has
-      // none, so nothing the agent sends can carry one (RA-11).
+      // none, and only MCPack's own code names one (the `operationId` option,
+      // never the caller's `_meta`; 21A-21b), so nothing the agent sends can
+      // carry one (RA-11). The caller's keys the rules let through go on
+      // beside it, MCPack's own written last (draft 3.1).
       const named = call.operationId !== call.decisionId;
       const answer = toBackend(
         call,
@@ -1150,6 +1168,7 @@ export function createGate(opts: GateOptions): Gate {
           signal,
           ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
         }),
+        call.meta?.forwarded,
       );
       if (records) return answer;
       // Without evidence (D-19-04): the call counts once the tool has answered, as its `completed` record
@@ -1166,6 +1185,8 @@ export function createGate(opts: GateOptions): Gate {
 
   // The run on approval (18-11): checks 2 to 7 and the start batch, then the gate runs the stored
   // request itself with the hold's idempotency key, under the caller's stored principal and role.
+  // A run and a re-dispatch send none of the caller's `_meta`: the sealed request holds none (draft 3.6), and
+  // toBackend is given no caller keys here, so only MCPack's two keys go out.
   const runner = createRunner({
     holds: holdStore,
     quotas,
@@ -1259,6 +1280,7 @@ export function createGate(opts: GateOptions): Gate {
     signal: AbortSignal,
     operationId?: string,
     prompt?: HoldPromptCall,
+    callerMeta?: unknown,
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
@@ -1274,6 +1296,8 @@ export function createGate(opts: GateOptions): Gate {
       return deny(name);
     }
     const retry = prompt !== undefined && prompt.requestState !== undefined;
+    // The caller's `_meta`, judged once here, where the tool resolved (draft 3.1): by this tool's rule, in this mode.
+    const meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode);
     const outcome = await pipeline({
       decisionId,
       principal: caller,
@@ -1281,8 +1305,9 @@ export function createGate(opts: GateOptions): Gate {
       tool: name,
       args: retry ? { hold_id: holdIdOfState(requestStateKey(), prompt.requestState, caller, now()) } : args,
       signal,
-      // Without MCPack's key, the pipeline uses the fresh decision ID.
+      // Without MCPack's operation ID, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),
+      ...(meta === undefined ? {} : { meta }),
     });
     // Every refusal's record, before it is answered (stage 8 writes its own and is counted there).
     if (outcome.outcome === 'allow') decisionCounts.allowed += 1;
@@ -1313,14 +1338,14 @@ export function createGate(opts: GateOptions): Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
-    callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>>; readonly prompt?: HoldPromptCall },
+    callOpts?: Parameters<Gate['callTool']>[4],
   ): Promise<CallToolResult> => {
     // Draft §7: from here on only the checked copy; one MCPack made or admitted is a WeakSet lookup.
     const principal = principalAtEntry(given, 'a caller of createGate');
-    const metaId = callOpts?.meta !== undefined && Object.hasOwn(callOpts.meta, OPERATION_META_KEY)
-      ? callOpts.meta[OPERATION_META_KEY]
-      : undefined;
-    const operationId = typeof metaId === 'string' && metaId.length > 0 && metaId.length <= 128 ? metaId : undefined;
+    // MCPack's own operation ID, from its own option only (21A-21b; draft 3.1): never read from the caller's `_meta`.
+    const named = callOpts?.operationId;
+    const operationId = typeof named === 'string' && named.length > 0 && named.length <= 128 ? named : undefined;
+    const callerMeta = callOpts?.callerMeta;
     if (name === 'search_tools') {
       if (!isUsablePrincipal(principal)) return deny(name);
       // Plan 19-12: what a role may see is authority; a superseded copy (old roles) answers nothing.
@@ -1358,9 +1383,10 @@ export function createGate(opts: GateOptions): Gate {
       }
       // An inner call that omits `arguments` is a call that omits them, as a direct call is (21A-17a, B-21A-24).
       const omitted = isPlainObject(args) && args['arguments'] === undefined;
-      return callPath(principal, inner.name, omitted ? undefined : innerArgs, signal, operationId, callOpts?.prompt);
+      // The outer request's `_meta` is the inner call's, judged by the inner tool's rule (draft 3.1).
+      return callPath(principal, inner.name, omitted ? undefined : innerArgs, signal, operationId, callOpts?.prompt, callerMeta);
     }
-    return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
+    return callPath(principal, name, args, signal, operationId, callOpts?.prompt, callerMeta);
   };
 
   /**
@@ -1411,12 +1437,14 @@ export function createGate(opts: GateOptions): Gate {
     // can show it (MR-4), else with its HeldResult.
     server.setRequestHandler('tools/call', async (request, ctx) => {
       const prompt: HoldPromptCall | undefined = promptHolds ? { requestState: ctx.mcpReq.requestState() } : undefined;
+      // The request's `_meta` as the SDK hands it, its envelope keys lifted (21A-21b; draft 3.1); never an operation ID.
+      const callerMeta: unknown = ctx.mcpReq._meta;
       const result = await callTool(
         principal,
         request.params.name,
         request.params.arguments,
         ctx.mcpReq.signal,
-        prompt === undefined ? { implicitHandle } : { implicitHandle, prompt },
+        prompt === undefined ? { implicitHandle, callerMeta } : { implicitHandle, prompt, callerMeta },
       );
       const held = prompt?.held;
       // The served revision comes from the transport that built this instance (20-06, S3).

@@ -35,7 +35,7 @@ import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../sr
 import type { StrictSchema } from '../src/canonical.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { createGate } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { RUN_DEADLINE_MARGIN_MS, RUN_FAILED_TEXT } from '../src/approvals/run.js';
 import { createHoldStore, holdKeyOf, resultKeyOf } from '../src/holds/hold-store.js';
@@ -329,7 +329,7 @@ function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<Tool
     sweep: () => createHoldStore({ store: memory, contentKey: () => content, requestKey: () => request, now: () => t }).sweep(),
     /** A call; `caller` is the caller's signal (default: one never aborted). */
     call: (principal: Principal, tool: string, args: Record<string, unknown>, operationId?: string, caller: AbortSignal = signal): Promise<CallToolResult> =>
-      gate.callTool(principal, tool, args, caller, operationId === undefined ? {} : { meta: { [OPERATION_META_KEY]: operationId } }),
+      gate.callTool(principal, tool, args, caller, operationId === undefined ? {} : { operationId }),
     async operation(operationId: string): Promise<OperationRecord | undefined> {
       return (await memory.get<OperationRecord>(operationKeyOf(content, ALICE, operationId)))?.value;
     },

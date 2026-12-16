@@ -513,7 +513,7 @@ const ops = {
     return true;
   },
   callOp: async ({ tool, args, operationId }) => {
-    const result = await started.gate.callTool(caller, tool, args, signal, { meta: { 'mcpack/operation-id': operationId } });
+    const result = await started.gate.callTool(caller, tool, args, signal, { operationId });
     return { isError: result.isError === true, text: text(result) };
   },
   // The reads that carry authority (ADR-001 §4.7 items 2, 10): approver list, dead-letter view, a check-back, search_tools.
