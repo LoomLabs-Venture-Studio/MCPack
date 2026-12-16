@@ -197,7 +197,8 @@ export function inside(path: string, root: string): boolean {
 // ---------------------------------------------------------------------------------------------------------------
 // The system's reads.
 
-function codeOf(error: unknown): string {
+/** A system read's error as its code (`ENOENT`, `EACCES`, …); `EIO` when it has none. @internal */
+export function codeOf(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' ? code : 'EIO';
 }
@@ -326,18 +327,101 @@ export function mountOf(mounts: readonly Mount[], path: string): Mount | undefin
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Resolving one path.
+
+/**
+ * Where resolving one path ended: a path that exists (its physical place and `lstat`), a link that ends it (only when
+ * the last link isn't followed), or the first component that doesn't exist (`deep`: more components followed it).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type Resolved =
+  | { readonly kind: 'found'; readonly physical: string; readonly stat: PathStat }
+  | { readonly kind: 'link'; readonly physical: string }
+  | { readonly kind: 'missing'; readonly physical: string; readonly deep: boolean };
+
+/**
+ * What resolving reads, and whom it tells: the walk judges each directory and link it passes through (`component`,
+ * `link`); the `upstream` check (21A-13b) only wants where a path leads. `fail` never returns.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface ResolveSteps {
+  readonly lstat: (path: string) => PathStat | PathError;
+  readonly readlink: (path: string) => string | PathError;
+  /** A path that can't be resolved (any error but a missing component, a loop, a file passed through). */
+  readonly fail: (path: string, code: string) => never;
+  /** A directory passed through, `/` first. */
+  readonly component?: (path: string, stat: PathStat) => void;
+  /** A link passed through, before it is followed. */
+  readonly link?: (path: string, stat: PathStat) => void;
+}
+
+/**
+ * Resolve `given` as the kernel does (draft §1.4, "Each path"): each component as given is `lstat`ed from `/` down, a
+ * `..` goes to the parent of where the walk physically is, and a link is followed one hop at a time (at most
+ * {@link MAX_LINK_HOPS}), its target resolved the same way. `finalLink: 'stop'`: a link as the last component ends it
+ * (a private leaf can't be one); `'follow'`: it is followed. The one resolver: the walk and the `upstream` check share it.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function resolvePath(given: string, finalLink: 'follow', steps: ResolveSteps): Exclude<Resolved, { kind: 'link' }>;
+export function resolvePath(given: string, finalLink: 'stop' | 'follow', steps: ResolveSteps): Resolved;
+export function resolvePath(given: string, finalLink: 'stop' | 'follow', steps: ResolveSteps): Resolved {
+  if (!given.startsWith('/')) steps.fail(given, 'not an absolute path');
+  const passed = (path: string, stat: PathStat): void => {
+    if (stat.type !== 'directory') steps.fail(path, 'ENOTDIR');
+    steps.component?.(path, stat);
+  };
+  const root = steps.lstat('/');
+  if ('error' in root) steps.fail('/', root.error);
+  passed('/', root);
+  const done: string[] = [];
+  let queue = partsOf(given);
+  let hops = 0;
+  for (;;) {
+    const name = queue.shift();
+    if (name === undefined) {
+      // The path ended on a directory already passed through (`/`, or a trailing `..`).
+      const physical = joined(done);
+      const stat = steps.lstat(physical);
+      if ('error' in stat) steps.fail(physical, stat.error);
+      return { kind: 'found', physical, stat };
+    }
+    if (name === '..') {
+      done.pop();
+      continue;
+    }
+    const path = joined([...done, name]);
+    const stat = steps.lstat(path);
+    if ('error' in stat) {
+      if (stat.error === 'ENOENT') return { kind: 'missing', physical: path, deep: queue.length > 0 };
+      steps.fail(path, stat.error);
+    }
+    if (stat.type === 'symlink') {
+      if (queue.length === 0 && finalLink === 'stop') return { kind: 'link', physical: path };
+      steps.link?.(path, stat);
+      if (++hops > MAX_LINK_HOPS) steps.fail(given, 'ELOOP');
+      const target = steps.readlink(path);
+      if (typeof target !== 'string') steps.fail(path, target.error);
+      if (target === '') steps.fail(path, 'ENOENT');
+      if (target.startsWith('/')) done.length = 0;
+      queue = [...partsOf(target), ...queue];
+      continue;
+    }
+    done.push(name);
+    if (queue.length === 0) return { kind: 'found', physical: path, stat };
+    passed(path, stat);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The walk.
 
 /** Thrown inside the walk once both checks have failed: nothing left to learn. */
 class Settled extends Error {}
 
 type Role = 'private' | 'trusted';
-
-/** Where a walk of one path ended. */
-type Resolved =
-  | { readonly kind: 'found'; readonly physical: string; readonly stat: PathStat }
-  | { readonly kind: 'link'; readonly physical: string }
-  | { readonly kind: 'missing'; readonly physical: string; readonly deep: boolean };
 
 /** A private path's physical place, kept to compare with the trusted set. */
 interface PrivatePlace {
@@ -453,13 +537,6 @@ class PathJudge {
     return answer;
   }
 
-  /** A path already passed through: its stat, which can't be an error. */
-  private known(path: string): PathStat {
-    const stat = this.lstat(path);
-    if ('error' in stat) this.failBoth({ kind: 'unexaminable', path, code: stat.error });
-    return stat;
-  }
-
   /** A directory's entries, sorted; a vanished directory has none; any other error fails both checks. */
   private list(dir: string): readonly string[] {
     const names = this.io.readdir(dir);
@@ -505,12 +582,14 @@ class PathJudge {
 
   // -- components
 
-  /** A directory passed through: root's, or among a private path's parents the gate user's; no group or other write. */
+  /**
+   * A directory passed through (the resolver has seen it is one): root's, or among a private path's parents the gate
+   * user's; no group or other write.
+   */
   private component(path: string, role: Role, stat: PathStat): void {
     const key = `${role}:${path}`;
     if (this.judged.has(key)) return;
     this.judged.add(key);
-    if (stat.type !== 'directory') this.failBoth({ kind: 'unexaminable', path, code: 'ENOTDIR' });
     if (!this.allowedOwner(stat.uid, role)) this.failOwner({ kind: 'component', path, uid: stat.uid });
     if ((stat.mode & 0o022) !== 0) this.failMode({ kind: 'writable', path });
     this.acl(path, stat, 'write');
@@ -530,48 +609,20 @@ class PathJudge {
   }
 
   /**
-   * Walk `given` as the kernel resolves it. `finalLink: 'stop'`: a link as the last component is where the walk
-   * ends (a private leaf can't be one); `'follow'`: it is followed. `links` collects every link met.
+   * Walk `given` as the kernel resolves it ({@link resolvePath}), judging every directory and link on the way.
+   * `links` collects every link met.
    */
   private resolve(given: string, role: Role, finalLink: 'stop' | 'follow', links?: string[]): Resolved {
-    if (!given.startsWith('/')) this.failBoth({ kind: 'unexaminable', path: given, code: 'not an absolute path' });
-    this.component('/', role, this.known('/'));
-    const done: string[] = [];
-    let queue = partsOf(given);
-    let hops = 0;
-    for (;;) {
-      const name = queue.shift();
-      if (name === undefined) {
-        // The path ended on a directory already passed through (`/`, or a trailing `..`).
-        const physical = joined(done);
-        return { kind: 'found', physical, stat: this.known(physical) };
-      }
-      if (name === '..') {
-        done.pop();
-        continue;
-      }
-      const path = joined([...done, name]);
-      const stat = this.lstat(path);
-      if ('error' in stat) {
-        if (stat.error === 'ENOENT') return { kind: 'missing', physical: path, deep: queue.length > 0 };
-        this.failBoth({ kind: 'unexaminable', path, code: stat.error });
-      }
-      if (stat.type === 'symlink') {
-        if (queue.length === 0 && finalLink === 'stop') return { kind: 'link', physical: path };
+    return resolvePath(given, finalLink, {
+      lstat: (path) => this.lstat(path),
+      readlink: (path) => this.io.readlink(path),
+      fail: (path, code) => this.failBoth({ kind: 'unexaminable', path, code }),
+      component: (path, stat) => this.component(path, role, stat),
+      link: (path, stat) => {
         this.linkComponent(path, role, stat);
         links?.push(path);
-        if (++hops > MAX_LINK_HOPS) this.failBoth({ kind: 'unexaminable', path: given, code: 'ELOOP' });
-        const target = this.io.readlink(path);
-        if (typeof target !== 'string') this.failBoth({ kind: 'unexaminable', path, code: target.error });
-        if (target === '') this.failBoth({ kind: 'unexaminable', path, code: 'ENOENT' });
-        if (target.startsWith('/')) done.length = 0;
-        queue = [...partsOf(target), ...queue];
-        continue;
-      }
-      done.push(name);
-      if (queue.length === 0) return { kind: 'found', physical: path, stat };
-      this.component(path, role, stat);
-    }
+      },
+    });
   }
 
   // -- the private set
