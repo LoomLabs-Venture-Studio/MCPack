@@ -175,6 +175,8 @@ interface DeploymentInput {
    * `config.developerApprover`, which refuses an enforce start (B-21A-4: the `developer_approver` check).
    */
   readonly enforce?: boolean;
+  /** 21A-20: serve over this deployment's store and clock, as another generation of one deployment does. */
+  readonly from?: { readonly memory: ReturnType<typeof createTestMemoryStateStore>; readonly store: StateStore; readonly advance: (ms: number) => void };
 }
 
 /** The rulebook sealed in a manifest file with these tools pinned, as enforce mode needs outside the test store (19-06). */
@@ -212,8 +214,8 @@ async function deployment(input: DeploymentInput = {}) {
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
   ];
   let t = Date.UTC(2026, 11, 8, 9);
-  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
-  const store = input.failing === true ? failingStore(memory) : memory;
+  const memory = input.from?.memory ?? createTestMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
+  const store = input.from?.store ?? (input.failing === true ? failingStore(memory) : memory);
   const config: MCPackConfig = {
     roles: ROLES,
     ...(input.failing === true ? { manifest: await sealedManifest(tools) } : { rulebook: RULEBOOK }),
@@ -227,7 +229,12 @@ async function deployment(input: DeploymentInput = {}) {
     ...input.extra,
   };
   const enforce = input.enforce ?? input.extra?.developerApprover === undefined;
-  const assembleInput = { ...createBuildBackend(tools), serverInfo: { name: 'approver-api-test', version: '1.0.0' }, store };
+  const assembleInput = {
+    ...createBuildBackend(tools),
+    serverInfo: { name: 'approver-api-test', version: '1.0.0' },
+    store,
+    ...(input.from === undefined ? {} : { holdSweepMs: 10 }),
+  };
   const assembled: Assembled = await startAssembled(
     enforce ? assembleEnforcing(config, assembleInput) : assemble(config, { ...assembleInput, enforceIo: HEALTHY_IO }),
   );
@@ -248,7 +255,7 @@ async function deployment(input: DeploymentInput = {}) {
     calls,
     listener: listener!,
     hang: () => void (mode = 'hang'),
-    advance: (ms: number) => void (t += ms),
+    advance: input.from?.advance ?? ((ms: number) => void (t += ms)),
     /** The verified agent principal for `subject` (MCP audience). */
     caller: (subject: string = ALICE) => assembled.runtime.authenticate('mcp', `Bearer ${token(subject, AUDIENCE_MCP)}`),
     call: async (principal: Principal, tool: string, args: Json): Promise<Json> =>
@@ -816,6 +823,7 @@ describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
       clock_unavailable: 503,
       engine_unavailable: 503,
       journal_unavailable: 503,
+      watch_mode: 409,
       attestation_invalid: 400,
     };
     expect(REFUSAL_STATUS).toEqual(expected);
@@ -963,6 +971,102 @@ describe('AP-10 (single copy): two approvers at once', () => {
   });
 });
 
+// ─── 21A-20: a watch copy approves nothing (draft 2.6, A-14, B-21A-13) ───────────────────
+
+describe('21A-20: a watch copy over what an enforce generation left', () => {
+  /** An enforce generation's call hold, plan hold and dead letter; then a watch copy of the same deployment and an approver API over its queue. */
+  async function generations() {
+    // One deployment's keys: a watch generation reads what enforce wrote.
+    const keys = configKeys();
+    const enforcing = await deployment({ extra: { keys } });
+    const alice = await enforcing.caller();
+    const callHold = await enforcing.held(alice);
+    const plan = await enforcing.call(alice, 'declare_intent', { goal: 'a large run', tools: ['issue_refund'], limits: { issue_refund: { max_calls: 21 } } });
+    expect(plan.status).toBe('held');
+    const planHold = plan.hold_id as string;
+    const deadLetter = await enforcing.deadLetter();
+    const view = async (id: string): Promise<HoldView> => (await enforcing.api('GET', `/v0/holds/${id}`, { token: token(BOB) })).body as HoldView;
+    const digests = { call: (await view(callHold)).statementDigest, plan: (await view(planHold)).statementDigest };
+    await enforcing.surface.handle.destroy();
+    const watching = await deployment({ enforce: false, from: enforcing, listener: false, extra: { keys } });
+    const bound = await startApproverListener({
+      queue: watching.assembled.handle.approvals,
+      authenticate: (authorization) => watching.assembled.runtime.authenticate('approver', authorization),
+      options: { socketPath: join(await tempDir(), 'watch.sock') },
+    });
+    cleanups.push(() => bound.close());
+    const as = (who: string, method: string, target: string, body?: unknown) => api(bound.address, method, target, { token: token(who), ...(body === undefined ? {} : { body }) });
+    return { enforcing, watching, callHold, planHold, deadLetter, digests, as };
+  }
+
+  const stateOf = async (memory: Awaited<ReturnType<typeof generations>>['watching']['memory']): Promise<string> => {
+    const out: [string, unknown][] = [];
+    for await (const [key, entry] of memory.scan('')) out.push([key, entry]);
+    return JSON.stringify(out);
+  };
+
+  it('decide and act answer watch_mode at HTTP 409 for a call hold, a plan hold, a dead letter and an unknown hold; nothing is written, and no hold is read', async () => {
+    const g = await generations();
+    const before = await stateOf(g.watching.memory);
+    const refusal = { ok: false, reason: 'watch_mode' };
+    for (const [holdId, digest] of [[g.callHold, g.digests.call], [g.planHold, g.digests.plan], ['hld_unknown', g.digests.call]] as const) {
+      for (const decision of ['approve', 'deny'] as const) {
+        const answer = await g.as(BOB, 'POST', `/v0/holds/${holdId}/decision`, { decision, statementDigest: digest });
+        expect([answer.status, answer.body]).toEqual([409, refusal]);
+        expect(answer.text).toBe('{"ok":false,"reason":"watch_mode"}');
+      }
+    }
+    for (const holdId of [g.deadLetter, 'hld_unknown']) {
+      const answer = await g.as(ERIN, 'POST', `/v0/dead-letters/${holdId}/action`, { action: 'settle_done', resultRef: 'ref-1' });
+      expect([answer.status, answer.text]).toEqual([409, '{"ok":false,"reason":"watch_mode"}']);
+    }
+    // In process, the same: before anything is read (an unknown hold is not `not_found`) or written (no `approval` record, no state change).
+    const approver = await g.watching.assembled.runtime.authenticate('approver', `Bearer ${token(BOB)}`);
+    const operator = await g.watching.assembled.runtime.authenticate('approver', `Bearer ${token(ERIN)}`);
+    expect(await g.watching.assembled.handle.approvals.decide(approver, g.callHold, { decision: 'approve', statementDigest: g.digests.call as never })).toEqual(refusal);
+    expect(await g.watching.assembled.handle.approvals.decide(approver, g.planHold, { decision: 'deny', statementDigest: g.digests.plan as never })).toEqual(refusal);
+    expect(await g.watching.assembled.handle.approvals.decide(approver, 'hld_unknown', { decision: 'approve', statementDigest: g.digests.call as never })).toEqual(refusal);
+    expect(await g.watching.assembled.handle.approvals.act(operator, g.deadLetter, { action: 'settle_done', resultRef: 'ref-1' } as never)).toEqual(refusal);
+    expect(await stateOf(g.watching.memory)).toBe(before);
+    // No `approval` record, as a refused attempt writes in enforce.
+    expect((await g.watching.evidence()).filter((record) => record.phase === 'approval' && record.rulesFired.some((r) => r.startsWith('approval.unknown')))).toEqual([]);
+  });
+
+  it('list, get, deadLetters and deadLetter answer as in enforce: the holds an enforce generation left are listed and the dead letter is there to read', async () => {
+    const g = await generations();
+    const listed = await g.as(BOB, 'GET', '/v0/holds');
+    expect(listed.status).toBe(200);
+    expect((listed.body as { holds: { holdId: string }[] }).holds.map((h) => h.holdId)).toContain(g.callHold);
+    expect(await g.as(BOB, 'GET', `/v0/holds/${g.callHold}`)).toMatchObject({ status: 200, body: { holdId: g.callHold, status: 'pending' } });
+    expect((await g.as(ERIN, 'GET', '/v0/dead-letters')).status).toBe(200);
+    expect(((await g.as(ERIN, 'GET', '/v0/dead-letters')).body as { items: { holdId: string }[] }).items.map((i) => i.holdId)).toEqual([g.deadLetter]);
+    expect(await g.as(ERIN, 'GET', `/v0/dead-letters/${g.deadLetter}`)).toMatchObject({ status: 200, body: { holdId: g.deadLetter } });
+    expect((await g.as(BOB, 'GET', '/v0/holds/hld_unknown')).status).toBe(404);
+  });
+
+  it('a pending hold an enforce generation left expires at its deadline in a watch copy; the dead letter stays for an operator', async () => {
+    const g = await generations();
+    expect(await g.as(BOB, 'GET', `/v0/holds/${g.callHold}`)).toMatchObject({ body: { status: 'pending' } });
+    g.watching.advance(25 * 3_600_000);
+    // The sweep (a timer, 10 ms here) expires it: a watch copy runs it as enforce does.
+    await vi.waitFor(async () => expect(await g.as(BOB, 'GET', `/v0/holds/${g.callHold}`)).toMatchObject({ body: { status: 'expired' } }), { timeout: 10_000, interval: 20 });
+    expect(g.watching.assembled.handle.metrics().holds.expired).toBeGreaterThan(0);
+    // The operator's dead letter has no deadline the sweep acts on: still there, still refused here.
+    expect((await g.as(ERIN, 'GET', `/v0/dead-letters/${g.deadLetter}`)).status).toBe(200);
+    expect((await g.as(ERIN, 'POST', `/v0/dead-letters/${g.deadLetter}/action`, { action: 'settle_done', resultRef: 'ref-1' })).body).toEqual({ ok: false, reason: 'watch_mode' });
+  });
+
+  it('a watch copy\'s own listener never binds: the serving surface answers a listener with no socket, no file and no directory', async () => {
+    const dir = await tempDir();
+    const socketPath = join(dir, 'never.sock');
+    const d = await deployment({ enforce: false, listener: { socketPath } });
+    expect(d.listener.active).toBe(false);
+    expect(d.listener.address).toEqual({ socketPath });
+    expect(() => lstatSync(socketPath)).toThrow();
+    expect(await fsp.readdir(dir)).toEqual([]);
+  });
+});
+
 // ─── AP-12: the developer approver, server side ───────────────────────────────
 
 const CALLER: StaticPrincipalConfig = { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' };
@@ -1001,24 +1105,39 @@ describe('AP-12 (server side): a static approver only with the developer approve
     expect(await d.surface.handle.approvals.list(staticApprover)).toEqual({ holds: [] });
   });
 
-  it('AP-12: enabled, the developer approver\'s token over the local socket is accepted (a wrong token is 401); a watch copy makes no hold, so there is nothing for it to decide', async () => {
+  it('AP-12: enabled, the developer approver\'s token over the local socket is accepted (a wrong token is 401); a watch copy makes no hold and its listener never listens, so the API is the low-level listener\'s', async () => {
     const file = await tokenFile();
     const d = await deployment({
       identity: { static: CALLER },
       extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path } },
     });
-    // 21A-17a: a watch copy holds nothing (draft 2.1), and enforce refuses the developer approver (B-21A-4), so the
-    // developer approver's token is judged here, and no longer an approval it makes.
+    // 21A-17a: a watch copy holds nothing (draft 2.1), and enforce refuses the developer approver (B-21A-4). 21A-20: a
+    // watch copy's own listener never listens (draft 2.6), so the developer approver's token is judged on the listener
+    // function the serving surface wraps, over the watch copy's queue.
     expect(textOf(await d.assembled.gate.callTool(d.assembled.runtime.staticPrincipal, 'issue_refund', { invoice_id: 'inv-1', amount: 20_000 }, new AbortController().signal))).not.toContain('hold_id');
-    expect((await d.api('GET', '/v0/holds', { token: randomBytes(32).toString('base64url') })).status).toBe(401);
+    expect(d.listener.active).toBe(false);
+    const bound = await startApproverListener({
+      queue: d.assembled.handle.approvals,
+      authenticate: () => Promise.reject(new Error('this test verifies no token')),
+      developer: { principal: d.assembled.developer!.principal, tokenFile: file.path },
+      options: { socketPath: join(await tempDir(), 'approver.sock') },
+    });
+    cleanups.push(() => bound.close());
+    const get = (target: string, opts: RequestOptions) => api(bound.address, 'GET', target, opts);
+    expect((await get('/v0/holds', { token: randomBytes(32).toString('base64url') })).status).toBe(401);
     for (const authorization of [`Bearer ${file.token}x`, `Basic ${file.token}`, `Bearer  ${file.token}`, file.token]) {
-      expect((await d.api('GET', '/v0/holds', { authorization })).status).toBe(401);
+      expect((await get('/v0/holds', { authorization })).status).toBe(401);
     }
-    expect(await d.api('GET', '/v0/holds', { authorization: `bearer ${file.token}` })).toMatchObject({ status: 200, body: { holds: [] } });
-    expect((await d.api('GET', '/v0/holds/hld_unknown', { token: file.token })).status).toBe(404);
+    expect(await get('/v0/holds', { authorization: `bearer ${file.token}` })).toMatchObject({ status: 200, body: { holds: [] } });
+    expect((await get('/v0/holds/hld_unknown', { token: file.token })).status).toBe(404);
 
     // Opt-in loopback TCP takes it too; verified tokens are refused here, with no verifier configured.
-    const tcp = await d.surface.createApproverListener({ tcp: {} });
+    const tcp = await startApproverListener({
+      queue: d.assembled.handle.approvals,
+      authenticate: () => Promise.reject(new Error('this test verifies no token')),
+      developer: { principal: d.assembled.developer!.principal, tokenFile: file.path },
+      options: { tcp: {} },
+    });
     cleanups.push(() => tcp.close());
     expect((await api(tcp.address, 'GET', '/v0/holds', { token: file.token })).status).toBe(200);
     expect((await api(tcp.address, 'GET', '/v0/holds', { token: token(BOB) })).status).toBe(401);
@@ -1061,7 +1180,13 @@ describe('AP-12 (server side): a static approver only with the developer approve
     for (const [make, message] of cases) {
       const path = await make();
       const d = await deployment({ identity: { static: CALLER }, extra: { developerApprover: { principal: DEVELOPER, tokenFile: path } }, listener: false });
-      const error = await d.surface.createApproverListener({ socketPath: join(await tempDir(), 'a.sock') }).then(
+      // 21A-20: a watch copy reads no token file (its listener never listens), so the listener function judges it.
+      const error = await startApproverListener({
+        queue: d.assembled.handle.approvals,
+        authenticate: () => Promise.reject(new Error('none')),
+        developer: { principal: d.assembled.developer!.principal, tokenFile: path },
+        options: { socketPath: join(await tempDir(), 'a.sock') },
+      }).then(
         () => undefined,
         (e: unknown) => e as Error,
       );

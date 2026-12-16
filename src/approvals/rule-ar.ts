@@ -90,7 +90,13 @@ export type ApprovalRefusal =
    * disk nearly full, or the journal failed); nothing was read or written, the hold stays pending. Retry later. The
    * approver API answers HTTP 503 `{"error":"journal_unavailable"}`.
    */
-  | 'journal_unavailable';
+  | 'journal_unavailable'
+  /**
+   * A watch copy approves nothing (21A-20; contracts draft 2.6, A-14): this deployment runs in watch mode, so
+   * `decide` and `act` answer this before reading or writing. The approver API answers HTTP 409
+   * `{"ok":false,"reason":"watch_mode"}`.
+   */
+  | 'watch_mode';
 
 /**
  * An approver's decision on a hold (ADR-004 `ApprovalDecisionRequest`).

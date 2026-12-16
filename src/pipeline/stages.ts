@@ -646,6 +646,8 @@ export interface PipelineOutcome {
   readonly call?: StagedCall | undefined;
   /** Internal (21A-07a): a stage 7 refusal where an engine's own cap dropped hits, so the record's `rulesFired` is not all of them (`cut`). */
   readonly rulesCapped?: true;
+  /** Internal (21A-20): a watch call forwarded that enforce would have denied or held, for `metrics().decisions.wouldDeny` and `wouldHold`. */
+  readonly wouldBe?: 'deny' | 'hold';
 }
 
 /**
@@ -956,7 +958,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       if (blocked !== undefined) return refuse(9, [blocked.rule], call);
       const authorized = hooks.authorize === undefined || !recordsEvidence ? true : await hooks.authorize(call);
       // Nothing is reserved, so nothing to retry against.
-      return finish(typeof authorized === 'object' && authorized.kind === 'retry' ? false : authorized, call, would?.rules ?? []);
+      const outcome = await finish(typeof authorized === 'object' && authorized.kind === 'retry' ? false : authorized, call, would?.rules ?? []);
+      return would !== undefined && outcome.outcome === 'allow' ? { ...outcome, wouldBe: would.outcome } : outcome;
     };
 
     if (mode === 'watch') return watched();

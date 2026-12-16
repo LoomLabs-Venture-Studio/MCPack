@@ -34,6 +34,7 @@ import type { MCPackMetrics } from '../../src/metrics.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
 import { CopyProcess, DIST } from '../support/copy-runner.js';
 import { completeLines } from '../support/complete-lines.js';
+import { HEALTHY_IO_SOURCE } from '../support/enforce.js';
 
 const roots: string[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
@@ -91,26 +92,48 @@ const sink = {
 const holdEvents = {
   subscribers: [{ name: 'fin', scope: { tenant: 'local', roles: ['finance'] }, deliver: async ({ events }) => ({ ackedThroughSeq: events.length === 0 ? 0 : events[events.length - 1].seq }) }],
 };
-const developerApprover = {
-  principal: { issuer: 'dev', subject: 'fin-dev', tenant: 'local', userKey: 'dev|fin-dev', role: 'finance' },
-  tokenFile: cfg.tokenFile,
+// B-21A-4 (21A-11), 21A-20: an enforcing copy has no developer approver, and a watch copy's listener never listens. A
+// separate approver presents the token at the approver API: a verifier that knows only it gives the verified subject
+// 'fin-approver' (role finance through the role mapping); the stdio caller is the agent, a static principal.
+const approverToken = readFileSync(cfg.tokenFile, 'utf8').trim();
+const approverIssuer = 'https://approver-issuer.test';
+const approverAudience = 'https://approver.test/v0';
+const identity = {
+  issuers: [{ issuer: approverIssuer, namespace: 'local', tenant: 'single', person: { claim: 'oid' } }],
+  resources: { approver: approverAudience },
+  verifier: {
+    verifyAccessToken: async (token) => {
+      if (token !== approverToken) throw new Error('not the approver token');
+      return {
+        token, clientId: 'fin-approver-app', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 3600, resource: new URL(approverAudience),
+        extra: { iss: approverIssuer, aud: approverAudience, sub: 'fin-approver', claims: { oid: 'fin-approver' } },
+      };
+    },
+  },
+  static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: JSON.stringify(['static', 'stdio']), role: 'agent' },
+};
+const enforceConfig = {
+  launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
+  declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
 };
 let started;
 try {
   const assembled = assemble(
     {
       roles: { agent: { tools: '*' }, finance: { tools: '*' } },
-      defaultRole: 'agent',
+      identity,
+      roleMapping: [{ when: { issuer: approverIssuer, subject: 'fin-approver' }, role: 'finance' }],
       keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
       evidence: { sink },
       holdEvents,
-      developerApprover,
+      enforce: enforceConfig,
     },
     {
       ...createBuildBackend(tools),
       serverInfo: { name: 'destroy', version: '1.0.0' },
+      enforceIo: ${HEALTHY_IO_SOURCE},
       journalIo: { allowTmpfsForTests: true, compactionTimers: false, duties: { heartbeatMs: 100, livenessMs: 1500, retryMs: 200 } },
       evidenceIo: { drainDelayMs: 1, drainPollMs: 50, drainIntervalMs: opt.drainIntervalMs ?? 0, drainBackoffMs: { min: 20, max: 200 } },
     },

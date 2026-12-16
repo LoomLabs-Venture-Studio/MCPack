@@ -353,7 +353,7 @@ describe('ND-1, ND-6: role-only deployments built by createMCPackServer and mcpa
     const metrics = surface.handle.metrics();
     expect(metrics.journal).toBeNull();
     expect(metrics.evidence).toBeNull();
-    expect(metrics.decisions).toEqual({ allowed: 2, denied: 1, held: 0, refusedD9: 0, refusedClock: 0 });
+    expect(metrics.decisions).toEqual({ allowed: 2, denied: 1, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 });
     expect(metrics.records).toEqual({ sizeP99Bytes: 0, nearCap: 0, truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 });
   });
 });

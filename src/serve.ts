@@ -73,7 +73,7 @@ import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { deadLetterRetentionMs } from './holds/hold-store.js';
 import { holdFitBytes } from './holds/admit.js';
 import type { LegacyReport } from './holds/legacy.js';
-import { APPROVER_SOCKET_UNDER_TMPDIR, currentEnvironment, journalApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
+import { APPROVER_SOCKET_UNDER_TMPDIR, currentEnvironment, journalApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty, startWatchApproverListener, WATCH_LISTENER_LINE } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
 import type { Duties, DutyHandle, DutyWork, HeartbeatIo } from './journal/duties.js';
@@ -951,7 +951,9 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // while this copy drains (19-08: it decides no approval once a higher generation started). A closing copy
   // (20-11a; §5.1 step 1) answers the same, before anything else is looked at: the gate's queue checks first, and
   // over the journal's guards, so does the outermost one.
-  const approvals = buffer === undefined ? gate.approvals : guardClosing(guardDraining(guardApprovals(gate.approvals, buffer), journalSlot), gate);
+  const guarded = buffer === undefined ? gate.approvals : guardClosing(guardDraining(guardApprovals(gate.approvals, buffer), journalSlot), gate);
+  // 21A-20 (draft 2.6, A-14): a watch copy approves nothing; the outermost guard answers before anything is read or written.
+  const approvals = mode === 'watch' ? guardWatch(guarded) : guarded;
 
   const journal: JournalSetup | undefined =
     journalConfig === undefined || journalClock === undefined || evidenceConfig === undefined || buffer === undefined
@@ -1015,7 +1017,10 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
       decisions: () => gate.decisionMetrics(),
       plans: () => {
         const p = gate.planMetrics();
-        return { approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals } };
+        return {
+          approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals },
+          wouldDeny: p.plansWouldDeny, wouldHold: p.plansWouldHold,
+        };
       },
       holds: () => {
         const h = gate.holdMetrics();
@@ -1090,6 +1095,23 @@ function guardClosing(queue: ApprovalQueue, gate: Gate): ApprovalQueue {
     deadLetters: (operator, filter) => queue.deadLetters(operator, filter),
     deadLetter: (operator, holdId) => queue.deadLetter(operator, holdId),
     act: (operator, holdId, action) => (gate.isClosing() ? Promise.resolve(DRAINING_APPROVAL) : queue.act(operator, holdId, action)),
+  } satisfies ApprovalQueue);
+}
+
+/**
+ * The approval queue of a watch copy (21A-20; contracts draft 2.6, A-14, B-21A-13): `decide` and `act` answer
+ * `watch_mode` before anything is read or written (the approver API's 409), for a call hold and a plan hold alike. A
+ * hold an earlier enforce generation left is listed, and expires at its deadline; reads are unchanged.
+ */
+function guardWatch(queue: ApprovalQueue): ApprovalQueue {
+  const refusal = Object.freeze({ ok: false as const, reason: 'watch_mode' as const });
+  return Object.freeze({
+    list: (approver, filter) => queue.list(approver, filter),
+    get: (approver, holdId) => queue.get(approver, holdId),
+    decide: () => Promise.resolve(refusal),
+    deadLetters: (operator, filter) => queue.deadLetters(operator, filter),
+    deadLetter: (operator, holdId) => queue.deadLetter(operator, holdId),
+    act: () => Promise.resolve(refusal),
   } satisfies ApprovalQueue);
 }
 
@@ -3116,6 +3138,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     });
   };
 
+  // 21A-20: the watch copy's one operator line, the first time a listener is asked for.
+  let watchLineLogged = false;
   const createApproverListener = async (opts?: ApproverListenerOptions): Promise<MCPackApproverListener> => {
     if (process.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
     const developer = assembled.developer;
@@ -3144,6 +3168,25 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     // 20-11a (draft §5.1 step 1): a closing copy starts no listener; one that started meanwhile is closed.
     if (gate.isClosing()) throw new Error(LISTENER_AFTER_DESTROY);
     const slot = JOURNAL_SLOTS.get(gate);
+    // 21A-20 (draft 2.6, A-14, B-21A-13): a watch copy takes no listener duty and binds nothing; one script serves a
+    // deployment in either mode. The options are checked as enforce's are, and the operator hears of it once.
+    if (mode === 'watch') {
+      const listener = startWatchApproverListener(
+        {
+          ...input,
+          ...(assembled.journal === undefined
+            ? {}
+            : { defaultSocketPath: journalApproverSocketPath(assembled.journal.config.dir, assembled.manifest!.manifest.deployment.id, currentEnvironment()) }),
+        },
+        currentEnvironment(),
+      );
+      if (!watchLineLogged) {
+        watchLineLogged = true;
+        (EVIDENCE_IO.get(gate)?.log ?? ((line: string) => console.error(line)))(WATCH_LISTENER_LINE);
+      }
+      assembled.metrics.register('approverListener', () => ({ active: false }));
+      return listener;
+    }
     // 21A-12b (draft §1.9, A-14): an enforce copy listens only where `owner` and `mode` accept the socket's directory.
     if (mode === 'enforce') {
       const given = givenSocketPath(opts);

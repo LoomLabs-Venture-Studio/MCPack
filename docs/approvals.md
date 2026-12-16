@@ -59,6 +59,7 @@ const listener = await server.createApproverListener();
 A deployment with a journal may run as several copies on one machine: Claude Desktop, for example, starts two processes for one stdio server, and some clients start a short-lived probe process first. Every copy can call `createApproverListener()`; one of them listens.
 
 - **The listener is a single duty.** `createApproverListener()` resolves at once in every copy. The copy holding the listener duty binds the socket, and its `listener.active` is `true`; the others stand by (`active` is `false`) and try again every 5 seconds. `handle.metrics().approverListener.active` reports the same.
+- **A watch copy never listens.** Without `config.enforce` the deployment runs in watch mode, and `createApproverListener()` resolves a listener that binds nothing: `active` stays `false`, no socket or directory is made, and the operator log gets one line, `MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.` `whenActive()` rejects at once with `MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.` (so the `.catch` in the example below is also what a script that serves a deployment in either mode needs). `handle.approvals.decide` and `act` answer `watch_mode` there, and an approver API served over its queue answers HTTP 409 `{"ok":false,"reason":"watch_mode"}`; lists and views answer as in enforce.
 - **Waiting for it: `listener.whenActive(signal?)`** resolves once `listener.active` is `true`, with nothing to poll.
   - In the copy that listens it resolves at once, as it does without a journal, where the listener is active until closed. A standby copy's resolves when it takes the duty over and has bound the socket, which may never happen: give it a `signal` (for example `AbortSignal.timeout(60_000)`).
   - It rejects with the signal's `reason` when `signal` aborts first. When `listener.close()` (or `handle.destroy()`) comes first, it rejects with `Error('MCPack: the approver listener closed before this copy listened.')`, and so do calls made after.
@@ -104,7 +105,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | 403 | `self_approval`, `override_required`; a refused `Host` or `Origin` |
 | 404 | `not_found`: unknown, or not this approver's; an unknown path |
 | 405, 413, 415 | Wrong method; body too large (`attestation_too_large` and `record_too_large` are 413 too); not `application/json` |
-| 409 | `already_decided`, `stale_statement`, `stale_execution`, `attempt_limit` |
+| 409 | `already_decided`, `stale_statement`, `stale_execution`, `attempt_limit`; `watch_mode` (a watch copy approves nothing: its approver listener never listens, so this reaches only an API you serve over its queue) |
 | 410 | `expired`, `request_deleted` |
 | 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable` (the server's clock went backwards), or a store failure (`unavailable`): retry later; the hold stays pending |
 

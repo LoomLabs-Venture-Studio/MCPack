@@ -40,12 +40,12 @@ afterAll(async () => {
   for (const dir of dirs) await rm(dir, { recursive: true, force: true });
 });
 
-/** §8's field names, section by section. */
+/** §8's field names, section by section (`decisions` and `plans` end with Phase 21's `wouldDeny` and `wouldHold`, 21A-20). */
 const TOP = ['v', 'at', 'copy', 'decisions', 'plans', 'holds', 'clock', 'journal', 'evidence', 'records', 'duties', 'approverListener', 'holdEvents'];
 const SECTIONS: Record<string, readonly string[]> = {
   copy: ['writer', 'generation', 'startedAt'],
-  decisions: ['allowed', 'denied', 'held', 'refusedD9', 'refusedClock'],
-  plans: ['approved', 'held', 'unusedBursts', 'refusals'],
+  decisions: ['allowed', 'denied', 'held', 'refusedD9', 'refusedClock', 'wouldDeny', 'wouldHold'],
+  plans: ['approved', 'held', 'unusedBursts', 'refusals', 'wouldDeny', 'wouldHold'],
   holds: ['sweeps', 'sweepErrors', 'expired', 'uncertain', 'deadLetters', 'results', 'tombstones', 'operations', 'windows'],
   clock: ['alarms', 'active', 'stepMs', 'largestStepMs', 'refusals', 'sweepsPaused', 'recordsLost'],
   journal: [
@@ -208,7 +208,7 @@ describe('FS-12: handle.metrics()', () => {
     await started.gate.callTool(principal, 'no_such_tool', {}, signal());
     await started.gate.callTool(principal, 'call_tool', 'not arguments', signal());
     const m: MCPackMetrics = started.handle.metrics();
-    expect(m.decisions).toEqual({ allowed: 1, denied: 2, held: 0, refusedD9: 0, refusedClock: 0 });
+    expect(m.decisions).toEqual({ allowed: 1, denied: 2, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 });
     expect(m.copy).toMatchObject({ writer: 1, generation: 3 });
     expect(Object.keys(m.journal!)).toEqual(SECTIONS['journal']);
     expect(Object.keys(m.journal!.conflicts)).toEqual(CONFLICTS);
@@ -315,11 +315,11 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
 describe('the registry and the sample window', () => {
   it('registers, replaces and snapshots sections as frozen copies; a section without a provider is null', () => {
     const copy = { writer: null, generation: null, startedAt: 7, mode: 'watch' as const, enforcement: { checked: false, failed: [] } };
-    const zero = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
+    const zero = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 };
     const registry = createMetricsRegistry(() => 9, {
       copy: () => copy,
       decisions: () => zero,
-      plans: () => ({ approved: 0, held: 0, unusedBursts: 0, refusals: { 'plan.above_cap_limit': 2 } }),
+      plans: () => ({ approved: 0, held: 0, unusedBursts: 0, refusals: { 'plan.above_cap_limit': 2 }, wouldDeny: 0, wouldHold: 0 }),
       holds: () => ({ sweeps: 0, sweepErrors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 }),
       clock: () => ({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 }),
       records: () => ({ sizeP99Bytes: 0, nearCap: 0, truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 }),

@@ -632,6 +632,9 @@ export interface DecisionMetrics {
   readonly held: number;
   readonly refusedD9: number;
   readonly refusedClock: number;
+  /** Watch mode (21A-20): calls forwarded that enforce mode would have denied, and would have held; also counted in `allowed`. 0 in an enforce copy. */
+  readonly wouldDeny: number;
+  readonly wouldHold: number;
 }
 
 /**
@@ -748,7 +751,7 @@ export function createGate(opts: GateOptions): Gate {
   // Every evidence record any module writes passes the profile as the store commits it (19-05).
   const profile = opts.evidenceProfile ?? DEFAULT_EVIDENCE_PROFILE;
   // Metrics (19-07): the decisions, and what the records committed show (§8).
-  const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
+  const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 };
   const recordCounts = { truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 };
   // Shutdown (20-11a; draft §5.1): 'refusing' from step 1 (every new call refused, the refusal recorded), 'quiet'
   // from step 8 (nothing more recorded). The work taken before it is counted, so step 2 can wait for it.
@@ -1352,7 +1355,12 @@ export function createGate(opts: GateOptions): Gate {
       relay?.close();
     }
     // Every refusal's record, before it is answered (stage 8 writes its own and is counted there).
-    if (outcome.outcome === 'allow') decisionCounts.allowed += 1;
+    if (outcome.outcome === 'allow') {
+      decisionCounts.allowed += 1;
+      // A watch copy forwarded it; what enforce would have done is counted beside (21A-20, A-5).
+      if (outcome.wouldBe === 'deny') decisionCounts.wouldDeny += 1;
+      else if (outcome.wouldBe === 'hold') decisionCounts.wouldHold += 1;
+    }
     if (outcome.outcome === 'deny') {
       decisionCounts.denied += 1;
       if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
