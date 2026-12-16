@@ -529,11 +529,11 @@ describe('EN-11e: developer_approver and declaration read the configuration, not
 describe('EN-11f: the six are real in the registry; unreadable only from ancestor_user, declared only from wsl', () => {
   const MINE: readonly EnforceCheckId[] = ['root', 'privileges', 'ancestor_user', 'wsl', 'developer_approver', 'declaration'];
 
-  it('the six judge through the seam even without the stub shortcut; the three of 21A-12a and 21A-14 pass on the healthy seam, and the other two stay stubs', () => {
+  it('the six judge through the seam even without the stub shortcut; the four of 21A-12a, 21A-13a and 21A-14 pass on the healthy seam, and upstream stays a stub', () => {
     const results = runEnforceCheck(FIXTURE_INPUT, linux());
     expect(results.map((r) => r.id)).toEqual([...CHECK_IDS]);
     for (const result of results) {
-      const stub = result.id === 'launcher' || result.id === 'upstream';
+      const stub = result.id === 'upstream';
       if (result.id === 'owner' || result.id === 'mode') expect(result, result.id).toMatchObject({ status: 'pass', detail: '' });
       else expect(result, result.id).toEqual(stub ? fail(result.id, 'not built') : pass(result.id));
     }
@@ -832,8 +832,9 @@ describe('EN-11i: B-21A-4 and M8 at startup: the developer approver and the decl
     expect(s.assembled.mode).toBe('watch');
     expect(s.lines).toHaveLength(1);
     expect(s.lines[0]).toContain(`developer_approver fail (${DEVELOPER_APPROVER_DETAIL}); declaration fail (config.enforce isn't given).`);
-    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['developer_approver', 'declaration'] } });
-    expect(await s.writer()).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['developer_approver', 'declaration'] } });
+    // `launcher` fails in watch too: config.enforce isn't given (21A-13a).
+    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['launcher', 'developer_approver', 'declaration'] } });
+    expect(await s.writer()).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['launcher', 'developer_approver', 'declaration'] } });
   });
 
   it('M8: a statement false, a statement absent, or the block not given refuses, naming declaration', async () => {

@@ -265,11 +265,13 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     expect(s.assembled.handle.metrics().copy.mode).toBe('watch');
   });
 
-  it('watch where every check but declaration passes: declaration fails, since config.enforce isn\'t given (the line and the record agree)', async () => {
+  it('watch where every check but launcher and declaration passes: both fail, since config.enforce isn\'t given (the line and the record agree)', async () => {
     const s = await start('watch-seam');
-    expect(s.lines[0]).toMatch(/^MCPack: watch mode .* root pass; privileges pass;.* declaration fail \(config\.enforce isn't given\)\./);
-    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['declaration'] } });
-    expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['declaration'] } });
+    expect(s.lines[0]).toMatch(
+      /^MCPack: watch mode .* root pass; privileges pass;.* launcher fail \(config\.enforce isn't given\);.* declaration fail \(config\.enforce isn't given\)\./,
+    );
+    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['launcher', 'declaration'] } });
+    expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['launcher', 'declaration'] } });
   });
 
   it('a deployment the check did not run for logs no mode line and reports checked: false', async () => {
@@ -338,8 +340,9 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
       message = (error as Error).message;
     }
     expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined, config }, BLIND)));
-    // No seam passes the stubs here; `owner`, `mode` and `sudo` (21A-12a, 21A-14) pass on HEALTHY_IO's answers, `developer_approver` and `declaration` on the configuration.
-    const passed = ['owner', 'mode', 'sudo', 'developer_approver', 'declaration'];
+    // No seam passes the stub here; `owner`, `mode`, `launcher` and `sudo` (21A-12a, 21A-13a, 21A-14) pass on HEALTHY_IO's answers,
+    // `developer_approver` and `declaration` on the configuration.
+    const passed = ['owner', 'mode', 'launcher', 'sudo', 'developer_approver', 'declaration'];
     for (const id of CHECK_IDS.filter((one) => !passed.includes(one))) expect(message).toContain(`${id} (`);
     for (const id of passed) expect(message).not.toContain(`${id} (`);
     expect(message.indexOf('root (')).toBeLessThan(message.indexOf('wsl ('));

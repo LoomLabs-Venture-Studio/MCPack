@@ -8,32 +8,15 @@
  *
  * @since v2.0 (Phase 21)
  */
+import { LAUNCH_SENSITIVE_NAMES, LAUNCH_SENSITIVE_PREFIXES } from '../names.js';
 import type { Param } from './sudoers.js';
 
 /**
  * Launch-sensitive environment names (draft §1.2) [DOCUMENTED; the list only grows]: exact names, and the prefixes of
- * the families. Never kept by a grant (`env_keep`, `setenv`, `keepenv`).
+ * the families. Never kept by a grant (`env_keep`, `setenv`, `keepenv`). One list, kept in `src/enforce/names.ts`
+ * (21A-13a), which `secretFiles` and the launcher check read too.
  */
-export const LAUNCH_SENSITIVE_NAMES: readonly string[] = Object.freeze([
-  'PATH',
-  'HOME',
-  'TMPDIR',
-  'ENV',
-  'BASH_ENV',
-  'IFS',
-  'CDPATH',
-  'SHELLOPTS',
-  'BASHOPTS',
-  'PS4',
-  'GCONV_PATH',
-  'LOCPATH',
-  'NLSPATH',
-  'SSL_CERT_FILE',
-  'SSL_CERT_DIR',
-  'OPENSSL_CONF',
-  'OPENSSL_MODULES',
-]);
-export const LAUNCH_SENSITIVE_PREFIXES: readonly string[] = Object.freeze(['NODE_', 'LD_', 'DYLD_', 'npm_', 'BASH_FUNC_']);
+export { LAUNCH_SENSITIVE_NAMES, LAUNCH_SENSITIVE_PREFIXES };
 
 /**
  * Whether an `env_keep` or `env_check` entry can keep a launch-sensitive name. `sudo` compares the name part (before any

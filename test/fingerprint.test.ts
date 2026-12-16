@@ -531,7 +531,8 @@ describe('fingerprint: 2 (21A-03)', () => {
     expect(again.fingerprint).toBe(enforcing.fingerprint);
     // Any member of it is another fingerprint, and key order isn't one.
     const other = enforceFixture();
-    const changed = await started({ ...BASE, enforce: { ...other, launcher: { ...other.launcher, cwd: '/opt/other' } } }, { enforceIo: ENFORCE_IO });
+    // (The wrapper: the healthy seam's launch still matches it, so the launcher check passes; 21A-13a.)
+    const changed = await started({ ...BASE, enforce: { ...other, launcher: { ...other.launcher, wrapper: '/opt/other/launch' } } }, { enforceIo: ENFORCE_IO });
     expect(changed.fingerprint).not.toBe(enforcing.fingerprint);
     const reordered = await started(
       { ...BASE, enforce: { declaration: enforce.declaration, launcher: { env: enforce.launcher.env, command: enforce.launcher.command, cwd: enforce.launcher.cwd, wrapper: enforce.launcher.wrapper } } },

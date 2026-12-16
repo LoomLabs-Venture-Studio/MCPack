@@ -206,18 +206,19 @@ describe('EN-9c: the check\'s stub registry fails closed; only the internal seam
   // 21A-11: a machine whose account reads all fail (the other checks keep HEALTHY_IO's answers), so the account checks fail closed whatever this machine is.
   const BLIND: EnforceIo = { ...HEALTHY_IO, platform: 'unsupported', userIds: () => 'unreadable', groupIds: () => 'unreadable', groupNames: () => 'unreadable' };
   const DECLARED = { enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined };
-  // 21A-11, 21A-12a and 21A-14 built nine checks, so only `launcher` and `upstream` are stubs. HEALTHY_IO answers every built check's reads,
-  // so the exact texts below don't depend on this machine (test/enforce-accounts.test.ts, enforce-paths.test.ts and enforce-sudo.test.ts judge them).
-  const STUBS: readonly string[] = ['launcher', 'upstream'];
+  // 21A-11, 21A-12a, 21A-13a and 21A-14 built ten checks, so only `upstream` is a stub. HEALTHY_IO answers every built check's reads, so the
+  // exact texts below don't depend on this machine (test/enforce-accounts.test.ts, enforce-paths.test.ts, enforce-launcher.test.ts and
+  // enforce-sudo.test.ts judge them).
+  const STUBS: readonly string[] = ['upstream'];
 
   it('every ID in §1.4\'s order, each unbuilt one a failing stub, unless the seam says unbuilt checks pass', () => {
     expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
     const closed = runEnforceCheck({ enforce: undefined, developerApprover: {} }, BLIND);
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    // `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers; every other check fails, the stubs as `not built`.
+    // `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers; every other check fails (`launcher` as config.enforce isn't given), the stub as `not built`.
     expect(closed.filter((result) => result.status === 'pass').map((result) => result.id)).toEqual(['owner', 'mode', 'sudo']);
     expect(closed.filter((result) => result.detail === 'not built').map((result) => result.id)).toEqual(STUBS);
-    expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(.+\); privileges \(.+\); ancestor_user \(.+\); launcher \(not built\); upstream \(not built\)/);
+    expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(.+\); privileges \(.+\); ancestor_user \(.+\); launcher \(config\.enforce isn't given\); upstream \(not built\)/);
     const open = runEnforceCheck(DECLARED, ENFORCE_IO);
     expect(open.every((result) => result.status === 'pass')).toBe(true);
     expect(enforceFailText(open)).toBeUndefined();
@@ -231,8 +232,8 @@ describe('EN-9c: the check\'s stub registry fails closed; only the internal seam
   it('a deployment with config.enforce and no seam fails startup with the report text; with the seam it starts', () => {
     const config = { allowAll: true, enforce: enforceFixture() };
     expect(startupError(config, { enforceIo: HEALTHY_IO })).toBe(enforceFailText(runEnforceCheck({ ...DECLARED, config }, HEALTHY_IO)));
-    // No seam at all: the stubs refuse whatever this machine is.
-    expect(startupError(config)).toMatch(/the separate-OS-user check failed: .*launcher \(not built\); upstream \(not built\)/);
+    // No seam at all: the stub refuses whatever this machine is, and the launcher check finds this process wasn't started as declared.
+    expect(startupError(config)).toMatch(/the separate-OS-user check failed: .*launcher \(the working directory isn't config\.enforce\.launcher\.cwd\); upstream \(not built\)/);
     expect(startupError(config, { enforceIo: ENFORCE_IO })).toBeUndefined();
     expect(startupError(config, { enforceIo: {} })).toMatch(/the separate-OS-user check failed/);
   });
@@ -355,9 +356,20 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
     for (const file of walk(join(src, 'conformance'))) expect(readFileSync(file, 'utf8')).not.toMatch(/enforce\/|enforceIo/);
   });
 
-  it('no environment variable or process flag is read by src/enforce/', () => {
+  it('no environment variable or process flag is read by src/enforce/: only the launcher check copies the whole of each, to compare', () => {
+    // §1.4 row `launcher` compares process.env and the command line with config.enforce.launcher (21A-13a): its one read
+    // of each, as a whole value, is the only use under src/enforce/. No single variable or flag is read anywhere.
+    const LAUNCHER = join(src, 'enforce', 'checks', 'launcher.ts');
+    const WHOLE = ['Object.entries(process.env)', '[...process.execArgv]', '[...process.argv]'];
     for (const file of walk(join(src, 'enforce'))) {
-      expect(readFileSync(file, 'utf8'), file).not.toMatch(/process\.env|process\.argv|getBuiltinModule/);
+      let text = readFileSync(file, 'utf8');
+      if (file === LAUNCHER) {
+        for (const read of WHOLE) {
+          expect(text.split(read), read).toHaveLength(2);
+          text = text.replace(read, '');
+        }
+      }
+      expect(text, file).not.toMatch(/process\.env|process\.argv|process\.execArgv|getBuiltinModule/);
     }
   });
 

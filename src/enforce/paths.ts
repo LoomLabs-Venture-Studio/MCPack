@@ -25,6 +25,7 @@ import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fileSinkDirectory } from '../evidence/file-sink.js';
 import type { EnforceSnapshot } from './config.js';
+import { scanNodeOptions } from './node-options.js';
 import { snapshotFacts } from './snapshot.js';
 import { inside, judgePaths, systemLstat, systemReaddir, systemText } from './walk.js';
 import type { PathError, PathIo, PathSets, PathStat, PathSubject, PathVerdicts, PrivatePath, TrustedPath } from './walk.js';
@@ -63,29 +64,15 @@ export interface PathCheckInput {
   readonly subject?: PathSubject;
 }
 
-/** The Node options of the allow-list that take a value, which the `--x v` spelling gives as the next element (§1.2). */
-const VALUE_OPTIONS: ReadonlySet<string> = new Set([
-  '--disable-warning',
-  '--max-old-space-size',
-  '--max-semi-space-size',
-  '--stack-size',
-  '--unhandled-rejections',
-  '--title',
-]);
-
 /**
  * The script element of `config.enforce.launcher.command` (§1.2: element 0 is `process.execPath`, then Node's
- * options, ended by `--` or by the first element that isn't one, then the script). Undefined when there is none; the
- * `launcher` check judges the command itself.
+ * options, ended by `--` or by the first element that isn't one, then the script), as the allow-list reads it
+ * (`src/enforce/node-options.ts`, shared with the `launcher` check). Undefined when there is none, or when an option
+ * isn't on the list: the `launcher` check fails then, and judges the command itself.
  */
 export function scriptOf(command: readonly string[]): string | undefined {
-  for (let index = 1; index < command.length; index++) {
-    const element = command[index] as string;
-    if (element === '--') return command[index + 1];
-    if (!element.startsWith('-')) return element;
-    if (!element.includes('=') && VALUE_OPTIONS.has(element)) index++;
-  }
-  return undefined;
+  const scan = scanNodeOptions(command, 1);
+  return scan.kind === 'script' ? command[scan.index] : undefined;
 }
 
 /** The reads WSL's marks take. */

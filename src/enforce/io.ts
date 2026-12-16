@@ -93,6 +93,13 @@ export interface EnforceIo {
   readonly lookupUser?: (user: string) => EnforceUserRead;
   /** `sudo` (21A-14): the user running the gate (its name and ID), or `unreadable` when it has no account entry. */
   readonly processUser?: () => { readonly name: string; readonly uid: number } | 'unreadable';
+
+  // 21A-13a: the `launcher` check's reads (draft §1.4 row `launcher`, §1.10). A member left out reads the process
+  // (`src/enforce/checks/launcher.ts`).
+  /** The gate's process as Node started it: `process.cwd()`, `execPath`, `execArgv`, `argv` and `env`. */
+  readonly launch?: import('./checks/launcher.js').LauncherIo['launch'];
+  /** Whether the script (`argv[1]`) is a regular file itself (`lstat`: a link isn't). */
+  readonly scriptIsFile?: import('./checks/launcher.js').LauncherIo['scriptIsFile'];
 }
 
 function errorCode(error: unknown): string | undefined {
