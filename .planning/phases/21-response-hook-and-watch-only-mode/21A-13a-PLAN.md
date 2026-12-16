@@ -68,6 +68,8 @@ Draft §1.2 `command`, `env`, "Launch-sensitive names", "Bounds" (semantic parts
     1. `node-options.ts`: a parser that, given an argument list, returns the Node options up to the first non-option and the first option not on the list, in both spellings (`--x v`, `--x=v`) and as a short flag. One module serves the gate's `command` (here) and a Node upstream (21A-13b). The list is [DOCUMENTED] and only grows; export it as a constant for the docs plan. Verify each name on Node 22.13 (the draft checked 24.13): run `node <option>` on the floor in the test where the machine's Node allows it, and report any name that fails.
     2. `names.ts`: the launch-sensitive names (`PATH`, `HOME`; prefixes `NODE_`, `LD_`, `DYLD_`, `npm_`, `BASH_FUNC_`; `TMPDIR`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`) as one function, with the exemptions: `launcher.env` may name only `PATH` and `HOME` (which it requires); `upstreams[].env` only `HOME`.
     3. `launcher`: the comparisons of the must_have; each `PATH` entry in `launcher.env` is an absolute directory in the trusted set (21A-12a adds the `PATH` directories); `launcher` fails when `config.enforce` isn't given (the watch report says so). Reads come from the seam. Delete the stub.
+    - For every seam member this plan introduces, add the healthy answer to `test/support/enforce.ts`'s `enforcing()` in this plan so the whole suite stays green while the shortcut still exists (plan check M3); 21A-15 only deletes the shortcut and adds the degrade helper and the guard.
+    - `launcher` is about the gate's own process and takes no subject; the account checks take its subject (user ID, group IDs, the files' expected owner) as an input: the gate passes the process's own, and 21A-15 passes `--gate-user`'s (plan check m2).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-launcher.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -75,6 +77,7 @@ Draft §1.2 `command`, `env`, "Launch-sensitive names", "Bounds" (semantic parts
   <acceptance_criteria>
     - EN: each allow-list option in both spellings passes; `--require`, `--import=…`, `--env-file=…`, `-e`, `-p`, `-i`, `--test`, `--run`, `--openssl-config`, `--snapshot-blob`, `--experimental-sea-config` and a short flag each refused naming the option; a relative script element refused; `argv[1]` not a regular file fails (`-e`, REPL); a difference at each element, a working-directory difference, an extra and a missing environment name, a differing value.
     - T-J6: an argument or variable outside the launcher's set (`--require`, `NODE_OPTIONS`) refused with the check named.
+    - §1.3's configuration passes `launcher` through the seams; `launcher.env` naming a launch-sensitive name other than `PATH` and `HOME`, or lacking `PATH` or `HOME`, fails; a script that isn't an absolute path of a regular file fails (plan check m3).
   </acceptance_criteria>
   <done>The gate knows how it was started, and refuses anything the launcher didn't fix.</done>
 </task>
@@ -90,6 +93,7 @@ Draft §1.2 `command`, `env`, "Launch-sensitive names", "Bounds" (semantic parts
     2. Read each file with the 21A-12b helper, once, after the check and before the upstream starts, in both modes; failures refuse startup with `MCPack: upstream "<id>": secret file for <NAME> (<path>) <reason>; see docs/proxy.md.` (the key file's reasons, or `is over 4,096 bytes`, or `holds a NUL or a line break`). Secret values are added after `upstreamEnv`'s and can't name `PATH`, so none overrides the implicit one; the value goes into the child's environment only. In enforce mode each file and its directories join the private set (21A-12a's hook).
     3. The bytes and the forwarded values are kept in memory only until the keys load and the fingerprint is made, then dropped: the route's keyed digest (21A-03's shape) now takes the real inputs.
     4. `test/fixtures/enforce/mcpack-gate-launcher` is the reference launcher exactly as §1.3 prints it (mode 0755 in the repo), used by the LA test here and by the CI job (21A-25).
+    - Node's options on the allow-list are checked on the Node 22.13 floor: one that is absent there is dropped from the allow-list for that floor and reported in the summary; stop only if it was a code-loading option (plan check m33, replacing the stop-if-absent rule).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/proxy.test.ts test/fingerprint.test.ts test/enforce-launcher.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -98,6 +102,7 @@ Draft §1.2 `command`, `env`, "Launch-sensitive names", "Bounds" (semantic parts
     - LA: the launcher run as the current user from another directory with `FOO`, `NODE_OPTIONS`, `BASH_ENV` and `IFS` set, with `dash` and with `bash` where installed: Node's environment is exactly `HOME` and `PATH`, its working directory the fixed one, and a call with an argument exits 64.
     - The secret is in the upstream's environment, not in MCPack's `process.env`, and in no process's arguments (a test reads `/proc/<pid>/cmdline` of every process the launch made); a link, mode 0644, another owner, an over-long file, an inner line break each refuse startup with their text; `secretFiles` naming `PATH`, `HOME` or `NODE_OPTIONS` refused before any file is read, in both modes; in enforce mode a secret file whose directory others can write fails `owner` before the file is opened.
     - Two copies given a secret file of different bytes (same path) are refused by the same-generation check; a rotated credential changes the fingerprint.
+    - `secretFiles` boundaries: 16 and 17 names; 4,096 and 4,097 bytes; a trailing `\n` and `\r\n` removed and any other line break refused; a name also in `env` refused; a secret file whose directory others can write fails `owner` before the file is opened (moved here from 21A-12a); a failed enforce check opens no key or secret file (counting upstream: zero starts) (plan check m3).
   </acceptance_criteria>
   <done>A proxy upstream's credentials reach it only through files the gate checked.</done>
 </task>

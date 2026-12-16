@@ -6,20 +6,19 @@ wave: 5
 depends_on: ["21A-09a"]
 files_modified:
   - .planning/phases/16-sdk2-identity-spike/ADR-001-session-identity-and-state.md
-  - .planning/phases/16-sdk2-identity-spike/ADR-003-plan-binding.md
-  - .planning/phases/21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md
+  - .planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-APPENDIX-C.md
 autonomous: true
-board_checkpoint: "Stop if an amendment would change what an ADR already says rather than add what the draft's Appendix C lists; ADRs are decisions, and the draft's Appendix C is the whole list the board signed."
+board_checkpoint: "Stop if an amendment would change what an ADR already says beyond the three items of the draft's section 0.4 row A-7; ADRs are decisions, and A-7 is the whole list the board signed. If a sentence of ADR-003 (or any other ADR text) turns out false after 21A, report it to the CTO; don't edit it."
 requirements:
   []
 must_haves:
   truths:
-    - "ADR-001 and ADR-003 carry the amendments Appendix C of the draft lists, each as a dated, numbered amendment block under the text it amends, with the draft section it comes from; no existing sentence is rewritten"
-    - "The draft's open items are closed in the draft's own table (a status column or an appended section), each pointing at the plan that built it"
+    - "ADR-001 carries a 'Revision (Phase 21A)' section (the convention of its 'Revision (Phase 20)' section) with exactly A-7's three items: (a) watch mode needs the journal, so line 100's 'In-memory store: tests, and watch mode' reads 'tests only' (the one in-place edit, signed in A-7); (b) a `sudo` run-as list of `ALL` or root, or a `doas` rule `as root`, is an administrator's right the declaration covers (FU-15); (c) the writer record carries the check's report. `ADR-004-v1-APPENDIX-C.md` gains section C.4 'Phase 21A' with one row per item, keyed by A-n. ADR-003 is not edited unless the CTO names an item (plan check B2)"
+    - "The draft's open items are listed with the plan that built each, in the phase gate file's 'Closed in build' table; the signed draft is not edited"
     - "Docs-only: no file under `src/`, `test/`, `scripts/`, `docs/`, `examples/`, `packages/` or `package.json` changes"
 ---
 <objective>
-The ADR amendments of Appendix C (the Phase 21A part of §9's docs list; G21A-12). Docs-only, so it can start as soon as the mode names are final (21A-09a) and runs beside code plans.
+The ADR amendments of §0.4 row A-7 (the Phase 21A part of §9's docs list; G21A-12). The draft has no section called Appendix C: A-7's "(Appendix C)" means the Phase 20 convention, a "Revision (Phase N)" section in each amended ADR plus a row in `ADR-004-v1-APPENDIX-C.md` (plan check B2). Docs-only, so it can start as soon as the mode names are final (21A-09a) and runs beside code plans.
 </objective>
 
 <context>
@@ -39,44 +38,44 @@ The ADR amendments of Appendix C (the Phase 21A part of §9's docs list; G21A-12
 - Test first: each behaviour gets a test that fails on the phase branch's head before the change; commit on green only; the 99% statement floor holds.
 - CHANGELOG: one line under "Upgrade notes (2.0.0 in progress)" for each B-21A item this plan lands (keep both sides on a conflict). A rule ID written for the first time goes into `docs/evidence-rules.md` and `test/evidence-vocabulary.test.ts` in this plan.
 - Where the code can't be built as the draft says, or a signed format or decision would change, stop and report to the CTO. Don't decide.
-Draft Appendix C in full, §9 (the list of documents), and the ADR files in `.planning/phases/16-sdk2-identity-spike/` (find them with `ls`; ADR-001 is session identity and state, ADR-003 plan binding and the pipeline).
+Draft §0.4 row A-7, §1.4 (FU-15), §1.6, §2.9 and §9 (the list of documents); `.planning/phases/16-sdk2-identity-spike/ADR-001-session-identity-and-state.md` (its "Revision (Phase 20)" section at about line 539 and line 100); `.planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-APPENDIX-C.md` (C.1 is the shape to follow).
 </context>
 
 <tasks>
 
 <task type="auto">
-  <name>Task 1: Amend ADR-001 and ADR-003</name>
-  <files>.planning/phases/16-sdk2-identity-spike/ADR-001-session-identity-and-state.md, .planning/phases/16-sdk2-identity-spike/ADR-003-plan-binding.md</files>
+  <name>Task 1: Amend ADR-001 (A-7) and record it in Appendix C</name>
+  <files>.planning/phases/16-sdk2-identity-spike/ADR-001-session-identity-and-state.md, .planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-APPENDIX-C.md</files>
   <read_first>
-    - Appendix C of the draft, every item; the ADR's last amendment block (to match numbering and tone)
+    - Draft §0.4 row A-7 (three items); ADR-001's "Revision (Phase 20)" section and line 100; `ADR-004-v1-APPENDIX-C.md` C.1 (to match shape and tone)
   </read_first>
   <action>
-    For each Appendix C item add an amendment block at the end of the ADR it names: number (continuing the ADR's own), date, the text of the amendment as the draft gives it, and "Source: 21A-CONTRACTS-DRAFT section N". Do not edit earlier text. If an item names an ADR file by a path that doesn't exist, report it and stop on that item.
+    Add a "Revision (Phase 21A)" section at the end of ADR-001 with A-7's three items, each with its date and "Source: 21A-CONTRACTS-DRAFT section N" (§2.9, §1.4, §1.6); the section "records; it decides nothing", as Phase 20's does. The one in-place edit is line 100 ("In-memory store: tests, and watch mode" becomes "tests only"). Add section C.4 "Phase 21A" to `ADR-004-v1-APPENDIX-C.md`, a row per item. **Question for the CTO, not built here:** S1 also contradicts ADR-001 section 4.8's watch fallback (about lines 369, 376 and T-J4 (i) at 428); A-7 doesn't list it. Report the lines in the summary and wait for the CTO's word; don't amend them.
   </action>
   <verify>
     <automated>git diff --stat -- src test scripts docs examples packages package.json | wc -l | grep -qx 0 && node scripts/check-invisible-chars.mjs</automated>
   </verify>
   <acceptance_criteria>
-    - Every Appendix C item has its block; no earlier line of either ADR changed (`git diff` shows additions only).
+    - A-7's three items each appear once in ADR-001's new section and in C.4; `git diff` of ADR-001 shows additions only, except line 100's one-phrase edit.
     - No private term (grep) and no invisible character.
   </acceptance_criteria>
   <done>The ADRs say what 21A decided, as additions.</done>
 </task>
 
 <task type="auto">
-  <name>Task 2: Close the draft's open items</name>
-  <files>.planning/phases/21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md</files>
+  <name>Task 2: Close the draft's open items (in the phase gate file)</name>
+  <files>.planning/phases/21-response-hook-and-watch-only-mode/21A-PHASE-GATE.md</files>
   <read_first>
     - Draft §8 (open items and their recommendations) and the outline's coverage table
   </read_first>
   <action>
-    Append a "Closed in build" section listing each §8 item (with N11 as option (a)) and each plan that built it, with the commit hash from the plan's summary where one exists. Change nothing above the new section.
+    The signed draft is never edited (plan check m30). Write the "Closed in build" table (each §8 item, N11 as option (a), and the plan that built it) as a stub section of `21A-PHASE-GATE.md`, whose commit hashes 21A-29 fills from the summaries, since 27a runs before the plans that carry them. Docs-only: nothing under `src/`, `test/`, `scripts/`, `docs/`, `examples/`, `packages/` or `package.json` changes.
   </action>
   <verify>
-    <automated>git diff --numstat -- .planning/phases/21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md | awk '$2 != 0 {exit 1}'</automated>
+    <automated>git diff --quiet -- .planning/phases/21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md && git diff --stat -- src test scripts docs examples packages package.json | wc -l | grep -qx 0</automated>
   </verify>
   <acceptance_criteria>
-    - The diff of the draft is additions only; every §8 item appears once.
+    - `21A-CONTRACTS-DRAFT.md` is unchanged; every §8 item appears once in the gate file's table.
   </acceptance_criteria>
   <done>The signed draft shows where each of its open items went.</done>
 </task>
@@ -90,7 +89,7 @@ Draft Appendix C in full, §9 (the list of documents), and the ADR files in `.pl
 </threat_model>
 
 <success_criteria>
-Appendix C is applied and the draft closes its own open items.
+A-7's amendments are recorded and the open items are listed for the gate file.
 </success_criteria>
 
 <output>

@@ -16,6 +16,7 @@ files_modified:
   - test/meta-trace.test.ts
   - test/meta-rulebook.test.ts
   - test/rulebook.test.ts
+  - docs/contracts.md
 autonomous: true
 board_checkpoint: "Stop if a rule of section 3.2 can't be applied to the keys the SDK hands the gate without changing the rule (the counts are over the keys the gate sees), or if a rulebook without `meta` changes its policy hash."
 requirements:
@@ -64,6 +65,9 @@ Draft §3.2's table (all eleven rules, in both modes) and its bullets, §3.3 in 
     2. Rules 6 and 7 in `trace.ts`, validators only, no regular expression with nested quantifiers.
     3. Watch differs only in what it forwards: rules 6, 7, 9 forward as sent with `wouldDrop` when enforce would drop; rule 8 forwards with `wouldDrop`; rules 1 to 4, 10, 11 and 5 behave as in enforce.
     4. `META_LIMITS` in `src/contracts.ts`, with a comment that its values are part of the contract and that it isn't exported.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
+    - `classify` takes a fourth input, `progressSlot: boolean` (true when 21A-22 took a relay slot for this call's token): rule 5's valid token with a slot is relayed and not in `dropped`; one with no slot, a 257-byte token, a non-integer, or a negative or unsafe integer is in `dropped`; never in `forwarded`, in either mode (plan check M19). 21A-21b passes `false` until 21A-22 wires the real value.
+    - Rule 4's list of SDK-reserved names is §3.2's, written from the SDK 2.4.0 facts of the draft; 21A-21b's Task 0 re-checks it against the installed SDK and stops 21A-21b (and reopens this plan) if a name differs (plan check M20).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/meta-classify.test.ts test/meta-trace.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -72,6 +76,9 @@ Draft §3.2's table (all eleven rules, in both modes) and its bullets, §3.3 in 
     - MT-1: each lookalike class (confusables, zero-width, full-width `／`, `MCPack/`, `io.mcpack/`, `mcpack.dev/`, `mcpack-idempotency-key`, no `/`), every SDK 2.4.0 reserved key, rule 2a with a nested infinite number, the 32-key cut, a `_meta` that isn't an object: each in both modes.
     - MT-3: valid `00`; `01` with a suffix; upper-case hex; all-zero IDs; `ff`; 54 and 56 bytes; 33 members; a repeated member; 513 bytes; a `tracestate` whose parent the size fit dropped.
     - A seeded property test (10,000 cases) that the forwarded part never contains a key rules 1 to 4 strip.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
+    - Rule 5 cases in both modes: a valid string token with and without a slot; a 256-byte and a 257-byte token; a safe and an unsafe integer; a float; each asserted for `forwarded`, `dropped` (plan check M19).
+    - Open question to the CTO, not decided here (plan check, For the CTO): rule 10 in watch, when `traceparent` is invalid and `tracestate` is valid (rule 7 forwards as sent; rule 10 says dropped without a forwarded `traceparent`). Until the CTO answers, the classifier follows rule 7's column (forward as sent, `wouldDrop` when enforce would drop) and the test for this one case is skipped with that note.
   </acceptance_criteria>
   <done>One function decides which caller keys pass, in either mode.</done>
 </task>

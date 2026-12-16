@@ -74,14 +74,16 @@ Draft §2.7 from "At every commit" to the end, §1.7 part 3's last sentences, §
     1. Map each commit conflict as the table's plan and call-hold columns say. `UNAVAILABLE` is a new fixed text in `refusals.ts`: `UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run. (decision <id>)`, `isError: true`, one text for a call hold, a plan and a plan hold. No record is written and no token is taken or kept. `metrics().journal.durableTimeouts` still counts timeouts.
     2. `declare_intent` calls `PipelineHooks.journal` first (today it doesn't, `gate.ts:1264-1267`): D9 or `journal.superseded` refuse before anything is read, with no token taken (today a refused declaration takes one, `plan-store.ts:714-722`), counted in `plans.refusals`.
     3. Definite answers stay refusals with their records: a version conflict decides again; `evidence_unavailable:<cause>`, `superseded`, `notAfter` and `record_too_large` mean the batch was never written.
+    - Size (plan check m1): 11 source files in two tasks. Each task ends green alone, so the engineer may land Task 1 (plans, call holds, `UNAVAILABLE`, `declare_intent` first) and Task 2 (approvals, runs, re-dispatches) as two merges.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/d9.test.ts test/declare-intent.test.ts test/holds.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/d9.test.ts test/declare-intent.test.ts test/holds.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi && npx tsx test/harness/latency-v2.ts --gated --quick && npm run example:e2e</automated>
   </verify>
   <acceptance_criteria>
     - For a call hold, a plan and a plan hold: a timed-out commit answers `UNAVAILABLE`, no record, no token; the batch landing late or only at the next start is an ordinary pending hold or plan, one `hold.created`, a call hold run once on approval, its only record the batch's own; never landing, nothing exists; a retry after the landing gets its `hold_id`; one before it gets the queued hold's `hold_id` or a version conflict, never a second pending hold; a retry after the original was approved and run makes a fresh hold (the documented known limit); the text carries no retry advice and no `hold_id`; a dedupe hit that read a batch that never lands checks back as for an unknown hold and nothing runs; `journal_failed` the same; `notAfter`, each D9 cause and `superseded` refused with their records.
     - `declare_intent` under each D9 cause and once superseded: refused before reading, token count unchanged.
     - Tests count deliveries; at most one, none without the durable `authorized` record.
+    - A queued plan refusal that takes a creation-rate token, fenced as `superseded` (21A-04), still answers `planDenied`'s fixed text with its decision ID and is still counted in `plans.refusals` (§1.7 part 3; plan check m11).
   </acceptance_criteria>
   <done>A hold or plan whose commit is unknown says so, and nothing is promised either way.</done>
 </task>
@@ -97,6 +99,7 @@ Draft §2.7 from "At every commit" to the end, §1.7 part 3's last sentences, §
     2. Every fenced decision (an approval, a denial) and dead-letter action (21A-04's `isFencedBatch`) answers `journal_unavailable` through `commitDecision` and the dead-letter commit: a denial no longer throws; the hold stays pending and its sealed request is kept.
     3. A `durable_timeout` for a run: `journal_unavailable`; a start batch that lands late leaves an executing hold with nothing running, which the sweep marks `uncertain` at its deadline as it does a dead copy's (existing behaviour, pinned by a test).
     4. `record_too_large` stays as today for all of them.
+    - The decision and action column covers every cause (plan check M12): `decide` and `act` whose commit answers `evidence_unavailable:<cause>`, `journal_failed`, `durable_timeout` or `superseded` answer `journal_unavailable` (HTTP 503, the fixed body); `commitDecision` (`src/approvals/queue.ts:356-359`) today throws on any conflict but a version or `notAfter`, and `guardApprovals`' comment that a timed-out decision 'keeps the queue's own answer' (`src/evidence/buffer.ts` about line 447) is corrected. A late start batch leaves an executing hold with nothing running, which the sweep marks `uncertain` at its deadline.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/approval.test.ts test/approver-api.test.ts test/dead-letter.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi && npm run example:e2e</automated>
@@ -106,6 +109,7 @@ Draft §2.7 from "At every commit" to the end, §1.7 part 3's last sentences, §
     - A superseded copy's queued denial of a call hold and of a plan hold, also through a compaction's `mcpack/writers`: `journal_unavailable`, the hold still pending, its sealed request kept; a refused decision's evidence-only record is still written (MODE).
     - A fenced run on approval doesn't throw out of `handle.approvals`.
     - `npm run test:multi` and `npm run example:e2e` pass.
+    - For each of approve, deny, a dead-letter action and a re-dispatch, one test per cause (`evidence_unavailable:<cause>` for each of the three causes, `journal_failed`, `durable_timeout`, `superseded`) gives `journal_unavailable` through `handle.approvals` and 503 with the fixed body through the approver API (plan check M12).
   </acceptance_criteria>
   <done>No committer lets D9 or a newer generation be read as success or as an exception.</done>
 </task>

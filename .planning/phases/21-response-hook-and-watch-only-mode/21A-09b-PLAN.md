@@ -16,6 +16,8 @@ files_modified:
   - test/proxy.test.ts
   - test/build.test.ts
   - test/startup-keys.test.ts
+  - src/keys/file-provider.ts
+  - test/keys-file-provider.test.ts
 autonomous: true
 board_checkpoint: "None expected. Stop if a nested value MCPack reads can't be copied once without losing behaviour a caller relies on (the draft keeps objects with behaviour by reference)."
 requirements:
@@ -63,6 +65,7 @@ Draft §1.5 in full (Today / With S1 / steps 1-5) and §1.11 MODE ("a failed enf
   </read_first>
   <action>
     Replace `snapshotConfig`'s top-level copy with a deep, once-only snapshot as described, in one module the three modes share. Data objects become frozen null-prototype copies (each own key read exactly once, through a descriptor read that doesn't run a getter twice); a key provider, sink, checkpoint store, risk engine, verifier, resolver or hook is kept by reference. The role, identity and tool snapshots keep their own copies, as today. Everything after this point (the check, journal and key opening, the fingerprint, serving) reads the snapshot, not `config`.
+    - Record a `fileKeyProvider`'s path when it is made (a module-level `WeakMap` in `src/keys/file-provider.ts`, internal, not exported from `index.ts`), so the snapshot can read it once; 21A-12a only reads the `WeakMap` (plan check M6; the sink's directory is recorded by 21A-03).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/serve.test.ts test/startup-keys.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -71,6 +74,7 @@ Draft §1.5 in full (Today / With S1 / steps 1-5) and §1.11 MODE ("a failed enf
     - A getter on `config.journal.dir` that answers differently on its second read changes nothing (the first value is used everywhere); the same for a nested `manifest`, `upstreams` entry and `evidence` field, and for a Proxy whose traps count reads (each own key read once).
     - A sink's `destination` getter, a store's `location`, and a `fileKeyProvider`'s path are each read once.
     - A mutation of the caller's object after startup changes nothing.
+    - A `fileKeyProvider`'s path is read once from the `WeakMap`; the map is not reachable from the public entry (plan check M6).
   </acceptance_criteria>
   <done>What the check judged is what the journal opens.</done>
 </task>
@@ -85,6 +89,7 @@ Draft §1.5 in full (Today / With S1 / steps 1-5) and §1.11 MODE ("a failed enf
     1. Proxy: snapshot and unknown-key check, then the check, then the upstream (the secret-file read is 21A-13a's, between the check and the start), then `assemble`, then the startup line. Wrap: snapshot (`readOptions`) before `connectClientBackend`, then the check, then the connect. Build: snapshot, check, assemble. The check's own call site is a function of the snapshot and the seam (21A-10 adds the report).
     2. A refusal at any later step stops what an earlier step started (`proxy.ts:350-351`, `wrap.ts:76-78`), as today.
     3. Files created after the check (a missing journal directory, lock and heartbeat files, the approver socket) are this user's, 0700 or 0600, under checked directories; leave that as is and note it.
+    - Whether the check runs is a pure function of the snapshot: `config.enforce` given, or a rulebook, a manifest or a risk engine named; it is evaluated before any backend starts, never from `assemble`'s `gated` (today computed at `serve.ts:588`, after a proxy upstream started). A deployment with none of the four runs no check and logs no line (`checked: false`; N11 (a)) (plan check M5).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/proxy.test.ts test/wrap.test.ts test/build.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -93,6 +98,7 @@ Draft §1.5 in full (Today / With S1 / steps 1-5) and §1.11 MODE ("a failed enf
     - MODE (with the counting upstream): a failed enforce check (a stub failing, no seam) starts no upstream (zero starts), connects no wrapped server and opens no key file or journal; with the seam, the order is observable and matches §1.5.
     - Wrap and build refuse an unknown key before the backend starts or connects.
     - A refusal at `assemble` stops the upstream the earlier step started.
+    - A proxy deployment that names only a manifest runs the check before its upstream starts (a counting upstream: zero starts when a stub fails); a deployment with none of the four runs no check and logs no mode line (plan check M5).
   </acceptance_criteria>
   <done>Nothing starts, and no credential is read, until the check has spoken.</done>
 </task>

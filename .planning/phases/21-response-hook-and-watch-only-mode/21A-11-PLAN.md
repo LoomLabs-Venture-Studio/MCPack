@@ -26,7 +26,7 @@ must_haves:
     - "Commands run by absolute path with argument arrays, never a shell"
 ---
 <objective>
-The account-level checks (§1.4 rows `root`, `privileges`, `ancestor_user`, `wsl`, `developer_approver`, `declaration`; §1.1 statuses; A-10's account half; T-J4 (i) through the seam). `launcher` and `upstream` are 21A-13a and 21A-13b, `owner` and `mode` 21A-12a, `sudo` 21A-14.
+The account-level checks (§1.4 rows `root`, `privileges`, `ancestor_user`, `wsl`, `developer_approver`, `declaration`; §1.1 statuses; A-10's account half; B-21A-4 (the developer approver refuses an enforce start); T-J4 (i) through the seam). `launcher` and `upstream` are 21A-13a and 21A-13b, `owner` and `mode` 21A-12a, `sudo` 21A-14.
 </objective>
 
 <context>
@@ -63,6 +63,7 @@ Draft §1.4's table rows for these six IDs and its paragraph after the table (ma
     2. `privileges`: group names (`/usr/bin/id -Gn`) and IDs (`getgid`, `getegid`, `getgroups`), capability sets on Linux (`CapEff:`, `CapPrm:`, `CapAmb:` all zero): fail on an administrator or container-runtime group, a non-zero set, or any unreadable input; macOS has no capability sets.
     3. `ancestor_user`: walk each ancestor's real, effective and saved IDs from the parent to the top (`/proc/<pid>/status`; macOS `/bin/ps -o ppid=,uid=,ruid=,svuid= -p <pid>`): fail when any equals the gate's user; a process that vanishes mid-walk fails after three walks; `unreadable` when IDs are hidden (`hidepid`, under which the gate user's own processes stay visible).
     4. Each reads through `EnforceIo` members only (user IDs, groups, capability text, `/proc` files, `ps` output); delete the three stubs.
+    - Each check takes its subject (user ID, group IDs and names, ancestors) as an input: the gate passes the process's own, and 21A-15 passes `--gate-user`'s; `root` and `privileges` are written that way from the start (plan check m2).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-accounts.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -86,6 +87,7 @@ Draft §1.4's table rows for these six IDs and its paragraph after the table (ma
     2. `developer_approver`: fails when `config.developerApprover` is set (a same-user convenience, TM-64).
     3. `declaration`: fails when `config.enforce` is absent or a required statement isn't `true`; passes otherwise.
     4. Delete the three stubs.
+    - For every seam member this plan introduces, add the healthy answer to `test/support/enforce.ts`'s `enforcing()` so the whole suite stays green (plan check M3). The `developer_approver` check reads the configuration, not the seam: migrate every test that sets `developerApprover` together with `enforcing()` (`grep -rln developerApprover test`) to watch or to a separate approver before this merges.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-accounts.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -95,6 +97,7 @@ Draft §1.4's table rows for these six IDs and its paragraph after the table (ma
     - `developer_approver` set fails in watch's report too (the report says why enforce isn't available); not set passes.
     - `declaration` fails for each missing or false statement, and in watch when `config.enforce` isn't given (the watch report lists it).
     - `docs/enforce-mode.md` doesn't exist yet: the group list and the statements' meanings are recorded in code comments for 21A-27c.
+    - B-21A-4: a stdio deployment with `config.enforce`, the seam and `developerApprover` refuses startup naming `developer_approver`; the same configuration without `config.enforce` starts in watch and reports it (plan check m7). `declaration` fails, naming the check, when a statement is `false`, absent or the block isn't given (plan check M8).
   </acceptance_criteria>
   <done>The approval channel's and the operator's own statements are checked.</done>
 </task>

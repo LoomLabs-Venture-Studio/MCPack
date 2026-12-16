@@ -62,6 +62,7 @@ Draft §1.4 rows `owner` and `mode`, the three paragraphs "The private set", "Th
     1. `paths.ts` builds both sets from the snapshot and the seam: the private set including each journal subdirectory's entries (`quarantine`, `locks`, `duties`, `evidence`, `approver`), the key file's directories (the provider's path through a module-level `WeakMap` set when `fileKeyProvider` is made), the manifest, `secretFiles` and their directories (empty until 21A-13a), `config.enforce.paths`, and the directory and entries of a reference file sink outside the journal; the trusted set including the script's directory, every existing `node_modules` in the script's directory and each ancestor up to `/` (likewise from MCPack's package directory, found from `import.meta.url`), each ancestor's `package.json` when present, CommonJS's global folders (`$HOME/.node_modules`, `$HOME/.node_libraries`, `<prefix>/lib/node`). Provide `addTrustedRoots(...)` and `addPrivatePaths(...)` hooks for 21A-13a and 21A-13b.
     2. `walk.ts`: `lstat` every component as given; follow a link one hop at a time with `readlink` (at most 40 hops), judging each hop's target the same way; a code-tree listing at most 100,000 entries in all; a directory that can't be listed fails.
     3. No path is in both sets; a private path inside a code tree fails.
+    - The trusted set the walk builds names all of: `process.execPath`, `launcher.wrapper`, `serviceFile`, each `PATH` directory, each proxy upstream's `command`, the script's directory and every ancestor's `node_modules` and `package.json`, MCPack's own package directory, the CommonJS global folders and each `upstreamCode` root (plan check m4). The `WeakMap` of key-file paths is read here, made in 21A-09b.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-paths.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -69,6 +70,7 @@ Draft §1.4 rows `owner` and `mode`, the three paragraphs "The private set", "Th
   <acceptance_criteria>
     - EN: both sets for a build-mode and a proxy configuration; every journal subdirectory's entries; the code-tree roots up to `/`; the entry limit (100,000 passes, 100,001 fails); an unlistable directory; an intermediate link whose target another user owns; 40 and 41 link hops.
     - `fileKeyProvider`'s path is recorded without exposing it publicly (a test reads `index.ts`'s exports).
+    - A `PATH` directory another user can write fails; a code-tree link leading out of the trusted roots fails; a link inside them passes (plan check m4). The secret-file directory case moves to 21A-13a, where `secretFiles` exists.
   </acceptance_criteria>
   <done>The check knows exactly which paths it must judge, and how to walk them.</done>
 </task>
@@ -83,6 +85,9 @@ Draft §1.4 rows `owner` and `mode`, the three paragraphs "The private set", "Th
     1. `owner`: private paths the gate user's under components root's or the gate user's; trusted paths and every component above them root's; no private path in a code tree; on WSL each path's file system from `/proc/self/mountinfo` (Windows storage, `9p` or `drvfs`, fails); a private leaf that is a link fails; a code-tree link leading out of the trusted roots fails; a missing path fails (except the journal directory before creation, whose parent is checked); an unreadable path, listing or `mountinfo` fails.
     2. `mode`: private paths `mode & 0o077 === 0`; trusted paths and every component that isn't a link `mode & 0o022 === 0`; a world-writable component fails, sticky included (`/tmp`); macOS ACLs through `/bin/ls -lde`: no allow entry giving another user or group anything on a private path, none giving a write-class right on a trusted path or component (deny entries ignored); an ACL that can't be listed fails. On Linux the mode mask also covers named ACL entries (POSIX rule; not tested natively, §10).
     3. Delete both stubs. The fixed `<detail>` texts are 21A-10's.
+    - For every seam member this plan introduces, add the healthy answer to `test/support/enforce.ts`'s `enforcing()` in this plan so the whole suite stays green while the shortcut still exists (plan check M3); 21A-15 only deletes the shortcut and adds the degrade helper and the guard.
+    - The check takes its subject (user ID, group IDs, the files' expected owner) as an input: the gate passes the process's own, and 21A-15 passes `--gate-user`'s (plan check m2).
+    - `owner` and `mode` results carry `paths` (the count printed in the startup line's `owner pass (12 paths)`) (plan check m5).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-paths.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>

@@ -15,7 +15,7 @@ files_modified:
   - test/harness/separate-user/self-check.ts
   - test/separate-user-harness.test.ts
 autonomous: false
-board_checkpoint: "The CI job itself is the evidence the board sees for sameUserCheckReady (item 1 of Q14). Stop and report if either native query form (`sudo -n -l -U ... -u mcpack-gate`, `doas -C <file> -u mcpack-gate`) isn't accepted by the runner's tools: the draft's first step makes that a failure. A macOS or transient-service leg that can't be made to work is reported as the spike's outcome, not forced."
+board_checkpoint: "The CI job itself is the evidence the board sees for sameUserCheckReady (item 1 of Q14). Stop and report if either native query form (`sudo -n -l -U ... -u mcpack-gate`, `doas -C <file> -u mcpack-gate`) isn't accepted by the runner's tools: the draft's first step makes that a failure. A macOS or transient-service leg that can't be made to work is reported as the spike's outcome, not forced. OpenDoas not installable on the runner is a stop, not a skipped set of rows."
 requirements:
   - R-34
   - FU-14
@@ -31,7 +31,7 @@ must_haves:
 <objective>
 The `separate-user` CI job (§1.11: the CI job paragraph, T-J4 (i)-(iii), the LA tests run natively, the approval from a third account (§1.9, FU-14); N13's CI part; Q14's evidence items 1 and 2). This is the evidence for `sameUserCheckReady`; it can't be reproduced on a developer machine without root, so the engineer builds it on a dedicated branch and iterates in CI. **A push cancels the running CI** (memory: git and shell hygiene): batch changes, push once per attempt.
 
-Spikes, reported in the summary whatever the outcome: macOS user creation in CI (`sysadminctl`), a transient system service for T-J4 (iii), the runner's OpenDoas install.
+Spikes, reported in the summary whatever the outcome: macOS user creation in CI (`sysadminctl`) and a transient system service for T-J4 (iii). **OpenDoas is not a spike** (draft section 1.11 requires it installed for the job; rows 14 to 19 and 24 are native `doas` comparisons): installing it is the job's required first step, and if it can't be installed the plan stops and reports (plan check M9).
 </objective>
 
 <context>
@@ -98,6 +98,7 @@ Draft §1.11 from "The launcher and `secretFiles`" to the end of the CI job para
     - The `separate-user` job is green on the phase branch's head (record the run URL in the summary); T-J4 (i) and (ii) pass; (iii) passes or its fallback is recorded.
     - The job's log shows the three startup lines and the metric; no secret value appears in any log or `cmdline`.
     - No other CI job changes.
+    - The enforce example flow runs the example's own auditor, including 21A-05's four-way `argHash` equality line, and fails if that line is skipped (plan check m24).
   </acceptance_criteria>
   <done>A gate started by an unprivileged agent through one grant enforces, and the same agent starting it itself doesn't.</done>
 </task>

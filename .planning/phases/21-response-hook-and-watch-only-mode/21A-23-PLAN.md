@@ -3,7 +3,7 @@ phase: 21-response-hook-and-watch-only-mode
 plan: 23
 type: execute
 wave: 4
-depends_on: ["21A-07b", "21A-21b", "21A-22"]
+depends_on: ["21A-07b", "21A-21b", "21A-22", "21A-17b"]
 files_modified:
   - src/contracts.ts
   - src/evidence/profile.ts
@@ -18,6 +18,7 @@ files_modified:
   - test/evidence-records.test.ts
   - test/holds.test.ts
   - test/journal-format.test.ts
+  - docs/contracts.md
 autonomous: true
 board_checkpoint: "Stop if a record kind outside section 3.5's list needs `meta`, or if H4's line or W's figures move once `meta` is in the records (report the measured figures)."
 requirements:
@@ -67,6 +68,8 @@ Draft §3.5 in full, §5.3's fitting steps 1 to 3, vectors M, H1-H5 and W with `
     2. Build the evidence from the classifier's result (21A-21a/21b): the keyed hash (content key, label `mcpack-meta-v1`) of the canonical JSON of the caller keys forwarded; `values` and `redacted` as the must_haves say (a credential-like name: lowercased, containing `auth`, `token`, `secret`, `passw`, `cookie`, `credential`, `session`, `signature`, `apikey`, `api-key` or `api_key`); a caller object shaped like a `TruncatedFact` lands in `redacted` as a hash of itself, never as a gate tag.
     3. `withEvidenceProfile` applies the profile table in the one place every record is committed.
     4. Put `meta` only where the "Where" bullet lists, and nowhere on the records it names as excluded.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
+    - Add `meta` (`hash`, `values`, `redacted` over enforce's forwarded set, no `wouldDrop`) to the record watch predicts at stage `'record'` (21A-17b built the prediction without it) (plan check m20).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/meta-evidence.test.ts test/evidence-profile.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
@@ -74,7 +77,9 @@ Draft §3.5 in full, §5.3's fitting steps 1 to 3, vectors M, H1-H5 and W with `
   <acceptance_criteria>
     - MT-6: per profile, enforced at commit; `values` scalars only, objects and credential-like names in `redacted`; a value shaped like a `TruncatedFact` commits and verifies; no `meta` on any record §3.5 excludes (a test per excluded record).
     - `wouldDrop` in watch (sorted, at most 16, `truncated` set when more than 16 names were received or would be dropped); `dropped` counts a relayed progress token as not dropped and one without a slot as dropped.
-    - The quick latency cell passes.
+    - `npx tsx test/harness/latency-v2.ts --gated --quick` exits 0 and the summary records the with-plan and without-plan p50 and p99 against D-18-47's limits (the margins 21A-29 collects for N9; plan check m26).
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
+    - A watch call one byte over enforce's fit because of `meta` carries `wouldBe` `'record'`; one over only because of watch-only fields carries none (plan check m20).
   </acceptance_criteria>
   <done>A record says what `_meta` the gate saw and forwarded, within the profile.</done>
 </task>
@@ -91,12 +96,15 @@ Draft §3.5 in full, §5.3's fitting steps 1 to 3, vectors M, H1-H5 and W with `
     3. `evidenceTags` covers `meta.hash` and `redacted` hashes; commit refuses a malformed gate tag.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/meta-evidence.test.ts test/evidence-records.test.ts test/holds.test.ts test/journal-format.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/meta-evidence.test.ts test/evidence-records.test.ts test/holds.test.ts test/journal-format.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi</automated>
   </verify>
   <acceptance_criteria>
     - `meta` at its caps (vector M) and 32 forwarded empty objects (three tags kept, in name order, `cut: ['meta']`); a 300-byte scalar going to `redacted`.
     - Vectors rebuilt through the real builders now that `meta` exists: H2 (18,046; 16,990 after step 3; 12,063 after step 4: `cut: ['meta', 'scores']`, 4 scores kept), H5, W (`cut: ['meta', 'scores']`) and W-raw (`['args', 'meta', 'scores']`); H4's boundaries (6,743 with 16 names, 6,726 with 17, 6,725 with 100) re-asserted through the real `admitHold` with `meta.truncated` set and kept.
     - `evidenceTags` over a record with `meta` and with a `redacted` tag verifies through `mcpack journal verify`.
+    - Because this plan changes what is written on the durable path, `npx tsx test/harness/latency-v2.ts --durable --quick` is also run and its figures recorded in the summary (plan check m26).
+    - Vectors H1 (6,246), E (11,206) and D (4,963) are rebuilt with `meta` and match the draft; H4's three boundaries (6,743 / 16 names, 6,726 / 17, 6,725 / 100) each admit with every later record written, and one byte more each is refused `record_too_large` (plan check M15, M16).
+    - A two-copy journal holding `meta` and `redacted` tags verifies (`evidenceTags`; plan check m19).
   </acceptance_criteria>
   <done>`meta` fits, is capped part by part and verifies with the chain.</done>
 </task>

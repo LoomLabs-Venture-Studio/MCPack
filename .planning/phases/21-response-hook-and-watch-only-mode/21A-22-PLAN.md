@@ -18,6 +18,8 @@ files_modified:
   - test/handler-timeout.test.ts
   - test/stdio-edge.test.ts
   - test/http-edge.test.ts
+  - docs/contracts.md
+  - test/eras.test.ts
 autonomous: true
 board_checkpoint: "Stop if a relay needs a table that maps tokens across requests, connections or copies (the draft: none), or if `message` or a notification's `_meta` must be relayed (dropped in 2.0, revisited after the live test)."
 requirements:
@@ -64,6 +66,7 @@ Draft §3.4 in full, §3.8's type text, §3.10's MT-5 and MT-10, the SDK facts c
   </read_first>
   <action>
     `relay.ts` holds the limits and the per-copy tables (per-principal slots and rate, keyed by `quotaKey`; per-connection active token for stdio). Take the slot first; release it in a `finally` on every path that doesn't reach dispatch; start the closure at dispatch; end it at settlement, abort, the caller's cancellation or connection close (queued sends discarded, later notifications dropped). Use time from `performance.now()`-style steady clocks for the rates, never wall time. The relay sends nothing for `message`.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/meta-relay.test.ts test/stdio-edge.test.ts test/http-edge.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
@@ -72,6 +75,8 @@ Draft §3.4 in full, §3.8's type text, §3.10's MT-5 and MT-10, the SDK facts c
     - MT-5: two callers with one token on one proxy upstream each get only their own progress; type and value kept (a string, 0); a 257-byte token and a non-integer not relayed and counted; a seventeenth call of one principal gets no slot and its record counts the token (the record is 21A-23's: here the slot result is asserted); one token per stdio connection; independent HTTP requests relayed; dropped after settlement, abort and cancellation with sends queued; the per-call, per-principal and queue limits with a slow consumer; none for a run or a held call; `message` dropped.
     - A slot is released after a refusal at the commit, an abort before dispatch and a throw; sixteen D9 refusals of one principal leave its next call a slot (D9 is built in 21A-08a).
     - All timing assertions use steady-clock sources and fake timers, not `Date.now()`.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
+    - With fake timers: 11 notifications in one tick send 10; the 1,001st is dropped; the 33rd queued is dropped; a principal's 17th concurrent call gets no slot and its 51st notification in a second is dropped. An upstream notification with `progress` -1, `Infinity` or lower than the last, or carrying `message` or its own `_meta`, sends nothing or only `progress` and `total`. The same relay runs through `call_tool` and under both protocol eras (`test/eras.test.ts`, added to the files); a check-back and a refusal relay nothing. The slot the relay takes is wired into 21A-21a's `progressSlot`, and the `dropped` count for a token that got none is asserted for 21A-23 (plan check M19, m22).
   </acceptance_criteria>
   <done>Progress reaches the caller with MCPack's token, within bounds, and never outlives its call.</done>
 </task>

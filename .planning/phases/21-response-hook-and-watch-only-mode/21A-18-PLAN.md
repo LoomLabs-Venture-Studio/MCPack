@@ -17,7 +17,7 @@ files_modified:
   - test/holds.test.ts
   - test/multi-copy/compaction.multi.ts
 autonomous: true
-board_checkpoint: "Stop if the carried list's measured limit differs from the draft's (95 `usage/` or 90 `admission/user/` entries per 17,408-byte frame; report the figure), or if Phase 19's Q5 (a) would be narrowed. The board withdrew the liveness rule and the 24-hour rate debt: today's carry rule stands."
+board_checkpoint: "Stop only if the measured frame limit differs from 17,408 bytes; otherwise report the entry maxima (95 `usage/`, 90 `admission/user/`, 94 and 88 with the other key IDs) as measured (plan check m29), or if Phase 19's Q5 (a) would be narrowed. The board withdrew the liveness rule and the 24-hour rate debt: today's carry rule stands."
 requirements:
   []
 must_haves:
@@ -31,7 +31,7 @@ must_haves:
 <objective>
 Admission records across a content-key switch (§2.3's last four bullets and its Tested bullet; A-28 as narrowed in round 4; N23; B-21A-31, B-21A-34). Phase 19's switch and compaction rules change here, with the board's OK in the draft.
 
-Partitioning the carried list, restating `mcpack/carried` past 4 MiB of state and carrying rate debt alone are Phase 22's (STATE.md); don't build them.
+Partitioning the carried list, restating `mcpack/carried` past 4 MiB of state and carrying rate debt alone are Phase 22's (STATE.md); don't build them. Rate debt is carried only as it rides on the carried usage and admission entries; a switch with debt and no open plan doesn't carry the debt alone (plan check m29).
 </objective>
 
 <context>

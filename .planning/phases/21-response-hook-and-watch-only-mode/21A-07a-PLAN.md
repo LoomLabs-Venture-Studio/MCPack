@@ -16,6 +16,7 @@ files_modified:
   - test/declare-intent.test.ts
   - test/admission.test.ts
   - test/support/record-limits.ts
+  - docs/contracts.md
 autonomous: true
 board_checkpoint: "Stop if exact fitting needs a record that can't be sized by its own fields, or if a vector in section 5.3 can't be reproduced with the real builders (report the measured figure)."
 requirements:
@@ -69,14 +70,16 @@ Draft §5.3 in full: measurement, the table, "Bounded at their source" (done in 
     2. Add `cut` to `CallerEvidenceRecord` (sorted; open union of `'args' | 'meta' | 'rulesFired' | 'scores'`).
     3. `rulesFired` order: the deciding rule first (the refusing stage's rule, the winning engine's first critical hit, `hold.approvers_incompatible`, `hold.too_many_rules`), then the other critical hits in firing order, then the rest; step 7 keeps the first 4. Past 16 rules the builder keeps the first 16 and sets `cut: ['rulesFired']` (today it cuts without a mark, `records.ts:99-100`); the same mark when an engine's own cap dropped hits (21A-06's `capped`).
     4. A test support module builds legal records at the escaping bounds listed in §5.3 ("Escaping at the fields' real bounds"), so the RC tests and later plans build the vectors the same way.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/evidence-records.test.ts test/evidence-profile.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
   </verify>
   <acceptance_criteria>
     - RC: for each record kind that can reach the limit (enforce `authorized`, `denied`, a `plan` record; watch and `held` get theirs in later plans), records at 16,383, 16,384 and 16,385 bytes as the writer measures them: 16,384 written, 16,385 refused or cut as the table says; fitting stops at the first step that fits; `cut` is exact and its marker counted.
-    - Vectors E (11,206) and D (4,963) are rebuilt with the real builders and match the draft's figures within the draft's stated construction (record any difference in the summary).
+    - Vectors E and D are rebuilt with the real builders without `meta` (it doesn't exist until 21A-23): the measured figures are recorded in the summary and are not compared with the draft's 11,206 and 4,963, which include `meta`; 21A-23 re-asserts them with `meta` (plan check M15).
     - A decisive critical hit fired fifth is kept; 17 rules on a `denied` record cut to 16 with `cut: ['rulesFired']`; an engine's 17 hits capped to 16 marked the same.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
   </acceptance_criteria>
   <done>One function fits every record by its own fields, and `cut` says what was lost.</done>
 </task>
@@ -92,6 +95,7 @@ Draft §5.3 in full: measurement, the table, "Bounded at their source" (done in 
     2. `commitDenied`'s re-commit without arguments sets `cut: ['args']`.
     3. A refused plan's record and an unused burst's alert are fitted without `args`, with `cut: ['args']` (`plan-store.ts:711-713`, :819-822), and so is the admission refusal's record at :926, written whole today whatever its size. An approved or held plan's record is measured and never cut: `record_too_large` in both modes (:823-826).
     4. The hold admission's own record sizing is 21A-07b's. Leave `src/holds/admit.ts` alone.
+    - A `denied` record is fitted by the fitting function (steps 1 to 5, then 6 and 7 as §5.3 says) before its first commit; `commitDenied`'s re-commit without `args` stays only as the fallback when the store refuses the first commit, and it merges `'args'` into any existing `cut`, sorted. Otherwise the reactive path would drop `args` before `meta` and `scores` and break the fitting order (plan check M17).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/evidence-records.test.ts test/declare-intent.test.ts test/admission.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
@@ -99,7 +103,9 @@ Draft §5.3 in full: measurement, the table, "Bounded at their source" (done in 
   <acceptance_criteria>
     - An enforce `raw` call one byte over is refused `record_too_large` with its `args` in no record; one byte under is written whole; an oversized refused plan (an admission refusal included) is still recorded with `cut: ['args']`.
     - No journal file can hold a record over 16,384 bytes produced by these paths (a property test over seeded legal records, 10,000 cases, via `seeded()`).
-    - The quick latency cell passes.
+    - `npx tsx test/harness/latency-v2.ts --gated --quick` exits 0 and the summary records the with-plan and without-plan p50 and p99 against D-18-47's limits (the margins 21A-29 collects for N9; plan check m26).
+    - Because this plan changes what is written on the durable path, `npx tsx test/harness/latency-v2.ts --durable --quick` is also run and its figures recorded in the summary (plan check m26).
+    - A raw `denied` record one byte over the limit loses `meta` and `scores` first and keeps `args` when that then fits (`cut` `['meta']` or `['scores']`; `meta` only once 21A-23 exists, `scores` here); one that still doesn't fit loses `args` and is written with `cut` containing `'args'`; a store that refuses the first commit reaches the fallback and the record has `cut: ['args']`; an unused burst's alert over the limit is written without `args` and with `cut: ['args']` (plan check M17).
   </acceptance_criteria>
   <done>Calls, denials and plan refusals are fitted exactly, and nothing is cut without a mark.</done>
 </task>

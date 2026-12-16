@@ -9,7 +9,7 @@ files_modified:
   - test/harness/rc21a-self-check.ts
   - docs/live-test.md
   - mkdocs.yml
-  - test/harness-session.test.ts
+  - test/rc21a-harness.test.ts
 autonomous: true
 board_checkpoint: "None expected. The live test with real clients itself is after the 2.0 phases (STATE.md), not in 21A; this plan leaves its runbook and servers."
 requirements:
@@ -49,7 +49,7 @@ Draft §7.2 in full (the six checks, the control, the record).
 
 <task type="auto">
   <name>Task 1: The servers and the self-check</name>
-  <files>test/harness/rc21a-server.ts, test/harness/rc21a-self-check.ts, test/harness-session.test.ts</files>
+  <files>test/harness/rc21a-server.ts, test/harness/rc21a-self-check.ts, test/rc21a-harness.test.ts</files>
   <read_first>
     - `rc19-self-check.ts` for how a self-check starts copies and reports; §7.2's items 1 to 6
   </read_first>
@@ -57,11 +57,11 @@ Draft §7.2 in full (the six checks, the control, the record).
     `rc21a-server.ts`: a stdio upstream with tools `slow` (reports progress), `result_with_action_key` (a result `_meta` with `mcp/www_authenticate` and a lookalike), `echo_meta` (returns the `_meta` it received) and `hold_me` (a rulebook tool held at a threshold), logging every `_meta` key with its value to a file. `rc21a-self-check.ts` drives six checks through a built gate in watch and enforce (the seam) with a minimal SDK client, and prints PASS or FAIL per check; its control runs the same requests straight to the upstream. It needs `npm run build` first, like rc19's.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/harness-session.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run build >/dev/null && npx tsx test/harness/rc21a-self-check.ts</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/rc21a-harness.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run build >/dev/null && npx tsx test/harness/rc21a-self-check.ts</automated>
   </verify>
   <acceptance_criteria>
-    - The self-check passes all six checks in both modes against the built package; a deliberately broken gate (an environment flag in the harness only, not in `src/`) fails the matching check.
-    - `test/harness-session.test.ts` (or the nearest existing harness test) covers the server's logging format.
+    - The self-check prints a mode-by-check matrix against the built package: checks 1, 2, 4 and 5 are PASS in both modes; check 3 expects the key dropped in enforce and forwarded with `wouldDrop` in watch; check 6 (a held call's run carries none of the caller's keys) runs in enforce only, since watch holds nothing, and `hold_me` is approved through `handle.approvals.decide`, as the rc19 self-check does; a deliberately broken gate (a `--fault <name>` argument of the self-check, never an environment variable and never in `src/`) fails the matching check.
+    - `test/rc21a-harness.test.ts` (new; the rc18 and rc19 servers have no vitest file, and `harness-session.test.ts` is the Stripe harness's) covers the server's logging format.
   </acceptance_criteria>
   <done>The six checks run end to end without a real client.</done>
 </task>

@@ -14,6 +14,8 @@ files_modified:
   - src/enforce/check.ts
   - src/enforce/io.ts
   - test/enforce-sudo.test.ts
+  - test/support/enforce.ts
+  - test/support/sudo-vectors.ts
 autonomous: true
 board_checkpoint: "Stop if a vector's result in section 1.4's table can't be produced without modelling rule order (the draft says order isn't modelled and a superseded grant fails), or if a vector's statement is internally inconsistent."
 requirements:
@@ -65,6 +67,7 @@ Draft §1.4's `sudo` row and the paragraph "The `sudo` and `doas` reader" (inclu
     1. Parsers produce grants (subject, run-as user or group, host, command, arguments, tags) from the files read through the seam; aliases resolve; includes follow (an `@include` of a missing file is a `fail`; an `@includedir` that doesn't exist is absent).
     2. `judge.ts` evaluates, for a gate user and a launcher path (`launcher.wrapper`): `pass` when no grant lets another user run anything as the gate's user but the launcher with no arguments and no caller environment holding a launch-sensitive name (`PATH` and `HOME` included; sudo keeps the caller's `PATH` unless an applicable `Defaults` sets `secure_path`); `fail` for any other grant to the gate's user, its ID or a group of its, for a launcher grant allowing arguments or the caller's environment, for one with no applicable `secure_path`, for an omitted run-as list where `runas_default` names a user other than root, a `doas` rule with no target, and a line it can't judge; `declared` for an administrator's right; `unreadable` for an existing file that can't be read or a `sudoers:` NSS source other than `files`.
     3. Rule order isn't modelled: a later `deny`, `!cmd` or exception doesn't rescue a grant (vectors 24 and 25 fail by design); export the vector table as data (`SUDO_VECTORS`) with each row's lines, whether it is parser-only, the expected status and, for compared rows, the native question and the answer that matches, for the CI harness to import.
+    - `SUDO_VECTORS` lives in `test/support/sudo-vectors.ts` (29 rows, with each row's parser-only flag); 21A-25's harness imports it, and after 21A-27b a test compares its rows with `docs/contracts.md`'s table (plan check m8).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-sudo.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -85,6 +88,8 @@ Draft §1.4's `sudo` row and the paragraph "The `sudo` and `doas` reader" (inclu
   </read_first>
   <action>
     Wire `judge` into the registry as the `sudo` check, with the three detail texts (`<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user`; `<file>:<line> can't be judged`; `<file>:<line> includes <path>, which doesn't exist`). `unreadable` and `declared` never show as `pass` and never refuse alone (`declaration` covers them). Delete the stub; the stub seam member `unbuiltChecksPass` is deleted by 21A-15, after the last check lands.
+    - For every seam member this plan introduces, add the healthy answer to `test/support/enforce.ts`'s `enforcing()` in this plan so the whole suite stays green while the shortcut still exists (plan check M3); 21A-15 only deletes the shortcut and adds the degrade helper and the guard.
+    - The check takes its subject (user ID, group IDs, the files' expected owner) as an input: the gate passes the process's own, and 21A-15 passes `--gate-user`'s (plan check m2).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-sudo.test.ts test/enforce-report.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -107,7 +112,7 @@ Draft §1.4's `sudo` row and the paragraph "The `sudo` and `doas` reader" (inclu
 </threat_model>
 
 <success_criteria>
-The reader and its 29 vectors are built; `sudo` is the last real check but for the CLI.
+The reader and its 29 vectors are built, with the `sudo` check wired into the registry. `unbuiltChecksPass` stays until 21A-15, whichever of 13a, 13b and this plan merges last.
 </success_criteria>
 
 <output>

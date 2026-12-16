@@ -66,9 +66,10 @@ Draft §3.9 in full, §1.11's last paragraph before "What the board sees", §7.1
     1. WT-bytes as the must_have says, comparing ledgers after removing, on both sides, `progressToken`, the keys rules 1 to 4 drop or strip (2a included), the keys rules 10 and 11 drop and the SDK's own per-request envelope keys; each value unique to its request so a key the SDK also sets is told apart by value.
     2. WT-seeded: 10,000 seeded calls through wrap and build into an echo upstream and handler, key orders, nesting, text outside the BMP, large integers and `_meta`, the same scope with and without the gate; count blocked calls (0).
     3. Keep both apart from `test/watch-verdicts.test.ts` and name them so.
+    - Run `npm run build` before the vitest step in each task's verify: WT-bytes runs a proxy stdio gate from `dist/`, and so does the faults test (plan check m17). List the example's agent script (`examples/e2e/run.ts` or the agent module it uses) in the task's files.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/watch-bytes.test.ts test/watch-seeded.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run build && npx vitest run test/watch-bytes.test.ts test/watch-seeded.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
   </verify>
   <acceptance_criteria>
     - Ledgers equal in scope for every ordinary request; the reserved-key request, the 40-key request and the `1e999` request differ exactly as §3.2 documents (and no more); the request with no `arguments` reaches the upstream with none.
@@ -89,12 +90,13 @@ Draft §3.9 in full, §1.11's last paragraph before "What the board sees", §7.1
     3. `examples-guard` still holds: the example imports nothing internal.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/e2e-ledger.test.ts test/e2e-faults.test.ts test/examples-guard.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run example:e2e</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run build && npx vitest run test/e2e-ledger.test.ts test/e2e-faults.test.ts test/examples-guard.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run example:e2e</automated>
   </verify>
   <acceptance_criteria>
     - `npm run example:e2e` exits 0, prints the watch line first, and its evidence chain verifies with the sink caught up to the journal; every fault exits 1 with its FAIL line, locally and in the CI job's commands (run each locally, as the job does).
     - SC1: the example runs in watch with a full evidence trail and zero calls blocked on risk; role-denied calls are still denied.
     - `ci.yml` differs only in the e2e job's expected strings and steps.
+    - The four-way `argHash` line is 21A-05's and stays in the auditor; this plan doesn't re-add it. The watch example has no hold, so the line is vacuous there: `test/e2e-ledger.test.ts` asserts it on a synthetic ledger (equal passes; one corrupted hash fails with its own FAIL text), and the real run is 21A-25's enforce flow (plan check m17, m24).
   </acceptance_criteria>
   <done>The example says what it runs in, and proves watch's trail and its byte-identity.</done>
 </task>

@@ -3,7 +3,7 @@ phase: 21-response-hook-and-watch-only-mode
 plan: 15
 type: execute
 wave: 2
-depends_on: ["21A-11", "21A-12a", "21A-14"]
+depends_on: ["21A-11", "21A-12a", "21A-14", "21A-13a", "21A-13b"]
 files_modified:
   - src/bin/mcpack.ts
   - src/enforce/cli.ts
@@ -12,6 +12,8 @@ files_modified:
   - test/support/enforce.ts
   - test/cli-enforce.test.ts
   - test/enforce-config.test.ts
+  - test/harness/ph2-timing.ts
+  - test/harness/journal-soak.ts
 autonomous: true
 board_checkpoint: "Stop if `--gate-user` can't judge another user's groups without root (the draft: run as root it reads sudoers and `id -Gn <user>`; capability sets then read `not run here`)."
 requirements:
@@ -26,7 +28,7 @@ must_haves:
     - "No unbuilt-check stub remains: `unbuiltChecksPass` is gone and a test fails if any registry entry is a stub"
 ---
 <objective>
-`mcpack enforce check` and the removal of the test shortcut (§1.8; §1.10's "No public option enforces as the same user"; A-10; FU-14, FU-15's operator side). Closes the check: after this plan MCPack's own tests enforce through a full healthy seam, not through stubs.
+`mcpack enforce check` and the removal of the test shortcut (§1.8; §1.10's "No public option enforces as the same user"; A-10; FU-14, FU-15's operator side). Closes the check: after this plan MCPack's own tests enforce through a full healthy seam, not through stubs. It depends on every check plan (11, 12a, 13a, 13b, 14) so that no stub is left to assert against (plan check M2); each of those plans already added its own healthy answers (plan check M3), so this task only deletes the shortcut, adds the degrade helper and the guard.
 </objective>
 
 <context>
@@ -60,6 +62,7 @@ Draft §1.8 in full, §1.1's statuses, §1.10.
   </read_first>
   <action>
     Add `enforce check` to the `mcpack` command with the flags of §1.8's usage line. It builds a snapshot-like input from the flags, runs the six checks it can run (`sudo` judged against `--wrapper`) and prints each result on its own line with its detail; `ancestor_user`, `launcher`, `upstream`, `developer_approver` and `declaration` print `not run here`. With `--gate-user` run as root: `root` judges that user's ID, `privileges` its groups (`/usr/bin/id -Gn <user>` and numeric IDs) with capability sets `not run here`, `owner` and `mode` against its ID, `sudo` the grants that let another user run as it. Running it as root no longer changes the user judged. Exit codes and `--json` as the must_have says.
+    - `--gate-user` plumbing: the checks of 21A-11, 21A-12a and 21A-14 already take a subject; this command only supplies it (plan check m2).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/cli-enforce.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -68,6 +71,7 @@ Draft §1.8 in full, §1.1's statuses, §1.10.
     - Exit 0 with a clean set still prints every `unreadable`, `declared` and `not run here` line; 1 for a failed check, an unreadable path included; 2 for a missing value or unknown flag; 4 for an I/O error other than a permission refusal.
     - `--gate-user` run as root (through the seam) judges the named user; without it, run as root, `root` fails.
     - `--policy-root` re-roots every policy read; `--json` matches the shape; `not run here` never appears in the gate's startup line.
+    - `--wrapper` owned by a non-root user, or a `--path` another user owns, exits 1 naming `owner` or `mode` (plan check m2).
   </acceptance_criteria>
   <done>An operator can dry-run the account and file checks before the first start.</done>
 </task>
@@ -82,12 +86,13 @@ Draft §1.8 in full, §1.1's statuses, §1.10.
     Delete `unbuiltChecksPass`. `enforcing()` now supplies a **healthy** seam: every read answers as a correctly installed gate would (non-root user, no groups or capabilities, an ancestor chain without the gate's user, paths owned and moded as required, a launcher block equal to the process, no grants, not WSL), with one function to degrade a single read. Migrate the tests that relied on the shortcut. Add the registry guard: a test iterates `CHECK_IDS` and fails if any entry is the stub function. Re-run T-J2 and T-J4 (iv), (v), (vi), (vii) now that both modes exist (the declared remote store refuses in both; a store with no checkpoint over a journal with records refuses until `enableCheckpointsAtSeq`).
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-config.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi && npm run example:e2e</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-config.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi && npm run example:e2e && npx tsx test/harness/ph2-timing.ts && npx tsx test/harness/latency-v2.ts --gated --quick && npx tsx test/harness/journal-soak.ts --quick && npx tsx test/harness/rc18-self-check.ts && npx tsx test/harness/rc19-self-check.ts</automated>
   </verify>
   <acceptance_criteria>
     - `grep -rn unbuiltChecksPass src test` finds nothing; the registry guard passes; the whole suite is green on the healthy seam.
     - Degrading each seam read one at a time (a test over every `CHECK_IDS` entry) gives that check's failure in enforce mode and refuses startup naming it, and a `fail` entry in watch's report.
     - T-J2 and T-J4 (iv) to (vii) pass in both modes.
+    - The guard test names each of the 11 `CHECK_IDS` explicitly (`root`, `privileges`, `ancestor_user`, `owner`, `mode`, `launcher`, `upstream`, `sudo`, `wsl`, `developer_approver`, `declaration`) and fails for any that is the stub function.
   </acceptance_criteria>
   <done>The only way to enforce is a passing check, in MCPack's tests as everywhere.</done>
 </task>

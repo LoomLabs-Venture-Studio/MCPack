@@ -12,6 +12,7 @@ files_modified:
   - src/enforce/check.ts
   - src/enforce/io.ts
   - test/enforce-upstream.test.ts
+  - test/support/enforce.ts
 autonomous: true
 board_checkpoint: "Stop if a form the draft says to refuse can't be told from one it says to accept without running the program, or if the refused-name list needs an entry the draft doesn't list (record it and ask: the list only grows)."
 requirements:
@@ -82,13 +83,14 @@ Draft §1.3's chain (bullets in order: required `upstreamCode`; absolute `comman
   </read_first>
   <action>
     Feed the trusted set (21A-12a's hooks) with every tree the bullets list, then let `owner` and `mode` judge them: the directory of every program `upstreamCode` names as a file and the directory of the entry point, walked in full; for the Node form every existing `node_modules` in the entry point's directory and each ancestor up to `/` and each ancestor's `package.json`; the selected Node's `<prefix>/lib/node` (two levels above the resolved `command`), whether or not it is the gate's; `$HOME/.node_modules` and `$HOME/.node_libraries` when the upstream gets a `HOME`. An argument after the entry point (every argument of the native form) that resolves to an existing path must lie in the trusted set, `upstreamCode` or the private set; one that is another user's fails.
+    - For every seam member this plan introduces, add the healthy answer to `test/support/enforce.ts`'s `enforcing()` in this plan so the whole suite stays green while the shortcut still exists (plan check M3); 21A-15 only deletes the shortcut and adds the degrade helper and the guard.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-upstream.test.ts test/enforce-paths.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
   </verify>
   <acceptance_criteria>
     - A library folder `/opt/node_modules` an agent can write, above an `upstreamCode` root, fails; a second Node (`/opt/node20/bin/node`, named in `upstreamCode`) with an agent-writable `/opt/node20/lib/node` fails and passes once that folder is root's; `upstreamCode: ['/opt/mcpack-upstream/server.js']` with an agent-owned sibling `helper.mjs` or `package.json` fails; an agent-owned `package.json` in an ancestor of the entry point, and of the gate's script, fails; an argument another user owns fails.
-    - After this plan every check but `sudo` is real; the `unbuiltChecksPass` seam member still exists for `sudo` only.
+    - The stubs of checks whose plans haven't landed remain; `unbuiltChecksPass` is deleted only by 21A-15 (plan check M2).
   </acceptance_criteria>
   <done>The upstream's code, libraries and arguments are root's or declared, never the agent's.</done>
 </task>

@@ -69,6 +69,7 @@ Draft §2.5 (table and bullets), §2.1 rows `rolling_cap`, 8, `record`, §5.3 "W
     - Each row of §2.5's table: the single-call trip and the pass, `cumulativeSkipped` exactly as stated (sorted, absent when none applied); an absent `wouldBe` is never a tested cumulative pass.
     - Over a script of many calls that would exceed a cap cumulatively, none is blocked and the store's usage records are unchanged (a test reads them before and after).
     - The engine's context in watch carries the zeros (a recording engine).
+    - `remaining` in an engine's context is computed from the limits alone; and a store spy asserts zero reads of the `usage/`, `rolling/`, plan-counter and `operations/` prefixes during a watch decision, beside the 'unchanged' assertion (plan check m15).
   </acceptance_criteria>
   <done>Watch evaluates what one call can show, and charges nothing.</done>
 </task>

@@ -67,12 +67,13 @@ Draft §4's two last long bullets (legacy pass; "Inside a content-key switch") a
     3. Add `hold.legacy` and `plan.legacy` to the evidence vocabulary.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/holds.test.ts test/declare-intent.test.ts test/evidence-vocabulary.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/holds.test.ts test/declare-intent.test.ts test/evidence-vocabulary.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi</automated>
   </verify>
   <acceptance_criteria>
     - A `v: 1` pending hold expires with `hold.legacy`, its event and record; a `v: 1` plan closes and a plan hold expires with `plan.legacy`; an executing `v: 1` hold is left alone; a `v: 2` hold untouched.
     - Two copies starting at once end each record once (multi-copy, `legacy.multi.ts`, using a Phase 20 build to write the `v: 1` state through `prior-build.ts`).
     - A `v: 1` plan used before the pass: `plan.legacy` with hint `expired`.
+    - An `approved` `v: 1` call hold: the pass leaves it, it runs as today when approved and executes under the legacy rules (the draft's 'any `v: 1` call hold read after the pass' bullet); the scan's duration over a journal with 10,000 `hold/` and `plan/` entries is measured and written in the summary (plan check M25).
   </acceptance_criteria>
   <done>No pre-21A hold or plan outlives the first 21A start without a record saying so.</done>
 </task>

@@ -22,6 +22,17 @@ files_modified:
   - test/identity-static.test.ts
   - test/serve.test.ts
   - test/fingerprint.test.ts
+  - test/multi-copy/generations.multi.ts
+  - test/support/copy-runner.ts
+  - test/support/journal-builder.ts
+  - test/support/journal-gate.ts
+  - test/support/counting-upstream.ts
+  - test/support/conformance-references.ts
+  - test/harness/ph2-timing.ts
+  - test/harness/journal-soak.ts
+  - test/multi-copy/compaction-kept.multi.ts
+  - test/multi-copy/duties-review.multi.ts
+  - test/multi-copy/sweep-review.multi.ts
 autonomous: true
 board_checkpoint: "Stop if any public option, environment variable or test-only public flag would let a same-user deployment enforce (Q2 (a)), or if a test can reach enforce mode only through one."
 requirements:
@@ -72,7 +83,7 @@ Draft §0.3, §1.2 (the type and "Bounds"), §1.10 (the seam's list; only the fo
     - Draft §0.3 (the six bullets and S2's line), §1.2's type, bounds and `command`/`env` rules (the allow-list itself is 21A-13a's)
   </read_first>
   <action>
-    1. Add `EnforceConfig` (the type text of §1.2, `@since v2.0 (Phase 21)`) and `config.enforce` to `MCPackConfig`, `MCPackServerConfig` and `MCPackProxyConfig`; export the type. `src/enforce/config.ts` validates it once, in both modes, on the deep snapshot (21A-09b makes it deep): unknown keys refused (`MCPack: config.enforce…`), every bound of §1.2's "Bounds", `launcher.wrapper` required, the `declaration` statements each exactly `true`, `windowsSideTrusted` only `true`, `paths` at most 64, `upstreamCode` 1-16 (required only in proxy mode, by the `upstream` check). Validation of the semantics (the allow-list, launch-sensitive names) is 21A-13a's.
+    1. Add `EnforceConfig` (the type text of §1.2, `@since v2.0 (Phase 21)`) and `config.enforce` to `MCPackConfig`, `MCPackServerConfig` and `MCPackProxyConfig`; export the type. `src/enforce/config.ts` validates it once, in both modes, on the deep snapshot (21A-09b makes it deep): unknown keys refused (`MCPack: config.enforce…`), every bound of §1.2's "Bounds", `launcher.wrapper` required, the `declaration` members only checked for shape (known names, booleans: a statement that isn't `true` is not a config error here, it is 21A-11's `declaration` check that fails, so the enforce report can name it; plan check M8), `windowsSideTrusted` only `true`, `paths` at most 64, `upstreamCode` 1-16 (required only in proxy mode, by the `upstream` check). Validation of the semantics (the allow-list, launch-sensitive names) is 21A-13a's.
     2. `mode` is `'enforce'` when `config.enforce` is given, else `'watch'`. Remove `config.mode` and `resolveGateMode`; a configuration that names `mode` is refused: `MCPack: config.mode is gone in 2.0: give config.enforce to enforce; without it, MCPack runs in watch mode. See docs/enforce-mode.md.` Plumb the derived mode into `CallContext.mode`, `PlanContext.mode` (the three hard-coded sites), the writer record's `mode` input, and the fingerprint's `mode` and `enforce` digest (21A-03 left fixed values). Behaviour doesn't change yet (see the interim state above).
     3. The static principal over HTTP is refused in every mode (`static.ts:105-117`): `identity.allowStaticOverHttp: true` no longer opens it. The developer approver's HTTP refusal already ignores the mode.
     4. §2.9's admission rules (a journal, keys, a sealed manifest, a complete rulebook for a gated deployment; the memory store for MCPack's tests only) already apply unconditionally; add tests that pin them in both modes so watch can't weaken them.
@@ -100,16 +111,37 @@ Draft §0.3, §1.2 (the type and "Bounds"), §1.10 (the seam's list; only the fo
     2. `src/enforce/io.ts`: `EnforceIo` [INTERNAL] as an optional member of the same internal input as `journalIo` and `evidenceIo`, starting with `unbuiltChecksPass?: boolean`. Each check plan adds its own members and deletes its stub. **No public option, no environment variable, no flag reaches the seam.**
     3. `test/support/enforce.ts`: `enforcing(config)` returns the configuration with a valid `config.enforce` (a declaration with the five statements `true`, a launcher block with absolute fixtures) and the matching internal input with `unbuiltChecksPass: true`. Migrate every test that used `mode: 'enforce'` or relied on the default: they call the helper, or (for a deployment that wanted watch-like absence of enforcement) leave `config.enforce` out and assert what a test of an ungated or watch-labelled deployment asserts today.
     4. Add the guard test: grep `src/` for the seam's name outside `src/enforce/` and `src/serve.ts`'s internal-input type finds nothing public, and `index.ts` exports no seam member.
+    - Files outside `*.test.ts` also set `mode: 'enforce'` and break when `config.mode` is refused: `test/support/{journal-gate,journal-builder,copy-runner,counting-upstream,conformance-references}.ts`, `test/multi-copy/{compaction-kept,duties-review,sweep-review}.multi.ts`, `test/harness/{ph2-timing,journal-soak}.ts`, `src/conformance/seeded.ts`'s comment-level uses if any, and `examples/e2e`. Migrate all of them; a harness or multi-process child reaches the seam the way it reaches `journalIo` and `evidenceIo` today, never through a flag or variable. The Phase 20 child that 21A-02's prior-build helper starts keeps the old-shape configuration (plan check M4).
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/serve.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi && npm run example:e2e</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/serve.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi && npm run example:e2e && npx tsx test/harness/ph2-timing.ts && npx tsx test/harness/latency-v2.ts --gated --quick && npx tsx test/harness/journal-soak.ts --quick && npx tsx test/harness/rc18-self-check.ts && npx tsx test/harness/rc19-self-check.ts</automated>
   </verify>
   <acceptance_criteria>
     - The full suite, the multi-process suites and the example pass with no behaviour change: the migration is mechanical (the diff of each migrated test is the helper call). The example runs in watch by this plan's end only in label (21A-24b changes it).
     - A deployment with `config.enforce` and no seam fails startup (stubs fail closed) with the interim text; with the seam it starts. A deployment without `config.enforce` starts and reports `copy.mode` `'watch'` (21A-10 adds the metric; here `assemble`'s output carries the mode).
     - The guard test passes: nothing public reaches `EnforceIo`.
+    - `grep -rn -E "mode: ?['\"]enforce['\"]" test examples src` finds no use as a configuration value (only comments, if any); `ph2-timing`, the quick gated latency cell, the quick journal soak and the rc18 and rc19 self-checks pass, so every CI job that runs enforce-mode code is green at this merge (plan check M4).
+    - N11 (a): a deployment with neither rulebook, manifest nor risk engine runs the check only when `config.enforce` is given, and logs no mode line without it; with `config.enforce` and the seam it starts (plan check M14).
   </acceptance_criteria>
   <done>MCPack's own tests enforce through the seam, and nothing else can.</done>
+</task>
+
+<task type="auto">
+  <name>Task 3: The mode across copies and generations (MODE)</name>
+  <files>test/multi-copy/generations.multi.ts, test/support/copy-runner.ts</files>
+  <read_first>
+    - Draft §1.7 "Two copies of one generation in different modes" and "A new generation of the other mode", §1.11 MODE (plan check M1: no other plan owned these two)
+  </read_first>
+  <action>
+    Add the multi-process MODE tests the outline assigned to this plan and 21A-17a. Until 21A-17a the pipeline enforces whatever the label says, so these assert the label, the same-generation refusal, supersession and the drain, not what a watch copy forwards: (a) two copies of one generation, one with `config.enforce` through the seam and one without: the second is refused by `sameGenerationRefusal`; (b) a watch generation superseded by an enforce generation, and the reverse: the older copy learns of the newer writer record at its next catch-up, drains and exits 75 once its dispatched calls settle, and the counting upstream sees no call of the older copy authorised after the newer writer record; the newer copy's `metrics().copy.mode` and writer record say its mode. 21A-17a repeats the across-a-compaction scenario of 21A-04 with a real watch copy.
+  </action>
+  <verify>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run build && npm run test:multi && npm run typecheck && npm run typecheck:test</automated>
+  </verify>
+  <acceptance_criteria>
+    - (a) and (b), both directions, pass with each multi-process test at 30 s or more and every interval timed with `performance.now()`.
+  </acceptance_criteria>
+  <done>A change of mode is a change of generation, and both copies behave as §1.7 says.</done>
 </task>
 
 </tasks>

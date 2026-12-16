@@ -17,13 +17,14 @@ files_modified:
   - test/watch-bytes-ordered.test.ts
   - test/passthrough.test.ts
   - test/evidence-records.test.ts
+  - docs/contracts.md
 autonomous: true
 board_checkpoint: "Stop if a call that enforce would refuse on risk can't be forwarded unchanged, or if any row marked Refused in section 2.1 would need to be forwarded. The board's rule: watch blocks only identity, roles, the always-on argument checks, a closing or superseded copy, D9 and the clock alarm for plans."
 requirements:
   - REQ-v2-watch-mode
 must_haves:
   truths:
-    - "A watch copy runs ADR-003 stages as §2.1's table says: the rows marked Refused are refused (closing or superseded copy, raw scan and identity, role visibility, the `hold_id` check-back, `forbiddenFor`, the always-on argument checks, D9); everything enforce would refuse on risk is recorded and forwarded"
+    - "A watch copy runs ADR-003 stages as §2.1's table says: the rows marked Refused are refused (closing or superseded copy, raw scan and identity, role visibility, the `hold_id` check-back, `forbiddenFor`, the always-on argument checks, D9); everything enforce would refuse on risk is recorded and forwarded, except what 21A-17b (rolling caps, the approval-window threshold, plan limits, stage 8's stateless checks, the `'record'` prediction) and 21A-19 (stored would-be plan dispositions) add; until then watch forwards those unchanged without predicting them"
     - "`WouldBeStage`, `wouldBe` and `cumulativeSkipped` exist on `CallerEvidenceRecord` as the draft's text (open unions; `wouldBe` on a watch call's `authorized` record; `rulesFired` holds what enforce would record; the strictest outcome wins, deny over hold)"
     - "Evaluation order is enforce's: the first stage that would refuse decides `wouldBe` and no later stage is evaluated; a strict-parse failure is forwarded as sent and recorded `wouldBe: { outcome: 'deny', stage: 'arguments' }` with its rule, stages 6 and 7 skipped; the engine is told `mode: 'watch'`"
     - "Every forwarded call carries its arguments as sent (the copy the always-on checks made, reserved arguments removed, keys in the parsed object's order); a request that omits `arguments` is forwarded without them by wrap and proxy mode; a build-mode handler still receives `{}`"
@@ -69,6 +70,7 @@ Draft §2.1 in full, §2.2, §2.4, the WT-verdicts and WT-ordered descriptions i
     2. In `stages.ts`, branch on `ctx.mode`: in watch, stages 5 (strict), 6 (clock; the plan checks that need only the call and the plan record's validity) and 7 evaluate and record instead of refusing; rows marked Refused refuse as in enforce. The first would-refuse decides `wouldBe` and later stages aren't evaluated; at stage 7 a `deny` stops the loop and a `hold` doesn't (`wouldBe` hold, `'rules'` or `'engine'`; deny over hold across engines). `rulesFired` holds what enforce would record (the refusing stage's rule, or every engine's hits). Stages 8 and 9 aren't run here (21A-17b predicts 8's stateless checks).
     3. The always-on argument checks still precede the strict parse and refuse in both modes (`args.not_object`, `args.forbidden_key`, `args.too_deep`, `args.not_finite`, `args.wrong_type`, and `args.unknown_key` where `additionalProperties: false`). A strict-parse failure (`args.<reason>`, `target.<reason>`, `measure.missing`, `measure.invalid`) is recorded with `wouldBe` deny `'arguments'`; its `argHash` is over the canonical form of the copy forwarded. The engine's context carries `mode: 'watch'`.
     4. The clock alarm: a call enforce would refuse `clock.unavailable` is forwarded with `wouldBe` deny `'clock'`; `refusedClock` doesn't count it (21A-20 pins the metric).
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/watch-verdicts.test.ts test/pipeline.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
@@ -76,6 +78,10 @@ Draft §2.1 in full, §2.2, §2.4, the WT-verdicts and WT-ordered descriptions i
   <acceptance_criteria>
     - WT-verdicts, part 1: a scripted call per stage enforce would refuse on risk (`'arguments'` for a strict-parse, target and measure failure; `'clock'`; `'rules'`; `'engine'`; the strictest-wins pair) forwarded with its `wouldBe` and rules; an engine that branches on `mode` makes the prediction its own; every row marked Refused refused (a call per row, counting upstream: zero deliveries); a plan-less call to a plan-required tool forwarded with `wouldBe` deny `'plan'`.
     - Zero calls blocked on risk over the script. (The 10,000 seeded calls run in 21A-24b.)
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
+    - Each `plan.*` refusal reachable at stage 6 for a call (expired, tool or target not covered, policy changed, unknown, pending) is forwarded with `wouldBe` deny `'plan'`; each of the always-on rule IDs (`args.not_object`, `args.forbidden_key`, `args.too_deep`, `args.not_finite`, `args.wrong_type`, `args.unknown_key`) is refused in watch before the strict parse (plan check M14).
+    - A `hold_id` check-back for a hold an enforce generation made is answered read-only in watch and runs nothing (§2.1 row 3); `wouldBe` and `cumulativeSkipped` never appear in an enforce record or when enforce would allow; a call refused or would-refused before stage 6 has no `cumulativeSkipped`; there is no second record and no `watch.*` rule ID; a strict-parse failure's `argHash` is the argument hash of the canonical form of the forwarded copy (plan check M14).
+    - D9 in watch (§2.1's last row; plan check M11): with the counting upstream, each of `evidence.buffer_full`, `journal.disk_low`, `journal.failed`, `journal.durable_timeout` and `journal.superseded` at a call's commit gives the same refusal and rule as enforce, counted in `refusedD9`, with zero deliveries; a closing copy gives `gate.closing`; a superseded watch copy refuses `hold_id` check-backs and `search_tools` (`gate.ts:911-917`, `:1287`).
   </acceptance_criteria>
   <done>A watch copy says what enforce would have done, and does nothing about it.</done>
 </task>
@@ -98,6 +104,9 @@ Draft §2.1 in full, §2.2, §2.4, the WT-verdicts and WT-ordered descriptions i
     - WT-ordered: arguments whose canonical order differs from the order sent (nesting, integer-like keys, a target `onVariant: 'forward'` would canonicalise) are equal at the upstream in watch and canonical in enforce, so the test tells the paths apart.
     - Arguments omitted stay omitted (wrap and proxy); `{}` to a build handler; the upstream sees no `mcpack/…` key from a watch call (the `_meta` rules arrive in 21A-21b; here, none sent).
     - The call-path quick latency cell passes; `npm run example:e2e` passes.
+    - N11 (a), with neither rulebook nor risk engine: identity, roles, `forbiddenFor` and the always-on checks block identically in both modes; the modes differ only in what is forwarded (watch: arguments as sent; enforce: canonical); no journal, so D9 and the fence don't apply to it in either mode (plan check M14).
+    - Row 9's properties, each its own test: no operation record is written, no idempotency key reaches a build-mode `ctx`, and the wrap and proxy client's call timeout stays `2_147_483_647` ms (no handler timeout) (plan check M14).
+    - The across-a-compaction MODE scenario of 21A-04 repeated with a real watch copy: a watch copy paused, an enforce copy of a higher generation started and the journal compacted, the watch copy resumed: its queued and new ordinary batches are refused `journal.superseded`, it drains, and the counting upstream sees none of its calls (plan check M1; 21A-09a owns the two-copies and both-directions tests).
   </acceptance_criteria>
   <done>A forwarded call carries what the client sent, through the unreserved path.</done>
 </task>

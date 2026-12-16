@@ -73,13 +73,16 @@ Draft §4 (every bullet but "Holds and plans written before 21A are ended" and "
     1. Stage 7 keeps every holder (its role and full list, 21A-06's), not the first only. Hold admission compares roles, refuses as the must_haves say, writes the union on `held`, stores `holdRulesDigest` in the active hash method and `v: 2` (a `v: 1` record still reads). Compaction tags the digest as it tags `statementDigest` so a later change of hash method reads it by the method it names. The count and `cut` marks use the full lists (21A-07b's `hold.too_many_rules`).
     2. Alternates: store `alsoApprovedBy` only when the hold's role is the rule's own `hold.approverRole`; rule AR's roles (`queue.ts:257-264`) include `alsoApprovedBy` only then, also for a `v: 1` hold (which can't say how many engines held it).
     3. `hold.approvers_incompatible` goes into `docs/evidence-rules.md` and the vocabulary test.
+    - `plan.approvers_incompatible` and `rules.other_hold` are new rule IDs: both go into `docs/evidence-rules.md` and `test/evidence-vocabulary.test.ts` in this plan (add `docs/evidence-rules.md` and `test/evidence-vocabulary.test.ts` to this task's files) (plan check M26). Size (plan check m1): 9 source files; Task 1 (holders, roles, digest) and Task 2 (run re-check, plans, startup proof) each end green and may land as two merges.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/holds.test.ts test/approval.test.ts test/compaction.test.ts test/evidence-vocabulary.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/holds.test.ts test/approval.test.ts test/compaction.test.ts test/evidence-vocabulary.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
   </verify>
   <acceptance_criteria>
     - AP: same role (held, `rulesFired` the union, one approval runs it); different roles (refused, the record's rules and `argHash`); no role anywhere (`hold.no_approver`, any holder); an engine-chosen role refusing the rule's alternate, the rule's own role accepting it; a `v: 1` hold's alternates refused for an engine's role; a single engine's path as today; the digest of an engine that didn't hold is `null`, a hold with no hits `[]`.
     - A compaction after a change of hash method reads `holdRulesDigest` by its method (compaction test).
+    - AP, the v1 cases: an executing or uncertain `v: 1` hold is not shown to an alternate approver; a `v: 1` run that the re-check finds held by another rule ends `rules.other_hold`; an `approved` `v: 1` hold is left to run as today (plan check M26).
+    - Vectors H2 and H5 with the holders split between two engines are asserted here, through the real admission (plan check M26).
   </acceptance_criteria>
   <done>A hold keeps who held it and why, compared per holder.</done>
 </task>
@@ -104,6 +107,7 @@ Draft §4 (every bullet but "Holds and plans written before 21A are ended" and "
     - A plan held by caps for R and by the engine for X (refused), or R (held once); no caps hold and an engine hold: today's rule.
     - HS: a tool with 4 worst-escaped alternates starts (16,384 written); 5 refuses startup with the text; vector HS rebuilt through `worstHold` and the real sealing.
     - The example passes (`npm run example:e2e`).
+    - Vectors H2 and H5 with the rules split any way between two holders (§5.3 RC) are rebuilt through the real admission; 07b owns the single-holder case of 'a configured engine returning 17 hits is refused though its capped output had 16', this plan the cross-holder case (plan check n2).
   </acceptance_criteria>
   <done>No change in who holds a call goes unseen between admission and the run.</done>
 </task>

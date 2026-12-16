@@ -11,8 +11,11 @@ files_modified:
   - .planning/REQUIREMENTS.md
   - CLAUDE.md
   - package.json
+  - scripts/release-guard.mjs
+  - test/release-guard.test.ts
+  - docs/enforce-mode.md
 autonomous: false
-board_checkpoint: "BOARD STOPS: (1) independent reviews' findings, (2) the judged-latency decision, (3) the merge of the phase PR into main, (4) `sameUserCheckReady` -> true, only on the board's explicit OK after Q14's evidence, in its own commit."
+board_checkpoint: "BOARD STOPS: (1) a judged latency run that misses a limit (the runs themselves are unconditional); (2) a review finding that would change a signed contract or decision; (3) the merge of the phase PR into main; (4) `sameUserCheckReady` -> true, only on the board's explicit OK after Q14's evidence, in its own commit. Review findings that need no contract change are fixed or logged by the CTO (D-21-21, at most three rounds) and are not a stop."
 requirements:
   - REQ-v2-watch-mode
   - R-34
@@ -20,10 +23,10 @@ requirements:
   - FU-15
 must_haves:
   truths:
-    - "The full gate passes on the phase branch's head: build, typecheck, typecheck:test, `test:coverage` (99% statements), `check:invisible`, `test:multi`, the `ph2-timing` command, the latency quick cells (gated and durable), `rc18` and `rc19` self-checks, `rc21a` self-check, `npm run example:e2e` and every fault, `cmp README.md docs/docs.md`, and the private-terms grep over the whole diff against main; every CI job is green on the PR (including `separate-user`)"
-    - "D-21-23's check is repeated against the current MRTR and MCP-tasks drafts and SDK release, with the result in the gate file"
-    - "Independent reviews (D-21-21) of the contracts implementation: a Gemini review in an isolated clone, plus a fresh-Claude pass on the separate-user check and the `_meta` rules; findings fixed or listed with a decision"
-    - "Judged latency (N9): required if a quick cell is within 20% of its limit, otherwise the board may defer it to 21B's close; the decision and the figures are in the gate file"
+    - "The full gate passes on the phase branch's head: build, typecheck, typecheck:test, `test:coverage` (99% statements), `check:invisible`, `test:multi`, the `ph2-timing` command, the latency quick cells (gated and durable), `rc18` and `rc19` self-checks, `rc21a` self-check, `npm run example:e2e` and every fault, `cmp README.md docs/docs.md`, and the private-terms grep over the whole diff against main; every CI job is green on the PR (including `separate-user`), each job's own command run locally (`journal-multi`, `journal-macos` on the board's Mac if available, `latency`, `e2e-example` with all 11 faults, `npm audit`, zero runtime dependencies)"
+    - "The MRTR and MCP-tasks drafts and the SDK release are checked once more at close-out, with the result in the gate file (D-21-23's start-of-phase check is done; 21A-21b's SDK facts are checked in that plan)"
+    - "Independent reviews (D-21-21) of the contracts implementation: a Gemini review in an isolated clone, plus a fresh-Claude pass on the separate-user check and the `_meta` rules; findings fixed or logged by the CTO with a decision; the review scope is the whole diff against main, in this order: Gemini in an isolated clone, then a fresh Claude pass"
+    - "Judged latency (N9) is not conditional: the close-out runs the judged gated run (`npx tsx test/harness/latency-v2.ts --gated --reps 15 --limits board`, Node 22.23.3, idle machine) and the judged durable run (`--durable --reps 15 --limits board`); a miss stops for the board; the durable cell that failed in Phase 20 (with a plan, N=32: upper bound 39.2 ms against a 32.12 ms limit) is reported against Phase 20's and Phase 19's figures and a repeat failure is a stop; all figures are in the gate file"
     - "`sameUserCheckReady` is flipped to `true` only on the board's explicit OK, in a commit that changes nothing else; until then the release guard blocks publishing and the gate file says so"
 ---
 <objective>
@@ -59,7 +62,7 @@ Phase 20's `20-PHASE-GATE.md` (the shape), `.planning/STATE.md` and `ROADMAP.md`
     - `20-PHASE-GATE.md`; the CI file's job list (mirror every job's command locally, not only the tests)
   </read_first>
   <action>
-    Run the gate as the must_haves list it, paste each command's last lines into the gate file. Re-check MRTR and MCP tasks. Prepare the review packages (the diff against main, `21A-CONTRACTS-DRAFT.md`, the question list); the CTO sends them (the board's Gemini route needs an isolated clone; Codex is blocked). Record each finding with a decision. Quick latency cells: compute each cell's margin to its limit; if any is within 20%, say so and ask for a judged run (Node 22.23.3, idle machine, `--limits board`).
+    Run the gate as the must_haves list it, paste each command's last lines into the gate file. Re-check MRTR and MCP tasks. Prepare the review packages (the diff against main, `21A-CONTRACTS-DRAFT.md`, the question list); the CTO sends them (the board's Gemini route needs an isolated clone; Codex is blocked). Record each finding with a decision. Quick latency cells: record each cell's margin to its limit (collected from the plans' summaries), then run the judged gated and durable runs unconditionally; a miss stops for the board. Apply the findings of 21A-28 (WSL and macOS) to `docs/enforce-mode.md` (plan check M22).
   </action>
   <verify>
     <automated>npm run build && npm run typecheck && npm run typecheck:test && npm run test:coverage && npm run check:invisible && npm run test:multi && cmp README.md docs/docs.md</automated>
@@ -72,8 +75,8 @@ Phase 20's `20-PHASE-GATE.md` (the shape), `.planning/STATE.md` and `ROADMAP.md`
 </task>
 
 <task type="checkpoint:decision" gate="blocking">
-  <decision>Judged latency now or at 21B's close; findings accepted or fixed; `sameUserCheckReady`.</decision>
-  <context>The gate file lists the margins, the review findings and Q14's three items: the CI job green, the board's WSL and macOS runs, and the review.</context>
+  <decision>Judged-latency misses, if any; review findings that would change a signed contract, if any; `sameUserCheckReady`.</decision>
+  <context>The gate file lists the judged figures, the review findings and Q14's three items: the CI job green, the board's WSL and macOS runs, and the review.</context>
   <options>
     <option id="flip"><name>Flip `sameUserCheckReady`</name><pros>Releases stop being blocked by this switch</pros><cons>Irreversible in effect once 21B ships and 2.0 is published</cons></option>
     <option id="hold"><name>Leave it false</name><pros>The guard stays on until 21B</pros><cons>Nothing else</cons></option>
@@ -88,7 +91,7 @@ Phase 20's `20-PHASE-GATE.md` (the shape), `.planning/STATE.md` and `ROADMAP.md`
     - Phase 20's close-out commits for what a phase's records change
   </read_first>
   <action>
-    Update STATE.md (21A done, 21B next, the carry list: what 21A deferred), ROADMAP.md (21A's row and criteria status), REQUIREMENTS.md (the IDs 21A closes), and CLAUDE.md ("What This Is", Architecture additions for `src/enforce/` and `src/meta/`, Key Patterns for watch, `_meta`, the generation fence, the check; Known Issues; test counts from the final run). Flip `mcpack.sameUserCheckReady` to `true` in `package.json` in its own commit and only on the board's explicit OK; update `test/release-guard.test.ts:188-196`'s expectation in that same commit. Open the draft PR to `main` and stop.
+    Update STATE.md (21A done, 21B next, the carry list: what 21A deferred), ROADMAP.md (21A's row and criteria status), REQUIREMENTS.md (the IDs 21A closes), and CLAUDE.md ("What This Is", Architecture additions for `src/enforce/` and `src/meta/`, Key Patterns for watch, `_meta`, the generation fence, the check; Known Issues; test counts from the final run). Flip `mcpack.sameUserCheckReady` to `true` in `package.json` in its own commit and only on the board's explicit OK; the same commit updates `test/release-guard.test.ts:188-196` and the guard's refusal texts in `scripts/release-guard.mjs:48-56`, and nothing else (add both files to the plan's files; plan check M22). The carry list in STATE.md is itemised: the `argHash` decision's outcome, 21B's items, Phase 22's items, what 21A deferred. Open the draft PR to `main` and stop.
   </action>
   <verify>
     <automated>npm run build && npm test -- test/release-guard.test.ts</automated>

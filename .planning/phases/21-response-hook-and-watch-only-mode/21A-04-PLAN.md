@@ -15,6 +15,7 @@ files_modified:
   - test/d9.test.ts
   - test/multi-copy/generations.multi.ts
   - test/multi-copy/fence.multi.ts
+  - test/catch-up.test.ts
 autonomous: true
 board_checkpoint: "Stop if the fence needs a change to what any journal record says (the draft changes none), or if a batch class not listed in section 1.7 part 3 turns out to need fencing."
 requirements:
@@ -70,6 +71,7 @@ Draft §1.7 "The generation fence", parts 1 to 3, in full, and §1.11 MODE (fenc
   <acceptance_criteria>
     - Test (fails before): a copy paused while a higher-generation copy starts and the journal compacts (its `writer` records replaced by `mcpack/writers`), resumed: it learns of the newer generation at its next catch-up, `onSuperseded` fires once, and it drains.
     - The ordinary case (a `writer` record) still supersedes as before; two copies of one generation are untouched (the fingerprint check, not the fence).
+    - Supersession is detected through the unlocked read catch-up and, separately, through the writer's catch-up under the lock (`beforeWrite`), each for a `writer` record and for `mcpack/writers`; the draining check's answer becomes `superseded` and `test/catch-up.test.ts` (which asserts today's `EVIDENCE_UNAVAILABLE` at about line 1189) is updated in this plan (plan check m11).
   </acceptance_criteria>
   <done>A paused copy can't keep authorising past a compaction.</done>
 </task>
@@ -85,6 +87,7 @@ Draft §1.7 "The generation fence", parts 1 to 3, in full, and §1.11 MODE (fenc
     1. Add `isFencedBatch(batch)` [INTERNAL] beside `isOrdinaryBatch`: true when the batch is ordinary; or it writes state (any `put` outside `evidence/` and `outbox/`) together with an `approval` or a `dead_letter` record, whatever the outcome; or it writes state together with a `plan` record whose outcome is `deny` (the creation-rate token's admission record beside the refusal, `src/plans/plan-store.ts:708-720`). A refusal that only writes evidence (`{ put: {} }` with the record) is not fenced; neither is the sweep's expiry.
     2. The draining check in `serve.ts` (:1658) and the writer's fence use `isFencedBatch`. The classification is judged when the batch is queued. Once the catch-up under the lock has superseded the copy, every queued fenced batch fails with the conflict `superseded` (as an expired one fails with `notAfter`, `writer.ts:589-592`). The draining check answers `superseded`, not `EVIDENCE_UNAVAILABLE`.
     3. Leave D9's own use of `isOrdinaryBatch` alone.
+    - Until 21A-08b maps the fence for the approver column, a draining copy's fenced decision may surface as the store's old exception on the phase branch; that interim state is accepted, and 08b finishes it (plan check m11). The caller-visible half of the token-taking plan refusal (the fixed `planDenied` text with its decision ID, still counted in `plans.refusals`) is asserted in 21A-08b.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/d9.test.ts test/journal-io.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi</automated>
@@ -94,6 +97,7 @@ Draft §1.7 "The generation fence", parts 1 to 3, in full, and §1.11 MODE (fenc
     - An approver's denial of a call hold and of a plan hold, queued before supersession, fails `superseded`: the hold stays pending and its sealed request is kept; the same through `mcpack/writers`; a refused decision's evidence-only record is still written.
     - A queued plan refusal that takes a token (burst 20, 60 a minute, the bucket emptied 20 seconds earlier, so the old copy queues its refusal with 19 tokens; a newer generation's writer record, refill 0, lands first): refused `superseded`; the person's admission record and bucket unchanged (0 tokens, the same version); a refusal that takes no token is still written.
     - `completed`, `uncertain`, gate records and the sweep's `expired` records are still written by a superseded copy.
+    - A state-writing batch carrying a `dead_letter` record is fenced, a refused action's evidence-only `dead_letter` record is not, an `approval` with outcome `allow` that writes state is fenced, and the sweep's `expired` batch is not (plan check m11).
   </acceptance_criteria>
   <done>No ordinary batch, approver decision or token-taking refusal lands after a newer generation's writer record.</done>
 </task>

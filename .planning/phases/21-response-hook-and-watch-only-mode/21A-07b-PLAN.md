@@ -14,6 +14,7 @@ files_modified:
   - test/holds.test.ts
   - test/evidence-records.test.ts
   - test/run-on-approval.test.ts
+  - docs/contracts.md
 autonomous: true
 board_checkpoint: "Stop if a vector in section 5.3 (H1-H5, R1-R3, P) can't be reproduced through the real admission and sealing, or if H4's line moves: report the measured figure to the CTO. The board has signed 6,743 and 6,726 bytes of arguments."
 requirements:
@@ -23,7 +24,7 @@ must_haves:
     - "A call hold's holders' union is at most 16 rule IDs, counted on every engine's full list before any cap; more is refused `hold.too_many_rules` (a `denied` record, that rule first, the content hash as `argHash`) before anything is sealed or stored (A-29)"
     - "A hold's principal is at most 2,048 bytes of JSON (`PERSISTED_LIMITS.heldPrincipalBytes`), else `hold.request_too_large` with its fact, before sealing"
     - "Hold admission proceeds in the draft's six steps: union, held-request bound and principal, sealed request, the `held` record fitted by steps 1-5, the run's `authorized` record at its largest, the stored hold (a guard; the startup proof is 21A-16a's); `worstAuthorized`'s budget is gone"
-    - "H4's line holds at both boundaries: 6,743 bytes of arguments with 16 names received, 6,726 with 17 and 6,725 with 100, each admitted with every later record written; one byte more each refused `record_too_large`"
+    - "Without `meta` (it doesn't exist yet), a `held` record of exactly 16,383 and 16,384 bytes is admitted with every later record written, and one of 16,385 is refused `record_too_large`, built with a padded fixture (tool `x`, 1,024-byte facts, worst-escaped names, `raw` arguments); H4's three boundaries (6,743 bytes of arguments with 16 `_meta` names received, 6,726 with 17 and 6,725 with 100, each admitted, one byte more refused) need `meta` names and are 21A-23's (plan check M16)"
 ---
 <objective>
 Hold admission by exact fitting and the hold limits (§5.3 "Hold limits" 1 to 3 and "At hold admission"; A-29; B-21A-21's hold half, B-21A-28's limits).
@@ -64,6 +65,7 @@ Draft §5.3 "Hold limits" 1-3 and "At hold admission" 1-6, the vectors R1-R3, A,
     1. At stage 8, before anything is sealed or stored, count the distinct rule IDs over every holder's full list (21A-06's `holdIds`); more than 16 is refused `hold.too_many_rules`: a `denied` record, that rule first, the content hash as `argHash`. Add the rule ID to `docs/evidence-rules.md` and the vocabulary test.
     2. Add `PERSISTED_LIMITS.heldPrincipalBytes` (2,048). A hold's principal over it is refused `hold.request_too_large` with its fact (the rule already exists for the held-request bound), before sealing.
     3. Both checks are made twice by design: here at admission and (21A-16a) at the run's re-check, on fresh output.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/holds.test.ts test/evidence-vocabulary.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -72,6 +74,7 @@ Draft §5.3 "Hold limits" 1-3 and "At hold admission" 1-6, the vectors R1-R3, A,
     - 17 rules refused, 16 held; 17 counted before an engine's cap refused though the capped output had 16; a rulebook entry with 16 matching conditions plus a crossed threshold refused (the cap used to hide the seventeenth).
     - A principal of 2,049 bytes of JSON refused `hold.request_too_large` even with small arguments; 2,048 admitted.
     - The vocabulary test passes with the new ID.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
   </acceptance_criteria>
   <done>A hold can't carry more than 16 rules or a principal past 2,048 bytes.</done>
 </task>
@@ -90,9 +93,10 @@ Draft §5.3 "Hold limits" 1-3 and "At hold admission" 1-6, the vectors R1-R3, A,
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/holds.test.ts test/evidence-records.test.ts test/run-on-approval.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
   </verify>
   <acceptance_criteria>
-    - Vectors H1 (6,246), H2 (fits after step 4, `cut: ['meta', 'scores']` once `meta` exists: here `cut: ['scores']`, 4 scores kept), H3 (14,299), H5 and R1-R3, P, A, L, S rebuilt through the real admission and sealing; H4's two boundaries as the must_have says, through the real `admitHold`, all later records written. Where `meta` isn't built yet, the H4 figures are asserted for the arguments' share and re-asserted in 21A-23.
+    - Vectors H1 (6,246), H2 (fits after step 4, `cut: ['meta', 'scores']` once `meta` exists: here `cut: ['scores']`, 4 scores kept), H3 (14,299), H5 and R1-R3, P, A, L, S rebuilt through the real admission and sealing; H4's two boundaries as the must_have says, through the real `admitHold`, all later records written. H4 and the vectors that include `meta` (H1's 6,246 included) are built without it here: the figures are recorded in the summary and not compared with the draft's, which include `meta`; 21A-23 re-asserts all of them with `meta` (plan check M15, M16).
     - A call `worstAuthorized` used to refuse is held where the draft says; one that `worstHold` admitted with escape-heavy roles is refused (B-21A-21): both pinned.
-    - The call-path quick latency cell passes; no hold admission test relies on `worstAuthorized`.
+    - `npx tsx test/harness/latency-v2.ts --gated --quick` exits 0 and the summary records the with-plan and without-plan p50 and p99 against D-18-47's limits (the margins 21A-29 collects for N9; plan check m26). No hold admission test relies on `worstAuthorized`.
+    - Because this plan changes what is written on the durable path, `npx tsx test/harness/latency-v2.ts --durable --quick` is also run and its figures recorded in the summary (plan check m26).
   </acceptance_criteria>
   <done>Hold admission proves every later record of the hold by its own fields.</done>
 </task>

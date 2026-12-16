@@ -3,7 +3,7 @@ phase: 21-response-hook-and-watch-only-mode
 plan: 20
 type: execute
 wave: 3
-depends_on: ["21A-17a", "21A-10"]
+depends_on: ["21A-17a", "21A-10", "21A-17b", "21A-19"]
 files_modified:
   - src/serve.ts
   - src/approver/listener.ts
@@ -68,6 +68,7 @@ Draft §2.6, §2.8, §2.9's last bullet.
   </read_first>
   <action>
     Implement the two rows. `decide` and `act` check the mode first, before reading or writing. `REFUSAL_STATUS` gains `watch_mode: 409` and the body is the API's ordinary refusal body. An exhaustive `switch` over `ApprovalRefusal` and `DeadLetterRefusal` in `src/` and in the example is updated (the type change is a breaking change for external exhaustive switches: B-21A-13).
+    - This plan reads watch plans, watch quotas and would-be holds, so it depends on 21A-17b and 21A-19 (plan check M10); size (plan check m1): each task ends green alone and may land as its own merge.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/watch-duties.test.ts test/approver-api.test.ts test/approval.test.ts test/dead-letter.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -76,6 +77,7 @@ Draft §2.6, §2.8, §2.9's last bullet.
     - `createApproverListener()` in watch resolves and never binds (no socket file appears); `whenActive()` rejects at once with the exact message; the operator line is logged once.
     - Over HTTP, `decide` and `act` answer 409 `{"ok":false,"reason":"watch_mode"}`; `list`, `get`, `deadLetters` and `deadLetter` answer as in enforce; `handle.approvals.decide` resolves `{ ok: false, reason: 'watch_mode' }` and reads nothing (a spy on the store).
     - A pending hold left by an earlier enforce generation is listed, can't be decided in watch, and expires at its deadline with its event delivered (the sweep and events duties run).
+    - In watch the drain delivers a forwarded call's records to the sink and the journal compacts at its threshold (§2.6 'as in enforce'); the operator line `MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.` is logged once (plan check m14).
   </acceptance_criteria>
   <done>A watch copy approves nothing and says so.</done>
 </task>
@@ -99,6 +101,7 @@ Draft §2.6, §2.8, §2.9's last bullet.
     - `wouldDeny` and `wouldHold` count each kind for calls and plans, are 0 in an enforce copy, and the metrics fixtures in tests and examples compile with the new required members.
     - The clock alarm raised in watch: the call is forwarded with `wouldBe` `'clock'`, the metrics as above, a plan refused, sweeps paused, the alarm cleared as in enforce.
     - Dead letters left by an enforce generation wait for an operator; the watch refusal is `'watch_mode'`.
+    - `decisions.held` stays 0 in watch; `clock` records are written when the alarm is raised and cleared in watch (plan check m14).
   </acceptance_criteria>
   <done>The operator's numbers say what watch would have done, and nothing else moves.</done>
 </task>

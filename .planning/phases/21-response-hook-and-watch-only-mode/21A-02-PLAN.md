@@ -18,6 +18,10 @@ files_modified:
   - test/cli-mcpack.test.ts
   - test/multi-copy/format2.multi.ts
   - .github/workflows/ci.yml
+  - test/support/copy-runner.ts
+  - test/support/journal-process.ts
+  - src/journal/compaction.ts
+  - src/journal/switch.ts
 autonomous: true
 board_checkpoint: "None expected. Stop if the format-2 change needs anything but the version number (the draft says nothing else in the batch changes, BATCH_MAGIC included), or if the CI checkout depth change in journal-multi is refused."
 requirements:
@@ -93,9 +97,10 @@ Implements §4's "Journal format 2: no pre-21A copy writes after the pass" bulle
     - `.github/workflows/ci.yml` `journal-multi` checkout step
   </read_first>
   <action>
-    1. `mcpack journal verify`: for a newer format, print the same text as startup in place of the damage and option lines, name no discard digest, exit with the code it gives a damaged journal today (record which in the summary). `--json` carries the same text and no digest.
-    2. `mcpack journal accept-truncation`: refuse with the same text, write nothing, name no digest.
-    3. `test/support/prior-build.ts`: extract a58cc87 (`git archive`), link `node_modules`, run `tsc`, return the built `dist/` path; cache under the OS temp directory by commit; skip locally when the object is absent, fail in CI (`process.env.CI`).
+    1. `mcpack journal verify`: for a newer format, print the same text as startup in place of the damage and option lines, name no discard digest, exit 3 (`MCPACK_EXIT.invalid`, `src/journal/tool.ts:116`: what a damaged journal gets today at `:1021`; a newer format is a journal this build can't show intact). `--json` carries the same text under the field that carries the damage text today, and no `damage`, `discard` or `discardDigest` fields (CTO answer 6: an existing exit code, no new one; plan check M21).
+    2. `mcpack journal accept-truncation`: refuse with the same text, write nothing, name no digest, exit 1 (`MCPACK_EXIT.refused`, as every refusal of that command).
+    2b. Every other caller of `inspectJournal`/`recover` handles the newer-format outcome as a non-ok report (plan check M21): `clock-reset` (`tool.ts:1354` checks only `report.damage !== null`, so a format-3 file would otherwise get a format-2 batch appended) refuses with exit 1 and writes nothing; `restore` refuses a newer-format backup (`tool.ts:1185`); `checkBeforeJournal` (`compaction.ts:861`) and the switch (`switch.ts:75`) refuse with the same text. A test per caller.
+    3. `test/support/prior-build.ts`: extract a58cc87 (`git archive`), link `node_modules`, run `tsc`, return the built `dist/` path; cache under the OS temp directory by commit; skip locally when the object is absent, fail in CI (`process.env.CI`). `test/support/copy-runner.ts:60` and `test/support/journal-process.ts:34` hard-code `DIST` as this repo's `dist/`: `CopyDeployment.start` takes an optional `dist` (a `pathToFileURL` of the prior build), and the Phase 20 child gets the old-shape configuration (a58cc87 accepts `mode: 'enforce'`; 21A refuses `config.mode`), which 21A-09a's migration of `copy-runner.ts` must keep for the prior-build child (plan check M21).
     4. `test/multi-copy/format2.multi.ts`: (a) a Phase 20 copy started on a 21A-written journal refuses, naming format 2, the file unchanged (no truncation offered when the first batch is format 2; an empty discard list when format 2 follows format 1); (b) a Phase 20 copy paused while a 21A copy writes and, in a second run, compacts, then resumed: fails at its first write and writes nothing after a format-2 batch. (The "no `v: 1` hold or plan after the legacy pass" half is 21A-16b's, which reuses this helper.)
     5. `ci.yml`: `fetch-depth: 0` on the `journal-multi` job's checkout only. Do not touch other jobs.
   </action>
@@ -106,6 +111,8 @@ Implements §4's "Journal format 2: no pre-21A copy writes after the pass" bulle
     - `verify` on a format-3 file prints the newer-version text, no discard list, no digest, no `accept-truncation` command; `accept-truncation` refuses and the file's bytes are unchanged.
     - Both multi-copy scenarios pass on a machine with the object, and fail loudly (not skip) when `CI=true` and the object is missing.
     - `journal-multi`'s only workflow change is the checkout depth.
+    - Exit codes are asserted in `test/cli-mcpack.test.ts`: `verify` on a format-3 file exits 3 with the text on stderr and no discard list, digest or `accept-truncation` command; `accept-truncation` exits 1 and the file's bytes are unchanged; `clock-reset` exits 1 and writes nothing; `restore` of a format-3 backup refuses (plan check M21).
+    - With `CI=true` and the a58cc87 object missing, a test of the helper itself asserts that it throws (fails loudly) rather than skips; `legacy.multi.ts` of 21A-16b builds its Phase 20 journals (including one with a key switch configured) from this helper (plan check m31).
   </acceptance_criteria>
   <done>Every way of opening a journal refuses a newer format the same way, and a pre-21A copy can't write after a 21A batch.</done>
 </task>

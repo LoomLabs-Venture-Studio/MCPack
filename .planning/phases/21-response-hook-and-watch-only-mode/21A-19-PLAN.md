@@ -21,6 +21,8 @@ files_modified:
   - test/admission.test.ts
   - test/plan-hints.test.ts
   - test/multi-copy/compaction.multi.ts
+  - docs/contracts.md
+  - test/multi-copy/d9-faults.multi.ts
 autonomous: true
 board_checkpoint: "Stop if watch's plan admission would take enforce's capacity (`admission/deployment`) or simulate enforce's admission (withdrawn), or if a plan a watch copy approved can be used by an enforce copy."
 requirements:
@@ -74,6 +76,8 @@ Draft §2.3 in full, §2.1's row 6 (plans), §2.9's last bullet (a live enforce 
     2. Rows 4 to 6 give the would-be dispositions listed in the must_haves; `plan.approvers_incompatible` (21A-16a) is `wouldBe` deny `'plan_engine'`. The engine's rule IDs are kept on a `plan` record whose engine denied, in both modes (B-21A-18).
     3. Row 7: `admit` over watch's own keys (`admission/watch/user/<person digest>`, `admission/watch/deployment`); both take the prefix 21A-18 added; they never touch enforce's `admission/deployment`. The record carries `cumulativeSkipped: ['plan_admission']` and the stored `watch: { wouldBe }` (v2).
     4. Row 8 is as enforce (21A-07a fits plan records; 21A-08b maps the commit causes).
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
+    - `declare_intent` in watch asks D9 and supersession first, as in enforce (row 0): each cause gives the same refusal, takes no creation-rate token and is counted in `plans.refusals` (plan check M11). Watch makes no call holds and a watch `decide` answers `watch_mode`, so the call-hold and run-on-approval cells of §2.7's table are not reachable in watch; a test asserts `watch_mode` for them, not D9. Name 21A-08b as an input (row 0 and row 8 come from it); it is already a transitive dependency through 16a.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/watch-plans.test.ts test/declare-intent.test.ts test/admission.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -82,6 +86,8 @@ Draft §2.3 in full, §2.1's row 6 (plans), §2.9's last bullet (a live enforce 
     - WT plans, row by row: a plan enforce would hold (caps) approved with `wouldBe` hold `'plan_caps'`, no hold made, no approver asked; targets deny `'plan_targets'`; an engine deny overriding a caps hold; `plan.approvers_incompatible` `'plan_engine'`; each admission refusal under watch's own limits; a refusal taking a token; two tools where the first fails `plan.sensitive_without_targets` and the second a refusing check: the second's refusal wins.
     - The engine's rule IDs on `plan.engine_deny` in both modes.
     - Watch's admission records follow enforce's through a content-key switch, compaction and reopen (the RC test of 21A-18 repeated for the watch prefix).
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
+    - The row-5 rules (`plan.above_cap`, `plan.no_cap`, `plan.no_measure_cap`: `wouldBe` hold `'plan_caps'`) and row-6 cases (`plan.no_approver`, an engine `hold`: `'plan_engine'`) each have a case; the stored plan record is `v: 2` and carries `watch: { wouldBe }` per case and `cumulativeSkipped: ['plan_admission']` (plan check m16).
   </acceptance_criteria>
   <done>A watch plan records what enforce would have done and costs enforce nothing.</done>
 </task>

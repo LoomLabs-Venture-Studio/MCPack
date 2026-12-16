@@ -19,6 +19,7 @@ files_modified:
   - test/multi-copy/d9-faults.multi.ts
   - docs/evidence-rules.md
   - test/evidence-vocabulary.test.ts
+  - docs/contracts.md
 autonomous: true
 board_checkpoint: "None expected. Stop if removing D9's watch branch leaves a caller of the `evidenceIo.watch` seam outside tests, or if a call column answer in section 2.7's table can't be reached from the code."
 requirements:
@@ -67,13 +68,15 @@ Draft §2.7 in full (the table's first column, "Deleted", "Authorisation is perm
   </read_first>
   <action>
     Remove exactly the list in the draft's "Deleted" paragraph. `evidence.gapRecords` stays (it also counts a repaired torn tail's `gap` record). A journal that holds a `gap` record with cause `unrecorded` (only the test seam wrote one) no longer opens: it is refused like any record the validator doesn't know, and a test pins that. Change no `docs/contracts.md` text here (21A-27b does).
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
   </action>
   <verify>
-    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/no-evidence.test.ts test/metrics.test.ts test/journal-format.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/no-evidence.test.ts test/metrics.test.ts test/journal-format.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run test:multi</automated>
   </verify>
   <acceptance_criteria>
-    - `grep -rn "unrecorded\|evidenceIo.watch" src` finds nothing; tests that used the seam are rewritten to assert the refusal instead.
+    - `grep -rnE "cause: 'unrecorded'|evidenceIo|evidence\.unrecorded|calls continue unrecorded|#unrecorded|watch:" src/evidence src/pipeline src/serve.ts src/contracts.ts src/journal/format.ts src/metrics.ts` finds nothing; `SwitchReport.unrecorded` and `unrecordedSwitchWarning` (`src/journal/switch.ts`, `src/serve.ts`) stay: they mean something else (a key switch's unrecorded closes). Tests that used the seam are rewritten to assert the refusal instead (plan check M13).
     - A journal with an `unrecorded` gap record is refused at startup (damage text); `metrics().evidence` has no `unrecorded`.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
   </acceptance_criteria>
   <done>No code path dispatches a gated call without its evidence.</done>
 </task>
@@ -97,6 +100,7 @@ Draft §2.7 in full (the table's first column, "Deleted", "Authorisation is perm
     - **A late success:** a timed-out `authorized` batch made to land after the refusal: zero deliveries, one `decisionId` on both records, no `completed`.
     - MODE (fence, caller-visible): the 21A-04 scenarios now assert the caller's answer `journal.superseded`, and the counting upstream sees none of the older copy's calls, including across a compaction.
     - `npm run test:multi` passes (the D9 fault suite included).
+    - A `completed` record is never refused by D9: with each D9 cause active, a call already dispatched still writes `completed` and `uncertain`; a journal failure loses it as a crash would (§2.7; plan check m12).
   </acceptance_criteria>
   <done>A call's commit refuses with its cause's rule, and a timed-out authorisation never runs.</done>
 </task>

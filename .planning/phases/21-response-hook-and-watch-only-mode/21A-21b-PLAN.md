@@ -20,6 +20,7 @@ files_modified:
   - test/proxy.test.ts
   - test/wrap-backend.test.ts
   - test/eras.test.ts
+  - test/passthrough.test.ts
 autonomous: true
 board_checkpoint: "Stop if an agent-supplied `mcpack/operation-id`, idempotency key or execution ID can reach the upstream or set a context field (RA-11's own test must still hold), or if SDK 2.5.0 differs from 2.4.0 on a fact the draft rests on and the design changes."
 requirements:
@@ -62,15 +63,15 @@ Draft §3.1, §3.2's bullets after the table, §3.6, §3.10's MT-1 (wire), MT-2,
 
 <task type="auto">
   <name>Task 0: SDK re-check</name>
-  <files>(none; the result goes in the summary)</files>
+  <files>.planning/phases/21-response-hook-and-watch-only-mode/21A-21b-SUMMARY.md (created here with its '## SDK facts' table; the rest of the summary is written at the end)</files>
   <read_first>
     - Draft §3.1's SDK facts and §10 ("SDK 2.5.0")
   </read_first>
   <action>
-    Read the installed SDK packages' sources for each cited fact and list file and line in the summary. If the lockfile still pins 2.4.0, also read 2.5.0's published `dist` (a scratch `npm pack`, outside the repo) and note differences. No code changes in this task.
+    Read the installed SDK packages' sources for each cited fact and list file and line in the summary's '## SDK facts' table, created in this task. The facts are the draft's section 3.1, 3.4 and 3.2 rule 4 (plan check M20): the envelope-key lift and its list, the `_meta` wire-schema validation (so a non-object `_meta` never reaches the gate), `onprogress` and the inner request's message ID as the token, `ctx.mcpReq.notify` and that a failed send on a closed or plain-JSON response is quiet, and the keys the SDK sets on each hop (`related-task`, `serverInfo`, `subscriptionId`, `skills`) which 21A-24a cites. If the lockfile still pins 2.4.0, also read 2.5.0's published `dist` (a scratch `npm pack`, outside the repo) and note differences. No code changes in this task.
   </action>
   <verify>
-    <automated>grep -q "SDK facts" .planning/phases/21-response-hook-and-watch-only-mode/21A-21b-SUMMARY.md</automated>
+    <automated>grep -q "^## SDK facts" .planning/phases/21-response-hook-and-watch-only-mode/21A-21b-SUMMARY.md</automated>
   </verify>
   <acceptance_criteria>
     - The summary lists each fact with its location and whether 2.5.0 differs; a difference that changes a rule stops the plan.
@@ -88,6 +89,8 @@ Draft §3.1, §3.2's bullets after the table, §3.6, §3.10's MT-1 (wire), MT-2,
     1. The wire handler passes `ctx.mcpReq._meta` as `callerMeta` (a plain object; anything else is none). `callTool` reads the operation ID from a new internal `operationId` option only, never from `callerMeta` or `meta`.
     2. Classify at the point the tool resolves (for `call_tool`, the inner tool) with 21A-21a's classifier, in the call's mode, with the tool's `meta` rule; keep the results (forwarded part, counts, `wouldDrop`) in the call's pipeline state for the evidence plan (21A-23) and the dispatch.
     3. A decision that forwards nothing (a hold, a refusal) drops every received key and counts them (`dropped` counts every received key on a hold).
+    - Rewrite the RA-11 and IE-8 tests that assert the opposite of this plan: `test/proxy.test.ts` (about :576-609, 'none of the caller's `_meta`'), `test/wrap-backend.test.ts` (:363-372), `test/gate.test.ts` (:374-400) and `test/passthrough.test.ts` IE-8 ('a canary ... reaches neither the build handler nor the wrapped server'). Enforce keeps forged `mcpack/*` keys and a bearer-token-like value out; in watch only the always-stripped keys stay out and an extension canary is forwarded; the bearer token from `Authorization` never appears in `_meta`, `ctx.meta` or at the upstream (plan check M18). `docs/proxy.md:63` is 21A-27c's.
+    - List only the files that change: `src/backend.ts` (the outgoing `_meta`), and `src/wrap.ts`, `src/proxy.ts`, `src/build.ts` only where they must pass the option through (nothing else changes there); the reconcile, dedupe and hashes already ignore `_meta` and need no edit (plan check n1).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/meta-wire.test.ts test/gate.test.ts test/call-tool.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npx tsx test/harness/latency-v2.ts --gated --quick</automated>
@@ -95,7 +98,8 @@ Draft §3.1, §3.2's bullets after the table, §3.6, §3.10's MT-1 (wire), MT-2,
   <acceptance_criteria>
     - MT-2: an agent's `mcpack/operation-id`, `mcpack/idempotency-key` and `mcpack/execution-id` (and spellings the syntax rule removes) reach no upstream, set no context field, start no reconcile.
     - A request's `_meta` reaches the classifier once, in both direct and `call_tool` forms, judged by the inner tool's rule.
-    - The quick latency cell passes.
+    - `npx tsx test/harness/latency-v2.ts --gated --quick` exits 0 and the summary records the with-plan and without-plan p50 and p99 against D-18-47's limits (the margins 21A-29 collects for N9; plan check m26).
+    - RA-11's old test blocks are replaced by tests of the new rule; MT-1 over the wire: a real SDK client sending 31 caller keys plus the four `io.modelcontextprotocol/` envelope keys has all 31 classified (none dropped for count), and with 33 caller keys the 33rd is dropped; a deployment with no rulebook in enforce forwards only a valid `traceparent` and `tracestate` (plan check m21).
   </acceptance_criteria>
   <done>The gate knows the caller's keys and can't be made to treat one as its own.</done>
 </task>

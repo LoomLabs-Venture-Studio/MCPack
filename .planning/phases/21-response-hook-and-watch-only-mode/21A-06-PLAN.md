@@ -17,6 +17,8 @@ files_modified:
   - test/evidence-records.test.ts
   - test/holds.test.ts
   - test/conformance-engine.test.ts
+  - docs/contracts.md
+  - src/manifest/fingerprint.ts
 autonomous: true
 board_checkpoint: "None expected. Stop if an engine's full hit list can't be had without changing `RiskEngine`'s public contract (the draft says it is an internal addition beside the capped Decision)."
 requirements:
@@ -66,6 +68,7 @@ Draft §5.2, §4's "Counted before any cap" paragraph, §5.3 "Bounded at their s
     1. `readRiskEngine` checks `name` and `version` are 1-64 UTF-8 bytes without a lone surrogate (a startup error naming the field otherwise) and returns a frozen copy. `sanitise`, the records and the fingerprint use the copy; nothing reads the engine's fields again. (21A-03 left the fingerprint reading the engine as today; switch its input to the frozen copy here.)
     2. `readEngineOutput` and the built-in engine each return, beside the capped Decision, `holdIds`: the sorted, distinct IDs of every hit the engine returned, before any cap, and whether the engine's own cap dropped any (`capped: boolean`). The built-in engine reads its hits before the slice at `rule-engine.ts:77`, the threshold included.
     3. Both are INTERNAL. `RiskEngine`'s public contract and the conformance suite don't change.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/risk-engine.test.ts test/conformance-engine.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -74,6 +77,7 @@ Draft §5.2, §4's "Counted before any cap" paragraph, §5.3 "Bounded at their s
     - A `name` getter that answers differently after startup leaves every record and the fingerprint with the frozen name; a 65-byte name, an empty one and a lone surrogate refuse startup; 64 bytes passes.
     - A rulebook entry with 16 matching `hold.when` conditions and a crossed threshold: `holdIds` has 17 IDs while the Decision's `rulesFired` has 16 and `capped` is true.
     - A configured engine returning 17 hits: `holdIds` has 17, the Decision 16.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
   </acceptance_criteria>
   <done>Decisions read a frozen identity, and the pipeline can see every hit.</done>
 </task>
@@ -93,7 +97,8 @@ Draft §5.2, §4's "Counted before any cap" paragraph, §5.3 "Bounded at their s
   <acceptance_criteria>
     - Two engines scoring the same name: the record holds the maximum; 17 names: the first 16 in sorted order; none: the field is absent.
     - Scores on `authorized`, `held` and a stage-7 `denied`; none on a refusal before stage 7, a run's `authorized`, `completed`, `uncertain`, `approval`.
-    - The call-path quick latency cell passes.
+    - `npx tsx test/harness/latency-v2.ts --gated --quick` exits 0 and the summary records the with-plan and without-plan p50 and p99 against D-18-47's limits (the margins 21A-29 collects for N9; plan check m26).
+    - A refusal at stage 8 or 9 (`hold.too_many_rules`, `record_too_large`) carries no `scores`; only `authorized`, `held` and a `denied` refused at stage 7 do (plan check m28).
   </acceptance_criteria>
   <done>Records say what the engines scored.</done>
 </task>

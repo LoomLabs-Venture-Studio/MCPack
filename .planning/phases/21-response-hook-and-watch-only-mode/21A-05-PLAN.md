@@ -20,6 +20,8 @@ files_modified:
   - test/switch.test.ts
   - test/approver-api.test.ts
   - test/e2e-ledger.test.ts
+  - docs/contracts.md
+  - test/analytics-view.test.ts
 autonomous: true
 board_checkpoint: "None expected. Stop if a stored value other than evidence changes (the operation record and the sealed result keep the argument hash), or if toolError can't be set by origin on one of the five paths."
 requirements:
@@ -70,7 +72,8 @@ Draft §5.1 (the table and the bullets on `opArgHash` and `evidenceArgHash`) and
     1. In `reserve`, keep two hashes named apart for a run: `opArgHash`, which the operation record stores, the reconcile compares (`reserve.ts:1096`) and the sealed result binds (`sealAd('result', opKey, argHash)`), unchanged; and `evidenceArgHash`, the hold's content hash through `fittingArgHash`, written into the run's `authorized` record only. A dead letter's re-dispatch does the same (it shares `reserveRun`). All other records keep today's value (§5.1's table: a direct call's argument hash; a hold's content hash on `held`, `approval` and the refusal at hold admission).
     2. `fittingArgHash` takes the active hash setting's algorithm and tests the prefix `hmac-<alg>:<key ID>:` (today the prefix is fixed to one algorithm).
     3. Across a content-key switch a re-dispatch's records carry `null` where the hash was made under the earlier key and link by `holdId`.
-    4. `examples/e2e/run.ts`'s auditor asserts the four-way equality for the held call (today its check leaves the run out, :679). Update `CallerEvidenceRecord.argHash`'s comment to name the forms.
+    4. `examples/e2e/run.ts`'s auditor asserts the four-way equality for the held call (today its check leaves the run out, :679). This plan owns that line: 21A-24b keeps it and doesn't re-add it, and 21A-25's enforce flow runs it for real (plan check m24). Update `CallerEvidenceRecord.argHash`'s comment to name the forms.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/evidence-records.test.ts test/reservation.test.ts test/run-on-approval.test.ts test/switch.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && npm run example:e2e</automated>
@@ -80,6 +83,7 @@ Draft §5.1 (the table and the bullets on `opArgHash` and `evidenceArgHash`) and
     - The reconcile and the sealed result still use the argument hash: a retry after a lost reply reconciles as before (existing tests pass unchanged).
     - A cross-key test: a re-dispatch before and after a content-key switch, and a late result after it: `null` where the earlier key made the hash, linked by `holdId`.
     - `fittingArgHash` has a test per hash setting; `npm run example:e2e` passes with the new auditor line.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
   </acceptance_criteria>
   <done>A held call has one argHash form on every record.</done>
 </task>
@@ -103,6 +107,7 @@ Draft §5.1 (the table and the bullets on `opArgHash` and `evidenceArgHash`) and
     - `toolError` on each of the five paths (a test each), absent on a MCPack-made failure whatever its text, absent on `uncertain`, never `false`; a tool's text that looks like a gate failure still sets it (the tool's answer).
     - `executionId` of 64 bytes accepted, 65, an empty one, one with `.` or a space refused with 400 and no record written; minted IDs pass.
     - Analytics: a `completed` record with outcome `allow` is a `call` event whatever `toolError` says (pinned in `test/analytics-view.test.ts`'s existing case).
+    - A build-mode handler that throws sets `toolError` on the reserved and on the unreserved path; a `quota.completed_late` result with `isError` sets it and counts as a `call` analytics event (new case in `test/analytics-view.test.ts`) (plan check m27).
   </acceptance_criteria>
   <done>The flag is set where the tool's own answer was an error, and nowhere else.</done>
 </task>

@@ -71,6 +71,7 @@ Draft §1.6 in full (the lines, the `<detail>` table, the metric, the writer rec
     2. The enforce refusal replaces 21A-09a's interim text: `MCPack: config.enforce is given, but the separate-OS-user check failed: <id> (<detail>); <id> (<detail>). MCPack doesn't fall back to watch mode: fix these, or remove config.enforce to run in watch mode. See docs/enforce-mode.md.`
     3. The watch line is printed once when the check ran (a gated deployment); the stderr write goes through MCPack's logger path, never stdout. In watch the stubs' `not built` failures are shown until their plans land; that is expected on the phase branch.
     4. The tamper alarm word: `remote` for a verified remote checkpoint store, `local (not off-machine)` for the reference file sink's store, `none` otherwise and always in watch. No store changes the mode (T-J4 (iv), (vi)).
+    - The `unreadable` wording is one exact string for both statuses the draft allows it for (`sudo` and `ancestor_user`): `unreadable (config.enforce.declaration covers it)`, as the draft's example line shows (plan check m6). The check result type gains `paths?: number`, set by 21A-12a for `owner` and `mode`; until then `(12 paths)` is the golden test's fixed fixture count (plan check m5).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/enforce-report.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -101,6 +102,7 @@ Draft §1.6 in full (the lines, the `<detail>` table, the metric, the writer rec
     - Each refused shape in the list is a test; an old record reads and prints `not recorded`; the metric and the record agree with the startup line for the same start (enforce, watch gated, watch ungated: `checked: false`).
     - `journal verify` output over a journal with an old and a new writer record, text and `--json`.
     - The writer record of a copy started through the seam in enforce mode has `checked: true, failed: []`.
+    - Boundary tests of the shape check: `failed` with 16 and 17 IDs; an ID of 64 and 65 bytes; an upper-case, an empty and a repeated ID; `mode: 'watch'` with `checked: true` and a non-empty `failed` accepted (plan check m6).
   </acceptance_criteria>
   <done>The report is in the log, the metric and the journal, and they agree.</done>
 </task>

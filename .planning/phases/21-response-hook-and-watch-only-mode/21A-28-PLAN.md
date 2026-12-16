@@ -7,6 +7,7 @@ depends_on: ["21A-25", "21A-26", "21A-27c"]
 files_modified:
   - docs/enforce-mode.md
   - test/harness/enforce-live-capture.sh
+  - test/enforce-live-capture.test.ts
 autonomous: false
 board_checkpoint: "BOARD RUN. The board runs the WSL and macOS real-client checks by hand (N13); each must end with a copy serving in enforce mode. The engineer prepares the paste-ready commands and the capture script, then stops and waits. A failure goes to the board before anything else is built on it."
 requirements:
@@ -19,7 +20,7 @@ must_haves:
     - "The board's results (pass or fail per leg, the capture directory) are recorded in the summary by the CTO; this plan doesn't set any flag"
 ---
 <objective>
-The board-operated real-machine check (N13; ROADMAP SC2's "on the board's machines"; D-21-xx's two real runs). It cannot be done in CI (§10: macOS user creation and WSL's own account rules). The plan produces the instructions and the capture script; the board runs them.
+The board-operated real-machine check (N13; ROADMAP SC2's "on the board's machines"; the board's two real runs (WSL, macOS)). It cannot be done in CI (§10: macOS user creation and WSL's own account rules). The plan produces the instructions and the capture script; the board runs them.
 </objective>
 
 <context>
@@ -54,6 +55,7 @@ Draft §1.8 (WSL and macOS), §1.11's last bullets, Q14.
   </read_first>
   <action>
     Write the capture script (refuses to run as root unless told; writes into a fresh directory; scans its own output for key-shaped strings and fails if it finds one). Add to `docs/enforce-mode.md` a "Trying it on your machine" section with the two legs written out with real account names and paths (the CI harness's names), each ending with the metric check and the same-user refusal. Put the same commands in the summary file for the CTO to hand over.
+    - Before the WSL leg, add a pre-step that tests whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password (`wsl.exe -u <user>`; draft section 1.11 item 3) and records the answer; until it is answered, `docs/enforce-mode.md` says 'unverified' for WSL and the leg needs `windowsSideTrusted` (plan check m9). The capture also records `metrics().copy` and the launcher's environment check, which section 1.11 item 4 lists.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && bash -n test/harness/enforce-live-capture.sh</automated>
@@ -61,6 +63,7 @@ Draft §1.8 (WSL and macOS), §1.11's last bullets, Q14.
   <acceptance_criteria>
     - The commands contain no `<placeholder>`; running the WSL leg's first command on the engineer's own machine only for syntax (`bash -n`), never creating accounts.
     - The capture script's self-scan test passes on a fixture containing a fake token built at run time.
+    - The capture script's self-scan is run by a vitest test (`test/enforce-live-capture.test.ts`, added to the files) that feeds it a fixture holding a key-shaped string built at run time and expects a refusal; `bash -n` alone doesn't run it (plan check m9). `docs/enforce-mode.md` is owned by 21A-27c: this plan edits only its 'Trying it on your machine' section, after 27c's merge.
   </acceptance_criteria>
   <done>The board can run both legs from pasted commands.</done>
 </task>

@@ -69,12 +69,13 @@ Draft §9 in full, §1.3, §1.6 to §1.11, §2.1, §2.5, §2.8, §3.9, §6 (the 
   </read_first>
   <action>
     Write both pages. Every command and every sample output comes from a real run (paste the run's output; the account names are the CI harness's). The pages carry the draft's honesty about limits: what `declared` means, what the check can't see, what watch can't predict, that nothing here defends against a same-user agent in watch.
+    - `docs/enforce-mode.md` also states, each from the draft (plan check M23): the trust assumption of N18 (the gate user's account is the boundary, and what the check can't see); upstreams of different trust belong behind different gates; rehearsals and the watch-to-enforce move (a new generation, copies stopped first); N14; N20 and the `UNAVAILABLE` text; that evidence files are not to be rotated by hand; the section-10 items marked unverified (WSL's own account rules say 'unverified' until 21A-28 answers them).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/docs-links.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && grep -c "mcpack enforce check" docs/enforce-mode.md</automated>
   </verify>
   <acceptance_criteria>
-    - Every check ID and status in the draft appears once, with what causes it; every startup line of §6 appears verbatim.
+    - Every check ID and status in the draft appears once, with what causes it; every startup line of §1.6 appears verbatim.
     - mkdocs nav includes both pages; no private term; no invisible character.
   </acceptance_criteria>
   <done>An operator can set up enforce and read watch from these two pages.</done>
@@ -87,7 +88,8 @@ Draft §9 in full, §1.3, §1.6 to §1.11, §2.1, §2.5, §2.8, §3.9, §6 (the 
     - `docs/proxy.md` around line 63; the CHANGELOG's upgrade notes as the code plans left them
   </read_first>
   <action>
-    Update each page with only what 21A changed (list in the must_haves). README gets the watch/enforce choice in its quick start and the new pages' links as absolute GitHub URLs; copy it to `docs/docs.md` (`cmp` must pass). Order the CHANGELOG's upgrade notes by importance: `config.mode` removal, `ApprovalRefusal` `'watch_mode'`, journal format 2 (a Phase 20 copy can't read it; downgrade needs `mcpack journal` steps the notes give), `Principal` limits, `toolError`, required `wouldDeny` and `wouldHold`, the `_meta` behaviour change (RA-11 reversed), the legacy pass, the key-switch limit. `test/docs-links.test.ts` (new, small): every relative link in `docs/*.md` resolves to a file in the nav or the tree.
+    Update each page with only what 21A changed (list in the must_haves). README gets the watch/enforce choice in its quick start and the new pages' links as absolute GitHub URLs; copy it to `docs/docs.md` (`cmp` must pass). Order the CHANGELOG's upgrade notes by importance: `config.mode` removal, `ApprovalRefusal` `'watch_mode'`, journal format 2 (a Phase 20 copy can't read it; the notes say so and name no downgrade steps, because none is in the signed draft: moving back means restoring a backup made before the upgrade), `Principal` limits, `toolError`, required `wouldDeny` and `wouldHold`, the `_meta` behaviour change (RA-11 reversed), the legacy pass, the key-switch limit. `test/docs-links.test.ts` (new, small): every relative link in `docs/*.md` resolves to a file in the nav or the tree.
+    - Page-by-page checklist (plan check M23): `docs/journal.md` gains stopping older copies before the first 21A start, journal format 2, and a 'Switching keys' section (the key-switch limit of 21A-18); `docs/evidence.md:296` and `:300` lose the 'unrecorded' calls-continue text (D9 refuses in both modes now; `SwitchReport.unrecorded` stays described where it concerns key switches); `docs/approvals.md` gets the late-hold note (a hold made by one holder set, `hold.approvers_incompatible`); `docs/proxy.md:63` is rewritten for the `_meta` rule (RA-11 reversed) and the passthrough page of 21A-21b's tests agrees.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/docs-links.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && cmp README.md docs/docs.md</automated>

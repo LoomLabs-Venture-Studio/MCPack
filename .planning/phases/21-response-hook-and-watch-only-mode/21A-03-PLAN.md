@@ -22,6 +22,12 @@ files_modified:
   - test/conformance-sink.test.ts
   - test/conformance-store.test.ts
   - test/multi-copy/generations.multi.ts
+  - docs/contracts.md
+  - test/compaction.test.ts
+  - test/destroy.test.ts
+  - test/duties.test.ts
+  - test/switch.test.ts
+  - test/multi-copy/evidence-review.multi.ts
 autonomous: true
 board_checkpoint: "None expected. Stop if a member of the fingerprint can't be computed from what the snapshot gives at that point, or if `destination` can't be added without a change to the conformance suite's version (the draft says SUITE_VERSION stays 1)."
 requirements:
@@ -74,6 +80,8 @@ Draft §1.5 step 1 (what is read once and frozen: the sink's `name` and `destina
     2. `fileEvidenceSink` sets `destination` to `file:` plus its resolved directory; its checkpoint store to `file:` plus the resolved path of its `checkpoints.jsonl`. Record the resolved directory where startup can read it (§1.5 step 1: "from the sink object, recorded when `fileEvidenceSink` made it").
     3. `serve.ts` validates both at startup in both modes (1-512 UTF-8 bytes, no lone surrogate, no NUL; missing or malformed refuses with `MCPack: config.evidence.sink.destination must be…` or `MCPack: config.evidence.sink.checkpoints.destination must be…`, in the style of the neighbouring messages), and reads each once and freezes it.
     4. Every in-repo sink and store gains a `destination`: the stand-in and memory stores, the conformance references and the broken sinks and stores. The conformance suite adds no check for it and `SUITE_VERSION` stays 1 (§0.5 item 8): confirm the existing reports are unchanged.
+    - Contracts page (plan check B1): `test/contracts.test.ts` compares every `<!-- contract -->` block of `docs/contracts.md` word for word with `src/contracts.ts`. Wherever this plan adds or changes an exported declaration in `src/contracts.ts`, it updates the matching block of `docs/contracts.md` in the same commit (with its `@since v2.0 (Phase 21)` comment) and runs `npx vitest run test/contracts.test.ts`; `test:coverage` runs the comparison too, so the phase branch stays green. 21A-27b writes the prose and the doc-versus-code test, not these blocks.
+    - Every test double that implements a sink or a checkpoint store gains a `destination` (typecheck:test fails otherwise): `grep -rln "EvidenceSink\|CheckpointStore\|checkpoints:" test` is the list; at least `test/compaction.test.ts`, `destroy.test.ts`, `duties.test.ts`, `switch.test.ts` and `test/multi-copy/evidence-review.multi.ts` hold inline ones (plan check M27).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/evidence-sink.test.ts test/conformance-sink.test.ts test/conformance-store.test.ts test/checkpoints.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
@@ -83,6 +91,7 @@ Draft §1.5 step 1 (what is read once and frozen: the sink's `name` and `destina
     - A getter on `destination` that answers differently the second time changes nothing (read once).
     - `fileEvidenceSink`'s two destinations are the documented `file:` forms.
     - `SUITE_VERSION` is 1 and the reference reports are `ok` as before.
+    - `npx vitest run test/contracts.test.ts` passes: every declaration this plan added or changed in `src/contracts.ts` is in `docs/contracts.md` word for word (plan check B1).
   </acceptance_criteria>
   <done>Both adapters name where they write, and startup checks it.</done>
 </task>
@@ -105,8 +114,9 @@ Draft §1.5 step 1 (what is read once and frozen: the sink's `name` and `destina
   </verify>
   <acceptance_criteria>
     - MODE tests (multi-copy, two copies of one generation, the second refused by `sameGenerationRefusal`), each differing only in: a forwarded variable's value (same name); the sink's name; its directory; its `destination`; the checkpoint store's `destination` (both `'remote'`); whether the sink was declared (default file sink versus `fileEvidenceSink` over the same directory); the store's `location`; `bufferLimitBytes`; `journal.durableWaitTimeoutMs` (100 and 2,000).
-    - T-J2 and T-J4 (v), (vii) (a declared remote store unreachable or failing the comparison, and one with no checkpoint over a journal with records until `enableCheckpointsAtSeq`) still refuse startup. (Both modes arrive with 21A-09a, which re-runs them.)
+    - T-J2 and T-J4 (v), (vii) (a declared remote store unreachable or failing the comparison, and one with no checkpoint over a journal with records until `enableCheckpointsAtSeq`) still refuse startup. (Both modes arrive with 21A-09a; 21A-15 re-runs these two after the check is complete.)
     - The golden fingerprint test pins the member names and order; the fingerprint's input contains no secret value (a test greps the canonical input for the forwarded value).
+    - Copies of one generation differing only in the free-space reserve (not only `bufferLimitBytes`) are refused by the same-generation check (plan check M27).
   </acceptance_criteria>
   <done>Copies configured differently, in any member of §1.7's list, no longer start together.</done>
 </task>

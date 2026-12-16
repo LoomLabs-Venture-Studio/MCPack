@@ -3,24 +3,27 @@ phase: 21-response-hook-and-watch-only-mode
 plan: 27b
 type: execute
 wave: 5
-depends_on: ["21A-05", "21A-06", "21A-07b", "21A-16b", "21A-17b", "21A-23", "21A-24a"]
+depends_on: ["21A-05", "21A-06", "21A-07b", "21A-16b", "21A-17b", "21A-23", "21A-24a", "21A-13b", "21A-14", "21A-20"]
 files_modified:
   - docs/contracts.md
   - docs/evidence-rules.md
   - test/contracts-doc.test.ts
   - test/evidence-vocabulary.test.ts
+  - .planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-HISTORY.md
 autonomous: true
 board_checkpoint: "Stop if the page can't state a Appendix B item without changing a signed contract (the board's rule: anything that changes a signed format or decision stops). Report the item and the sentence that can't be written."
 requirements:
   []
 must_haves:
   truths:
-    - "`docs/contracts.md` is ADR-004 v1 as amended by Appendix B (B-21A-1 to B-21A-37), each item at the place it names; its version line and the conformance suite's `CONTRACTS` constant agree on what changed (v1 stays `adr004-v1`; the draft says additions only)"
-    - "A test reads the page and fails if a contract name the code exports (`WouldBeStage`, `MetaEvidence`, `META_LIMITS`'s documented values, `toolError`, `argHash`, `destination`, `fingerprint` 2, fitting rule IDs) is missing from it, or the page names one the code doesn't have"
+    - "Draft §6's B-21A-1 to B-21A-37 are appended, verbatim, to Appendix B of `.planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-HISTORY.md` after B-20-21 (the draft: 'For Phase 22's migration guide, after B-20-1 to B-20-21'); `docs/contracts.md` gets only the contract-level changes (below), not the operator-level items (plan check B3)"
+    - "`docs/contracts.md` is ADR-004 v1 as amended: v1 section 4.5 (the `_meta` rule: draft §3.1 to §3.7, including that `_meta` is in no hash and that a key which changes what a tool does belongs in the arguments), section 9.1's `argHash` table and its 'two values' paragraph rewritten per §5.1 (and the `CallerEvidenceRecord.argHash` comment), section 9.3's 'Phase 21 adds it together with the response hook's fields' sentence rewritten per §5.4, the `docs/contracts.md:231-234` '7,302 bytes of arguments' figure replaced by the measured line from 21A-07b and 21A-23, `copy.mode` and `copy.enforcement` (13.4), `destination` (9.4, 9.5), `toolError`, `cut`, scores, `wouldBe`, `fingerprint: 2`, the fence and the rule IDs. v1 stays `adr004-v1`; v1 0.4's items 2, 3 and 6 are marked 'settled by 21A', and every `[PROVISIONAL]` mark is left for 21B's freeze (draft §0.1)"
+    - "`test/contracts-doc.test.ts` holds a table B-21A-1 to B-21A-37, each row mapped to (a) its row in HISTORY Appendix B and (b) a grep-able anchor in code or docs (for example B-21A-2: the 'config.mode is gone in 2.0' text in `src/`; B-21A-13: `'watch_mode'` in `ApprovalRefusal`; B-21A-29: `hold.legacy`; B-21A-34: the 'would carry' text). It fails when an ID is missing from the table or from HISTORY, or an anchor is missing from code or docs; the failure mode is shown once in the summary and reverted (plan check M24)"
+    - "Also kept from before: the page names every contract name the code exports (`WouldBeStage`, `MetaEvidence`, `META_LIMITS`'s documented values, `toolError`, `argHash`, `destination`, `fingerprint` 2, fitting rule IDs) and no name the code lacks"
     - "`docs/evidence-rules.md` lists every rule ID and fact name 21A writes, which each code plan already added; this plan checks the page against the final code, and the existing vocabulary test passes"
 ---
 <objective>
-`docs/contracts.md` and Appendix B (§9; B-21A-1 to B-21A-37). Written last of the code-facing docs, so each statement is checked against code that exists.
+`docs/contracts.md` and Appendix B (§6; B-21A-1 to B-21A-37). Written last of the code-facing docs, so each statement is checked against code that exists.
 </objective>
 
 <context>
@@ -41,25 +44,26 @@ must_haves:
 - CHANGELOG: one line under "Upgrade notes (2.0.0 in progress)" for each B-21A item this plan lands (keep both sides on a conflict). A rule ID written for the first time goes into `docs/evidence-rules.md` and `test/evidence-vocabulary.test.ts` in this plan.
 - Where the code can't be built as the draft says, or a signed format or decision would change, stop and report to the CTO. Don't decide.
 @docs/contracts.md, `docs/evidence-rules.md`, `test/evidence-vocabulary.test.ts` (how it reads the source), `src/conformance/` (`SUITE_VERSION`, `CONTRACTS`)
-Draft Appendix B in full.
+Draft §6 (Appendix B, B-21A-1 to 37) in full.
 </context>
 
 <tasks>
 
 <task type="auto">
-  <name>Task 1: Apply Appendix B</name>
-  <files>docs/contracts.md</files>
+  <name>Task 1: Apply Appendix B (the history file, then the contract page)</name>
+  <files>.planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-HISTORY.md, docs/contracts.md</files>
   <read_first>
-    - Appendix B item by item; the page's headings (each B item names its section)
+    - Appendix B item by item (§6); HISTORY's Appendix B for where they go; the contract page's headings
   </read_first>
   <action>
-    Apply each B item at the section it names, as the draft words it (the draft is signed; edit for fit, not meaning). For each, check the statement against the code that exists (grep the symbol); a statement the code doesn't back is reported, not written. Add the sink and checkpoint-store `destination` rule and fingerprint 2, the `toolError` and `argHash` definitions, and the fitting order. Remove the "provisional" note on `argHash` (§0.4 of v1) only as B says.
+    1a. Append B-21A-1 to B-21A-37 to HISTORY's Appendix B, as the draft's table words them (the draft is signed; edit for fit, not meaning). The items name no section of the contract page: don't force operator-level items into it.
+    1b. In `docs/contracts.md` apply only the contract-level changes of the third must_have. Most blocks arrived with the plans that changed `src/contracts.ts` (plan check B1); this task writes the prose around them, and for each statement checks the code that exists (grep the symbol); a statement the code doesn't back is reported, not written.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/contracts-doc.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
   </verify>
   <acceptance_criteria>
-    - Every B item has its place on the page (a checklist in the summary: item, section, grep proof).
+    - Every B item has its row in HISTORY's Appendix B and, where it is contract-level, its place on the page (a checklist in the summary: item, section, grep proof).
     - `cmp README.md docs/docs.md` unchanged and passing.
   </acceptance_criteria>
   <done>The page says what the code now does.</done>
@@ -72,7 +76,7 @@ Draft Appendix B in full.
     - `test/evidence-vocabulary.test.ts` for how it reads `src/`
   </read_first>
   <action>
-    Add `contracts-doc.test.ts`: reads `docs/contracts.md` and the exported names from `src/contracts.ts`, `src/index.ts` and `src/conformance/index.ts`; fails on a documented-but-missing or exported-contract-but-undocumented name from a fixed list the test holds (the names in the must_haves), so adding a name to the list is the act of promising it. Run the vocabulary test against the final code and fix the page for any name a code plan missed.
+    Add `contracts-doc.test.ts`: reads `docs/contracts.md`, HISTORY's Appendix B and the exported names from `src/contracts.ts`, `src/index.ts` and `src/conformance/index.ts`; fails on a documented-but-missing or exported-contract-but-undocumented name from a fixed list the test holds (the names in the must_haves), so adding a name to the list is the act of promising it; and holds the B-21A table of the must_haves (each row with its anchor). Run the vocabulary test against the final code and fix the page for any name a code plan missed.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/contracts-doc.test.ts test/evidence-vocabulary.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible</automated>
