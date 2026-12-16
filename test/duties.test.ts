@@ -2091,7 +2091,7 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
       close: async () => undefined,
     };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
-    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 2 ** 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
+    await buffer.start({ freeBytes: async () => 2 ** 40, ackedEvidenceSeq: 0 });
     const duty = { held: false, lockHeld: false, fence: (): Readonly<Record<string, number>> | null => (duty.held ? { 'mcpack/duty/drain': 7 } : null) };
     const opened: number[] = [];
     const drain = createEvidenceDrain({
@@ -2171,7 +2171,7 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
     };
     const sink: EvidenceSink = { name: 'test', destination: 'test:name-2171', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
-    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 2 ** 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
+    await buffer.start({ freeBytes: async () => 2 ** 40, ackedEvidenceSeq: 0 });
     // The fence names version 5; the record was restated under 6 (another copy's compaction). A report renews it.
     const reports: Readonly<Record<string, number>>[] = [];
     let version = 5;

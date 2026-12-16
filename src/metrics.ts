@@ -110,7 +110,6 @@ export interface MCPackMetrics {
     readonly checkpointFailures: number;
     readonly lastCheckpointSeq: number | null;
     readonly gapRecords: number;
-    readonly unrecorded: number;
   };
   /** `nearCap`: records whose size passed 80% of the record limit (ADR-001 §4.6). */
   readonly records: {

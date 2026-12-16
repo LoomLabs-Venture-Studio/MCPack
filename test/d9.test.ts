@@ -2,7 +2,7 @@
  * Decision D9: what happens when evidence can't be written (plan 19-09 Task
  * 2; REQ-v2-evidence-failure; D-19-25; ADR-001 §4.4, §4.6; 19-FORMAT-DRAFT
  * §8, §10, §11.2): D9-1 … D9-4, the other causes (disk nearly full, journal
- * failed, disk too slow), the operator line, the watch branch, the reserve's
+ * failed, disk too slow), the operator line, the reserve's
  * classification, and the pipeline's question at stages 8 and 9.
  */
 import { randomBytes } from 'node:crypto';
@@ -287,43 +287,6 @@ describe('D9-1, D9-2: the buffer at its limit in enforce mode', () => {
   });
 });
 
-// ─── D9-3: the watch branch ────────────────────────────────────────────────────
-
-describe('D9-3: the watch branch keeps going and then writes one gap record', () => {
-  it('D9-3: calls dispatch unrecorded at the limit; once the sink is back, one gap with gapCount at least their number', async () => {
-    const sink = switchableSink();
-    const s = await start({ evidence: { sink }, io: { bufferLimitBytes: LIMIT, reserveBytes: RESERVE, watch: true } });
-    // Fill the buffer to its reserve.
-    for (let i = 0; metrics(s).evidence!.bufferBytes < LIMIT - RESERVE; i += 1) {
-      await ping(s, i);
-      await measured(s);
-    }
-    const before = s.calls.count;
-    const authorized = (await journalEvidence(s)).filter((r) => r.phase === 'authorized').length;
-    const unrecorded = 5;
-    for (let i = 0; i < unrecorded; i += 1) expect(textOf(await ping(s, 1_000 + i))).toBe('done');
-    expect(s.calls.count).toBe(before + unrecorded);
-    expect(metrics(s).evidence!.unrecorded).toBe(unrecorded);
-    expect(metrics(s).decisions.refusedD9).toBe(0);
-    expect(s.logs).toEqual(["MCPack: evidence can't be written (buffer at its limit); calls continue unrecorded."]);
-    await measured(s);
-    expect((await journalEvidence(s)).filter((r) => r.phase === 'authorized')).toHaveLength(authorized);
-
-    sink.up = true;
-    await vi.waitFor(async () => expect((await journalEvidence(s)).filter((r) => r.phase === 'gap')).toHaveLength(1), { timeout: 30_000, interval: 5 });
-    const [gap] = (await journalEvidence(s)).filter((r) => r.phase === 'gap');
-    expect(gap).toMatchObject({ phase: 'gap', cause: 'unrecorded' });
-    expect((gap as { gapCount: number }).gapCount).toBeGreaterThanOrEqual(unrecorded);
-    expect((gap as { gapCount: number }).gapCount).toBe(unrecorded);
-    expect(metrics(s).evidence!.gapRecords).toBe(1);
-    await drained(s);
-    // Nothing more owed: no second gap.
-    await ping(s, 2_000);
-    await drained(s);
-    expect((await journalEvidence(s)).filter((r) => r.phase === 'gap')).toHaveLength(1);
-  });
-});
-
 // ─── D9-4: the approver API ────────────────────────────────────────────────────
 
 describe('D9-4: the approver API answers 503 journal_unavailable and the hold stays pending', () => {
@@ -381,7 +344,7 @@ describe('the fence: which batches isFencedBatch fences (draft 1.7 part 3)', () 
     expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('completed', 'allow')))).toBe(false);
     expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('uncertain', 'allow')))).toBe(false);
     expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('expired', 'deny')))).toBe(false);
-    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, { phase: 'gap', cause: 'unrecorded' }))).toBe(false);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, { phase: 'gap', cause: 'torn_tail' }))).toBe(false);
     expect(isFencedBatch({ put: { k: 1 } })).toBe(false);
     expect(isFencedBatch({ put: { 'outbox/e': { eventId: 'e' }, 'evidence/x/p': rec('approval', 'deny') } })).toBe(false);
     expect(isFencedBatch({ put: { 'evidence/x': 'odd', k: 1 } })).toBe(false);
@@ -393,7 +356,7 @@ describe('the fence: which batches isFencedBatch fences (draft 1.7 part 3)', () 
 const POLICY = `sha384:${'0'.repeat(96)}` as const;
 
 function bufferJournal(over: Partial<BufferJournal> = {}): BufferJournal {
-  return { store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 1 << 30, gateNow: () => 7, policyHash: POLICY, ackedEvidenceSeq: 0, ...over };
+  return { freeBytes: async () => 1 << 30, ackedEvidenceSeq: 0, ...over };
 }
 
 const callerRecord = (phase: string, outcome: string) => ({ phase, outcome, decisionId: 'dec_x' });
@@ -407,7 +370,7 @@ describe('the reserve: which batches are ordinary', () => {
     for (const [phase, outcome] of [['denied', 'deny'], ['plan', 'deny'], ['approval', 'deny'], ['expired', 'deny'], ['completed', 'allow'], ['completed', 'deny'], ['uncertain', 'allow']]) {
       expect([phase, outcome, isOrdinaryBatch(batch(callerRecord(phase!, outcome!)))]).toEqual([phase, outcome, false]);
     }
-    expect(isOrdinaryBatch(batch({ phase: 'gap', cause: 'unrecorded' }))).toBe(false);
+    expect(isOrdinaryBatch(batch({ phase: 'gap', cause: 'torn_tail' }))).toBe(false);
     expect(isOrdinaryBatch({ put: { 'mcpack/sink': { v: 0 }, 'evidence/n': null } })).toBe(false);
     expect(isOrdinaryBatch({ put: { 'evidence/x': 'odd' } })).toBe(false);
     expect(isOrdinaryBatch(batch(callerRecord('denied', 'deny'), callerRecord('authorized', 'allow')))).toBe(true);
@@ -427,7 +390,8 @@ describe('the reserve: which batches are ordinary', () => {
     const reserve: CommitBatch = { put: { 'evidence/a/denied': callerRecord('denied', 'deny') } };
     expect(await buffer.commit(store, ordinary)).toEqual({ ok: true });
     buffer.observe(1, 95);
-    expect(await buffer.commit(store, ordinary)).toEqual({ ok: false, conflict: EVIDENCE_UNAVAILABLE });
+    // 21A-08a: the conflict names its cause.
+    expect(await buffer.commit(store, ordinary)).toEqual({ ok: false, conflict: `${EVIDENCE_UNAVAILABLE}:buffer` });
     expect(await buffer.commit(store, reserve)).toEqual({ ok: true });
     expect(commits).toHaveLength(2);
     expect(woken).toBe(2);
@@ -499,59 +463,43 @@ describe('the buffer', () => {
     now = ALERT_INTERVAL_MS;
     buffer.alert('buffer');
     expect(logs).toEqual([d9AlertLine('buffer'), d9AlertLine('disk'), d9AlertLine('buffer')]);
-    expect(d9AlertLine('slow', true)).toBe("MCPack: evidence can't be written (disk too slow); calls continue unrecorded.");
+    expect(d9AlertLine('slow')).toBe("MCPack: evidence can't be written (disk too slow); gated calls are refused.");
     const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     new EvidenceBuffer({ limitBytes: 1 }).alert('failed');
     expect(spy).toHaveBeenCalledWith("MCPack: evidence can't be written (journal failed); gated calls are refused.");
   });
 
-  it('the verdict: the enforce refusal\'s rule by cause (the gate counts every D9 refusal, carry 12), and the watch branch', async () => {
-    const enforce = new EvidenceBuffer({ limitBytes: 10, reserveBytes: 0, log: () => undefined });
-    await enforce.start(bufferJournal());
-    expect(enforce.verdict()).toBeUndefined();
-    enforce.observe(1, 10);
-    expect(enforce.verdict()).toEqual({ rule: 'evidence.buffer_full', watch: false });
-    enforce.markFailed();
-    expect(enforce.verdict()).toEqual({ rule: 'journal.failed', watch: false });
-    expect(enforce.metrics('facts', { sinkWrites: 1, sinkFailures: 2, lastAckAt: 3 })).toMatchObject({ atLimit: true, unrecorded: 0, sinkWrites: 1, sinkFailures: 2, lastAckAt: 3 });
+  it("the verdict: the refusal's rule by cause (the gate counts every D9 refusal, carry 12); nothing is left to a gap record", async () => {
+    const buffer = new EvidenceBuffer({ limitBytes: 10, reserveBytes: 0, log: () => undefined });
+    await buffer.start(bufferJournal());
+    expect(buffer.verdict()).toBeUndefined();
+    buffer.observe(1, 10);
+    expect(buffer.verdict()).toEqual({ rule: 'evidence.buffer_full' });
+    buffer.markFailed();
+    expect(buffer.verdict()).toEqual({ rule: 'journal.failed' });
+    const section = buffer.metrics('facts', { sinkWrites: 1, sinkFailures: 2, lastAckAt: 3 });
+    expect(section).toMatchObject({ atLimit: true, sinkWrites: 1, sinkFailures: 2, lastAckAt: 3 });
+    // 21A-08a: no `unrecorded` member; `gapRecords` counts only a repaired torn tail's `gap` record.
+    expect(section).not.toHaveProperty('unrecorded');
+    expect(section.gapRecords).toBe(0);
+    buffer.countStartupGap();
+    expect(buffer.metrics('raw', { sinkWrites: 0, sinkFailures: 0, lastAckAt: null }).gapRecords).toBe(1);
   });
 
-  it('the gap record: written only when owed and writable; a refused or failing write stays owed', async () => {
-    const commits: CommitBatch[] = [];
-    let answer: () => Promise<unknown> = async () => ({ ok: false, conflict: 'durable_timeout' });
-    const journal = bufferJournal({ store: { commit: async (b) => (commits.push(b), answer()) as never } });
-    const watch = new EvidenceBuffer({ limitBytes: 10, reserveBytes: 0, watch: true, log: () => undefined });
-    await watch.writeGap();
-    await watch.start(journal);
-    await watch.writeGap();
-    expect(commits).toHaveLength(0);
-    watch.observe(1, 10);
-    expect(watch.verdict()).toEqual({ rule: 'evidence.buffer_full', watch: true });
-    expect(watch.verdict()).toEqual({ rule: 'evidence.buffer_full', watch: true });
-    await watch.writeGap();
-    expect(commits).toHaveLength(0);
-    watch.ack(1);
-    await watch.writeGap();
-    expect(commits).toHaveLength(1);
-    answer = async () => Promise.reject(new Error('store'));
-    await watch.writeGap();
-    answer = async () => ({ ok: true });
-    expect(watch.verdict()).toBeUndefined();
-    await vi.waitFor(() => expect(watch.metrics('minimal', { sinkWrites: 0, sinkFailures: 0, lastAckAt: null }).gapRecords).toBe(1));
-    const gap = Object.values(commits[commits.length - 1]!.put)[0] as EvidenceRecord;
-    expect(gap).toMatchObject({ phase: 'gap', cause: 'unrecorded', gapCount: 2, ts: 7, policyHash: POLICY });
-    expect(watch.metrics('minimal', { sinkWrites: 0, sinkFailures: 0, lastAckAt: null })).toMatchObject({ unrecorded: 2, gapRecords: 1 });
-    await watch.writeGap();
-    expect(commits).toHaveLength(3);
-    // A journal that failed under the gap marks the failed state.
-    watch.observe(2, 10);
-    watch.verdict();
-    watch.ack(2);
-    answer = async () => Promise.reject(new JournalFailedError({ op: 'fsync', code: 'EIO' } as never));
-    await watch.writeGap();
-    expect(watch.cause()).toBe('failed');
-    watch.countStartupGap();
-    expect(watch.metrics('raw', { sinkWrites: 0, sinkFailures: 0, lastAckAt: null }).gapRecords).toBe(2);
+  it('the conflict names the cause of each ordinary refusal: buffer, disk, failed', async () => {
+    const ordinary: CommitBatch = { put: { 'evidence/a/authorized': callerRecord('authorized', 'allow') } };
+    const store = { commit: async () => ({ ok: true }) } as unknown as StateStore;
+    const buffer = new EvidenceBuffer({ limitBytes: 10, reserveBytes: 0, log: () => undefined });
+    await buffer.start(bufferJournal());
+    buffer.observe(1, 10);
+    expect(await buffer.commit(store, ordinary)).toEqual({ ok: false, conflict: 'evidence_unavailable:buffer' });
+    const disk = new EvidenceBuffer({ limitBytes: 1 << 30, reserveFreeBytes: 100, log: () => undefined });
+    await disk.start(bufferJournal({ freeBytes: async () => 1 }));
+    expect(await disk.commit(store, ordinary)).toEqual({ ok: false, conflict: 'evidence_unavailable:disk' });
+    const failed = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
+    await failed.start(bufferJournal());
+    failed.markFailed();
+    expect(await failed.commit(store, ordinary)).toEqual({ ok: false, conflict: 'evidence_unavailable:failed' });
   });
 });
 
@@ -624,7 +572,7 @@ describe('the pipeline asks the journal once, before stage 8 or stage 9', () => 
     name: 'e', version: '1',
     evaluateCall: (ctx) => ({ outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {}, rulesFired: [{ id: `e.${outcome}` }] }),
   });
-  const build = (verdict: { rule: string; watch: boolean } | undefined, riskEngine?: RiskEngine) => {
+  const build = (verdict: { rule: string } | undefined, riskEngine?: RiskEngine) => {
     const ran: string[] = [];
     let asked = 0;
     let admitted = 0;
@@ -640,35 +588,26 @@ describe('the pipeline asks the journal once, before stage 8 or stage 9', () => 
     const call = (args: unknown = {}) => run({ decisionId: 'dec_0000000000000000000000', principal: PRINCIPAL, role: 'r', tool: 't', args, now: 1, signal: signal() });
     return { call, ran, asked: () => asked, admitted: () => admitted };
   };
-  const D9 = { rule: 'evidence.buffer_full', watch: false };
-  const WATCH = { rule: 'evidence.buffer_full', watch: true };
+  const D9 = { rule: 'evidence.buffer_full' };
 
-  it('no rule and no engine (the direct path): refused at stage 9, or dispatched by the watch branch', async () => {
+  it('no rule and no engine (the direct path): refused at stage 9, in every mode', async () => {
     const enforce = build(D9);
     expect(await enforce.call()).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['evidence.buffer_full'] });
     expect([enforce.ran, enforce.asked()]).toEqual([[], 1]);
-    const watch = build(WATCH);
-    expect(await watch.call()).toMatchObject({ stage: 9, outcome: 'allow', rulesFired: [] });
-    expect(watch.ran).toEqual(['t']);
     const open = build(undefined);
     expect(await open.call()).toMatchObject({ stage: 9, outcome: 'allow' });
   });
 
-  it('a held call: refused at stage 8 without admission, or dispatched by the watch branch; a call refused earlier is never asked', async () => {
+  it('a held call: refused at stage 8 without admission; a call refused earlier is never asked', async () => {
     const enforce = build(D9, engine('hold'));
     expect(await enforce.call()).toMatchObject({ stage: 8, outcome: 'deny', rulesFired: ['evidence.buffer_full'] });
     expect([enforce.admitted(), enforce.ran, enforce.asked()]).toEqual([0, [], 1]);
-    const watch = build(WATCH, engine('hold'));
-    expect(await watch.call()).toMatchObject({ stage: 9, outcome: 'allow', rulesFired: ['e.hold'] });
-    expect([watch.admitted(), watch.ran]).toEqual([0, ['t']]);
     const open = build(undefined, engine('hold'));
     expect(await open.call()).toMatchObject({ stage: 8, outcome: 'hold' });
     expect(open.admitted()).toBe(1);
 
     const allowed = build(D9, engine('allow'));
     expect(await allowed.call()).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['evidence.buffer_full'] });
-    const watched = build(WATCH, engine('allow'));
-    expect(await watched.call()).toMatchObject({ stage: 9, outcome: 'allow' });
     const denied = build(D9, engine('deny'));
     expect(await denied.call()).toMatchObject({ stage: 7, rulesFired: ['e.deny'] });
     expect(denied.asked()).toBe(0);

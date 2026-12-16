@@ -982,15 +982,13 @@ export type GateEvidenceRecord = EvidenceBase &
         readonly nextHash: HashSetting;
       }
     | {
-        /** A torn tail repaired, an operator-accepted truncation, or decisions D9's watch branch couldn't record. */
+        /** A torn tail repaired or an operator-accepted truncation. */
         readonly phase: 'gap';
-        readonly cause: 'torn_tail' | 'accepted_truncation' | 'unrecorded';
+        readonly cause: 'torn_tail' | 'accepted_truncation';
         readonly lastGoodSeq?: number;
         readonly discardedBytes?: number;
         readonly discarded?: { readonly fromSeq: number; readonly throughSeq: number };
         readonly quarantineFile?: string;
-        /** `'unrecorded'`: a lower bound on unrecorded decisions (D9). */
-        readonly gapCount?: number;
       }
     | {
         /** Compaction's kept file was deleted at the raw-data deadline while the checkpoint store was unreachable. */

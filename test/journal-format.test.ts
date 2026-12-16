@@ -1271,7 +1271,9 @@ describe('§3 evidence shape: every common field required; caller and gate field
     refusedEverywhere(GAP, { role: null }, 'its gate record carries the caller field role; gate records name no caller (§3.4)');
     // Each phase's own field.
     for (const cause of [undefined, 'other', null]) refusedEverywhere(GAP, { cause }, 'its gap record has a missing or unknown cause');
-    for (const cause of ['torn_tail', 'accepted_truncation', 'unrecorded']) expect(shapeOf({ ...GAP, cause })).toBe('ok');
+    for (const cause of ['torn_tail', 'accepted_truncation']) expect(shapeOf({ ...GAP, cause })).toBe('ok');
+    // 21A-08a: the watch branch's cause is gone; a record that names it is refused like any unknown cause.
+    refusedEverywhere(GAP, { cause: 'unrecorded' }, 'its gap record has a missing or unknown cause');
     const alarm = GATES['alarm_gap'] as Record<string, unknown>;
     for (const unverifiable of [undefined, null, [], { fromSeq: 0, throughSeq: 9 }, { fromSeq: 3 }, { fromSeq: 3, throughSeq: '9' }]) {
       expect(shapeOf({ ...alarm, unverifiable })).toBe('its alarm_gap record has a missing or invalid unverifiable range');
@@ -1326,7 +1328,6 @@ describe('§3 evidence shape: every common field required; caller and gate field
       buildGateEvidence({ ts: T0, phase: 'checkpoint', decisionId: 'cp_switch', policyHash: policy, reason: 'switch', nextHash: setting }),
       buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_t', policyHash: policy, cause: 'torn_tail', lastGoodSeq: 4, discardedBytes: 10, quarantineFile: 'quarantine/torn-5-1.bin' }),
       buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_a', policyHash: policy, cause: 'accepted_truncation', discarded: { fromSeq: 5, throughSeq: 9 }, quarantineFile: 'quarantine/accepted-4-1.bin' }),
-      buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_u', policyHash: policy, cause: 'unrecorded', gapCount: 3 }),
       buildGateEvidence({ ts: T0, phase: 'alarm_gap', decisionId: 'gap_k', policyHash: policy, unverifiable: { fromSeq: 2, throughSeq: 8 } }),
       buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + 9000, stepMs: 9000 }, policyHash: policy }),
       buildClockEvidence({ clock: { event: 'cleared', wall: T0 + 9000, highWater: T0 + 9000, stepMs: 0 }, policyHash: policy }),

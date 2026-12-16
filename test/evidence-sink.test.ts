@@ -739,7 +739,7 @@ function drainOf(store: ReturnType<typeof standInStore>, sink: EvidenceSink, ove
 }
 
 async function startBuffer(buffer: EvidenceBuffer, store: ReturnType<typeof standInStore>): Promise<void> {
-  await buffer.start({ store, freeBytes: async () => 1 << 30, gateNow: () => 1, policyHash: `sha384:${'0'.repeat(96)}`, ackedEvidenceSeq: readPosition(store.state.get(SINK_POSITION_KEY)).evidenceSeq });
+  await buffer.start({ freeBytes: async () => 1 << 30, ackedEvidenceSeq: readPosition(store.state.get(SINK_POSITION_KEY)).evidenceSeq });
 }
 
 describe('the drain', () => {
@@ -1513,7 +1513,7 @@ describe('config.evidence (§6.1)', () => {
     const d = await deployment();
     await expect(d.start({ io: { freeBytes: async () => Promise.reject(new Error('statfs failed')) } })).rejects.toThrow('statfs failed');
     const started = await d.start();
-    expect(evidence(started)).toMatchObject({ profile: 'facts', bufferLimitBytes: DEFAULT_BUFFER_LIMIT_BYTES, atLimit: false, checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null, gapRecords: 0, unrecorded: 0 });
+    expect(evidence(started)).toMatchObject({ profile: 'facts', bufferLimitBytes: DEFAULT_BUFFER_LIMIT_BYTES, atLimit: false, checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null, gapRecords: 0 });
   });
 
   it('a repaired torn tail counts in gapRecords; a sink whose close fails still lets the journal close', async () => {

@@ -255,7 +255,7 @@ describe('EVD-1: caller records and gate records (19-FORMAT-DRAFT §3; D-19-41)'
     expect(clock).toMatchObject({ v: 0, ts: 61_001, phase: 'clock', policyHash: UNCHAINED, seq: 0, prev: UNCHAINED });
     expect(clock.decisionId).toMatch(/^clk_[A-Za-z0-9_-]{22}$/);
     expect(Object.isFrozen(clock)).toBe(true);
-    const gap = buildGateEvidence({ ts: 1, phase: 'gap', decisionId: 'gap_1', policyHash: UNCHAINED, cause: 'unrecorded', gapCount: 3 });
+    const gap = buildGateEvidence({ ts: 1, phase: 'gap', decisionId: 'gap_1', policyHash: UNCHAINED, cause: 'torn_tail', lastGoodSeq: 3 });
     const checkpoint = buildGateEvidence({
       ts: 1, phase: 'checkpoint', decisionId: 'cp_1', policyHash: UNCHAINED, reason: 'first', nextHash: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' },
     });
@@ -271,7 +271,7 @@ describe('EVD-1: caller records and gate records (19-FORMAT-DRAFT §3; D-19-41)'
     // @ts-expect-error a caller record has its caller
     const callerless: CallerEvidenceInput = { ts: 1, phase: 'denied', decisionId: 'dec_x', policyHash: UNCHAINED, tool: 'x', argHash: null, outcome: 'deny', rulesFired: [], planId: null, holdId: null, facts: null };
     // @ts-expect-error a gate record has no caller
-    const withCaller: GateEvidenceInput = { ts: 1, phase: 'gap', decisionId: 'gap_1', policyHash: UNCHAINED, cause: 'unrecorded', principalKey: base.principalKey };
+    const withCaller: GateEvidenceInput = { ts: 1, phase: 'gap', decisionId: 'gap_1', policyHash: UNCHAINED, cause: 'torn_tail', principalKey: base.principalKey };
     void [notDenied, plainBytes, callerless, withCaller];
 
     // A hashed name: the content key's digest and the byte length; a plain name: the name.

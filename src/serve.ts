@@ -274,8 +274,6 @@ export interface EvidenceIo {
   /** The reserves (§6.1: 1 MiB and 64 MiB, not configurable). */
   readonly reserveBytes?: number;
   readonly reserveFreeBytes?: number;
-  /** D9's watch branch (D-19-25): calls continue unrecorded. Public only in Phase 21; never a config value. */
-  readonly watch?: boolean;
   /** The operator log; default `console.error`. */
   readonly log?: (line: string) => void;
   /** The drain's timings and its SK-1 crash point. */
@@ -578,7 +576,7 @@ export function assemble(
     readonly toolUpstream?: string;
     /** Internal (tests): the journal's I/O seams (D-19-35). */
     readonly journalIo?: JournalIo;
-    /** Internal (tests): the evidence side's seams, D9's watch branch among them (19-09). */
+    /** Internal (tests): the evidence side's seams (19-09). */
     readonly evidenceIo?: EvidenceIo;
     /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
     readonly holdSweepMs?: number;
@@ -622,7 +620,6 @@ export function assemble(
           ...(evidenceIo.reserveBytes === undefined ? {} : { reserveBytes: evidenceIo.reserveBytes }),
           ...(evidenceIo.reserveFreeBytes === undefined ? {} : { reserveFreeBytes: evidenceIo.reserveFreeBytes }),
           ...(evidenceIo.log === undefined ? {} : { log: evidenceIo.log }),
-          watch: evidenceIo.watch === true,
         });
   const wall = input.journalIo?.wall;
   const journalClock = journalConfig === undefined ? undefined : createGateClock(wall === undefined ? {} : { wall });
@@ -789,7 +786,7 @@ export function assemble(
     // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
     ...(buffer === undefined
       ? {}
-      : { hooks: { journal: () => (journalSlot.draining === undefined ? buffer.verdict() : { rule: SUPERSEDED_RULE, watch: false }) } }),
+      : { hooks: { journal: () => (journalSlot.draining === undefined ? buffer.verdict() : { rule: SUPERSEDED_RULE }) } }),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   if (input.upstream?.forwardedEnv !== undefined) FORWARDED_ENVS.set(gate, input.upstream.forwardedEnv);
@@ -2184,13 +2181,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   // One read of the position, for the buffer and the drain alike (the timing audit): read twice, another copy's
   // drain could acknowledge in between, and the drain would measure from past what the buffer thinks acknowledged.
   const position = readPosition(await store.get(SINK_POSITION_KEY));
-  await buffer.start({
-    store,
-    freeBytes,
-    gateNow: () => assembled.gate.now(),
-    policyHash: assembled.policyHash ?? policyHash(null),
-    ackedEvidenceSeq: position.evidenceSeq,
-  });
+  await buffer.start({ freeBytes, ackedEvidenceSeq: position.evidenceSeq });
   if (slot.startupGap === true) buffer.countStartupGap();
   buffer.onCommitted = () => drain.notify();
   slot.drain = drain;

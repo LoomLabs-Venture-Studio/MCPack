@@ -818,6 +818,21 @@ describe('evidence shape at startup: a record missing a §3.1 field is damage', 
   });
 });
 
+describe("a gap record with the watch branch's cause (21A-08a)", () => {
+  it("an `unrecorded` gap refuses startup like any unknown cause, and verify names it; the file is untouched", async () => {
+    const b = smallJournal(2);
+    const gap = { v: 0, ts: T0, phase: 'gap', decisionId: 'gap_unrecorded', policyHash: POLICY_HASH, cause: 'unrecorded', gapCount: 3 };
+    const bad = b.forge(gap);
+    const bytes = b.bytes();
+    const { path } = journalWith(bytes);
+    const err = await rejection<JournalDamagedError>(recover(path, ops, { now }));
+    expect(err).toBeInstanceOf(JournalDamagedError);
+    expect(err.damage.description).toBe(`batch seq ${bad.firstSeq} from writer 1 has an invalid record at seq ${bad.firstSeq} (its gap record has a missing or unknown cause)`);
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect(await verifyJournal(path)).toMatchObject({ damage: err.damage });
+  });
+});
+
 describe('writer 0 at startup: offline operator tools write no writer record', () => {
   it("a batch from writer 0 with no writer record recovers clean and verifies; maxWriter stays the copies' highest", async () => {
     const b = smallJournal(2, { writer: 3 }); // writer 3, with its writer record
