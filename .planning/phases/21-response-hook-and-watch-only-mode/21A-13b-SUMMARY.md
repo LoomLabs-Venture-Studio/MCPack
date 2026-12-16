@@ -176,3 +176,16 @@ The board adopted the proposed refused-list additions in full (`21-CONTEXT.md`, 
 - **The `node` edge:** `*` means "starts with", the bare prefix included, so `node*` would have refused `node` and broken the Node form. A second pattern form, a trailing `+`, means "this prefix plus at least one more character": `node+` refuses `nodejs`, `node20`, `node-v22`, never `node`. `refusedProgram` gains one line for it and the form is documented in the file's header; the Node form (`node`, or `process.execPath`) still passes.
 - **Tests** (`test/enforce-upstream.test.ts`): `DRAFT_REFUSED` holds every new name (each run through the check as a named native file); versioned names (`perl5.38.2`, `ruby3.2`, `php8.3`, `lua5.4`, `tclsh8.6`, `pypy3`); the `node` edge both ways; `Docker` in either case; a link `myserver` to `nawk`, refused as resolved.
 - **Still open:** Q2 (the native form's header test, so the header test is unchanged) and Q3 (`HOME` in the reference layout).
+
+## Board decision Q2 built (2026-12-16)
+
+The native form's header test (`nativeHeader` in `src/enforce/binary.ts`, still one function) is now strict. The platform, processor and byte order are parameters (defaults `process.platform`, `process.arch`, `os.endianness()`), and it returns `{ native: true }` or `{ native: false, wanted? }`.
+
+- **Linux:** ELF only: magic `7f 45 4c 46`; `EI_CLASS` 2 for a 64-bit processor, 1 for `ia32` and `arm`; `EI_DATA` the machine's byte order; `EI_VERSION` 1; `e_type` `ET_EXEC` (2) or `ET_DYN` (3); `e_machine` the processor's (`x64` 62, `arm64` 183, `ia32` 3, `arm` 40, `ppc64` 21, `s390x` 22, `riscv64` 243, `loong64` 258; any other `process.arch` fails closed). Multi-byte fields are read in the file's own byte order. Checked against `/usr/include/elf.h` and this machine's `/usr/bin/ls` (x86-64 ELF).
+- **macOS:** a thin little-endian 64-bit Mach-O (`cf fa ed fe`) with this processor's `cputype` (`arm64` `0x0100000c`, `x64` `0x01000007`) and `MH_EXECUTE`; or a fat file (`cafebabe`, `cafebabf`, big-endian) with an entry for this processor. A `cafebabe` Java class file is told apart by its count: only 1 to 16 entries that fit in the bytes read count. `HEADER_BYTES` is 1,024 (16 `fat_arch_64` entries need 520).
+- **Any other platform:** fails closed.
+- **Details:** a file with a native format that isn't this machine's reads `isn't an executable for this machine (x86-64 ELF)` (the format named by this machine); anything else (a script, text, a Java class file, too few bytes, an unknown processor) keeps `isn't Node or a native executable inside config.enforce.upstreamCode`.
+- **Consequence for the docs:** an x86-64-only program on an Apple Silicon Mac, which runs through Rosetta, is refused. 32-bit Mach-O and big-endian Mach-O are refused everywhere.
+- **Not read:** `binfmt_misc` (a program a registered handler would run is judged only by its header). A 2.1 item.
+- **Tests:** fixtures are built from bytes at run time (`test/enforce-upstream.test.ts`): ELF fields one by one, other processors and byte orders, thin and fat Mach-O, a Java-class-like file, the second-Node rule.
+
