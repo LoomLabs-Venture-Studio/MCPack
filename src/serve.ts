@@ -95,7 +95,7 @@ import { join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
 import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen } from './evidence/file-sink.js';
-import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, RESERVE_FREE_BYTES, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
+import { EvidenceBuffer, RESERVE_FREE_BYTES, guardApprovals, isFencedBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
@@ -1696,8 +1696,9 @@ export function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: Ev
     open: async () => real().open(),
     get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
     commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => {
-      // A draining copy (19-08) starts nothing new: what lets a call run or holds it is refused, as under D9.
-      if (slot.draining !== undefined && isOrdinaryBatch(batch)) return Object.freeze({ ok: false as const, conflict: EVIDENCE_UNAVAILABLE });
+      // A draining copy (19-08) starts nothing new: what lets a call run or holds it, and every approver decision,
+      // dead-letter action and token-taking plan refusal that writes state, is refused `superseded` (21A-04's fence).
+      if (slot.draining !== undefined && isFencedBatch(batch)) return Object.freeze({ ok: false as const, conflict: 'superseded' as const });
       return buffer.commit(real(), batch, opts);
     },
     scan: async function* (prefix: string, opts?: Parameters<StateStore['scan']>[1]) {

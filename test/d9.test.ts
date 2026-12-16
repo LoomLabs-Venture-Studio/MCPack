@@ -24,6 +24,7 @@ import {
   EVIDENCE_UNAVAILABLE,
   EvidenceBuffer,
   guardApprovals,
+  isFencedBatch,
   isOrdinaryBatch,
   RESERVE_BUFFER_BYTES,
   RESERVE_FREE_BYTES,
@@ -350,6 +351,40 @@ describe('D9-4: the approver API answers 503 journal_unavailable and the hold st
     const decided = await s.started.handle.approvals.decide(s.approver, hold!.holdId, request);
     expect(decided).toMatchObject({ ok: true });
     expect((await s.started.handle.approvals.get(s.approver, hold!.holdId))!.status).not.toBe('pending');
+  });
+});
+
+describe('the fence: which batches isFencedBatch fences (draft 1.7 part 3)', () => {
+  const rec = (phase: string, outcome: string) => ({ phase, outcome, decisionId: 'dec_x' });
+  const withEvidence = (state: Record<string, unknown>, ...records: unknown[]): CommitBatch => ({
+    put: { ...state, ...Object.fromEntries(records.map((r, i) => [`evidence/x${i}/p`, r])) },
+  });
+
+  it('fences every ordinary batch, an approval or dead-letter record that writes state, and a plan refusal that writes state', () => {
+    expect(isFencedBatch(withEvidence({}, rec('authorized', 'allow')))).toBe(true);
+    expect(isFencedBatch(withEvidence({ k: 1 }, rec('held', 'hold')))).toBe(true);
+    // An approver's decision that changes a hold, whatever its outcome (a denial deletes the sealed request).
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('approval', 'deny')))).toBe(true);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 }, 'requests/h': null }, rec('approval', 'deny')))).toBe(true);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('approval', 'allow')))).toBe(true);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('dead_letter', 'deny')))).toBe(true);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('dead_letter', 'allow')))).toBe(true);
+    // A refusal that takes a creation-rate token writes the admission record beside its plan record.
+    expect(isFencedBatch(withEvidence({ 'admission/u': { tokens: 19 } }, rec('plan', 'deny')))).toBe(true);
+  });
+
+  it('leaves alone a refusal that only writes evidence, what a run leaves behind, the sweep, gate records and outbox-only batches', () => {
+    expect(isFencedBatch(withEvidence({}, rec('approval', 'deny')))).toBe(false);
+    expect(isFencedBatch(withEvidence({}, rec('dead_letter', 'deny')))).toBe(false);
+    expect(isFencedBatch(withEvidence({}, rec('plan', 'deny')))).toBe(false);
+    expect(isFencedBatch(withEvidence({ 'admission/u': { tokens: 19 } }, rec('denied', 'deny')))).toBe(false);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('completed', 'allow')))).toBe(false);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('uncertain', 'allow')))).toBe(false);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, rec('expired', 'deny')))).toBe(false);
+    expect(isFencedBatch(withEvidence({ 'holds/h': { s: 1 } }, { phase: 'gap', cause: 'unrecorded' }))).toBe(false);
+    expect(isFencedBatch({ put: { k: 1 } })).toBe(false);
+    expect(isFencedBatch({ put: { 'outbox/e': { eventId: 'e' }, 'evidence/x/p': rec('approval', 'deny') } })).toBe(false);
+    expect(isFencedBatch({ put: { 'evidence/x': 'odd', k: 1 } })).toBe(false);
   });
 });
 
