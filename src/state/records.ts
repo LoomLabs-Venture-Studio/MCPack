@@ -21,6 +21,7 @@ import { randomBytes } from 'node:crypto';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import { keyedDigest } from '../crypto/digest.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
+import type { MetaEvidence } from '../contracts.js';
 import type {
   CallerEvidenceRecord,
   ClockEvidence,
@@ -120,8 +121,12 @@ export function buildCallerEvidence(input: CallerEvidenceInput): CallerEvidenceR
   return Object.freeze({ ...input, ...chainPlaceholders }) as CallerEvidenceRecord;
 }
 
-/** `cut` with `name` added, sorted and without repeats (contracts draft §5.3, "The `cut` field"). */
-function mergedCut(cut: readonly string[] | undefined, name: string): readonly string[] {
+/**
+ * `cut` with `name` added, sorted and without repeats (contracts draft §5.3, "The `cut` field").
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function mergedCut(cut: readonly string[] | undefined, name: string): readonly string[] {
   return Object.freeze([...new Set([...(cut ?? []), name])].sort());
 }
 
@@ -223,14 +228,19 @@ const withoutField = (record: CallerEvidenceRecord, name: string, cut: string): 
   return Object.freeze({ ...rest, cut: mergedCut(record.cut, cut) }) as CallerEvidenceRecord;
 };
 
-/** Steps 1 to 3 change `meta` only (`meta` arrives with the request's `_meta`; absent, they cut nothing). */
+/**
+ * Steps 1 to 3 change `meta` only (`meta` arrives with the request's `_meta`; absent, they cut nothing). `dropped`,
+ * `hash` and `truncated` are never cut (contracts draft 5.3).
+ */
 const metaStep =
   (change: (meta: Fields) => Fields | undefined): Step =>
   (record) => {
-    const meta = (record as { readonly meta?: Fields }).meta;
+    const meta = record.meta as Fields | undefined;
     if (meta === undefined) return undefined;
     const next = change(meta);
-    return next === undefined ? undefined : (Object.freeze({ ...record, meta: Object.freeze(next), cut: mergedCut(record.cut, 'meta') }) as CallerEvidenceRecord);
+    return next === undefined
+      ? undefined
+      : (Object.freeze({ ...record, meta: Object.freeze(next) as unknown as MetaEvidence, cut: mergedCut(record.cut, 'meta') }) as CallerEvidenceRecord);
   };
 
 const dropKeys =

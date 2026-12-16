@@ -89,10 +89,12 @@ import type { EvidenceProfile } from '../evidence/profile.js';
 import { genericRefusal, unavailable } from '../pipeline/refusals.js';
 import { commitUnresolved, neverWrittenRule, rejectionConflict } from '../evidence/buffer.js';
 import type { StagedCall } from '../pipeline/stages.js';
+import { forwardingNothing } from '../pipeline/stages.js';
+import { metaEvidenceOf } from '../meta/evidence.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
 import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, toolRefOf, withRecords } from '../state/records.js';
 import type { FitResult } from '../state/records.js';
-import type { ApprovalEvidence } from '../contracts.js';
+import type { ApprovalEvidence, MetaEvidence } from '../contracts.js';
 import type { CallerEvidenceRecord, EvidenceRecord, Facts, HoldEvent, StateStore } from '../state/store.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { retiredRing } from '../keys/provider.js';
@@ -446,6 +448,14 @@ function createHoldChecks(holds: HoldStore, opts: HoldAdmissionOptions) {
     // A fresh copy of the canonical arguments, never the object the tool receives.
     ...(raw ? { args: JSON.parse(call.canonicalArgs) as unknown } : {}),
   });
+  /**
+   * A held or refused call's `meta` (contracts draft 3.5, 3.6): a hold forwards nothing, so `hash` is null and every key
+   * the gate saw is counted in `dropped`; none when the request had no `_meta`, or under `minimal`, which drops it.
+   */
+  const metaOf = (call: StagedCall): { readonly meta?: MetaEvidence } =>
+    call.meta === undefined || opts.evidenceProfile === 'minimal'
+      ? {}
+      : { meta: metaEvidenceOf(forwardingNothing(call.meta), holds.contentKey(), raw).meta };
   const refuse = (rule: string, facts: Record<string, string | number | boolean> | null, also: readonly string[] = []): HoldCheckRefusal => ({
     refused: true,
     rule,
@@ -515,6 +525,7 @@ function createHoldChecks(holds: HoldStore, opts: HoldAdmissionOptions) {
         policyHash,
         engine: decision.engine,
         facts,
+        ...metaOf(call),
       });
     const fittedHeld = fitRecord(store, heldOf(mintHoldId()), 'enforce');
     if (!fittedHeld.fits) return refuse('record_too_large', facts);
@@ -541,7 +552,7 @@ function createHoldChecks(holds: HoldStore, opts: HoldAdmissionOptions) {
     return { rule, ran, holdRules, approverRole, alsoApprovedBy, facts, ring, planId, contentHash, fittedHeld, guardRole };
   };
 
-  return { check, callerOf };
+  return { check, callerOf, metaOf };
 }
 
 /** The sealed request a hold stores (everything `StoredRequest` holds), with fresh salts: what admission seals. */
@@ -615,7 +626,7 @@ export function createHoldAdmission(
   const { store } = holds;
   const ttl = opts.holdTtlMs ?? DEFAULT_HOLD_TTL_MS;
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
-  const { check, callerOf } = createHoldChecks(holds, opts);
+  const { check, callerOf, metaOf } = createHoldChecks(holds, opts);
 
   /** The `denied` evidence record; best effort, the answer is the same either way. */
   const deny = async (
@@ -637,6 +648,7 @@ export function createHoldAdmission(
       holdId: null,
       policyHash,
       facts,
+      ...metaOf(call),
     });
     await commitDenied(store, record);
     return genericRefusal(call.decisionId);

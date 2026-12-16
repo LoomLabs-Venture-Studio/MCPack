@@ -280,6 +280,9 @@ export function judgeCallerMeta(
     received: Object.freeze(judged.received),
     dropped: judged.dropped,
     wouldDrop: Object.freeze(judged.wouldDrop),
+    ...(judged.enforced === undefined
+      ? {}
+      : { enforced: Object.freeze({ forwarded: Object.freeze(judged.enforced.forwarded), dropped: judged.enforced.dropped }) }),
     keys: Object.keys(received as object).length,
     ...(relay === undefined ? {} : { relay }),
   });
@@ -296,6 +299,17 @@ const NO_NAMES: readonly string[] = Object.freeze([]);
  */
 export function forwardingNothing(meta: CallerMeta): CallerMeta {
   return Object.freeze({ forwarded: NOTHING_FORWARDED, received: meta.received, dropped: meta.keys, wouldDrop: NO_NAMES, keys: meta.keys });
+}
+
+/**
+ * The caller's `_meta` as enforce mode would have judged it (21A-23; contracts draft 5.3, "Watch's `'record'`
+ * prediction"): in watch, enforce's forwarded keys and count and no `wouldDrop`; in enforce, the judgement itself.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function enforceView(meta: CallerMeta): CallerMeta {
+  if (meta.enforced === undefined) return meta;
+  return Object.freeze({ forwarded: meta.enforced.forwarded, received: meta.received, dropped: meta.enforced.dropped, wouldDrop: NO_NAMES, keys: meta.keys });
 }
 
 /** The call as a decision that forwards nothing sees it (a hold, a refusal): every received `_meta` key dropped. */

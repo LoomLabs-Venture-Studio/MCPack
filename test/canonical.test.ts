@@ -11,7 +11,6 @@ import {
   fieldPath,
   findLoneSurrogate,
   parseStrict,
-  stripMcpackMeta,
   stripReserved,
 } from '../src/canonical.js';
 import type { StrictSchema } from '../src/canonical.js';
@@ -445,14 +444,6 @@ describe('stripping', () => {
     expect(Object.getPrototypeOf(out)).toBeNull();
     expect({ ...out }).toEqual({ amount: 5, nested: { plan_handle: 'kept' } });
     expect(args.plan_handle).toBe('pln_x');
-  });
-
-  it('RA-11 (strip): every caller _meta key under mcpack/ is removed', () => {
-    const meta = { 'mcpack/idempotency-key': 'k', 'mcpack/execution-id': 'e', 'mcpack/anything': 1, progressToken: 7, 'other/mcpack/x': 2 };
-    const out = stripMcpackMeta(meta);
-    expect(Object.getPrototypeOf(out)).toBeNull();
-    expect({ ...out }).toEqual({ progressToken: 7, 'other/mcpack/x': 2 });
-    expect(stripMcpackMeta(undefined)).toBeUndefined();
   });
 });
 

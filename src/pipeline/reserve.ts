@@ -83,7 +83,9 @@ import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
-import { buildCallerEvidence, fitRecord, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, fitRecord, mergedCut, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
+import { metaEvidenceOf } from '../meta/evidence.js';
+import type { BuiltMetaEvidence, MetaJudgement } from '../meta/evidence.js';
 import type {
   ApprovalEvidence,
   CallerEvidencePhase,
@@ -100,7 +102,7 @@ import { JournalFailedError } from '../journal/fileops.js';
 import { D9_CAUSE_RULES, decisionUnavailable, evidenceUnavailable, rejectionConflict as rejectedWith } from '../evidence/buffer.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
-import { onceFor } from './stages.js';
+import { enforceView, onceFor } from './stages.js';
 import type { DurableOutcome, PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
 
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
@@ -571,6 +573,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   /** Under `raw`, a fresh copy of the call's canonical arguments for its `authorized` record. */
   const argsOf = (call: StagedCall): { readonly args?: unknown } =>
     profile === 'raw' ? { args: JSON.parse(call.canonicalArgs) as unknown } : {};
+  /**
+   * A live call's `meta` for its `authorized` record (contracts draft 3.5), from the gate's judgement of its `_meta`:
+   * none when the request had none, or under `minimal`, which drops it; `values` and `redacted` only under `raw`.
+   */
+  const metaOf = (ring: LoadedKeyRing, judged: MetaJudgement | undefined): { readonly meta?: BuiltMetaEvidence } =>
+    judged === undefined || profile === 'minimal' ? {} : { meta: metaEvidenceOf(judged, ring, profile === 'raw') };
 
   const evidence = (
     ring: LoadedKeyRing,
@@ -600,9 +608,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly wouldBe?: CallerEvidenceRecord['wouldBe'];
       readonly cumulativeSkipped?: CallerEvidenceRecord['cumulativeSkipped'];
       readonly cut?: readonly string[];
+      /** A live call's `authorized` record only (contracts draft 3.5): its `meta`; an omission adds `'meta'` to `cut`. */
+      readonly meta?: BuiltMetaEvidence;
     },
-  ): EvidenceRecord =>
-    buildCallerEvidence({
+  ): EvidenceRecord => {
+    const cut = input.meta?.omitted === true ? mergedCut(input.cut, 'meta') : input.cut;
+    return buildCallerEvidence({
       ts: input.now,
       phase: input.phase,
       decisionId: input.decisionId,
@@ -620,10 +631,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       facts: input.facts ?? null,
       ...(input.approval === undefined ? {} : { approval: input.approval }),
       ...(input.toolError === true ? { toolError: true as const } : {}),
+      ...(input.meta === undefined ? {} : { meta: input.meta.meta }),
       ...(input.wouldBe === undefined ? {} : { wouldBe: input.wouldBe }),
       ...(input.cumulativeSkipped === undefined ? {} : { cumulativeSkipped: input.cumulativeSkipped }),
-      ...(input.cut === undefined ? {} : { cut: input.cut }),
+      ...(cut === undefined ? {} : { cut }),
     });
+  };
 
   /**
    * A call's own `authorized` record, fitted to the record limit by steps 1 to 5 (contracts draft §5.3): it loses
@@ -988,6 +1001,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
               ...(watch?.wouldBe === undefined ? {} : { wouldBe: watch.wouldBe }),
               ...(watch?.cumulativeSkipped === undefined ? {} : { cumulativeSkipped: watch.cumulativeSkipped }),
               ...(watch?.rulesCapped === true ? { cut: ['rulesFired'] } : {}),
+              // What the gate forwarded of the caller's `_meta` (in watch, with what enforce would have dropped).
+              ...metaOf(ring, call.meta),
             }
           : {}),
       });
@@ -1025,6 +1040,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       argHash: argHashOf(ring, call), outcome: 'allow',
       ...(ruleOf(call.tool) === undefined ? {} : { rule: 'quota.reserved' }),
       planId: call.plan?.id ?? null, now: call.now, facts: factsOf(ring, call), scores: call.scores, ...argsOf(call),
+      // Its `meta` as enforce judges the keys: enforce's forwarded set and count, and no `wouldDrop`.
+      ...metaOf(ring, call.meta === undefined ? undefined : enforceView(call.meta)),
     });
     return fitRecord(store, record as CallerEvidenceRecord, 'enforce').fits;
   };
@@ -1123,6 +1140,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
               facts: factsOf(ring, call),
               scores: call.scores,
               ...argsOf(call),
+              ...metaOf(ring, call.meta),
             })),
           )
         : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12); its role is the
@@ -1251,7 +1269,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         keepUntil: call.now + UNCERTAIN_RETENTION_MS,
       };
       const authorized = onceFor(call.memo, ring, `authorized-reconcile\n${op.planId}\n${JSON.stringify(call.scores ?? null)}`, () =>
-        evidence(ring, {
+        fitted(evidence(ring, {
           phase: 'authorized',
           decisionId: call.decisionId,
           principal: call.principal,
@@ -1265,7 +1283,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           facts: factsOf(ring, call),
           scores: call.scores,
           ...argsOf(call),
-        }),
+          // A live call: it forwards the caller's `_meta` again, so its record says what (contracts draft 3.5); fitted
+          // as a call's own `authorized` record is, by steps 1 to 5.
+          ...metaOf(ring, call.meta),
+        }), 'enforce'),
       );
       const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
       const committed = await commitInTwo(store, withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] })).durable;

@@ -12,12 +12,13 @@ import type { StrictSchema } from './canonical.js';
 import type { Digest } from './crypto/digest.js';
 import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { createPipeline, createReservationQueue, judgeCallerMeta, reservedArgumentOf } from './pipeline/stages.js';
+import { createPipeline, createReservationQueue, forwardingNothing, judgeCallerMeta, reservedArgumentOf } from './pipeline/stages.js';
+import { metaEvidenceOf } from './meta/evidence.js';
 import { isRelayableToken } from './meta/classify.js';
 import type { MetaRuleView } from './meta/classify.js';
 import { createRelayHost } from './meta/relay.js';
 import type { ProgressChannel, ProgressRelay, ProgressToken } from './meta/relay.js';
-import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
+import type { CallerMeta, PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { genericRefusal, isUnavailable, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
 import type { LoadedKeyRing } from './keys/provider.js';
@@ -1045,6 +1046,12 @@ export function createGate(opts: GateOptions): Gate {
     readonly scores?: Readonly<Record<string, number>> | undefined;
     /** Stage 7: an engine's own cap dropped hits, so `rulesFired` is not every hit (contracts draft 5.3). */
     readonly rulesCapped?: boolean | undefined;
+    /**
+     * The caller's `_meta` as the gate judged it, on a refusal from stage 2 on (contracts draft 3.5): nothing is
+     * forwarded, so the record's `meta` has a null `hash` and every key counted in `dropped`. Never on `tool.unknown`,
+     * `call_tool.shape` or a refusal before the name is read.
+     */
+    readonly meta?: CallerMeta | undefined;
   }): Promise<void> => {
     const ring = contentKey();
     const { call } = input;
@@ -1079,6 +1086,7 @@ export function createGate(opts: GateOptions): Gate {
       holdId: null,
       policyHash: policy,
       facts: call === undefined || profile === 'minimal' ? null : callFacts(ruleOf(call.tool), call, ring),
+      ...(input.meta === undefined || profile === 'minimal' ? {} : { meta: metaEvidenceOf(forwardingNothing(input.meta), ring, profile === 'raw').meta }),
     });
     await commitDenied(store, record);
   };
@@ -1338,8 +1346,9 @@ export function createGate(opts: GateOptions): Gate {
     // relays nothing. It is released when the call settles or aborts, and on every exit before dispatch.
     const relay = retry ? undefined : takeRelay(caller, callerMeta, progress, signal);
     let outcome: Awaited<ReturnType<typeof pipeline>>;
+    let meta: CallerMeta | undefined;
     try {
-      const meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode, relay);
+      meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode, relay);
       outcome = await pipeline({
         decisionId,
         principal: caller,
@@ -1366,7 +1375,7 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
-      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call, scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped });
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call, scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta });
     }
     if (outcome.stage === 2) return deny(name);
     if (prompt !== undefined && !retry && outcome.stage === 8) {

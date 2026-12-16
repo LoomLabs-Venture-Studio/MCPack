@@ -34,6 +34,11 @@ export interface MetaClassification {
   readonly dropped: number;
   /** Watch only: the names forwarded that enforce mode would have dropped, sorted. Always empty in enforce. */
   readonly wouldDrop: readonly string[];
+  /**
+   * Watch only: what enforce mode would have forwarded, and its count of dropped keys (21A-23), for the record a watch
+   * copy predicts enforce would write (contracts draft 5.3, "Watch's `'record'` prediction"). Absent in enforce.
+   */
+  readonly enforced?: { readonly forwarded: Readonly<Record<string, unknown>>; readonly dropped: number };
 }
 
 const EMPTY: readonly string[] = Object.freeze([]);
@@ -160,6 +165,15 @@ export function classify(
   if (mode === 'watch') {
     const enforcedNames = new Set(enforced.map((c) => c.name));
     wouldDrop = chosen.filter((c) => !enforcedNames.has(c.name)).map((c) => c.name).sort();
+    const enforcedForwarded = Object.create(null) as Record<string, unknown>;
+    for (const candidate of enforced) enforcedForwarded[candidate.name] = candidate.value;
+    return {
+      forwarded,
+      received: seen.sort(),
+      dropped: names.length - chosen.length - relayedToken,
+      wouldDrop,
+      enforced: { forwarded: enforcedForwarded, dropped: names.length - enforced.length - relayedToken },
+    };
   }
   return {
     forwarded,

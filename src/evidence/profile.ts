@@ -2,12 +2,14 @@
  * The evidence profile (ADR-004 decision 7; board decision 14;
  * 19-FORMAT-DRAFT §3.2, §5): what an evidence record may disclose in clear.
  *
- * - `minimal`: keyed hashes only. `facts` is null and `args` absent, so
- *   nothing derived from the arguments appears unkeyed.
+ * - `minimal`: keyed hashes only. `facts` is null and `args` and `meta`
+ *   absent, so nothing derived from the arguments appears unkeyed.
  * - `facts` (the default): the facts the rulebook declares for the tool,
  *   computed by the gate (the target, the measure and its unit, the effect,
- *   the cumulative usage, `mixedScript`, `nonAscii`); `args` absent.
- * - `raw`: the declared facts and the arguments (`args`), an explicit opt-in.
+ *   the cumulative usage, `mixedScript`, `nonAscii`); `args` absent; `meta`
+ *   without `values` and `redacted` (names, counts and a keyed hash only).
+ * - `raw`: the declared facts, the arguments (`args`) and `meta` whole, an
+ *   explicit opt-in.
  *
  * **One enforcement point.** {@link withEvidenceProfile} applies the profile
  * to every evidence record as the gate's store commits it, so no writer can
@@ -36,6 +38,7 @@
  */
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
+import type { MetaEvidence } from '../contracts.js';
 import { fitFacts, truncatedFact } from '../approver/hold-view.js';
 import { holdFacts } from '../holds/admit.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
@@ -94,8 +97,10 @@ export function rawArgs(call: { readonly canonicalArgs: string }): unknown {
 /**
  * `store`, except that every caller record a batch writes discloses only
  * what `profile` allows: under `minimal` its `facts` become null and `args`
- * is dropped; under `facts`, `args` is dropped; `raw` changes nothing. Gate
- * records carry neither and pass unchanged.
+ * and `meta` are dropped; under `facts`, `args` is dropped and `meta` keeps
+ * its names, count and hash, without `meta.values` and `meta.redacted`
+ * (contracts draft 3.5); `raw` changes nothing. Gate records carry none of
+ * them and pass unchanged.
  *
  * @since v2.0 (Phase 19)
  */
@@ -104,8 +109,21 @@ export function withEvidenceProfile(store: StateStore, profile: EvidenceProfile)
   return mapEvidence(store, (record) => {
     if (!('principalKey' in record)) return record;
     const dropFacts = profile === 'minimal' && record.facts !== null;
-    if (!dropFacts && !Object.hasOwn(record, 'args')) return record;
-    const { args: _args, ...rest } = record;
-    return Object.freeze({ ...rest, facts: profile === 'minimal' ? null : record.facts }) as typeof record;
+    const meta = metaFor(profile, record.meta);
+    if (!dropFacts && !Object.hasOwn(record, 'args') && meta === record.meta) return record;
+    const { args: _args, meta: _meta, ...rest } = record;
+    return Object.freeze({
+      ...rest,
+      facts: profile === 'minimal' ? null : record.facts,
+      ...(meta === undefined ? {} : { meta }),
+    }) as typeof record;
   }, true);
+}
+
+/** A record's `meta` as `profile` (not `raw`) allows it: none under `minimal`; under `facts`, without its values. */
+function metaFor(profile: Exclude<EvidenceProfile, 'raw'>, meta: MetaEvidence | undefined): MetaEvidence | undefined {
+  if (meta === undefined || profile === 'minimal') return undefined;
+  if (!Object.hasOwn(meta, 'values') && !Object.hasOwn(meta, 'redacted')) return meta;
+  const { values: _values, redacted: _redacted, ...kept } = meta;
+  return Object.freeze(kept);
 }

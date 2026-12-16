@@ -87,6 +87,8 @@ const SLICE = [
   'RESERVED_RULE_IDS',
   // 21A-21a (§15.5)
   'META_LIMITS',
+  // 21A-23 (§9.1): a caller record's `meta`
+  'MetaEvidence',
   ...MOVED,
 ];
 
@@ -283,7 +285,7 @@ describe('signed values (contracts draft §7, §8.1)', () => {
     expect(text).not.toContain('budgetKey');
   });
 
-  it('PERSISTED_LIMITS is v0\'s 19 limits, the eight signed identity limits (§7) and Phase 21\'s heldPrincipalBytes, exactly', () => {
+  it('PERSISTED_LIMITS is v0\'s 19 limits, the eight signed identity limits (§7) and Phase 21\'s heldPrincipalBytes and metaEvidenceBytes, exactly', () => {
     expect({ ...PERSISTED_LIMITS }).toEqual({
       toolNameBytes: 128,
       goalChars: 500,
@@ -313,6 +315,7 @@ describe('signed values (contracts draft §7, §8.1)', () => {
       principalClaims: 64,
       claimNameBytes: 256,
       heldPrincipalBytes: 2048,
+      metaEvidenceBytes: 4096,
     });
   });
 });

@@ -65,6 +65,8 @@ export type {
   CallerEvidenceRecord,
   // Phase 21 — where enforce mode would have refused or held a watch call (docs/contracts.md §9.10)
   WouldBeStage,
+  // Phase 21 — what a caller record says about the request's `_meta` (docs/contracts.md §4.5)
+  MetaEvidence,
   GateEvidenceRecord,
   EvidencePhase,
   // Phase 20 — the two halves of EvidencePhase, as docs/contracts.md's contract map lists them (20-RV-5)
