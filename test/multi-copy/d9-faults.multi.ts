@@ -73,7 +73,7 @@ const rulebook = {
   rollingCaps: [{ id: 'ping.hourly', tools: ['ping'], windowSeconds: 3600, calls: 1000000 }],
 };
 writeFileSync(cfg.manifestFile, JSON.stringify({
-  mcpackManifest: 1, deployment: { id: 'd9-faults', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
+  mcpackManifest: 1, deployment: { id: 'd9-faults', generation: cfg.generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
 }));
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
@@ -167,13 +167,15 @@ async function faultDeployment(journalDir?: string) {
     effects(): number {
       return existsSync(effectsFile) ? readFileSync(effectsFile, 'utf8').split('\n').filter((l) => l !== '').length : 0;
     },
-    async start(opts: { readonly fileLimitKiB?: number; readonly reserveFreeBytes?: number } = {}): Promise<JournalProcess> {
+    // `generation`: copies whose configuration differs (fingerprint 2 covers the effective D9 limits, the free-space
+    // reserve among them) can't share a generation, so a start with another reserve names a higher one.
+    async start(opts: { readonly fileLimitKiB?: number; readonly reserveFreeBytes?: number; readonly generation?: number } = {}): Promise<JournalProcess> {
       const configFile = join(root, 'child.json');
       writeFileSync(
         configFile,
         JSON.stringify({
           dist: pathToFileURL(DIST).href, journalDir: dir, manifestFile: join(root, 'manifest.json'), effectsFile, keys,
-          reserveFreeBytes: opts.reserveFreeBytes ?? null,
+          reserveFreeBytes: opts.reserveFreeBytes ?? null, generation: opts.generation ?? 1,
         }),
       );
       const node = [process.execPath, '--disable-warning=ExperimentalWarning', childFile, configFile];
@@ -264,7 +266,7 @@ describe('T-D1: a write the disk refuses (real processes)', () => {
     await reserved.kill();
 
     // With the reserve set to zero (internal), calls run until the volume is full.
-    const filling = await d.start({ reserveFreeBytes: 0 });
+    const filling = await d.start({ reserveFreeBytes: 0, generation: 2 });
     for (let n = 0; n < 3; n += 1) expect((await call(filling, n)).isError).toBe(false);
     const filler = join(base, 'filler');
     const handle = await open(filler, 'w');
@@ -286,7 +288,7 @@ describe('T-D1: a write the disk refuses (real processes)', () => {
 
     // Room again, and a restart: nothing unwritten counts.
     await unlink(filler);
-    const restarted = await d.start({ reserveFreeBytes: 0 });
+    const restarted = await d.start({ reserveFreeBytes: 0, generation: 2 });
     await restartCounts(restarted, () => d.effects(), ran);
   });
 });
