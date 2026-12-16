@@ -130,3 +130,7 @@ Draft §2.3 in full, §2.1's row 6 (plans), §2.9's last bullet (a live enforce 
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-19-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-18's review): 21A-18's admission helpers, compaction and the switch's carried-list measure take the key prefix as an argument and were tested with `admission/watch/user/` at helper, compaction and measure level; watch still writes `admission/user/`. When this plan moves watch to its own prefix, pass it through those helpers (don't copy them), and add one end-to-end test of a watch copy's admission record surviving a content-key switch and compaction.
+</cto_notes>
