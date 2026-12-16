@@ -1,7 +1,8 @@
 /**
  * The agent's check-back, stage 3 (ADR-003 §5.5; 18-10): CB-1, CB-2, CB-4,
  * CB-5, CB-6, H-2, H-7 and the status table. A check-back only reads: it
- * never runs, forwards or reserves anything. Time is a hand-moved gate clock;
+ * never runs, forwards or reserves anything. MT-7 (21A-24a): the stored result
+ * is returned with its `_meta` filtered (contracts draft 3.7). Time is a hand-moved gate clock;
  * nothing waits on a timer.
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -280,6 +281,43 @@ describe('check-back (stage 3)', () => {
     // An ungated tool whose schema declares either reserved name stops startup.
     expect(reservedArgumentOf({ properties: { hold_id: {} } })).toBe('hold_id');
     expect(reservedArgumentOf({ properties: { plan_handle: {} } })).toBe('plan_handle');
+  });
+
+  it('MT-7 (21A-24a): a stored result is returned with its _meta filtered, one sealed before the change included; what is stored is unchanged; a stored error too', async () => {
+    const f = fixture();
+    const id = await f.hold(ALICE, await f.plan(ALICE, ['push']));
+    // Sealed as the tool answered it, which is what a hold completed before Phase 21 holds.
+    const stored: CallToolResult = {
+      content: [
+        { type: 'text', text: 'pushed', _meta: { 'mcp/www_authenticate': 'Bearer realm="x"', 'example.com/k': 'part' } },
+        { type: 'resource', resource: { uri: 'file:///log.txt', text: 'log', _meta: { 'mcpack/execution-id': 'exe_x', www_authenticate: 'y', keep: 1 } } },
+      ],
+      structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+      _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'upstream', version: '1' }, 'x/WWW-Authenticate': 'z', 'example.com/region': 'eu' },
+    };
+    await f.complete(id, stored);
+    const filtered: CallToolResult = {
+      content: [
+        { type: 'text', text: 'pushed', _meta: { 'example.com/k': 'part' } },
+        { type: 'resource', resource: { uri: 'file:///log.txt', text: 'log', _meta: { keep: 1 } } },
+      ],
+      structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+      _meta: { 'example.com/region': 'eu' },
+    };
+    for (let i = 0; i < 3; i += 1) {
+      const out = await f.call(ALICE, 'push', { hold_id: id });
+      expect(out.stage).toBe(3);
+      expect(out.result).toEqual(filtered);
+    }
+    expect(await f.holdStore.readResult(id, (await f.holdStore.read(id))!)).toEqual(stored);
+
+    expect(f.upstream.received).toHaveLength(0);
+
+    // A stored error answers the same way, on another tool's hold (its own fixture: one run's decision per store).
+    const g = fixture();
+    const other = body((await g.call(ALICE, 'export_report', { name: 'r', plan_handle: await g.plan(ALICE, ['export_report']) })).result).hold_id!;
+    await g.complete(other, { content: [{ type: 'text', text: 'export failed' }], isError: true, _meta: { 'mcp/related': 1, ok: true } });
+    expect((await g.call(ALICE, 'export_report', { hold_id: other })).result).toEqual({ content: [{ type: 'text', text: 'export failed' }], isError: true, _meta: { ok: true } });
   });
 
   it('the status table: every final status has its fixed answer, and a pending hold past its expiry reads as expired before the sweep', async () => {

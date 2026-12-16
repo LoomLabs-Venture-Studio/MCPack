@@ -6,6 +6,7 @@ import type { Client } from '@modelcontextprotocol/client';
 import { deepenConfig, isConfigSnapshot } from './enforce/snapshot.js';
 import { META_PROGRESS_TOKEN } from './meta/classify.js';
 import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from './meta/keys.js';
+import { filterResultMeta } from './meta/result.js';
 import { describeValue } from './roles.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
@@ -329,6 +330,22 @@ const NO_ANSWER = new WeakSet<CallToolResult>();
  */
 export function isNoAnswer(result: CallToolResult): boolean {
   return NO_ANSWER.has(result);
+}
+
+/**
+ * A backend's result as it goes back (contracts draft 3.7, A-15): its `_meta` filtered ({@link filterResultMeta}), the
+ * same object when nothing is removed. Provenance first: whether it is a failure a backend made itself
+ * ({@link isNoAnswer}) is read from the original before it is filtered, since the mark is kept by object identity, and
+ * a filtered copy of one keeps the mark. Nothing here marks any other result: a tool's text that looks like a gate
+ * failure is still the tool's answer.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function filteredResult(result: CallToolResult): CallToolResult {
+  const noAnswer = NO_ANSWER.has(result);
+  const filtered = filterResultMeta(result);
+  if (noAnswer) NO_ANSWER.add(filtered);
+  return filtered;
 }
 
 /**
