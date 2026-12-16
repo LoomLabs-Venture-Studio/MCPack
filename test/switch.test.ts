@@ -10,7 +10,8 @@
  */
 import { randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
@@ -50,6 +51,7 @@ import type { MCPackConfig } from '../src/types.js';
 import { ALICE, BOB, journalEvidence, journalHome, json, key, lockTable, memoryLocks, OPS, person, ring, RULEBOOK as RULEBOOK_GATE, startGate, T0 } from './support/journal-gate.js';
 import { textOf } from './support/counting-upstream.js';
 import type { GateKeys, JournalHome } from './support/journal-gate.js';
+import { smallJournal, withNewerBatch } from './support/journal-builder.js';
 
 const homes: JournalHome[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -806,6 +808,24 @@ describe('T-M5 (switch form): switches with several copies', () => {
     expect(await readJournalSetting('/nonexistent/journal', createFileOps())).toBeNull();
     void KEPT_FILE;
     void COMPACTION_KEY;
+  });
+});
+
+describe('21A-02: readJournalSetting refuses a newer format', () => {
+  it('a journal with a batch of a newer format is refused with the newer-version text, not read as the setting before it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mcpack-sw-newer-'));
+    try {
+      const { bytes } = withNewerBatch(smallJournal(2), 3);
+      writeFileSync(join(dir, 'journal'), bytes);
+      await expect(readJournalSetting(join(dir, 'journal'), createFileOps())).rejects.toThrow(
+        'MCPack: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.',
+      );
+      // Without the newer batch, the same journal reads its setting.
+      writeFileSync(join(dir, 'journal'), smallJournal(2).bytes());
+      expect((await readJournalSetting(join(dir, 'journal'), createFileOps()))?.alg).toBe('sha384');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

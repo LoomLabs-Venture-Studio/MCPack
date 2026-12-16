@@ -99,7 +99,7 @@ import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from
 import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { openJournalLocks } from './locks.js';
-import { discardListAfter, inspectJournal, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { discardListAfter, inspectJournal, newerFormatMessage, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────
@@ -792,8 +792,12 @@ export interface JournalVerifyJson {
   }[];
   /** An incomplete last batch (a write in progress, or a torn tail the next start repairs); not damage. */
   readonly tail: { readonly offset: number; readonly bytes: number; readonly afterSeq: number } | null;
-  /** The first damage, the discard list of a truncation after its `afterSeq`, and the list's digest; null when there is none. */
-  readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | null;
+  /**
+   * The first damage, the discard list of a truncation after its `afterSeq`, and the list's digest; null when there is none.
+   * For a batch of a newer format (`kind` `newer_format`, 21A §4) it is the newer-version text in `description` and nothing
+   * else to act on: no `discard` and no `discardDigest`.
+   */
+  readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | JournalDamage | null;
   /** Only with `--checkpoints` (19-13): the comparison with the checkpoints file. */
   readonly checkpoints?: JournalVerifyCheckpointsJson;
 }
@@ -880,8 +884,21 @@ function verifyJson({ report, start }: Verified): JournalVerifyJson {
     damage:
       report.damage === null
         ? null
-        : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard! },
+        : report.damage.kind === 'newer_format'
+          ? report.damage
+          : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard! },
   };
+}
+
+/** Prints a newer format's refusal on stderr exactly as startup words it (no `mcpack:` prefix) and returns `code`. */
+function refuseNewer(ctx: Ctx, report: JournalReport, code: number): number {
+  ctx.io.stderr.write(`${forTerminal(report.message!)}\n`);
+  return code;
+}
+
+/** Whether the report stopped at a batch of a newer format (21A, §4): not damage, nothing to truncate or restore around. */
+function isNewerFormat(report: JournalReport): boolean {
+  return report.damage?.kind === 'newer_format';
 }
 
 /** "journal: 18,224 records in 2,113 batches, seq 1–18224, evidence 1–6031; setting sha384 c3/p1 since seq 1" (§9). */
@@ -972,6 +989,8 @@ function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
 function verifyText(root: string, verified: Verified): string[] {
   const { report } = verified;
   const lines = [summaryLine(verified)];
+  // A newer format goes to stderr in journalVerify, in place of the damage and option lines.
+  if (isNewerFormat(report)) return lines;
   if (report.damage === null) {
     lines.push('damage: none');
     if (report.tornTail !== null) {
@@ -1016,6 +1035,7 @@ async function journalVerify(dir: string, json: boolean, checkpointsFile: string
   if (json) ctx.io.stdout.write(`${asciiJson(compared === undefined ? verifyJson(verified) : { ...verifyJson(verified), checkpoints: compared })}\n`);
   else {
     for (const line of verifyText(root, verified)) ctx.out(line);
+    if (isNewerFormat(verified.report)) refuseNewer(ctx, verified.report, MCPACK_EXIT.invalid);
     if (compared !== undefined) for (const line of checkpointsText(compared)) ctx.out(line);
   }
   return verified.report.damage === null && (compared?.divergence ?? null) === null ? MCPACK_EXIT.ok : MCPACK_EXIT.invalid;
@@ -1148,6 +1168,7 @@ export const RESTORE_TEMP_FILE = 'journal.restore.tmp';
 
 /** One line about a journal's state, for the restore's plan. */
 function stateText(report: JournalReport, verified: Verified): string {
+  if (isNewerFormat(report)) return report.message!.replace(/^MCPack: /, '');
   if (report.damage !== null) return `damaged at byte offset ${report.damage.offset} (${report.damage.description})`;
   const summary = summaryLine(verified).replace(/^journal: /, '');
   return report.tornTail === null ? `${summary}; verifies clean` : `${summary}; verifies, with an incomplete last batch`;
@@ -1184,6 +1205,7 @@ async function restoreLocked(root: string, backup: string, yes: boolean, ctx: Ct
     await withFd(ops, source, async () => copyRange(ops, source, 0, (await ops.stat(backup)).size, temp));
     const copied: Verified = (await verifyOnce(temp, ops))!;
     const report = copied.report;
+    if (isNewerFormat(report)) return refuseNewer(ctx, report, MCPACK_EXIT.refused);
     if (report.damage !== null) {
       return ctx.fail(
         `the backup's journal is damaged, so nothing was restored: byte offset ${report.damage.offset}: ${report.damage.description}`,
@@ -1251,6 +1273,11 @@ async function journalAcceptTruncation(dir: string, afterSeqText: string, given:
 async function acceptLocked(root: string, afterSeq: number, given: string, yes: boolean, ctx: Ctx): Promise<number> {
   const { ops } = ctx;
   const path = join(root, JOURNAL_FILE);
+
+  // 0. A batch of a newer format is a newer MCPack's work, not damage: never a truncation (21A, §4). The whole file is
+  // read first, because the discard list below can't see a batch it can't decode and would offer to cut it.
+  const newer = await inspectJournal(path, ops);
+  if (isNewerFormat(newer)) return refuseNewer(ctx, newer, MCPACK_EXIT.refused);
 
   // 1. The discard list, recomputed now, must be the one the operator was shown (TM-41).
   let computed: Awaited<ReturnType<typeof discardListAfter>>;
@@ -1352,6 +1379,7 @@ async function clockResetLocked(root: string, yes: boolean, ctx: Ctx): Promise<n
 
   // 1. The request goes after the journal's last batch, so the journal must verify to its end.
   const report = await inspectJournal(path, ops);
+  if (isNewerFormat(report)) return refuseNewer(ctx, report, MCPACK_EXIT.refused);
   if (report.damage !== null) {
     return ctx.fail(
       `the journal is damaged at byte offset ${report.damage.offset}: ${report.damage.description}. Recover it first ` +

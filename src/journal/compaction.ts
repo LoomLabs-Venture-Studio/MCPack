@@ -891,6 +891,7 @@ export async function checkBeforeJournal(
       }
     },
   });
+  if (report.damage?.kind === 'newer_format') throw new Error(report.message!);
   if (report.damage !== null || report.headSeq !== replaced || report.head !== r.prev) return refuse(`its ${KEPT_FILE} file doesn't verify up to the snapshot's link`);
   if (report.evidenceSeq !== r.evidenceSeq - 1 || report.evidenceHead !== r.evidencePrev) return refuse(`its ${KEPT_FILE} file's evidence chain doesn't reach the snapshot's link`);
   const keptFrom: number | null = snapshotAt; // set in onBatch, which the compiler doesn't follow

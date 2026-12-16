@@ -34,6 +34,7 @@ import {
   type UnchainedRecord,
 } from '../src/journal/chain.js';
 import {
+  BATCH_MAGIC,
   checkRecordShape,
   decodeHeader,
   decodePayload,
@@ -41,6 +42,7 @@ import {
   encodeBatch,
   encodeRecord,
   EVIDENCE_PHASES,
+  FORMAT_VERSION,
   hasDuplicateKey,
   HEADER_BYTES,
   isHashSetting,
@@ -52,6 +54,7 @@ import {
   MAX_SEQ,
   parseDigest,
   parseKeyedDigest,
+  READ_FORMATS,
   type ChainedEvidence,
   type EvidenceEnvelope,
   type JournalRecord,
@@ -68,6 +71,8 @@ import {
   eventRecord,
   firstCheckpoint,
   flipByte,
+  formatOf,
+  formatOneJournal,
   framesOf,
   gateRecord,
   headerBytes,
@@ -313,13 +318,52 @@ describe('JR-2: a checksum mismatch makes the batch invalid; unknown flags are d
     expect(decodeHeader(withHeader(batch.bytes, { flags: 2 }))).toEqual({
       ok: false,
       problem: 'flags',
-      fields: { format: 1, flags: 2, writer: 1, firstSeq: batch.firstSeq, count: 4 },
+      fields: { format: 2, flags: 2, writer: 1, firstSeq: batch.firstSeq, count: 4 },
     });
-    expect(decodeHeader(withHeader(batch.bytes, { format: 2 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 2 } });
+    expect(decodeHeader(withHeader(batch.bytes, { format: 3 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 3 } });
+    expect(decodeHeader(withHeader(batch.bytes, { format: 0 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 0 } });
   });
 });
 
 // ── JR-3 ─────────────────────────────────────────────────────────────────────
+
+describe('21A-02: journal format 2 is written, formats 1 and 2 are read (§4, A-26)', () => {
+  it('every batch the code writes carries format 2, and nothing else in the header or framing changed', () => {
+    expect(FORMAT_VERSION).toBe(2);
+    expect([...READ_FORMATS]).toEqual([1, 2]);
+    const b = smallJournal(2);
+    for (const batch of b.batches) {
+      expect(formatOf(batch.bytes)).toBe(2);
+      expect([...batch.bytes.subarray(0, 4)]).toEqual([...BATCH_MAGIC]);
+      expect(decodeHeader(batch.bytes).ok).toBe(true);
+    }
+    // The same bytes, with format 1 in the header, decode to the same batch (both checksums cover the rest).
+    const one = formatOneJournal(b.batches);
+    const first = b.batches[1] as BuiltBatch;
+    const as1 = one.subarray(first.offset, first.offset + first.length);
+    expect(formatOf(as1)).toBe(1);
+    expect(decodeHeader(as1).ok).toBe(true);
+    expect(batchEqualAfterHeader(as1, first.bytes)).toBe(true);
+  });
+
+  it('formats 1 and 2 decode; 0 and anything above 2 are refused with the fields as written', () => {
+    const batch = smallJournal(1).batches[1] as BuiltBatch;
+    for (const format of [1, 2]) expect(decodeHeader(withHeader(batch.bytes, { format })).ok).toBe(true);
+    for (const format of [0, 3, 4, 65_535]) {
+      expect(decodeHeader(withHeader(batch.bytes, { format }))).toMatchObject({ ok: false, problem: 'format', fields: { format } });
+    }
+  });
+});
+
+/** Whether two batches' bytes are equal after the header's format and header checksum (bytes 4–5 and 40–43). */
+function batchEqualAfterHeader(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if ((i >= 4 && i < 6) || (i >= 40 && i < 44)) continue;
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 describe('JR-3: §2.4 hash input [PUBLIC, STABLE]', () => {
   // Fixed vectors: canonical text written out by hand, digests computed once with node:crypto alone

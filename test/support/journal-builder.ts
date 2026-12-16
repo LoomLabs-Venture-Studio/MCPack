@@ -24,6 +24,7 @@ import {
   BATCH_MAGIC,
   encodeBatch,
   encodeRecord,
+  FORMAT_VERSION,
   HEADER_BYTES,
   type JournalRecord,
 } from '../../src/journal/format.js';
@@ -287,7 +288,7 @@ export function headerBytes(fields: {
 }): Buffer {
   const h = Buffer.alloc(HEADER_BYTES);
   h.set(fields.magic ?? BATCH_MAGIC, 0);
-  h.writeUInt16LE(fields.format ?? 1, 4);
+  h.writeUInt16LE(fields.format ?? FORMAT_VERSION, 4);
   h.writeUInt16LE(fields.flags ?? 0, 6);
   h.writeUInt32LE(fields.writer ?? 1, 8);
   h.writeBigUInt64LE(fields.firstSeq, 12);
@@ -308,4 +309,29 @@ export function withHeader(batch: Uint8Array, change: { readonly flags?: number;
   if (change.time !== undefined) out.writeBigUInt64LE(change.time, 28);
   out.writeUInt32LE(batchChecksum(out.subarray(0, 40)), 40);
   return out;
+}
+
+// ── Formats ──────────────────────────────────────────────────────────────────
+
+/** The header's format byte of the batch at the start of `bytes`. */
+export function formatOf(bytes: Uint8Array): number {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).readUInt16LE(4);
+}
+
+/**
+ * The journal as Phase 20 wrote it: every batch format 1. Only the header's version number differs from what the
+ * writer produces now (21A, §4), so this is the real format-1 shape, built from today's batches.
+ */
+export function formatOneJournal(batches: readonly BuiltBatch[]): Uint8Array {
+  return Buffer.concat(batches.map((batch) => withHeader(batch.bytes, { format: 1 })));
+}
+
+/**
+ * `b`'s journal followed by one more batch, correctly chained, whose header names `format` (a newer MCPack's batch
+ * when above 2). The builder moves on, so the batch is its last.
+ */
+export function withNewerBatch(b: JournalBuilder, format = 3): { readonly bytes: Uint8Array; readonly newer: BuiltBatch } {
+  const before = b.bytes();
+  const newer = b.add([stateRecord(`usage/${keyedTag('sha384', 'c1', 'ee')}`, { used: 1 })]);
+  return { bytes: Buffer.concat([before, withHeader(newer.bytes, { format })]), newer };
 }

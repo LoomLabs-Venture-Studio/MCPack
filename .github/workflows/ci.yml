@@ -182,7 +182,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      # Full history: test/multi-copy/format2.multi.ts builds Phase 20's main (a58cc87) from git to run a pre-21A copy.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:

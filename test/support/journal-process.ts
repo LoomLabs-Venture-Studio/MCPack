@@ -65,7 +65,8 @@ export interface JournalDeployment {
   readonly holdSweepMs: number;
   /** Every line the counting upstream logged, across processes. */
   upstream(): UpstreamLine[];
-  start(): Promise<JournalProcess>;
+  /** `dist`: another built package (a `file:` URL ending in `/`; 21A-02's `priorBuildDist`), default this checkout's `dist/`. */
+  start(options?: { readonly dist?: string }): Promise<JournalProcess>;
 }
 
 const CHILD = String.raw`
@@ -204,12 +205,12 @@ export function journalDeployment(root: string, opts: { readonly holdSweepMs?: n
         .filter((line) => line !== '')
         .map((line) => JSON.parse(line) as UpstreamLine);
     },
-    async start() {
+    async start(start = {}) {
       const configFile = join(root, 'child.json');
       writeFileSync(
         configFile,
         JSON.stringify({
-          dist: pathToFileURL(DIST).href,
+          dist: start.dist ?? pathToFileURL(DIST).href,
           journalDir: deployment.journalDir,
           manifestFile: join(root, 'manifest.json'),
           tokenFile: join(root, 'developer-token'),
