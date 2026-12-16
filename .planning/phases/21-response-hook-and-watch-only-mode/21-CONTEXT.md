@@ -356,3 +356,7 @@ Research: `.planning/AGENT-IDENTITY-SPIKE.md`.
 - **Process wrappers:** `setarch`, `i386`, `x86_64`, `linux32`, `linux64`, `prlimit`, `script`, `watch`, `sg`, `newgrp`, `dbus-run-session`, `ip`, `find`, `capsh`, `pkexec`; on macOS `arch`, `sandbox-exec`, `caffeinate`, `osascript`.
 
 Q2 (the native form's header test) and Q3 (the reference layout's `HOME`) were open when this was recorded.
+
+## Board decision: Q2, the native form's header test is strict (2026-12-16)
+
+The board chose the strict native test ("strict native"): a native upstream program must be this machine's own executable format and processor with a well-formed header, not merely start with an ELF or Mach-O header. On Linux: an ELF file whose class, byte order and machine match the running process and whose type is an executable or a shared object; on macOS: a 64-bit Mach-O executable for this processor, or a universal binary with a slice for it. Anything else fails `upstream` (it would otherwise run through `/bin/sh` or an emulator). `binfmt_misc` isn't read (documented; a 2.1 item). Consequence to document: an x86_64-only program on an Apple Silicon Mac (run through Rosetta) is refused. The board asked whether Q1 and Q2 could be overridden per deployment ("allow this perl process on this mcpack server"); that question was open when this was recorded.
