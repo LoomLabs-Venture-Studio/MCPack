@@ -394,3 +394,7 @@ A runtime-aware Python form for the `upstream` check (Python started isolated, `
 ## Board decision: HTTP upstreams in 21B (2026-12-16)
 
 The board moved HTTP upstreams (proxy mode connecting to a remote MCP server's URL) from 2.1 into 2.0, as the lead item of 21B's contracts draft ("yes add http upstreams to 21b"). 1.0's Stripe harness never did this: it started `npx @stripe/mcp` locally over stdio, and that process called Stripe's API; hosted MCP servers can't be fronted at all in 2.0 as built. The scope the draft settles, and success criterion 4, are in `ROADMAP.md` under Phase 21B. 21A's signed contracts are unchanged.
+
+## Board decision: the README roadmap keeps cluster mode (2026-12-16)
+
+21A-27c's board checkpoint forbids the operator docs to promise a cluster mode; the README's Roadmap line "**After 2.0:** copies of one deployment on several machines (a cluster mode)" predates it. The board chose to keep it as written ("a keep"): a roadmap direction, not a promise in the operator docs. The other README lines 27c rewrote don't promise it.
