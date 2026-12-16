@@ -46,6 +46,13 @@ import {
   buildCallerEvidence,
   buildClockEvidence,
   buildGateEvidence,
+  carryEvidenceShape,
+  commitDenied,
+  committedBytesOf,
+  evidenceKey,
+  fitRecord,
+  mapEvidence,
+  recordBytesOf,
   toolRefOf,
   UNCHAINED,
   withRecords,
@@ -58,6 +65,9 @@ import { createHttpEdge } from '../src/transport/http-edge.js';
 import { MCPackStdioTransport } from '../src/transport/stdio.js';
 import type { MCPackConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
+import { padded, paddedTo, shapedStore, worstName, worstRecord, worstText } from './support/record-limits.js';
+import { seeded } from '../src/conformance/seeded.js';
+import { decidingFirst } from '../src/pipeline/stages.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { DECISION_ID, decisionIdOf, scanRefusal } from './support/ingress-answers.js';
 import { createStdioPair } from './support/line-transport.js';
@@ -1037,5 +1047,290 @@ describe('21A-05: fittingArgHash names the method it was given', () => {
     expect(fittingArgHash(active, hash, alg)).toBe(hash);
     for (const other of (['sha256', 'sha384', 'sha512'] as const).filter((a) => a !== alg)) expect(fittingArgHash(active, hash, other)).toBeNull();
     expect(fittingArgHash(ring('c2'), hash, alg)).toBeNull();
+  });
+});
+
+// ─── 21A-07a: exact record fitting and the `cut` field (contracts draft §5.3) ──────
+
+describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says what was lost', () => {
+  const LIMIT = PERSISTED_LIMITS.recordBytes;
+  const sizeOf = (store: StateStore, record: CallerEvidenceRecord): number => committedBytesOf(store, record);
+  /** What the writer measures, from the record's own key, for a record the store actually commits. */
+  const writerBytes = (record: CallerEvidenceRecord): number => recordBytesOf(evidenceKey(record), record);
+
+  it('RC-1: the measure is the writer\'s own, after the upstream stamp and the profile: 16,384 is written, 16,385 is not', async () => {
+    const store = shapedStore('raw', 'u'.repeat(64));
+    const base = worstRecord({ phase: 'authorized', rules: 1, args: { text: 'a' } });
+    for (const [delta, writes] of [[-1, true], [0, true], [1, false]] as const) {
+      const record = paddedTo(store, { ...base, decisionId: `dec_${delta + 2}` } as CallerEvidenceRecord, LIMIT + delta);
+      expect(sizeOf(store, record)).toBe(LIMIT + delta);
+      // The stamp is counted: the record as built is shorter than what the writer sees.
+      expect(writerBytes(record)).toBeLessThan(sizeOf(store, record));
+      const committed = await store.commit(withRecords({ put: {} }, { evidence: [record] }));
+      expect(committed.ok, JSON.stringify(committed)).toBe(writes);
+    }
+  });
+
+  it('RC-2: an enforce record (steps 1 to 5) at 16,383 and 16,384 is returned as built; at 16,385 it keeps its arguments and rules and does not fit', () => {
+    const store = shapedStore();
+    const base = worstRecord({ phase: 'authorized', rules: 1, args: { text: 'a' } });
+    for (const target of [LIMIT - 1, LIMIT]) {
+      const record = paddedTo(store, base, target);
+      expect(fitRecord(store, record, 'enforce')).toEqual({ record, fits: true, bytes: target });
+    }
+    const over = paddedTo(store, base, LIMIT + 1);
+    const fitted = fitRecord(store, over, 'enforce');
+    expect(fitted.fits).toBe(false);
+    expect(fitted.record.args).toEqual({ text: 'a' });
+    expect(fitted.record.rulesFired).toEqual(over.rulesFired);
+    expect(fitted.record).not.toHaveProperty('cut');
+  });
+
+  it('RC-3: a denied record one byte over loses its scores first, and keeps its arguments when that fits; `cut` is exact and its marker is counted', () => {
+    const store = shapedStore();
+    const base = worstRecord({ phase: 'denied', rules: 2, scores: 16, args: { text: 'keep me' } });
+    const over = paddedTo(store, base, LIMIT + 1);
+    // Step 4: the scores past the first 4 names, in sorted order.
+    const names = Object.keys(over.scores!).sort();
+    const four = Object.fromEntries(names.slice(0, 4).map((n) => [n, over.scores![n]!]));
+    const afterFour = { ...over, scores: four, cut: ['scores'] } as CallerEvidenceRecord;
+    expect(sizeOf(store, afterFour)).toBeLessThan(LIMIT);
+    const fitted = fitRecord(store, over, 'denied');
+    expect(fitted.fits).toBe(true);
+    expect(fitted.record.cut).toEqual(['scores']);
+    expect(Object.keys(fitted.record.scores!)).toEqual(Object.keys(four));
+    expect(fitted.record.args).toEqual({ text: 'keep me' });
+    expect(fitted.bytes).toBe(sizeOf(store, fitted.record));
+    expect(fitted.bytes).toBeLessThanOrEqual(LIMIT);
+  });
+
+  /** The record with `cut`'s steps applied by hand, the oracle the stopping tests compare the fitting code with. */
+  const byHand = (record: CallerEvidenceRecord, step: number): CallerEvidenceRecord => {
+    const r: Record<string, unknown> = { ...record };
+    const cut = new Set<string>();
+    const meta = { ...(r['meta'] as Record<string, unknown>) };
+    if (step >= 1) {
+      delete meta['values'];
+      delete meta['redacted'];
+      cut.add('meta');
+    }
+    if (step >= 2) delete meta['wouldDrop'];
+    if (step >= 3) meta['received'] = [];
+    if (step >= 4) {
+      const names = Object.keys(record.scores!).sort().slice(0, 4);
+      r['scores'] = Object.fromEntries(names.map((n) => [n, record.scores![n]]));
+      cut.add('scores');
+    }
+    if (step >= 5) delete r['scores'];
+    if (step >= 6) {
+      delete r['args'];
+      cut.add('args');
+    }
+    if (step >= 7) {
+      r['rulesFired'] = record.rulesFired.slice(0, 4);
+      cut.add('rulesFired');
+    }
+    r['meta'] = meta;
+    r['cut'] = [...cut].sort();
+    return r as unknown as CallerEvidenceRecord;
+  };
+
+  it('RC-4: fitting stops at the first step after which the record fits, counting each step\'s marker (steps 1 to 7, each at its exact byte)', () => {
+    const store = shapedStore();
+    const meta = {
+      received: Array.from({ length: 16 }, (_, i) => worstName(i)),
+      dropped: 3,
+      wouldDrop: ['x-b3', 'x-trace'],
+      hash: `hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}`,
+      values: { a: 1, b: 'two' },
+      redacted: { c: { bytes: 5 } },
+      truncated: true,
+    };
+    const base = worstRecord({ phase: 'denied', rules: 6, scores: 8, args: { text: 'a'.repeat(300) }, meta });
+    for (let step = 1; step <= 7; step += 1) {
+      // The pad that makes the record exactly 16,384 bytes after `step` steps: it fits at that step and at no earlier one.
+      const pad = LIMIT - sizeOf(store, byHand(padded(base, 0), step));
+      const record = padded(base, pad);
+      const fitted = fitRecord(store, record, 'denied');
+      expect(fitted.fits).toBe(true);
+      expect(fitted.bytes).toBe(LIMIT);
+      // The fitted record is the one the store would commit: it carries the stamp.
+      expect(fitted.record).toEqual({ ...byHand(record, step), upstream: 'up' });
+      // One byte more, and step `step` leaves it at 16,385: the next step runs, and takes at least a byte.
+      if (step < 7) expect(fitRecord(store, padded(base, pad + 1), 'denied').record).toEqual({ ...byHand(padded(base, pad + 1), step + 1), upstream: 'up' });
+    }
+  });
+
+  it('RC-5: a step with nothing to cut is skipped and marks nothing; all four markers are 44 bytes', () => {
+    const store = shapedStore();
+    const record = worstRecord({ phase: 'denied', rules: 6, args: { text: 'a' } });
+    const over = paddedTo(store, record, LIMIT + 1);
+    const fitted = fitRecord(store, over, 'denied');
+    // No meta, no scores: step 6 takes the arguments, and the record then fits.
+    expect(fitted.record.cut).toEqual(['args']);
+    expect(fitted.record.rulesFired).toEqual(record.rulesFired);
+    const four = { ...record, cut: ['args', 'meta', 'rulesFired', 'scores'] };
+    expect(recordBytesOf('k', four) - recordBytesOf('k', record)).toBe(',"cut":["args","meta","rulesFired","scores"]'.length);
+    expect(',"cut":["args","meta","rulesFired","scores"]'.length).toBe(44);
+    expect(',"cut":["meta"]'.length).toBe(15);
+  });
+
+  it('RC-6: a plan record is fitted without its arguments only; steps 6 and 7 never touch an enforce record', () => {
+    const store = shapedStore();
+    const plan = worstRecord({ phase: 'plan', rules: 5, scores: 6, args: { goal: 'g' } });
+    const over = paddedTo(store, plan, LIMIT + 1);
+    const fitted = fitRecord(store, over, 'plan');
+    expect(fitted.record.cut).toEqual(['args']);
+    expect(fitted.record.rulesFired).toEqual(plan.rulesFired);
+    expect(fitted.record.scores).toEqual(plan.scores);
+    // An enforce record loses scores before anything else, and never its arguments or its rules.
+    const call = paddedTo(store, worstRecord({ phase: 'authorized', rules: 5, scores: 16, args: { text: 'a' } }), LIMIT + 1);
+    const cut = fitRecord(store, call, 'enforce');
+    expect(cut.record.cut).toEqual(['scores']);
+    expect(cut.record.args).toEqual({ text: 'a' });
+    expect(cut.record.rulesFired).toEqual(call.rulesFired);
+  });
+
+  it('RC-7: the profile is applied before measuring: under facts the arguments are not part of the size, and cutting them is not claimed', () => {
+    const store = shapedStore('facts');
+    const withArgs = worstRecord({ phase: 'denied', rules: 1, args: { text: 'a'.repeat(20_000) } });
+    // As built the record is far over, but the store drops its arguments: it fits, and is returned as built.
+    expect(fitRecord(store, withArgs, 'denied')).toMatchObject({ fits: true, record: withArgs });
+    const over = paddedTo(store, worstRecord({ phase: 'denied', rules: 6, args: { text: 'a' } }), LIMIT + 1);
+    const fitted = fitRecord(store, over, 'denied');
+    expect(fitted.record.cut).toEqual(['rulesFired']);
+    expect(fitted.record).not.toHaveProperty('args');
+    expect(fitted.record.rulesFired).toEqual(over.rulesFired.slice(0, 4));
+  });
+
+  it('RC-8: more than 16 rules keep the first 16 and say so; exactly 16 say nothing', () => {
+    const seventeen = Array.from({ length: 17 }, (_, i) => `rule.${i}`);
+    const base = { ts: 1, phase: 'denied', decisionId: 'dec_1', policyHash: UNCHAINED, principalKey: `hmac-sha384:p1:${'a'.repeat(96)}` as KeyedDigest, role: null, tool: 'note', argHash: null, outcome: 'deny', planId: null, holdId: null, facts: null } as const;
+    const record = buildCallerEvidence({ ...base, rulesFired: seventeen });
+    expect(record.rulesFired).toEqual(seventeen.slice(0, 16));
+    expect(record.cut).toEqual(['rulesFired']);
+    expect(buildCallerEvidence({ ...base, rulesFired: seventeen.slice(0, 16) })).not.toHaveProperty('cut');
+    // A cut already on the input merges, sorted.
+    expect(buildCallerEvidence({ ...base, rulesFired: seventeen, cut: ['args'] }).cut).toEqual(['args', 'rulesFired']);
+  });
+
+  it('RC-9: the deciding rule comes first, then the other critical hits in firing order, then the rest; step 7 keeps it', () => {
+    const hit = (id: string, severity: 'low' | 'critical' = 'low') => ({ id, severity });
+    // Engine one allowed (no critical hits); engine two denied with its critical hits first (v1 §3.3 rule 6).
+    const fired = ['a.low1', 'a.low2', 'b.crit1', 'b.crit2', 'b.low1', 'b.low2'];
+    const hits = [hit('b.crit1', 'critical'), hit('b.crit2', 'critical'), hit('b.low1'), hit('b.low2')];
+    expect(decidingFirst(fired, 2, hits)).toEqual(['b.crit1', 'b.crit2', 'a.low1', 'a.low2', 'b.low1', 'b.low2']);
+    // A critical hit fired fifth: the deciding rule is first, and the record keeps it after step 7.
+    const six = worstRecord({ phase: 'denied', rules: 6 }).rulesFired;
+    const late = six.map((id, i) => hit(id, i === 4 ? 'critical' : 'low'));
+    const ordered = decidingFirst(six, 0, late);
+    expect(ordered[0]).toBe(six[4]);
+    const store = shapedStore();
+    const record = paddedTo(store, { ...worstRecord({ phase: 'denied', rules: 6 }), rulesFired: ordered } as CallerEvidenceRecord, LIMIT + 1);
+    const fitted = fitRecord(store, record, 'denied');
+    expect(fitted.fits).toBe(true);
+    expect(fitted.record.rulesFired).toEqual([six[4], six[0], six[1], six[2]]);
+    // No deciding hit at all (an engine's empty list): the order is unchanged.
+    expect(decidingFirst(['r'], 0, [])).toEqual(['r']);
+    // No critical hit: the engine's first hit decides.
+    expect(decidingFirst(['p', 'q', 'r'], 1, [hit('q'), hit('r')])).toEqual(['q', 'p', 'r']);
+  });
+
+  it('RC-10: commitDenied fits before the first commit: scores go before arguments, and a record that still fits keeps them', async () => {
+    const store = shapedStore();
+    const committed: CallerEvidenceRecord[] = [];
+    const spy: StateStore = { ...store, commit: (batch, o) => { for (const v of Object.values(batch.put)) committed.push(v as CallerEvidenceRecord); return store.commit(batch, o); } };
+    carryEvidenceShape(store, spy);
+    const over = paddedTo(store, worstRecord({ phase: 'denied', rules: 2, scores: 16, args: { text: 'kept' } }), LIMIT + 1);
+    await commitDenied(spy, over);
+    expect(committed).toHaveLength(1);
+    expect(committed[0]!.cut).toEqual(['scores']);
+    expect(committed[0]!.args).toEqual({ text: 'kept' });
+    // Too large even without scores: the arguments go as well, in one commit.
+    committed.length = 0;
+    await commitDenied(spy, paddedTo(store, worstRecord({ phase: 'denied', rules: 2, scores: 16, args: { text: worstText(2_000) } }), LIMIT + 9_000));
+    expect(committed).toHaveLength(1);
+    expect(committed[0]!.cut).toEqual(['args', 'scores']);
+    expect(committed[0]).not.toHaveProperty('args');
+  });
+
+  it('RC-11: a store that refuses the first commit as too large reaches the fallback, which writes the record without its arguments and merges `args` into `cut`', async () => {
+    const memory = createMemoryStateStore();
+    const written: CallerEvidenceRecord[] = [];
+    let first = true;
+    const store: StateStore = {
+      ...memory,
+      commit: async (batch, o) => {
+        if (first) {
+          first = false;
+          return { ok: false, conflict: 'record_too_large' };
+        }
+        for (const v of Object.values(batch.put)) written.push(v as CallerEvidenceRecord);
+        return memory.commit(batch, o);
+      },
+    };
+    await commitDenied(store, worstRecord({ phase: 'denied', rules: 1, scores: 2, args: { text: 'x' }, cut: ['scores'] }));
+    expect(written).toHaveLength(1);
+    expect(written[0]!.cut).toEqual(['args', 'scores']);
+    expect(written[0]).not.toHaveProperty('args');
+    // The first refusal for another conflict, or a record with no arguments, is not retried.
+    first = true;
+    written.length = 0;
+    await commitDenied(store, worstRecord({ phase: 'denied', rules: 1 }));
+    expect(written).toHaveLength(0);
+  });
+
+  it('RC-12: only a pure change takes part in measuring: a counting change runs once per commit, never while fitting', async () => {
+    let runs = 0;
+    const memory = createMemoryStateStore();
+    const profiled = shapedStore('raw');
+    const counted = mapEvidence(profiled, (record) => {
+      runs += 1;
+      return record;
+    });
+    const wrapped = carryEvidenceShape(profiled, { ...counted, commit: (b, o) => counted.commit(b, o) });
+    void memory;
+    const over = paddedTo(wrapped, worstRecord({ phase: 'denied', rules: 6, args: { text: 'a' } }), LIMIT + 1);
+    fitRecord(wrapped, over, 'denied');
+    expect(runs).toBe(0);
+    // The upstream stamp of the inner store is counted by the measure, through the wrappers.
+    expect(sizeOf(wrapped, over)).toBe(LIMIT + 1);
+    await commitDenied(wrapped, over);
+    expect(runs).toBe(1);
+  });
+
+  it('RC-13: 10,000 seeded legal records: no record fitting returns as fitting is over 16,384 as the store commits it; what it cut is named in `cut`; the writer takes every one', async () => {
+    const memory = createMemoryStateStore();
+    const store = withUpstreamEvidence(memory, () => 'up');
+    const profiled = shapedStore('raw');
+    const rng = seeded(21_007);
+    for (let i = 0; i < 10_000; i += 1) {
+      const phase = rng.pick(['authorized', 'denied', 'plan'] as const);
+      const kind = phase === 'authorized' ? 'enforce' : phase === 'denied' ? 'denied' : 'plan';
+      const meta = rng.chance(0.5)
+        ? { received: Array.from({ length: rng.int(17) }, (_, j) => worstName(j)), dropped: rng.int(40), hash: null, ...(rng.chance(0.5) ? { values: { k: worstText(rng.int(100)) } } : {}), ...(rng.chance(0.3) ? { wouldDrop: ['x'] } : {}) }
+        : undefined;
+      const built = worstRecord({
+        phase,
+        rules: rng.int(17),
+        scores: rng.int(17),
+        args: { text: worstText(rng.int(2_800)) },
+        ...(meta === undefined ? {} : { meta }),
+      });
+      const record = { ...built, decisionId: `dec_${i}` } as CallerEvidenceRecord;
+      const fitted = fitRecord(profiled, record, kind);
+      expect(fitted.bytes).toBe(sizeOf(profiled, fitted.record));
+      expect(fitted.fits).toBe(fitted.bytes <= LIMIT);
+      if (fitted.record !== record) {
+        const lost = new Set(fitted.record.cut ?? []);
+        if (fitted.record.args === undefined && record.args !== undefined) expect(lost.has('args')).toBe(true);
+        if ((fitted.record.scores === undefined ? 0 : Object.keys(fitted.record.scores).length) < Object.keys(record.scores ?? {}).length) expect(lost.has('scores')).toBe(true);
+        if (fitted.record.rulesFired.length < record.rulesFired.length) expect(lost.has('rulesFired')).toBe(true);
+        expect([...lost]).toEqual([...lost].sort());
+      } else {
+        expect(fitted.record).not.toHaveProperty('cut');
+      }
+      if (fitted.fits && i % 50 === 0) expect((await store.commit(withRecords({ put: {} }, { evidence: [fitted.record] }))).ok).toBe(true);
+    }
   });
 });

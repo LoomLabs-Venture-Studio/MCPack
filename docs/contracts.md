@@ -960,6 +960,15 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly approval?: ApprovalEvidence;
   /** [PROVISIONAL] (docs/contracts.md §0.4), expected to be settled when 21B freezes the record: on a `completed` record only, `true` when the tool's own result was an error (`isError`). Never set for a failure MCPack made itself, never `false`, never on `uncertain`. */
   readonly toolError?: true;
+  /**
+   * The fields this record lost to a byte limit, sorted: the record's (docs/contracts.md §2.4) or `meta`'s own
+   * (docs/contracts.md §4.5). 'args', 'meta' (any of its names or values), 'rulesFired' (past the first 4 to fit the
+   * record, or past 16), 'scores' (some or all). Absent when nothing was cut. An open set: readers ignore a value they
+   * don't know.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly cut?: readonly ('args' | 'meta' | 'rulesFired' | 'scores' | (string & {}))[];
 } & ToolRef;
 
 /** A gate record: about the gate, with no caller, tool, arguments, outcome or rules. */

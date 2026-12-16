@@ -27,8 +27,10 @@
  * **Arguments** under `raw` are a fresh copy of the call's canonical form,
  * on the records that decide a call once its arguments parsed (`authorized`,
  * `held`, `denied`) and on `plan` records; never on records about its
- * outcome. A record they would push past the record limit is refused by the
- * store like any other (`record_too_large`).
+ * outcome. A record they would push past the record limit is fitted first
+ * (`fitRecord`, contracts draft §5.3: the profile is applied, then measured);
+ * one that still doesn't fit is refused by the store like any other
+ * (`record_too_large`).
  *
  * @since v2.0 (Phase 19)
  */
@@ -105,5 +107,5 @@ export function withEvidenceProfile(store: StateStore, profile: EvidenceProfile)
     if (!dropFacts && !Object.hasOwn(record, 'args')) return record;
     const { args: _args, ...rest } = record;
     return Object.freeze({ ...rest, facts: profile === 'minimal' ? null : record.facts }) as typeof record;
-  });
+  }, true);
 }
