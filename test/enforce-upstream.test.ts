@@ -355,36 +355,35 @@ describe('EN-13b-1: positively identified, never inferred (§1.3)', () => {
 // ─── The refused names ─────────────────────────────────────────────────────────
 
 /**
- * The refused list as the draft names it (§1.3, "The native form"), one row per category. The board's additions are a
- * line in `src/enforce/refused-names.ts` and their names here.
+ * The refused list as the draft names it (§1.3, "The native form") with the board's additions of 2026-12-16 (decision
+ * Q1), one row per category. A later addition is a line in `src/enforce/refused-names.ts` and its names here.
  */
 const DRAFT_REFUSED: Readonly<Record<keyof typeof REFUSED_PROGRAMS, readonly string[]>> = {
-  shells: ['sh', 'bash', 'dash', 'zsh', 'ksh', 'fish'],
+  shells: ['sh', 'bash', 'dash', 'zsh', 'ksh', 'fish', 'ash', 'mksh', 'csh', 'tcsh', 'rbash', 'pwsh'],
   env: ['env'],
-  interpreters: ['python*', 'ruby', 'perl', 'php', 'java', 'lua', 'Rscript', 'tclsh', 'awk', 'gawk'],
-  // Pending the board's answer of 2026-12-16 (21A-13b's SUMMARY): the draft names the category, none of its programs.
-  javascriptRuntimes: [],
+  interpreters: ['python*', 'pypy*', 'ruby*', 'perl*', 'php*', 'java', 'lua*', 'Rscript', 'tclsh*', 'awk', 'gawk', 'mawk', 'nawk'],
+  javascriptRuntimes: ['nodejs', 'node+', 'deno', 'bun', 'qjs'],
   packageRunners: ['npm', 'npx', 'pnpm', 'yarn', 'uv', 'uvx', 'pipx'],
-  // Pending the board's answer of 2026-12-16 (21A-13b's SUMMARY): the draft names the category, none of its programs.
-  containerClients: [],
+  containerClients: ['docker', 'podman', 'nerdctl', 'ctr', 'crictl', 'runc', 'crun', 'kubectl'],
   processWrappers: [
     'timeout', 'nice', 'ionice', 'nohup', 'stdbuf', 'setsid', 'setpriv', 'chrt', 'taskset', 'numactl', 'flock', 'xargs', 'time', 'chroot', 'unshare',
     'nsenter', 'runuser', 'su', 'sudo', 'doas', 'systemd-run', 'firejail', 'bwrap', 'strace', 'ltrace', 'gdb', 'valgrind', 'busybox', 'toybox',
+    'setarch', 'i386', 'x86_64', 'linux32', 'linux64', 'prlimit', 'script', 'watch', 'sg', 'newgrp', 'dbus-run-session', 'ip', 'find', 'capsh', 'pkexec',
+    'arch', 'sandbox-exec', 'caffeinate', 'osascript',
   ],
   dynamicLoader: ['ld.so', 'ld-linux*', 'ld64.so*', 'dyld'],
 };
 
-/** A file name an entry matches: the name itself, or for `x*` an example of the family. */
+/** A file name an entry matches: the name itself, or for `x*` and `x+` an example of the family. */
 function exampleOf(entry: string): string {
+  if (entry.endsWith('+')) return `${entry.slice(0, -1)}20`;
   return entry.endsWith('*') ? `${entry.slice(0, -1)}${entry.startsWith('python') ? '3.12' : entry.startsWith('ld64') ? '.1' : '-x86-64.so.2'}` : entry;
 }
 
 describe('EN-13b-2: the refused list, which a mistaken listing doesn\'t override (§1.3)', () => {
-  it('the list is the draft\'s, category by category; the two categories with no names wait for the board', () => {
+  it('the list is the draft\'s and the board\'s additions (Q1, 2026-12-16), category by category', () => {
     expect(REFUSED_PROGRAMS).toEqual(DRAFT_REFUSED);
     expect(Object.isFrozen(REFUSED_PROGRAMS) && Object.values(REFUSED_PROGRAMS).every((names) => Object.isFrozen(names))).toBe(true);
-    expect(REFUSED_PROGRAMS.javascriptRuntimes).toEqual([]);
-    expect(REFUSED_PROGRAMS.containerClients).toEqual([]);
   });
 
   it('every entry, as a native file upstreamCode names itself, fails by name (each row of the list)', () => {
@@ -399,10 +398,44 @@ describe('EN-13b-2: the refused list, which a mistaken listing doesn\'t override
 
   it('globs match a family; exact names match only themselves; case is ignored (macOS)', () => {
     for (const name of ['python', 'python3', 'python3.12', 'pythonw', 'ld-linux.so.2', 'ld64.so.2', 'Timeout', 'PYTHON3', 'Bash']) expect(refusedProgram(name), name).toBe(true);
-    // The draft's names only: what it doesn't name (the names pending the board, 21A-13b's SUMMARY) isn't refused yet.
-    for (const name of ['node', 'nodejs', 'files-server', 'envoy', 'shasum', 'timeout2', 'ld.so.1', 'perl5.38.2', 'mawk', 'deno', 'docker']) {
+    for (const name of ['perl', 'perl5.38.2', 'ruby3.2', 'php8.3', 'lua5.4', 'tclsh8.6', 'pypy', 'pypy3', 'Docker', 'DOCKER', 'NodeJS']) {
+      expect(refusedProgram(name), name).toBe(true);
+    }
+    // Exact names match only themselves.
+    for (const name of ['files-server', 'envoy', 'shasum', 'timeout2', 'ld.so.1', 'denoise', 'dockerd', 'ipv6', 'finder', 'ash2']) {
       expect(refusedProgram(name), name).toBe(false);
     }
+  });
+
+  it('the `node` edge: `node+` refuses every name that starts with node and isn\'t exactly node (board decision Q1)', () => {
+    expect(refusedProgram('node')).toBe(false);
+    expect(refusedProgram('NODE')).toBe(false);
+    for (const name of ['nodejs', 'node20', 'node-v22', 'node22.23.3', 'Node20', 'node_']) expect(refusedProgram(name), name).toBe(true);
+    // The Node form passes: exactly `node`, which is the gate's own Node.
+    expect(judge(healthy(), { command: '/usr/bin/node', args: ['/opt/mcpack-upstream/server.js'] }).upstream).toBe('pass');
+    // A renamed Node is refused by name in the native form, named in upstreamCode or not.
+    for (const name of ['nodejs', 'node20', 'node-v22']) {
+      const command = `/opt/tools/${name}`;
+      const fs = healthy().program(command);
+      expect(judge(fs, { command, args: ['/opt/mcpack-upstream/server.js'] }, withCode(['/opt/mcpack-upstream', command])).upstream, name).toBe(
+        D.refused('files', command),
+      );
+    }
+  });
+
+  it('every versioned family name is refused by name as a native file', () => {
+    for (const name of ['perl5.38.2', 'ruby3.2', 'php8.3', 'lua5.4', 'tclsh8.6', 'pypy3']) {
+      const command = `/opt/tools/${name}`;
+      const fs = healthy().program(command);
+      expect(judge(fs, { command, args: [] }, withCode(['/opt/mcpack-upstream', command])).upstream, name).toBe(D.refused('files', command));
+    }
+  });
+
+  it('as resolved: a link named myserver to nawk, and Docker in either case, are refused', () => {
+    const fs = healthy().program('/usr/bin/nawk').link('/opt/tools/myserver', '/usr/bin/nawk');
+    expect(judge(fs, { command: '/opt/tools/myserver', args: [] }).upstream).toBe(D.refused('files', '/opt/tools/myserver'));
+    const docker = healthy().program('/usr/bin/Docker');
+    expect(judge(docker, { command: '/usr/bin/Docker', args: [] }).upstream).toBe(D.refused('files', '/usr/bin/Docker'));
   });
 
   it('timeout, env, nice and ld-linux-x86-64.so.2 named in upstreamCode still fail', () => {

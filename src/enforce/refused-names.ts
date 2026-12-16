@@ -5,8 +5,13 @@
  * runs code or another program it is given, so a file `config.enforce.upstreamCode` names itself is still refused when
  * its name, as given or as resolved, is on this list: a mistaken listing doesn't override it.
  *
- * The entries are the draft's, exactly as §1.3 names them. An entry ending `*` matches every name that starts with
- * what precedes it (`python*`: `python3`, `python3.12`).
+ * The entries are the draft's plus the board's additions of 2026-12-16 (decision Q1, `21-CONTEXT.md`, "Board decision:
+ * Q1"). Two pattern forms, both compared without regard to case:
+ * - an entry ending `*` matches every name that starts with what precedes it, that prefix itself included
+ *   (`python*`: `python`, `python3`, `python3.12`);
+ * - an entry ending `+` matches every name that starts with what precedes it and has at least one more character, the
+ *   bare prefix excluded (`node+`: `nodejs`, `node20`, `node-v22`, never `node`: `node` is the Node form's name and
+ *   isn't refused, but a renamed Node would skip that form's option allow-list).
  *
  * @since v2.0 (Phase 21)
  */
@@ -17,16 +22,28 @@
  * @since v2.0 (Phase 21)
  */
 export const REFUSED_PROGRAMS = Object.freeze({
-  shells: Object.freeze(['sh', 'bash', 'dash', 'zsh', 'ksh', 'fish']),
+  shells: Object.freeze(['sh', 'bash', 'dash', 'zsh', 'ksh', 'fish', 'ash', 'mksh', 'csh', 'tcsh', 'rbash', 'pwsh']),
   env: Object.freeze(['env']),
-  interpreters: Object.freeze(['python*', 'ruby', 'perl', 'php', 'java', 'lua', 'Rscript', 'tclsh', 'awk', 'gawk']),
-  // Pending the board's answer of 2026-12-16: the draft names this category but none of its programs, so it holds
-  // none yet (21A-13b's SUMMARY, "Pending the board (2026-12-16)").
-  javascriptRuntimes: Object.freeze([] as string[]),
+  interpreters: Object.freeze([
+    'python*',
+    'pypy*',
+    'ruby*',
+    'perl*',
+    'php*',
+    'java',
+    'lua*',
+    'Rscript',
+    'tclsh*',
+    'awk',
+    'gawk',
+    'mawk',
+    'nawk',
+  ]),
+  // Board decision Q1 (2026-12-16): `node+` is every `node…` name but `node` itself, which is the Node form.
+  javascriptRuntimes: Object.freeze(['nodejs', 'node+', 'deno', 'bun', 'qjs']),
   packageRunners: Object.freeze(['npm', 'npx', 'pnpm', 'yarn', 'uv', 'uvx', 'pipx']),
-  // Pending the board's answer of 2026-12-16: the draft names this category but none of its programs, so it holds
-  // none yet (21A-13b's SUMMARY, "Pending the board (2026-12-16)").
-  containerClients: Object.freeze([] as string[]),
+  // Board decision Q1 (2026-12-16).
+  containerClients: Object.freeze(['docker', 'podman', 'nerdctl', 'ctr', 'crictl', 'runc', 'crun', 'kubectl']),
   processWrappers: Object.freeze([
     'timeout',
     'nice',
@@ -57,11 +74,30 @@ export const REFUSED_PROGRAMS = Object.freeze({
     'valgrind',
     'busybox',
     'toybox',
+    'setarch',
+    'i386',
+    'x86_64',
+    'linux32',
+    'linux64',
+    'prlimit',
+    'script',
+    'watch',
+    'sg',
+    'newgrp',
+    'dbus-run-session',
+    'ip',
+    'find',
+    'capsh',
+    'pkexec',
+    'arch',
+    'sandbox-exec',
+    'caffeinate',
+    'osascript',
   ]),
   dynamicLoader: Object.freeze(['ld.so', 'ld-linux*', 'ld64.so*', 'dyld']),
 } satisfies Record<string, readonly string[]>);
 
-/** Every entry, in the draft's order. */
+/** Every entry, in the draft's order (the board's additions after each category's draft names). */
 const ENTRIES: readonly string[] = Object.values(REFUSED_PROGRAMS).flat();
 
 /**
@@ -74,6 +110,8 @@ export function refusedProgram(name: string): boolean {
   const lower = name.toLowerCase();
   return ENTRIES.some((entry) => {
     const pattern = entry.toLowerCase();
-    return pattern.endsWith('*') ? lower.startsWith(pattern.slice(0, -1)) : lower === pattern;
+    if (pattern.endsWith('*')) return lower.startsWith(pattern.slice(0, -1));
+    if (pattern.endsWith('+')) return lower.length > pattern.length - 1 && lower.startsWith(pattern.slice(0, -1));
+    return lower === pattern;
   });
 }
