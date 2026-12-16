@@ -821,7 +821,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       evaluate: {
         // Nothing reads the arguments but the tool (P1-5): the copy as sent is the call.
         if (rule === undefined && engines.length === 0) {
-          staged = { decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), measure: 1, plan: undefined, now, operationId };
+          staged = { decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), measure: 1, plan: undefined, now, operationId, ...carried };
           break evaluate;
         }
         // Stage 5: the strict parse, the target and the measure. A failure is the verdict `'arguments'`; stages 6 and 7 are skipped.
@@ -851,7 +851,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         // What a failed parse records is the canonical form of the copy forwarded (draft 2.4).
         const args = frozen ?? Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
         const memo = new CallMemo();
-        staged = Object.freeze({ decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo });
+        // The caller's `_meta` rides along from here (21A-23): stage 8's and the record's predictions build the records
+        // enforce would write, `meta` included (contracts draft 5.3).
+        staged = Object.freeze({ decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo, ...carried });
         if (failed !== undefined) {
           would = { outcome: 'deny', stage: 'arguments', rules: [failed] };
           break evaluate;
