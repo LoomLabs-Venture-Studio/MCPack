@@ -78,6 +78,7 @@ The conformance suite is versioned (§14.1). Phase 21 raises its version when it
 | `handle.metrics()` (`MCPackMetrics`), operator lines, CLI exit codes | Metrics and exit codes [PUBLIC, STABLE]; lines [DOCUMENTED] | `@llvs/mcpack`; `mcpack`, `mcpack-approve` | §13 |
 | The conformance suite | [PUBLIC, STABLE] | `@llvs/mcpack/conformance` | §14 |
 | `handle.destroy()`, `manifestToolPins`, `mcpack manifest pins`, `mcpack keys init` | [PUBLIC, STABLE] | `@llvs/mcpack`; `mcpack` | §15 |
+| The caller `_meta` limits | [PUBLIC, STABLE] | `META_LIMITS` (in `src/contracts.ts`, not exported; its values are part of the contract) | §15.5 |
 
 ## 2. Identity
 
@@ -2099,6 +2100,28 @@ export function readFileSinkRecords(dir: string, options?: { readonly afterEvide
   - It drops records whose `evidenceSeq` is a number at or below it.
   - A record without a numeric `evidenceSeq` is kept, so `verifyEvidenceChain` reports it rather than it vanishing.
 - **Memory.** It reads the whole directory into memory.
+
+### 15.5 Caller `_meta` limits **[PUBLIC, STABLE]**
+
+The limits of the gate's judgement of a caller's `_meta` (Phase 21), in one constant, in `src/contracts.ts` and not exported; its values are part of the contract.
+
+<!-- contract -->
+```ts
+/**
+ * Limits on the caller `_meta` the gate judges (docs/contracts.md §4.5). Not exported from the package; its values are
+ * part of the contract: at most `keys` keys are judged, in order, and the rest dropped; a key name is 1 to `nameBytes`
+ * bytes; the caller keys the gate forwards are at most `forwardedBytes` of canonical JSON; a progress token is at most
+ * `progressTokenBytes` UTF-8 bytes.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const META_LIMITS = {
+  keys: 32,
+  nameBytes: 64,
+  forwardedBytes: 8 * 1024,
+  progressTokenBytes: 256,
+} as const;
+```
 
 ## 16. Not in v1
 

@@ -96,6 +96,31 @@ export interface ToolRule {
   readonly deadLetter?: { readonly role: string; readonly overrideRole?: string; readonly retentionDays?: number };
   /** Default 30000; from 1 to 2^31 − 1 (2147483647), the most `setTimeout` honours. */
   readonly handlerTimeoutMs?: number;
+  /** Caller `_meta` keys this tool's upstream receives in enforce mode, at most 16 (docs/contracts.md §4.5). */
+  readonly meta?: readonly MetaKeyRule[];
+}
+
+/**
+ * A caller `_meta` key this tool's upstream receives in enforce mode, and the format its value must have
+ * (docs/contracts.md §4.5). A value that fails the format is dropped, and the call goes on. Only a hint that
+ * doesn't change what the tool does belongs here: anything that does belongs in the arguments.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface MetaKeyRule {
+  /** The key as sent: 1–64 bytes of [A-Za-z0-9._/-]; not one docs/contracts.md §4.5 always strips, nor `progressToken`, `traceparent`, `tracestate` or `baggage`. */
+  readonly key: string;
+  readonly type: 'string' | 'integer' | 'number' | 'boolean';
+  /**
+   * 'string': the characters a value may hold, as single ASCII characters and ranges ('a-z0-9._-'), checked in one
+   * linear pass, never a regular expression; default: printable ASCII (0x20–0x7E).
+   */
+  readonly chars?: string;
+  /** 'string': the most UTF-8 bytes; default 256, at most 1,024. */
+  readonly maxBytes?: number;
+  /** 'integer' and 'number': inclusive bounds; an integer must also be a safe integer. */
+  readonly minimum?: number;
+  readonly maximum?: number;
 }
 
 /**
@@ -228,6 +253,8 @@ export interface NormalisedToolRule {
   readonly sideEffects: 'none' | 'retryable' | 'once';
   readonly deadLetter?: { readonly role: string; readonly overrideRole?: string; readonly retentionDays?: number };
   readonly handlerTimeoutMs: number;
+  /** Absent when the rule has none (or an empty list), so a rulebook without `meta` hashes as before (21A-21a). */
+  readonly meta?: readonly MetaKeyRule[];
 }
 
 export interface NormalisedPlanCaps {
