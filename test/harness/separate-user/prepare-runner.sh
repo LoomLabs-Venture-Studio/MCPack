@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The separate-user job's runner preparation (plan 21A-fix8). CI runners only; `list` and `trees` read only.
+# The separate-user job's runner preparation (plan 21A-fix8). CI runners only; `list` reads only.
 #
 # MCPack's `mode` check refuses a trusted path with a directory above it that group or others can write: anyone could
 # swap what lies below. GitHub's ubuntu-24.04 image leaves /opt writable by group or others. A deployment that follows
@@ -12,7 +12,13 @@
 #             directories that are group- or other-writable (none of them: it says so and passes; an extra proof only)
 #   tighten   chmod go-w on each such directory, each named in the log and in $GITHUB_STEP_SUMMARY
 #   trees     every file or directory (links aside) writable by group or others inside the code trees (the layout's
-#             own and Perl's library folders); any is listed with its package and fails: not tightened without a decision
+#             own and Perl's library folders), CTO decision fix11: image artefacts are tightened, named, with evidence.
+#             (1) Proof: each hit's owning package is looked up (`dpkg -S`), the package itself is downloaded
+#             (`apt-get download`) and its listing read (`dpkg-deb -c`); every hit must be listed by every owner without
+#             group or other write. A hit that no package owns, that its package does not list, or that its package ships
+#             writable fails the job with the paths (a finding for the board), and nothing is tightened. (2) Every tree
+#             holding hits gets `chmod -R go-w`, one TIGHTENED line per tree with the count and the first 25 paths (log
+#             and $GITHUB_STEP_SUMMARY). (3) `find` must then find nothing.
 #
 # Usage: prepare-runner.sh list|proof|tighten|trees
 set -euo pipefail
@@ -23,7 +29,7 @@ case "$mode_cmd" in list | proof | tighten | trees) ;; *)
   exit 2
   ;;
 esac
-if [ "$mode_cmd" = proof ] || [ "$mode_cmd" = tighten ]; then
+if [ "$mode_cmd" = proof ] || [ "$mode_cmd" = tighten ] || [ "$mode_cmd" = trees ]; then
   if [ "${CI:-}" != "true" ] || [ "$(id -u)" -ne 0 ]; then
     echo "prepare-runner: $mode_cmd changes or judges the installed layout; it runs only on a CI runner as root (CI=true, user 0)." >&2
     exit 2
@@ -156,25 +162,103 @@ case "$mode_cmd" in
     ;;
 
   trees)
-    found=0
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    : >"$work/all"
+    tree_list="$work/trees"
+    code_trees | sort -u >"$tree_list"
+    n=0
     while IFS= read -r tree; do
       [ -d "$tree" ] || continue
+      n=$((n + 1))
       echo "prepare-runner: trees: looking in $tree"
-      hits="$(find "$tree" -xdev ! -type l -perm /022 2>/dev/null || true)"
-      [ -n "$hits" ] || continue
-      found=1
-      echo "prepare-runner: trees: group- or other-writable inside $tree ($(echo "$hits" | wc -l) entries; first 25):"
-      echo "$hits" | head -n 25 | while IFS= read -r hit; do
-        owner="$(dpkg -S "$hit" 2>/dev/null | head -n 1 || true)"
-        echo "prepare-runner:   $(stat -c '%a %U:%G %n' "$hit") [${owner:-not from a package}]"
-      done
-      summary "Runner preparation, code trees: group- or other-writable entries inside \`$tree\` (not tightened: a person decides whether it is the image or how Perl ships)."
-    done < <(code_trees | sort -u)
-    if [ "$found" -ne 0 ]; then
-      echo "prepare-runner: trees: FAILED: report these to the board before anything is tightened" >&2
+      printf '%s\n' "$tree" >"$work/tree.$n.name"
+      find "$tree" -xdev ! -type l -perm /022 2>/dev/null | sort >"$work/tree.$n.hits" || find_status=$? # unreadable entries are the find's own report; the re-check below looks again
+      cat "$work/tree.$n.hits" >>"$work/all"
+    done <"$tree_list"
+    sort -u -o "$work/all" "$work/all"
+    if [ ! -s "$work/all" ]; then
+      echo "prepare-runner: trees: no group- or other-writable entry in any code tree"
+      summary "Runner preparation, code trees: none of the layout's or Perl's code trees holds a group- or other-writable entry."
+      exit 0
+    fi
+    echo "prepare-runner: trees: $(wc -l <"$work/all") group- or other-writable entries; proving whose they are"
+
+    # Step 1, the proof: which package owns each entry, and what that package itself ships for it.
+    xargs -d '\n' -a "$work/all" dpkg -S -- >"$work/dpkg-s" 2>/dev/null || dpkg_status=$? # exit 1 says some entry has no owner: the verdict below names each
+    # "pkg[, pkg2]: /path" -> "/path<TAB>pkg pkg2". (A diversion line has no ": /" after the package list: skipped.)
+    awk '{
+      at = index($0, ": /"); if (at == 0 || $0 ~ /^diversion /) next
+      pkgs = substr($0, 1, at - 1); path = substr($0, at + 2); gsub(/, /, " ", pkgs); print path "\t" pkgs
+    }' "$work/dpkg-s" | sort -u >"$work/owners"
+    : >"$work/listing"
+    packages="$(cut -f2 "$work/owners" | tr ' ' '\n' | sort -u)"
+    bad=0
+    for pkg in $packages; do
+      version="$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || version_status=$?)"
+      dl="$work/dl.$pkg"
+      mkdir -p "$dl"
+      chmod 755 "$dl"
+      chown _apt "$dl" 2>/dev/null || chown_status=$? # the download sandbox user may not exist; apt then says so and still downloads
+      if [ -z "$version" ] || ! (cd "$dl" && apt-get download "$pkg=$version" >"$dl/apt.log" 2>&1); then
+        echo "prepare-runner: trees: cannot fetch $pkg=${version:-?} to read what it ships; nothing is tightened" >&2
+        sed 's/^/prepare-runner:   apt: /' "$dl/apt.log" >&2 || log_status=$?
+        bad=1
+        continue
+      fi
+      deb="$(find "$dl" -maxdepth 1 -name '*.deb' -print -quit)"
+      # dpkg-deb -c: "perms owner/group size date time ./path[/] [-> target | link to target]"
+      dpkg-deb -c "$deb" | awk -v pkg="$pkg" '{
+        perms = $1
+        sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/, "")
+        sub(/ -> .*$/, ""); sub(/ link to .*$/, "")
+        sub(/^\.\//, "/"); if (length($0) > 1) sub(/\/$/, "")
+        print pkg "\t" $0 "\t" perms
+      }' >>"$work/listing"
+    done
+    [ "$bad" -eq 0 ] || exit 1
+    # Each hit against each owner's own listing. A hit nobody owns, or one the package does not list, is not proved.
+    awk -F'\t' '
+      NR == FNR { shipped[$1 SUBSEP $2] = $3; next }
+      {
+        path = $1; count = split($2, owners, " ")
+        for (i = 1; i <= count; i += 1) {
+          key = owners[i] SUBSEP path
+          if (!(key in shipped)) print "NOT-LISTED\t" owners[i] "\t" path
+          else if (substr(shipped[key], 1, 1) != "l" && (substr(shipped[key], 6, 1) == "w" || substr(shipped[key], 9, 1) == "w")) print "SHIPPED-WRITABLE\t" owners[i] "\t" shipped[key] "\t" path
+        }
+      }' "$work/listing" "$work/owners" >"$work/verdict"
+    cut -f1 "$work/owners" | sort -u >"$work/owned"
+    comm -23 "$work/all" "$work/owned" | sed 's/^/UNOWNED\t/' >>"$work/verdict"
+    if [ -s "$work/verdict" ]; then
+      echo "prepare-runner: trees: FAILED: these entries are not the image's doing alone (a package ships them writable, a package does not list them, or no package owns them); nothing is tightened. Report to the board." >&2
+      sed -n '1,25p' "$work/verdict" | sed 's/^/prepare-runner:   /' >&2
+      summary "Runner preparation, code trees: FAILED. $(wc -l <"$work/verdict") entries are shipped group- or other-writable by their package, or are not listed by it, or have no owner (first 25 in the job log)."
       exit 1
     fi
-    echo "prepare-runner: trees: no group- or other-writable entry in any code tree"
-    summary "Runner preparation, code trees: none of the layout's or Perl's code trees holds a group- or other-writable entry."
+    echo "prepare-runner: trees: proved: every entry is owned by a package that ships its path without group or other write; the image made them writable"
+
+    # Steps 2 and 3: tighten exactly those trees, then look again.
+    left=0
+    for ((i = 1; i <= n; i += 1)); do
+      [ -s "$work/tree.$i.hits" ] || continue
+      tree="$(cat "$work/tree.$i.name")"
+      count="$(wc -l <"$work/tree.$i.hits")"
+      owners_of_tree="$(awk -F'\t' 'NR == FNR { hit[$0]; next } $1 in hit { print $2 }' "$work/tree.$i.hits" "$work/owners" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+      sed -n '1,25p' "$work/tree.$i.hits" | while IFS= read -r hit; do stat -c '%a %n' "$hit"; done >"$work/tree.$i.first"
+      chmod -R go-w "$tree"
+      echo "prepare-runner: TIGHTENED $tree: $count entries (packages: ${owners_of_tree}); first 25, with their mode before:"
+      sed 's/^/prepare-runner:   /' "$work/tree.$i.first"
+      summary "Runner preparation, code trees: TIGHTENED \`$tree\`: $count entries made group- or other-writable by the image (packages: ${owners_of_tree}; each ships these paths without group or other write). First 25, with their mode before:"
+      summary "$(sed 's/^/- `/; s/$/`/' "$work/tree.$i.first")"
+      find "$tree" -xdev ! -type l -perm /022 2>/dev/null | sort >"$work/tree.$i.after" || find_status=$?
+      if [ -s "$work/tree.$i.after" ]; then
+        echo "prepare-runner: trees: still group- or other-writable after tightening $tree ($(wc -l <"$work/tree.$i.after") entries; first 25):" >&2
+        sed -n '1,25p' "$work/tree.$i.after" >&2
+        left=1
+      fi
+    done
+    [ "$left" -eq 0 ] || exit 1
+    echo "prepare-runner: trees: re-checked: no group- or other-writable entry is left in any code tree"
     ;;
 esac
