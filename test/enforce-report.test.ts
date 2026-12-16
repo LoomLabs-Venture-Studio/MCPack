@@ -104,7 +104,7 @@ describe('21A-10 §1.6: the three lines', () => {
   it('a detail is never trusted with a control or invisible character; paths a check escaped are not escaped again', () => {
     const escaped = 'a\\u{202e}b';
     expect(neutralise(escaped)).toBe(escaped);
-    expect(neutralise('x‮y\nz\u0000')).toBe('x\\u{202e}y\\u{a}z\\u{0}');
+    expect(neutralise('x\u202ey\nz\u0000')).toBe('x\\u{202e}y\\u{a}z\\u{0}');
     expect(enforceFailText([result('owner', 'fail', '/srv/\u001b[31mred belongs to user 7, not 3')])).toContain('owner (/srv/\\u{1b}[31mred belongs to user 7, not 3)');
     expect(watchLine([result('mode', 'fail', 'line\nbreak')], 'none')).not.toMatch(/\n/);
   });
