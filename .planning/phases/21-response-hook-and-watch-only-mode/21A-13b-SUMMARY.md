@@ -45,9 +45,9 @@ One frozen constant, `REFUSED_PROGRAMS`, by the draft's categories, exactly the 
 | shells | `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish` |
 | env | `env` |
 | interpreters | `python*`, `ruby`, `perl`, `php`, `java`, `lua`, `Rscript`, `tclsh`, `awk`, `gawk` |
-| javascriptRuntimes | none: **pending the board** (the draft names the category, no programs) |
+| javascriptRuntimes | none: see "Board decision Q1 built" below |
 | packageRunners | `npm`, `npx`, `pnpm`, `yarn`, `uv`, `uvx`, `pipx` |
-| containerClients | none: **pending the board** (the draft names the category, no programs) |
+| containerClients | none: see "Board decision Q1 built" below |
 | processWrappers | `timeout`, `nice`, `ionice`, `nohup`, `stdbuf`, `setsid`, `setpriv`, `chrt`, `taskset`, `numactl`, `flock`, `xargs`, `time`, `chroot`, `unshare`, `nsenter`, `runuser`, `su`, `sudo`, `doas`, `systemd-run`, `firejail`, `bwrap`, `strace`, `ltrace`, `gdb`, `valgrind`, `busybox`, `toybox` |
 | dynamicLoader | `ld.so`, `ld-linux*`, `ld64.so*`, `dyld` |
 
@@ -163,3 +163,16 @@ On Linux, Node's `spawn` with `shell: false` (as `src/transport/upstream-stdio.t
 - **Additions to the refused list:** `perl*`, `ruby*`, `php*`, `lua*`, `tclsh*`, `pypy*`, `mawk`, `nawk`; JavaScript runtimes `nodejs`, `node` followed by anything else, `deno`, `bun`, `qjs`; container clients `docker`, `podman`, `nerdctl`, `ctr`, `crictl`, `runc`, `crun`, `kubectl`; wrappers `setarch`, `i386`, `x86_64`, `linux32`, `linux64`, `prlimit`, `script`, `watch`, `sg`, `newgrp`, `dbus-run-session`, `ip`, `find`, `capsh`, `pkexec`; shells `ash`, `mksh`, `csh`, `tcsh`, `rbash`, `pwsh`; macOS `arch`, `sandbox-exec`, `caffeinate`, `osascript`. Each is one line in `REFUSED_PROGRAMS` and its rows in the test's `DRAFT_REFUSED`.
 - **A stricter header check:** this platform's own format and processor: ELF with `e_type` `ET_EXEC` or `ET_DYN`, `e_machine` this processor's, sane `e_phentsize` and `e_phnum`; Mach-O with `filetype` `MH_EXECUTE` and `cputype` this processor's (a universal file with a slice for it). The change is `nativeHeader` in `src/enforce/binary.ts` alone; `HEADER_BYTES` (64) already reads enough for it.
 - `binfmt_misc` isn't read (as directed).
+
+## Board decision Q1 built (2026-12-16)
+
+The board adopted the proposed refused-list additions in full (`21-CONTEXT.md`, "Board decision: Q1"). Built exactly that list in `src/enforce/refused-names.ts`; the list only grows, nothing is loosened.
+
+- **Interpreters:** `perl`, `ruby`, `php`, `lua`, `tclsh` became `perl*`, `ruby*`, `php*`, `lua*`, `tclsh*` (supersets); added `pypy*`, `mawk`, `nawk`.
+- **Shells:** added `ash`, `mksh`, `csh`, `tcsh`, `rbash`, `pwsh`.
+- **javascriptRuntimes** (was empty): `nodejs`, `node+`, `deno`, `bun`, `qjs`.
+- **containerClients** (was empty): `docker`, `podman`, `nerdctl`, `ctr`, `crictl`, `runc`, `crun`, `kubectl`.
+- **processWrappers:** added `setarch`, `i386`, `x86_64`, `linux32`, `linux64`, `prlimit`, `script`, `watch`, `sg`, `newgrp`, `dbus-run-session`, `ip`, `find`, `capsh`, `pkexec`, `arch`, `sandbox-exec`, `caffeinate`, `osascript`.
+- **The `node` edge:** `*` means "starts with", the bare prefix included, so `node*` would have refused `node` and broken the Node form. A second pattern form, a trailing `+`, means "this prefix plus at least one more character": `node+` refuses `nodejs`, `node20`, `node-v22`, never `node`. `refusedProgram` gains one line for it and the form is documented in the file's header; the Node form (`node`, or `process.execPath`) still passes.
+- **Tests** (`test/enforce-upstream.test.ts`): `DRAFT_REFUSED` holds every new name (each run through the check as a named native file); versioned names (`perl5.38.2`, `ruby3.2`, `php8.3`, `lua5.4`, `tclsh8.6`, `pypy3`); the `node` edge both ways; `Docker` in either case; a link `myserver` to `nawk`, refused as resolved.
+- **Still open:** Q2 (the native form's header test, so the header test is unchanged) and Q3 (`HOME` in the reference layout).
