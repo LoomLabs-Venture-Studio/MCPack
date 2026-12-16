@@ -105,7 +105,7 @@ The `mcpack` command checks and repairs a journal offline (`mcpack journal verif
 
 Read more:
 
-- [Walkthrough](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/walkthrough.md): the end-to-end example, step by step. In a clone, `npm run example:e2e` runs a plan, a held refund, one approval, one run on approval and the evidence check, with no credentials.
+- [Walkthrough](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/walkthrough.md): the end-to-end example, step by step. In a clone, `npm run example:e2e` runs a plan and a refund over the threshold in watch mode (forwarded and recorded as would-be held) and the evidence check, with no credentials; the hold and the approval run in CI's enforce job.
 - [Approvals](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md): the approver API, what an approval screen shows, dead letters, hold events and webhooks, approval connectors, and [`mcpack-approve`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md#the-developer-cli-mcpack-approve).
 - [The manifest](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/manifest.md): the sealed rulebook, tool pins and the workflow for changes.
 - [The journal](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/journal.md): storage, several copies on one machine, compaction, the gate's clock, recovery and the `mcpack` command.

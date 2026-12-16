@@ -19,18 +19,23 @@
  * was written to the file, not that it was fsynced.
  *
  * Self-tests of the example's checks, chosen by `MCPACK_E2E_FAULT` in its
- * environment. Each makes the run fail:
- * - `deliver-twice`: it records a call MCPack runs on approval twice, as if
- *   the gate had sent it twice;
+ * environment. Each makes the run fail. Four of them act on "the large
+ * refund": the one call the example makes over the rulebook's approval
+ * threshold (`issue_refund` for more than 10,000 cents), which a watch gate
+ * forwards at once and an enforce gate holds and runs on approval (a call
+ * that carries MCPack's `mcpack/execution-id`). The upstream tells it by
+ * either mark, so the same faults serve both modes:
+ * - `deliver-twice`: it records the large refund twice, as if the gate had
+ *   sent it twice;
  * - `deliver-at-shutdown`: when its stdin ends (the gate stopping), it
- *   records the call MCPack ran on approval again, as if something had
- *   delivered it a second time during the shutdown;
- * - `evidence-after-delivery`: for the call MCPack runs on approval, it
- *   notes the journal's size from its previous delivery, as if the gate had
- *   delivered the call before writing its `authorized` record;
- * - `fresh-run-key`: for the call MCPack runs on approval, it records a fresh
- *   random idempotency key in the ledger, as if the gate had sent a key of
- *   its own making each time instead of the hold's;
+ *   records the large refund again, as if something had delivered it a second
+ *   time during the shutdown;
+ * - `evidence-after-delivery`: for the large refund, it notes the journal's
+ *   size from its previous delivery, as if the gate had delivered the call
+ *   before writing its `authorized` record;
+ * - `fresh-run-key`: for the large refund, it records a fresh random
+ *   `mcpack/idempotency-key`, a key MCPack didn't make (a watch gate sends
+ *   none; an enforce gate sends the hold's own);
  * - `stderr-error-line`: when its stdin ends (the gate stopping), it writes
  *   an MCPack shutdown error line to its stderr, which is the gate's.
  */
@@ -93,17 +98,25 @@ const INVOICES = {
 };
 
 let deliveries = 0;
-/** The last call MCPack ran on approval (it carries MCPack's execution ID), for `deliver-at-shutdown`. */
-let lastRun;
+/** The last large refund, for `deliver-at-shutdown`. */
+let lastLarge;
 /** The journal's size noted at the previous delivery, for `evidence-after-delivery`. */
 let previousJournalBytes = 0;
+
+/** The rulebook's approval threshold for `issue_refund`, in cents (manifest.json): a refund over it is the large refund. */
+const APPROVAL_THRESHOLD = 10_000;
+
+/** Whether this call is the large refund: over the threshold, or run by MCPack on approval (it carries MCPack's execution ID). */
+const isLargeRefund = (params) =>
+  params._meta?.['mcpack/execution-id'] !== undefined ||
+  (params.name === 'issue_refund' && typeof params.arguments?.amount === 'number' && params.arguments.amount > APPROVAL_THRESHOLD);
 
 /** Append one delivery to the ledger, before the call is answered; `journalBytes` when the journal is known. */
 function record(params, journalBytes) {
   if (ledger === undefined) return;
   deliveries += 1;
   const meta =
-    freshRunKey && params._meta?.['mcpack/execution-id'] !== undefined
+    freshRunKey && isLargeRefund(params)
       ? { ...params._meta, 'mcpack/idempotency-key': randomUUID() }
       : params._meta;
   const line = {
@@ -122,13 +135,13 @@ server.setRequestHandler('tools/list', () => ({ tools: TOOLS }));
 
 server.setRequestHandler('tools/call', (request) => {
   const params = request.params;
-  const ranOnApproval = params._meta?.['mcpack/execution-id'] !== undefined;
+  const large = isLargeRefund(params);
   // The journal's size now, as the call arrives: its authorized record must already be in these bytes.
   const journalBytes = journal === undefined ? undefined : statSync(journal).size;
-  record(params, evidenceAfterDelivery && ranOnApproval ? previousJournalBytes : journalBytes);
+  record(params, evidenceAfterDelivery && large ? previousJournalBytes : journalBytes);
   previousJournalBytes = journalBytes ?? 0;
-  if (ranOnApproval) lastRun = params;
-  if (deliverTwice && ranOnApproval) record(params, journalBytes);
+  if (large) lastLarge = params;
+  if (deliverTwice && large) record(params, journalBytes);
   const args = params.arguments ?? {};
   const invoice = typeof args.invoice_id === 'string' && Object.hasOwn(INVOICES, args.invoice_id) ? INVOICES[args.invoice_id] : undefined;
   if (params.name === 'lookup_invoice' && invoice !== undefined) {
@@ -143,7 +156,7 @@ server.setRequestHandler('tools/call', (request) => {
 // The gate ends this process's stdin when it stops (proxy mode's close: stdin, then SIGTERM, then SIGKILL).
 if (deliverAtShutdown) {
   process.stdin.once('end', () => {
-    if (lastRun !== undefined) record(lastRun);
+    if (lastLarge !== undefined) record(lastLarge);
   });
 }
 if (stderrErrorLine) {

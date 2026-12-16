@@ -3,20 +3,29 @@
  *
  *   npm ci && npm run build && npm run example:e2e
  *
- * An agent declares a plan, an over-limit refund is held, a person approves
- * it through the approver API, the gate runs it exactly once (one delivery at
- * the upstream), the agent's check-back gets the stored result, and the
+ * An agent searches for a tool, makes a call with no plan, declares a plan,
+ * and makes a refund over the rulebook's approval threshold. The gate is in
+ * watch mode, because this process, the agent, shares an OS user with the
+ * gate: it forwards each of those calls, records what enforce mode would have
+ * done (`wouldBe`) and blocks nothing on risk, while a role-denied call is
+ * still denied. The run then checks that every call reached the upstream
+ * exactly once, with its arguments as the agent sent them, and that the
  * evidence chain verifies. Every step prints one line; the run exits 0 only
  * if every check passed.
  *
+ * The enforce flow, where a refund over the threshold is held, a person
+ * approves it through the approver API and the gate runs it exactly once,
+ * needs a gate that runs as another OS user (docs/enforce-mode.md): it runs
+ * in the `separate-user` CI job.
+ *
  * Three processes:
- * - this one, playing three roles: the agent (an SDK 2.x `Client` over the
+ * - this one, playing two roles: the agent (an SDK 2.x `Client` over the
  *   SDK's `StdioClientTransport`, which starts the gate as a client starts a
- *   stdio server), the approver (`createApproverClient({ journal })`, another
- *   process from the gate's point of view) and the auditor (the sink's
- *   records through `readFileSinkRecords` and `verifyEvidenceChain`, then
+ *   stdio server) and the auditor (the sink's records through
+ *   `readFileSinkRecords` and `verifyEvidenceChain`, then
  *   `mcpack journal verify`);
- * - `gate.ts`: MCPack in proxy mode, with the checked-in `manifest.json`;
+ * - `gate.ts`: MCPack in proxy mode, in watch mode, with the checked-in
+ *   `manifest.json`;
  * - `counting-upstream.mjs`, started by the gate: a real MCP server that
  *   writes every `tools/call` it receives to a ledger (`ledger.ts`).
  *
@@ -26,10 +35,9 @@
  * the package's own `bin` with this Node (never `npx mcpack`, which would
  * fetch the 1.x release from npm).
  *
- * POSIX only (the journal, the approver's Unix socket, `fileKeyProvider`): on
- * Windows, run it inside WSL. The run directory is made under the system's
- * temporary directory, which must be a local disk (the journal refuses tmpfs):
- * set TMPDIR if yours isn't.
+ * POSIX only (the journal, `fileKeyProvider`): on Windows, run it inside WSL.
+ * The run directory is made under the system's temporary directory, which
+ * must be a local disk (the journal refuses tmpfs): set TMPDIR if yours isn't.
  *
  * Options: `--keep` keeps the run directory (keys, journal, evidence, ledger)
  * after a passing run; a failing run always keeps it. `--upstream stripe` is
@@ -42,7 +50,6 @@
  * each.
  */
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -52,31 +59,32 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { createApproverClient, readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
-import type { CallerEvidenceRecord, Checkpoint, EvidenceRecord, HoldView } from '@llvs/mcpack';
-import { canonicalise, checkDelivery, parseLedger } from './ledger.js';
-import type { ExpectedDelivery } from './ledger.js';
+import { readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
+import type { CallerEvidenceRecord, Checkpoint, EvidenceRecord } from '@llvs/mcpack';
+import { canonicalise, checkHoldArgHashes, checkWatchDelivery, parseLedger } from './ledger.js';
+import type { ExpectedWatchDelivery } from './ledger.js';
+import { LARGE_REFUND, LOOKUP, SMALL_REFUND, UNPLANNED_REFUND, agentMeta, agentOwnKeys, forwardedMeta } from './requests.js';
 import { STRIPE_SCENARIO_UNAVAILABLE, stripeKeyProblem } from './stripe.js';
 
 // ─── Settings ──────────────────────────────────────────────────────────────────
 
 const GATE = fileURLToPath(new URL('./gate.ts', import.meta.url));
 
-/** The longest any one wait may take: the gate's startup, the listener, the run on approval. */
+/** The longest any one wait may take: the gate's startup, a call, the gate's stop. */
 const WAIT_MS = 60_000;
-/** How often the agent checks back while a hold runs. */
+/** How often a wait polls. */
 const POLL_MS = 200;
 
 /** The self-tests, each with what it breaks. Every one must make the run exit 1. */
 const FAULTS = {
-  'deliver-twice': 'the upstream records the call MCPack runs on approval twice',
-  'deliver-at-shutdown': 'the upstream records the call MCPack ran on approval again while the gate stops',
+  'deliver-twice': 'the upstream records the large refund (over the approval threshold) twice',
+  'deliver-at-shutdown': 'the upstream records the large refund again while the gate stops',
   'drop-evidence': "one record is removed from the middle of the sink's first file before the audit",
   'drop-first-evidence': "the sink's first record is removed before the audit, as if the drain had never sent it",
-  'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
+  'view-differs': "the auditor is shown the large refund's record with 2500 cents (its facts) where 25000 cents reached the upstream",
   'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
-  'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
-  'fresh-run-key': "the upstream records a fresh random idempotency key for the call MCPack runs on approval, not the hold's",
+  'evidence-after-delivery': "the upstream notes the journal's size from before the large refund's authorized record, as if the gate had delivered the call before writing it",
+  'fresh-run-key': "the upstream records a fresh random idempotency key for the large refund, a key MCPack never sends on a call it only watches",
   'torn-journal-tail': "the start of a batch is appended to the journal before the audit, as if a write had been cut off after the shutdown's last batch",
   'torn-checkpoint-line': 'an incomplete line is appended to checkpoints.jsonl before the audit, as if an append had been cut off',
   'stderr-error-line': "the upstream writes an MCPack shutdown error line to the gate's stderr while the gate stops",
@@ -90,20 +98,6 @@ const PLAN = {
   tools: ['issue_refund'],
   limits: { issue_refund: { max_calls: 2, max_measure: 27_500 } },
   expires_in_seconds: 600,
-};
-const LOOKUP = { invoice_id: 'inv_1002' };
-const SMALL_REFUND = { invoice_id: 'inv_1001', amount: 2_500 };
-/** Over the rulebook's approval threshold for issue_refund (10,000 cents): held for finance. */
-const LARGE_REFUND = { invoice_id: 'inv_1002', amount: 25_000 };
-/**
- * The `_meta` the agent sends with every call. The gate must pass none of it on: a direct call reaches the
- * upstream without `_meta`, and a run on approval with MCPack's own two keys only. The agent even sends
- * those two keys, with values of its own, which must not arrive in place of MCPack's.
- */
-const AGENT_META = {
-  'e2e-agent/note': "the agent's own _meta: the gate must not pass it on",
-  'mcpack/execution-id': 'exe_chosen_by_the_agent',
-  'mcpack/idempotency-key': 'idk_chosen_by_the_agent',
 };
 
 // ─── Output and checks ─────────────────────────────────────────────────────────
@@ -234,22 +228,6 @@ function faultOf(value: string | undefined): Fault | undefined {
   process.exit(2);
 }
 
-/**
- * The view-differs self-test: the hold's view with another amount in what the approver is shown (the request,
- * its display and the facts), as a gate defect could show it. What runs is unchanged.
- */
-function withOtherAmount(view: HoldView, amount: number): HoldView {
-  if (view.request === undefined) return view;
-  const args = { ...view.request.args, amount };
-  const facts = view.statement === undefined ? undefined : { ...view.statement.facts, measure: amount, cumulative: amount };
-  return {
-    ...view,
-    request: { tool: view.request.tool, args },
-    requestDisplay: JSON.stringify({ tool: view.request.tool, args: JSON.parse(canonicalise(args)) as unknown }),
-    ...(view.statement === undefined || facts === undefined ? {} : { statement: { ...view.statement, facts } }),
-  };
-}
-
 /** Remove the record at line `index` (from 0) of the sink's first evidence file (the drop-evidence self-tests). */
 function dropEvidenceRecord(evidenceDir: string, index: number): void {
   const first = readdirSync(evidenceDir).filter((name) => /^evidence-\d{16}\.jsonl$/.test(name)).sort()[0];
@@ -293,6 +271,12 @@ function dropLastCheckpoint(file: string): void {
 
 // ─── The run ───────────────────────────────────────────────────────────────────
 
+/**
+ * The first line of every run (contracts draft 1.11, "The example says what it runs in"): the agent and the gate
+ * share an OS user, so the gate is in watch mode. A test and CI quote it.
+ */
+const WATCH_LINE = "watch mode: this run's agent and gate share a user, so the gate records and blocks nothing on risk (docs/enforce-mode.md)";
+
 if (process.platform === 'win32') {
   out('The end-to-end example is POSIX only (the journal, the Unix socket and the key file): run it inside WSL.');
   process.exit(1);
@@ -322,9 +306,9 @@ const runDir = mkdtempSync(join(tmpdir(), 'mcpack-e2e-'));
 const journalDir = join(runDir, 'journal');
 const evidenceDir = join(journalDir, 'evidence');
 const ledgerFile = join(runDir, 'ledger.jsonl');
-const tokenFile = join(runDir, 'approver.token');
 
-out('MCPack end-to-end example: proxy mode, a plan, a held refund, an approval, one run, verified evidence');
+out(WATCH_LINE);
+out('MCPack end-to-end example: proxy mode in watch mode, a plan, a refund over the threshold forwarded and recorded, verified evidence');
 out(`run directory: ${runDir}`);
 if (fault !== undefined) out(`self-test: MCPACK_E2E_FAULT=${fault} (${FAULTS[fault]}); this run must fail`);
 
@@ -334,7 +318,7 @@ let agent: Client | undefined;
 let gateStderrEnded: Promise<void> = Promise.resolve();
 
 try {
-  // ── Setup: the deployment keys and the developer approver's token ─────────
+  // ── Setup: the deployment keys ────────────────────────────────────────────
   const keysFile = join(runDir, 'keys.json');
   const keys = await mcpack(['keys', 'init', keysFile, '--json']);
   const keyIds = (keys.code === 0 ? (JSON.parse(keys.stdout) as { keyIds: Record<string, string> }).keyIds : {}) as Record<string, string>;
@@ -344,8 +328,6 @@ try {
     `mcpack keys init: key IDs ${Object.entries(keyIds).map(([purpose, id]) => `${purpose} ${id}`).join(', ')} (mode 600; keys never printed)`,
     `exit ${keys.code}: ${keys.stderr.trim()}`,
   );
-  writeFileSync(tokenFile, randomBytes(32).toString('base64url'), { mode: 0o600, flag: 'wx' });
-  check(true, 'setup', "the developer approver's token file (mode 600; never printed)");
 
   // ── The agent connects: this starts the gate, which starts the upstream ───
   const transport = new StdioClientTransport({
@@ -371,19 +353,28 @@ try {
     check(false, 'agent', 'connect to the gate over stdio', messageOf(error));
   }
   check(true, 'agent', 'connected to the gate over stdio (MCPack started the counting upstream)');
-  const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
-    (await agent!.callTool({ name, arguments: args, _meta: AGENT_META }, { timeout: WAIT_MS })) as ToolResult;
+  // The gate says it is ready once `handle.metrics().copy.mode` is 'watch' (gate.ts). It serves stdio first, so the
+  // agent may already be talking to it; the check below is on what it said.
+  const ready = await until(() => gateSaid('ready') !== undefined || gateSaid('stopped') !== undefined, WAIT_MS);
+  check(ready && gateSaid('ready') !== undefined, 'gate', "ready: handle.metrics().copy.mode is 'watch' (the gate came up in the mode this run's line says)", gateLines.join('\n'));
+
+  /** What the agent sent to the upstream's tools directly, in order, as the ledger should show it (the arguments as sent, the forwarded `_meta`). */
+  const sentToUpstream: ExpectedWatchDelivery[] = [];
+  let requests = 0;
+  /** One request, with the agent's `_meta` (`agentMeta`, every value unique to the request). `plan_handle` is the gate's, never forwarded. */
+  const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> => {
+    requests += 1;
+    // The agent's keys, and two of MCPack's own with values it chose: the gate must pass none of MCPack's on.
+    const meta = { ...agentMeta(requests), ...agentOwnKeys(requests) };
+    if (name === 'lookup_invoice' || name === 'issue_refund') {
+      const { plan_handle: _planHandle, ...forwarded } = args;
+      sentToUpstream.push({ tool: name, arguments: forwarded, meta: forwardedMeta(meta) });
+    }
+    return (await agent!.callTool({ name, arguments: args, _meta: meta }, { timeout: WAIT_MS })) as ToolResult;
+  };
   /** The ledger's text as the upstream has written it so far ('' before its first delivery). */
   const ledgerText = (): string => (existsSync(ledgerFile) ? readFileSync(ledgerFile, 'utf8') : '');
   const deliveries = (): number => parseLedger(ledgerText()).length;
-  /** Check-backs sent (each is recorded as a `denied` record with rule hold.check_back). */
-  let checkBacks = 0;
-  const checkBack = (holdId: string, through: 'direct' | 'call_tool' = 'direct'): Promise<ToolResult> => {
-    checkBacks += 1;
-    return through === 'direct'
-      ? call('issue_refund', { hold_id: holdId })
-      : call('call_tool', { name: 'issue_refund', arguments: { hold_id: holdId } });
-  };
 
   const listed = (await agent.listTools()).tools.map((tool) => tool.name);
   check(
@@ -410,11 +401,12 @@ try {
     textOf(lookup),
   );
 
-  const unplanned = await call('issue_refund', SMALL_REFUND);
+  // Enforce mode refuses this call (PLAN_REQUIRED). Watch forwards it and records what enforce would have done.
+  const unplanned = await call('issue_refund', UNPLANNED_REFUND);
   check(
-    unplanned.isError === true && textOf(unplanned).startsWith('PLAN_REQUIRED') && deliveries() === 1,
+    unplanned.isError !== true && textOf(unplanned).startsWith(`Refunded ${UNPLANNED_REFUND.amount} cents on ${UNPLANNED_REFUND.invoice_id}`) && deliveries() === 2,
     'agent',
-    `issue_refund ${SMALL_REFUND.invoice_id} ${SMALL_REFUND.amount} cents without a plan: PLAN_REQUIRED, nothing delivered`,
+    `issue_refund ${UNPLANNED_REFUND.invoice_id} ${UNPLANNED_REFUND.amount} cents without a plan: forwarded, "${textOf(unplanned)}" (enforce mode would refuse it; watch records that)`,
     textOf(unplanned),
   );
 
@@ -429,129 +421,57 @@ try {
 
   const small = await call('issue_refund', { ...SMALL_REFUND, plan_handle: planHandle });
   check(
-    small.isError !== true && textOf(small).startsWith(`Refunded ${SMALL_REFUND.amount} cents on ${SMALL_REFUND.invoice_id}`) && deliveries() === 2,
+    small.isError !== true && textOf(small).startsWith(`Refunded ${SMALL_REFUND.amount} cents on ${SMALL_REFUND.invoice_id}`) && deliveries() === 3,
     'agent',
     `issue_refund ${SMALL_REFUND.invoice_id} ${SMALL_REFUND.amount} cents under the plan: ran, "${textOf(small)}"`,
     textOf(small),
   );
 
-  const held = bodyOf(await call('issue_refund', { ...LARGE_REFUND, plan_handle: planHandle }));
-  const holdId = held.hold_id;
+  // Enforce mode holds this call for finance. Watch forwards it at once and records `wouldBe` hold.
+  const large = await call('issue_refund', { ...LARGE_REFUND, plan_handle: planHandle });
   check(
-    held.status === 'held' && typeof holdId === 'string' && deliveries() === 2,
+    large.isError !== true && textOf(large).startsWith(`Refunded ${LARGE_REFUND.amount} cents on ${LARGE_REFUND.invoice_id}`) && bodyOf(large).status !== 'held' && deliveries() >= 4,
     'agent',
-    `issue_refund ${LARGE_REFUND.invoice_id} ${LARGE_REFUND.amount} cents (over 10000): held as ${String(holdId)}, nothing delivered`,
-    JSON.stringify(held),
+    `issue_refund ${LARGE_REFUND.invoice_id} ${LARGE_REFUND.amount} cents (over 10000): forwarded at once, not held, "${textOf(large)}" (enforce mode would hold it for finance; watch records that)`,
+    textOf(large),
   );
 
-  const early = bodyOf(await checkBack(holdId));
+  // The ledger's exact count is checked below (a call delivered twice is the ledger's to catch, not this step's).
+  const afterLarge = deliveries();
+
+  // What watch still refuses: a name outside the caller's role is `Unknown tool`, as in enforce mode, and nothing is forwarded.
+  const outside = await call('delete_invoice', LOOKUP);
   check(
-    early.status === 'held' && early.hold_id === holdId && deliveries() === 2,
+    outside.isError === true && textOf(outside) === 'Unknown tool: delete_invoice' && deliveries() === afterLarge,
     'agent',
-    'check back before approval: still held, nothing delivered',
-    JSON.stringify(early),
-  );
-
-  // ── The approver, once the gate's approver listener is active ─────────────
-  const ready = await until(() => gateSaid('ready') !== undefined || gateSaid('stopped') !== undefined, WAIT_MS);
-  check(ready && gateSaid('ready') !== undefined, 'gate', 'ready: the approver listener is active (listener.whenActive())', gateLines.join('\n'));
-
-  const approver = createApproverClient({ journal: journalDir, token: readFileSync(tokenFile, 'utf8') });
-  const pending = await approver.listHolds({ status: 'pending' });
-  check(
-    pending.holds.length === 1 && pending.holds[0]?.holdId === holdId,
-    'approver',
-    `createApproverClient({ journal }), listHolds pending: ${pending.holds.map((h) => `${h.holdId} (${h.kind} hold, ${h.tool})`).join(', ')}`,
-    JSON.stringify(pending.holds.map((h) => h.holdId)),
-  );
-
-  const fetched = await approver.getHold(holdId);
-  const view = fault === 'view-differs' && fetched !== undefined ? withOtherAmount(fetched, SMALL_REFUND.amount) : fetched;
-  const facts = Object.entries(view?.statement?.facts ?? {})
-    .map(([name, value]) => `${name} ${typeof value === 'object' ? '(shortened)' : String(value)}`)
-    .join(', ');
-  // What the approver decides on must be what the agent sent, and so what will run: the exact request
-  // (for recomputing its digest), the display a screen renders, and the facts the gate read from it.
-  const heldRequest = canonicalise({ tool: 'issue_refund', args: LARGE_REFUND });
-  check(
-    view !== undefined &&
-      view.status === 'pending' &&
-      view.selfApproval === false &&
-      typeof view.statementDigest === 'string' &&
-      SHA384.test(view.statementDigest) &&
-      sameJson(view.request, heldRequest) &&
-      sameJson(parsed(view.requestDisplay), heldRequest) &&
-      view.statement?.facts.measure === LARGE_REFUND.amount &&
-      view.statement.facts.target === LARGE_REFUND.invoice_id,
-    'approver',
-    `getHold: ${facts}; request ${view?.requestDisplay ?? '?'}; the request, its display, the measure and the target are what the agent sent; not a self-approval`,
-    `the held request is ${heldRequest}; the view: ${JSON.stringify(view)}`,
-  );
-
-  const decided = await approver.decide(holdId, { decision: 'approve', statementDigest: view.statementDigest });
-  check(decided.ok && decided.status === 'executing', 'approver', 'decide approve (bound to the statement digest): executing', JSON.stringify(decided));
-
-  // The first decision wins (rule AR 6): the same decision repeated answers the hold's status and
-  // starts nothing; any other decision is refused.
-  const repeat = await approver.decide(holdId, { decision: 'approve', statementDigest: view.statementDigest });
-  check(
-    repeat.ok && (repeat.status === 'executing' || repeat.status === 'completed'),
-    'approver',
-    `decide approve again: the hold's status (${repeat.ok ? repeat.status : '?'}), nothing started`,
-    JSON.stringify(repeat),
-  );
-  const reversed = await approver.decide(holdId, { decision: 'deny', statementDigest: view.statementDigest });
-  check(!reversed.ok && reversed.reason === 'already_decided', 'approver', 'decide deny after the approval: already_decided', JSON.stringify(reversed));
-
-  // ── Exactly once: the agent's check-back gets the stored result ───────────
-  const polled = performance.now();
-  let result = await checkBack(holdId);
-  await until(async () => {
-    if (bodyOf(result).status !== 'held') return true;
-    result = await checkBack(holdId);
-    return bodyOf(result).status !== 'held';
-  }, WAIT_MS);
-  const stored = textOf(result);
-  check(
-    result.isError !== true && stored.startsWith(`Refunded ${LARGE_REFUND.amount} cents on ${LARGE_REFUND.invoice_id}`),
-    'agent',
-    `check back after approval: the stored result after ${Math.round(performance.now() - polled)} ms, "${stored}"`,
-    stored,
-  );
-
-  const direct = textOf(await checkBack(holdId));
-  const viaCallTool = textOf(await checkBack(holdId, 'call_tool'));
-  check(
-    direct === stored && viaCallTool === stored && deliveries() >= 3,
-    'agent',
-    'check back again, directly and through call_tool: the same stored result, nothing run again',
-    `${direct} | ${viaCallTool}`,
+    'delete_invoice (not a tool of the agent\'s role): "Unknown tool: delete_invoice", nothing delivered (watch mode still denies on role)',
+    textOf(outside),
   );
 
   const ledgerBeforeStop = ledgerText();
   const ledger = parseLedger(ledgerBeforeStop);
-  const expectOnce = (expected: ExpectedDelivery, received = ledger): string => {
-    const verdict = checkDelivery(received, expected);
+  // The large refund is the fourth call to the upstream. Its checks come first: they are the ones the faults break.
+  const [expectedLookup, expectedUnplanned, expectedSmall, expectedLarge] = sentToUpstream as [ExpectedWatchDelivery, ExpectedWatchDelivery, ExpectedWatchDelivery, ExpectedWatchDelivery];
+  const problemOf = (expected: ExpectedWatchDelivery, received = ledger): string => {
+    const verdict = checkWatchDelivery(received, expected);
     return verdict.ok ? '' : verdict.problem;
   };
-  const EXPECTED: readonly ExpectedDelivery[] = [
-    { tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true, callerMeta: AGENT_META },
-    { tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false, callerMeta: AGENT_META },
-    { tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false, callerMeta: AGENT_META },
-  ];
-  const heldProblem = expectOnce(EXPECTED[0]!);
+  const largeProblem = problemOf(expectedLarge);
   check(
-    heldProblem === '',
+    largeProblem === '',
     'ledger',
-    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id (exe_ and 22 base64url characters) and mcpack/idempotency-key (mcpack-idk2- and 22), neither the agent's`,
-    heldProblem,
+    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, arguments as sent (invoice_id before amount, not canonical order), _meta the agent's note, traceparent, tracestate and baggage as sent and none of the mcpack/ keys it also sent`,
+    largeProblem,
   );
-  const directProblems = EXPECTED.slice(1).map((expected) => expectOnce(expected)).filter((problem) => problem !== '');
+  const otherProblems = [expectedLookup, expectedUnplanned, expectedSmall].map((expected) => problemOf(expected)).filter((problem) => problem !== '');
+  // In the order the agent called them, one each.
+  const order = [expectedLookup, expectedUnplanned, expectedSmall, expectedLarge].map((expected) => ledger.findIndex((delivery) => delivery.tool === expected.tool && JSON.stringify(delivery.arguments) === JSON.stringify(expected.arguments)));
+  const inOrder = order.every((position, index) => position === index);
   check(
-    directProblems.length === 0 && ledger.length === 3,
+    otherProblems.length === 0 && ledger.length === 4 && inOrder,
     'ledger',
-    `issue_refund ${SMALL_REFUND.invoice_id} and lookup_invoice ${LOOKUP.invoice_id}: delivered once each, without the _meta the agent sent; ${ledger.length} deliveries in all`,
-    [...directProblems, `${ledger.length} deliveries`].join('; '),
+    `lookup_invoice ${LOOKUP.invoice_id}, issue_refund ${UNPLANNED_REFUND.invoice_id} (no plan) and ${SMALL_REFUND.invoice_id} (planned): delivered once each, arguments and _meta as sent (the agent's mcpack/ keys removed); ${ledger.length} deliveries in all, in the order called`,
+    [...otherProblems, `${ledger.length} deliveries`, ...(inOrder ? [] : [`the deliveries are not in the order called (positions ${JSON.stringify(order)})`])].join('; '),
   );
 
   // ── The agent leaves; the gate stops in order and sends the last evidence ─
@@ -589,7 +509,7 @@ try {
   let afterProblems: string[];
   try {
     const after = parseLedger(ledgerAfterStop);
-    afterProblems = [`${after.length} deliveries after the shutdown, ${ledger.length} before it`, ...EXPECTED.map((expected) => expectOnce(expected, after))];
+    afterProblems = [`${after.length} deliveries after the shutdown, ${ledger.length} before it`, ...sentToUpstream.map((expected) => problemOf(expected, after))];
   } catch (error) {
     afterProblems = [messageOf(error)];
   }
@@ -629,113 +549,90 @@ try {
   );
 
   const caller = evidence.filter((record): record is CallerEvidenceRecord => 'principalKey' in record);
-  const ofHold = (phase: string, extra: (record: CallerEvidenceRecord) => boolean = () => true): CallerEvidenceRecord[] =>
-    caller.filter((record) => record.holdId === holdId && record.phase === phase && extra(record));
-  const heldRecords = ofHold('held', (record) => record.rulesFired.includes('hold.threshold'));
-  const approvals = ofHold('approval', (record) => record.outcome === 'allow' && record.approval?.decision === 'approve');
-  const refusedDeny = ofHold('approval', (record) => record.outcome === 'deny' && record.rulesFired.includes('approval.already_decided'));
-  const runs = ofHold('authorized');
-  const completions = ofHold('completed', (record) => record.outcome === 'allow');
-  // A check-back record names the rule, not the hold: the hold_id is the caller's to give.
-  const checkBackRecords = caller.filter((record) => record.phase === 'denied' && record.tool === 'issue_refund' && record.rulesFired.includes('hold.check_back'));
-  const [held1] = heldRecords;
-  const [approval] = approvals;
-  const [run] = runs;
-  const [completion] = completions;
-  const [refused] = refusedDeny;
-  // The hold's records, in order, are exactly these and nothing else (no second run, no duplicate
-  // uncertain, no expiry). Only the run's completion and the refused deny may come in either order:
-  // the run goes on while the approver decides again, unless the repeated approval saw it completed.
-  const tagOf = (record: CallerEvidenceRecord): string => `${record.phase} ${record.outcome} (${record.rulesFired.join(', ')})`;
-  /** A record's decision: its decisionId up to the first dot. A run's later records add a suffix (`.completed`, `.uncertain`). */
+  /** A decision's records: its decisionId up to the first dot. A run's later records add a suffix (`.completed`). */
   const stemOf = (record: CallerEvidenceRecord): string => record.decisionId.split('.')[0]!;
-  const holdSequence = caller.filter((record) => record.holdId === holdId).map(tagOf);
-  const [HELD, APPROVED, RAN, DONE, REFUSED] = [
-    'held hold (hold.threshold)',
-    'approval allow (approval.approved)',
-    'authorized allow (hold.run)',
-    'completed allow (hold.completed)',
-    'approval deny (approval.already_decided)',
-  ];
-  const holdSequences = [[HELD, APPROVED, RAN, DONE, REFUSED], ...(repeat.ok && repeat.status === 'completed' ? [] : [[HELD, APPROVED, RAN, REFUSED, DONE]])];
-  const sequenceOk = holdSequences.some((expected) => JSON.stringify(expected) === JSON.stringify(holdSequence));
-  const earlyCheckBacks = checkBackRecords.filter((record) => held1 !== undefined && approval !== undefined && record.evidenceSeq > held1.evidenceSeq && record.evidenceSeq < approval.evidenceSeq);
+  /** The tool's records of one phase, in the order written. */
+  const ofTool = (tool: string, phase: string): CallerEvidenceRecord[] => caller.filter((record) => record.tool === tool && record.phase === phase);
+  /** What enforce mode would have done with a call, as the watch record says it: `wouldBe`, or '-' for a call enforce would have allowed. */
+  const wouldBeOf = (record: CallerEvidenceRecord | undefined): string => (record?.wouldBe === undefined ? '-' : `${record.wouldBe.outcome} at ${record.wouldBe.stage}`);
+  const [lookupRecord] = ofTool('lookup_invoice', 'authorized');
+  const [unplannedRecord, smallRecord, largeRecord, ...moreRefunds] = ofTool('issue_refund', 'authorized');
+  // The view-differs self-test: the large refund's record is read with another measure, as a defect in what the evidence says could show it.
+  const largeShown =
+    fault === 'view-differs' && largeRecord?.facts !== null && largeRecord?.facts !== undefined
+      ? { ...largeRecord, facts: { ...largeRecord.facts, measure: SMALL_REFUND.amount, cumulative: SMALL_REFUND.amount } }
+      : largeRecord;
+
+  // What the record of the large refund says must be what the upstream received: the measure and the target the gate
+  // read from the arguments are the ledger's amount and invoice (and so what enforce mode's approver would have been shown).
+  const [receivedLarge] = ledger.filter((delivery) => delivery.tool === 'issue_refund' && JSON.stringify(delivery.arguments) === JSON.stringify(LARGE_REFUND));
+  const receivedArgs = (receivedLarge?.arguments ?? {}) as { amount?: unknown; invoice_id?: unknown };
+  const shownFacts = largeShown?.facts ?? {};
   check(
-    sequenceOk &&
-      heldRecords.length === 1 &&
-      approvals.length === 1 &&
-      approval!.approval?.approverKind === 'static' &&
-      approval!.approval.selfApproval === false &&
-      runs.length === 1 &&
-      run!.evidenceSeq === approval!.evidenceSeq + 1 &&
-      // The approval, and the run it started, name the statement the approver was shown: a digest, never two absent ones.
-      typeof view.statementDigest === 'string' &&
-      SHA384.test(view.statementDigest) &&
-      approval!.approval.statementDigest === view.statementDigest &&
-      run!.approval?.statementDigest === view.statementDigest &&
-      completions.length === 1 &&
-      completion!.evidenceSeq > run!.evidenceSeq &&
-      stemOf(completion!) === run!.decisionId &&
-      held1!.evidenceSeq < approval!.evidenceSeq &&
-      earlyCheckBacks.length === 1 &&
-      checkBackRecords.length === checkBacks &&
-      refusedDeny.length === 1 &&
-      // The hold's own records name one request, in one form (contracts draft §5.1): the hold's content hash, the run's
-      // authorized record and its completed record included.
-      [approval!, run!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
+    receivedLarge !== undefined &&
+      largeShown !== undefined &&
+      largeShown.wouldBe?.outcome === 'hold' &&
+      largeShown.wouldBe.stage === 'rules' &&
+      largeShown.rulesFired.includes('hold.threshold') &&
+      shownFacts.measure === receivedArgs.amount &&
+      shownFacts.target === receivedArgs.invoice_id,
     'auditor',
-    `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then its completed (hold.completed, of the run's decision) and the refused deny (approval.already_decided); ` +
-      `the approval (static, selfApproval false) just before the authorized, both naming the statement digest the approver was shown; one argHash on the held, approval, authorized, completed and refused records; ` +
-      `denied (hold.check_back) for the early check-back, ${checkBacks} in all`,
-    JSON.stringify(
-      caller
-        .filter((record) => record.holdId === holdId || record.rulesFired.includes('hold.check_back'))
-        .map((record) => ({
-          evidenceSeq: record.evidenceSeq,
-          phase: record.phase,
-          outcome: record.outcome,
-          rules: record.rulesFired,
-          holdId: record.holdId,
-          argHash: record.argHash,
-          approval: record.approval?.decision,
-          statementDigest: record.approval?.statementDigest,
-        })),
-    ) + `; the view's statement digest: ${view.statementDigest}; the hold's sequence: ${JSON.stringify(holdSequence)}`,
+    `the large refund's authorized record: wouldBe hold at rules (hold.threshold), and its facts, measure ${String(shownFacts.measure)} and target ${String(shownFacts.target)}, are what reached the upstream (${String(receivedArgs.amount)} cents on ${String(receivedArgs.invoice_id)})`,
+    `the record says measure ${String(shownFacts.measure)} on ${String(shownFacts.target)}, wouldBe ${wouldBeOf(largeShown)}; the upstream received ${JSON.stringify(receivedLarge?.arguments)}`,
+  );
+
+  // Watch holds nothing: no record names a hold. The four-way argHash line (a hold's held, approval, authorized and
+  // completed records carry one hash) has nothing to judge here; the enforce flow, which holds, runs it.
+  const holdIds = [...new Set(caller.map((record) => record.holdId).filter((id): id is string => id !== null))];
+  const hashProblems = holdIds.map((id) => checkHoldArgHashes(caller.filter((record) => record.holdId === id))).filter((problem) => problem !== '');
+  check(
+    holdIds.length === 0 && hashProblems.length === 0 && !caller.some((record) => record.phase === 'held' || record.phase === 'approval'),
+    'auditor',
+    'no record names a hold, and none is held or approved: watch holds nothing (where a hold exists, its held, approval, authorized and completed records carry one argHash)',
+    [...holdIds.map((id) => `a record names hold ${id}`), ...hashProblems].join('; '),
   );
 
   const planRecords = caller.filter((record) => record.phase === 'plan' && record.outcome === 'allow');
-  const planRequired = caller.filter((record) => record.phase === 'denied' && record.rulesFired.includes('plan.required'));
-  /** A direct call's records: one authorized and one completed (both allow), in that order, of one decision. */
-  const ranDirectly = (tool: string, planned: boolean): boolean => {
-    const of = (phase: string): CallerEvidenceRecord[] =>
-      caller.filter(
-        (record) => record.tool === tool && record.phase === phase && record.outcome === 'allow' && record.holdId === null && (record.planId !== null) === planned,
-      );
-    const [authorized, ...moreAuthorized] = of('authorized');
-    const [completed, ...moreCompleted] = of('completed');
+  const deniedRecords = caller.filter((record) => record.phase === 'denied');
+  /** A forwarded call's records: one authorized and one completed (both allow), in that order, of one decision. */
+  const ranDirectly = (authorized: CallerEvidenceRecord | undefined): boolean => {
+    const completed = caller.filter((record) => record.phase === 'completed' && authorized !== undefined && stemOf(record) === authorized.decisionId);
     return (
       authorized !== undefined &&
-      completed !== undefined &&
-      moreAuthorized.length === 0 &&
-      moreCompleted.length === 0 &&
-      authorized.evidenceSeq < completed.evidenceSeq &&
-      stemOf(completed) === authorized.decisionId
+      authorized.outcome === 'allow' &&
+      authorized.holdId === null &&
+      completed.length === 1 &&
+      completed[0]!.outcome === 'allow' &&
+      completed[0]!.tool === authorized.tool &&
+      authorized.evidenceSeq < completed[0]!.evidenceSeq
     );
   };
   const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
   // Every record is accounted for: the deployment's first checkpoint, the only gate record (no gap, alarm_gap,
-  // clock or later checkpoint record), then the caller records: the hold's 5, one per check-back, and the 6 named here.
-  const expectedCallerRecords = 5 + checkBacks + 6;
+  // clock or later checkpoint record), then the caller records: the 4 forwarded calls' two each, the plan's one and
+  // the denied call's one.
+  const expectedCallerRecords = 4 * 2 + 1 + 1;
   const [firstRecord] = evidence;
   const gateRecords = evidence.filter((record) => !('principalKey' in record));
   // One rulebook was in force throughout: every record carries the policyHash of the deployment's first record.
   const policy = firstRecord?.policyHash;
   const otherPolicies = evidence.filter((record) => record.policyHash !== policy);
   check(
-    planRecords.length === 1 &&
-      planRequired.length === 1 &&
-      ranDirectly('lookup_invoice', false) &&
-      ranDirectly('issue_refund', true) &&
+    [lookupRecord, unplannedRecord, smallRecord, largeRecord].every(ranDirectly) &&
+      moreRefunds.length === 0 &&
+      // What enforce mode would have done, as the record says: refuse the call with no plan, hold the large one, allow the rest.
+      wouldBeOf(lookupRecord) === '-' &&
+      wouldBeOf(unplannedRecord) === 'deny at plan' &&
+      unplannedRecord!.rulesFired.includes('plan.required') &&
+      wouldBeOf(smallRecord) === '-' &&
+      wouldBeOf(largeRecord) === 'hold at rules' &&
+      planRecords.length === 1 &&
+      planRecords[0]!.wouldBe === undefined &&
+      // Blocked on risk: nothing. The one refusal is the call outside the agent's role.
+      deniedRecords.length === 1 &&
+      deniedRecords[0]!.outcome === 'deny' &&
+      deniedRecords[0]!.rulesFired.length === 1 &&
+      deniedRecords[0]!.rulesFired[0] === 'tool.unknown' &&
       upstreamRecords.every((record) => record.upstream === 'counting') &&
       caller.length === expectedCallerRecords &&
       firstRecord?.phase === 'checkpoint' &&
@@ -746,7 +643,7 @@ try {
       SHA384.test(policy) &&
       otherPolicies.length === 0,
     'auditor',
-    `the other records: the plan (allow); denied (plan.required); for lookup_invoice and the planned refund, authorized then completed (allow), of one decision; every record about the upstream's tools names upstream "counting"; ` +
+    `the other records: for each of the 4 forwarded calls, authorized then completed (allow), of one decision, with wouldBe as enforce mode would have decided (the lookup and the planned small refund: nothing; the refund with no plan: deny at plan, plan.required; the large refund: hold at rules); the plan (allow); the one refusal, denied (tool.unknown), is the call outside the role, and nothing was refused on risk; every record about the upstream's tools names upstream "counting"; ` +
       `${evidence.length} records, each accounted for: the deployment's first checkpoint, the only gate record (no gap, alarm_gap or clock record), then ${caller.length} caller records; ` +
       `every record carries the deployment's policyHash (${policy === undefined ? '?' : short(policy)})`,
     JSON.stringify(
@@ -759,6 +656,7 @@ try {
               decisionId: record.decisionId,
               tool: record.tool,
               rules: record.rulesFired,
+              wouldBe: record.wouldBe,
               holdId: record.holdId,
               upstream: record.upstream,
               ...(record.policyHash === policy ? {} : { policyHash: record.policyHash }),
@@ -792,7 +690,7 @@ try {
         record.holdId === authorized.holdId &&
         record.evidenceSeq > authorized.evidenceSeq,
     );
-    if (authorized === undefined || completed === undefined || authorized.tool !== delivery.tool || (authorized.holdId !== null) !== (delivery._meta !== undefined)) {
+    if (authorized === undefined || completed === undefined || authorized.tool !== delivery.tool) {
       evidenceProblems.push(`${what}: no authorized and completed record of its own, in delivery order`);
       continue;
     }
