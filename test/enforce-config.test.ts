@@ -21,7 +21,7 @@ import { assemble, servingSurface } from '../src/serve.js';
 import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
-import type { MCPackConfig } from '../src/types.js';
+import type { MCPackConfig, MCPackProxyConfig } from '../src/types.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { HEALTHY_IO, degraded, enforceFixture, enforcing } from './support/enforce.js';
 
@@ -203,6 +203,94 @@ describe('EN-9b: config.enforce is read once, in both modes, and every bound of 
     expect(reads).toBe(1);
     const inherited = Object.create({ launcher: enforceFixture().launcher });
     expect(reading(inherited)).toThrow(/config\.enforce\.launcher is required/);
+  });
+});
+
+describe('EN-13c-8: config.enforce.declaredPrograms (board decision of 2026-12-16): its shape, its bounds, and the upstreams it names', () => {
+  const PERL = { upstream: 'billing', program: '/usr/bin/perl5.38.2', code: ['/opt/billing/server.pl', '/opt/billing/lib'] };
+  const declaring = (declaredPrograms: unknown) => ({ ...enforceFixture(), declaredPrograms });
+  const entry = (over: Record<string, unknown>) => declaring([{ ...PERL, ...over }]);
+  const at = 'config.enforce.declaredPrograms';
+
+  it('a valid one is read into frozen copies; a config.enforce without it reads exactly as before', () => {
+    const read = readEnforceConfig(declaring([PERL]))!;
+    expect(read.declaredPrograms).toEqual([PERL]);
+    expect(Object.isFrozen(read.declaredPrograms) && Object.isFrozen(read.declaredPrograms![0]) && Object.isFrozen(read.declaredPrograms![0]!.code)).toBe(true);
+    expect(readEnforceConfig(declaring([]))!.declaredPrograms).toEqual([]);
+    expect(Object.hasOwn(readEnforceConfig(enforceFixture())!, 'declaredPrograms')).toBe(false);
+    expect(ENFORCE_LIMITS).toMatchObject({ declaredPrograms: 16, declaredProgramCode: 16 });
+  });
+
+  it('an entry has exactly upstream, program and code: an unknown key, a missing one or a value that isn\'t an object is refused', () => {
+    expect(reading(entry({ args: ['-w'] }))).toThrow(`MCPack: ${at}[0] has the unknown key "args"; it accepts "upstream", "program", "code".`);
+    expect(reading(declaring([{ program: PERL.program, code: PERL.code }]))).toThrow(`MCPack: ${at}[0].upstream must be a string, but it is undefined.`);
+    expect(reading(declaring([{ upstream: 'billing', code: PERL.code }]))).toThrow(`MCPack: ${at}[0].program must be a string, but it is undefined.`);
+    expect(reading(declaring([{ upstream: 'billing', program: PERL.program }]))).toThrow(`MCPack: ${at}[0].code must be an array, but it is undefined.`);
+    expect(reading(declaring(['billing']))).toThrow(/^MCPack: config\.enforce\.declaredPrograms\[0\] must be an object, but it is /);
+    expect(reading(declaring({ billing: PERL }))).toThrow(/^MCPack: config\.enforce\.declaredPrograms must be an array, but it is /);
+    // Its key in config.enforce's own list.
+    expect(reading({ ...enforceFixture(), declaredProgram: [] })).toThrow('it accepts "launcher", "paths", "upstreamCode", "declaredPrograms", "declaration".');
+  });
+
+  it('at most 16 entries, each with 1 to 16 code paths', () => {
+    const entries = (count: number) => Array.from({ length: count }, (_, index) => ({ ...PERL, upstream: `u${index}` }));
+    const paths = (count: number) => Array.from({ length: count }, (_, index) => `/opt/c${index}`);
+    expect(reading(declaring(entries(16)))).not.toThrow();
+    expect(reading(declaring(entries(17)))).toThrow(`MCPack: ${at} must have 0 to 16 elements, but it has 17.`);
+    expect(reading(entry({ code: paths(16) }))).not.toThrow();
+    expect(reading(entry({ code: paths(17) }))).toThrow(`MCPack: ${at}[0].code must have 1 to 16 elements, but it has 17.`);
+    expect(reading(entry({ code: [] }))).toThrow(`MCPack: ${at}[0].code must have 1 to 16 elements, but it has 0.`);
+  });
+
+  it('program and code follow readPaths\' rules: absolute, 1 to 4,096 bytes, no lone surrogate, no NUL; upstream is a string within the bounds', () => {
+    expect(reading(entry({ program: 'perl' }))).toThrow(`MCPack: ${at}[0].program must be an absolute path, but it is "perl".`);
+    expect(reading(entry({ program: `/${'a'.repeat(4_096)}` }))).toThrow(`MCPack: ${at}[0].program must be 1 to 4096 bytes, but it is 4097.`);
+    expect(reading(entry({ program: '/usr/bin/\ud800' }))).toThrow(`MCPack: ${at}[0].program must not contain a lone surrogate.`);
+    expect(reading(entry({ program: '/usr/bin/perl\u0000' }))).toThrow(`MCPack: ${at}[0].program must not contain a NUL character.`);
+    expect(reading(entry({ code: ['/opt/billing', 'lib'] }))).toThrow(`MCPack: ${at}[0].code[1] must be an absolute path, but it is "lib".`);
+    expect(reading(entry({ code: ['/opt/\udc00'] }))).toThrow(`MCPack: ${at}[0].code[0] must not contain a lone surrogate.`);
+    expect(reading(entry({ code: ['/opt/a\u0000'] }))).toThrow(`MCPack: ${at}[0].code[0] must not contain a NUL character.`);
+    expect(reading(entry({ code: [7] }))).toThrow(`MCPack: ${at}[0].code[0] must be a string, but it is `);
+    expect(reading(entry({ upstream: '' }))).toThrow(`MCPack: ${at}[0].upstream must be 1 to 4096 bytes, but it is 0.`);
+    expect(reading(entry({ upstream: 'x'.repeat(4_097) }))).toThrow(`MCPack: ${at}[0].upstream must be 1 to 4096 bytes, but it is 4097.`);
+    expect(reading(entry({ upstream: 'b\ud800' }))).toThrow(`MCPack: ${at}[0].upstream must not contain a lone surrogate.`);
+    expect(reading(entry({ upstream: 7 }))).toThrow(`MCPack: ${at}[0].upstream must be a string, but it is `);
+  });
+
+  it('a duplicate upstream is a startup configuration error, with its exact message', () => {
+    const twice = declaring([PERL, { ...PERL, program: '/usr/bin/perl5.36.0' }]);
+    const message = `MCPack: ${at}[1].upstream names the upstream "billing" again; each upstream is declared at most once.`;
+    expect(reading(twice)).toThrow(message);
+    expect(startupError({ allowAll: true, enforce: twice } as MCPackConfig, { enforceIo: HEALTHY_IO })).toBe(message);
+  });
+
+  it('declaredPrograms without config.upstreams is a startup configuration error in every mode of use, with its exact message', async () => {
+    const message = `MCPack: ${at} is given, but config.upstreams isn't: only a proxy upstream's program can be declared.`;
+    for (const declaredPrograms of [[PERL], []]) {
+      const enforce = declaring(declaredPrograms) as MCPackConfig['enforce'];
+      expect(startupError({ allowAll: true, enforce }, { enforceIo: HEALTHY_IO })).toBe(message);
+      await expect(startProxy({ allowAll: true, enforce } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO })).rejects.toThrow(message);
+    }
+    const wrapped = new Server({ name: 'test-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+    wrapped.setRequestHandler('tools/list', async () => ({ tools: [{ name: 'ping', inputSchema: { type: 'object' } }] as never }));
+    await expect(mcpack(wrapped, { allowAll: true, enforce: declaring([PERL]) } as unknown as Parameters<typeof mcpack>[1])).rejects.toThrow(message);
+    const tool = { name: 'ping', description: 'Ping', inputSchema: { type: 'object' as const }, handler: () => 'pong' };
+    await expect(createMCPackServer({ name: 'n', version: '1', allowAll: true, enforce: declaring([PERL]), tools: [tool] } as unknown as Parameters<typeof createMCPackServer>[0])).rejects.toThrow(message);
+  });
+
+  it('an upstream that names no config.upstreams entry is a startup configuration error, before the upstream starts, with its exact message', async () => {
+    const upstreams = [{ id: 'files', transport: 'stdio' as const, command: '/nonexistent/mcpack-test-upstream' }];
+    const proxy = (declaredPrograms: unknown) => startProxy({ allowAll: true, enforce: declaring(declaredPrograms), upstreams } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO });
+    await expect(proxy([PERL])).rejects.toThrow(`MCPack: ${at}[0].upstream names "billing", which is no config.upstreams entry's id.`);
+    await expect(proxy([{ ...PERL, upstream: 'files' }, { ...PERL, upstream: 'File' }])).rejects.toThrow(
+      `MCPack: ${at}[1].upstream names "File", which is no config.upstreams entry's id.`,
+    );
+    // A long name is cut after 64 characters, as a relative path is.
+    await expect(proxy([{ ...PERL, upstream: 'n'.repeat(70) }])).rejects.toThrow(`names "${'n'.repeat(64)}…", which is no config.upstreams entry's id.`);
+    // `upstreams` that isn't a list of entries with an `id` names nothing (readUpstreams then refuses its shape).
+    const odd = (value: unknown) => startProxy({ allowAll: true, enforce: declaring([PERL]), upstreams: value } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO });
+    await expect(odd({ id: 'billing' })).rejects.toThrow(`MCPack: ${at}[0].upstream names "billing", which is no config.upstreams entry's id.`);
+    await expect(odd([7, { id: 7 }])).rejects.toThrow(`MCPack: ${at}[0].upstream names "billing", which is no config.upstreams entry's id.`);
   });
 });
 
