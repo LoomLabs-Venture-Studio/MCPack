@@ -1229,6 +1229,28 @@ describe('holds through the gate, and the hold sweep', () => {
       expect((await holdOf(g, id)).status).toBe('executing');
     });
 
+    it('a record that changes under every attempt rejects the pass after eight tries rather than serving with it live', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      let key = '';
+      let changes = 0;
+      let race: (() => Promise<void>) | undefined;
+      const g = watched(async (batch) => {
+        if (race !== undefined && batch.put[key] !== undefined) {
+          changes += 1;
+          await race();
+        }
+      });
+      const plan = await g.plan();
+      const id = await heldPush(g, plan);
+      key = holdKeyOf(g.content, id);
+      await asLegacy(g, key);
+      // Every batch of the pass finds the record at a newer version (a bump that leaves it pending).
+      race = () => asLegacy(g, key);
+      await expect(g.gate.legacyPass()).rejects.toThrow('it kept changing');
+      expect(changes).toBe(8);
+      expect((await holdOf(g, id)).status).toBe('pending');
+    });
+
     it('a batch the journal refuses rejects the pass, which fails startup; nothing is ended', async () => {
       vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
       let refuse = false;
