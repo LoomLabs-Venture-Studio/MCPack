@@ -775,6 +775,7 @@ async function start(over: { enforce?: EnforceConfig; developerApprover?: boolea
       mcpackManifest: 1, deployment: { id: 'accounts-test', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
       tools: definitions.map((tool) => manifestToolEntry(tool, 'local')),
     }),
+    { mode: 0o600 },
   );
   const config = {
     roles: { agent: { tools: '*' }, approver: { tools: '*' } },

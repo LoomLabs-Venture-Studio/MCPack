@@ -6,6 +6,7 @@
  * option, environment variable or flag does this, and none may be added. `developer_approver` reads the configuration,
  * not the seam: an enforcing test never sets `config.developerApprover` (B-21A-4).
  */
+import { chmodSync } from 'node:fs';
 import type { EnforceIo, EnforceUser, EnforceUserRead } from '../../src/enforce/io.js';
 import { assemble } from '../../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../../src/types.js';
@@ -116,6 +117,16 @@ export function enforcing<C extends object, I extends object = object>(
   input?: I,
 ): [C & { enforce: EnforceConfig }, I & { enforceIo: EnforceIo }] {
   const given = (config as { enforce?: EnforceConfig }).enforce;
+  // 21A-12b: an enforcing start reads the manifest with `O_NOFOLLOW` and `fstat` (private, this user's), which the walk's
+  // seam doesn't fake: a test's manifest file is made private here. A test of that check enforces without this helper.
+  const file = (config as { manifest?: { file?: unknown } }).manifest?.file;
+  if (typeof file === 'string') {
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      // A file that doesn't exist is the start's to refuse.
+    }
+  }
   return [
     { ...config, enforce: given ?? enforceFixture() },
     { ...(input ?? ({} as I)), enforceIo: ENFORCE_IO },

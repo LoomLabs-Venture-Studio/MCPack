@@ -728,7 +728,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // The manifest (19-06; §5.4 steps 1–2): validated and checked against its pinned hash first.
   const manifestConfig = readManifestConfig(config.manifest);
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
-  const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig);
+  const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig, { enforce: mode === 'enforce' });
   const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
   // The journal (19-07; board Q1 (b), Q7 (a)): required in enforce mode with a rulebook or a risk engine,
   // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an

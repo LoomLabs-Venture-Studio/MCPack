@@ -107,6 +107,7 @@ function manifest(over: Record<string, unknown> = {}): MCPackConfig['manifest'] 
       tools: TOOLS.map((tool) => manifestToolEntry(tool, 'local')),
       ...over,
     }),
+    { mode: 0o600 },
   );
   return { file, hash: loadManifest(file).hash };
 }

@@ -69,7 +69,7 @@ const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
   mcpackManifest: 1, deployment: { id: 'destroy', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
-}));
+}), { mode: 0o600 });
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 // The reference file sink, each write logged once acknowledged (which copy, the first and last evidenceSeq); a copy
