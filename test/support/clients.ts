@@ -80,8 +80,8 @@ export interface ConnectedClient {
   listTools(): Promise<string[]>;
   /** `search_tools` with `args`; throws if the result is an error. */
   search(args: Record<string, unknown>): Promise<SearchResponse>;
-  /** `tools/call` of `name`, the raw result. */
-  call(name: string, args?: Record<string, unknown>): Promise<ToolResult>;
+  /** `tools/call` of `name`, the raw result; `meta`, if given, is sent as the request's `_meta` (21A-21b). */
+  call(name: string, args?: Record<string, unknown>, meta?: Record<string, unknown>): Promise<ToolResult>;
   close(): Promise<void>;
 }
 
@@ -186,12 +186,12 @@ function wrapClient(
   protocol: string,
   client: {
     listTools(): Promise<{ tools: Array<{ name: string }> }>;
-    callTool(params: { name: string; arguments: Record<string, unknown> }): Promise<unknown>;
+    callTool(params: { name: string; arguments: Record<string, unknown>; _meta?: Record<string, unknown> }): Promise<unknown>;
   },
   close: () => Promise<void>,
 ): ConnectedClient {
-  const call = async (name: string, args: Record<string, unknown> = {}): Promise<ToolResult> =>
-    (await client.callTool({ name, arguments: args })) as ToolResult;
+  const call = async (name: string, args: Record<string, unknown> = {}, meta?: Record<string, unknown>): Promise<ToolResult> =>
+    (await client.callTool({ name, arguments: args, ...(meta === undefined ? {} : { _meta: meta }) })) as ToolResult;
   let closed = false;
   return Object.freeze({
     kind,
