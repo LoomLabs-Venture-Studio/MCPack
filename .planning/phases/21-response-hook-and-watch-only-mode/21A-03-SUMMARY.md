@@ -84,3 +84,13 @@ Flakes seen only under load from the other plans' runs (load average up to 18), 
 - **For review, I-9.** B's startup beside A's slow extend is now its own extend with the journal head read at that moment. It passed, but the test now shows less of the original picture (B no longer starts without a store). The alternative would be a deployment where B is the same generation but never extends; there is no such configuration while checkpoints are declared.
 - **The `directory` and `destination` of the default file sink depend on `journal.dir` as given** (resolved, not real-path): moving a journal directory by a symlink changes the fingerprint, so does the same path spelled with `..`. A real-path would need an async read before the fingerprint; say if you want it.
 - **Operators.** Every journal written by earlier 2.0 code (`fingerprint: 1`) needs a new generation (B-21A-6), and so does any change of sink, store, forwarded variable, durable wait or buffer limit (the CHANGELOG says so).
+
+## CTO review (2026-12-16)
+
+Approved, with four decisions on the items above:
+- **D9:** only `bufferLimitBytes` and `reserveFreeBytes`, as §1.7 says; `EvidenceBuffer`'s own `reserveBytes` stays out.
+- **I-9:** the reshaped test is accepted: the property it guards (a copy beside a slow extend takes nothing over) still holds.
+- **Path spelling:** `path.resolve`, not `realpath`, is accepted (the draft says "resolved"). It fails closed: a different spelling refuses the second copy. The operator docs (21A-27c) will say to give every copy the same spelling of `journal.dir`.
+- **`proxy.test.ts`'s spy mock:** accepted.
+
+Merge with 21A-02 (`e2bd4a0`): `copy-runner.ts` now passes the prior build's `dist` as the copy script's sixth argument and the tweak JSON as the seventh.

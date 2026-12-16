@@ -1,11 +1,13 @@
 /**
  * The journal file, format 1 (19-FORMAT-DRAFT §2.1–§2.3, signed off by the
- * board on 2026-12-09; ADR-001 §4.4 "Framing"; plan 19-04).
+ * board on 2026-12-09; ADR-001 §4.4 "Framing"; plan 19-04). From Phase 21 every
+ * batch is written as format 2, which differs only in the header's version
+ * number (21A, §4); formats 1 and 2 are read.
  *
  * The journal is a sequence of **batches**, each valid only as a whole. All
  * integers are little-endian.
  *
- * - **Header** (44 bytes): `magic` `MCJ1` (0), `format` 1 (4), `flags` 0 (6),
+ * - **Header** (44 bytes): `magic` `MCJ1` (0), `format` 1 or 2 (4), `flags` 0 (6),
  *   `writer` (8), `firstSeq` (12, u64), `count` (20), `payloadBytes` (24),
  *   `time` (28, u64, whole ms), `payloadCrc` (36), `headerCrc` (40, over bytes
  *   0–39). Both checksums are CRC-32 through {@link batchChecksum} (§2.5, the
@@ -39,8 +41,18 @@ import { batchChecksum } from './checksum.js';
 /** `MCJ1`, the first four bytes of every batch. @since v2.0 (Phase 19) */
 export const BATCH_MAGIC: Uint8Array = new Uint8Array([0x4d, 0x43, 0x4a, 0x31]);
 
-/** The journal format this module reads and writes. @since v2.0 (Phase 19) */
-export const FORMAT_VERSION = 1;
+/**
+ * The journal format this module writes: every batch, snapshots and
+ * compaction output included. Format 2 changed only this number (21A, §4):
+ * `BATCH_MAGIC` and the layout are as in format 1, so code from before 21A,
+ * which reads format 1 only, refuses a journal 21A wrote.
+ *
+ * @since v2.0 (Phase 19; 2 from Phase 21)
+ */
+export const FORMAT_VERSION = 2;
+
+/** The formats this module reads: 1 (Phase 19 and 20) and 2. A header above them is a newer MCPack's. @since v2.0 (Phase 21) */
+export const READ_FORMATS: readonly number[] = Object.freeze([1, 2]);
 
 /** Batch header length. @since v2.0 (Phase 19) */
 export const HEADER_BYTES = 44;
@@ -697,7 +709,7 @@ export function decodeHeader(bytes: Uint8Array): DecodedHeader {
   const payloadBytes = view.readUInt32LE(24);
   const timeBig = view.readBigUInt64LE(28);
   const fields = { format, flags, writer, firstSeq: Number(firstSeqBig), count };
-  if (format !== FORMAT_VERSION) return { ok: false, problem: 'format', fields };
+  if (!READ_FORMATS.includes(format)) return { ok: false, problem: 'format', fields };
   if (flags !== 0) return { ok: false, problem: 'flags', fields };
   const maxSeq = BigInt(MAX_SEQ);
   if (

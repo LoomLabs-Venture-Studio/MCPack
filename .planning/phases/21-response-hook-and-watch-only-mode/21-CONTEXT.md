@@ -336,3 +336,13 @@ The fifth and last outside round (`4490c80`, diff only) found no blocker: the fi
 ## Board decision: 21A contracts signed (2026-12-16)
 
 The board signed `21A-CONTRACTS-DRAFT.md` as written at `18386fa`, with no changes ("signed go"). N11 takes option (a): a deployment without a rulebook or risk engine follows the same rule as every deployment, watch unless it gives `config.enforce`. Every other open item in §8 takes its recommendation, and the changes noted for the board's attention are accepted. Plans 21A-02 onward build from that text.
+
+## Board decision: agent identity review in 21B (2026-12-16)
+
+Anthropic's Workload Authorization Grant (an OAuth grant naming the agent and its organisation, in beta since about 2026-12-08) and self-hosted agent identity tokens give each agent its own verified identity. MCPack keeps verifying callers and issues no identity (D6). The board added three items ("run the spike and add it to 21B+"):
+
+1. **21B:** before ADR-004 is frozen, the contracts draft answers whether `Principal` and the evidence records need an agent field apart from the person (`userKey`) and quota (`quotaKey`) keys. Shape changes land before the freeze; additions can wait for 2.x.
+2. **Phase 22:** a docs section on serving such agents with 2.0's configuration (the person claim or a person resolver).
+3. **2.1:** budgets at more than one level at once (agent, person, accountable entity), and an example with an external authorization server.
+
+Research: `.planning/AGENT-IDENTITY-SPIKE.md`.

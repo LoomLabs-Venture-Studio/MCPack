@@ -21,6 +21,7 @@ import { appendVerdict, checkpointDigest, readStartupAnchor } from '../src/evide
 import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
 import { holdKeyOf, requestKeyOf, stateSealCounterStore } from '../src/holds/hold-store.js';
 import { CARRIED_KEY, JournalChain, prepareRecord } from '../src/journal/chain.js';
+import { batchChecksum } from '../src/journal/checksum.js';
 import { createFileDurably } from '../src/journal/dir.js';
 import { JournalWriter } from '../src/journal/writer.js';
 import type { WriteLock } from '../src/journal/wait.js';
@@ -265,6 +266,45 @@ describe('compaction: the snapshot', () => {
     // A lower generation still refuses after compaction dropped every writer record.
     const lower = storeOf(h, { identity: { generation: 0, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' } });
     await expect(lower.open()).rejects.toThrow(/generation is 0, but the journal's is 1/);
+  });
+
+  it('21A-02: the compaction output, the snapshot and the batches written after it are journal format 2, over a journal of format-1 batches too', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    await store.close();
+    // The journal as Phase 20 left it: every batch format 1 (only the header's version number differs).
+    const path = join(h.dir, JOURNAL_FILE);
+    const formatsOf = (): number[] => {
+      const raw = readFileSync(path);
+      const out: number[] = [];
+      for (let at = 0; at < raw.length; at += 44 + raw.readUInt32LE(at + 24)) out.push(raw.readUInt16LE(at + 4));
+      return out;
+    };
+    const raw = readFileSync(path);
+    const phase20 = Buffer.from(raw);
+    for (let at = 0; at < phase20.length; at += 44 + phase20.readUInt32LE(at + 24)) {
+      phase20.writeUInt16LE(1, at + 4);
+      phase20.writeUInt32LE(batchChecksum(phase20.subarray(at, at + 40)), at + 40);
+    }
+    writeFileSync(path, phase20);
+    expect(new Set(formatsOf())).toEqual(new Set([1]));
+    const store2 = storeOf(h);
+    await store2.open();
+    expect(await store2.commit({ put: { k: 5 } })).toEqual({ ok: true });
+    expect(new Set(formatsOf())).toEqual(new Set([1, 2]));
+    dayLater(h);
+    const duty = dutyOf(store2, h);
+    await duty.tick();
+    expect(store2.journalMetrics()).toMatchObject({ compactions: 1 });
+    // The snapshot replaced every batch: all format 2.
+    expect(new Set(formatsOf())).toEqual(new Set([2]));
+    expect(await store2.commit({ put: { k: 6 } })).toEqual({ ok: true });
+    expect(new Set(formatsOf())).toEqual(new Set([2]));
+    await store2.close();
+    expect((await inspectJournal(path, createFileOps())).damage).toBeNull();
   });
 
   it('CP-1: the snapshot is a pure function of the state and its recorded parameters (rebuilt the same), split into batches within the limits', () => {
@@ -1001,6 +1041,25 @@ describe('T-C4 (d): compaction against the checkpoint store', () => {
     await expect(checkBeforeJournal({ ...args, latest: { ...latest, evidenceHead: `sha384:${'9'.repeat(96)}` } })).rejects.toThrow(/another evidence record/);
     await expect(checkBeforeJournal({ ...args, latest: { ...latest, setting: { ...SETTING, principalKeyId: 'p9' } } })).rejects.toThrow(/hash setting at seq/);
     await expect(checkBeforeJournal({ ...args, snapshot: { ...snapshot, restatement: { ...(r.record as object), evidencePrev: `sha384:${'9'.repeat(96)}` } as never } })).rejects.toThrow(/evidence chain doesn't reach/);
+  });
+
+  it('21A-02: a kept file with a batch of a newer format is refused with the newer-version text, not as a kept file that fails to verify', async () => {
+    const { h, latest } = await compactedBehind();
+    const records: Parameters<typeof checkBeforeJournal>[0]['snapshot']['records'][number][] = [];
+    await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps(), { onBatch: (b) => void records.push(...b.records) });
+    const r = records[0]!;
+    if (r.kind !== 'evidence') throw new Error('no restatement');
+    const compactionRecord = records.find((x) => x.kind === 'state' && x.key === COMPACTION_KEY);
+    const compaction = readCompactionRecord(compactionRecord?.kind === 'state' ? compactionRecord.value : undefined)!;
+    const snapshot = { restatement: r.record as never, records: records.filter((x) => (x.kind === 'evidence' ? x.record.seq : x.seq) <= compaction.throughSeq), compaction, alarmGaps: [] };
+    const kept = readFileSync(keptPath(h));
+    const newer = Buffer.from(kept.subarray(0, 44 + kept.readUInt32LE(24)));
+    newer.writeUInt16LE(3, 4);
+    newer.writeUInt32LE(batchChecksum(newer.subarray(0, 40)), 40);
+    writeFileSync(keptPath(h), Buffer.concat([kept, newer]));
+    await expect(checkBeforeJournal({ dir: h.dir, fileOps: createFileOps(), latest, snapshot })).rejects.toThrow(
+      'MCPack: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.',
+    );
   });
 });
 

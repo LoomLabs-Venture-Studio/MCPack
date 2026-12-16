@@ -75,6 +75,12 @@ Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-
 
 - Phase 22 carry, **before the 2.0 release** (21A round 4): a running copy's unlocked reads stop silently at a batch of a newer journal format (`src/journal/catch-up.ts:281`); make them stop the copy as at startup, where 21A already refuses a newer format with its own message and no truncation offer, in `mcpack journal verify` and `accept-truncation` too (§4; round 5). 2.0 is the older copy at the next format change.
 
+- **21B carry (board, 2026-12-16): agent identity review before ADR-004 is frozen.** 21B's contracts draft answers whether `Principal` and the evidence records need an agent field apart from `userKey` and `quotaKey`, for agents with their own identity (Workload Authorization Grant, agent identity tokens). Shape changes before the freeze; additions can wait for 2.x. Research: `.planning/AGENT-IDENTITY-SPIKE.md`.
+
+- Phase 22 carry (board, 2026-12-16): a docs section on serving agents with their own identity through 2.0's configuration (the person claim or a person resolver), with what each choice means for quotas and self-approval.
+
+- 2.1 carry (board, 2026-12-16): budgets at more than one level at once (agent, person, accountable entity such as a department), and a Workload Authorization Grant example with an external authorization server. MCPack still issues no identity (D6).
+
 - 2.1 carry, **first item** (board, 2026-12-16): held calls answered as MCP tasks (`io.modelcontextprotocol/tasks`), off by default; research in `.planning/MCP-TASKS-SPIKE.md`, decision in `MCP-TASKS-FOR-HOLDS.md`.
 
 - 2.1 carry (21A round 4, board 2026-12-15): exact answers after a hold or plan write times out. 21A answers `UNAVAILABLE` (outcome unknown; no retry advice, since a late hold can be approved and run before a retry) with no record; a retry after the original was approved makes a fresh hold, a dedupe hit can read a queued hold that never lands, and a plan that lands late is orphaned until it expires (§2.7).

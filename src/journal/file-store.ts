@@ -572,13 +572,14 @@ export function startupLockRefusal(ms: number): string {
  * answers with, so a gated call gets D9's `journal.failed`:
  * - `JOURNAL_DAMAGED`: damage other than a torn tail (a forged line, T-J1);
  * - `JOURNAL_SHRANK`: the file lost bytes this copy had applied;
+ * - `JOURNAL_NEWER_FORMAT`: a newer MCPack wrote a batch this version can't read (21A, §4);
  * - `OWN_WRITER`: a batch, or a `writer` record, under this copy's writer number that it didn't write (T-J3);
  * - `SETTING_CHANGED`: the journal's hash setting changed under this copy;
  * - `JOURNAL_UNREADABLE`: reading the journal failed (an I/O error), so what other copies wrote is unknown.
  *
  * @since v2.0 (Phase 19)
  */
-export type CatchUpFailureCode = 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK' | 'OWN_WRITER' | 'SETTING_CHANGED' | 'JOURNAL_UNREADABLE';
+export type CatchUpFailureCode = 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK' | 'JOURNAL_NEWER_FORMAT' | 'OWN_WRITER' | 'SETTING_CHANGED' | 'JOURNAL_UNREADABLE';
 
 /**
  * The operator line when catch-up stops this copy (19-08) **[DOCUMENTED]**:
@@ -597,7 +598,7 @@ export function catchUpFailedLine(writer: number | null, detail: string): string
 function catchUpFailure(error: unknown): JournalFailedError {
   if (error instanceof JournalFailedError) return error;
   const code = (error as { code?: unknown } | null)?.code;
-  const known: CatchUpFailureCode = code === 'JOURNAL_DAMAGED' || code === 'JOURNAL_SHRANK' ? code : 'JOURNAL_UNREADABLE';
+  const known: CatchUpFailureCode = code === 'JOURNAL_DAMAGED' || code === 'JOURNAL_SHRANK' || code === 'JOURNAL_NEWER_FORMAT' ? code : 'JOURNAL_UNREADABLE';
   const detail = error instanceof Error ? error.message : String(error);
   const message = known === 'JOURNAL_UNREADABLE' ? `reading the journal failed (${detail}).` : detail;
   // `write`: the copy can't write behind what it read (JournalFailure names no catch-up step).

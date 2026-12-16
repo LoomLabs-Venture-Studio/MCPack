@@ -147,6 +147,12 @@ export interface StartOptions {
   readonly env?: Readonly<Record<string, string>>;
   /** The copy's system clock, as an offset from the real one in ms (19-14; `setClock` moves it). Default 0. */
   readonly wallOffsetMs?: number;
+  /**
+   * The built package this copy runs, as a `file:` URL ending in `/` (default: this checkout's `dist/`). 21A-02: a
+   * build of Phase 20's `main` (`priorBuildDist`) runs a pre-21A copy on the same journal. The child code is this
+   * file's, so it gets the same configuration (no `mode`: it didn't exist before 21A-09a).
+   */
+  readonly dist?: string;
 }
 
 /** A deployment's directory and settings, shared by every copy started on it. */
@@ -174,13 +180,13 @@ import { createInterface } from 'node:readline';
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
 const variant = process.argv[4];
-const tweak = JSON.parse(process.argv[6] ?? '{}');
+const tweak = JSON.parse(process.argv[7] ?? '{}');
 const upstreamId = tweak.forwardedEnv === undefined ? 'local' : 'up';
 // The copy's system clock (19-14): the real one plus an offset, or pinned at a time; never a real clock change.
 let wallOffset = Number(process.argv[5] ?? '0');
 let wallAt = null;
 const wall = () => wallAt ?? Date.now() + wallOffset;
-const load = (path) => import(new URL(path, cfg.dist).href);
+const load = (path) => import(new URL(path, process.argv[6] || cfg.dist).href);
 const { assemble, servingSurface, startAssembled } = await load('serve.js');
 const { createBuildBackend } = await load('backend.js');
 const { loadManifest, manifestToolEntry } = await load('manifest/manifest.js');
@@ -715,7 +721,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
     async start(start = {}) {
       const child = spawn(
         process.execPath,
-        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a', String(start.wallOffsetMs ?? 0), JSON.stringify(start.tweak ?? {})],
+        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a', String(start.wallOffsetMs ?? 0), start.dist ?? '', JSON.stringify(start.tweak ?? {})],
         { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...start.env } },
       );
       return CopyProcess.attach(child);

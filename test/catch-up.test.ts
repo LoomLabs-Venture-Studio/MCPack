@@ -9,7 +9,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,7 +44,7 @@ import { EVIDENCE_UNAVAILABLE, EvidenceBuffer } from '../src/evidence/buffer.js'
 import { EVIDENCE_PREFIX, evidenceKey, outboxKey, withRecords } from '../src/state/records.js';
 import { faultFs } from './support/fault-fs.js';
 import { manualClock, sampleEvent, sampleEvidence } from './support/store-contract.js';
-import { switchCheckpoint, writerRecord } from './support/journal-builder.js';
+import { formatOf, switchCheckpoint, withHeader, writerRecord } from './support/journal-builder.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -463,6 +463,53 @@ describe('catch-up puts a copy in the failed state', () => {
     // And at recovery, once the failed copy is gone, a new copy refuses to start.
     await c.store.close();
     await expect(t.open()).rejects.toThrow(/damaged/);
+  });
+
+  it("21A-02: a batch of a newer format fails the copy under the lock (JOURNAL_NEWER_FORMAT) and nothing is written after it; a fresh read stops silently (Phase 22's)", async () => {
+    const s = await shared();
+    const a = await s.open();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    // Every batch the store wrote is format 2.
+    const raw = readFileSync(s.path);
+    let at = 0;
+    const formats: number[] = [];
+    while (at < raw.length) {
+      formats.push(formatOf(raw.subarray(at)));
+      at += 44 + raw.readUInt32LE(at + 24);
+    }
+    expect(formats.length).toBeGreaterThan(0);
+    expect(new Set(formats)).toEqual(new Set([2]));
+    // A newer MCPack's batch, correctly chained, appended by another process.
+    const report = await inspectJournal(s.path, createFileOps());
+    const bytes = encodeBatch({
+      writer: 99,
+      firstSeq: report.headSeq + 1,
+      time: Date.now(),
+      frames: [encodeRecord({ v: 0, kind: 'state', seq: report.headSeq + 1, prev: report.head!, hash: `sha384:${'1'.repeat(96)}`, key: 'k', value: 2 } as unknown as JournalRecord)],
+    });
+    appendFileSync(s.path, withHeader(bytes, { format: 3 }));
+    const size = statSync(s.path).size;
+    // The known limit: an unlocked read doesn't refuse; it stops at a header it can't decode.
+    expect((await a.store.get('k', { fresh: true }))?.value).toBe(1);
+    expect(a.store.journalMetrics().state).toBe('ok');
+    // The next write catches up under the lock, meets the batch and fails the copy; nothing is written.
+    const error = await a.store.commit({ put: { z: 1 } }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(JournalFailedError);
+    expect((error as JournalFailedError).failure.code).toBe('JOURNAL_NEWER_FORMAT');
+    expect((error as JournalFailedError).failure.message).toBe(
+      'MCPack: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.',
+    );
+    expect(a.store.journalMetrics().state).toBe('failed');
+    expect(statSync(s.path).size).toBe(size);
+    expect(a.logs[0]).toContain('written by a newer version of MCPack (format 3)');
+    // And a copy that starts now refuses at startup, the file untouched.
+    await a.store.close();
+    const t = await shared();
+    writeFileSync(t.path, raw);
+    appendFileSync(t.path, withHeader(bytes, { format: 3 }));
+    const before = readFileSync(t.path);
+    await expect(t.open()).rejects.toThrow(/written by a newer version of MCPack \(format 3\); this version reads formats 1 and 2/);
+    expect(readFileSync(t.path)).toEqual(before);
   });
 
   it("T-J3 in process: a correctly chained batch under a copy's own writer number puts that copy in the failed state", async () => {
