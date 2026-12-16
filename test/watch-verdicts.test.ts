@@ -172,7 +172,13 @@ describe('WT-verdicts: what enforce would refuse on risk is recorded and forward
     expect(b.dispatched.map((c) => c.tool)).toEqual([tool]);
     const record = authorized(await b.evidence(), 0);
     expect(record).toMatchObject({ phase: 'authorized', outcome: 'allow', wouldBe: would, rulesFired: [...rules] });
-    expect(record.cumulativeSkipped).toBeUndefined();
+    // Quotas (21A-17b): a call that got past its plan check was judged on its own for the plan's limits, and one
+    // that got past the deny rules for the approval threshold; watch's quotas are in test/watch-quotas.test.ts.
+    const reached: Record<string, readonly string[]> = {
+      'rows.system_table': ['plan_usage'],
+      'rows.no_where': ['approval_window', 'plan_usage'],
+    };
+    expect(record.cumulativeSkipped).toEqual(reached[rules[0]!]);
   });
 
   it('a clock alarm is forwarded with wouldBe deny clock, only for a plan-gated tool', async () => {
