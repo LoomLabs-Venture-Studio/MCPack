@@ -134,7 +134,8 @@ describe('an approver decision queued before the copy learnt of the newer genera
     expect(await p.g.store.get(request, { fresh: true })).toBeDefined();
     const before = (await p.g.record(holdId))!;
 
-    await expect(p.superseding(form, () => p.g.decide(BOB, holdId, 'deny'))).rejects.toThrow('the decision could not be recorded');
+    // 21A-08b: a fenced decision answers journal_unavailable (it was an exception in 21A-04).
+    expect(await p.superseding(form, () => p.g.decide(BOB, holdId, 'deny'))).toEqual({ ok: false, reason: 'journal_unavailable' });
 
     const after = (await p.g.record(holdId))!;
     expect(after.status).toBe('pending');
@@ -152,9 +153,10 @@ describe('an approver decision queued before the copy learnt of the newer genera
     expect(before).toBeDefined();
     const statementDigest = (before!.value as { statementDigest: `sha384:${string}` }).statementDigest;
 
-    await expect(
-      p.superseding(form, () => p.g.gate.approvals.decide(BOB, holdId, { decision: 'deny', statementDigest })),
-    ).rejects.toThrow('the decision could not be recorded');
+    expect(await p.superseding(form, () => p.g.gate.approvals.decide(BOB, holdId, { decision: 'deny', statementDigest }))).toEqual({
+      ok: false,
+      reason: 'journal_unavailable',
+    });
 
     expect(await p.g.store.get(holdKeyOf(p.keys.content, holdId), { fresh: true })).toEqual(before);
   });

@@ -96,7 +96,7 @@ import type {
   TwoPhaseCommit,
 } from '../state/store.js';
 import { JournalFailedError } from '../journal/fileops.js';
-import { D9_CAUSE_RULES, evidenceUnavailable } from '../evidence/buffer.js';
+import { D9_CAUSE_RULES, decisionUnavailable, evidenceUnavailable, rejectionConflict as rejectedWith } from '../evidence/buffer.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
 import { onceFor } from './stages.js';
@@ -320,7 +320,9 @@ export interface Quotas {
    * Settle an operation (18-11, a hold's execution): one compare-and-set over
    * the operation record, its usage (`usage` of the record read) and the
    * parts `extra` adds, read fresh on every attempt. False when `change` or
-   * `extra` declines, or the batch can't commit.
+   * `extra` declines, or the batch can't commit; `'unavailable'` when the journal
+   * couldn't take it (a D9 cause, a newer generation, a durable wait that timed
+   * out, a failed journal).
    */
   settleOperation(input: {
     readonly opKey: string;
@@ -328,7 +330,7 @@ export interface Quotas {
     usage(before: OperationRecord): UsageChange;
     extra(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
     readonly now: number;
-  }): Promise<boolean>;
+  }): Promise<boolean | 'unavailable'>;
   /**
    * Release an `uncertain` operation's usage (an operator action, recorded as
    * evidence with the operator's keyed digest). False when there is no such
@@ -755,6 +757,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     durable: boolean,
     extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
     drop?: (next: OperationRecord) => boolean,
+    refusal?: { conflict?: string },
   ): Promise<OperationRecord | undefined> => {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
       const got = await store.get<OperationRecord>(opKey, { fresh: true });
@@ -810,7 +813,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
       const committed = await store.commit(withRecords({ expect, put }, { evidence, events: added?.events ?? [] }), { durable });
       if (committed.ok) return next;
-      if (!committed.conflict.startsWith('version:')) return undefined;
+      if (!committed.conflict.startsWith('version:')) {
+        if (refusal !== undefined) refusal.conflict = committed.conflict;
+        return undefined;
+      }
     }
     return undefined;
   };
@@ -1253,8 +1259,17 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return done !== undefined;
   };
 
-  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now }) =>
-    (await update(opKey, change, change2, undefined, now, true, extra)) !== undefined;
+  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now }) => {
+    // As `update`, best effort, but a commit the journal couldn't take is named: an operator's action is answered
+    // `journal_unavailable` for it (draft 2.7's table), not retried or read as the hold having moved.
+    const refusal: { conflict?: string } = {};
+    try {
+      if ((await attempts(opKey, change, change2, undefined, now, true, extra, undefined, refusal)) !== undefined) return true;
+    } catch (error: unknown) {
+      return rejectedWith(error) === 'journal_failed' ? 'unavailable' : false;
+    }
+    return refusal.conflict !== undefined && decisionUnavailable(refusal.conflict) ? 'unavailable' : false;
+  };
 
   return {
     hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true) }),
