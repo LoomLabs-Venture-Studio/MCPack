@@ -124,3 +124,7 @@ Draft §1.2 `command`, `env`, "Launch-sensitive names", "Bounds" (semantic parts
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-13a-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-11's merge): close the branch gaps left under `src/enforce/` while you are there, with tests, so every file in it is at 100% statements and branches: `snapshot.ts:110` (an array with a non-index own key, or an index at or past `length`: skipped, and the copy has neither), `config.ts:109` (a non-absolute path longer than 64 characters: the shown value is cut with `…`), `walk.ts:202` (an error whose `code` isn't a string reads `EIO`) and `walk.ts:230` (a file type none of the tests name reads `unknown`). `acl-macos.ts:122` (the `ls` child's error or signal) can be reached through its seam if it has one; if not, say so in the summary.
+</cto_notes>
