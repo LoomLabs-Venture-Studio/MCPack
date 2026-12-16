@@ -135,24 +135,35 @@ describe('the approver listener as a single duty', () => {
       expect(await runApproveCli(['list', '--journal', d.journalDir, '--token-file', d.tokenFile!], run.io)).toBe(0);
       expect(run.out.stdout).toBe('No holds.\n');
 
-      // One whose path is too long: the per-deployment socket under the OS temp directory.
+      // One whose path is too long: an enforce copy refuses the per-deployment socket under the OS temp directory
+      // (21A-12b) and a watch copy binds nothing (21A-20), so a copy with such a path names its socket, and the journal's
+      // listener record carries the name.
       const deep = join(root(), 'x'.repeat(40), 'y'.repeat(40));
       mkdirSync(deep, { recursive: true });
-      const id = `du7long-${process.pid}`;
-      const e = copyDeployment(deep, { approverToken: true, deploymentId: id });
+      const e = copyDeployment(deep, { approverToken: true, deploymentId: `du7long-${process.pid}` });
       expect(journalSocketPath(e.journalDir)).toBeUndefined();
-      // 21A-12b: an enforce copy refuses the temporary-directory fallback, so a copy with a long journal path is a watch copy.
-      const b = await start(e, { tweak: { mode: 'watch' } });
-      const longState = await b.request<ListenerState>('listen');
-      const expected = join(tmpdir(), `mcpack-${process.getuid!()}`, `${id}.sock`);
-      expect(longState?.address.socketPath).toBe(expected);
+      const named = join(root(), 'approver.sock');
+      const b = await start(e);
+      const longState = await b.request<ListenerState>('listen', { socketPath: named });
+      expect(longState?.address.socketPath).toBe(named);
       await untilActive(b, 15_000);
       const run2 = cliIo();
       expect(await runApproveCli(['list', '--journal', e.journalDir, '--token-file', e.tokenFile!], run2.io)).toBe(0);
       expect(run2.out.stdout).toBe('No holds.\n');
       await b.close();
-      // A clean close removes the socket file: nothing is left under the shared temp directory.
-      expect(() => readFileSync(expected)).toThrow();
+      // A clean close removes the socket file.
+      expect(() => readFileSync(named)).toThrow();
+
+      // A watch copy of a deployment never binds, whatever its path: inactive, and whenActive() rejects at once.
+      const w = copyDeployment(root(), { approverToken: true, deploymentId: 'du7watch' });
+      const watching = await start(w, { tweak: { mode: 'watch' } });
+      const watchState = await watching.request<ListenerState>('listen');
+      expect(watchState).toMatchObject({ active: false, address: { socketPath: join(w.journalDir, 'approver', 'approver.sock') } });
+      await expect(watching.request('whenActive')).rejects.toThrow(
+        "MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.",
+      );
+      expect(() => readFileSync(join(w.journalDir, 'approver', 'approver.sock'))).toThrow();
+      expect(await active(watching)).toBe(false);
     },
     60_000,
   );
@@ -173,13 +184,14 @@ describe('the approver listener as a single duty', () => {
         message: 'MCPack: no approver listener is listening at this socket yet; no token was sent.',
       });
 
-      // 21A-12b: as above, watch copies.
-      const a = await start(d, { tweak: { mode: 'watch' } });
-      await a.request('listen');
+      // 21A-12b, 21A-20: as above, the socket is named.
+      const named = join(root(), 'approver.sock');
+      const a = await start(d);
+      await a.request('listen', { socketPath: named });
       // The first copy takes the duty: its whenActive() resolves once it listens.
       expect(await a.request<ListenerState>('whenActive')).toMatchObject({ active: true });
-      const b = await start(d, { tweak: { mode: 'watch' } });
-      await b.request('listen');
+      const b = await start(d);
+      await b.request('listen', { socketPath: named });
       expect(await active(b)).toBe(false);
       let standbyListening = false;
       const standby = b.request<ListenerState>('whenActive').then((state) => {
@@ -194,7 +206,7 @@ describe('the approver listener as a single duty', () => {
       await a.close();
       const state = await standby;
       expect(state?.active).toBe(true);
-      expect(state?.address.socketPath).toBe(join(tmpdir(), `mcpack-${process.getuid!()}`, `${id}.sock`));
+      expect(state?.address.socketPath).toBe(named);
       // Every copy of the deployment uses the same path, so the client's kept path still reaches the API.
       expect((await client.listHolds()).holds).toEqual([]);
       await b.close();
