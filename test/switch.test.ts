@@ -9,7 +9,7 @@
  * batches; the only waits are on outcomes.
  */
 import { randomBytes } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +37,7 @@ import {
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
+import { openJournalLocks, probeExclusiveInChild } from '../src/journal/locks.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceForSwitch } from '../src/journal/switch.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
@@ -916,6 +917,23 @@ describe('T-M5 (switch form): switches with several copies', () => {
     await stop(c);
   });
 
+  it('21A-fix1: over the real lock files (I-worker, no injected locks), a served copy restarted with a new content key switches and serves: the refused first open hands the write lock back before the store the switch reopens takes it', async () => {
+    const h = await home();
+    const table = lockTable();
+    // `locks: undefined` replaces the shared table: serve.ts opens the journal's own lock files.
+    const real = { locks: undefined };
+    const a = await served(h, table, 1, 'c1', real);
+    expect(await ping(a)).toContain('pong');
+    await stop(a);
+    const b = await served(h, table, 2, 'c2', real);
+    expect(b.journal!.switched()).toMatchObject({ from: { contentKeyId: 'c1' }, to: { contentKeyId: 'c2' } });
+    expect(await ping(b)).toContain('pong');
+    expect(b.journal!.store()!.journalMetrics().state).toBe('ok');
+    await stop(b);
+    expect((await readJournalSetting(join(h.dir, JOURNAL_FILE), createFileOps()))?.contentKeyId).toBe('c2');
+    expect((await records(h)).length).toBeGreaterThan(0);
+  });
+
   it('T-M5: a running copy that sees a switch another process wrote stops writing (the failed state)', async () => {
     const h = await home();
     const running = storeOf(h, S384);
@@ -953,6 +971,55 @@ describe('T-M5 (switch form): switches with several copies', () => {
     expect(await readJournalSetting('/nonexistent/journal', createFileOps())).toBeNull();
     void KEPT_FILE;
     void COMPACTION_KEY;
+  });
+});
+
+describe('21A-fix1: a store opened again after SwitchNeededError, over the real lock files', () => {
+  it('the refused open leaves no worker and no descriptor of the write lock file; the store opens again with switching and switches, one worker at a time; a second store while that worker lives is still refused', async () => {
+    const h = await home();
+    const locks = await openJournalLocks(h.dir, { probe: async () => 'blocked' });
+    cleanups.push(async () => locks.close());
+    const file = join(locks.dir, 'write.lock');
+    /** This process's descriptors of the write lock file (Linux: /proc/self/fd); elsewhere nothing is checked. */
+    const expectDescriptors = (n: number): void => {
+      if (process.platform !== 'linux') return;
+      const target = realpathSync(file);
+      const fds = readdirSync('/proc/self/fd').filter((fd) => {
+        try {
+          return realpathSync(join('/proc/self/fd', fd)) === target;
+        } catch {
+          return false;
+        }
+      });
+      expect(fds).toHaveLength(n);
+    };
+    const first = storeOf(h, S384, { locks });
+    await first.open();
+    expect(await first.commit({ put: { k: 1 } })).toEqual({ ok: true });
+    expectDescriptors(1);
+    await first.close();
+    expectDescriptors(0);
+    const next = { ...S384, contentKeyId: 'c2' };
+    const switching = storeOf(h, next, { locks });
+    await expect(switching.open()).rejects.toBeInstanceOf(SwitchNeededError);
+    // Its worker exited and handed the file back: nothing in this process has it open, and the lock is free.
+    expectDescriptors(0);
+    expect(await probeExclusiveInChild(file)).toBe('acquired');
+    // The same store opens again (19-15), its own worker taking the file.
+    await switching.open({ switching: true });
+    expect(switching.switchPending).toBe(true);
+    expectDescriptors(1);
+    // While that worker lives, a second store on these lock files can't hand the file over again.
+    await expect(storeOf(h, next, { locks }).open({ switching: true })).rejects.toThrow(/already handed over/);
+    expectDescriptors(1);
+    expect((await runStartupSwitch(switching, { now: () => T0 })).to).toEqual(next);
+    await switching.writeWriterRecord();
+    expect(await switching.commit({ put: { k: 2 } })).toEqual({ ok: true });
+    await switching.close();
+    expectDescriptors(0);
+    expect(await probeExclusiveInChild(file)).toBe('acquired');
+    expect((await readJournalSetting(join(h.dir, JOURNAL_FILE), createFileOps()))?.contentKeyId).toBe('c2');
+    expect((await records(h)).length).toBeGreaterThan(0);
   });
 });
 
