@@ -690,6 +690,8 @@ describe('declare_intent: the configured engine and the store', () => {
       plans.declare({ decisionId: `dec_${String(n++).padStart(22, 'a')}`, principal, role, args: { goal: 'g', tools } });
     expect(norm(textOf(await run(AGENT, 'agent', ['delete_rows'])))).toBe(PLAN_DENIED);
     expect(seen).toEqual([{ delete_rows: { calls: 5, measure: 100 } }]);
+    // B-21A-18: the engine's rule IDs stay on the record, after the rule that refused.
+    expect((await records<CallerEvidenceRecord>(store, 'evidence/')).filter((r) => r.phase === 'plan').map((r) => r.rulesFired)).toEqual([['plan.engine_deny', 'risk.rule']]);
     outcome = 'hold';
     approverRole = 'mail-admin';
     expect(bodyOf(await run(AGENT, 'agent', ['delete_rows', 'read_rows'])).status).toBe('held');

@@ -31,6 +31,7 @@ import {
   pruneDeployment,
   pruneUser,
   USER_ADMISSION_PREFIX,
+  WATCH_DEPLOYMENT_ADMISSION_KEY,
   WATCH_USER_ADMISSION_PREFIX,
   withMergedBalance,
 } from '../src/plans/admission.js';
@@ -1348,6 +1349,21 @@ describe('21A-18: carried admission records: prefixes, pruning, the merged balan
     expect(await carriedAdmission(store, c2, 'person-a')).toEqual([]);
     // No retired key, nothing carried.
     expect(await carriedAdmission(store, c1, 'person-a', WATCH_USER_ADMISSION_PREFIX)).toEqual([]);
+  });
+
+  it('21A-19: a watch plan weighs 1 and holds nothing, and counts as an unused auto-approved one only when enforce would have approved it (admit\'s auto)', () => {
+    const wide = { ...limits, aboveCapPerDay: 3 };
+    const deployment = { record: { buckets: {} }, count: 0 };
+    const approved = admit(EMPTY_USER, deployment, wide, { key: 'plan/a', expiresAt: NOW + 60_000, held: false, aboveCap: false, now: NOW });
+    const wouldHold = admit(EMPTY_USER, deployment, wide, { key: 'plan/b', expiresAt: NOW + 60_000, held: false, aboveCap: false, now: NOW, auto: false });
+    expect(approved.ok && approved.user.open[0]!.auto).toBe(true);
+    expect(wouldHold.ok && wouldHold.user.open[0]!.auto).toBe(false);
+    for (const r of [approved, wouldHold]) {
+      expect(r.ok && r.user.holds).toEqual([]);
+      expect(r.ok && r.user.aboveCap).toEqual([]);
+      expect(r.ok && Object.values(r.deployment.buckets)).toEqual([1]);
+    }
+    expect(WATCH_DEPLOYMENT_ADMISSION_KEY).toBe('admission/watch/deployment');
   });
 
   it('carried records are pruned at now, every plan taken as used: an expired plan neither counts nor becomes an unused-burst instant', () => {
