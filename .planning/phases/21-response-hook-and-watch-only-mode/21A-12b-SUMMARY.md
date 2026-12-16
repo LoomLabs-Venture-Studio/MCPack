@@ -16,7 +16,7 @@ Branch `plan/21a-12b-own-reads`, from `0961ba1`. Not pushed. **The board checkpo
 | `6590a5b` | `readCheckedFile` (the key provider's `lstat`, `O_NOFOLLOW` open and descriptor `fstat`, as one helper in `src/keys/file-provider.ts`); the manifest in enforce mode reads through it; test manifests that enforce are written private |
 | `0ecab37` | the sink's directory and file checks (startup and every open); the socket's fallback refusal and `socketPath` directory check; CHANGELOG |
 | `fb4922e` | `test/approver-socket-enforce.test.ts` |
-| (next) | the two long-journal-path multi-process tests run as watch copies |
+| `530f580` | the two long-journal-path multi-process tests run as watch copies |
 | (this file) | docs summary |
 
 ## Decisions (each on the draft)
