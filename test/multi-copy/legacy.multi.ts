@@ -8,11 +8,13 @@
  *   already running is left alone and nothing runs.
  * - **A Phase 20 copy resumed after the pass** fails at its first write, writes nothing after a format-2 batch, and no
  *   `v: 1` hold or plan is live after the pass (21A-02's helper, second scenario; MODE's pre-21A copy over format 2).
- *
- * The content-key-switch form of the pass runs in process (`test/switch.test.ts`, "holds and plans written before 21A,
- * inside a content-key switch"): a served copy can't start a content-key switch over real OS locks at all at the phase
- * branch's head or at Phase 20's `main` ("the write lock was already handed over": the store the switch reopens hands the
- * lock over a second time; reported in the 21A-16b summary), so no multi-process test of it exists yet.
+ * - **Inside a content-key switch** (21A-fix1; draft 4's content-key-switch paragraph): a 21A copy started with a new
+ *   content key (c2, c1 retired) over the Phase 20 copy's journal ends each `v: 1` item in the switch's closing batches
+ *   with the pass's own records, once; the run still going becomes a dead letter with its `hold.switch` record, as any
+ *   switch makes it; nothing runs, the pass after the switch ends nothing, and `mcpack journal verify` is clean. (Until
+ *   21A-fix1 a served copy couldn't start a content-key switch over real OS locks at all: the store the switch reopens
+ *   handed the write lock over a second time; the 21A-16b summary, section 5. The in-process form is in
+ *   `test/switch.test.ts`, "holds and plans written before 21A, inside a content-key switch".)
  *
  * Needs the commit in the checkout (CI: `fetch-depth: 0`): missing locally the tests skip, under `CI` they fail. Runs
  * through `npm run test:multi`; its children run `dist/` (build first). Every wait is on an outcome; no test times an
@@ -25,7 +27,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { decodeHeader, HEADER_BYTES } from '../../src/journal/format.js';
 import { inspectJournal } from '../../src/journal/recover.js';
-import { copyDeployment } from '../support/copy-runner.js';
+import { copyDeployment, journalVerify } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess, StartOptions } from '../support/copy-runner.js';
 import { priorBuildDist } from '../support/prior-build.js';
 
@@ -191,5 +193,47 @@ describe('21A-16b: holds and plans written by a Phase 20 copy, ended at the firs
     expect(d.upstream()).toHaveLength(effectsBefore);
     await old.kill();
     expect((await inspectJournal(d.journalPath, createFileOps())).damage).toBeNull();
+  }, 120_000);
+
+  it('the switch form of the legacy pass over real locks: a 21A copy started with a new content key ends each v: 1 record once in the switch (hold.legacy, plan.legacy), the run still going is a dead letter with its hold.switch record, nothing runs, the pass after it ends nothing; the journal verifies', async (ctx) => {
+    if (prior === null) return ctx.skip();
+    const d = copyDeployment(root(), { handlerTimeoutMs: 600_000, compactionTimers: false });
+    const old = await start(d, { dist: prior });
+    const legacy = await writeLegacy(old, true);
+    await old.kill();
+    const effectsBefore = d.upstream().length;
+    // c2 active, c1 retired; keys are in the fingerprint, so generation 2.
+    const a = await start(d, { generation: 2, tweak: { contentKey: 'c2' } });
+    expect(await a.request('switched')).toMatchObject({ from: { contentKeyId: 'c1' }, to: { contentKeyId: 'c2' }, closed: 6, unrecorded: 0, legacyUnrecorded: 0 });
+    const rows = await a.request<Row[]>('journal');
+    expectEndedOnce(rows, legacy);
+    // The switch's closing batches wrote them, before its checkpoint: the pass that runs after the switch ended nothing.
+    expect(a.stderr).not.toMatch(/written before this version/);
+    for (const id of legacy.calls) expect(await stateOf(a, legacy.keys[id]!)).toMatchObject({ v: 1, status: 'expired' });
+    expect(await stateOf(a, legacy.keys[legacy.planHold]!)).toMatchObject({ v: 1, status: 'expired' });
+    const plans = await a.request<Entry[]>('scan', { prefix: 'plan/' });
+    expect(plans.map(([, p]) => [p['v'], p['status']])).toEqual([[1, 'closed'], [1, 'closed']]);
+    // The run still going: a dead letter, as any switch makes it, with its record and event.
+    expect(await stateOf(a, legacy.keys[legacy.running!]!)).toMatchObject({ v: 1, status: 'uncertain' });
+    expect(rows.filter((r) => r.kind === 'evidence' && r.holdId === legacy.running && r.phase === 'uncertain')).toEqual([
+      expect.objectContaining({ rulesFired: ['hold.uncertain', 'hold.switch'] }),
+    ]);
+    expect(rows.filter((r) => r.kind === 'event' && r.holdId === legacy.running).map((r) => r.type)).toContain('hold.uncertain');
+    // An approver's decision is refused, and nothing ran.
+    expect(await a.request('approve', { holdId: legacy.calls[0], as: 'fin1' })).toMatchObject({ ok: false });
+    expect(d.upstream()).toHaveLength(effectsBefore);
+    // A restart ends nothing more; `mcpack journal verify` is clean, with the switch in the setting history.
+    await a.close();
+    const b = await start(d, { generation: 2, tweak: { contentKey: 'c2' } });
+    expect(await b.request('switched')).toBeNull();
+    expectEndedOnce(await b.request<Row[]>('journal'), legacy);
+    await b.close();
+    const verified = await journalVerify(d.journalDir);
+    expect([verified.code, verified.stderr]).toEqual([0, '']);
+    expect(verified.json).toMatchObject({ damage: null, tail: null });
+    expect((verified.json['settings'] as { contentKeyId: string; reason: string }[]).map((s) => [s.contentKeyId, s.reason])).toEqual([
+      ['c1', 'first'],
+      ['c2', 'switch'],
+    ]);
   }, 120_000);
 });
