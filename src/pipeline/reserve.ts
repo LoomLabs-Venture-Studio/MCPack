@@ -96,6 +96,7 @@ import type {
   TwoPhaseCommit,
 } from '../state/store.js';
 import { JournalFailedError } from '../journal/fileops.js';
+import { D9_CAUSE_RULES, evidenceUnavailable } from '../evidence/buffer.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
 import { onceFor } from './stages.js';
@@ -425,7 +426,27 @@ const fitsRecord = (key: string, value: unknown): boolean =>
 export const D9_RULES: Readonly<Record<string, string>> = Object.freeze({
   durable_timeout: 'journal.durable_timeout',
   journal_failed: 'journal.failed',
+  // A batch the buffer refused at its commit names its cause (21A-08a; draft 2.7): the cause's own rule.
+  [evidenceUnavailable('buffer')]: D9_CAUSE_RULES.buffer,
+  [evidenceUnavailable('disk')]: D9_CAUSE_RULES.disk,
+  [evidenceUnavailable('failed')]: D9_CAUSE_RULES.failed,
 });
+
+/** The rule of a call refused because a newer configuration generation began (draft 1.7, 2.7); the same text as `SUPERSEDED_RULE` in `serve.ts`. */
+const SUPERSEDED_CALL_RULE = 'journal.superseded';
+
+/**
+ * The refusal a call's `authorized` commit answers for a conflict that isn't
+ * a version or `notAfter` one (draft 2.7's table, first column): a record
+ * past the limit, `superseded` (the draining check and the generation
+ * fence), a D9 cause, a failed journal or a durable wait that timed out.
+ * Anything else is the store's.
+ */
+function callCommitRule(conflict: string): string {
+  if (conflict === 'record_too_large') return 'record_too_large';
+  if (conflict === 'superseded') return SUPERSEDED_CALL_RULE;
+  return D9_RULES[conflict] ?? 'quota.store_refused';
+}
 
 /** A store rejection as a conflict name: the journal's failed state, or any other error. */
 function rejectionConflict(error: unknown): string {
@@ -458,7 +479,7 @@ function reserveRefusal(conflict: string, opKey: string): Exclude<ReserveOutcome
   if (conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
   // A record past the limit (the 'raw' profile's arguments, a run's approval): named, for direct calls too (19-05).
   if (conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
-  return { kind: 'refused', rule: D9_RULES[conflict] ?? 'quota.store_refused' };
+  return { kind: 'refused', rule: callCommitRule(conflict) };
 }
 
 /** How a queued reservation ended, once on disk or not (D-19-09). */
@@ -930,7 +951,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       });
     const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [fitted(record('authorized', call.now, argsOf(call)))] })).durable;
     if (!committed.ok) {
-      return { kind: 'refused', rule: committed.conflict === 'record_too_large' ? 'record_too_large' : (D9_RULES[committed.conflict] ?? 'quota.store_refused') };
+      return { kind: 'refused', rule: callCommitRule(committed.conflict) };
     }
     return {
       kind: 'reserved',

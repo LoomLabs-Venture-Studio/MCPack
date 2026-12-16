@@ -213,7 +213,7 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 
 ### `evidence.*` and `journal.*`: when evidence can't be written
 
-These are the causes of a refusal because evidence couldn't be written (decision D9; see [Evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). A call that would run or be held gets the generic refusal and doesn't run; the caller sees nothing about storage.
+These are the causes of a refusal because evidence couldn't be written (decision D9; see [Evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). A call that would run or be held gets the generic refusal and doesn't run; the caller sees nothing about storage. D9 refuses in every mode, and these rules also appear on a refusal at the commit of a call's `authorized` record, when the cause began after MCPack asked (in place of `quota.store_refused`), and `journal.superseded` also when a newer generation began after the call was queued.
 
 | Rule ID | Records | Meaning |
 |---|---|---|

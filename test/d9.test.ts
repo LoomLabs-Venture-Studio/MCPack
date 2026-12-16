@@ -45,7 +45,9 @@ import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { CommitBatch, EvidenceRecord, StateStore } from '../src/state/store.js';
 import type { EvidenceConfig, JournalConfig, MCPackConfig } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
-import { createGateClock } from '../src/state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import { createQuotas } from '../src/pipeline/reserve.js';
+import { quotaFixture, testRing } from './support/counting-upstream.js';
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -68,9 +70,16 @@ const RULEBOOK = {
   },
 } as Rulebook;
 
-function tools(calls: { count: number }): BuildToolDefinition[] {
-  const handler = (): string => {
+interface Calls {
+  count: number;
+  /** While set, a handler waits for it after it counted its call (a call in flight). */
+  hold?: Promise<void>;
+}
+
+function tools(calls: Calls): BuildToolDefinition[] {
+  const handler = async (): Promise<string> => {
     calls.count += 1;
+    if (calls.hold !== undefined) await calls.hold;
     return 'done';
   };
   return [
@@ -103,7 +112,7 @@ function switchableSink(): EvidenceSink & { up: boolean; seen: number[] } {
 
 interface Started {
   readonly started: Assembled;
-  readonly calls: { count: number };
+  readonly calls: Calls;
   readonly logs: string[];
   readonly approver: Principal;
 }
@@ -111,7 +120,7 @@ interface Started {
 async function start(over: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: Partial<JournalConfig>; journalIo?: JournalIo } = {}): Promise<Started> {
   const root = await mkdtemp(join(tmpdir(), 'mcpack-d9-'));
   dirs.push(root);
-  const calls = { count: 0 };
+  const calls: Calls = { count: 0 };
   const logs: string[] = [];
   const file = join(root, 'manifest.json');
   writeFileSync(
@@ -284,6 +293,177 @@ describe('D9-1, D9-2: the buffer at its limit in enforce mode', () => {
     expect(metrics(s).decisions.refusedD9).toBe(1);
     stall.on = false;
     answer();
+  });
+});
+
+
+// ─── §2.7's table, first column: a call's `authorized` commit (21A-08a) ───────────
+
+const deniedRules = async (s: Started): Promise<unknown[]> =>
+  (await journalEvidence(s)).filter((r) => r.phase === 'denied').map((r) => (r as unknown as { rulesFired: string[] }).rulesFired[0]);
+
+const CALLER = Object.freeze({ kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' }) as unknown as Principal;
+
+describe('a call refused at its commit under D9 or the fence (draft 2.7, first column)', () => {
+  it('D9 began after the question: the commit names its cause, the refusal is journal.disk_low, counted in refusedD9, and nothing runs', async () => {
+    const free = { bytes: RESERVE_FREE_BYTES * 4 };
+    const s = await start({ io: { freeBytes: async () => free.bytes } });
+    expect((await ping(s, 0)).isError).not.toBe(true);
+    free.bytes = 1;
+    // `metrics()` asks D9, which reads the free space again once a second has passed.
+    await vi.waitFor(() => expect(metrics(s).evidence!.atLimit).toBe(true), { timeout: 30_000, interval: 100 });
+    // D9 is on, but the pipeline's question passes (D9 began after it): only the commit can refuse.
+    vi.spyOn(EvidenceBuffer.prototype, 'verdict').mockReturnValueOnce(undefined);
+    const refused = await ping(s, 1);
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toMatch(/^Refused\. \(decision dec_[A-Za-z0-9_-]+\)$/);
+    expect(s.calls.count).toBe(1);
+    expect(metrics(s).decisions.refusedD9).toBe(1);
+    await measured(s);
+    expect(await deniedRules(s)).toEqual(['journal.disk_low']);
+    // One decision, one `denied`: no `authorized` record exists for the refused call.
+    expect((await journalEvidence(s)).filter((r) => r.phase === 'authorized')).toHaveLength(1);
+  });
+
+  it('a call already dispatched still writes `completed` while D9 is active: D9 never refuses what a run leaves behind', async () => {
+    const free = { bytes: RESERVE_FREE_BYTES * 4 };
+    const s = await start({ io: { freeBytes: async () => free.bytes } });
+    let release!: () => void;
+    s.calls.hold = new Promise<void>((resolve) => (release = resolve));
+    const inFlight = ping(s, 0);
+    await vi.waitFor(() => expect(s.calls.count).toBe(1), { timeout: 30_000, interval: 5 });
+    free.bytes = 1;
+    // `metrics()` asks D9, which reads the free space again once a second has passed.
+    await vi.waitFor(() => expect(metrics(s).evidence!.atLimit).toBe(true), { timeout: 30_000, interval: 100 });
+    release();
+    expect(textOf(await inFlight)).toBe('done');
+    await vi.waitFor(async () => expect((await journalEvidence(s)).filter((r) => r.phase === 'completed')).toHaveLength(1), { timeout: 30_000, interval: 5 });
+    // And a new call is refused meanwhile.
+    s.calls.hold = undefined;
+    expect((await ping(s, 1)).isError).toBe(true);
+    expect(s.calls.count).toBe(1);
+  });
+
+  it('a late success: an `authorized` batch that lands after its durable wait timed out dispatches nothing, shares its decision ID with the `denied` record, and no `completed` follows', async () => {
+    const fault = faultFs();
+    const stall = { on: false };
+    let answer!: () => void;
+    const disk = new Promise<void>((resolve) => (answer = resolve));
+    fault.before('fsync', () => (stall.on ? disk : undefined));
+    // The subject is the durable-wait timeout: 100 ms.
+    const s = await start({ journal: { durableWaitTimeoutMs: 100 }, journalIo: { raw: fault.raw } });
+    stall.on = true;
+    const slow = await ping(s, 7);
+    expect(slow.isError).toBe(true);
+    expect(textOf(slow)).toMatch(/^Refused\. \(decision dec_[A-Za-z0-9_-]+\)$/);
+    expect(s.calls.count).toBe(0);
+    stall.on = false;
+    answer();
+    // The refused batch lands after all: its `authorized` record is on disk beside the `denied` one.
+    await vi.waitFor(async () => expect((await journalEvidence(s)).filter((r) => r.phase === 'authorized')).toHaveLength(1), { timeout: 30_000, interval: 5 });
+    await vi.waitFor(async () => expect((await journalEvidence(s)).filter((r) => r.phase === 'denied')).toHaveLength(1), { timeout: 30_000, interval: 5 });
+    const all = await journalEvidence(s);
+    const authorized = all.find((r) => r.phase === 'authorized')!;
+    const denied = all.find((r) => r.phase === 'denied')!;
+    expect(denied.decisionId).toBe(authorized.decisionId);
+    expect((denied as unknown as { rulesFired: string[] }).rulesFired).toEqual(['journal.durable_timeout']);
+    expect(all.filter((r) => r.phase === 'completed')).toEqual([]);
+    expect(s.calls.count).toBe(0);
+    expect(metrics(s).decisions.refusedD9).toBe(1);
+  });
+});
+
+/**
+ * The quotas and pipeline over a memory store whose commit of an `authorized` record answers a chosen conflict:
+ * every row of the table's first column, on the reserved path (a rulebook entry) and the unreserved one (none).
+ */
+describe('a call\'s `authorized` commit conflict maps to its rule, on both paths of stage 9 (draft 2.7 table)', () => {
+  const ROWS: readonly (readonly [string, string])[] = [
+    ['evidence_unavailable:buffer', 'evidence.buffer_full'],
+    ['evidence_unavailable:disk', 'journal.disk_low'],
+    ['evidence_unavailable:failed', 'journal.failed'],
+    ['journal_failed', 'journal.failed'],
+    ['durable_timeout', 'journal.durable_timeout'],
+    ['superseded', 'journal.superseded'],
+    ['record_too_large', 'record_too_large'],
+    ['something_else', 'quota.store_refused'],
+  ];
+  const isAuthorizing = (batch: CommitBatch): boolean =>
+    Object.entries(batch.put).some(([key, value]) => key.startsWith('evidence/') && (value as { phase?: string } | null)?.phase === 'authorized');
+
+  const reservedPath = (conflict: string) => {
+    const f = quotaFixture({ schemas: { free: { type: 'object', properties: { q: { type: 'string' } } } }, rulebook: { version: 1, tools: { free: { needsPlan: false } }, planApproverRole: 'lead', planCaps: {} } as Rulebook });
+    const real = f.store.commit.bind(f.store);
+    f.store.commit = async (batch, opts) => (isAuthorizing(batch) ? { ok: false, conflict } : real(batch, opts));
+    return { run: () => f.call(CALLER, 'free', { q: 'x' }), dispatched: () => f.upstream.received.length };
+  };
+
+  const unreservedPath = (conflict: string) => {
+    const memory = createMemoryStateStore();
+    const store = { ...memory, get: memory.get.bind(memory), scan: memory.scan.bind(memory), commit: async (batch: CommitBatch, opts?: never) => (isAuthorizing(batch) ? { ok: false as const, conflict } : memory.commit(batch, opts)) } as unknown as StateStore;
+    const quotas = createQuotas({ store, contentKey: () => testRing(), rulebook: undefined, policyHash: POLICY });
+    const dispatched: string[] = [];
+    const pipeline = createPipeline({
+      schemas: new Map(), isVisible: () => true, hooks: quotas.hooks,
+      dispatch: async (call) => (dispatched.push(call.tool), { content: [{ type: 'text', text: 'ok' }] } as CallToolResult),
+    });
+    return {
+      run: () => pipeline({ decisionId: 'dec_a', principal: CALLER, role: undefined, tool: 'anything', args: { a: 1 }, now: 1, signal: signal() }),
+      dispatched: () => dispatched.length,
+    };
+  };
+
+  for (const [name, path] of [['reserved', reservedPath], ['unreserved', unreservedPath]] as const) {
+    it.each(ROWS)(`${name} path: ${'%s'} refuses with %s, and nothing is dispatched`, async (conflict, rule) => {
+      const f = path(conflict);
+      expect(await f.run()).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: [rule] });
+      expect(f.dispatched()).toBe(0);
+    });
+  }
+
+  it('a late `authorized` after a timeout on the unreserved path: zero deliveries and no `completed` record', async () => {
+    const memory = createMemoryStateStore();
+    const late: (() => Promise<unknown>)[] = [];
+    const store = {
+      ...memory,
+      get: memory.get.bind(memory),
+      scan: memory.scan.bind(memory),
+      commit: async (batch: CommitBatch, opts?: never) => {
+        if (!isAuthorizing(batch)) return memory.commit(batch, opts);
+        // The wait timed out, the batch isn't cancelled: it lands after the refusal.
+        late.push(() => memory.commit(batch, opts));
+        return { ok: false as const, conflict: 'durable_timeout' };
+      },
+    } as unknown as StateStore;
+    const quotas = createQuotas({ store, contentKey: () => testRing(), rulebook: undefined, policyHash: POLICY });
+    const dispatched: string[] = [];
+    const pipeline = createPipeline({
+      schemas: new Map(), isVisible: () => true, hooks: quotas.hooks,
+      dispatch: async (call) => (dispatched.push(call.tool), { content: [{ type: 'text', text: 'ok' }] } as CallToolResult),
+    });
+    const outcome = await pipeline({ decisionId: 'dec_late', principal: CALLER, role: undefined, tool: 'anything', args: { a: 1 }, now: 1, signal: signal() });
+    expect(outcome).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['journal.durable_timeout'] });
+    await Promise.all(late.splice(0).map((land) => land()));
+    expect(dispatched).toEqual([]);
+    const phases: string[] = [];
+    for await (const [, entry] of memory.scan('evidence/')) phases.push(`${(entry.value as { phase: string }).phase}:${(entry.value as { decisionId: string }).decisionId}`);
+    expect(phases).toEqual(['authorized:dec_late']);
+  });
+});
+
+describe('a `completed` or `uncertain` record is never refused by D9, whatever its cause', () => {
+  it.each([['buffer'], ['disk'], ['failed']] as const)('with the %s cause active, a batch of either goes through to the store', async (cause) => {
+    const buffer = new EvidenceBuffer({ limitBytes: cause === 'buffer' ? 10 : 1 << 30, reserveBytes: 0, reserveFreeBytes: 100, log: () => undefined });
+    await buffer.start(bufferJournal({ freeBytes: async () => (cause === 'disk' ? 1 : 1 << 30) }));
+    if (cause === 'buffer') buffer.observe(1, 10);
+    if (cause === 'failed') buffer.markFailed();
+    expect(buffer.cause()).toBe(cause);
+    const commits: CommitBatch[] = [];
+    const store = { commit: async (b: CommitBatch) => (commits.push(b), { ok: true }) } as unknown as StateStore;
+    for (const phase of ['completed', 'uncertain']) {
+      expect(await buffer.commit(store, { put: { [`evidence/d/${phase}`]: callerRecord(phase, 'allow') } })).toEqual({ ok: true });
+    }
+    expect(commits).toHaveLength(2);
   });
 });
 

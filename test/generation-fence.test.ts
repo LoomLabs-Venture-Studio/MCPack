@@ -20,6 +20,7 @@ import { createFileOps } from '../src/journal/fileops.js';
 import type { LockName, LockProvider } from '../src/journal/locks.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HashSetting } from '../src/state/store.js';
+import { textOf } from './support/counting-upstream.js';
 import { ALICE, BOB, journalEvidence, journalHome, json, key, lockTable, ring, startGate } from './support/journal-gate.js';
 import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
 
@@ -181,6 +182,37 @@ describe('an approver decision queued before the copy learnt of the newer genera
     await p.g.settled();
     expect(await vi.waitFor(async () => (await p.g.record(holdId))!.status, { timeout: 5_000 })).toBe('completed');
     expect(await phases(p, (r) => r['holdId'] === holdId)).toContain('completed:allow');
+  });
+});
+
+describe("a call queued before the copy learnt of the newer generation (21A-08a; draft 2.7's table)", () => {
+  /** The rules of the journal's `denied` records. */
+  const deniedRules = async (p: Pair): Promise<string[]> => {
+    await p.g.store.catchUp();
+    const { records } = await journalEvidence(p.home, p.keys);
+    return records.filter((r) => r.record['phase'] === 'denied').map((r) => String((r.record['rulesFired'] as string[])[0]));
+  };
+
+  it.each(FORMS)("is refused journal.superseded, with its `denied` record; the upstream never sees it, and a later call of the copy is refused too (%s)", async (form) => {
+    const p = await pair();
+    expect(textOf(await p.g.call(ALICE, 'note', { text: 'before' }))).toBe('done note');
+    expect(p.g.calls).toHaveLength(1);
+    const answer = await p.superseding(form, () => p.g.call(ALICE, 'note', { text: 'queued' }));
+    expect(answer.isError).toBe(true);
+    expect(textOf(answer)).toMatch(/^Refused\. \(decision dec_/);
+    expect(await deniedRules(p)).toEqual(['journal.superseded']);
+    // Only the call before it: the queued batch was never written, so its tool never ran, and no `authorized` record exists for it.
+    expect(p.g.calls).toHaveLength(1);
+    expect(await phases(p, (r) => r['tool'] === 'note')).toEqual(['authorized:allow', 'completed:allow', 'denied:deny']);
+  });
+
+  it('a call with a rolling cap (a reservation, not an empty batch) is refused the same way and charges nothing', async () => {
+    const p = await pair();
+    const answer = await p.superseding('writer', () => p.g.call(ALICE, 'deploy', { service: 'api' }));
+    expect(answer.isError).toBe(true);
+    expect(await deniedRules(p)).toEqual(['journal.superseded']);
+    expect(p.g.calls).toEqual([]);
+    expect(await phases(p, (r) => r['tool'] === 'deploy')).toEqual(['denied:deny']);
   });
 });
 
