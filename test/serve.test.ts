@@ -8,12 +8,16 @@ import type { Gate } from '../src/gate.js';
 import { MCPackStdioTransport } from '../src/transport/stdio.js';
 import { Client as Sdk1Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
-import { createBuildBackend } from '../src/backend.js';
+import { createBuildBackend, snapshotConfig } from '../src/backend.js';
+import { snapshotFacts } from '../src/enforce/snapshot.js';
+import { fileKeyProvider } from '../src/keys/file-provider.js';
+import * as publicApi from '../src/index.js';
+import { readEvidenceConfig } from '../src/evidence/sink.js';
 import { CONFIG_MODE_REFUSAL } from '../src/enforce/config.js';
 import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../src/backend.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { createMCPackServer } from '../src/build.js';
-import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, servingSurface } from '../src/serve.js';
+import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, servingSurface, startupCheckApplies } from '../src/serve.js';
 import type { ServingSurface } from '../src/serve.js';
 import type { MCPackConfig, ToolDefinition } from '../src/types.js';
 import { deepContains } from './support/canary.js';
@@ -794,5 +798,208 @@ describe("tools/call results are projected for the connection's era", () => {
     expect(sent[5]).toContain('Tool \\"fails\\" failed: boom');
     expect(sent[7]).toContain('plain text');
     expect(sent[8]).toContain('total_available');
+  });
+});
+
+// ─── 21A-09b: the deep, once-only configuration snapshot (draft §1.5 step 1; C21A-R2-12, B-21A-32) ────────────
+
+describe('21A-09b: the configuration snapshot is deep and made once', () => {
+  /** An object whose keys are getters that count their reads; `reads` maps a path to its read count. */
+  function counted<T extends Record<string, unknown>>(path: string, values: T, reads: Map<string, number>): T {
+    const out = {} as Record<string, unknown>;
+    for (const key of Object.keys(values)) {
+      Object.defineProperty(out, key, {
+        enumerable: true,
+        get: () => {
+          reads.set(`${path}.${key}`, (reads.get(`${path}.${key}`) ?? 0) + 1);
+          // A second read answers differently, as a hostile getter would.
+          return reads.get(`${path}.${key}`) === 1 ? values[key] : typeof values[key] === 'string' ? '/elsewhere' : 0;
+        },
+      });
+    }
+    return out as T;
+  }
+
+  it('every nested data value is copied once: each own key of journal, manifest, an upstreams entry, evidence and developerApprover is read once, and the first answer is the one kept', () => {
+    const reads = new Map<string, number>();
+    const config = {
+      allowAll: true,
+      journal: counted('journal', { dir: '/var/lib/mcpack', fsyncProbe: 'off' }, reads),
+      manifest: counted('manifest', { file: '/etc/mcpack/manifest.json', hash: 'a'.repeat(64) }, reads),
+      upstreams: [counted('upstreams[0]', { id: 'one', transport: 'stdio', command: '/usr/bin/node' }, reads)],
+      evidence: counted('evidence', { bufferLimitBytes: 1_048_576 }, reads),
+      developerApprover: counted('developerApprover', { tokenFile: '/etc/mcpack/token' }, reads),
+    };
+    const snapshot = snapshotConfig(config) as Record<string, Record<string, unknown> & unknown[]>;
+    // The snapshot is made: nothing reads the caller's nested objects again.
+    const total = [...reads.values()].reduce((a, b) => a + b, 0);
+    expect(total).toBeGreaterThan(8);
+    for (const [path, count] of reads) expect(count, path).toBe(1);
+    expect(snapshot.journal!.dir).toBe('/var/lib/mcpack');
+    expect(snapshot.manifest!.hash).toBe('a'.repeat(64));
+    expect((snapshot.upstreams![0] as unknown as Record<string, unknown>).command).toBe('/usr/bin/node');
+    expect(snapshot.evidence!.bufferLimitBytes).toBe(1_048_576);
+    expect(snapshot.developerApprover!.tokenFile).toBe('/etc/mcpack/token');
+    for (const [path, count] of reads) expect(count, `${path} after use`).toBe(1);
+  });
+
+  it('a Proxy whose traps count reads: each own key of a nested object is read once', () => {
+    const gets: string[] = [];
+    const journal = new Proxy({ dir: '/var/lib/mcpack', durableWaitTimeoutMs: 500 }, { get: (target, key, receiver) => (gets.push(String(key)), Reflect.get(target, key, receiver)) });
+    const snapshot = snapshotConfig({ journal }) as { journal: { dir: string; durableWaitTimeoutMs: number } };
+    expect(gets.sort()).toEqual(['dir', 'durableWaitTimeoutMs']);
+    expect(snapshot.journal.dir).toBe('/var/lib/mcpack');
+    expect(gets).toHaveLength(2);
+  });
+
+  it('a nested value read once is frozen, null-prototype and independent of the caller\'s object', () => {
+    const upstreamEntry = { id: 'one', transport: 'stdio', command: '/usr/bin/node', args: ['a.js'], env: ['TOKEN'] };
+    const config = { journal: { dir: '/var/lib/mcpack' }, upstreams: [upstreamEntry], rulebook: { version: 1, tools: { ping: { needsPlan: false } } } };
+    const snapshot = snapshotConfig(config) as Record<string, any>;
+    for (const value of [snapshot.journal, snapshot.upstreams, snapshot.upstreams[0], snapshot.upstreams[0].args, snapshot.rulebook, snapshot.rulebook.tools.ping]) {
+      expect(Object.isFrozen(value)).toBe(true);
+    }
+    expect(Object.getPrototypeOf(snapshot.journal)).toBeNull();
+    expect(Object.getPrototypeOf(snapshot.rulebook.tools)).toBeNull();
+    expect(Array.isArray(snapshot.upstreams)).toBe(true);
+    // A mutation of the caller's objects after startup changes nothing.
+    config.journal.dir = '/elsewhere';
+    upstreamEntry.command = '/bin/sh';
+    upstreamEntry.args.push('--evil');
+    config.rulebook.tools.ping.needsPlan = true;
+    expect(snapshot.journal.dir).toBe('/var/lib/mcpack');
+    expect(snapshot.upstreams[0].command).toBe('/usr/bin/node');
+    expect(snapshot.upstreams[0].args).toEqual(['a.js']);
+    expect(snapshot.rulebook.tools.ping.needsPlan).toBe(false);
+    // The snapshot given again is returned as it is (the entry point and assemble share one).
+    expect(snapshotConfig(snapshot)).toBe(snapshot);
+  });
+
+  it('objects with behaviour are kept by reference: a key provider, a sink, a risk engine, a hook, a date', () => {
+    const provider = { name: 'vault', load: async () => ({ active: { id: 'k', key: new Uint8Array(32) }, retired: [] }) };
+    const sink = { name: 'mine', destination: 'test:sink', write: async () => ({ ackedThroughSeq: 1 }), close: async () => undefined };
+    const riskEngine = { name: 'engine', version: '1', evaluateCall: () => ({}) };
+    const when = new Date(0);
+    const config = { keys: provider, riskEngine, evidence: { sink, bufferLimitBytes: 1_048_576 }, rulebook: { when, hook: () => 1 } };
+    const snapshot = snapshotConfig(config) as Record<string, any>;
+    expect(snapshot.keys).toBe(provider);
+    expect(snapshot.riskEngine).toBe(riskEngine);
+    expect(snapshot.evidence.sink).toBe(sink);
+    expect(snapshot.evidence).not.toBe(config.evidence);
+    expect(snapshot.rulebook.when).toBe(when);
+    expect(snapshot.rulebook.hook).toBe(config.rulebook.hook);
+  });
+
+  it('keys given as fields are copied, key bytes included: the caller\'s array changing later changes nothing', () => {
+    const bytes = new Uint8Array(32).fill(7);
+    const ring = { active: { id: 'k1', key: bytes } };
+    const snapshot = snapshotConfig({ keys: { request: ring } }) as { keys: { request: { active: { key: Uint8Array } } } };
+    expect(snapshot.keys.request).not.toBe(ring);
+    expect(snapshot.keys.request.active.key).not.toBe(bytes);
+    bytes.fill(9);
+    expect([...snapshot.keys.request.active.key]).toEqual(new Array(32).fill(7));
+    expect(snapshot.keys.request.active.key).toBeInstanceOf(Uint8Array);
+  });
+
+  it('a cycle is kept as a cycle, holes stay holes, and absurd nesting is refused', () => {
+    const loop: Record<string, unknown> = { a: 1 };
+    loop.self = loop;
+    const holey = new Array(3);
+    holey[1] = 'x';
+    const snapshot = snapshotConfig({ rulebook: { loop, holey } }) as { rulebook: { loop: Record<string, unknown>; holey: unknown[] } };
+    expect(snapshot.rulebook.loop.self).toBe(snapshot.rulebook.loop);
+    expect(snapshot.rulebook.loop).not.toBe(loop);
+    expect(0 in snapshot.rulebook.holey).toBe(false);
+    expect(snapshot.rulebook.holey[1]).toBe('x');
+    let deep: Record<string, unknown> = {};
+    const root = deep;
+    for (let i = 0; i < 400; i += 1) deep = (deep.next = {}) as Record<string, unknown>;
+    expect(() => snapshotConfig({ rulebook: root })).toThrow(/MCPack: config\.rulebook.* is nested too deeply/);
+  });
+
+  it('a getter or trap that throws is refused with the read text, never the raw error', () => {
+    const journal = { get dir(): string { throw new Error('secret detail'); } };
+    expect(() => snapshotConfig({ journal })).toThrow('MCPack: config.journal.dir could not be read.');
+  });
+
+  it('shared references stay shared, a byte array outside keys is kept, and the facts of a non-snapshot are empty', () => {
+    const shared = { a: 1 };
+    const bytes = new Uint8Array(4);
+    const snapshot = snapshotConfig({ rulebook: { one: shared, two: shared, bytes } }) as { rulebook: { one: object; two: object; bytes: Uint8Array } };
+    expect(snapshot.rulebook.one).toBe(snapshot.rulebook.two);
+    expect(snapshot.rulebook.bytes).toBe(bytes);
+    expect(snapshotFacts({})).toEqual({});
+  });
+
+  it('values of unknown top-level keys are not copied (the unknown-key check refuses them next)', () => {
+    const odd = { get x(): number { throw new Error('never read'); } };
+    expect(snapshotConfig({ surprise: odd })['surprise']).toBe(odd);
+  });
+
+  it('a sink\'s name and destination and its store\'s location and destination are each read once, from the snapshot onward', () => {
+    const reads = new Map<string, number>();
+    const once = <T,>(label: string, value: T): T => {
+      reads.set(label, (reads.get(label) ?? 0) + 1);
+      return reads.get(label) === 1 ? value : ('/other' as unknown as T);
+    };
+    const store = {
+      get location() { return once('store.location', 'remote' as const); },
+      get destination() { return once('store.destination', 's3:bucket/checkpoints'); },
+      append: async () => undefined,
+      latest: async () => undefined,
+    };
+    const sink = {
+      get name() { return once('sink.name', 'mine'); },
+      get destination() { return once('sink.destination', 's3:bucket/evidence'); },
+      write: async () => ({ ackedThroughSeq: 1 }),
+      close: async () => undefined,
+      checkpoints: store,
+    };
+    const snapshot = snapshotConfig({ evidence: { sink, bufferLimitBytes: 33_554_432 } }) as { evidence: unknown };
+    const resolved = readEvidenceConfig(snapshot.evidence, true)!;
+    expect(resolved.sink!.name).toBe('mine');
+    expect(resolved.sink!.destination).toBe('s3:bucket/evidence');
+    expect(resolved.sink!.checkpoints!.location).toBe('remote');
+    expect(resolved.sink!.checkpoints!.destination).toBe('s3:bucket/checkpoints');
+    expect([...reads.entries()]).toEqual([['sink.name', 1], ['store.location', 1], ['store.destination', 1], ['sink.destination', 1]]);
+  });
+
+  it('a fileKeyProvider\'s path is read once, from the internal record, and stays out of the public entry', () => {
+    const provider = fileKeyProvider({ path: '/etc/mcpack/keys.json' });
+    const snapshot = snapshotConfig({ keys: provider });
+    expect(snapshot['keys']).toBe(provider);
+    expect(snapshotFacts(snapshot).keyFilePath).toBe('/etc/mcpack/keys.json');
+    expect(Object.isFrozen(snapshotFacts(snapshot))).toBe(true);
+    // A provider of another kind, and keys given as fields, have no path.
+    expect(snapshotFacts(snapshotConfig({ keys: { name: 'x', load: async () => undefined } })).keyFilePath).toBeUndefined();
+    expect(snapshotFacts(snapshotConfig({})).keyFilePath).toBeUndefined();
+    // The provider is frozen and carries no path member; the map isn't reachable from the package.
+    expect(JSON.stringify(Object.keys(provider))).toBe('["name","load"]');
+    expect(Object.keys(publicApi).filter((name) => /path|snapshot|facts/i.test(name))).toEqual([]);
+  });
+
+  it('a wrapped server that changes config.journal and config.manifest while it connects changes nothing: startup uses the values the snapshot took', async () => {
+    const { mcpack } = await import('../src/wrap.js');
+    const config = { allowAll: true, journal: { dir: '/first/journal' }, manifest: { file: '/first/manifest.json', hash: `sha384:${'b'.repeat(96)}` } } as MCPackConfig;
+    const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => {
+      // The backend's start: the caller's objects change under MCPack.
+      (config.journal as { dir: string }).dir = '/second/journal';
+      (config.manifest as { file: string }).file = '/second/manifest.json';
+      return { tools: [{ name: 'echo', description: 'Echo', inputSchema: { type: 'object' as const, properties: {} } }] };
+    });
+    server.setRequestHandler('tools/call', async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+    // The manifest is read at assembly: its file is the first one, so that is the file the refusal names.
+    const error = await mcpack(server, config).then(() => undefined, (e: unknown) => e as Error);
+    expect(error?.message).toContain('/first/manifest.json');
+    expect(error?.message).not.toContain('/second/');
+  });
+
+  it('startupCheckApplies: config.enforce, a rulebook, a manifest or a risk engine; otherwise no check (N11 (a))', () => {
+    const none = snapshotConfig({ allowAll: true }) as MCPackConfig;
+    expect(startupCheckApplies(none)).toBe(false);
+    for (const extra of [{ enforce: {} }, { rulebook: {} }, { manifest: {} }, { riskEngine: {} }]) {
+      expect(startupCheckApplies(snapshotConfig({ allowAll: true, ...extra }) as MCPackConfig), Object.keys(extra)[0]).toBe(true);
+    }
   });
 });

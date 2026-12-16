@@ -1,10 +1,11 @@
-import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce, snapshotConfig } from './backend.js';
+import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce } from './backend.js';
 import type { ClientBackend } from './backend.js';
 import { describeValue } from './roles.js';
-import { PROXY_CONFIG_KEYS, assemble, assertConfigKeys, servingSurface, startAssembled } from './serve.js';
+import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
+import type { AssembleInternals } from './serve.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from './transport/upstream-stdio.js';
-import type { MCPackConfig, MCPackProxyConfig, MCPackServer } from './types.js';
+import type { MCPackProxyConfig, MCPackServer } from './types.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -339,12 +340,29 @@ export async function createProxyBackend(
  * @since v2.0 (Phase 18)
  */
 export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPackServer> {
-  const snapshot = snapshotConfig(config);
-  assertConfigKeys(snapshot, PROXY_CONFIG_KEYS);
-  const upstream = readUpstreams(snapshot.upstreams);
+  return startProxy(config);
+}
+
+/**
+ * Proxy mode with MCPack's own seams (`internal`: test stores and I/O, and the check's seam). The public entry point
+ * is {@link createMCPackProxy}, which gives none. Not exported from the package.
+ *
+ * The startup order (draft §1.5): the configuration's deep snapshot and its unknown-key check; the upstream entry's
+ * shape; the separate-OS-user check; and only then the upstream starts. A refusal at any step before the start starts
+ * nothing; one after it stops the upstream.
+ *
+ * @internal
+ * @since v2.0 (Phase 21)
+ */
+export async function startProxy(config: MCPackProxyConfig, internal: AssembleInternals = {}): Promise<MCPackServer> {
+  const snapshot = snapshotForStartup(config, PROXY_CONFIG_KEYS);
+  const upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams);
+  // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
+  checkAtStartup(snapshot, internal);
   const proxied = await createProxyBackend(upstream);
   try {
-    const assembled = assemble(snapshot as MCPackConfig, {
+    const assembled = assemble(snapshot, {
+      ...internal,
       backend: proxied.backend,
       toolDefinitions: proxied.toolDefinitions,
       serverInfo: proxied.serverInfo,

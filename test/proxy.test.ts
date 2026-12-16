@@ -26,7 +26,10 @@ import { createMCPackProxy } from '../src/index.js';
 import { connectClientBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY, INVALID_RESULT_REASON, isNoAnswer } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { configFingerprint } from '../src/manifest/fingerprint.js';
-import { createProxyBackend, HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, readUpstreams, upstreamEnv } from '../src/proxy.js';
+import { createProxyBackend, HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, readUpstreams, startProxy, upstreamEnv } from '../src/proxy.js';
+import { runEnforceCheck } from '../src/enforce/check.js';
+import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
+import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
@@ -44,6 +47,19 @@ import { createStdioPair } from './support/line-transport.js';
 vi.mock('../src/manifest/fingerprint.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/manifest/fingerprint.js')>();
   return { ...actual, configFingerprint: vi.fn(actual.configFingerprint) };
+});
+
+// The real check, recorded: the startup-order tests read when it ran, against the upstream's starts (21A-09b).
+const checkProbe = vi.hoisted(() => ({ onCheck: undefined as undefined | (() => void) }));
+vi.mock('../src/enforce/check.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/enforce/check.js')>();
+  return {
+    ...actual,
+    runEnforceCheck: vi.fn((...args: Parameters<typeof actual.runEnforceCheck>) => {
+      checkProbe.onCheck?.();
+      return actual.runEnforceCheck(...args);
+    }),
+  };
 });
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────────
@@ -1070,5 +1086,121 @@ describe('21A-03: the environment the upstream was started with reaches the fing
     const keyless = await createMCPackProxy({ allowAll: true, upstreams: [upstream({ env: [NAME] }).config] });
     cleanups.push(() => keyless.handle.destroy());
     expect(calls.at(-1)![2]).toBeUndefined();
+  }, SPAWN_TIMEOUT);
+});
+
+// ─── 21A-09b: the startup order (draft §1.5; MODE) ──────────────────────────────
+
+describe('21A-09b: nothing starts and no credential is read until the check has spoken', () => {
+  const startsOf = (log: string): number => events(log).filter((event) => event.event === 'start').length;
+
+  /** What happened, in order, with the upstream's start count at each point. */
+  function probe(log: string): { readonly order: string[]; readonly keys: KeyProvider } {
+    const order: string[] = [];
+    checkProbe.onCheck = () => order.push(`check:${startsOf(log)}`);
+    const keys: KeyProvider = {
+      name: 'counting',
+      load: async (purpose: KeyPurpose) => {
+        order.push(`keys:${purpose}:${startsOf(log)}`);
+        return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
+      },
+    };
+    return { order, keys };
+  }
+
+  afterEach(() => {
+    checkProbe.onCheck = undefined;
+    vi.mocked(runEnforceCheck).mockClear();
+  });
+
+  it('a failed enforce check starts no upstream and loads no key (a counting upstream: zero starts)', async () => {
+    const up = upstream();
+    const { order, keys } = probe(up.log);
+    await expect(startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] })).rejects.toThrow(
+      /^MCPack: the separate-OS-user check failed: /,
+    );
+    expect(order).toEqual(['check:0']);
+    expect(events(up.log)).toEqual([]);
+    // The public entry point can't pass the seam, so it fails closed the same way.
+    await expect(createMCPackProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] })).rejects.toThrow(/separate-OS-user check failed/);
+    expect(events(up.log)).toEqual([]);
+    expect(order).toEqual(['check:0', 'check:0']);
+  }, SPAWN_TIMEOUT);
+
+  it('a key file named in the configuration is not opened when the check fails', async () => {
+    const { fileKeyProvider } = await import('../src/keys/file-provider.js');
+    const up = upstream();
+    // The file does not exist: opening it would fail with its own text, not the check's.
+    const keys = fileKeyProvider({ path: join(dir, `${randomBytes(4).toString('hex')}-missing-keys.json`) });
+    const error = await startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] }).then(() => undefined, (e: unknown) => e as Error);
+    expect(error?.message).toMatch(/^MCPack: the separate-OS-user check failed: /);
+    expect(error?.message).not.toMatch(/key file|ENOENT/);
+    expect(events(up.log)).toEqual([]);
+  }, SPAWN_TIMEOUT);
+
+  it('with the seam the order is the draft\'s: the check, then the upstream starts, then the keys load', async () => {
+    const up = upstream();
+    const { order, keys } = probe(up.log);
+    const surface = await startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] }, { enforceIo: ENFORCE_IO });
+    cleanups.push(() => surface.handle.destroy());
+    expect(order[0]).toBe('check:0');
+    expect(order.slice(1).every((line) => line.startsWith('keys:') && line.endsWith(':1'))).toBe(true);
+    expect(order.length).toBeGreaterThan(1);
+    expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(1);
+    expect(startsOf(up.log)).toBe(1);
+  }, SPAWN_TIMEOUT);
+
+  it('the check runs once: assemble does not repeat what the entry point did', async () => {
+    const up = upstream();
+    const surface = await startProxy({ allowAll: true, enforce: enforceFixture(), upstreams: [up.config] }, { enforceIo: ENFORCE_IO });
+    cleanups.push(() => surface.handle.destroy());
+    expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(1);
+  }, SPAWN_TIMEOUT);
+
+  it('an unknown key, a bad upstream entry and a malformed config.enforce are refused with nothing started', async () => {
+    const up = upstream();
+    const bad: Array<[string, Record<string, unknown>, RegExp]> = [
+      ['an unknown key', { surprise: 1 }, /unknown key "surprise"/],
+      ['config.mode', { mode: 'watch' }, /config\.mode/],
+      ['a malformed config.enforce', { enforce: { launcher: 7 } }, /config\.enforce/],
+    ];
+    for (const [label, extra, text] of bad) {
+      await expect(startProxy({ allowAll: true, ...extra, upstreams: [up.config] } as unknown as MCPackProxyConfig), label).rejects.toThrow(text);
+    }
+    await expect(startProxy({ allowAll: true, upstreams: [{ ...up.config, command: '' }] })).rejects.toThrow(/command/);
+    expect(events(up.log)).toEqual([]);
+    expect(vi.mocked(runEnforceCheck)).not.toHaveBeenCalled();
+  }, SPAWN_TIMEOUT);
+
+  it('a deployment that names only a manifest, a rulebook or a risk engine runs the check before its upstream starts (watch: the results are the report, not a refusal)', async () => {
+    const named: Array<[string, Record<string, unknown>]> = [
+      ['a manifest', { manifest: { file: join(dir, 'no-such-manifest.json'), hash: `sha384:${'a'.repeat(96)}` } }],
+      ['a rulebook', { rulebook: { version: 1, tools: {} } }],
+      ['a risk engine', { riskEngine: { name: 'engine', version: '1', evaluateCall: () => ({}) } }],
+    ];
+    for (const [label, extra] of named) {
+      const up = upstream();
+      const { order } = probe(up.log);
+      // Refused later, at assembly (no journal, no usable manifest): the upstream the earlier steps started is stopped.
+      await expect(startProxy({ allowAll: true, ...extra, upstreams: [up.config] } as unknown as MCPackProxyConfig), label).rejects.toThrow(/^MCPack: /);
+      expect(order[0], label).toBe('check:0');
+      expect(startsOf(up.log), label).toBe(1);
+    }
+    expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(3);
+  }, SPAWN_TIMEOUT);
+
+  it('a deployment that names none of the four runs no check', async () => {
+    const up = upstream();
+    const surface = await startProxy({ allowAll: true, upstreams: [up.config] });
+    cleanups.push(() => surface.handle.destroy());
+    expect(vi.mocked(runEnforceCheck)).not.toHaveBeenCalled();
+    expect(startsOf(up.log)).toBe(1);
+  }, SPAWN_TIMEOUT);
+
+  it('a refusal at assembly stops the upstream the earlier step started', async () => {
+    const up = upstream();
+    await expect(startProxy({ allowAll: true, roles: { agent: ['x'] }, upstreams: [up.config] } as unknown as MCPackProxyConfig)).rejects.toThrow(/^MCPack: /);
+    expect(startsOf(up.log)).toBe(1);
+    // afterEach checks that its PID is gone.
   }, SPAWN_TIMEOUT);
 });
