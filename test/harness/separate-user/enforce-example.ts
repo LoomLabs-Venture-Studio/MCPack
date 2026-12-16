@@ -295,8 +295,25 @@ function stage(root: string, dry: boolean): void {
   dir(layout.perlDir, 0o755);
   copyFileSync(join(HERE, 'perl-upstream.pl'), layout.perlScript);
   chmodSync(layout.perlScript, 0o644);
-  const perlCode = [layout.perlDir, ...perlLibraries()];
-  say(`the declared program: /usr/bin/perl ${layout.perlScript}; its code: ${perlCode.join(', ')}`);
+  let perlProgram = '/usr/bin/perl';
+  let perlCode = [layout.perlDir, ...perlLibraries()];
+  if (dry) {
+    // The dry run judges the staging root alone, never the host's modes (21A-fix9): the program and each library
+    // folder get a stand-in under the root, at the same path (the check seam reads a file of this user's there as
+    // root's). The interpreter still runs from its own place with its own libraries; only what is declared moves.
+    perlProgram = `${at}/usr/bin/perl`;
+    dir(dirname(perlProgram), 0o755);
+    rmSync(perlProgram, { force: true });
+    copyFileSync(realpathSync('/usr/bin/perl'), perlProgram);
+    chmodSync(perlProgram, 0o755);
+    const standIns = perlLibraries().map((library) => `${at}${library}`);
+    for (const standIn of standIns) {
+      dir(standIn, 0o755);
+      for (let path = dirname(standIn); path !== at; path = dirname(path)) chmodSync(path, 0o755);
+    }
+    perlCode = [layout.perlDir, ...standIns];
+  }
+  say(`the declared program: ${perlProgram} ${layout.perlScript}; its code: ${perlCode.join(', ')}`);
 
   // Q3: HOME root's (0755); the private directory the gate user's (0700), and everything in it 0600.
   dir(layout.home, 0o755);
@@ -309,7 +326,7 @@ function stage(root: string, dry: boolean): void {
     return path;
   };
   const flowManifest = privateFile('manifest-flow.json', readFileSync(join(REPO, 'examples/e2e/manifest.json'), 'utf8'));
-  const pins = JSON.parse(mcpackSync(['manifest', 'pins', '--upstream', 'perl', '--json', '--', '/usr/bin/perl', layout.perlScript])) as { tools: unknown[] };
+  const pins = JSON.parse(mcpackSync(['manifest', 'pins', '--upstream', 'perl', '--json', '--', perlProgram, layout.perlScript])) as { tools: unknown[] };
   const perlManifest = privateFile(
     'manifest-perl.json',
     `${JSON.stringify(
@@ -352,7 +369,7 @@ function stage(root: string, dry: boolean): void {
       env: { PATH: '/usr/bin:/bin', HOME: layout.home },
     },
     flow: { manifestHash: hashOf(flowManifest) },
-    perl: { manifestHash: hashOf(perlManifest), program: '/usr/bin/perl', script: layout.perlScript, code: perlCode },
+    perl: { manifestHash: hashOf(perlManifest), program: perlProgram, script: layout.perlScript, code: perlCode },
   };
   writeFileSync(join(layout.gateDir, 'deployment.json'), `${JSON.stringify(deployment, null, 2)}\n`, { mode: 0o644 });
   say(`deployment.json: profile flow, manifests ${deployment.flow.manifestHash.slice(0, 19)}… and ${deployment.perl.manifestHash.slice(0, 19)}…`);

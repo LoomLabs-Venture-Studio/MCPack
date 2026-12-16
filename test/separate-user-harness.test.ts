@@ -12,11 +12,11 @@
  *   the TLS proxy, the failover, the ledger and the auditor) and the declared program pass through MCPack's check seam;
  *   the view-differs self-test fails the flow. The gate runs from `dist/` (build first).
  */
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { IDENTITY, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
@@ -266,6 +266,50 @@ describe.runIf(process.platform === 'linux')('a full dry run under a staging roo
         expect(declared.stdout).toMatch(/^PASS {2}declared {2}a file writable by others in \S+ \(dry run: the script's folder\): startup refused by mode, naming it$/m);
         expect(declared.stdout).toMatch(/^PASS {2}declared {2}the startup line says upstream declared /m);
         expect(declared.stdout).toContain('PASS  declared  perl_echo through the gate: "perl says: hello from mcpack-agent"');
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
+    },
+    SLOW_MS * 2,
+  );
+
+  it(
+    "judges only the staging root: a host-like writable ancestor of Perl's folders is made right under the root, and the fault case still names the script's folder",
+    () => {
+      const cache = join(homedir(), '.cache');
+      mkdirSync(cache, { recursive: true });
+      const stage = realpathSync(mkdtempSync(join(cache, 'msu-')));
+      try {
+        // What GitHub's image does to /usr/share (and its like), simulated inside the root: each ancestor of the host's
+        // Perl library folders already exists, writable by others. Never a chmod of a real system directory.
+        const libraries = execFileSync('/usr/bin/perl', ['-MConfig', '-e', 'print "$Config{privlibexp}\n$Config{archlibexp}\n"'], { encoding: 'utf8' })
+          .split('\n')
+          .filter((line) => line !== '' && existsSync(line))
+          .map((line) => realpathSync(line));
+        expect(libraries.length).toBeGreaterThan(0);
+        for (const library of libraries) {
+          for (let path = dirname(library); path !== '/'; path = dirname(path)) {
+            mkdirSync(join(stage, path), { recursive: true });
+            chmodSync(join(stage, path), 0o777);
+          }
+        }
+        expect(statSync(join(stage, dirname(libraries[0]!))).mode & 0o022).not.toBe(0);
+
+        const install = run(shell('install-fixture.sh', '--dry-run', '--root', stage, '--node', process.execPath));
+        expect(install.status, `${install.stdout}${install.stderr}`).toBe(0);
+
+        // The declared program and every `code` path lie under the root, none writable by others.
+        const deployment = JSON.parse(readFileSync(join(stage, 'opt/mcpack-gate/deployment.json'), 'utf8')) as { perl: { program: string; code: string[] } };
+        for (const path of [deployment.perl.program, ...deployment.perl.code]) {
+          expect(path.startsWith(`${stage}/`), path).toBe(true);
+          for (let at = path; at !== stage; at = dirname(at)) expect(statSync(at).mode & 0o022, at).toBe(0);
+        }
+
+        const declared = run(tsx('enforce-example.ts', 'run', '--leg', 'declared', '--dry-run', '--root', stage));
+        expect(declared.status, declared.stdout).toBe(0);
+        expect(declared.stdout).not.toMatch(/^FAIL/m);
+        expect(declared.stdout).toContain(`a file writable by others in ${stage}/opt/mcpack-perl (dry run: the script's folder): startup refused by mode, naming it`);
+        expect(declared.stdout).toMatch(/^PASS {2}declared {2}the startup line says upstream declared /m);
       } finally {
         rmSync(stage, { recursive: true, force: true });
       }
