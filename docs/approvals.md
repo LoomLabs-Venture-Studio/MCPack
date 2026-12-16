@@ -20,6 +20,17 @@ MCPack doesn't ship an approval screen. It ships the pieces a screen is built on
 
 Nothing the agent sends can pick the plan, start the run or approve the hold.
 
+## Holds from several rules
+
+More than one rule can hold one call (the rulebook's thresholds and conditions, the rule engine and a configured risk engine). The hold asks **one approver role**:
+
+- When the engines that hold a call name different approver roles, the call isn't held: it is refused with `hold.approvers_incompatible` (a plan, with `plan.approvers_incompatible`). The `denied` record names that rule first and then every engine's hits, so the operator can see which rules disagreed. Change a rule so they agree.
+- More than 16 distinct rules in one hold is refused with `hold.too_many_rules`.
+- On approval the gate re-checks the call against exactly what was approved. If the rules now hold it for other rules (from another engine, or for another approver role), the run is refused with `rules.other_hold`, and the approver decides again on a new call.
+- **A hold made by an earlier development build** can't be compared, so it is ended at the first start of a build that has these rules (`hold.legacy`; a plan, `plan.legacy`), and the agent asks again.
+
+**When MCPack can't tell whether a hold or plan was recorded.** A call that would be held, or a `declare_intent`, whose commit didn't resolve (a durable-wait timeout, a journal failure) answers `UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run. (decision <id>)`. It gives no advice to retry, because the batch may still land as an ordinary hold or plan: look for the hold in the approver API before repeating a call. It writes no record of its own.
+
 ## The approver API
 
 ### Starting the listener

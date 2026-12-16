@@ -1510,6 +1510,8 @@ The operator's view (the reserves, the causes, the log line, `refusedD9`) is in 
 
 ### 9.10 Watch mode: `wouldBe` and `cumulativeSkipped` **[PUBLIC, STABLE]**
 
+Operators: [watch mode](watch-mode.md) is the guide to this section; this section is the contract.
+
 A watch copy forwards what enforce mode would refuse on risk, and records what enforce mode would have done. It screens no response and keeps no session; 21B adds those. The two fields and the stage type are copied from `src/contracts.ts` in §9.1 (`WouldBeStage`, `CallerEvidenceRecord.wouldBe` and `.cumulativeSkipped`).
 
 - **On which records.** `wouldBe` is on a watch call's `authorized` record and on a watch `plan` record of an approved `declare_intent`, never elsewhere and never in enforce mode. It is absent when enforce mode would have allowed the call. `cumulativeSkipped` is on the same records: on `authorized`, the checks the call reached; on a watch `plan` record, always `plan_admission`.
@@ -1681,6 +1683,8 @@ The last two lines of the table are the kept file's (compaction's replaced journ
 `mcpack` and `mcpack-approve` share one set of exit codes: 0 done, 1 refused, 2 usage error, 3 damage (something that can't be read or pinned), 4 I/O. Each command's own meanings are with the command: `mcpack manifest pins` (§15.2), `mcpack keys init` (§15.3), the rest in [docs/journal.md](journal.md#the-mcpack-command) and [docs/approvals.md](approvals.md#exit-status). Usage and output texts are [DOCUMENTED].
 
 ### 13.4 The separate-OS-user check and `config.enforce` **[PUBLIC, STABLE]**
+
+Operators: [enforce mode](enforce-mode.md) is the guide to this section (the reference layout, the launcher and the grant, `mcpack enforce check`); this section is the contract.
 
 **Mode.** A deployment that gives `config.enforce` runs in enforce mode and refuses to start when a check fails; it never falls back to watch mode. One that doesn't runs in watch mode. `config.mode` is gone: naming it is a startup error.
 
