@@ -130,3 +130,7 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-21a's review): `classifyMeta` returns `received` and `wouldDrop` uncapped. The evidence builder in this plan caps each at 16 entries and sets `truncated` when it cuts (§3.5).
 </cto_notes>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-17b's review): vector W without `meta` measures 16,063 bytes and fits uncut, so the plan's "cut: ['scores']" for W only holds once this plan adds the `meta` field; assert W (and W-raw) here, with `meta`, at the draft's figures.
+</cto_notes>
