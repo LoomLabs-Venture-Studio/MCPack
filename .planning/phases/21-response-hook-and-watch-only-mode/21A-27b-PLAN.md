@@ -105,4 +105,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-08a's review): the `gap` record lost `gapCount` with the `'unrecorded'` cause (the draft's "Deleted" list cites both lines, `src/contracts.ts:447` and `:452`). Record it in `ADR-004-v1-HISTORY.md` with the cause.
+- CTO, 2026-12-16 (from 21A-07b's review): `docs/contracts.md` §2.3's prose still quotes the old hold-size figures; ordinary principals now hold up to the 8 KiB bound, and a held call's principal over 2,048 bytes is refused (`PERSISTED_LIMITS.heldPrincipalBytes`). Update the prose.
+- CTO, 2026-12-16 (from 21A-07b's review): vectors R1 and R2 measure 15,913 bytes and R3 8,500 through the real builders, 27 bytes under the signed draft's 15,940 and 8,527 (the decision-ID form and the time digits; 2 bytes unexplained), so they fit with more room. The tests pin the measured figures. Record both figures in `ADR-004-v1-HISTORY.md`.
 </cto_notes>

@@ -68,3 +68,7 @@ Branch `plan/21a-07b-hold-limits`, from `feat/21a-enforce-watch-meta` (`e0e059f`
 build, typecheck, typecheck:test pass; `check:invisible`: 771 files clean (read). `test:coverage`: 120 files, 5,539 tests pass; statements 99.44%. `test:multi`: 21 files, 77 passed, 1 skipped (T-D1 full volume); T3b passed. `example:e2e`: all 30 checks PASS. Private-terms grep: 0 on every changed file. The three load-sensitive older tests passed in the full runs.
 
 Latency `--gated --quick` (not judged, n=1, exit 0), p50 / p99 ms. Quietest run: with a plan N=1 0.683 / 2.030, N=32 26.997 / 38.478; without a plan (G0) N=1 0.399 / 1.668, N=32 6.665 / 9.389. Two earlier runs on a busier machine read N=32 with a plan 73 to 92 / 163 to 188; the gated cells make no held call, so this change isn't on that path. `--durable --quick` (exit 0): G0'd N=1 6.865 / 11.856, N=32 17.554 / 21.103; Gp'd N=1 7.746 / 10.785, N=32 22.457 / 29.619.
+
+## CTO review (2026-12-16)
+
+Approved and merged. R1 to R3 measure 27 bytes under the draft's figures, in the direction of fitting, so the board checkpoint (a vector that can't be reproduced) doesn't fire: the draft's figures were computed by hand and the tests pin what the real builders write. H4's line is 21A-23's and didn't move. The single-holder union here and the cross-holder union in 21A-16a, and a stage 8 `denied` record keeping its `args` when it fits, are accepted. The prose in `docs/contracts.md` §2.3 and both figures go to 21A-27b.
