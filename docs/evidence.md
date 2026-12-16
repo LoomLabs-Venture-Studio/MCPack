@@ -32,6 +32,19 @@ Facts are at most 1 KiB per record: a longer value is replaced by a `TruncatedFa
 - A call refused because evidence couldn't be written names its cause in `rulesFired` (below).
 - Every rule ID and fact name MCPack writes is listed in [the evidence vocabulary](evidence-rules.md). A 2.x release adds new ones, but never renames or removes one: ignore one you don't know.
 
+### What 2.0 added to a call's record
+
+All are optional fields: a reader ignores one it doesn't know ([contracts, §9](contracts.md#91-the-records-public-stable)).
+
+- **`argHash`** is a keyed hash of what a call carried. One form for every record of a held call (`held`, `approval`, the run's `authorized`, `completed`, `uncertain`, `expired` and `dead_letter`), so an auditor follows a held call by one value; a direct call's records carry the hash of its canonical arguments, and a plan's records the hash of the `declare_intent` request. Two values compare only when they are of the same form. `null` where the arguments never parsed, for a check-back, and after a switch of the content key for a held call's hash made under the earlier key.
+- **`wouldBe` and `cumulativeSkipped`** only in watch mode: what enforce mode would have done, and which cumulative checks were evaluated for the call alone ([watch mode](watch-mode.md#wouldbe-and-cumulativeskipped)).
+- **`meta`** on a call's records, under the evidence profile: absent under `minimal`; under `facts`, `received` (the key names), `dropped` (a count), `wouldDrop` (watch only: the names enforce would drop), `hash` (a keyed hash of the forwarded part) and `truncated`; under `raw`, also `values` and `redacted` (each at most 768 bytes). The rules are in [watch mode](watch-mode.md#_meta-in-watch). In enforce mode `dropped` counts what the gate dropped, and the upstream received only what passed.
+- **`toolError: true`** on a `completed` record when the tool's own result had `isError: true`: never set for a result MCPack made itself (a timeout, a lost connection, a refusal). Provisional until the rest of Phase 21 settles what `completed` carries.
+- **`cut`** names what a record that didn't fit its 16,384 bytes lost, sorted (`args`, `meta`, `rulesFired`, `scores`); an open set. The record's own fields, `facts`, `toolError`, the deciding rule and `meta.dropped`, `meta.hash` and `meta.truncated` are never cut.
+- **`destination`** is on every sink and checkpoint store: where its records go (a bucket and prefix, a URL without credentials, a directory), 1 to 512 bytes, never a credential. It is part of the deployment's fingerprint, so two copies writing to different places are refused as different configurations ([the journal](journal.md#configuration-generations)). `fileEvidenceSink` gives its directory.
+
+**Don't rotate, move or replace evidence files by hand while MCPack runs.** The file sink doesn't notice a replaced file and keeps appending to the old one. Compaction and the sink's own checkpoint file are MCPack's to manage. In every mode the file sink holds its directory and files to the key file's rules (not a link, the right type, owned by the user running MCPack, no group or other access); one that fails refuses startup with `MCPack: the evidence file sink's <directory|file> <path> <reason>; see docs/evidence.md.` (the reasons are `is a symlink`, `is not a directory`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)` and `is not owned by the user running MCPack`).
+
 The record union is exported as the type `EvidenceRecord` (with `CallerEvidenceRecord` and `GateEvidenceRecord`).
 
 ### Order of records
@@ -293,11 +306,10 @@ It ends by itself when the sink acknowledges enough or the disk has room again. 
 | `checkpoints`, `checkpointFailures` | Checkpoints this copy appended (at startup and while serving), and appends that failed, timed out or met a conflict |
 | `lastCheckpointSeq` | The `seq` of the last checkpoint this copy appended; null until it appends one, or when the sink keeps no checkpoints |
 | `gapRecords` | `gap` records this copy wrote (a repaired torn tail at startup) |
-| `unrecorded` | Decisions left unrecorded (only in watch mode, below) |
 
-## Watch mode (later)
+## Watch mode
 
-D9's other branch belongs to watch-only mode, which is public only in a later phase: there, when evidence can't be written, calls go on unrecorded, and once writing is possible again one `gap` record (`cause: 'unrecorded'`) states how many decisions, at least, went unrecorded. Enforce mode, the only mode today, always refuses.
+D9 is the same in [watch mode](watch-mode.md): when evidence can't be written, a call that would run or be held gets the generic refusal under the cause's rule, in both modes, and nothing is dispatched unrecorded. There is no gap record for decisions that went unrecorded, and a journal that holds a `gap` record of cause `unrecorded` is refused as damaged. What watch adds to a record is `wouldBe` and `cumulativeSkipped`, below.
 
 ## Messages
 
