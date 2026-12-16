@@ -117,3 +117,6 @@ SC1 holds and is tested apart from the verdicts.
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-24b-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+<cto_notes>
+- CTO, 2026-12-16 (board decision Q3, `21-CONTEXT.md`): the reference layout's `HOME` (`/srv/mcpack-gate`) is root's, mode 0755; the gate's private files (journal directory, key file, approver socket directory, developer approver token file) live in `/srv/mcpack-gate/private/`, the gate user's, mode 0700. Build the example's enforce layout and the `separate-user` CI job's to this, and assert in CI that the layout passes `owner` and `mode` as built (no relaxed check).
+</cto_notes>
