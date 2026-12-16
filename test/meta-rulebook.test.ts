@@ -88,6 +88,14 @@ describe('MT-4: the allow-list is checked at startup, naming the tool and the ke
     expect(refusal([{ key, type: 'string' }])).toContain('always strips');
   });
 
+  it.each([['Traceparent'], ['BAGGAGE'], ['ProgressToken']])('refuses %s: a reserved name in any case', (key) => {
+    expect(refusal([{ key, type: 'string' }])).toContain('has a rule of its own');
+  });
+
+  it('accepts a key that only resembles a reserved name (control)', () => {
+    expect(load([{ key: 'x.traceparent-like', type: 'string' }]).tools.set_flag!.meta).toHaveLength(1);
+  });
+
   it.each([[''], ['a b'], ['cl\u00e9'], ['x'.repeat(65)], ['\uFF0Fx'], ['a\u200Bb']])('refuses the key syntax %j', (key) => {
     expect(refusal([{ key, type: 'string' }])).not.toBe('');
   });

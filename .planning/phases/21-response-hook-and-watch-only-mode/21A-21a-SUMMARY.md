@@ -34,7 +34,7 @@ Branch `plan/21a-21a-meta-classifier`, from `feat/21a-enforce-watch-meta` (`2b46
 - **Rule 11 skips, it doesn't stop:** a key that would pass 8 KiB is dropped and later keys that still fit are forwarded ("one that would pass it is dropped"). Rule 10 is judged again afterwards and does not refit.
 - **Rule 5:** a safe integer is relayable, negative included (draft 3.2 and 3.4: "a safe integer"; "0 stays 0"). The plan text says a negative integer is dropped; the draft wins. See items for the CTO.
 - **Rulebook startup:** an empty `chars` is refused (it could only match the empty value); `chars` follows "a-z" ranges, and a `-` first or last is itself. An empty `meta: []` normalises to no `meta`.
-- **Case:** rules 5 to 8 and the rulebook's refusal of `baggage` and the trace keys match the names exactly as written (the Trace Context names are lowercase). `Baggage` is an ordinary extension key.
+- **Case:** the classifier's rules 5 to 8 match names exactly as written; the rulebook's refusal folds case (CTO, 2026-12-16, item 3 below).
 - **Rule 2a** is decided by `canonicalise` itself (any throw, a stack overflow on a very deep in-process value included, means drop).
 
 ## 3. Tests
@@ -63,6 +63,10 @@ No flakes. Private-terms grep: 0 on every changed file.
 
 ## 6. For the CTO
 
-- Rule 5 negative integers: draft (a safe integer) against the plan text (negative dropped). I followed the draft; one line to change if you want negatives refused.
+- Rule 5 negative integers: draft (a safe integer) against the plan text (negative dropped). I followed the draft. CTO, 2026-12-16: draft over plan.
 - 21A-21b passes `progressSlot: false` for now; `received` and `wouldDrop` are uncapped here, so the evidence builder (23) caps at 16 and sets `truncated`.
-- A `Baggage` or `Traceparent` key in another case is an ordinary extension and can be listed in a rulebook. Say if you want those refused case-insensitively (a startup-check change only).
+- CTO, 2026-12-16: reserved names refused in any case (rulebook only). The startup check refuses a listed key whose lowercased form is `progresstoken`, `traceparent`, `tracestate` or `baggage`; the classifier is unchanged (an unlisted `Traceparent` is an ordinary dropped key). Commit: see log.
+
+## 7. After CTO review (2026-12-16)
+
+- The rulebook refuses reserved names in any case (item 3 above). The commit also fixes two things the first gate run missed on `fef8cfa`: `test/meta-classify.test.ts` held raw invisible characters (now `\u` escapes), and `src/meta/keys.ts` named `clientInfo` as a literal, which the IE-2 scan in `test/guards.test.ts` refuses (now joined at run time). Re-run gates: build, typecheck, typecheck:test, check:invisible (768 clean) pass; `test:coverage` 120 files, 5,493 tests, statements 99.44%.

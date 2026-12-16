@@ -116,14 +116,14 @@ describe('MT-1: rule 2, the key syntax, and the lookalikes it removes', () => {
 
   it.each([
     ['a Cyrillic letter in place of a Latin one', 'mсpack/x'],
-    ['a zero-width space', 'mcpack​/x'],
-    ['a zero-width joiner', 'mc‍pack/x'],
-    ['a full-width solidus', 'mcpack／x'],
-    ['full-width letters', 'ｍｃｐａｃｋ/x'],
-    ['a BiDi override', '‮mcpack/x'],
-    ['a soft hyphen', 'mcpack­/x'],
+    ['a zero-width space', 'mcpack\u200B/x'],
+    ['a zero-width joiner', 'mc\u200Dpack/x'],
+    ['a full-width solidus', 'mcpack\uFF0Fx'],
+    ['full-width letters', '\uFF4D\uFF43\uFF50\uFF41\uFF43\uFF4B/x'],
+    ['a BiDi override', '\u202Emcpack/x'],
+    ['a soft hyphen', 'mcpack\u00AD/x'],
     ['a dotless i in the MCP namespace', 'io.modelcontextprotocolı/x'],
-    ['a trace key with a zero-width space', 'trace​parent'],
+    ['a trace key with a zero-width space', 'trace\u200Bparent'],
   ])('drops %s, in both modes, and does not list it as received', (_name, key) => {
     const allow: MetaRuleView = { meta: [{ key: 'harmless', type: 'string' }] };
     for (const mode of ['enforce', 'watch'] as const) {
@@ -504,11 +504,11 @@ function strippedByRules1To4(name: string, index: number): boolean {
 describe('property: the forwarded part never contains a key rules 1 to 4 strip (10,000 cases, seed 21)', () => {
   const POOL = [
     'mcpack/idempotency-key', 'MCPack/x', 'io.mcpack/x', 'mcpack.dev/x', 'mcpack-x', 'mcpack', 'io.modelcontextprotocol/skills',
-    'mcp/x', 'MCP/x', 'api.mcp.example/y', 'mcp', 'modelcontextprotocol', 'a.mcp.b/c', 'mсpack/x', 'mcpack／x',
-    'mcpack​/x', 'café', 'a b', '', 'k'.repeat(65), 'traceparent', 'tracestate', 'baggage', 'progressToken',
+    'mcp/x', 'MCP/x', 'api.mcp.example/y', 'mcp', 'modelcontextprotocol', 'a.mcp.b/c', 'mсpack/x', 'mcpack\uFF0Fx',
+    'mcpack\u200B/x', 'café', 'a b', '', 'k'.repeat(65), 'traceparent', 'tracestate', 'baggage', 'progressToken',
     'x-region', 'retries', 'ok', 'a.b/c', 'Z-9', '__proto__', 'constructor', 'x/mcpack', 'mcpish/x', 'notmcp/y',
   ];
-  const ALPHABET = ['a', 'b', 'M', 'c', 'p', 'k', '.', '/', '-', '_', '0', 'm', 'C', 'P', 'A', 'с', ' ', '​'];
+  const ALPHABET = ['a', 'b', 'M', 'c', 'p', 'k', '.', '/', '-', '_', '0', 'm', 'C', 'P', 'A', 'с', ' ', '\u200B'];
   const VALUES: unknown[] = [TRACEPARENT, TRACESTATE, 'eu', 3, 0, true, null, 'x'.repeat(40), { a: 1 }, [1, 2], 1.5, 'bad'];
 
   it('holds, in both modes, with and without an allow-list, for a progress slot or none', () => {

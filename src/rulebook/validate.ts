@@ -462,7 +462,7 @@ const TOOL_KEYS = [
 export const MAX_META_RULES = 16;
 const META_TYPES = ['string', 'integer', 'number', 'boolean'] as const;
 /** Keys that have a rule of their own and never take an allow-list entry (draft §3.2 rules 5 to 8). */
-const META_OWN_KEYS = ['progressToken', 'traceparent', 'tracestate', 'baggage'];
+const META_OWN_KEYS = ['progresstoken', 'traceparent', 'tracestate', 'baggage'];
 
 /** The `meta` allow-list (draft §3.3): each rule checked at startup, naming the tool and the key. */
 function readMeta(raw: unknown, path: string): readonly MetaKeyRule[] | undefined {
@@ -480,8 +480,8 @@ function readMeta(raw: unknown, path: string): readonly MetaKeyRule[] | undefine
     if (isAlwaysStrippedMetaKey(name)) {
       fail(`${rpath}.key`, `is ${q(name)}, which MCPack always strips (the mcpack family and the MCP-reserved prefixes); it can't be allowed.`);
     }
-    if (META_OWN_KEYS.includes(name)) {
-      fail(`${rpath}.key`, `is ${q(name)}, which has a rule of its own and can't be listed; only an extension key can.`);
+    if (META_OWN_KEYS.includes(name.toLowerCase())) {
+      fail(`${rpath}.key`, `is ${q(name)}, which has a rule of its own (in any case) and can't be listed; only an extension key can.`);
     }
     if (seen.has(name)) fail(`${rpath}.key`, `repeats the key ${q(name)}; a tool lists each key once.`);
     seen.add(name);
