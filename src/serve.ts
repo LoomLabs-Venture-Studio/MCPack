@@ -73,7 +73,7 @@ import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { deadLetterRetentionMs } from './holds/hold-store.js';
 import { holdFitBytes } from './holds/admit.js';
 import type { LegacyReport } from './holds/legacy.js';
-import { currentEnvironment, journalApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
+import { APPROVER_SOCKET_UNDER_TMPDIR, currentEnvironment, journalApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
 import type { Duties, DutyHandle, DutyWork, HeartbeatIo } from './journal/duties.js';
@@ -1859,9 +1859,7 @@ export interface JournalSlot {
 /** Each assembled gate's journal slot. */
 const JOURNAL_SLOTS = new WeakMap<Gate, JournalSlot>();
 
-/** An enforce copy's refusal of the approver socket's temporary-directory fallback (draft §1.9, A-14, B-21A-16). */
-export const APPROVER_SOCKET_UNDER_TMPDIR =
-  'MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.';
+export { APPROVER_SOCKET_UNDER_TMPDIR };
 
 /** `socketPath` as the caller gave it to `createApproverListener`, when it is a string; any other shape is the listener's to refuse. */
 function givenSocketPath(opts: unknown): string | undefined {
@@ -3120,6 +3118,12 @@ export function servingSurface(assembled: Assembled): ServingSurface {
         : () => Promise.reject(new Error('MCPack: no approver token verifier.')),
       developer: developer === undefined ? undefined : { principal: developer.principal, tokenFile: developer.tokenFile },
       options: opts,
+      // CTO 2026-12-16: an enforce copy refuses a default socket under the temporary directory (the journal's own when it
+      // is over 103 bytes, or the one without a journal); the listener says so once the options are read.
+      refuseDefaultSocket:
+        mode === 'enforce' && (assembled.journal === undefined || journalSocketPath(assembled.journal.config.dir) === undefined)
+          ? APPROVER_SOCKET_UNDER_TMPDIR
+          : undefined,
     };
     // 20-11a (draft §5.1 step 1): a closing copy starts no listener; one that started meanwhile is closed.
     if (gate.isClosing()) throw new Error(LISTENER_AFTER_DESTROY);
@@ -3127,12 +3131,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     // 21A-12b (draft §1.9, A-14): an enforce copy listens only where `owner` and `mode` accept the socket's directory.
     if (mode === 'enforce') {
       const given = givenSocketPath(opts);
-      const refusal =
-        given !== undefined
-          ? judgeSocketDirectoryOf(gate, dirname(given))
-          : assembled.journal !== undefined && journalSocketPath(assembled.journal.config.dir) === undefined
-            ? APPROVER_SOCKET_UNDER_TMPDIR
-            : undefined;
+      const refusal = given === undefined ? undefined : judgeSocketDirectoryOf(gate, dirname(given));
       if (refusal !== undefined) throw new Error(refusal);
     }
     const listener =

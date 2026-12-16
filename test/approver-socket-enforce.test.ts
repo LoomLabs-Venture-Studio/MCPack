@@ -135,6 +135,31 @@ describe('21A-12b: the temporary-directory fallback (draft §1.9, A-14, B-21A-16
   });
 });
 
+describe('21A-12b (CTO 2026-12-16): the no-journal default is under the temporary directory too', () => {
+  async function noJournal(watch: boolean): Promise<Assembled> {
+    const config: MCPackConfig = { roles: { agent: { tools: '*' } }, identity: stdioWithApproverApi('agent') };
+    const input = { ...createBuildBackend(TOOLS), serverInfo: { name: 'socket-test', version: '1.0.0' } };
+    const assembled = watch ? assemble(config, { ...input, enforceIo: HEALTHY_IO }) : assembleEnforcing(config, input);
+    cleanups.push(() => assembled.handle.destroy({ timeoutMs: 0 }));
+    return startAssembled(assembled);
+  }
+
+  it('an enforce copy with no journal and no socketPath is refused with the text; a socketPath the walk accepts listens', async () => {
+    const surface = servingSurface(await noJournal(false));
+    await expect(surface.createApproverListener()).rejects.toThrow(new Error(APPROVER_SOCKET_UNDER_TMPDIR));
+    const listener = await surface.createApproverListener({ socketPath: join(root(), 'sock', 'a.sock') });
+    cleanups.push(() => listener.close());
+    expect('socketPath' in listener.address).toBe(true);
+  });
+
+  it('watch with no journal still listens at the default', async () => {
+    const surface = servingSurface(await noJournal(true));
+    const listener = await surface.createApproverListener();
+    cleanups.push(() => listener.close());
+    expect((listener.address as { socketPath: string }).socketPath).toBe(join(tmpdir(), `mcpack-${process.getuid!()}`, 'approver.sock'));
+  });
+});
+
 describe('21A-12b: a given socketPath\'s directory is held to the private set\'s rules (draft §1.9; plan check M7)', () => {
   it('refuses a directory with group or other access, another user\'s, or under a parent others can write, naming it, and listens nothing', async () => {
     const dir = root();

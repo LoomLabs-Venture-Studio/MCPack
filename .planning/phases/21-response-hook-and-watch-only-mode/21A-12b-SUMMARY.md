@@ -43,6 +43,10 @@ Branch `plan/21a-12b-own-reads`, from `0961ba1`. Not pushed. **The board checkpo
 3. **Existing sink directories** with group or other access now refuse startup. CHANGELOG says `chmod 600` and `chmod 700`.
 4. The helper opens the key file synchronously (`readFileSync` in an async `load`); once, at startup.
 
+## CTO follow-up
+
+An enforce copy now refuses any approver socket under the temporary directory, the no-journal default included, in the one place that decides the path (`createApproverListener`), with the fallback's text; watch and loopback TCP are unchanged. Concern 1 is closed.
+
 ## Gates (Node 22.23.3)
 
 | Gate | Result |
