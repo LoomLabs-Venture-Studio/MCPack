@@ -2585,6 +2585,30 @@ async function pingUntilItRuns(copy: Assembled, signal: AbortSignal): Promise<vo
   await vi.waitFor(async () => expect(textOf(await copy.gate.callTool(copy.stdioPrincipal, 'ping', {}, signal))).toBe('pong'), { timeout: 10_000, interval: 20 });
 }
 
+/** A copy's log lines, each with the time it was logged on the steady clock (the clock a duty's stop bounds its wait on). */
+interface TimedLog {
+  readonly lines: string[];
+  readonly log: (line: string) => void;
+  /** When the first line that passes `test` was logged; undefined when none was. */
+  at(test: (line: string) => boolean): number | undefined;
+}
+
+function timedLog(): TimedLog {
+  const lines: string[] = [];
+  const times: number[] = [];
+  return {
+    lines,
+    log: (line) => {
+      lines.push(line);
+      times.push(performance.now());
+    },
+    at: (test) => {
+      const index = lines.findIndex(test);
+      return index < 0 ? undefined : times[index];
+    },
+  };
+}
+
 /** Served build-mode copies on one journal, in process: one lock table; duties driven by the test (no timers). */
 async function servedCopies(
   options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink; readonly evidence?: Partial<EvidenceConfig>; readonly journal?: Partial<JournalConfig> } = {},
@@ -2940,9 +2964,9 @@ describe('served copies with duties', () => {
     };
     cleanups.push(() => hangs.forEach((release) => release()));
     const s = await servedCopies({ sink, evidence: { sinkTimeoutMs: 100 }, journal: { durableWaitTimeoutMs: 100 } });
-    const logs: string[] = [];
+    const logs = timedLog();
     const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
-    const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    const a = await s.start(1, quick, { log: logs.log, drainBackoffMs: { min: 5, max: 20 } });
     const b = await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } });
     const signal = new AbortController().signal;
     expect(a.handle.metrics().duties!.drain.held).toBe(true);
@@ -2958,14 +2982,16 @@ describe('served copies with duties', () => {
       },
       { timeout: 10_000, interval: 30 },
     );
-    // A learns it lost the duty; its stop waits for the write for the bound (sink timeout 100 ms + journal wait 100 ms), no longer.
-    const t0 = performance.now();
+    // A learns it lost the duty at this retry, or before it: its drain sends again once the hung write times out, and
+    // B's epoch refuses the position's commit (carry 27), which a slow runner can see before the test's tick. Its stop
+    // waits for the write for the bound (sink timeout 100 ms + journal wait 100 ms) from the loss, no longer.
     const lost = a.journal!.duties()!.tick();
     const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
     expect(outcome).toBe('released');
-    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
-    expect(logs.filter((line) => line.includes('lost the drain duty'))).toHaveLength(1);
-    expect(logs.filter((line) => line === "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
+    expect(logs.lines.filter((line) => line.includes('lost the drain duty'))).toHaveLength(1);
+    const unsettled = "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+    expect(logs.lines.filter((line) => line === unsettled)).toHaveLength(1);
+    expect(logs.at((line) => line === unsettled)! - logs.at((line) => line.includes('lost the drain duty'))!).toBeGreaterThanOrEqual(150);
     // B gives the duty up cleanly; A, whose slot is free, claims it again, with the write still hung.
     await b.journal!.duties()!.resign();
     await vi.waitFor(
@@ -3008,9 +3034,9 @@ describe('served copies with duties', () => {
     };
     cleanups.push(() => hangs.forEach((release) => release()));
     const s = await servedCopies({ sink, evidence: { sinkTimeoutMs: 100, checkpointIntervalMs: 600_000 }, journal: { durableWaitTimeoutMs: 100 } });
-    const logs: string[] = [];
+    const logs = timedLog();
     const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
-    const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    const a = await s.start(1, quick, { log: logs.log, drainBackoffMs: { min: 5, max: 20 } });
     const b = how === 'lost' ? await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } }) : a;
     const signal = new AbortController().signal;
     hangNext = true;
@@ -3026,12 +3052,18 @@ describe('served copies with duties', () => {
         { timeout: 10_000, interval: 30 },
       );
     }
+    // The bound runs from the resignation, or from the loss: A learns it at this retry, or before it, when its drain
+    // sends what came after the batch whose ack started the hung append and B's epoch refuses that position's commit
+    // (carry 27), which a slow runner can see before the test's tick.
     const t0 = performance.now();
     const lost = how === 'lost' ? a.journal!.duties()!.tick() : a.journal!.duties()!.resign();
     const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
     expect(outcome).toBe('released');
-    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
-    expect(logs.filter((line) => line === "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
+    const unsettled = "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+    expect(logs.lines.filter((line) => line === unsettled)).toHaveLength(1);
+    const from = how === 'lost' ? logs.at((line) => line.includes('lost the drain duty')) : t0;
+    expect(from).toBeDefined();
+    expect(logs.at((line) => line === unsettled)! - from!).toBeGreaterThanOrEqual(150);
     // Step 7 never closes the sink under the append that is still running; the bound cancels the close.
     await a.handle.destroy({ timeoutMs: 0 });
     expect(closed).toBe(0);
