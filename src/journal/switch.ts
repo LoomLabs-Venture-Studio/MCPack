@@ -71,11 +71,15 @@ export const SWITCH_RETRY_MS = 100;
  * @since v2.0 (Phase 19)
  */
 export async function readJournalSetting(journalPath: string, fileOps: FileOps): Promise<HashSetting | null> {
+  let report;
   try {
-    return (await inspectJournal(journalPath, fileOps)).setting;
+    report = await inspectJournal(journalPath, fileOps);
   } catch {
     return null;
   }
+  // A newer MCPack's journal is refused, never read as the setting of what came before (21A, §4).
+  if (report.damage?.kind === 'newer_format') throw new Error(report.message!);
+  return report.setting;
 }
 
 /** Options of {@link takePresenceForSwitch}. @since v2.0 (Phase 19) */
