@@ -18,7 +18,8 @@
  *
  * Needs the commit in the checkout (CI: `fetch-depth: 0`): missing locally the tests skip, under `CI` they fail. Runs
  * through `npm run test:multi`; its children run `dist/` (build first). Every wait is on an outcome; no test times an
- * interval with the wall clock.
+ * interval with the wall clock. The Phase 20 copy is paused only while a lock helper holds the journal's write lock
+ * (`stopOutsideWriteLock`, 21A-fix6), so it never keeps that lock while paused.
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,7 +28,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { decodeHeader, HEADER_BYTES } from '../../src/journal/format.js';
 import { inspectJournal } from '../../src/journal/recover.js';
-import { copyDeployment, journalVerify } from '../support/copy-runner.js';
+import { copyDeployment, journalVerify, stopOutsideWriteLock } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess, StartOptions } from '../support/copy-runner.js';
 import { priorBuildDist } from '../support/prior-build.js';
 
@@ -170,7 +171,7 @@ describe('21A-16b: holds and plans written by a Phase 20 copy, ended at the firs
     const d = copyDeployment(root(), { compactionTimers: false });
     const old = await start(d, { dist: prior });
     const legacy = await writeLegacy(old, false);
-    old.signal('SIGSTOP');
+    await stopOutsideWriteLock(old, d);
     const a = await start(d, { generation: 2 });
     expectEndedOnce(await a.request<Row[]>('journal'), legacy);
     for (const [, hold] of await a.request<Entry[]>('scan', { prefix: 'hold/' })) {

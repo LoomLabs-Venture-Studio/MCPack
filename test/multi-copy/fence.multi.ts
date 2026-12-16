@@ -9,14 +9,19 @@
  * sees none of the resumed copy's calls.
  *
  * Time is never read from the wall clock here: the copies are stopped and
- * resumed by signal, and the test waits on what they answer.
+ * resumed by signal, and the test waits on what they answer. The older copy
+ * is stopped only while a lock helper holds the journal's write lock
+ * (`stopOutsideWriteLock`, 21A-fix6): stopped inside a flush of its own (the
+ * call's `completed` record follows the answer by 20 ms), it would keep the
+ * lock, and the newer generation's start would wait out its 10 s startup lock
+ * wait.
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SUPERSEDED_EXIT_CODE } from '../../src/serve.js';
-import { copyDeployment } from '../support/copy-runner.js';
+import { copyDeployment, stopOutsideWriteLock } from '../support/copy-runner.js';
 import type { CallAnswer, CopyProcess } from '../support/copy-runner.js';
 
 const roots: string[] = [];
@@ -49,7 +54,7 @@ describe('the generation fence across copies', () => {
       expect((await old.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
       expect(d.effects('tip')).toHaveLength(1);
 
-      old.signal('SIGSTOP');
+      await stopOutsideWriteLock(old, d);
       const next = await d.start({ generation: 2 });
       procs.push(next);
       if (compact) expect(await next.request<{ done: boolean }>('compact')).toMatchObject({ done: true });
@@ -85,7 +90,7 @@ describe('the generation fence across copies', () => {
       expect((await old.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
       expect(d.effects('tip')).toHaveLength(1);
 
-      old.signal('SIGSTOP');
+      await stopOutsideWriteLock(old, d);
       const next = await d.start({ generation: 2 });
       procs.push(next);
       expect(await next.request<string>('mode')).toBe('enforce');
