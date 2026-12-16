@@ -103,6 +103,9 @@ export type {
   AdmissionLimits,
 } from './rulebook/types.js';
 
+/** @since v2.0 (Phase 21) */
+export type { MetaKeyRule } from './rulebook/types.js';
+
 // Phase 18 — the pluggable risk engine (18-06, ADR-004 decision 3)
 export type {
   RiskEngine,

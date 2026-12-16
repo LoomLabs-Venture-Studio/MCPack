@@ -17,6 +17,8 @@ import { PERSISTED_LIMITS, RESERVED_RULE_IDS } from '../contracts.js';
 import type { GateMode } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { isReservedRuleId } from '../engine/risk-engine.js';
+import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from '../meta/keys.js';
+import { compileMetaChars, META_MAX_BYTES_LIMIT } from '../meta/rule-format.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig, ToolDefinition } from '../types.js';
 import { compileRegex, groupCount, MAX_ROLLING_CAPS_PER_TOOL, orderSteps, pointerTokens, toPointer } from './target.js';
@@ -30,6 +32,7 @@ import type {
   NormalisedRulebook,
   NormalisedTarget,
   NormalisedToolRule,
+  MetaKeyRule,
   RollingCap,
 } from './types.js';
 
@@ -452,7 +455,62 @@ const TOOL_KEYS = [
   'sideEffects',
   'deadLetter',
   'handlerTimeoutMs',
+  'meta',
 ];
+
+/** Most `meta` rules on one tool (contracts draft §3.3). */
+export const MAX_META_RULES = 16;
+const META_TYPES = ['string', 'integer', 'number', 'boolean'] as const;
+/** Keys that have a rule of their own and never take an allow-list entry (draft §3.2 rules 5 to 8). */
+const META_OWN_KEYS = ['progresstoken', 'traceparent', 'tracestate', 'baggage'];
+
+/** The `meta` allow-list (draft §3.3): each rule checked at startup, naming the tool and the key. */
+function readMeta(raw: unknown, path: string): readonly MetaKeyRule[] | undefined {
+  const list = readList(raw, path);
+  if (list.length > MAX_META_RULES) fail(path, `has ${list.length} rules; at most ${MAX_META_RULES} are allowed.`);
+  const seen = new Set<string>();
+  const rules = list.map((item, i) => {
+    const rpath = `${path}[${i}]`;
+    const m = readObject(item, rpath, ['key', 'type', 'chars', 'maxBytes', 'minimum', 'maximum']);
+    const name = readString(m.key, `${rpath}.key`);
+    const at = `${rpath} (key ${q(name)})`;
+    if (!isValidMetaKeySyntax(name)) {
+      fail(`${rpath}.key`, `is ${q(name)}; a key is 1 to 64 bytes of ASCII letters, digits and . _ / -.`);
+    }
+    if (isAlwaysStrippedMetaKey(name)) {
+      fail(`${rpath}.key`, `is ${q(name)}, which MCPack always strips (the mcpack family and the MCP-reserved prefixes); it can't be allowed.`);
+    }
+    if (META_OWN_KEYS.includes(name.toLowerCase())) {
+      fail(`${rpath}.key`, `is ${q(name)}, which has a rule of its own (in any case) and can't be listed; only an extension key can.`);
+    }
+    if (seen.has(name)) fail(`${rpath}.key`, `repeats the key ${q(name)}; a tool lists each key once.`);
+    seen.add(name);
+    const type = readEnum(m.type, `${rpath}.type`, META_TYPES);
+    if (m.chars !== undefined) {
+      if (type !== 'string') fail(`${rpath}.chars`, `is only for type "string", but ${q(name)} is ${q(type)}.`);
+      if (typeof m.chars !== 'string') fail(`${rpath}.chars`, `must be a string, but it is ${describeValue(m.chars)}.`);
+      const compiled = compileMetaChars(m.chars);
+      if (typeof compiled === 'string') fail(`${rpath}.chars`, `(key ${q(name)}) ${compiled}`);
+    }
+    if (m.maxBytes !== undefined) {
+      if (type !== 'string') fail(`${rpath}.maxBytes`, `is only for type "string", but ${q(name)} is ${q(type)}.`);
+      readInt(m.maxBytes, `${rpath}.maxBytes`, 1, META_MAX_BYTES_LIMIT);
+    }
+    for (const bound of ['minimum', 'maximum'] as const) {
+      if (m[bound] === undefined) continue;
+      if (type !== 'integer' && type !== 'number') fail(`${rpath}.${bound}`, `is only for type "integer" or "number", but ${q(name)} is ${q(type)}.`);
+      if (typeof m[bound] !== 'number' || !Number.isFinite(m[bound])) {
+        fail(`${rpath}.${bound}`, `must be a finite number, but it is ${describeValue(m[bound])}.`);
+      }
+    }
+    if (m.minimum !== undefined && m.maximum !== undefined && (m.minimum as number) > (m.maximum as number)) {
+      fail(at, `has a minimum above its maximum (${m.minimum as number} > ${m.maximum as number}).`);
+    }
+    return rec<MetaKeyRule>({ key: name, type, chars: m.chars, maxBytes: m.maxBytes, minimum: m.minimum, maximum: m.maximum });
+  });
+  // An empty list is no list: the rule hashes as one without `meta`.
+  return rules.length === 0 ? undefined : Object.freeze(rules);
+}
 
 function readTarget(raw: unknown, path: string, def: ToolDefinition): NormalisedTarget {
   const t = readObject(raw, path, ['arg', 'each', 'canonicalise', 'capture', 'pattern', 'sensitive', 'onVariant']);
@@ -611,6 +669,8 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
       ? 30_000
       : readInt(r.handlerTimeoutMs, `${path}.handlerTimeoutMs`, 1, MAX_HANDLER_TIMEOUT_MS);
 
+  const meta = r.meta === undefined ? undefined : readMeta(r.meta, `${path}.meta`);
+
   return rec<NormalisedToolRule>({
     needsPlan,
     effect,
@@ -622,6 +682,7 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
     sideEffects,
     deadLetter,
     handlerTimeoutMs,
+    meta,
   });
 }
 
