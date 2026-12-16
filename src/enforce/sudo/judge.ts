@@ -11,7 +11,8 @@
  *   isn't root; a `doas` rule with no target; an `@include` of a missing file; a line it can't judge.
  * - `declared`: a run-as list `ALL` or root (or an administrator group), explicit or by default, or `doas` `as root`: an
  *   administrator's right, which only the declaration answers (FU-15). Never a pass.
- * - `unreadable`: a file that exists and can't be read, or a `sudoers:` source other than `files`.
+ * - `unreadable`: a file that exists and can't be read, a `sudoers:` source other than `files`, or a `/etc/sudo.conf` line
+ *   that names another policy plugin or moves `plugin_dir` (CTO 2026-12-16).
  *
  * **Order isn't modelled** (C21A-7): a later `!cmd`, exception or `doas` `deny` doesn't rescue a grant, so a superseded
  * grant still fails. The worst result across lines and files wins: `fail` over `unreadable` over `declared` over `pass`.
@@ -24,6 +25,7 @@ import type { EnforceListing, EnforceTextRead, EnforceUserRead } from '../io.js'
 import { paramEffect } from './defaults.js';
 import { parseDoas } from './doas.js';
 import { createAccounts, sudoersSources } from './nss.js';
+import { parseSudoConf } from './sudoconf.js';
 import type { Accounts, Who } from './nss.js';
 import { readSudoers } from './sudoers.js';
 import type { AliasType, CmndSpec, Command, Member, SudoersEntry } from './sudoers.js';
@@ -378,6 +380,16 @@ export function judgeSudo(reads: SudoReads, input: SudoJudgeInput): SudoJudgemen
     const sources = sudoersSources(nss.text);
     if (sources.kind === 'other') findings.push({ status: 'unreadable', detail: `/etc/nsswitch.conf:${sources.line} names a sudoers source other than files` });
     else if (sources.kind === 'unjudged') findings.push(unjudged('/etc/nsswitch.conf', sources.line));
+  }
+  const conf = reads.readTextFile(at('/etc/sudo.conf'));
+  if (conf === 'unreadable') findings.push(unreadable('/etc/sudo.conf'));
+  else if (conf === 'failed') findings.push(unjudged('/etc/sudo.conf', 0));
+  else if (conf !== 'missing') {
+    for (const item of parseSudoConf(conf.text)) {
+      if (item.kind === 'unjudged') findings.push(unjudged('/etc/sudo.conf', item.line));
+      else if (item.kind === 'developer-mode') findings.push({ status: 'fail', detail: `/etc/sudo.conf:${item.line} developer_mode lets sudo load plugins root doesn't own` });
+      else findings.push({ status: 'unreadable', detail: `/etc/sudo.conf:${item.line} names a sudo policy other than /etc/sudoers` });
+    }
   }
   let worst: Finding | undefined;
   for (const finding of findings) if (worst === undefined || RANK[finding.status] > RANK[worst.status]) worst = finding;

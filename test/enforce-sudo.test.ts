@@ -18,6 +18,7 @@ import type { EnforceIo, EnforceUserRead } from '../src/enforce/io.js';
 import { LAUNCH_SENSITIVE_NAMES, LAUNCH_SENSITIVE_PREFIXES, SUDOERS_OPTIONS, keepsLaunchSensitive, paramEffect } from '../src/enforce/sudo/defaults.js';
 import { parseDoas } from '../src/enforce/sudo/doas.js';
 import { ADMIN_GROUPS, parseIdOutput, sudoersSources } from '../src/enforce/sudo/nss.js';
+import { parseSudoConf } from '../src/enforce/sudo/sudoconf.js';
 import { MAX_INCLUDE_DEPTH, parseSudoers } from '../src/enforce/sudo/sudoers.js';
 import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -34,6 +35,7 @@ const SNAPSHOT = readEnforceConfig(ENFORCE)!;
 const SUDOERS = '/etc/sudoers';
 const DOAS = '/etc/doas.conf';
 const NSS = '/etc/nsswitch.conf';
+const SUDO_CONF = '/etc/sudo.conf';
 
 /** A file: its lines (placeholders filled, a newline after each), raw text, or why it can't be read. */
 type FileSpec = readonly string[] | { readonly text: string } | 'unreadable' | 'failed';
@@ -254,7 +256,7 @@ describe('EN-14d: absent, unreadable and failed files (G21A-R2-7)', () => {
   it('no policy file at all: pass, reading /etc/sudoers, /etc/doas.conf and /etc/nsswitch.conf in that order', () => {
     const io = seam({});
     expect(sudoOf(runEnforceCheck({ enforce: SNAPSHOT }, io))).toEqual(PASS);
-    expect(io.reads).toEqual([SUDOERS, DOAS, NSS]);
+    expect(io.reads).toEqual([SUDOERS, DOAS, NSS, SUDO_CONF]);
   });
 
   it('an @include or #include of a missing file fails, a relative one resolved against the including file', () => {
@@ -293,7 +295,7 @@ describe('EN-14d: absent, unreadable and failed files (G21A-R2-7)', () => {
   it('an @includedir reads its files in sorted order, skipping names that end in ~ or hold a dot', () => {
     const io = seam({ files: { [SUDOERS]: ['@includedir /etc/sudoers.d'] }, dirs: { '/etc/sudoers.d': ['b', 'a~', 'c.rpmsave', 'README', 'a'] } });
     runEnforceCheck({ enforce: SNAPSHOT }, io);
-    expect(io.reads).toEqual([SUDOERS, '/etc/sudoers.d/', '/etc/sudoers.d/README', '/etc/sudoers.d/a', '/etc/sudoers.d/b', DOAS, NSS]);
+    expect(io.reads).toEqual([SUDOERS, '/etc/sudoers.d/', '/etc/sudoers.d/README', '/etc/sudoers.d/a', '/etc/sudoers.d/b', DOAS, NSS, SUDO_CONF]);
   });
 
   it('a loop, nesting past 128 files, %h, quoted paths and text after the path', () => {
@@ -341,7 +343,7 @@ describe('EN-14d: absent, unreadable and failed files (G21A-R2-7)', () => {
     };
     const io = seam({ files, dirs: { [`${root}/etc/sudoers.d/more`]: [] } });
     expect(sudoOf(runEnforceCheck({ enforce: SNAPSHOT, policyRoot: root }, io))).toEqual(fail(LETS('/etc/sudoers.d/gate', 1)));
-    expect(io.reads).toEqual([`${root}/etc/sudoers`, `${root}/etc/sudoers.d/gate`, `${root}/etc/sudoers.d/more/`, `${root}/etc/doas.conf`, `${root}/etc/nsswitch.conf`]);
+    expect(io.reads).toEqual([`${root}/etc/sudoers`, `${root}/etc/sudoers.d/gate`, `${root}/etc/sudoers.d/more/`, `${root}/etc/doas.conf`, `${root}/etc/nsswitch.conf`, `${root}/etc/sudo.conf`]);
   });
 
   it('details escape what they show: a control character in a path is displayed escaped', () => {
@@ -1065,5 +1067,141 @@ describe('EN-14n: the system\'s reads (a temporary directory and the real `id`; 
       vi.doUnmock('node:os');
       vi.resetModules();
     }
+  });
+});
+
+describe('sudo.conf (CTO 2026-12-16)', () => {
+  const POLICY = [SECURE_PATH, GRANT];
+  const conf = (...lines: string[]): EnforceCheckResult => judge({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: lines } });
+  const OTHER = (line: number): EnforceCheckResult => ({ id: 'sudo', status: 'unreadable', detail: `${SUDO_CONF}:${line} names a sudo policy other than /etc/sudoers` });
+  const DEVELOPER = (line: number): EnforceCheckResult => ({ id: 'sudo', status: 'fail', detail: `${SUDO_CONF}:${line} developer_mode lets sudo load plugins root doesn't own` });
+
+  // Debian and Ubuntu's stock file: every line a comment.
+  const STOCK = [
+    '#',
+    '# Default /etc/sudo.conf file',
+    '#',
+    '# Format:',
+    '#   Plugin plugin_name plugin_path plugin_options ...',
+    '#   Path askpass /path/to/askpass',
+    '#   Path noexec /path/to/sudo_noexec.so',
+    '#   Debug sudo /var/log/sudo_debug all@warn',
+    '#   Set disable_coredump true',
+    '#',
+    '# Sudo plugins:',
+    '#',
+    '# Plugin sudoers_policy sudoers.so',
+    '# Plugin sudoers_audit sudoers.so',
+    '#',
+    '# Sudo askpass:',
+    '#',
+    '# Path askpass /usr/X11R6/bin/ssh-askpass',
+    '#',
+    '# Set disable_coredump false',
+    '',
+  ];
+
+  it('a missing file is no finding; the stock file (all comments) and an empty one pass', () => {
+    expect(judge({ files: { [SUDOERS]: POLICY } })).toEqual(PASS);
+    expect(conf(...STOCK)).toEqual(PASS);
+    expect(conf()).toEqual(PASS);
+    expect(conf('', '   ', '\t')).toEqual(PASS);
+  });
+
+  it('unreadable is unreadable; failed is unjudged (fail); both read the re-rooted path', () => {
+    expect(judge({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: 'unreadable' } })).toEqual({ id: 'sudo', status: 'unreadable', detail: "/etc/sudo.conf can't be read" });
+    expect(judge({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: 'failed' } })).toEqual(fail(UNJUDGED(SUDO_CONF, 0)));
+    const io = seam({ files: { [`/root/etc/sudoers`]: POLICY, '/root/etc/sudo.conf': ['Plugin foo foo.so'] } });
+    expect(sudoOf(runEnforceCheck({ enforce: SNAPSHOT, policyRoot: '/root' }, io))).toEqual(OTHER(1));
+    expect(io.reads).toContain('/root/etc/sudo.conf');
+  });
+
+  it('comments: at the start, indented with blanks or a tab, and after the words (as real sudo 1.9.15 reads them)', () => {
+    expect(conf('# Plugin foo foo.so', '   # Plugin foo foo.so', '\t#Plugin foo foo.so', 'Debug sudo /x all@warn # Plugin foo foo.so')).toEqual(PASS);
+    expect(conf('Plugin sudoers_policy sudoers.so # the default', 'Plugin sudoers_policy sudoers.so #sudoers_file=/x')).toEqual(PASS);
+    // A `#` inside a word isn't a comment: the extra word makes it another policy.
+    expect(conf('Plugin sudoers_policy sudoers.so sudoers_file=/x#y')).toEqual(OTHER(1));
+  });
+
+  it('the default policy: sudoers_policy with sudoers.so and nothing after, or a path ending /sudoers.so', () => {
+    expect(conf('Plugin sudoers_policy sudoers.so')).toEqual(PASS);
+    expect(conf('Plugin sudoers_policy /usr/libexec/sudo/sudoers.so')).toEqual(PASS);
+    expect(conf('  plugin   SUDOERS_POLICY\tsudoers.so  ')).toEqual(PASS);
+  });
+
+  it('sudoers_io and sudoers_audit with sudoers.so are not policy plugins', () => {
+    expect(conf('Plugin sudoers_io sudoers.so', 'Plugin sudoers_audit sudoers.so', 'Plugin sudoers_io /usr/libexec/sudo/sudoers.so sudoers_mode=0644')).toEqual(PASS);
+  });
+
+  it('any other Plugin line is unreadable: arguments, another path, another name, a third party', () => {
+    expect(conf('Plugin sudoers_policy sudoers.so sudoers_file=/tmp/alt')).toEqual(OTHER(1));
+    expect(conf('Plugin sudoers_policy sudoers.so ldap_conf=/x')).toEqual(OTHER(1));
+    expect(conf('Plugin sudoers_policy /tmp/evil.so')).toEqual(OTHER(1));
+    expect(conf('Plugin sudoers_policy sudoers.sox')).toEqual(OTHER(1));
+    expect(conf('Plugin sudoers_io /tmp/io.so')).toEqual(OTHER(1));
+    expect(conf('Plugin sudoers_audit audit.so')).toEqual(OTHER(1));
+    expect(conf('Plugin python_policy python_plugin.so ModulePath=/x')).toEqual(OTHER(1));
+    expect(conf('Plugin sssd_policy sssd.so')).toEqual(OTHER(1));
+    expect(conf('Plugin   x   y.so')).toEqual(OTHER(1));
+    expect(conf(STOCK[0] as string, 'Plugin sudoers_io sudoers.so', 'Plugin foo foo.so')).toEqual(OTHER(3));
+  });
+
+  it('a Plugin line with no path can\'t be judged: fail', () => {
+    expect(conf('Plugin')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+    expect(conf('Plugin sudoers_policy')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+  });
+
+  it('Path plugin_dir is unreadable; any other Path line is no finding', () => {
+    expect(conf('Path plugin_dir /opt/plugins')).toEqual(OTHER(1));
+    expect(conf('path PLUGIN_DIR /opt/plugins')).toEqual(OTHER(1));
+    expect(conf('Path plugin_dir')).toEqual(OTHER(1));
+    expect(conf('Path askpass /usr/bin/ssh-askpass', 'Path noexec /usr/libexec/sudo/sudo_noexec.so', 'Path sesh /usr/libexec/sudo/sesh', 'Path intercept /x')).toEqual(PASS);
+    expect(conf('Path')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+  });
+
+  it('Debug lines are no finding', () => {
+    expect(conf('Debug sudo /var/log/sudo_debug all@warn', 'Debug', 'debug sudoers_debug /x all@debug')).toEqual(PASS);
+  });
+
+  it('the four neutral Set names are no finding, with any value', () => {
+    expect(conf('Set disable_coredump false', 'Set group_source dynamic', 'Set max_groups 200', 'Set probe_interfaces off', 'Set disable_coredump', 'set GROUP_SOURCE static')).toEqual(PASS);
+  });
+
+  it('Set developer_mode true, on, yes or 1 (any case) fails; false, off, no and 0 are no finding', () => {
+    for (const value of ['true', 'on', 'yes', '1', 'TRUE', 'On', 'YES']) expect(conf(`Set developer_mode ${value}`), value).toEqual(DEVELOPER(1));
+    for (const value of ['false', 'off', 'no', '0', 'False']) expect(conf(`Set developer_mode ${value}`), value).toEqual(PASS);
+    expect(conf('Set developer_mode maybe')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+    expect(conf('Set developer_mode')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+  });
+
+  it('any other line is unjudged: fail', () => {
+    expect(conf('Set askpass_timeout 5')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+    expect(conf('Set')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+    expect(conf('Frobnicate yes')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+    expect(conf('Plugins sudoers_policy sudoers.so')).toEqual(fail(UNJUDGED(SUDO_CONF, 1)));
+  });
+
+  it('with an otherwise-passing policy, a non-default plugin turns pass into unreadable; it never rescues a fail', () => {
+    expect(judge({ files: { [SUDOERS]: POLICY } })).toEqual(PASS);
+    expect(conf('Plugin sudoers_policy sudoers.so sudoers_file=/tmp/alt')).toEqual(OTHER(1));
+    expect(judge({ files: { [SUDOERS]: [GRANT], [SUDO_CONF]: ['Plugin foo foo.so'] } })).toEqual(fail(LETS(SUDOERS, 1)));
+    expect(judge({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Plugin foo foo.so', 'Set developer_mode on'] } })).toEqual(DEVELOPER(2));
+    expect(judge({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Plugin foo foo.so'], [NSS]: ['sudoers: files sss'] } }).status).toBe('unreadable');
+  });
+
+  it('startup: an unreadable sudo.conf starts (the declaration covers it) and prints the unreadable wording; developer_mode refuses', () => {
+    const results = runEnforceCheck({ enforce: SNAPSHOT }, seam({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Plugin foo foo.so'] } }));
+    expect(enforcePassLine(results.filter((r) => r.id === 'sudo'), 'none')).toContain(`sudo ${UNREADABLE_WORDING}`);
+    expect(enforceFailText(results.filter((r) => r.id === 'sudo'))).toBeUndefined();
+    const refused = runEnforceCheck({ enforce: SNAPSHOT }, seam({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Set developer_mode true'] } }));
+    expect(enforceFailText(refused)).toContain("sudo (/etc/sudo.conf:1 developer_mode lets sudo load plugins root doesn't own)");
+  });
+
+  it('parseSudoConf reports each finding with its line number, in reading order', () => {
+    expect(parseSudoConf('Plugin a a.so\n# c\nSet developer_mode on\nbogus\n')).toEqual([
+      { kind: 'other-policy', line: 1 },
+      { kind: 'developer-mode', line: 3 },
+      { kind: 'unjudged', line: 4 },
+    ]);
   });
 });
