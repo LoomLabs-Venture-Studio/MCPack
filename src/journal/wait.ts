@@ -9,7 +9,10 @@
  * (1); `19-TM9-lock-handoff.md` §3), exactly as 19-01's harness built it.
  * - A worker thread owns the copy's one connection to the write lock file
  *   (red team RT-17 rule 1: the lock module hands the file over,
- *   {@link JournalLocks.handOver}, and never opens it again). It tries
+ *   {@link JournalLocks.handOver}, and doesn't open it while the worker
+ *   lives; the worker's exit hands it back, {@link JournalLocks.handBack},
+ *   so a store opened again after a refused open starts its own worker,
+ *   never two at once; 21A-fix1). It tries
  *   `BEGIN EXCLUSIVE`; on `SQLITE_BUSY` it sleeps 50–100 µs with
  *   `Atomics.wait` and tries again, so a waiting copy notices a release
  *   within about 100 µs, below Node's 1 ms timer floor.
@@ -226,7 +229,8 @@ class WorkerWriteLock implements WriteLock {
   /** Acquisitions waiting: while any does, the worker keeps the event loop alive (Atomics.waitAsync doesn't). */
   #waiting = 0;
 
-  constructor(file: string, timer: () => number, withholdErrors: boolean) {
+  /** `handBack` runs once the worker's thread has exited (its connection closed with it), before `close()` resolves. */
+  constructor(file: string, timer: () => number, withholdErrors: boolean, handBack: () => void) {
     const sab = new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT);
     this.#ctrl = new Int32Array(sab);
     const reason = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT + REASON_BYTES);
@@ -251,6 +255,9 @@ class WorkerWriteLock implements WriteLock {
     this.#exited = new Promise<void>((resolve) => {
       this.#worker.once('exit', () => {
         this.#error ??= 'its worker thread exited';
+        // The thread is gone and its connection with it (any exit: close, a failure): the file has no opener in this
+        // process, so a later worker may take it (21A-fix1).
+        handBack();
         resolve();
       });
     });
@@ -394,16 +401,16 @@ export function inProcessWriteLock(locks: LockProvider, timer: () => number = ()
 
 /**
  * The copy's write lock (module comment): I-worker over the real lock files,
- * which hand the write lock file to the worker; the in-process strategy over
- * an injected provider.
+ * which hand the write lock file to the worker until its thread exits; the
+ * in-process strategy over an injected provider.
  *
  * @since v2.0 (Phase 19)
  */
 export function createWriteLock(options: WriteLockOptions): WriteLock {
   const timer = options.timer ?? (() => performance.now());
-  const handOver = (options.locks as Partial<JournalLocks>).handOver;
-  if (typeof handOver !== 'function') return inProcessWriteLock(options.locks, timer);
-  return new WorkerWriteLock(handOver.call(options.locks, 'write'), timer, options.withholdErrorMessagesForTests === true);
+  if (typeof (options.locks as Partial<JournalLocks>).handOver !== 'function') return inProcessWriteLock(options.locks, timer);
+  const locks = options.locks as JournalLocks;
+  return new WorkerWriteLock(locks.handOver('write'), timer, options.withholdErrorMessagesForTests === true, () => locks.handBack('write'));
 }
 
 /**

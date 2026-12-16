@@ -997,6 +997,66 @@ describe('waiting for locks', () => {
     expect(await lock.acquire()).toBe(false);
   });
 
+  it("I-worker (21A-fix1): the hand-over lasts until the worker's thread exits: a second worker is refused while one lives, held or not; after its exit (a close or a failure) the next worker takes the file, one descriptor at a time", async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const file = join(locks.dir, 'write.lock');
+    /** This process's descriptors of the write lock file (Linux: /proc/self/fd); elsewhere nothing is checked. */
+    const expectDescriptors = (n: number): void => {
+      if (process.platform !== 'linux') return;
+      const target = realpathSync(file);
+      const fds = readdirSync('/proc/self/fd').filter((fd) => {
+        try {
+          return realpathSync(join('/proc/self/fd', fd)) === target;
+        } catch {
+          return false;
+        }
+      });
+      expect(fds).toHaveLength(n);
+    };
+    // Nothing handed over: nothing to hand back.
+    expect(() => locks.handBack('write')).toThrow(/isn't handed over/);
+    const first = createWriteLock({ locks, dir });
+    cleanups.push(() => first.close());
+    expect(await first.acquire()).toBe(true);
+    // While its worker lives the guard holds, whether the worker holds the lock or not.
+    expect(() => createWriteLock({ locks, dir })).toThrow(/already handed over/);
+    first.release();
+    expect(() => locks.handOver('write')).toThrow(/already handed over/);
+    expectDescriptors(1);
+    await first.close();
+    // Its thread exited, its connection with it: nothing in this process has the file open, and the lock is free.
+    expectDescriptors(0);
+    expect(await probeExclusiveInChild(file)).toBe('acquired');
+    const second = createWriteLock({ locks, dir });
+    cleanups.push(() => second.close());
+    expect(await second.acquire()).toBe(true);
+    expect(await probeExclusiveInChild(file)).toBe('blocked');
+    expectDescriptors(1);
+    expect(() => createWriteLock({ locks, dir })).toThrow(/already handed over/);
+    second.release();
+    await second.close();
+    expectDescriptors(0);
+    // A worker that fails (a lock file in WAL mode) exits, and hands the file back as it does.
+    const { DatabaseSync } = await import('node:sqlite');
+    const wal = new DatabaseSync(file);
+    wal.exec('PRAGMA journal_mode = WAL');
+    wal.close();
+    const failing = createWriteLock({ locks, dir });
+    cleanups.push(() => failing.close());
+    await expect(failing.acquire()).rejects.toThrow(/WAL mode/);
+    await failing.close();
+    expectDescriptors(0);
+    const after = createWriteLock({ locks, dir });
+    cleanups.push(() => after.close());
+    await expect(after.acquire()).rejects.toThrow(/WAL mode/);
+    await after.close();
+    // After close the lock files hand nothing back.
+    locks.close();
+    expect(() => locks.handBack('write')).not.toThrow();
+  });
+
   it('I-worker: a busy lock waits, times out, aborts and gives back a lock taken after the abort; a contended acquisition says so; close mid-wait', async () => {
     const dir = await journalDir();
     const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
