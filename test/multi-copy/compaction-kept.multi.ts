@@ -31,6 +31,7 @@ import { verifyEvidenceChain } from '../../src/evidence/verify.js';
 import { KEPT_FILE } from '../../src/journal/compaction.js';
 import { prepareJournalDir } from '../../src/journal/dir.js';
 import { createFileOps } from '../../src/journal/fileops.js';
+import { completeLines } from '../support/complete-lines.js';
 
 /** The repository's built package. */
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -275,9 +276,7 @@ function sinkRecords(dir: string): Record<string, unknown>[] {
     .filter((name) => name.startsWith('evidence-') && name.endsWith('.jsonl'))
     .sort()
     .flatMap((name) =>
-      readFileSync(join(dir, name), 'utf8')
-        .split('\n')
-        .filter((line) => line.length > 0)
+      completeLines(readFileSync(join(dir, name), 'utf8'))
         .map((line) => JSON.parse(line) as Record<string, unknown>),
     );
 }

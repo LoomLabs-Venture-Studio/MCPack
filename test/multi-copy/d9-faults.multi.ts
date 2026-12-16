@@ -25,6 +25,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { JournalProcess } from '../support/journal-process.js';
 import { HEALTHY_IO_SOURCE } from '../support/enforce.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
 
@@ -172,7 +173,7 @@ async function faultDeployment(journalDir?: string) {
   return {
     journalDir: dir,
     effects(): number {
-      return existsSync(effectsFile) ? readFileSync(effectsFile, 'utf8').split('\n').filter((l) => l !== '').length : 0;
+      return existsSync(effectsFile) ? completeLines(readFileSync(effectsFile, 'utf8')).length : 0;
     },
     // `generation`: copies whose configuration differs (fingerprint 2 covers the effective D9 limits, the free-space
     // reserve among them) can't share a generation, so a start with another reserve names a higher one.

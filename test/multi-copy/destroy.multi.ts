@@ -33,6 +33,7 @@ import { inspectJournal } from '../../src/journal/recover.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
 import { CopyProcess, DIST } from '../support/copy-runner.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
@@ -215,15 +216,13 @@ function sinkRecords(dir: string): EvidenceRecord[] {
   return readdirSync(dir)
     .filter((name) => name.startsWith('evidence-'))
     .sort()
-    .flatMap((name) => readFileSync(join(dir, name), 'utf8').split('\n').filter((line) => line !== ''))
+    .flatMap((name) => completeLines(readFileSync(join(dir, name), 'utf8')))
     .map((line) => JSON.parse(line) as EvidenceRecord);
 }
 
 /** The sink writes both copies logged, in the order they were acknowledged. */
 function writes(root: string): { readonly pid: number; readonly first: number; readonly last: number }[] {
-  return readFileSync(join(root, 'writes.jsonl'), 'utf8')
-    .split('\n')
-    .filter((line) => line !== '')
+  return completeLines(readFileSync(join(root, 'writes.jsonl'), 'utf8'))
     .map((line) => JSON.parse(line) as { pid: number; first: number; last: number });
 }
 

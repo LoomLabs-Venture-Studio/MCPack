@@ -57,6 +57,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { HEALTHY_IO_SOURCE } from './enforce.js';
+import { completeLines } from './complete-lines.js';
 
 /** The repository's built package. */
 export const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -779,9 +780,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
     tokenFile,
     upstream() {
       if (!existsSync(deployment.effectsFile)) return [];
-      return readFileSync(deployment.effectsFile, 'utf8')
-        .split('\n')
-        .filter((line) => line !== '')
+      return completeLines(readFileSync(deployment.effectsFile, 'utf8'))
         .map((line) => JSON.parse(line) as UpstreamLine);
     },
     effects: (tool) => deployment.upstream().filter((line) => line.kind === 'effect' && line.tool === tool),
