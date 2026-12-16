@@ -39,7 +39,8 @@
  * points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
  * once `release` is sent). {@link CopyProcess.signal} sends `SIGKILL`,
- * `SIGSTOP` or `SIGCONT` from outside.
+ * `SIGSTOP` or `SIGCONT` from outside; {@link stopOutsideWriteLock} stops a
+ * copy at a moment it can't hold the journal's write lock (21A-fix6).
  *
  * **Lock helpers** ({@link startLockHelper}) are bare processes for the lock
  * tests: they take and hold journal locks, run T-L1's write trials through
@@ -49,10 +50,10 @@
  * Test-only; never imported from `src/`.
  * @since v2.0 (Phase 19)
  */
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -823,6 +824,49 @@ export async function startLockHelper(root: string, launch?: (script: string, di
   const child =
     launch?.(helper, dist) ?? spawn(process.execPath, ['--disable-warning=ExperimentalWarning', helper, dist], { stdio: ['pipe', 'pipe', 'pipe'] });
   return CopyProcess.attach(child);
+}
+
+/**
+ * Stops `proc` with `SIGSTOP` at a moment it can't hold the journal's write lock (21A-fix6). A copy writes on its own
+ * after a call's answer (the call's `completed` record 20 ms later, the drain's position about a second later), and a
+ * process stopped inside one of those flushes keeps the lock: a copy started next waits out its 10 s startup lock wait,
+ * and every other copy's batch waits until the stopped one resumes. So a lock helper takes the write lock first, which
+ * it gets only between the copy's flushes; the copy is stopped while the helper holds it, and the helper exits (its
+ * lock freed with it) once every thread of the copy has stopped. The copy may be stopped waiting for the lock: its
+ * tries leave no lock behind (`src/journal/locks.ts`), and it takes the lock once resumed.
+ *
+ * `at` is the deployment's root (where the helper's script goes) and journal directory.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export async function stopOutsideWriteLock(proc: CopyProcess, at: { readonly root: string; readonly journalDir: string }): Promise<void> {
+  const lock = await startLockHelper(at.root);
+  try {
+    await lock.request('open', { dir: at.journalDir });
+    await lock.request('hold', { dir: at.journalDir, name: 'write', mode: 'exclusive' });
+    proc.signal('SIGSTOP');
+    // kill(2) returns before every thread has stopped: the lock is let go only once they have.
+    while (!stopped(proc.pid)) await new Promise((resolve) => setTimeout(resolve, 1));
+  } finally {
+    await lock.kill();
+  }
+}
+
+/** Whether every thread of process `pid` is stopped: `/proc/<pid>/task/<tid>/stat` on Linux, `ps`'s state elsewhere. */
+function stopped(pid: number): boolean {
+  if (process.platform !== 'linux') return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim().startsWith('T');
+  return readdirSync(`/proc/${pid}/task`).every((tid) => {
+    let stat: string;
+    try {
+      stat = readFileSync(`/proc/${pid}/task/${tid}/stat`, 'utf8');
+    } catch {
+      // The thread exited since the directory was read: it holds nothing.
+      return true;
+    }
+    // The state follows the command name, which is in parentheses and may contain any character.
+    const state = stat.charAt(stat.lastIndexOf(')') + 2);
+    return state === 'T' || state === 't';
+  });
 }
 
 /**

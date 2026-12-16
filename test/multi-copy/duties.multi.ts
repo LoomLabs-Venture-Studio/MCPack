@@ -12,7 +12,11 @@
  *   hold events stay deduplicated by `eventId`.
  *
  * Real processes (`dist/`), real duty timings (1 s heartbeat, 15 s liveness,
- * 5 s retry): the SIGSTOP test gets 120 s.
+ * 5 s retry): the SIGSTOP test gets 120 s. The copy is stopped only while a
+ * lock helper holds the journal's write lock (`stopOutsideWriteLock`,
+ * 21A-fix6): the duties' holder writes on its own (a checkpoint's anchor up
+ * to 5 s after an acknowledgement), and stopped inside one of those flushes
+ * it would keep the lock, so no other copy could take a duty over.
  */
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,7 +28,7 @@ import { CheckpointsFileReader } from '../../src/evidence/checkpoint.js';
 import { DUTY_LIVENESS_MS, DUTY_NAMES, DUTY_RETRY_MS } from '../../src/journal/duties.js';
 import type { DutyName } from '../../src/journal/duties.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
-import { copyDeployment } from '../support/copy-runner.js';
+import { copyDeployment, stopOutsideWriteLock } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess } from '../support/copy-runner.js';
 import { completeLines } from '../support/complete-lines.js';
 
@@ -137,8 +141,8 @@ describe('single duties across copies', () => {
       await b.request('runsIdle');
       await new Promise((resolve) => setTimeout(resolve, 2_000));
 
-      // 2. SIGSTOP: B keeps its locks; C takes every duty over once B's heartbeat is older than the liveness timeout.
-      b.signal('SIGSTOP');
+      // 2. SIGSTOP: B keeps its duty locks; C takes every duty over once B's heartbeat is older than the liveness timeout.
+      await stopOutsideWriteLock(b, d);
       const afterStop = await until(c, heldAll, DUTY_LIVENESS_MS + DUTY_RETRY_MS + 10_000);
       expect(afterStop).toBeLessThan(DUTY_LIVENESS_MS + DUTY_RETRY_MS + 3_000);
       const epochsC = await duties(c);

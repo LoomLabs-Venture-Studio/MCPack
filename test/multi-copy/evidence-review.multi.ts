@@ -17,7 +17,9 @@
  *
  * The copies run shortened duty timings (heartbeat 100 ms, liveness 1.5 s,
  * retry 500 ms unless a test says otherwise). Children run the built package
- * (`dist/`): `npm run build` first.
+ * (`dist/`): `npm run build` first. A copy is paused only while a lock helper
+ * holds the journal's write lock (`stopOutsideWriteLock`, 21A-fix6), so it
+ * never keeps that lock while paused.
  */
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -34,7 +36,7 @@ import { createFileOps } from '../../src/journal/fileops.js';
 import { inspectJournal } from '../../src/journal/recover.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
-import { CopyProcess, DIST } from '../support/copy-runner.js';
+import { CopyProcess, DIST, stopOutsideWriteLock } from '../support/copy-runner.js';
 import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
@@ -242,7 +244,7 @@ describe('the review findings across real copies: evidence, checkpoints, the app
     const before = await drained(a);
     await a.request('ping');
     await sleep(200);
-    a.signal('SIGSTOP');
+    await stopOutsideWriteLock(a, d);
     // B takes the drain duty over (A's heartbeat is still); A keeps its lock. Without the fix B sends at once.
     await vi.waitFor(async () => expect((await metrics(b)).duties.drain.held).toBe(true), { timeout: 20_000, interval: 50 });
     await sleep(1_000);
