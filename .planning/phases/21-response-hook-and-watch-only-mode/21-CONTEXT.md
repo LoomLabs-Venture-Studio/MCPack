@@ -332,3 +332,7 @@ After the fourth review round of `21A-CONTRACTS-DRAFT.md` (757571d), the second 
 ### Round 5 (2026-12-16)
 
 The fifth and last outside round (`4490c80`, diff only) found no blocker: the first review closed its round-4 findings and signed every section; the second made two majors and six suggested limits. The board approved the fixes (`21A-CONTRACTS-DRAFT.md` §16): the token-taking plan refusal is fenced under one added case in `isFencedBatch` (the only exception to round 4's subtraction rule, replacing the Phase 22 deferral); the "try again" advice is dropped from `UNAVAILABLE`, which changes item 2's wording above (a late hold can be approved and run before a retry, so the text now says the call may still be held and run); `sudo` vector 3 and the `doas` vectors 16 and 29 are corrected; and the carried-list frame counts, the switch refusal's advice and wording, and the newer-format refusal in `journal verify` and `accept-truncation` are stated as the review found them. No sixth round: the draft goes to the board to sign.
+
+## Board decision: 21A contracts signed (2026-12-16)
+
+The board signed `21A-CONTRACTS-DRAFT.md` as written at `18386fa`, with no changes ("signed go"). N11 takes option (a): a deployment without a rulebook or risk engine follows the same rule as every deployment, watch unless it gives `config.enforce`. Every other open item in §8 takes its recommendation, and the changes noted for the board's attention are accepted. Plans 21A-02 onward build from that text.
