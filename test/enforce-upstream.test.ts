@@ -1,0 +1,833 @@
+/**
+ * The `upstream` check (21A-13b; contracts draft §1.3 "A proxy upstream's launch chain", §1.4 row `upstream` and "The
+ * trusted set", §1.6's details, §1.11's EN list for the check). Every read goes through the seam (§1.10): a fixture
+ * tree of fake `lstat` results and command headers built here at run time, never a real system binary's contents or
+ * this machine's ownership. The real header read is covered at the end on a temporary directory.
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, posix } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, describe, expect, it } from 'vitest';
+import { HEADER_BYTES, nativeHeader, systemCommandHeader } from '../src/enforce/binary.js';
+import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
+import type { EnforceCheckInput } from '../src/enforce/check.js';
+import { NO_ENTRY_POINT, UPSTREAM_DETAIL, judgeUpstreams, upstreamResult } from '../src/enforce/checks/upstream.js';
+import { readEnforceConfig } from '../src/enforce/config.js';
+import type { EnforceIo } from '../src/enforce/io.js';
+import { gatePathSets, PATH_CONTRIBUTORS, upstreamLaunch } from '../src/enforce/paths.js';
+import type { PathFacts } from '../src/enforce/paths.js';
+import { REFUSED_PROGRAMS, refusedProgram } from '../src/enforce/refused-names.js';
+import { watchLine } from '../src/enforce/report.js';
+import type { PathError, PathType } from '../src/enforce/walk.js';
+import { startProxy } from '../src/proxy.js';
+import type { EnforceConfig, MCPackProxyConfig } from '../src/types.js';
+import { ENFORCE_IO, HEALTHY_IO, PROXY_FIXTURES, enforceFixture } from './support/enforce.js';
+
+/** At least 30 s for a test that starts a process (project rule). */
+const SPAWN_TIMEOUT = 30_000;
+
+const dirs: string[] = [];
+afterAll(() => {
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+// ─── Headers, built at run time ────────────────────────────────────────────────
+
+/** An ELF header's first bytes: the magic, 64-bit, little-endian, version 1. */
+function elf(): Uint8Array {
+  return Uint8Array.from([0x7f, ...Buffer.from('ELF', 'latin1'), 2, 1, 1, 0, ...new Array<number>(56).fill(0)]);
+}
+
+/** A Mach-O header with this magic number, written in this byte order. */
+function machO(magic: number, littleEndian: boolean): Uint8Array {
+  const bytes = new Uint8Array(32);
+  new DataView(bytes.buffer).setUint32(0, magic, littleEndian);
+  return bytes;
+}
+
+/** A script: `#!` and a line. */
+function script(): Uint8Array {
+  return new TextEncoder().encode('#!/bin/sh\nexec "$@"\n');
+}
+
+// ─── A fixture file system ─────────────────────────────────────────────────────
+
+const TYPE_BITS: Readonly<Record<PathType, number>> = {
+  file: 0o100000,
+  directory: 0o040000,
+  symlink: 0o120000,
+  socket: 0o140000,
+  fifo: 0o010000,
+  block: 0o060000,
+  character: 0o020000,
+  unknown: 0,
+};
+
+interface FakeNode {
+  readonly type: PathType;
+  readonly uid: number;
+  readonly mode: number;
+  readonly target?: string;
+}
+
+/** Paths to fake `lstat` results, links to their targets, files to their first bytes; anything missing is `ENOENT`. */
+class FakeFs {
+  readonly nodes = new Map<string, FakeNode>();
+  readonly lstatErrors = new Map<string, string>();
+  readonly readlinkErrors = new Map<string, string>();
+  readonly headers = new Map<string, Uint8Array | PathError>();
+  readonly lstats: string[] = [];
+  readonly headerReads: string[] = [];
+
+  constructor() {
+    this.nodes.set('/', { type: 'directory', uid: 0, mode: TYPE_BITS.directory | 0o755 });
+  }
+
+  private put(path: string, type: PathType, uid: number, perm: number, target?: string): this {
+    for (let at = posix.dirname(path); !this.nodes.has(at); at = posix.dirname(at)) this.put(at, 'directory', 0, 0o755);
+    this.nodes.set(path, { type, uid, mode: TYPE_BITS[type] | perm, ...(target === undefined ? {} : { target }) });
+    return this;
+  }
+
+  dir(path: string, uid = 0, perm = 0o755): this {
+    return this.put(path, 'directory', uid, perm);
+  }
+
+  file(path: string, uid = 0, perm = 0o644): this {
+    return this.put(path, 'file', uid, perm);
+  }
+
+  /** A root-owned executable starting with `bytes` (an ELF header by default). */
+  program(path: string, bytes: Uint8Array = elf(), uid = 0): this {
+    this.headers.set(path, bytes);
+    return this.put(path, 'file', uid, 0o755);
+  }
+
+  link(path: string, target: string, uid = 0): this {
+    return this.put(path, 'symlink', uid, 0o777, target);
+  }
+
+  other(path: string, type: PathType, uid = 0): this {
+    return this.put(path, type, uid, 0o600);
+  }
+
+  io(facts: Partial<PathFacts> = {}): EnforceIo {
+    return {
+      // The account, sudo and launcher reads' healthy answers: this file judges the paths and the upstream alone.
+      ...HEALTHY_IO,
+      pathFacts: { ...FACTS, ...facts },
+      lstat: (path) => {
+        this.lstats.push(path);
+        const error = this.lstatErrors.get(path);
+        if (error !== undefined) return { error };
+        const node = this.nodes.get(path);
+        return node === undefined ? { error: 'ENOENT' } : { type: node.type, uid: node.uid, mode: node.mode };
+      },
+      readlink: (path) => {
+        const error = this.readlinkErrors.get(path);
+        if (error !== undefined) return { error };
+        return this.nodes.get(path)?.target ?? { error: 'EINVAL' };
+      },
+      readdir: (path) => {
+        if (!this.nodes.has(path)) return { error: 'ENOENT' };
+        return [...this.nodes.keys()].filter((key) => key !== '/' && posix.dirname(key) === path).map((key) => posix.basename(key));
+      },
+      commandHeader: (path) => {
+        this.headerReads.push(path);
+        return this.headers.get(path) ?? script();
+      },
+    };
+  }
+}
+
+// ─── §1.3's matching configuration ─────────────────────────────────────────────
+
+const GATE = 1001;
+const AGENT = 1991;
+const PACKAGE = '/opt/mcpack-gate/node_modules/@llvs/mcpack';
+
+const FACTS: PathFacts = Object.freeze({
+  platform: 'linux',
+  wsl: false,
+  uid: GATE,
+  execPath: '/usr/bin/node',
+  cwd: '/srv/mcpack-gate',
+  packageDir: PACKAGE,
+});
+
+/** The draft's `config.enforce` for a proxy gate (§1.3, "The matching configuration"), as printed. */
+const REFERENCE: EnforceConfig = {
+  launcher: {
+    wrapper: '/usr/local/sbin/mcpack-gate-launcher',
+    cwd: '/srv/mcpack-gate',
+    command: ['/usr/bin/node', '/opt/mcpack-gate/gate.mjs'],
+    env: { PATH: '/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
+  },
+  paths: ['/srv/mcpack-gate/gate.config.json'],
+  upstreamCode: ['/opt/mcpack-upstream'],
+  declaration: {
+    noAgentRunsAsGateUser: true,
+    agentCannotBecomeGateUser: true,
+    startedOnlyThroughLauncher: true,
+    toolsCannotActAsGateUser: true,
+    approvalsFromElsewhere: true,
+  },
+};
+
+/** The draft's upstream entry (its `secretFiles` are 21A-13a's, judged elsewhere). */
+const UPSTREAM = Object.freeze({ id: 'files', transport: 'stdio', command: '/usr/bin/node', args: ['/opt/mcpack-upstream/server.js'] });
+
+/** A machine where §1.3's configuration passes every path check: Node, the launcher, the gate's code, the upstream's code. */
+function healthy(): FakeFs {
+  const fs = new FakeFs();
+  fs.program('/usr/bin/node').link('/bin', 'usr/bin');
+  fs.program('/usr/local/sbin/mcpack-gate-launcher', script());
+  fs.file('/opt/mcpack-gate/gate.mjs').file(`${PACKAGE}/package.json`).file(`${PACKAGE}/dist/index.js`);
+  // The gate's working directory and HOME are root's (HOME's CommonJS folders are trusted paths, 21A-12a); its own files
+  // there, and a private directory, are the gate user's.
+  fs.dir('/srv/mcpack-gate').file('/srv/mcpack-gate/gate.config.json', GATE, 0o600).dir('/srv/mcpack-gate/private', GATE, 0o700);
+  fs.file('/opt/mcpack-upstream/server.js').file('/opt/mcpack-upstream/package.json').file('/opt/mcpack-upstream/lib/tools.mjs');
+  for (const name of ['timeout', 'nice', 'env', 'python3.12']) fs.program(`/usr/bin/${name}`);
+  fs.link('/usr/bin/python3', 'python3.12');
+  fs.program('/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2');
+  fs.dir('/home/agent', AGENT, 0o755).file('/home/agent/server.js', AGENT).file('/home/agent/notes.txt', AGENT);
+  return fs;
+}
+
+/** The check's input: a proxy deployment with these upstreams, and `config.enforce` (`'watch'`: none). */
+function inputOf(upstreams: unknown, enforce: EnforceConfig | 'watch' = REFERENCE): EnforceCheckInput {
+  return { enforce: enforce === 'watch' ? undefined : readEnforceConfig(enforce), developerApprover: undefined, config: { upstreams } };
+}
+
+/** `config.enforce` with another `upstreamCode` (undefined: none). */
+function withCode(upstreamCode: string[] | undefined): EnforceConfig {
+  const { upstreamCode: _, ...rest } = REFERENCE;
+  return upstreamCode === undefined ? rest : { ...rest, upstreamCode };
+}
+
+interface Outcome {
+  readonly upstream: string;
+  readonly owner: string;
+  readonly mode: string;
+}
+
+/** Each of the three verdicts as a word or a detail, for one upstream entry (§1.3's with `over`). */
+function judge(fs: FakeFs, over: Record<string, unknown> = {}, enforce: EnforceConfig = REFERENCE, facts: Partial<PathFacts> = {}): Outcome {
+  const results = runEnforceCheck(inputOf([{ ...UPSTREAM, ...over }], enforce), fs.io(facts));
+  const word = (id: (typeof CHECK_IDS)[number]): string => {
+    const result = results[CHECK_IDS.indexOf(id)]!;
+    return result.status === 'pass' ? 'pass' : result.detail;
+  };
+  return { upstream: word('upstream'), owner: word('owner'), mode: word('mode') };
+}
+
+const PASS: Outcome = { upstream: 'pass', owner: 'pass', mode: 'pass' };
+
+const D = UPSTREAM_DETAIL;
+
+// ─── The texts ─────────────────────────────────────────────────────────────────
+
+describe('EN-13b-0: §1.6\'s texts for upstream, word for word', () => {
+  it('each detail, with its placeholders filled', () => {
+    expect(D.noCode).toBe("config.enforce.upstreamCode isn't given; a proxy deployment needs it in enforce mode");
+    expect(D.relative('files', 'node')).toBe('upstream "files": its command node isn\'t an absolute path');
+    expect(D.unsupported('files', '/x')).toBe('upstream "files" runs /x, which isn\'t Node or a native executable inside config.enforce.upstreamCode');
+    expect(D.notNamed('files', '/x')).toBe('upstream "files" runs /x, which config.enforce.upstreamCode doesn\'t name itself');
+    expect(D.refused('files', '/x')).toBe('upstream "files" runs /x, an interpreter, launcher or process wrapper MCPack refuses in enforce mode');
+    expect(D.option('files', '-e')).toBe('upstream "files": Node option -e isn\'t on the allow-list');
+    expect(D.entry('files', '/x')).toBe('upstream "files": its entry point /x isn\'t inside config.enforce.upstreamCode');
+    expect(D.argument('files', '/x', 7)).toBe('upstream "files": its argument /x belongs to user 7');
+    expect(D.env('files', 'NODE_OPTIONS')).toBe('upstream "files": env names NODE_OPTIONS, a launch-sensitive variable');
+    expect(D.unexaminable('files', '/x', 'EACCES')).toBe('upstream "files": /x can\'t be examined (EACCES)');
+    expect(Object.isFrozen(D)).toBe(true);
+  });
+});
+
+// ─── Identification ────────────────────────────────────────────────────────────
+
+describe('EN-13b-1: positively identified, never inferred (§1.3)', () => {
+  it('§1.3\'s matching configuration passes upstream, owner and mode', () => {
+    expect(judge(healthy())).toEqual(PASS);
+  });
+
+  it('not a proxy deployment: upstream passes and adds nothing, whatever config.enforce says', () => {
+    const fs = healthy();
+    for (const input of [
+      { enforce: readEnforceConfig(REFERENCE), developerApprover: undefined, config: {} },
+      { enforce: undefined, developerApprover: undefined },
+    ] as EnforceCheckInput[]) {
+      expect(runEnforceCheck(input, fs.io())[CHECK_IDS.indexOf('upstream')]).toEqual({ id: 'upstream', status: 'pass', detail: '' });
+      expect(upstreamLaunch(input, fs.io())).toEqual({ failure: undefined, trusted: [], private: [] });
+    }
+  });
+
+  it('config.enforce.upstreamCode not given fails, in enforce mode and in watch mode\'s report', () => {
+    expect(judge(healthy(), {}, withCode(undefined)).upstream).toBe(D.noCode);
+    const watch = runEnforceCheck(inputOf([UPSTREAM], 'watch'), healthy().io());
+    expect(watch[CHECK_IDS.indexOf('upstream')]).toEqual({ id: 'upstream', status: 'fail', detail: D.noCode });
+    expect(watchLine(watch, 'none')).toContain(`upstream fail (${D.noCode})`);
+  });
+
+  it('a relative or bare command fails, before anything is read', () => {
+    for (const command of ['node', './node', 'bin/node', '']) {
+      const fs = healthy();
+      expect(judge(fs, { command }).upstream, command).toBe(D.relative('files', command === '' ? '""' : command));
+      expect(fs.headerReads).toEqual([]);
+    }
+    expect(judge(healthy(), { command: 7 }).upstream).toBe(D.relative('files', '""'));
+  });
+
+  it('the Node form: the gate\'s own Node, by its path or a link to it, with no header read', () => {
+    const fs = healthy().link('/usr/local/bin/node', '/usr/bin/node');
+    expect(judge(fs, { command: '/usr/local/bin/node' })).toEqual(PASS);
+    expect(fs.headerReads).toEqual([]);
+  });
+
+  it('a Node other than the gate\'s must be named itself: the gate\'s own Node elsewhere isn\'t execPath', () => {
+    // The process's Node is /opt/node22/bin/node; /usr/bin/node is another Node, which upstreamCode doesn't name.
+    const fs = healthy().program('/opt/node22/bin/node');
+    expect(judge(fs, {}, REFERENCE, { execPath: '/opt/node22/bin/node' }).upstream).toBe(D.notNamed('files', '/usr/bin/node'));
+    // The gate's Node missing: nothing is the gate's, so the same.
+    expect(judge(healthy(), {}, REFERENCE, { execPath: '/opt/gone/bin/node' }).upstream).toBe(D.notNamed('files', '/usr/bin/node'));
+  });
+
+  it('a second Node named itself: passes with a root-owned <prefix>/lib/node, fails when an agent can write it', () => {
+    const second = withCode(['/opt/mcpack-upstream', '/opt/node20/bin/node']);
+    const fs = (): FakeFs => healthy().program('/opt/node20/bin/node');
+    expect(judge(fs().dir('/opt/node20/lib/node'), { command: '/opt/node20/bin/node' }, second)).toEqual(PASS);
+    expect(judge(fs(), { command: '/opt/node20/bin/node' }, second)).toEqual(PASS); // absent: nothing to judge
+    expect(judge(fs().dir('/opt/node20/lib/node', AGENT), { command: '/opt/node20/bin/node' }, second).owner).toBe(
+      `/opt/node20/lib/node belongs to user ${AGENT}, not root`,
+    );
+    expect(judge(fs().dir('/opt/node20/lib/node', 0, 0o777), { command: '/opt/node20/bin/node' }, second).mode).toMatch(/^\/opt\/node20\/lib\/node /);
+    // Named only through its directory, it isn't named itself.
+    expect(judge(fs(), { command: '/opt/node20/bin/node' }, withCode(['/opt/mcpack-upstream', '/opt/node20'])).upstream).toBe(
+      D.notNamed('files', '/opt/node20/bin/node'),
+    );
+    // Named itself but not native (a script called `node`): not another Node installation.
+    const fake = healthy().program('/opt/node20/bin/node', script());
+    expect(judge(fake, { command: '/opt/node20/bin/node' }, second).upstream).toBe(D.unsupported('files', '/opt/node20/bin/node'));
+  });
+
+  it('the native form: a native file named itself passes; inside a listed directory but not named itself, it fails', () => {
+    const fs = (): FakeFs => healthy().program('/opt/mcpack-upstream/bin/files-server');
+    const command = '/opt/mcpack-upstream/bin/files-server';
+    expect(judge(fs(), { command, args: ['--stdio'] }, withCode(['/opt/mcpack-upstream', command]))).toEqual(PASS);
+    expect(judge(fs(), { command, args: ['--stdio'] }).upstream).toBe(D.notNamed('files', command));
+    // Its directory joins the code trees: an agent's file beside it fails owner.
+    const sibling = fs().file('/opt/mcpack-upstream/bin/plugin.so', AGENT);
+    expect(judge(sibling, { command, args: [] }, withCode(['/opt/mcpack-upstream', command])).owner).toBe(
+      `/opt/mcpack-upstream/bin/plugin.so belongs to user ${AGENT}, not root`,
+    );
+  });
+
+  it('a header: ELF, and Mach-O in each magic and byte order, is native; a script, text or a short file is not', () => {
+    const command = '/opt/tools/files-server';
+    const named = withCode(['/opt/mcpack-upstream', command]);
+    const headers: Array<[Uint8Array, boolean]> = [
+      [elf(), true],
+      [machO(0xfeedface, false), true],
+      [machO(0xfeedface, true), true],
+      [machO(0xfeedfacf, false), true],
+      [machO(0xfeedfacf, true), true],
+      [machO(0xcafebabe, false), true],
+      [machO(0xcafebabe, true), true],
+      [machO(0xcafebabf, false), true],
+      [machO(0xcafebabf, true), true],
+      [script(), false],
+      [new TextEncoder().encode('console.log(1)\n'), false],
+      [Uint8Array.from([0x7f, 0x45, 0x4c]), false],
+      [new Uint8Array(0), false],
+    ];
+    for (const [bytes, native] of headers) {
+      const fs = healthy().program(command, bytes);
+      expect(judge(fs, { command, args: [] }, named).upstream, Buffer.from(bytes.slice(0, 4)).toString('hex')).toBe(
+        native ? 'pass' : D.unsupported('files', command),
+      );
+    }
+    // Not native and not named: the header decides the detail.
+    expect(judge(healthy().program(command, script()), { command, args: [] }).upstream).toBe(D.unsupported('files', command));
+  });
+});
+
+// ─── The refused names ─────────────────────────────────────────────────────────
+
+/**
+ * The refused list as the draft names it (§1.3, "The native form"), one row per category. The board's additions are a
+ * line in `src/enforce/refused-names.ts` and their names here.
+ */
+const DRAFT_REFUSED: Readonly<Record<keyof typeof REFUSED_PROGRAMS, readonly string[]>> = {
+  shells: ['sh', 'bash', 'dash', 'zsh', 'ksh', 'fish'],
+  env: ['env'],
+  interpreters: ['python*', 'ruby', 'perl', 'php', 'java', 'lua', 'Rscript', 'tclsh', 'awk', 'gawk'],
+  // Pending the board's answer of 2026-12-16 (21A-13b's SUMMARY): the draft names the category, none of its programs.
+  javascriptRuntimes: [],
+  packageRunners: ['npm', 'npx', 'pnpm', 'yarn', 'uv', 'uvx', 'pipx'],
+  // Pending the board's answer of 2026-12-16 (21A-13b's SUMMARY): the draft names the category, none of its programs.
+  containerClients: [],
+  processWrappers: [
+    'timeout', 'nice', 'ionice', 'nohup', 'stdbuf', 'setsid', 'setpriv', 'chrt', 'taskset', 'numactl', 'flock', 'xargs', 'time', 'chroot', 'unshare',
+    'nsenter', 'runuser', 'su', 'sudo', 'doas', 'systemd-run', 'firejail', 'bwrap', 'strace', 'ltrace', 'gdb', 'valgrind', 'busybox', 'toybox',
+  ],
+  dynamicLoader: ['ld.so', 'ld-linux*', 'ld64.so*', 'dyld'],
+};
+
+/** A file name an entry matches: the name itself, or for `x*` an example of the family. */
+function exampleOf(entry: string): string {
+  return entry.endsWith('*') ? `${entry.slice(0, -1)}${entry.startsWith('python') ? '3.12' : entry.startsWith('ld64') ? '.1' : '-x86-64.so.2'}` : entry;
+}
+
+describe('EN-13b-2: the refused list, which a mistaken listing doesn\'t override (§1.3)', () => {
+  it('the list is the draft\'s, category by category; the two categories with no names wait for the board', () => {
+    expect(REFUSED_PROGRAMS).toEqual(DRAFT_REFUSED);
+    expect(Object.isFrozen(REFUSED_PROGRAMS) && Object.values(REFUSED_PROGRAMS).every((names) => Object.isFrozen(names))).toBe(true);
+    expect(REFUSED_PROGRAMS.javascriptRuntimes).toEqual([]);
+    expect(REFUSED_PROGRAMS.containerClients).toEqual([]);
+  });
+
+  it('every entry, as a native file upstreamCode names itself, fails by name (each row of the list)', () => {
+    for (const entry of Object.values(DRAFT_REFUSED).flat()) {
+      const name = exampleOf(entry);
+      const command = `/opt/tools/${name}`;
+      expect(refusedProgram(name), name).toBe(true);
+      const fs = healthy().program(command);
+      expect(judge(fs, { command, args: [] }, withCode(['/opt/mcpack-upstream', command])).upstream, name).toBe(D.refused('files', command));
+    }
+  });
+
+  it('globs match a family; exact names match only themselves; case is ignored (macOS)', () => {
+    for (const name of ['python', 'python3', 'python3.12', 'pythonw', 'ld-linux.so.2', 'ld64.so.2', 'Timeout', 'PYTHON3', 'Bash']) expect(refusedProgram(name), name).toBe(true);
+    // The draft's names only: what it doesn't name (the names pending the board, 21A-13b's SUMMARY) isn't refused yet.
+    for (const name of ['node', 'nodejs', 'files-server', 'envoy', 'shasum', 'timeout2', 'ld.so.1', 'perl5.38.2', 'mawk', 'deno', 'docker']) {
+      expect(refusedProgram(name), name).toBe(false);
+    }
+  });
+
+  it('timeout, env, nice and ld-linux-x86-64.so.2 named in upstreamCode still fail', () => {
+    for (const command of ['/usr/bin/timeout', '/usr/bin/env', '/usr/bin/nice', '/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2']) {
+      const named = withCode(['/opt/mcpack-upstream', command]);
+      expect(judge(healthy(), { command, args: ['10', '/usr/bin/node', '/opt/mcpack-upstream/server.js'] }, named).upstream, command).toBe(
+        D.refused('files', command),
+      );
+    }
+  });
+
+  it('as resolved: a link with a harmless name to a refused program fails, named itself or not', () => {
+    const fs = (): FakeFs => healthy().link('/opt/mcpack-upstream/bin/run', '/usr/bin/timeout').link('/opt/tools/py', '/usr/bin/python3');
+    expect(judge(fs(), { command: '/opt/mcpack-upstream/bin/run', args: [] }, withCode(['/opt/mcpack-upstream/bin/run'])).upstream).toBe(
+      D.refused('files', '/opt/mcpack-upstream/bin/run'),
+    );
+    expect(judge(fs(), { command: '/opt/tools/py', args: [] }).upstream).toBe(D.refused('files', '/opt/tools/py'));
+    // As given: /usr/bin/python3 is refused before it is resolved.
+    expect(judge(fs(), { command: '/usr/bin/python3', args: [] }).upstream).toBe(D.refused('files', '/usr/bin/python3'));
+  });
+
+  it('`timeout 10 /usr/bin/python3 <a private-set file>` is refused by name before its arguments are judged', () => {
+    const fs = healthy().file('/srv/mcpack-gate/private/run.py', AGENT);
+    const result = judge(fs, { command: '/usr/bin/timeout', args: ['10', '/usr/bin/python3', '/srv/mcpack-gate/private/run.py'] }, withCode(['/opt/mcpack-upstream', '/usr/bin/timeout']));
+    expect(result.upstream).toBe(D.refused('files', '/usr/bin/timeout'));
+    expect(fs.lstats).not.toContain('/srv/mcpack-gate/private/run.py');
+    expect(fs.headerReads).toEqual([]);
+  });
+});
+
+// ─── Node's options and the entry point ────────────────────────────────────────
+
+describe('EN-13b-3: the Node form\'s options and entry point (§1.2\'s allow-list; §1.3)', () => {
+  it('each refused loader, runner and option fails with its text', () => {
+    const cases: Array<[string[], string]> = [
+      [['--import=/home/agent/x.mjs'], '--import=/home/agent/x.mjs'],
+      [['--require=/home/agent/x.cjs'], '--require=/home/agent/x.cjs'],
+      [['--require', '/home/agent/x.cjs'], '--require'],
+      [['--env-file=/home/agent/.env'], '--env-file=/home/agent/.env'],
+      [['--test'], '--test'],
+      [['--run', 'start'], '--run'],
+      [['--openssl-config=/home/agent/openssl.cnf'], '--openssl-config=/home/agent/openssl.cnf'],
+      [['-e', 'require("x")'], '-e'],
+      [['-p', '1'], '-p'],
+      [['-i'], '-i'],
+      [['--inspect'], '--inspect'],
+      [['--max-old-space-size=lots'], '--max-old-space-size=lots'],
+    ];
+    for (const [options, shown] of cases) {
+      expect(judge(healthy(), { args: [...options, '/opt/mcpack-upstream/server.js'] }).upstream, options.join(' ')).toBe(D.option('files', shown));
+    }
+  });
+
+  it('allowed options pass, and an option\'s value isn\'t an argument', () => {
+    expect(judge(healthy(), { args: ['--no-warnings', '--max-old-space-size', '512', '--title', '/home/agent/notes.txt', '/opt/mcpack-upstream/server.js'] })).toEqual(PASS);
+    expect(judge(healthy(), { args: ['--', '/opt/mcpack-upstream/server.js'] })).toEqual(PASS);
+  });
+
+  it('no entry point (Node reads the REPL from stdin) fails', () => {
+    for (const args of [[], ['--'], ['--no-warnings']]) {
+      expect(judge(healthy(), { args }).upstream, JSON.stringify(args)).toBe(D.entry('files', NO_ENTRY_POINT));
+    }
+    expect(judge(healthy(), { args: undefined }).upstream).toBe(D.entry('files', NO_ENTRY_POINT));
+  });
+
+  it('a relative entry point is judged where it resolves: against the upstream\'s cwd, and against the gate\'s', () => {
+    expect(judge(healthy(), { cwd: '/opt/mcpack-upstream', args: ['server.js'] })).toEqual(PASS);
+    expect(judge(healthy(), { cwd: '/opt/mcpack-upstream', args: ['lib/tools.mjs'] })).toEqual(PASS);
+    expect(judge(healthy(), { cwd: '/opt/mcpack-upstream', args: ['../../home/agent/server.js'] }).upstream).toBe(D.entry('files', '/home/agent/server.js'));
+    // The gate's working directory (launcher.cwd) isn't a root: a script there isn't inside them.
+    expect(judge(healthy(), { args: ['server.js'] }).upstream).toBe(D.unexaminable('files', '/srv/mcpack-gate/server.js', 'ENOENT'));
+    expect(judge(healthy().file('/srv/mcpack-gate/server.js', GATE, 0o600), { args: ['server.js'] }).upstream).toBe(D.entry('files', '/srv/mcpack-gate/server.js'));
+    expect(judge(healthy(), { args: ['../../home/agent/server.js'] }).upstream).toBe(D.entry('files', '/home/agent/server.js'));
+  });
+
+  it('an entry point in the private set, or outside the roots, fails; one that isn\'t a regular file can\'t be examined', () => {
+    expect(judge(healthy().file('/srv/mcpack-gate/server.js', GATE, 0o600), { args: ['/srv/mcpack-gate/server.js'] }).upstream).toBe(
+      D.entry('files', '/srv/mcpack-gate/server.js'),
+    );
+    expect(judge(healthy().file('/opt/elsewhere/server.js'), { args: ['/opt/elsewhere/server.js'] }).upstream).toBe(D.entry('files', '/opt/elsewhere/server.js'));
+    expect(judge(healthy(), { args: ['/opt/mcpack-upstream/lib'] }).upstream).toBe(D.unexaminable('files', '/opt/mcpack-upstream/lib', 'directory'));
+    expect(judge(healthy(), { args: ['/opt/mcpack-upstream/missing.js'] }).upstream).toBe(D.unexaminable('files', '/opt/mcpack-upstream/missing.js', 'ENOENT'));
+  });
+
+  it('through links: an entry point that leads out of the roots fails; one that leads in passes upstream, and its way is judged', () => {
+    const out = healthy().link('/opt/mcpack-upstream/main.js', '/home/agent/server.js');
+    expect(judge(out, { args: ['/opt/mcpack-upstream/main.js'] }).upstream).toBe(D.entry('files', '/home/agent/server.js'));
+    // A link in the gate's private directory leads into the roots: upstream passes, and the path as given joins the
+    // trusted set, so owner fails on the directory it lies in.
+    const into = healthy().link('/srv/mcpack-gate/private/entry.js', '/opt/mcpack-upstream/server.js', GATE);
+    expect(judge(into, { args: ['/srv/mcpack-gate/private/entry.js'] })).toMatchObject({ upstream: 'pass', owner: `/srv/mcpack-gate/private belongs to user ${GATE}` });
+  });
+
+  it('a single-file upstreamCode: the entry point\'s siblings and package.json are walked (G21A-R3-1)', () => {
+    const single = withCode(['/opt/mcpack-upstream/server.js']);
+    expect(judge(healthy(), {}, single)).toEqual(PASS);
+    expect(judge(healthy().file('/opt/mcpack-upstream/helper.mjs', AGENT), {}, single).owner).toBe(`/opt/mcpack-upstream/helper.mjs belongs to user ${AGENT}, not root`);
+    expect(judge(healthy().file('/opt/mcpack-upstream/package.json', AGENT), {}, single).owner).toBe(
+      `/opt/mcpack-upstream/package.json belongs to user ${AGENT}, not root`,
+    );
+  });
+});
+
+// ─── The code trees ────────────────────────────────────────────────────────────
+
+describe('EN-13b-4: the upstream\'s code trees join the trusted set (§1.3; §1.4 "The trusted set")', () => {
+  it('the sets the reference adds: the root, the selected Node\'s lib/node, the entry point and its directory', () => {
+    const fs = healthy();
+    const launch = upstreamLaunch(inputOf([UPSTREAM]), fs.io());
+    expect(launch).toEqual({
+      failure: undefined,
+      trusted: [
+        { path: '/opt/mcpack-upstream', kind: 'tree' },
+        { path: '/usr/lib/node', kind: 'tree', optional: true },
+        { path: '/opt/mcpack-upstream/server.js', kind: 'leaf' },
+        { path: '/opt/mcpack-upstream', kind: 'tree', nodeScope: true },
+      ],
+      private: [],
+    });
+    expect(Object.isFrozen(launch) && Object.isFrozen(launch.trusted) && Object.isFrozen(launch.private)).toBe(true);
+    expect(PATH_CONTRIBUTORS).toHaveLength(4);
+    const context = { config: {}, enforce: readEnforceConfig(REFERENCE), gate: FACTS };
+    expect(gatePathSets({ ...context, upstream: launch }).trusted).toEqual([...gatePathSets(context).trusted, ...launch.trusted]);
+  });
+
+  it('an agent-writable /opt/node_modules above the entry point fails (every node_modules up to /)', () => {
+    expect(judge(healthy().dir('/opt/node_modules', 0, 0o777)).mode).toMatch(/^\/opt\/node_modules /);
+    expect(judge(healthy().dir('/opt/node_modules', AGENT)).owner).toBe(`/opt/node_modules belongs to user ${AGENT}, not root`);
+    expect(judge(healthy().dir('/opt/node_modules'))).toEqual(PASS);
+  });
+
+  it('an agent-owned package.json in an ancestor of the entry point fails; and in an ancestor of the gate\'s script', () => {
+    const code = withCode(['/srv/upstream-code']);
+    const fs = (): FakeFs => healthy().file('/srv/upstream-code/app/server.js');
+    expect(judge(fs(), { args: ['/srv/upstream-code/app/server.js'] }, code)).toEqual(PASS);
+    expect(judge(fs().file('/srv/package.json', AGENT), { args: ['/srv/upstream-code/app/server.js'] }, code).owner).toBe(
+      `/srv/package.json belongs to user ${AGENT}, not root`,
+    );
+    // The gate's own script (21A-12a): /opt/package.json is an ancestor's.
+    const build = runEnforceCheck({ enforce: readEnforceConfig(REFERENCE), developerApprover: undefined, config: {} }, healthy().file('/opt/package.json', AGENT).io());
+    expect(build[CHECK_IDS.indexOf('owner')]).toMatchObject({ status: 'fail', detail: `/opt/package.json belongs to user ${AGENT}, not root` });
+  });
+
+  it('HOME: the CommonJS global folders under it join when env names HOME', () => {
+    const home = [
+      { path: '/srv/mcpack-gate/.node_modules', kind: 'tree', optional: true },
+      { path: '/srv/mcpack-gate/.node_libraries', kind: 'tree', optional: true },
+    ];
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, env: ['HOME', 'LANG'] }]), healthy().io()).trusted).toEqual(expect.arrayContaining(home));
+    expect(upstreamLaunch(inputOf([UPSTREAM]), healthy().io()).trusted).not.toEqual(expect.arrayContaining([home[0]]));
+    // No HOME in launcher.env (launcher fails it): nothing to add.
+    const noHome = { ...REFERENCE, launcher: { ...REFERENCE.launcher, env: { PATH: '/usr/bin:/bin' } } };
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, env: ['HOME'] }], noHome), healthy().io()).trusted).not.toEqual(expect.arrayContaining([home[0]]));
+    // The native form gets them too.
+    const command = '/opt/tools/files-server';
+    const native = upstreamLaunch(inputOf([{ ...UPSTREAM, command, args: [], env: ['HOME'] }], withCode([command])), healthy().program(command).io());
+    expect(native).toMatchObject({ failure: undefined });
+    expect(native.trusted).toEqual(expect.arrayContaining(home));
+  });
+
+  it('the walk and the check share one judgment: one header read for owner, mode and upstream', () => {
+    const fs = healthy().program('/opt/node20/bin/node');
+    const io = fs.io();
+    const input = inputOf([{ ...UPSTREAM, command: '/opt/node20/bin/node' }], withCode(['/opt/mcpack-upstream', '/opt/node20/bin/node']));
+    const results = runEnforceCheck(input, io);
+    for (const id of ['owner', 'mode', 'upstream'] as const) expect(results[CHECK_IDS.indexOf(id)]!.status, id).toBe('pass');
+    expect(fs.headerReads).toEqual(['/opt/node20/bin/node']);
+    expect(upstreamResult(upstreamLaunch(input, io))).toEqual({ id: 'upstream', status: 'pass', detail: '' });
+    expect(fs.headerReads).toHaveLength(1);
+  });
+});
+
+// ─── The program's own arguments ───────────────────────────────────────────────
+
+describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
+  const after = (...args: string[]): Record<string, unknown> => ({ args: ['/opt/mcpack-upstream/server.js', ...args] });
+
+  it('an existing path another user owns fails; root\'s joins the trusted set, the gate user\'s the private set', () => {
+    expect(judge(healthy(), after('/home/agent/notes.txt')).upstream).toBe(D.argument('files', '/home/agent/notes.txt', AGENT));
+    const fs = healthy().file('/etc/files.conf').file('/srv/mcpack-gate/data.json', GATE, 0o600);
+    expect(judge(fs, after('/etc/files.conf', '/srv/mcpack-gate/data.json'))).toEqual(PASS);
+    const launch = upstreamLaunch(inputOf([{ ...UPSTREAM, ...after('/etc/files.conf', '/srv/mcpack-gate/data.json') }]), fs.io());
+    expect(launch.trusted).toContainEqual({ path: '/etc/files.conf', kind: 'leaf' });
+    expect(launch.private).toEqual([{ path: '/srv/mcpack-gate/data.json', kind: 'leaf' }]);
+    // Each set's own rules then apply: root's but group-writable fails mode; the gate user's but readable by others too.
+    expect(judge(healthy().file('/etc/files.conf', 0, 0o664), after('/etc/files.conf')).mode).toMatch(/^\/etc\/files\.conf /);
+    expect(judge(healthy().file('/srv/mcpack-gate/data.json', GATE, 0o644), after('/srv/mcpack-gate/data.json')).mode).toMatch(/^\/srv\/mcpack-gate\/data\.json /);
+  });
+
+  it('what isn\'t an existing path is skipped: options, words, a missing file, a path through a file', () => {
+    expect(judge(healthy(), after('--port=8080', 'stdio', '/srv/mcpack-gate/missing.json', '/opt/mcpack-upstream/server.js/x', ''))).toEqual(PASS);
+  });
+
+  it('a relative argument is resolved against the working directory, both as the kernel and as path.resolve read it', () => {
+    const fs = (): FakeFs => healthy().file('/srv/mcpack-gate/data.json', GATE, 0o600);
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, ...after('data.json') }]), fs().io()).private).toEqual([{ path: '/srv/mcpack-gate/data.json', kind: 'leaf' }]);
+    // `lnk/../notes.txt`: the kernel goes where lnk leads (/home/agent/sub/..), path.resolve drops lnk. Both are judged.
+    const linked = fs().dir('/home/agent/sub', AGENT).link('/srv/mcpack-gate/lnk', '/home/agent/sub', GATE);
+    expect(judge(linked, after('lnk/../notes.txt')).upstream).toBe(D.argument('files', '/srv/mcpack-gate/lnk/../notes.txt', AGENT));
+    expect(judge(linked, after('/srv/mcpack-gate/lnk/../notes.txt')).upstream).toBe(D.argument('files', '/srv/mcpack-gate/lnk/../notes.txt', AGENT));
+    // A missing component: the kernel finds nothing; path.resolve's reading finds the gate user's file.
+    const both = upstreamLaunch(inputOf([{ ...UPSTREAM, ...after('nothing/../data.json') }]), fs().io());
+    expect(both.private).toEqual([{ path: '/srv/mcpack-gate/data.json', kind: 'leaf' }]);
+  });
+
+  it('the native form judges every argument, the first included; the Node form those after its entry point', () => {
+    const command = '/opt/tools/files-server';
+    expect(judge(healthy().program(command), { command, args: ['/home/agent/notes.txt'] }, withCode([command])).upstream).toBe(
+      D.argument('files', '/home/agent/notes.txt', AGENT),
+    );
+  });
+
+  it('a path that can\'t be examined fails; --gate-user\'s subject is the user the private set belongs to', () => {
+    const fs = healthy();
+    fs.lstatErrors.set('/home/agent', 'EACCES');
+    expect(judge(fs, after('/home/agent/notes.txt')).upstream).toBe(D.unexaminable('files', '/home/agent', 'EACCES'));
+    const input = { ...inputOf([{ ...UPSTREAM, ...after('/home/agent/notes.txt') }]), subject: { uid: AGENT } };
+    expect(upstreamLaunch(input, healthy().io()).private).toEqual([{ path: '/home/agent/notes.txt', kind: 'leaf' }]);
+  });
+});
+
+// ─── The environment and the working directory ─────────────────────────────────
+
+describe('EN-13b-6: the environment and the working directory (§1.2, §1.3)', () => {
+  it('upstreams[].env may name only HOME among the launch-sensitive names', () => {
+    for (const name of ['NODE_OPTIONS', 'LD_PRELOAD', 'PATH', 'npm_config_script_shell', 'BASH_ENV', 'DYLD_INSERT_LIBRARIES']) {
+      expect(judge(healthy(), { env: ['LANG', name] }).upstream, name).toBe(D.env('files', name));
+    }
+    expect(judge(healthy(), { env: ['HOME', 'LANG', 'TZ'] })).toEqual(PASS);
+  });
+
+  it('the upstream\'s cwd: absolute, a directory; root\'s joins the trusted set, any other the private set', () => {
+    expect(judge(healthy(), { cwd: 'srv/mcpack-gate' }).upstream).toBe(D.unexaminable('files', 'srv/mcpack-gate', 'not an absolute path'));
+    expect(judge(healthy(), { cwd: 7 }).upstream).toBe(D.unexaminable('files', '""', 'not an absolute path'));
+    expect(judge(healthy(), { cwd: '/srv/gone' }).upstream).toBe(D.unexaminable('files', '/srv/gone', 'ENOENT'));
+    expect(judge(healthy(), { cwd: '/opt/mcpack-upstream/server.js' }).upstream).toBe(D.unexaminable('files', '/opt/mcpack-upstream/server.js', 'file'));
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, cwd: '/opt/mcpack-upstream' }]), healthy().io()).trusted).toContainEqual({ path: '/opt/mcpack-upstream', kind: 'leaf' });
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, cwd: '/srv/mcpack-gate/private' }]), healthy().io()).private).toEqual([
+      { path: '/srv/mcpack-gate/private', kind: 'leaf' },
+    ]);
+    expect(judge(healthy(), { cwd: '/srv/mcpack-gate/private' })).toEqual(PASS);
+    // Another user's: owner fails it as a private path; the gate user's with group access: mode.
+    expect(judge(healthy(), { cwd: '/home/agent' }).owner).toBe(`/home/agent belongs to user ${AGENT}, not user ${GATE}`);
+    expect(judge(healthy().dir('/srv/shared', GATE, 0o755), { cwd: '/srv/shared' }).mode).toMatch(/^\/srv\/shared /);
+  });
+});
+
+// ─── What can't be examined ────────────────────────────────────────────────────
+
+describe('EN-13b-7: anything unknown fails closed (draft §1.4: every check fails when it can\'t see)', () => {
+  it('the command: missing, not a file, a component unreadable, a link unreadable or looping, its header unreadable', () => {
+    // Where resolving stopped: the first component that doesn't exist.
+    expect(judge(healthy(), { command: '/opt/gone/node' }).upstream).toBe(D.unexaminable('files', '/opt/gone', 'ENOENT'));
+    expect(judge(healthy(), { command: '/opt/mcpack-upstream/gone' }).upstream).toBe(D.unexaminable('files', '/opt/mcpack-upstream/gone', 'ENOENT'));
+    expect(judge(healthy(), { command: '/opt/mcpack-upstream/lib' }).upstream).toBe(D.unexaminable('files', '/opt/mcpack-upstream/lib', 'directory'));
+    expect(judge(healthy().other('/opt/tools/fifo', 'fifo'), { command: '/opt/tools/fifo' }).upstream).toBe(D.unexaminable('files', '/opt/tools/fifo', 'fifo'));
+    const denied = healthy();
+    denied.lstatErrors.set('/usr/bin', 'EACCES');
+    expect(judge(denied).upstream).toBe(D.unexaminable('files', '/usr/bin', 'EACCES'));
+    const unreadable = healthy().link('/usr/local/bin/node', '/usr/bin/node');
+    unreadable.readlinkErrors.set('/usr/local/bin/node', 'EIO');
+    expect(judge(unreadable, { command: '/usr/local/bin/node' }).upstream).toBe(D.unexaminable('files', '/usr/local/bin/node', 'EIO'));
+    const loop = healthy().link('/opt/tools/loop', '/opt/tools/loop');
+    expect(judge(loop, { command: '/opt/tools/loop' }).upstream).toBe(D.unexaminable('files', '/opt/tools/loop', 'ELOOP'));
+    const header = healthy().program('/opt/tools/files-server');
+    header.headers.set('/opt/tools/files-server', { error: 'EIO' });
+    expect(judge(header, { command: '/opt/tools/files-server', args: [] }, withCode(['/opt/tools/files-server'])).upstream).toBe(
+      D.unexaminable('files', '/opt/tools/files-server', 'EIO'),
+    );
+    const slash = healthy();
+    slash.lstatErrors.set('/', 'EIO');
+    expect(judge(slash).upstream).toBe(D.unexaminable('files', '/', 'EIO'));
+  });
+
+  it('an upstreamCode entry: a missing one is owner\'s to fail; one that can\'t be examined fails upstream', () => {
+    expect(judge(healthy(), {}, withCode(['/opt/mcpack-upstream', '/opt/gone']))).toEqual({
+      upstream: 'pass',
+      owner: "/opt/gone can't be examined (ENOENT)",
+      mode: "/opt/gone can't be examined (ENOENT)",
+    });
+    const denied = healthy().dir('/opt/secret', 0, 0o700);
+    denied.lstatErrors.set('/opt/secret/code', 'EACCES');
+    expect(judge(denied, {}, withCode(['/opt/mcpack-upstream', '/opt/secret/code'])).upstream).toBe(D.unexaminable('files', '/opt/secret/code', 'EACCES'));
+  });
+
+  it('a seam read or the process\'s facts that throw instead of answering: the upstream fails, never the check', () => {
+    const throwing = (error: unknown): EnforceIo => ({
+      ...healthy().io(),
+      lstat: () => {
+        throw error;
+      },
+    });
+    const input = inputOf([UPSTREAM]);
+    expect(upstreamLaunch(input, throwing(Object.assign(new Error('denied'), { code: 'EPERM' }))).failure).toBe(D.unexaminable('files', '/', 'EPERM'));
+    expect(upstreamLaunch(input, throwing(new Error('broken'))).failure).toBe(D.unexaminable('files', '/', 'error'));
+    const facts = Object.defineProperty({ ...healthy().io() }, 'pathFacts', {
+      get: () => {
+        throw Object.assign(new Error('gone'), { code: 'ENOENT' });
+      },
+    }) as EnforceIo;
+    expect(judgeUpstreams(input, facts, () => ({ ...FACTS, ...facts.pathFacts })).failure).toBe(D.unexaminable('files', '/', 'ENOENT'));
+  });
+});
+
+// ─── Several upstreams, odd entries ────────────────────────────────────────────
+
+describe('EN-13b-8: each upstream is judged; the first failure is the detail', () => {
+  it('the first failing upstream in order; a malformed entry fails closed; the ID is shown escaped', () => {
+    const results = runEnforceCheck(inputOf([UPSTREAM, { ...UPSTREAM, id: 'second', command: 'node' }, { ...UPSTREAM, id: 'third', command: '/usr/bin/env' }]), healthy().io());
+    expect(results[CHECK_IDS.indexOf('upstream')]!.detail).toBe(D.relative('second', 'node'));
+    // `upstreams` not a list (readUpstreams refuses it first): judged as one entry, which has no command.
+    expect(upstreamLaunch(inputOf({ id: 'odd' }), healthy().io()).failure).toBe(D.relative('odd', '""'));
+    expect(upstreamLaunch(inputOf([7]), healthy().io()).failure).toBe(D.relative('', '""'));
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, id: 'a‮b', command: 'x' }]), healthy().io()).failure).toBe(D.relative('a\\u{202e}b', 'x'));
+    expect(upstreamLaunch(inputOf([]), healthy().io())).toEqual({ failure: undefined, trusted: [{ path: '/opt/mcpack-upstream', kind: 'tree' }], private: [] });
+  });
+
+  it('two upstreams that pass: each is judged, upstreamCode resolved once', () => {
+    const fs = healthy();
+    const launch = upstreamLaunch(inputOf([UPSTREAM, { ...UPSTREAM, id: 'second', args: ['/opt/mcpack-upstream/lib/tools.mjs'] }]), fs.io());
+    expect(launch.failure).toBeUndefined();
+    expect(launch.trusted).toContainEqual({ path: '/opt/mcpack-upstream/lib/tools.mjs', kind: 'leaf' });
+    expect(fs.lstats.filter((path) => path === '/opt/mcpack-upstream')).toHaveLength(3); // the root once, each entry point once
+  });
+
+  it('a directory that can\'t be read again after resolving passed through it (`..` back to it) fails', () => {
+    const fs = healthy();
+    const io = fs.io();
+    let reads = 0;
+    const flaky: EnforceIo = { ...io, lstat: (path) => (path === '/opt' && ++reads > 1 ? { error: 'EIO' } : io.lstat!(path)) };
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, cwd: '/opt/mcpack-upstream/..' }]), flaky).failure).toBe(D.unexaminable('files', '/opt', 'EIO'));
+  });
+});
+
+// ─── The header read ───────────────────────────────────────────────────────────
+
+describe('EN-13b-9: the header test and the system\'s read (src/enforce/binary.ts)', () => {
+  it('nativeHeader: ELF and each Mach-O magic; anything else is not native', () => {
+    expect(nativeHeader(elf())).toBe('elf');
+    for (const magic of [0xfeedface, 0xfeedfacf, 0xcafebabe, 0xcafebabf]) {
+      expect(nativeHeader(machO(magic, false))).toBe('mach-o');
+      expect(nativeHeader(machO(magic, true))).toBe('mach-o');
+    }
+    for (const bytes of [script(), machO(0xfeedfacd, false), Uint8Array.from([0x7f, 0x45, 0x4c]), new Uint8Array(0)]) expect(nativeHeader(bytes)).toBeUndefined();
+    expect(HEADER_BYTES).toBe(64);
+  });
+
+  it('systemCommandHeader on real files: the first bytes; a short file whole; a FIFO, a directory, a link and a missing path refused', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcpack-upstream-'));
+    dirs.push(dir);
+    const long = Uint8Array.from([...elf(), ...new Uint8Array(100).fill(9)]);
+    writeFileSync(join(dir, 'server'), long);
+    writeFileSync(join(dir, 'short'), Uint8Array.from([0x7f, 0x45]));
+    symlinkSync(join(dir, 'server'), join(dir, 'link'));
+    mkdirSync(join(dir, 'sub'));
+    execFileSync('mkfifo', [join(dir, 'fifo')]);
+    expect(systemCommandHeader(join(dir, 'server'))).toEqual(long.slice(0, HEADER_BYTES));
+    expect(systemCommandHeader(join(dir, 'short'))).toEqual(Uint8Array.from([0x7f, 0x45]));
+    // Opened without blocking: a FIFO with no writer answers at once.
+    expect(systemCommandHeader(join(dir, 'fifo'))).toEqual({ error: 'not a regular file' });
+    expect(systemCommandHeader(join(dir, 'sub'))).toEqual({ error: 'not a regular file' });
+    expect(systemCommandHeader(join(dir, 'link'))).toEqual({ error: 'ELOOP' });
+    expect(systemCommandHeader(join(dir, 'missing'))).toEqual({ error: 'ENOENT' });
+  });
+
+  it('with no seam member the check reads the file itself (the header of a real file)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcpack-upstream-'));
+    dirs.push(dir);
+    const command = join(dir, 'files-server');
+    writeFileSync(command, elf(), { mode: 0o755 });
+    const io = { ...HEALTHY_IO, commandHeader: undefined, lstat: undefined, readlink: undefined, readdir: undefined, pathFacts: { ...FACTS, uid: process.geteuid?.() ?? GATE } };
+    const enforce = { ...REFERENCE, upstreamCode: [command], launcher: { ...REFERENCE.launcher, cwd: dir } };
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, command, args: [] }], enforce), io as EnforceIo).failure).toBeUndefined();
+    writeFileSync(command, script());
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, command, args: [] }], enforce), { ...io } as EnforceIo).failure).toBe(D.unsupported('files', command));
+  });
+});
+
+// ─── A proxy start ─────────────────────────────────────────────────────────────
+
+const FIXTURE = join(PROXY_FIXTURES, 'proxy-upstream.mjs');
+
+function startsIn(log: string): number {
+  return existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter((line) => line.includes('"start"')).length : 0;
+}
+
+describe('EN-13b-10: a proxy start (§1.5 steps 2 and 3): the upstream is judged before it starts and before a secret file is read', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mcpack-upstream-start-'));
+  dirs.push(root);
+
+  it('enforce: a refused upstream starts nothing and reads no secret file; the passing one starts', async () => {
+    const log = join(root, 'refused.log');
+    const refused: MCPackProxyConfig = {
+      allowAll: true,
+      enforce: { ...enforceFixture(), upstreamCode: [PROXY_FIXTURES, '/usr/bin/timeout'] },
+      upstreams: [
+        {
+          id: 'payments',
+          transport: 'stdio',
+          command: '/usr/bin/timeout',
+          args: ['10', process.execPath, FIXTURE, `--log=${log}`],
+          secretFiles: { UPSTREAM_TOKEN: join(root, 'missing-secret') },
+        },
+      ],
+    };
+    await expect(startProxy(refused, { enforceIo: ENFORCE_IO })).rejects.toThrow(
+      'MCPack: config.enforce is given, but the separate-OS-user check failed: upstream (upstream "payments" runs /usr/bin/timeout, an interpreter, launcher or process wrapper MCPack refuses in enforce mode).',
+    );
+    expect(startsIn(log)).toBe(0);
+
+    const okLog = join(root, 'ok.log');
+    const surface = await startProxy(
+      { allowAll: true, enforce: enforceFixture(), upstreams: [{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${okLog}`] }] },
+      { enforceIo: ENFORCE_IO },
+    );
+    try {
+      expect(surface.handle.metrics().copy).toMatchObject({ mode: 'enforce', enforcement: { checked: true, failed: [] } });
+      expect(startsIn(okLog)).toBe(1);
+    } finally {
+      await surface.handle.destroy();
+    }
+  }, SPAWN_TIMEOUT);
+
+  it('the proxy fixtures\' directory is enforceFixture()\'s upstreamCode', () => {
+    expect(enforceFixture().upstreamCode).toEqual([PROXY_FIXTURES]);
+    expect(PROXY_FIXTURES).toBe(fileURLToPath(new URL('./support', import.meta.url)));
+  });
+});
