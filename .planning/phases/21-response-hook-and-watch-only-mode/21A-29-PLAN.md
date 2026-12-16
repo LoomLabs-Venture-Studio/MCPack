@@ -155,3 +155,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-24a's review and the CI run on `0b602e7`), for the gate's list: (1) the host-action rule reads a key's last `/`-separated segment, so `x/www_authenticate/` (empty last segment; §3.2's syntax allows it) passes: as signed; tightening candidate: match the last non-empty segment (it only removes more; the board's call). (2) CI's durable latency step failed both N=32 cells on `0b602e7` with the runner's fsync p99 at 93 to 210 ms during the run (1.9 ms at the probe); the two pushes before passed. If it recurs on later heads, investigate against `a58cc87` on a quiet machine before calling it environment (the board asked for this step to be retested).
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-24b's review), for the gate's list: a watch copy's `authorized` and `completed` records carry `planId: null` even for a call that presented a matching plan (`src/pipeline/reserve.ts`, the watch path); the draft doesn't say what a watch record names (§2.3 covers declaring, not using a plan). Candidate: record the plan the call would have used, for the audit trail. Also confirm 21A-23's vectors are enforce records so the field's size doesn't move them.
+</cto_notes>
