@@ -64,6 +64,7 @@
 import { randomBytes } from 'node:crypto';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
+import { DEFAULT_HASH_ALG } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { escapeForDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
@@ -586,7 +587,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       role: record?.callerRole ?? null,
       ...(record === undefined ? { tool: '' } : toolRefOf(ctx.ring, record.tool)),
       // 19-15: a dead letter carried across a content-key switch names no argument hash in evidence (ADR-004 decision 9).
-      argHash: record === undefined ? null : fittingArgHash(ctx.ring, record.contentHash),
+      argHash: record === undefined ? null : fittingArgHash(ctx.ring, record.contentHash, DEFAULT_HASH_ALG),
       outcome,
       rulesFired: [...rules],
       planId: record?.planId ?? null,

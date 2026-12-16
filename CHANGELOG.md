@@ -432,6 +432,10 @@ Phase 19 (the full tables are in [`docs/manifest.md`](./docs/manifest.md#refusal
 - The checkpoint store's refusals (`MCPack: the journal ends at seq …, but the checkpoint store's latest checkpoint is seq …: …` and the others): see [`docs/evidence.md`](./docs/evidence.md#recovering-from-a-refusal).
 - `MCPack: config.evidence needs config.journal: …` and the other `MCPack: config.evidence.… …` messages: fix the named field.
 
+### Phase 21 (in progress)
+
+- **A run's `authorized` record carries the hold's content hash as `argHash` (B-21A-10).** Every record of a held call now names one hash: the held call's content hash (the tool's name and the canonical arguments), on `held`, `approval`, the run's or a dead letter's re-dispatch's `authorized`, and `completed`. A direct call keeps the hash of its canonical arguments. A reader that compared a run's `authorized.argHash` with a direct call's must compare it with the hold's. The operation record and the sealed result keep the argument hash.
+
 ## [1.1.1] - 2026-12-06
 
 Hygiene and security patch. The runtime changes are the role-resolution fixes under Security and the `getAnalytics()` and `search_tools` `limit` fixes under Fixed. Read the upgrade note before updating: some configurations that started under 1.1.0 now fail at setup. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no runtime dependencies were added or changed; dev dependencies were updated (see Dependencies/CI). `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.

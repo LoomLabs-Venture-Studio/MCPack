@@ -67,11 +67,11 @@ import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
-import { keyedDigest } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
-import { stateSealCounterStore } from '../holds/hold-store.js';
+import { fittingArgHash, stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
 import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
 import { CARRIED_KEY } from '../journal/chain.js';
@@ -147,6 +147,8 @@ export interface RunReservation {
   readonly notAfter: number;
   readonly holdId: string;
   readonly approval: ApprovalEvidence;
+  /** The hold's content hash: what the run's `authorized` record carries as `argHash` (contracts draft §5.1). */
+  readonly contentHash: KeyedDigest;
 }
 
 /**
@@ -550,7 +552,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly principal: Principal;
       readonly role: string | null | undefined;
       readonly tool: string;
-      readonly argHash: KeyedDigest;
+      readonly argHash: KeyedDigest | null;
       readonly outcome: Outcome;
       /** The first rule fired; none for a call of a tool with no rule (19-05). */
       readonly rule?: string;
@@ -941,7 +943,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
+    // Two hashes, named apart (contracts draft §5.1): the operation's argument hash, which the operation record
+    // stores, the reconcile compares and the sealed result binds, and the one a run's `authorized` record carries
+    // (the hold's content hash, as every record of a held call does).
     const argHash = argHashOf(ring, call);
+    const evidenceArgHash = run === undefined ? argHash : fittingArgHash(ring, run.contentHash, DEFAULT_HASH_ALG);
     const opKey = callOpKeyOf(ring, call);
     const expect: Record<string, number> = { [opKey]: 0 };
     const put: Record<string, unknown> = {};
@@ -1022,7 +1028,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
             principal: call.principal,
             role: call.role,
             tool: call.tool,
-            argHash,
+            argHash: evidenceArgHash,
             outcome: 'allow',
             rule: 'hold.run',
             planId: op.planId,

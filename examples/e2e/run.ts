@@ -675,11 +675,12 @@ try {
       earlyCheckBacks.length === 1 &&
       checkBackRecords.length === checkBacks &&
       refusedDeny.length === 1 &&
-      // The hold's own records name one request: the one held.
-      [approval!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
+      // The hold's own records name one request, in one form (contracts draft §5.1): the hold's content hash, the run's
+      // authorized record and its completed record included.
+      [approval!, run!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
     'auditor',
     `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then its completed (hold.completed, of the run's decision) and the refused deny (approval.already_decided); ` +
-      `the approval (static, selfApproval false) just before the authorized, both naming the statement digest the approver was shown; one argHash on the held, approval and completed records; ` +
+      `the approval (static, selfApproval false) just before the authorized, both naming the statement digest the approver was shown; one argHash on the held, approval, authorized, completed and refused records; ` +
       `denied (hold.check_back) for the early check-back, ${checkBacks} in all`,
     JSON.stringify(
       caller

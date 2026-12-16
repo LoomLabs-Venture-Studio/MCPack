@@ -27,7 +27,7 @@ import { keyedDigest } from '../src/crypto/digest.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { createGate } from '../src/gate.js';
 import type { GateOptions } from '../src/gate.js';
-import { holdKeyOf } from '../src/holds/hold-store.js';
+import { fittingArgHash, holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { ephemeralKeyRing, keyCheckValue } from '../src/keys/provider.js';
@@ -997,5 +997,18 @@ describe('T-S2: caller-controlled sizes are bounded or refused before persisting
     const [record] = await f.callers();
     expect(record).toMatchObject({ phase: 'denied', holdId: null, rulesFired: ['hold.check_back'] });
     expect(JSON.stringify(record)).not.toContain('zzzz');
+  });
+});
+
+// ─── 21A-05: fittingArgHash by hash setting (contracts draft §5.1) ────────────
+
+describe('21A-05: fittingArgHash names the method it was given', () => {
+  it.each(['sha256', 'sha384', 'sha512'] as const)('%s: a hash made under the active key and this method is kept; another method or another key gives null', (alg) => {
+    const active = ring('c1');
+    const hash = keyedDigest(active, 'label', Buffer.from('x'), alg);
+    expect(hash.startsWith(`hmac-${alg}:c1:`)).toBe(true);
+    expect(fittingArgHash(active, hash, alg)).toBe(hash);
+    for (const other of (['sha256', 'sha384', 'sha512'] as const).filter((a) => a !== alg)) expect(fittingArgHash(active, hash, other)).toBeNull();
+    expect(fittingArgHash(ring('c2'), hash, alg)).toBeNull();
   });
 });

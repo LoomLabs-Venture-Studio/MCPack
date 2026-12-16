@@ -413,7 +413,7 @@ export type CallerEvidenceRecord = EvidenceBase & {
   /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role. On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
   readonly role: string | null;
   readonly delegation?: readonly string[];
-  /** Keyed hash of the canonical arguments under the content key. Null when there are none, or they never parsed. */
+  /** Keyed hash under the content key. A direct or watch call's records: the hash of the canonical arguments. A held call's records, its run's `authorized` included: the hold's content hash (the tool's name and the canonical arguments), or null once the active content key isn't the one that made it. A plan's: its request hash. Null when there are none, or they never parsed. */
   readonly argHash: KeyedDigest | null;
   /** The arguments, only under the `'raw'` evidence profile. */
   readonly args?: unknown;

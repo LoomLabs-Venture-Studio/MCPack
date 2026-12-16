@@ -30,7 +30,7 @@ import type { ApprovalDecisionRequest } from '../src/approvals/rule-ar.js';
 import { createRunner, RUN_DEADLINE_MARGIN_MS, RUN_FAILED_TEXT } from '../src/approvals/run.js';
 import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/statement.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
-import { createHoldStore, holdKeyOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
+import { contentHashOf, createHoldStore, holdKeyOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest, StoredResult } from '../src/holds/hold-store.js';
 import { createPlanStore, planKeyOf, principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
@@ -1543,5 +1543,27 @@ describe('B-20-11: an engine approver role outside config.roles is an engine err
     expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny']]);
     approverRole = 'lead';
     expect(json(await declare()).status).toBe('held');
+  });
+});
+
+// ─── 21A-05: one argHash form for a held call (draft §5.1) ───
+
+describe('21A-05: argHash on a run on approval', () => {
+  it('§5.1: held.argHash, the run\'s authorized.argHash and its completed.argHash are the hold\'s content hash; a direct call keeps the argument hash', async () => {
+    const f = fixture();
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    const content = (await f.record(holdId)).contentHash;
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const mine = (await f.evidence()).filter((e) => e.holdId === holdId);
+    for (const phase of ['held', 'authorized', 'completed']) {
+      expect([phase, mine.find((e) => e.phase === phase)!.argHash]).toEqual([phase, content]);
+    }
+    // A direct call's records name the argument hash, never the content hash.
+    await f.call(ALICE, 'note', { text: 'hi' });
+    const direct = (await f.evidence()).filter((e) => e.tool === 'note');
+    expect(direct.map((e) => e.phase).sort()).toEqual(['authorized', 'completed']);
+    expect(new Set(direct.map((e) => e.argHash)).size).toBe(1);
+    expect(direct[0]!.argHash).not.toBe(contentHashOf(f.content, 'note', canonicalise({ text: 'hi' })));
   });
 });

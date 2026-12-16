@@ -54,8 +54,8 @@ import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
-import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
-import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
+import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
 import { admitPrincipal } from '../identity/limits.js';
@@ -222,10 +222,14 @@ export function callerKeysFor(ring: LoadedKeyRing, principal: Principal, stored:
  * dead letter carried across a content-key switch keeps its old hash in its
  * own record only; evidence about it after the switch names no argument hash.
  *
+ * `alg` is the active hash setting's algorithm: the hash is named
+ * `hmac-<alg>:<key ID>:`, so one made under another method counts as made
+ * under another key (21A-05; contracts draft §5.1).
+ *
  * @since v2.0 (Phase 19)
  */
-export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest): KeyedDigest | null {
-  return hash.startsWith(`hmac-sha384:${ring.active.id}:`) ? hash : null;
+export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest, alg: HashAlg): KeyedDigest | null {
+  return hash.startsWith(`hmac-${alg}:${ring.active.id}:`) ? hash : null;
 }
 
 /** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
@@ -835,7 +839,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       principalKey: record.principalKey,
       role: record.callerRole ?? null,
       ...toolRefOf(opts.contentKey(), record.tool),
-      argHash: fittingArgHash(opts.contentKey(), record.contentHash),
+      argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
       rulesFired: [rule, ...also],
       planId: record.planId,
@@ -1007,7 +1011,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           principalKey: record.principalKey,
           role: record.callerRole ?? null,
           tool: record.tool,
-          argHash: fittingArgHash(opts.contentKey(), record.contentHash),
+          argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
           outcome: 'deny',
           rulesFired: ['hold.expired'],
           planId: record.planId,

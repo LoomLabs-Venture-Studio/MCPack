@@ -44,6 +44,7 @@ import {
   resultKeyOf,
 } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest } from '../src/holds/hold-store.js';
+import { CARRIED_KEY } from '../src/journal/chain.js';
 import { createIdentityRuntime } from '../src/identity/resolver.js';
 import { snapshotIdentityConfig } from '../src/identity/config.js';
 import { configKeyProvider, keyCheckValue, loadDeploymentKeys } from '../src/keys/index.js';
@@ -1807,5 +1808,48 @@ describe('dead letters: an operator from outside goes through the identity check
     expect((await f.gate.approvals.deadLetters(plain)).items).toHaveLength(1);
     expect(await f.view(plain, holdId)).toBeDefined();
     expect(await f.act(plain, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
+});
+
+// ─── 21A-05: one argHash form (contracts draft §5.1) ───
+
+describe('21A-05: a dead letter\'s records', () => {
+  it('§5.1: a re-dispatch\'s dead_letter and authorized records carry the hold\'s content hash, as its held and completed records do', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const content = (await f.record(holdId)).contentHash;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+    await f.settled();
+    const mine = (await f.evidence()).filter((e) => e.holdId === holdId);
+    const hashes = (phase: string): (string | null)[] => mine.filter((e) => e.phase === phase).map((e) => e.argHash);
+    expect(hashes('authorized')).toEqual([content, content]);
+    expect(hashes('held')).toEqual([content]);
+    expect(hashes('dead_letter')).toEqual([content]);
+    expect(hashes('uncertain')).toEqual([content, content]);
+  });
+
+  it('§5.1: across a content-key switch the records name no hash (it was made under the earlier key), and link by holdId', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter({ answer: 'late answer' });
+    const record = await f.record(holdId);
+    const key = new Uint8Array(randomBytes(32));
+    const next: LoadedKey = Object.freeze({ id: 'next', key, checkValue: keyCheckValue(key) });
+    const switched: LoadedKeyRing = Object.freeze({
+      active: next,
+      retired: Object.freeze([f.content.active]),
+      byId: (id: string) => (id === next.id ? next : f.content.byId(id)),
+    });
+    const holdKey = holdKeyOf(f.content, holdId);
+    await f.memory.commit({ put: { [CARRIED_KEY]: { v: 0, items: { [holdKey]: { alg: 'sha384', contentKeyId: f.content.active.id, principalKeyId: 'p1' } } } } });
+    const executionId = record.executions[0]!.id;
+    const settle = async (contentKey: LoadedKeyRing) => {
+      const holds = createHoldStore({ store: f.memory, contentKey: () => contentKey, requestKey: () => f.keys.request, now: () => f.now() });
+      const parts = await holds.executionParts({
+        holdId, executionId, outcome: 'completed', result: { content: [{ type: 'text', text: 'late answer' }] }, decisionId: 'dec_late', late: true, now: f.now(),
+      });
+      return parts!.evidence.map((e) => (e as CallerEvidenceRecord).argHash);
+    };
+    expect(await settle(switched)).toEqual([null]);
+    expect(await settle(f.content)).toEqual([record.contentHash]);
   });
 });

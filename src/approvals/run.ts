@@ -432,6 +432,7 @@ export function createRunner(opts: RunnerOptions): Runner {
       notAfter: input.notAfter ?? record.expiresAt,
       holdId,
       approval: input.approval,
+      contentHash: record.contentHash,
     });
     if (typeof outcome !== 'object' || outcome.kind === 'retry') return { kind: 'retry' };
     if (outcome.kind === 'refused') {
