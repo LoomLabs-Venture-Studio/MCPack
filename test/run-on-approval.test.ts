@@ -136,17 +136,19 @@ const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0
 
 /** A test engine whose answer the test sets: allow, deny, a hold for given rules and role, an error, or no answer. */
 function testEngine() {
-  const state: { mode: 'allow' | 'deny' | 'hold' | 'throw' | 'hang'; rules: string[]; role: string } = { mode: 'allow', rules: ['risk.a'], role: 'finance' };
+  const state: { mode: 'allow' | 'deny' | 'hold' | 'throw' | 'hang'; rules: string[]; role: string | undefined; scores: Record<string, number> } = {
+    mode: 'allow', rules: ['risk.a'], role: 'finance', scores: {},
+  };
   const engine: RiskEngine = {
     name: 'test-engine',
     version: '1',
     evaluateCall(ctx) {
-      const base = { decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'test-engine', version: '1' }, scores: {} };
+      const base = { decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'test-engine', version: '1' }, scores: state.scores };
       switch (state.mode) {
         case 'deny':
           return { ...base, outcome: 'deny', rulesFired: [{ id: 'risk.deny' }] } as Decision;
         case 'hold':
-          return { ...base, outcome: 'hold', rulesFired: state.rules.map((id) => ({ id })), hold: { reason: 'test', approverRole: state.role } } as Decision;
+          return { ...base, outcome: 'hold', rulesFired: state.rules.map((id) => ({ id })), hold: { reason: 'test', ...(state.role === undefined ? {} : { approverRole: state.role }) } } as Decision;
         case 'throw':
           throw new Error('engine broke');
         case 'hang':
@@ -1614,5 +1616,82 @@ describe('21A-05: argHash and toolError on a run on approval', () => {
     await f.call(ALICE, 'note', { text: 'b' });
     const fine = (await f.evidence()).filter((e) => e.tool === 'note' && e.phase === 'completed' && !('toolError' in e));
     expect(fine).toHaveLength(1);
+  });
+});
+
+describe('21A-06: stage 7 scores in records (contracts draft 5.2)', () => {
+  const scoresOf = async (f: ReturnType<typeof fixture>, phase: string): Promise<(Record<string, number> | undefined)[]> =>
+    (await f.evidence()).filter((e) => e.phase === phase).map((e) => e.scores);
+
+  it('a held call\'s record and a direct call\'s authorized record carry the scores, sorted; the hold\'s run, its completion and its approval carry none', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle(['wire_funds']);
+    state.mode = 'hold';
+    state.scores = { zeta: 0.5, alpha: -2 };
+    const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+    const held = (await f.evidence()).find((e) => e.phase === 'held')!;
+    expect(held.scores).toEqual({ alpha: -2, zeta: 0.5 });
+    expect(Object.keys(held.scores!)).toEqual(['alpha', 'zeta']);
+    // The run re-checks under the same engine and scores; its records carry none.
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const phases = (await f.evidence()).filter((e) => e.holdId === holdId);
+    expect(phases.map((e) => e.phase).sort()).toEqual(['approval', 'authorized', 'completed', 'held']);
+    expect(phases.filter((e) => e.phase !== 'held').map((e) => e.scores)).toEqual([undefined, undefined, undefined]);
+    // A direct call, reserved: its authorized record has the scores, its completed record has none.
+    state.mode = 'allow';
+    state.scores = { risk: 3 };
+    expect(textOf(await f.call(ALICE, 'wire_funds', { amount: 5, plan_handle: handle }))).toBe('done wire_funds');
+    const direct = (await f.evidence()).filter((e) => e.phase === 'authorized' && e.rulesFired[0] === 'quota.reserved');
+    expect(direct.map((e) => e.scores)).toEqual([{ risk: 3 }]);
+    expect((await f.evidence()).filter((e) => e.phase === 'completed' && e.holdId === null).map((e) => e.scores)).toEqual([undefined]);
+  });
+
+  it('a call with nothing to reserve (no plan, no cap) keeps the scores on its authorized record', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.scores = { n: 1 };
+    expect(textOf(await f.call(ALICE, 'note', { text: 'x' }))).toBe('done note');
+    expect(await scoresOf(f, 'authorized')).toEqual([{ n: 1 }]);
+    expect(await scoresOf(f, 'completed')).toEqual([undefined]);
+  });
+
+  it('absent when the engine gives none', async () => {
+    const { engine } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    expect(textOf(await f.call(ALICE, 'note', { text: 'x' }))).toBe('done note');
+    const [record] = (await f.evidence()).filter((e) => e.phase === 'authorized');
+    expect(Object.hasOwn(record!, 'scores')).toBe(false);
+  });
+
+  it('a denial at stage 7 carries the scores; a refusal at stage 5 or 8 carries none', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle(['wire_funds']);
+    state.mode = 'deny';
+    state.scores = { d: 9 };
+    await f.call(ALICE, 'wire_funds', { amount: 1, plan_handle: handle });
+    // Stage 5: the arguments don't parse, no engine runs.
+    await f.call(ALICE, 'wire_funds', { amount: 'many', plan_handle: handle });
+    // Stage 8: the engine holds and names no approver role, and the tool's rule names none: hold.no_approver.
+    state.mode = 'hold';
+    state.role = undefined;
+    await f.call(ALICE, 'wire_funds', { amount: 2, plan_handle: handle });
+    const denied = (await f.evidence()).filter((e) => e.phase === 'denied');
+    expect(denied.map((e) => [e.rulesFired[0], e.scores])).toEqual(
+      expect.arrayContaining([['risk.deny', { d: 9 }], ['hold.no_approver', undefined]]),
+    );
+    expect(denied.filter((e) => e.rulesFired[0]?.startsWith('args.')).map((e) => e.scores)).toEqual([undefined]);
+    expect(denied).toHaveLength(3);
+  });
+
+  it('17 names: the first 16 in sorted order', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const names = Array.from({ length: 17 }, (_, i) => `s${String(i).padStart(2, '0')}`);
+    state.scores = Object.fromEntries([...names].reverse().map((n, i) => [n, i]));
+    expect(textOf(await f.call(ALICE, 'note', { text: 'x' }))).toBe('done note');
+    expect(Object.keys((await f.evidence()).find((e) => e.phase === 'authorized')!.scores!)).toEqual(names.slice(0, 16));
   });
 });

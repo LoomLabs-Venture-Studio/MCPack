@@ -336,7 +336,7 @@ describe('enforce-mode store guard', () => {
     expect(() => assemble({ allowAll: true, riskEngine: engine }, { ...input, store: createMemoryStateStore() })).toThrow(REFUSAL);
     expect(() => assemble({ allowAll: true, riskEngine: null as unknown as RiskEngine }, input)).toThrow(JOURNAL_REFUSAL);
     const ok = assemble({ allowAll: true, riskEngine: engine }, { ...input, store: createTestMemoryStateStore() });
-    expect(ok.riskEngine).toBe(engine);
+    expect(ok.riskEngine).toMatchObject({ name: 'always-allow', version: '1' }); // the frozen copy (21A-06)
     ok.handle.destroy();
     // Watch mode doesn't exist at startup yet: it is refused on its own, before the guard.
     expect(() => assemble({ allowAll: true, mode: 'watch', riskEngine: engine }, input)).toThrow(/watch-only mode is not available yet/);

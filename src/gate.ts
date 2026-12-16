@@ -1001,6 +1001,8 @@ export function createGate(opts: GateOptions): Gate {
     readonly known: boolean;
     readonly rulesFired: readonly string[];
     readonly call?: StagedCall | undefined;
+    /** Stage 7's scores, only for a refusal at stage 7 (contracts draft 5.2); never for stage 8 or 9. */
+    readonly scores?: Readonly<Record<string, number>> | undefined;
   }): Promise<void> => {
     const ring = contentKey();
     const { call } = input;
@@ -1026,6 +1028,7 @@ export function createGate(opts: GateOptions): Gate {
       ...(call !== undefined && profile === 'raw' ? { args: rawArgs(call) } : {}),
       outcome: 'deny',
       rulesFired: input.rulesFired,
+      ...(input.scores === undefined ? {} : { scores: input.scores }),
       planId: call?.plan?.id ?? null,
       holdId: null,
       policyHash: policy,
@@ -1251,7 +1254,7 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
-      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call });
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call, scores: outcome.stage === 7 ? outcome.call?.scores : undefined });
     }
     if (outcome.stage === 2) return deny(name);
     if (prompt !== undefined && !retry && outcome.stage === 8) {

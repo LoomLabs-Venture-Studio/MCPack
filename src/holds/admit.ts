@@ -564,6 +564,7 @@ export function createHoldAdmission(
           argHash: contentHash,
           outcome: 'hold',
           rulesFired: holdRules,
+          ...(call.scores === undefined ? {} : { scores: call.scores }),
           planId,
           holdId,
           policyHash,
