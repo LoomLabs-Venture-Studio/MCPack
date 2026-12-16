@@ -830,6 +830,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     now: number,
     rule: string,
     also: readonly string[] = [],
+    toolError = false,
   ): CallerEvidenceRecord =>
     buildCallerEvidence({
       ts: now,
@@ -847,6 +848,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       policyHash: record.policyHash,
       // The hold's own facts; the evidence profile decides whether they are written (19-05).
       facts: record.facts,
+      // The tool's own error answer (contracts draft §5.4); only ever `true`, and only on `completed`.
+      ...(toolError && phase === 'completed' ? { toolError: true as const } : {}),
     });
 
   /**
@@ -894,6 +897,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     if (execution === undefined) return undefined;
     const latest = at === record.executions.length - 1;
     const errorRule = input.errorClass === undefined ? [] : [`hold.${input.errorClass}`];
+    // By origin (§5.4): the tool answered with an error, never a failure MCPack made itself (`noAnswer`).
+    const toolError = input.noAnswer !== true && input.result?.isError === true;
     const earlier = latest ? [] : ['hold.earlier_execution'];
     const settledFirst = execution.outcome === 'settled_done' || execution.outcome === 'settled_not_done';
     const afterUncertain = execution.outcome === 'uncertain' && outcome === 'uncertain';
@@ -913,7 +918,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       contradicted = execution.outcome === 'settled_not_done' && outcome === 'completed';
       if (!contradicted) {
         // Evidence only: one completed record; the execution, the hold and the operation stay as settled.
-        const evidence = evidenceFor(holdId, record, 'completed', evidenceId, now, `hold.${outcome}`, [...errorRule, `hold.after_${execution.outcome}`, ...earlier]);
+        const evidence = evidenceFor(holdId, record, 'completed', evidenceId, now, `hold.${outcome}`, [...errorRule, `hold.after_${execution.outcome}`, ...earlier], toolError);
         if (await written(evidence)) return undefined;
         return { expect: { [key]: version }, put: {}, evidence: [evidence], events: [] };
       }
@@ -984,12 +989,21 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       expect: { [key]: version },
       put,
       evidence: [
-        evidenceFor(holdId, record, phase, evidenceId, now, `hold.${outcome}`, [
-          ...errorRule,
-          // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
-          ...(contradicted ? ['settlement.contradicted'] : []),
-          ...earlier,
-        ]),
+        evidenceFor(
+          holdId,
+          record,
+          phase,
+          evidenceId,
+          now,
+          `hold.${outcome}`,
+          [
+            ...errorRule,
+            // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
+            ...(contradicted ? ['settlement.contradicted'] : []),
+            ...earlier,
+          ],
+          toolError,
+        ),
       ],
       events,
     };

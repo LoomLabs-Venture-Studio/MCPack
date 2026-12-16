@@ -1811,7 +1811,7 @@ describe('dead letters: an operator from outside goes through the identity check
   });
 });
 
-// ─── 21A-05: one argHash form (contracts draft §5.1) ───
+// ─── 21A-05: one argHash form, toolError by origin, the execution ID bound (contracts draft §5.1, §5.3, §5.4) ───
 
 describe('21A-05: a dead letter\'s records', () => {
   it('§5.1: a re-dispatch\'s dead_letter and authorized records carry the hold\'s content hash, as its held and completed records do', async () => {
@@ -1851,5 +1851,45 @@ describe('21A-05: a dead letter\'s records', () => {
     };
     expect(await settle(switched)).toEqual([null]);
     expect(await settle(f.content)).toEqual([record.contentHash]);
+  });
+
+  it('§5.4: after an operator settled it, a late tool error sets toolError on the completed record, a late success does not; after uncertain, a tool error is an uncertain record without it', async () => {
+    const f = fixture();
+    const failed = await f.deadLetter({ answer: toolError('declined late') });
+    expect(await f.act(OVERRIDER, failed.holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    f.release();
+    await f.settled();
+    const fine = await f.deadLetter({ args: { invoice_id: 'inv-5', amount: 20_000 }, answer: 'late answer' });
+    expect(await f.act(OPERATOR, fine.holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    f.release();
+    await f.settled();
+    const completed = (id: string) => f.evidence('completed').then((all) => all.filter((e) => e.holdId === id));
+    expect(await completed(failed.holdId)).toEqual([expect.objectContaining({ rulesFired: ['hold.uncertain', 'hold.tool_error', 'hold.after_settled_not_done'], toolError: true })]);
+    expect(await completed(fine.holdId)).toEqual([expect.objectContaining({ rulesFired: ['hold.completed', 'hold.after_settled_done'] })]);
+    expect((await completed(fine.holdId))[0]).not.toHaveProperty('toolError');
+
+    const g = fixture();
+    const late = await g.deadLetter({ answer: toolError('declined after uncertain') });
+    g.release();
+    await g.settled();
+    const uncertain = (await g.evidence('uncertain')).filter((e) => e.holdId === late.holdId && e.rulesFired.includes('hold.after_uncertain'));
+    expect(uncertain).toHaveLength(1);
+    expect(uncertain[0]).not.toHaveProperty('toolError');
+  });
+
+  it('§5.3: an action\'s executionId is 1 to 64 bytes of [A-Za-z0-9_-], else a TypeError before anything is read or recorded', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const before = (await f.evidence()).length;
+    for (const executionId of ['', 'a'.repeat(65), 'exe.one', 'exe one', 'exe\u00e9', 'exe/one']) {
+      await expect(f.act(OPERATOR, holdId, { action: 'redispatch', executionId })).rejects.toThrow(TypeError);
+    }
+    expect((await f.evidence()).length).toBe(before);
+    // At the bound and with every allowed character: a well-formed action naming no execution of the hold.
+    for (const executionId of ['a', 'a'.repeat(64), 'Az09_-']) {
+      expect(await f.act(OPERATOR, holdId, { action: 'redispatch', executionId })).toEqual({ ok: false, reason: 'stale_execution' });
+    }
+    // A minted ID passes.
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
   });
 });

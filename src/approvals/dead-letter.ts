@@ -309,6 +309,8 @@ const ACTION_KEYS: Readonly<Record<DeadLetterAction['action'], ReadonlySet<strin
 });
 /** A result or proof reference (ADR-004 `ApprovalEvidence.resultRef`): ASCII, so characters are bytes. */
 const REF = new RegExp(`^[A-Za-z0-9._:/-]{1,${PERSISTED_LIMITS.resultRefBytes}}$`);
+/** An execution ID as an action names it (contracts draft §5.3): 1 to 64 bytes of `[A-Za-z0-9_-]`; MCPack mints `exe_` and 22 base64url characters. */
+const EXECUTION_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SHAPE_ERROR =
   'MCPack: a dead-letter action must be { action: "settle_done" | "settle_not_done" | "redispatch", executionId, statementDigest, ' +
   'resultRef? (settle_done), proofRef? and reason? (settle_not_done), attestation? }, with nothing else.';
@@ -328,7 +330,7 @@ function parseAction(raw: unknown): ParsedAction {
     if (typeof value !== 'string' || !REF.test(value)) throw new TypeError(SHAPE_ERROR);
     return value;
   };
-  if (typeof raw.executionId !== 'string') throw new TypeError(SHAPE_ERROR);
+  if (typeof raw.executionId !== 'string' || !EXECUTION_ID.test(raw.executionId)) throw new TypeError(SHAPE_ERROR);
   const resultRef = ref(raw.resultRef);
   const proofRef = ref(raw.proofRef);
   if (raw.reason !== undefined && typeof raw.reason !== 'string') throw new TypeError(SHAPE_ERROR);

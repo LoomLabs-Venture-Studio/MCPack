@@ -123,6 +123,15 @@ describe('usageEventOf: what each evidence record is', () => {
     expect(Object.keys(event!).sort()).toEqual(['role', 'tool', 'ts', 'type']);
   });
 
+  it('21A-05: toolError changes nothing: an allowed completed record is a call whatever it says, a late tool error included, and the event carries no flag; a deny one is still no call', () => {
+    for (const rule of ['quota.completed', 'quota.completed_late', 'hold.failed']) {
+      const event = usageEventOf(caller({ rulesFired: [rule], toolError: true }));
+      expect(event).toEqual({ type: 'call', tool: 'refund_payment', role: 'support-agent', ts: 1_765_270_000_123 });
+      expect(usageEventOf(caller({ rulesFired: [rule] }))).toEqual(event);
+    }
+    expect(usageEventOf(caller({ outcome: 'deny', rulesFired: ['quota.failed'], toolError: true }))).toBeUndefined();
+  });
+
   it('a completed record with outcome deny is no call (a failed side-effect-free call, a run refused at run time, an operator release)', () => {
     for (const rule of ['quota.failed', 'hold.refused', 'quota.operator_release']) {
       expect(usageEventOf(caller({ outcome: 'deny', rulesFired: [rule] }))).toBeUndefined();

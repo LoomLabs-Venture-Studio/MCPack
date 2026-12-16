@@ -430,6 +430,8 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly facts: Facts | null;
   /** On `approval` and `dead_letter` records, and on the `authorized` record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged. */
   readonly approval?: ApprovalEvidence;
+  /** [PROVISIONAL] (docs/contracts.md §0.4), expected to be settled when 21B freezes the record: on a `completed` record only, `true` when the tool's own result was an error (`isError`). Never set for a failure MCPack made itself, never `false`, never on `uncertain`. */
+  readonly toolError?: true;
 } & ToolRef;
 
 /** A gate record: about the gate, with no caller, tool, arguments, outcome or rules. */
