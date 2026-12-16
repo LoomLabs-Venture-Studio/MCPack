@@ -70,6 +70,7 @@ import { readUpstreams } from '../src/proxy.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
 import { faultFs } from './support/fault-fs.js';
@@ -1082,7 +1083,7 @@ describe('BIN-5: manifest hash', () => {
     const other = manifestFile(JSON.stringify(reordered));
     expect((await cli(['manifest', 'hash', other])).stdout).toBe(`${hash}\n`);
     for (const path of [file, other]) {
-      const assembled = assemble({ roles: ROLES, keys, manifest: { file: path, hash: hash as never } }, {
+      const assembled = assembleEnforcing({ roles: ROLES, keys, manifest: { file: path, hash: hash as never } }, {
         ...createBuildBackend(TOOLS),
         serverInfo: { name: 'payments', version: '1.0.0' },
         store: productionStore(),

@@ -11,6 +11,7 @@ import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from '../
 import { withRecords } from '../src/state/records.js';
 import { HASH_ALGS } from '../src/state/store.js';
 import type { StateStore } from '../src/state/store.js';
+import type { MCPackConfig } from '../src/types.js';
 import { assertStoreAllowed, createTestMemoryStateStore } from '../src/state/test-only.js';
 import { manualClock, runStoreContract, sampleEvent, sampleEvidence } from './support/store-contract.js';
 
@@ -266,18 +267,17 @@ describe('enforce-mode store guard', () => {
   const processShared: StateStore = { ...createMemoryStateStore(), durability: 'durable', sharing: 'process' };
 
   it('SS-7: enforce mode with a rulebook refuses the memory store; the test-only factory passes', () => {
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: RULEBOOK, store: createMemoryStateStore() })).toThrow(
+    expect(() => assertStoreAllowed({ rulebook: RULEBOOK, store: createMemoryStateStore() })).toThrow(
       REFUSAL,
     );
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: RULEBOOK, store: undefined })).toThrow(REFUSAL);
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: RULEBOOK, store: processShared })).toThrow(REFUSAL);
+    expect(() => assertStoreAllowed({ rulebook: RULEBOOK, store: undefined })).toThrow(REFUSAL);
+    expect(() => assertStoreAllowed({ rulebook: RULEBOOK, store: processShared })).toThrow(REFUSAL);
     expect(() =>
-      assertStoreAllowed({ mode: 'enforce', rulebook: RULEBOOK, store: createTestMemoryStateStore() }),
+      assertStoreAllowed({ rulebook: RULEBOOK, store: createTestMemoryStateStore() }),
     ).not.toThrow();
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: RULEBOOK, store: durable })).not.toThrow();
-    // No rulebook, or watch mode: nothing to guard.
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: undefined, store: createMemoryStateStore() })).not.toThrow();
-    expect(() => assertStoreAllowed({ mode: 'watch', rulebook: RULEBOOK, store: createMemoryStateStore() })).not.toThrow();
+    expect(() => assertStoreAllowed({ rulebook: RULEBOOK, store: durable })).not.toThrow();
+    // No rulebook: nothing to guard (the guard is the same in watch mode: test/enforce-config.test.ts).
+    expect(() => assertStoreAllowed({ rulebook: undefined, store: createMemoryStateStore() })).not.toThrow();
 
     // assemble() runs the guard before anything else is built.
     const backend: ToolBackend = { call: async () => ({ content: [] }) };
@@ -306,22 +306,19 @@ describe('enforce-mode store guard', () => {
       }),
     };
     // The guard itself: a risk engine alone is enough to guard.
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: undefined })).toThrow(REFUSAL);
+    expect(() => assertStoreAllowed({ rulebook: undefined, riskEngine: engine, store: undefined })).toThrow(REFUSAL);
     expect(() =>
-      assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: createMemoryStateStore() }),
+      assertStoreAllowed({ rulebook: undefined, riskEngine: engine, store: createMemoryStateStore() }),
     ).toThrow(REFUSAL);
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: processShared })).toThrow(
+    expect(() => assertStoreAllowed({ rulebook: undefined, riskEngine: engine, store: processShared })).toThrow(
       REFUSAL,
     );
     expect(() =>
-      assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: createTestMemoryStateStore() }),
+      assertStoreAllowed({ rulebook: undefined, riskEngine: engine, store: createTestMemoryStateStore() }),
     ).not.toThrow();
-    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: durable })).not.toThrow();
+    expect(() => assertStoreAllowed({ rulebook: undefined, riskEngine: engine, store: durable })).not.toThrow();
     expect(() =>
-      assertStoreAllowed({ mode: 'watch', rulebook: undefined, riskEngine: engine, store: createMemoryStateStore() }),
-    ).not.toThrow();
-    expect(() =>
-      assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: undefined, store: createMemoryStateStore() }),
+      assertStoreAllowed({ rulebook: undefined, riskEngine: undefined, store: createMemoryStateStore() }),
     ).not.toThrow();
 
     // At startup, through assemble(): config.riskEngine alone, on the default or the memory store, is refused
@@ -338,8 +335,8 @@ describe('enforce-mode store guard', () => {
     const ok = assemble({ allowAll: true, riskEngine: engine }, { ...input, store: createTestMemoryStateStore() });
     expect(ok.riskEngine).toMatchObject({ name: 'always-allow', version: '1' }); // the frozen copy (21A-06)
     ok.handle.destroy();
-    // Watch mode doesn't exist at startup yet: it is refused on its own, before the guard.
-    expect(() => assemble({ allowAll: true, mode: 'watch', riskEngine: engine }, input)).toThrow(/watch-only mode is not available yet/);
+    // `config.mode` is gone (A-25): refused with its own text, before the guard.
+    expect(() => assemble({ allowAll: true, mode: 'watch', riskEngine: engine } as unknown as MCPackConfig, input)).toThrow(/config\.mode is gone in 2\.0/);
 
     // Through the public entry point: the deployment the 18-21 review found starts no more.
     await expect(

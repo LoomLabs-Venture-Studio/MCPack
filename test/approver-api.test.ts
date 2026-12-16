@@ -43,6 +43,7 @@ import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, CallerEvidenceRecord, StateStore } from '../src/state/store.js';
@@ -221,7 +222,7 @@ async function deployment(input: DeploymentInput = {}) {
     ...input.extra,
   };
   const assembled: Assembled = await startAssembled(
-    assemble(config, {
+    assembleEnforcing(config, {
       ...createBuildBackend(tools),
       serverInfo: { name: 'approver-api-test', version: '1.0.0' },
       store,

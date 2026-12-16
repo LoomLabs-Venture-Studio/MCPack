@@ -55,7 +55,8 @@ import type { OperationRecord } from '../src/pipeline/reserve.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
-import { assemble, createSweepDuty, startAssembled } from '../src/serve.js';
+import { createSweepDuty, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
@@ -1378,7 +1379,7 @@ describe('the sweep duty in a served copy (19-FIX-duties N-3)', () => {
       },
     };
     const locks = lockTable().provider();
-    const assembled = assemble(
+    const assembled = assembleEnforcing(
       {
         roles: { agent: { tools: '*' } },
         defaultRole: 'agent',

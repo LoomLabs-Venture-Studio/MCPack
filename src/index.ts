@@ -5,6 +5,8 @@ export { createMCPackProxy } from './proxy.js';
 
 export type {
   MCPackConfig,
+  // Phase 21 — enforce mode's configuration (21A-09a; contracts draft §1.2)
+  EnforceConfig,
   MCPackServerConfig,
   MCPackToolDefinition,
   MCPackHandlerContext,

@@ -142,23 +142,6 @@ export interface IdentitySnapshot {
 // ─── Public API ───
 
 /**
- * Validate the gate mode. Phase 17 implements only `'enforce'`, the default
- * (D-17-20); `'watch'` is refused until watch-only mode exists.
- *
- * @since v2.0 (Phase 17)
- */
-export function resolveGateMode(mode: unknown): 'enforce' {
-  if (mode === undefined || mode === 'enforce') return 'enforce';
-  if (mode === 'watch') {
-    throw new Error(
-      'MCPack: config.mode is "watch", but watch-only mode is not available yet. ' +
-        "Use 'enforce' or leave mode out.",
-    );
-  }
-  throw new Error(`MCPack: config.mode must be 'enforce' (the default), but it is ${describeValue(mode)}.`);
-}
-
-/**
  * True when a person source names a claim. An own-property check, so a
  * `claim` inherited from a polluted Object.prototype never turns a resolver
  * source into a claim source (QA W3-L1).
@@ -184,8 +167,7 @@ export function isClaimPersonSource(source: PersonSource): source is { readonly 
  *
  * @since v2.0 (Phase 17)
  */
-export function snapshotIdentityConfig(input: IdentityConfig | undefined, opts: { mode: 'enforce' }): IdentitySnapshot {
-  resolveGateMode(own(opts, 'mode'));
+export function snapshotIdentityConfig(input: IdentityConfig | undefined): IdentitySnapshot {
   if (input === undefined) {
     return Object.freeze({
       issuers: new ReadonlyIssuerMap([]),

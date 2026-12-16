@@ -68,7 +68,8 @@ import { inspectJournal } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, confirmationNotWrittenLine, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled, writeUnwrittenConfirmation } from '../src/serve.js';
+import { confirmationNotWrittenLine, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled, writeUnwrittenConfirmation } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
@@ -203,7 +204,7 @@ async function deployment(options: { generation?: number; keys?: DeploymentKeysC
         journal: { dir: journalDir, fsyncProbe: 'off' },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         ...createBuildBackend(tools()),
         serverInfo: { name: 'cp-test', version: '1.0.0' },
         journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journal },

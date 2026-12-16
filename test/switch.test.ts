@@ -42,7 +42,8 @@ import { CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceFo
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled, unanchoredSwitchWarning, unrecordedSwitchWarning } from '../src/serve.js';
+import { startAssembled, unanchoredSwitchWarning, unrecordedSwitchWarning } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
@@ -575,7 +576,7 @@ async function servedHolding(
     journal: { dir: h.dir, fsyncProbe: 'off' },
     developerApprover: { principal: { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' }, tokenFile },
   };
-  const assembled = assemble(config, {
+  const assembled = assembleEnforcing(config, {
     ...createBuildBackend(tools),
     serverInfo: { name: 'sw-fix1', version: '1.0.0' },
     journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', locks: table.provider(), presenceWaitMs: 2_000, compactionTimers: false },
@@ -708,7 +709,7 @@ async function served(
     journal: { dir: h.dir, fsyncProbe: 'off' },
     ...(Object.keys(evidence).length === 0 ? {} : { evidence: evidence as never }),
   };
-  const assembled = assemble(config, {
+  const assembled = assembleEnforcing(config, {
     ...createBuildBackend(TOOLS()),
     serverInfo: { name: 'sw15', version: '1.0.0' },
     journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', locks: table.provider(), presenceWaitMs: 2_000, compactionTimers: false, ...io },

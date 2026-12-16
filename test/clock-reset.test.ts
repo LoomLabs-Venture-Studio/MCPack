@@ -49,7 +49,8 @@ import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { applyClockReset, assemble, clockJumpWarning, clockRecordsLostLine, clockResetLine, clockResetRefusal, startAssembled } from '../src/serve.js';
+import { applyClockReset, clockJumpWarning, clockRecordsLostLine, clockResetLine, clockResetRefusal, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -326,7 +327,7 @@ function deployment(): Deployment {
       const built = createBuildBackend(TOOLS());
       const copy = { wall } as Copy;
       const assembled = await startAssembled(
-        assemble(config, {
+        assembleEnforcing(config, {
           backend: built.backend,
           toolDefinitions: built.toolDefinitions,
           serverInfo: { name: 'clock-test', version: '1.0.0' },

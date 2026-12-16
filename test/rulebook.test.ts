@@ -17,6 +17,7 @@ import { MAX_ADMISSION_ENTRIES, normaliseRulebook, planApproverFor, planCapFor, 
 import { recordBytesOf } from '../src/state/records.js';
 import type { RulebookContext } from '../src/rulebook/validate.js';
 import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { RoleConfig, ToolDefinition } from '../src/types.js';
 
@@ -802,13 +803,13 @@ describe('rulebook: startup (assemble)', () => {
     expect(BUILD_CONFIG_KEYS).toContain('rulebook');
     expect(WRAP_CONFIG_KEYS).toContain('rulebook');
     const warn = quiet();
-    const assembled = assemble({ roles: ROLES, keys, rulebook: EXAMPLE }, input());
+    const assembled = assembleEnforcing({ roles: ROLES, keys, rulebook: EXAMPLE }, input());
     expect(assembled.rulebook!.tools.push!.sideEffects).toBe('retryable');
     expect(assembled.policyHash).toBe(policyHash(load().rb));
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('sees the canonical value'));
     assembled.handle.destroy();
     warn.mockRestore();
-    const plain = assemble({ roles: ROLES }, input());
+    const plain = assembleEnforcing({ roles: ROLES }, input());
     expect(plain.rulebook).toBeUndefined();
     expect(plain.policyHash).toBeUndefined();
     plain.handle.destroy();
@@ -832,8 +833,8 @@ describe('rulebook: startup (assemble)', () => {
 
   it('config.rulebook triggers the journal requirement (D-18-36; 19-07) and the keys requirement (rule 10)', () => {
     const { store: _store, ...noStore } = input();
-    expect(() => assemble({ roles: ROLES, keys, rulebook: EXAMPLE }, noStore)).toThrow('config.journal.dir is required');
-    expect(() => assemble({ roles: ROLES, rulebook: EXAMPLE }, input())).toThrow(
+    expect(() => assembleEnforcing({ roles: ROLES, keys, rulebook: EXAMPLE }, noStore)).toThrow('config.journal.dir is required');
+    expect(() => assembleEnforcing({ roles: ROLES, rulebook: EXAMPLE }, input())).toThrow(
       'MCPack: config.rulebook is set in enforce mode, but config.keys is missing',
     );
   });
@@ -841,7 +842,7 @@ describe('rulebook: startup (assemble)', () => {
   it('VW-3 (startup part): a facts-only display for a tool with a target is refused at startup', () => {
     const rb = clone();
     rb.tools.issue_credit.display = 'facts';
-    expect(() => assemble({ roles: ROLES, keys, rulebook: rb }, input())).toThrow(
+    expect(() => assembleEnforcing({ roles: ROLES, keys, rulebook: rb }, input())).toThrow(
       /config\.rulebook\.tools\["issue_credit"\] has the unknown key "display".*always shown to the approver in full.*VW-3/,
     );
   });
@@ -849,13 +850,13 @@ describe('rulebook: startup (assemble)', () => {
   it('AP-15 (startup part): a rulebook naming a cross-tenant approver role is refused at startup', () => {
     const rb = clone();
     rb.tools.issue_credit.hold.approverRole = 'other-tenant/finance-approver';
-    expect(() => assemble({ roles: ROLES, keys, rulebook: rb }, input())).toThrow(
+    expect(() => assembleEnforcing({ roles: ROLES, keys, rulebook: rb }, input())).toThrow(
       'MCPack: config.rulebook.tools["issue_credit"].hold.approverRole names "other-tenant/finance-approver", a role in another tenant. Cross-tenant approver roles are out of scope for v2.0 (AP-15).',
     );
   });
 
   it('with allowAll no role is known, so a rulebook naming roles is refused', () => {
-    expect(() => assemble({ allowAll: true, keys, rulebook: EXAMPLE }, input())).toThrow('which is not a role in config.roles');
+    expect(() => assembleEnforcing({ allowAll: true, keys, rulebook: EXAMPLE }, input())).toThrow('which is not a role in config.roles');
   });
 });
 
