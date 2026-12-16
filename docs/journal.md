@@ -145,6 +145,20 @@ The manifest's `deployment.generation` only goes up: raise it with every configu
 
 A refused copy appends nothing to the journal.
 
+**The mode is part of the fingerprint.** A copy in [watch mode](watch-mode.md) and one in [enforce mode](enforce-mode.md) are different configurations, so moving from one to the other is a new generation. Raise it, stop the older copies, then start ([watch to enforce](enforce-mode.md#moving-from-watch-to-enforce)).
+
+**Give every copy the same spelling of `journal.dir`.** MCPack resolves it with `path.resolve`, not `realpath`. A path through a symbolic link, or with `..` in it, is a different fingerprint from the real path, so the second copy is refused as another configuration. The same goes for the paths derived from it (the evidence directory and the approver socket).
+
+### The format, and older copies
+
+Every batch a 2.0 build writes is journal format 2 (only the header's version number differs). 2.0 reads formats 1 and 2, so a journal an earlier build wrote carries on. **Code from before this change reads format 1 only:** it refuses a format-2 journal at startup, as damage, with the file untouched (never accept the truncation it offers: it would cut every new batch), and fails at its next write. **Stop every older copy before the first new copy starts.** A copy left running keeps serving what it read until that write.
+
+There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 2 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.` and write nothing.
+
+### Where the journal can live in enforce mode
+
+In enforce mode the directory is part of the check's private set: its owner, its mode (every directory exactly 0700) and **every component of the path above it** must pass `owner` and `mode`. A journal under `/tmp` fails `mode` (a world-writable component, the sticky bit or not). A [watch](watch-mode.md#the-report-in-watch) copy runs the same check as a report, so the failure is printed and nothing is refused. The check walks the journal's tree at every start, in both modes: about 40 ms on a small tree, up to about a second at 100,000 entries.
+
 ## When the disk is slow or fails
 
 - **A slow disk:** a call whose records aren't on disk within `durableWaitTimeoutMs` gets the generic refusal (`Refused. (decision dec_…)`) and doesn't run. If its records reach the disk later after all, what it reserved stays charged, marked uncertain, for an operator to release. These refusals count in `metrics().decisions.refusedD9` and `metrics().journal.durableTimeouts`.
