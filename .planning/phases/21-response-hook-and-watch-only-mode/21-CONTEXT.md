@@ -390,3 +390,7 @@ The draft's reference layout set `HOME=/srv/mcpack-gate` and made that directory
 ## Board decision: the Python form is a 2.1 candidate, to be evaluated (2026-12-16)
 
 A runtime-aware Python form for the `upstream` check (Python started isolated, `-I`; MCPack finding and judging the interpreter, the virtual environment and its packages itself, reporting `pass`) goes to 2.1, and the board will first evaluate whether it's needed ("python 2.1 (and we have to evaluate if we need it)"): in 2.0, `config.enforce.declaredPrograms` already lets a Python upstream run in enforce mode as `declared`. The board also called HTTP upstreams (proxy mode connecting to a remote MCP server's URL) critical for 2.0; deferred to 2.1 in Phase 18 (18-18, `STATE.md`); where it goes in 2.0 was open when this was recorded.
+
+## Board decision: HTTP upstreams in 21B (2026-12-16)
+
+The board moved HTTP upstreams (proxy mode connecting to a remote MCP server's URL) from 2.1 into 2.0, as the lead item of 21B's contracts draft ("yes add http upstreams to 21b"). 1.0's Stripe harness never did this: it started `npx @stripe/mcp` locally over stdio, and that process called Stripe's API; hosted MCP servers can't be fronted at all in 2.0 as built. The scope the draft settles, and success criterion 4, are in `ROADMAP.md` under Phase 21B. 21A's signed contracts are unchanged.

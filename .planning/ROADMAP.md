@@ -335,10 +335,12 @@ Independent-review fixes (D-20-21), three rounds:
 **Requirements**: REQ-v2-response-hook, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze
 **Board decisions**: answers Q8 to Q11 and Q13 (`21-CONTEXT.md`) apply here; its own contracts draft and review rounds. If its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the fallback (board's call then).
 **Agent identity review** (board, 2026-12-16): before ADR-004 is frozen, 21B's contracts draft answers whether `Principal` and the evidence records need an agent field, apart from the person (`userKey`) and quota (`quotaKey`) keys, for agents with their own identity (Anthropic's Workload Authorization Grant and agent identity tokens). Changes of shape land before the freeze; additions can wait for 2.x. Input: `.planning/AGENT-IDENTITY-SPIKE.md`.
+**HTTP upstreams** (board, 2026-12-16): the lead item of 21B's contracts draft. Proxy mode connects to a remote MCP server at a fixed URL over the MCP HTTP transport (hosted servers, a server in a container or on another machine), not only to a local stdio program. The draft settles: HTTPS only and no redirects; the URL in root's config; the upstream credential (a token or API key sent in a header) held in the gate's private files, sent only to that URL, never logged and never seen by the agent; the `upstream` enforce check for a URL upstream (the URL and the credential file's owner and mode; no program checks); at-most-once runs against a server MCPack can't make deduplicate (a dropped connection is an uncertain run for the operator, as today); `mcpack manifest pins` from a URL; and a local HTTPS test server so the example and CI cover it without real credentials. OAuth sign-in flows with a consent screen are a later step. Deferred to 2.1 in Phase 18 (18-18); moved into 2.0 by the board.
 **Success Criteria** (what must be TRUE):
   1. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
   2. The cross-agent data-flow tests pass: grouped agents are caught, the ungrouped gap is shown and documented.
   3. ADR-004 is final for 2.0.0.
+  4. A proxy deployment fronts a remote MCP server over HTTPS in watch and enforce mode, with the credential never reaching the agent, an evidence record, or a log; the example and CI run it against a local HTTPS test server.
 **Plans**: TBD
 
 ### Phase 22: Hardening, docs and the 2.0.0 release
