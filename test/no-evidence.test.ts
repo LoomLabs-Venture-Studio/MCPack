@@ -17,6 +17,8 @@
  * - ND-6: handle.metrics() of a role-only deployment (§8).
  * - ND-7: a role-only deployment's store doesn't grow with its calls; the
  *   clock alarm warns and writes nothing.
+ * - ND-8 (21A-24a): a call dispatched with no settler has its result's
+ *   `_meta` filtered too (contracts draft 3.7, MT-7).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/client';
@@ -554,5 +556,71 @@ describe('ND-7: a role-only store holds no evidence, however many calls; the clo
     await new Promise((resolve) => setImmediate(resolve));
     expect(built() - builtBefore).toBe(0);
     expect(await keysOf(store)).toEqual([]);
+  });
+});
+
+// ─── ND-8: a result's _meta without evidence (21A-24a) ───────────────────────
+
+describe('ND-8 (21A-24a): without evidence a result\'s _meta is filtered too (contracts draft 3.7, MT-7)', () => {
+  /** The tool's answer: removed keys of each class beside kept ones, in the result's, a part's and a resource's `_meta`. */
+  const answer = (): CallToolResult => ({
+    content: [
+      { type: 'text', text: 'listed', _meta: { 'mcp/www_authenticate': 'Bearer realm="x"', 'example.com/k': 'part' } },
+      { type: 'resource', resource: { uri: 'file:///list.txt', text: 'list', _meta: { 'mcpack/execution-id': 'exe_forged', www_authenticate: 'y', keep: 1 } } },
+    ],
+    structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+    _meta: { 'io.modelcontextprotocol/related-task': { taskId: 't' }, 'x/WWW-Authenticate': 'z', 'example.com/region': 'eu' },
+  });
+  const FILTERED: CallToolResult = {
+    content: [
+      { type: 'text', text: 'listed', _meta: { 'example.com/k': 'part' } },
+      { type: 'resource', resource: { uri: 'file:///list.txt', text: 'list', _meta: { keep: 1 } } },
+    ],
+    structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+    _meta: { 'example.com/region': 'eu' },
+  };
+
+  it.each(['enforce', 'watch'] as const)('ND-8 (%s): a role-only gate dispatches with no settler and the result is filtered, directly and through call_tool; nothing is built or stored', async (mode) => {
+    const ran: string[] = [];
+    const { backend, toolDefinitions } = createBuildBackend([
+      { name: 'list_payments', inputSchema: { type: 'object' }, handler: () => (ran.push('list_payments'), answer()) },
+    ]);
+    const roles = snapshotRoleConfig({ reader: { tools: ['list_payments'] } }, ['list_payments'], { mode, allowAll: false });
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    const store = createMemoryStateStore();
+    const gate = createGate({
+      engine, roles, roleOf: () => 'reader', backend, toolNames: new Set(['list_payments']), mode,
+      serverInfo: { name: 'nd8', version: '0' }, store, contentKey: () => CONTENT, principalKey: () => PRINCIPAL_RING, recordsEvidence: false,
+    });
+    cleanups.push(() => {
+      gate.destroy();
+      engine.destroy();
+    });
+    const builtBefore = built();
+    expect(await gate.callTool(ALICE, 'list_payments', {}, signal())).toEqual(FILTERED);
+    expect(await gate.callTool(ALICE, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(FILTERED);
+    expect(ran).toEqual(['list_payments', 'list_payments']);
+    expect(built() - builtBefore).toBe(0);
+    expect(await keysOf(store)).toEqual([]);
+    // Counted as completed calls from the dispatch, as without evidence (19-11).
+    expect(engine.getAnalytics().calls).toHaveLength(2);
+  });
+
+  it('ND-8: a role-only deployment through createMCPackServer, over stdio: the client gets the result filtered', async () => {
+    const surface = await createMCPackServer({
+      name: 'nd8', version: '1.0.0', allowAll: true,
+      tools: [{ name: 'list_payments', inputSchema: { type: 'object' }, handler: () => answer() }],
+    });
+    cleanups.push(() => surface.handle.destroy());
+    const pair = createStdioPair();
+    const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'nd8', version: '1.0.0' });
+    await client.connect(pair.client);
+    cleanups.push(async () => {
+      await client.close();
+      await served.close();
+    });
+    expect(await client.callTool({ name: 'list_payments', arguments: {} })).toEqual(FILTERED);
+    expect(surface.handle.metrics().evidence).toBeNull();
   });
 });

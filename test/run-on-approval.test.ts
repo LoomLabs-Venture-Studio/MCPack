@@ -4,6 +4,7 @@
  * (single copy), RA-2, RA-3, RA-5, RA-6 (state view), RA-8, RA-9 (in-memory
  * bytes), RA-12(a), FU-11 and GN-4, plus the run's handler context, wrap
  * mode's `_meta`, the per-person turn and the sweep of a run whose copy died.
+ * MT-7 (21A-24a): a run's result has its `_meta` filtered before it is stored.
  *
  * A real gate over the in-memory store, with a gate clock the test moves by
  * hand. Handlers that must not answer hang on a promise the test releases;
@@ -1143,6 +1144,55 @@ describe('the run\'s turn and wrap mode', () => {
     expect(meta[EXECUTION_META_KEY]).toBe((await f.record(holdId)).executions[0]!.id);
     expect(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toBe('wrapped ok');
     await wrapped.backend.close?.();
+  });
+
+  it('MT-7 (21A-24a): a run\'s result has its _meta filtered before it is stored, so its check-back returns it filtered; build and wrap mode', async () => {
+    const answer = (): CallToolResult => ({
+      content: [
+        { type: 'text', text: 'refunded', _meta: { 'mcp/www_authenticate': 'Bearer realm="x"', 'example.com/k': 'part' } },
+        { type: 'resource', resource: { uri: 'file:///receipt.txt', text: 'receipt', _meta: { 'mcpack/execution-id': 'exe_forged', www_authenticate: 'y', keep: 1 } } },
+      ],
+      structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+      _meta: { 'io.modelcontextprotocol/related-task': { taskId: 't' }, 'x/WWW-Authenticate': 'z', 'example.com/region': 'eu' },
+    });
+    const filtered: CallToolResult = {
+      content: [
+        { type: 'text', text: 'refunded', _meta: { 'example.com/k': 'part' } },
+        { type: 'resource', resource: { uri: 'file:///receipt.txt', text: 'receipt', _meta: { keep: 1 } } },
+      ],
+      structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+      _meta: { 'example.com/region': 'eu' },
+    };
+    const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] })) as never }));
+    server.setRequestHandler('tools/call', () => answer() as never);
+    const wrapped = await createWrapBackend(server);
+    for (const f of [fixture(), fixture({ backend: wrapped })]) {
+      f.behave.issue_refund = answer;
+      const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+      expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+      await f.settled();
+      expect((await f.record(holdId)).status).toBe('completed');
+      expect(await f.call(ALICE, 'issue_refund', { hold_id: holdId })).toEqual(filtered);
+      // What the run stored is already the filtered result: the filter ran on the run, before the result was sealed.
+      const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: f.now });
+      expect(await holds.readResult(holdId, (await holds.read(holdId))!)).toEqual(filtered);
+    }
+    await wrapped.backend.close?.();
+  });
+
+  it('MT-7 (21A-24a): a run whose tool answers an error with a gate failure\'s text and a removed key is the tool\'s answer: stored, filtered, toolError on its completed record', async () => {
+    const f = fixture();
+    const text = 'Tool "export_customers" failed: Unknown error';
+    f.behave.export_customers = () => ({ content: [{ type: 'text', text }], isError: true, _meta: { 'mcp/www_authenticate': 'x', ok: 1 } });
+    const holdId = await f.held('export_customers', { segment: 'all', plan_handle: await f.planHandle(['export_customers']) });
+    expect(await f.decide(CAROL, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect((await f.record(holdId)).status).toBe('failed');
+    expect(await f.call(ALICE, 'export_customers', { hold_id: holdId })).toEqual({ content: [{ type: 'text', text }], isError: true, _meta: { ok: 1 } });
+    const completed = (await f.evidence()).filter((e) => e.holdId === holdId && e.phase === 'completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]!.toolError).toBe(true);
   });
 
   it('the sweep marks an executing hold uncertain only past its latest execution\'s deadline', async () => {
