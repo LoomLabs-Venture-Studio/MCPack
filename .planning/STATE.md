@@ -73,6 +73,8 @@ Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-
 
 - Phase 22 carry (21A round 4, board 2026-12-15): the reference file sink doesn't notice a file replaced (a same-name link) while it holds it open; check it with the cross-process file-sink lock. Until then the docs say not to rotate or replace files in the evidence directory while MCPack runs (§1.4, C21A-R4-6). Also from round 4: fencing a plan refusal that takes a creation-rate token after supersession (C21A-R4-3).
 
+- Phase 22 carry, **before the 2.0 release** (21A round 4): a running copy's unlocked reads stop silently at a batch of a newer journal format (`src/journal/catch-up.ts:281`); make them stop the copy as at startup, where 21A already refuses a newer format with its own message and no truncation offer (§4). 2.0 is the older copy at the next format change.
+
 - 2.1 carry (21A round 4, board 2026-12-15): exact answers after a hold or plan write times out. 21A answers `UNAVAILABLE` (outcome unknown, try again) with no record; a retry can make a second hold, a dedupe hit can read a queued hold that never lands, and a plan that lands late is orphaned until it expires (§2.7).
 
 ### Open items from Phase 18 (moved from `18-CARRY.md` by 18-21, 2026-12-09)
