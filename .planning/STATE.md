@@ -75,6 +75,8 @@ Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-
 
 - Phase 22 carry, **before the 2.0 release** (21A round 4): a running copy's unlocked reads stop silently at a batch of a newer journal format (`src/journal/catch-up.ts:281`); make them stop the copy as at startup, where 21A already refuses a newer format with its own message and no truncation offer, in `mcpack journal verify` and `accept-truncation` too (§4; round 5). 2.0 is the older copy at the next format change.
 
+- 2.1 carry, **first item** (board, 2026-12-16): held calls answered as MCP tasks (`io.modelcontextprotocol/tasks`), off by default; research in `.planning/MCP-TASKS-SPIKE.md`, decision in `MCP-TASKS-FOR-HOLDS.md`.
+
 - 2.1 carry (21A round 4, board 2026-12-15): exact answers after a hold or plan write times out. 21A answers `UNAVAILABLE` (outcome unknown; no retry advice, since a late hold can be approved and run before a retry) with no record; a retry after the original was approved makes a fresh hold, a dedupe hit can read a queued hold that never lands, and a plan that lands late is orphaned until it expires (§2.7).
 
 ### Open items from Phase 18 (moved from `18-CARRY.md` by 18-21, 2026-12-09)
