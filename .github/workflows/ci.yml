@@ -409,9 +409,11 @@ jobs:
         run: npm audit --audit-level=high
 
   # SC2: the end-to-end example, without credentials (examples/e2e; D-20-08,
-  # Q10). A plan, a held refund, an approval through the approver API, one run
-  # on approval, then the evidence chain and the journal verified. Runs only
-  # the pinned tsx from the lockfile; uses no secrets. Then each self-test
+  # Q10). It runs in watch mode (the agent and the gate share a user): a plan,
+  # a refund over the approval threshold forwarded at once and recorded as
+  # would-be held, then the evidence chain and the journal verified. The hold,
+  # the approval and the one run on approval are the `separate-user` job's.
+  # Runs only the pinned tsx from the lockfile; uses no secrets. Then each self-test
   # (MCPACK_E2E_FAULT, run.ts's FAULTS) breaks one property the run proves,
   # and must make the run exit 1, not 0 and not 2 (an unknown fault), and print
   # that fault's own FAIL line and its detail: a crash or a flake exits 1 too.
@@ -460,7 +462,7 @@ jobs:
           echo "MCPACK_E2E_FAULT=deliver-at-shutdown: exit $code"
           test "$code" -eq 1
           grep -qF 'FAIL  ledger    read again after the gate stopped' "$log"
-          grep -qF '4 deliveries after the shutdown, 3 before it' "$log"
+          grep -qF '5 deliveries after the shutdown, 4 before it' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=drop-evidence fails the run (exit 1)'
         run: |
@@ -492,8 +494,8 @@ jobs:
           cat "$log"
           echo "MCPACK_E2E_FAULT=view-differs: exit $code"
           test "$code" -eq 1
-          grep -qF 'FAIL  approver  getHold:' "$log"
-          grep -qF 'the held request is' "$log"
+          grep -qF 'FAIL  auditor   the large refund' "$log"
+          grep -qF 'the record says measure 2500 on inv_1002' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=drop-last-checkpoint fails the run (exit 1)'
         run: |
@@ -515,7 +517,7 @@ jobs:
           echo "MCPACK_E2E_FAULT=evidence-after-delivery: exit $code"
           test "$code" -eq 1
           grep -qF 'FAIL  auditor   evidence before acting' "$log"
-          grep -qF 'delivery 3 (issue_refund): when it arrived the journal held evidence through evidenceSeq' "$log"
+          grep -qF 'delivery 4 (issue_refund): when it arrived the journal held evidence through evidenceSeq' "$log"
 
       - name: 'Self-test: MCPACK_E2E_FAULT=fresh-run-key fails the run (exit 1)'
         run: |
