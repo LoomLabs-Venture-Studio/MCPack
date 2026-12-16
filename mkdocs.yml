@@ -54,6 +54,7 @@ nav:
   - Documentation: docs.md
   - Walkthrough: walkthrough.md
   - Enforce mode: enforce-mode.md
+  - A real-machine run: enforce-live-run.md
   - Watch mode: watch-mode.md
   - Approvals: approvals.md
   - Proxy mode: proxy.md

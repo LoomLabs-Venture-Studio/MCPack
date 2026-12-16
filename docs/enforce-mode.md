@@ -473,6 +473,19 @@ ExecStart=/usr/local/sbin/mcpack-gate-launcher
 
 On macOS the equivalent is a root-owned property list in `/Library/LaunchDaemons` with `UserName` set to the gate's user and the launcher as its `ProgramArguments`; the system service manager refuses a non-root-owned property list anyway. A user-level service manager (a unit or agent the gate's own user owns) fails `ancestor_user` or `owner`, since the gate's user could then change how it is started.
 
+## Trying it on your machine
+
+[A real-machine run of enforce mode](enforce-live-run.md) is the runbook for building this page's reference layout on a real WSL machine and a real Mac, starting a gate through the grant and the launcher, and ending with a copy serving in enforce mode: the startup line says the check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script collects the evidence into one file with no secret in it, and a cleanup section removes every test account, file and grant. It is run by hand by the board (CI can't create macOS accounts or WSL's own account rules).
+
+The marks that say **unverified** on this page (WSL's Windows-side start, macOS, a service file) stay until the matching row below says `pass`. A row is filled in from the capture file the run writes.
+
+| Machine | What the run settles | Result | Date | MCPack commit | Capture |
+|---|---|---|---|---|---|
+| WSL 2 (Ubuntu) | Whether a Windows-side process can start a process as a chosen Linux user without a password (`wsl.exe -u`); the reference layout and launcher under real `sudo`; enforce mode with `windowsSideTrusted` | not run | | | |
+| macOS (Apple Silicon) | The layout under `/private/var`, accounts made with `dscl`, the stock `sudoers` edit that removes `HOME` from `env_keep`, the root-owned Node archive; enforce mode with `wsl` `pass` | not run | | | |
+
+A service file (`launcher.serviceFile`) isn't part of these runs and stays **unverified**.
+
 ## Approvals
 
 - **Verified approver tokens only.** Approvals come over the approver listener with a token verified for the approver audience ([approvals](approvals.md)). **`config.developerApprover` refuses an enforce start** (`developer_approver`): it's a same-user convenience, so it means watch mode.
