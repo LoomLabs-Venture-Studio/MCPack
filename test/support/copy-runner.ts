@@ -20,7 +20,8 @@
  *
  * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `approve`,
  * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
- * `runsIdle`, `metrics`, `journalMetrics` (the store's, internal fields
+ * `runsIdle`, `scan` (the entries under a prefix) and `journal` (the journal's evidence and events in order; 21A-16b),
+ * `switched` (what the copy's startup key switch did, or null; 21A-fix1), `metrics`, `journalMetrics` (the store's, internal fields
  * included), `stamps` (each flush's and each exclusive section's moments,
  * epoch ms, and 1 for an exclusive section), `now` (the clock of stamps and
  * stalls, epoch ms), `stalls`
@@ -48,7 +49,7 @@
  * Test-only; never imported from `src/`.
  * @since v2.0 (Phase 19)
  */
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -106,6 +107,8 @@ export interface CopyOptions {
   readonly exitDelayMs?: number;
   /** The rulebook's admission limits (19-12: FL-3 makes more holds a minute than the default allows). */
   readonly admission?: { readonly openPlans: number; readonly pendingHolds: number; readonly perMinute: number; readonly burst: number; readonly deploymentWide: number };
+  /** How long a copy needing a key switch waits for the other copies to stop (`journalIo.switchWaitMs`; 21A-fix1). Default the gate's, 10 s. */
+  readonly switchWaitMs?: number;
 }
 
 /**
@@ -135,6 +138,11 @@ export interface CopyTweak {
   readonly durableWaitTimeoutMs?: number;
   /** 21A-09a: `'watch'` runs the copy without `config.enforce` (and without the seam); default it enforces, through the seam. */
   readonly mode?: 'watch';
+  /**
+   * 21A-fix1: the content key. `'c2'`: c2 active, c1 retired (a content-key switch over a c1 journal); default c1. Keys
+   * are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
+   */
+  readonly contentKey?: 'c2';
 }
 
 /** @since v2.0 (Phase 19) */
@@ -285,6 +293,8 @@ writeFileSync(temp, JSON.stringify({
 }));
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
+// 21A-fix1: c2 with c1 retired, for a content-key switch.
+const contentKeys = tweak.contentKey === 'c2' ? { active: keyOf('c2').active, retired: [keyOf('c1').active] } : keyOf('c1');
 const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'copies|' + subject, userKey: 'copies|' + subject });
 // Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
 const stamps = [];
@@ -350,7 +360,7 @@ try {
       roles: { agent: { tools: '*' }, finance: { tools: '*' }, ops: { tools: '*' } },
       defaultRole: 'agent',
       roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : undefined),
-      keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
+      keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: keyOf('p1') },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: tweak.durableWaitTimeoutMs ?? cfg.durableWaitTimeoutMs },
       ...(evidenceConfig === undefined ? {} : { evidence: evidenceConfig }),
@@ -360,12 +370,18 @@ try {
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
-      ...(enforceOn ? { enforceIo: { unbuiltChecksPass: true, ...HEALTHY_PATHS } } : {}),
+      // 21A-14: no policy file is read, so the sudo check passes without this machine's sudoers (a watch copy runs the
+      // same check, and its report must not depend on this machine either); the other checks are stubs that pass only
+      // in an enforce copy. 21A-12a: every copy gets the healthy answer for the path checks, so none walks this machine.
+      enforceIo: { ...(enforceOn ? { unbuiltChecksPass: true } : {}), ...HEALTHY_PATHS, readTextFile: () => 'missing', listDirectory: () => 'missing' },
       ...(tweak.forwardedEnv === undefined ? {} : {
         upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
       }),
       ...(tweak.evidenceIo === undefined ? {} : { evidenceIo: tweak.evidenceIo }),
-      journalIo: { allowTmpfsForTests: true, flushStamps, wall, raw, compactionTimers: cfg.compactionTimers, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs) },
+      journalIo: {
+        allowTmpfsForTests: true, flushStamps, wall, raw, compactionTimers: cfg.compactionTimers, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs),
+        ...(cfg.switchWaitMs === undefined ? {} : { switchWaitMs: cfg.switchWaitMs }),
+      },
     },
   );
   started = await startAssembled(assembled);
@@ -439,6 +455,22 @@ const ops = {
     return record === undefined ? null : { status: record.status, executions: record.executions.map((e) => ({ id: e.id, outcome: e.outcome })) };
   },
   request: async ({ holdId }) => (await store.get(requestKeyOf(holdKeyOf(content, holdId)), { fresh: true })) !== undefined,
+  // 21A-16b: every entry under a prefix (a hold, a plan), and the journal's evidence and events in order.
+  scan: async ({ prefix }) => {
+    const out = [];
+    for await (const [key, entry] of store.scan(prefix, { fresh: true })) out.push([key, entry.value]);
+    return out;
+  },
+  journal: async () => {
+    await store.catchUp();
+    return (await store.readAfter(0, { limit: 1000000 })).map((r) =>
+      r.kind === 'evidence'
+        ? { kind: 'evidence', seq: r.record.seq, phase: r.record.phase, rulesFired: r.record.rulesFired ?? [], holdId: r.record.holdId ?? null, planId: r.record.planId ?? null, decisionId: r.record.decisionId }
+        : r.kind === 'event'
+          ? { kind: 'event', seq: r.seq, type: r.event.type, holdId: r.event.holdId }
+          : { kind: r.kind, seq: r.seq },
+    );
+  },
   holdKey: async ({ holdId }) => holdKeyOf(content, holdId),
   planKey: async ({ handle }) => planKeyOf(content, handle),
   catchUp: () => store.catchUp(),
@@ -446,6 +478,8 @@ const ops = {
   metrics: async () => started.handle.metrics().journal,
   metricsAll: async () => started.handle.metrics(),
   mode: async () => started.mode,
+  // 21A-fix1: what this copy's startup key switch did, or null when it ran none.
+  switched: async () => started.journal.switched() ?? null,
   listen: async ({ socketPath }) => {
     listener = await surface.createApproverListener(socketPath === undefined ? undefined : { socketPath });
     return listenerState();
@@ -691,7 +725,7 @@ function writeScripts(root: string): { readonly copy: string; readonly helper: s
 export function copyDeployment(root: string, options: CopyOptions = {}): CopyDeployment {
   if (!existsSync(join(DIST, 'serve.js'))) throw new Error('copy-runner: no dist/ build; run npm run build first.');
   const scripts = writeScripts(root);
-  const keys = Object.fromEntries(['r1', 's1', 'c1', 'w1', 'p1'].map((id) => [id, randomBytes(32).toString('base64url')]));
+  const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'w1', 'p1'].map((id) => [id, randomBytes(32).toString('base64url')]));
   const journalDir = join(root, 'journal');
   // 19-12: the developer approver's token file, private (mode 600).
   const tokenFile = options.developerApprover === true ? join(root, 'approver.token') : undefined;
@@ -716,6 +750,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
       tokenFile,
       exitDelayMs: options.exitDelayMs ?? 0,
       admission: options.admission,
+      switchWaitMs: options.switchWaitMs,
     }),
   );
   const deployment: CopyDeployment = {
@@ -744,6 +779,21 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
     startMany: (n, start = {}) => Promise.all(Array.from({ length: n }, () => deployment.start(start))),
   };
   return deployment;
+}
+
+/**
+ * `mcpack journal verify <journalDir> --json [--checkpoints <file>]` from the built package (21A-fix1): its exit code,
+ * its JSON (empty when it printed none) and its stderr.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function journalVerify(journalDir: string, checkpoints?: string): Promise<{ readonly code: number; readonly json: Record<string, unknown>; readonly stderr: string }> {
+  const args = [join(DIST, 'bin', 'mcpack.js'), 'journal', 'verify', journalDir, '--json', ...(checkpoints === undefined ? [] : ['--checkpoints', checkpoints])];
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['--disable-warning=ExperimentalWarning', ...args], { encoding: 'utf8' }, (err, stdout, stderr) => {
+      resolve({ code: err === null ? 0 : Number(err.code), json: stdout.trim() === '' ? {} : (JSON.parse(stdout) as Record<string, unknown>), stderr });
+    });
+  });
 }
 
 /**

@@ -1179,6 +1179,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           return refused('plan.not_usable');
         }
         if (call.now >= plan.expiresAt) return refused('plan.expired');
+        // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26).
+        if (plan.v === 1) return refused('plan.legacy');
         // The claim commits only against the plan as checked.
         expect[charge.key] = planFound.version;
       }

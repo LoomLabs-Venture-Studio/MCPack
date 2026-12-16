@@ -180,10 +180,10 @@ describe('copies of one generation agree on what the fingerprint covers (fingerp
 describe('the mode across copies and generations (MODE)', () => {
   const WATCH: CopyTweak = { mode: 'watch' };
 
-  /** What a copy's check reports (21A-10; §1.6): the enforce copy passed its seam; the watch copy runs the stubs, which fail closed. */
+  /** What a copy's check reports (21A-10; §1.6): the enforce copy passed its seam; the watch copy runs the stubs, which fail closed (`sudo` is built and passes with no policy file; `owner` and `mode` are built and pass the children's healthy path seam). */
   const REPORT = {
     enforce: { checked: true, failed: [] },
-    watch: { checked: true, failed: [...CHECK_IDS] },
+    watch: { checked: true, failed: CHECK_IDS.filter((id) => id !== 'sudo' && id !== 'owner' && id !== 'mode') },
   } as const;
 
   /** The journal's writer records, in order: `[generation, mode, enforcement]`. */

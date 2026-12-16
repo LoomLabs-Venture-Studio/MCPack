@@ -131,7 +131,7 @@ const assembled = assemble(
       declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
     },
   },
-  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, enforceIo: { unbuiltChecksPass: true, pathFacts: { platform: 'linux', wsl: false, uid: 0 }, lstat: () => ({ type: 'directory', uid: 0, mode: 0o40700 }), readdir: () => [] }, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
+  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, enforceIo: { unbuiltChecksPass: true, pathFacts: { platform: 'linux', wsl: false, uid: 0 }, lstat: () => ({ type: 'directory', uid: 0, mode: 0o40700 }), readdir: () => [], readTextFile: () => 'missing', listDirectory: () => 'missing' }, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
 );
 started = await startAssembled(assembled);
 const caller = started.stdioPrincipal;

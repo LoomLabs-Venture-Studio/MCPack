@@ -883,6 +883,20 @@ describe('review round 1 (R1-B): operation-ID retries and late results', () => {
     expect([f.upstream.received.length, g.upstream.received.length]).toEqual([1, 1]);
   });
 
+  it('21A-16b: a retry whose plan is a v: 1 one the first start missed is refused plan.legacy (the reconcile\'s own plan check), and runs nothing again', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'] });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-legacy' });
+    for await (const [key, entry] of f.memory.scan('plan/')) {
+      await f.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as PlanRecord), v: 1 } } });
+    }
+    const legacy = await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-legacy' });
+    expect(legacy).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['plan.legacy'] });
+    expect(plain(textOf(legacy))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(f.upstream.received).toHaveLength(1);
+  });
+
   it('R1-B-3: a late result that arrives while the timeout is still being recorded settles the operation as completed', async () => {
     const f = fixture();
     const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });

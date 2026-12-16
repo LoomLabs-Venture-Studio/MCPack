@@ -21,7 +21,7 @@ import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
-import { ENFORCE_IO, enforceFixture, enforcing } from './support/enforce.js';
+import { ENFORCE_IO, HEALTHY_IO, enforceFixture, enforcing } from './support/enforce.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TOOLS = [{ name: 'list_payments', description: 'List payments', inputSchema: { type: 'object' as const } }];
@@ -202,25 +202,33 @@ describe('EN-9b: config.enforce is read once, in both modes, and every bound of 
 });
 
 describe('EN-9c: the check\'s stub registry fails closed; only the internal seam passes it', () => {
-  it('every ID in §1.4\'s order, each a failing stub, unless the seam says unbuilt checks pass', () => {
+  // 21A-14 built `sudo` and 21A-12a `owner` and `mode`: the other IDs are still stubs. HEALTHY_IO gives it no policy file, so it passes and the
+  // exact texts below don't depend on this machine's sudoers (test/enforce-sudo.test.ts judges it).
+  const STUBS: readonly string[] = CHECK_IDS.filter((id) => id !== 'sudo' && id !== 'owner' && id !== 'mode');
+
+  it('every ID in §1.4\'s order, each unbuilt one a failing stub, unless the seam says unbuilt checks pass', () => {
     expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
-    const closed = runEnforceCheck({ enforce: undefined });
+    const closed = runEnforceCheck({ enforce: undefined }, HEALTHY_IO);
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    // 21A-12a built `owner` and `mode`: they judge the system, never `not built`.
-    const stubs = closed.filter((result) => result.id !== 'owner' && result.id !== 'mode');
-    expect(stubs.every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
-    expect(closed.filter((result) => result.detail === 'not built').map((result) => result.id)).not.toContain('owner');
+    // `sudo` (21A-14) passes under HEALTHY_IO; `owner` and `mode` (21A-12a) judge the paths, never `not built`.
+    expect(closed.filter((result) => STUBS.includes(result.id)).every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
+    expect(closed.find((result) => result.id === 'sudo')).toEqual({ id: 'sudo', status: 'pass', detail: '' });
+    expect(closed.filter((result) => result.detail === 'not built').map((result) => result.id)).toEqual(STUBS);
     expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(not built\); privileges \(not built\)/);
     const open = runEnforceCheck({ enforce: undefined }, ENFORCE_IO);
     expect(open.every((result) => result.status === 'pass')).toBe(true);
     expect(enforceFailText(open)).toBeUndefined();
     // Anything but exactly true leaves the stubs closed.
-    expect(runEnforceCheck({ enforce: undefined }, { unbuiltChecksPass: 1 as unknown as boolean }).filter((r) => r.detail === 'not built')).toHaveLength(CHECK_IDS.length - 2);
+    const notTrue = runEnforceCheck({ enforce: undefined }, { ...HEALTHY_IO, unbuiltChecksPass: 1 as unknown as boolean });
+    expect(notTrue.filter((r) => STUBS.includes(r.id)).every((r) => r.status === 'fail')).toBe(true);
+    expect(notTrue.filter((r) => r.detail === 'not built')).toHaveLength(STUBS.length);
   });
 
   it('a deployment with config.enforce and no seam fails startup with the report text; with the seam it starts', () => {
     const config = { allowAll: true, enforce: enforceFixture() };
-    expect(startupError(config)).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(config.enforce), config })));
+    expect(startupError(config, { enforceIo: HEALTHY_IO })).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(config.enforce), config }, HEALTHY_IO)));
+    // No seam at all: the stubs refuse whatever this machine's sudoers says.
+    expect(startupError(config)).toMatch(/the separate-OS-user check failed: root \(not built\); privileges \(not built\)/);
     expect(startupError(config, { enforceIo: ENFORCE_IO })).toBeUndefined();
     expect(startupError(config, { enforceIo: {} })).toMatch(/the separate-OS-user check failed/);
   });
