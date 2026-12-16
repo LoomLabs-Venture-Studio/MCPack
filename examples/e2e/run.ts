@@ -276,6 +276,8 @@ function checkpointsIn(file: string): Checkpoint[] {
  * directory's fsync p99 puts the latency budget above its ceiling, which depends on the machine's disk.
  */
 const MACHINE_WARNING = /^MCPack: warning: fsync p99 in the journal directory is /;
+/** The one mode line a gated start writes to stderr (21A-10; contracts draft §1.6): watch for this example, which gives no `config.enforce`. */
+const STARTUP_LINE = /^MCPack: (watch mode \(config\.enforce isn't given\)|enforce mode): /;
 
 /** A `sha384:` digest, as statement digests and policy hashes are written. */
 const SHA384 = /^sha384:[0-9a-f]{96}$/;
@@ -567,13 +569,16 @@ try {
   // The gate's exit code is its last line (gate.ts writes it as it exits), and MCPack logged no error or
   // unexpected warning: operator lines start `MCPack:`.
   const lastLine = gateLines[gateLines.length - 1];
-  const operatorLines = gateLines.filter((line) => line.startsWith('MCPack:') && !MACHINE_WARNING.test(line));
+  const startupLines = gateLines.filter((line) => STARTUP_LINE.test(line));
+  const operatorLines = gateLines.filter((line) => line.startsWith('MCPack:') && !MACHINE_WARNING.test(line) && !STARTUP_LINE.test(line));
   check(
-    lastLine === 'e2e-gate: exit 0' && operatorLines.length === 0,
+    lastLine === 'e2e-gate: exit 0' && operatorLines.length === 0 && startupLines.length === 1,
     'gate',
+    // The text stays what CI and docs/walkthrough.md quote; the one mode line a gated start writes is allowed besides.
     "exited with code 0; no MCPack: line on its stderr (but the machine's fsync warning, when its disk is slow)",
     [
       ...(lastLine === 'e2e-gate: exit 0' ? [] : [`the gate's last line is ${JSON.stringify(lastLine ?? null)}, not "e2e-gate: exit 0"`]),
+      ...(startupLines.length === 1 ? [] : [`the gate wrote ${startupLines.length} mode lines, not one`]),
       ...operatorLines,
     ].join('\n'),
   );
