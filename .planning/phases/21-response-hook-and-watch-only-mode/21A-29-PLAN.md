@@ -126,3 +126,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-11's review), add to the stricter-than-the-draft list: `privileges` also fails on a saved group ID of 0 (`/proc/self/status`) and matches group names in any case. Detail texts the draft doesn't give (three for `ancestor_user`, one for `/run/WSL`) and the container-runtime group list are documented in 27c.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-12b's review), add to the stricter-than-the-draft list: an enforce copy refuses any approver socket under the temporary directory, the no-journal default `<tmpdir>/mcpack-<uid>/approver.sock` included (A-14 names only the fallback past 103 bytes; same reason, the world-writable parent; same text).
+</cto_notes>
