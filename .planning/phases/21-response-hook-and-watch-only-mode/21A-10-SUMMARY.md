@@ -83,7 +83,7 @@ The draft's own example (`owner pass (12 paths)`, `sudo unreadable (config.enfor
 | Gate | Result |
 |---|---|
 | `build`, `typecheck`, `typecheck:test` | clean |
-| `check:invisible` | 788 files clean (a raw U+202E in `enforce-report.test.ts` was written as an escape in the last commit; the gate had been run before the file reached its final form) |
+| `check:invisible` | 788 files clean (the first run after the commits found a raw U+202E in `enforce-report.test.ts`; fixed in `408c3c0`; I did not find how it got in) |
 | `test:coverage` | 122 files, 5,727 tests passed; statements 99.42% (floor 99%) |
 | `test:multi` | 21 files, 80 passed, 1 skipped (the prior-build test, as before) |
 | `example:e2e` | PASS, all 30 checks; the 11 fault runs each exit 1 |
