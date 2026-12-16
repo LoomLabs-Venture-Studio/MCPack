@@ -360,3 +360,25 @@ Q2 (the native form's header test) and Q3 (the reference layout's `HOME`) were o
 ## Board decision: Q2, the native form's header test is strict (2026-12-16)
 
 The board chose the strict native test ("strict native"): a native upstream program must be this machine's own executable format and processor with a well-formed header, not merely start with an ELF or Mach-O header. On Linux: an ELF file whose class, byte order and machine match the running process and whose type is an executable or a shared object; on macOS: a 64-bit Mach-O executable for this processor, or a universal binary with a slice for it. Anything else fails `upstream` (it would otherwise run through `/bin/sh` or an emulator). `binfmt_misc` isn't read (documented; a 2.1 item). Consequence to document: an x86_64-only program on an Apple Silicon Mac (run through Rosetta) is refused. The board asked whether Q1 and Q2 could be overridden per deployment ("allow this perl process on this mcpack server"); that question was open when this was recorded.
+
+## Board decision: declared programs, a per-upstream override of `upstream`'s program rules (2026-12-16)
+
+The board asked for "a config that allows the dev to allow a specific process or runtime to be named" ("ok add the override"), after Q1 and Q2 made the `upstream` check refuse interpreters, runtimes, container clients and wrappers, and any program that isn't this machine's own native executable. Removing names from the refused list was considered and rejected: the list is MCPack's, the same for every deployment; it would make an interpreter pass as a "native" program and report `pass` while checking neither the script it runs nor the folders it loads code from. The override is scoped, checked where it can be, and reported as the operator's word, not MCPack's.
+
+The design (CTO, from the board's direction):
+- **`config.enforce.declaredPrograms`:** an array of at most 16 entries `{ upstream, program, code }`, read into the frozen snapshot with `config.enforce`'s other keys, with the same bounds style (§1.2; unknown keys refused).
+  - `upstream`: the `id` of a `config.upstreams` entry; each upstream at most once. An `id` that isn't an upstream is a startup configuration error (`MCPack: …`), and so is `declaredPrograms` without `config.upstreams`.
+  - `program`: an absolute path, which must lead (through its links) to the same file as that upstream's `command`. Otherwise `upstream` fails.
+  - `code`: 1 to 16 absolute paths, the files and directories the program loads code from that the operator vouches for: the script and its module folders, for example `/opt/billing/server.pl`, `/opt/billing/lib` and the runtime's own library folders. Each is judged like an `upstreamCode` entry: it joins the trusted set, so `owner` and `mode` require it, and every directory above it, to be root's and not writable by group or others. A missing one fails `owner`.
+- **For a declared upstream, the check skips only:** the refused list (both name checks), the program-form identification (Node form, native header test, "`upstreamCode` names itself") and the Node option allow-list. **Still applied:**
+  - an absolute `command` that is a regular file; the program joins the trusted set as a leaf, so `owner` and `mode` judge it and its directories;
+  - the `env` rule (no launch-sensitive name but `HOME`);
+  - the working-directory rule;
+  - every argument that resolves to an existing path must be root's or the gate user's, as for the native form;
+  - `upstreamCode` must still be given (a proxy deployment needs it in enforce mode).
+- **Report:**
+  - When at least one upstream is judged under a declaration and none fails, `upstream`'s status is `declared`, as `wsl` reports `windowsSideTrusted`. Its detail names each declared upstream and its program, display-escaped and bounded, with a fixed phrase saying the operator vouches for it (`config.enforce.declaredPrograms`).
+  - `declared` lets enforce mode start, and appears in the startup report, `metrics().copy.enforcement`, the writer record's `enforcement` and `journal verify`'s writer lines, exactly as `wsl`'s does.
+  - A failure in any upstream is still the check's `fail`.
+- **Not done:** MCPack doesn't learn a runtime's search path or its loader variables (`PERL5LIB`, `PYTHONPATH`, `RUBYLIB` and the like). The operator lists the folders, and the docs say how to find them (`perl -V`, `python3 -c 'import sys; print(sys.path)'`) and that the protection is only as good as that list. A runtime-aware Python form stays a 2.1 candidate.
+- **The draft:** an appended amendment records this. §1.3 and §1.4's signed text stays as it was.
