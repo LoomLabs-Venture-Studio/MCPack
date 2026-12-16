@@ -407,6 +407,17 @@ export type ToolRef =
   | { readonly tool: KeyedDigest; readonly toolBytes: number }
   | { readonly tool: null; readonly toolBytes?: never; readonly phase: 'denied' };
 
+/**
+ * Where enforce mode would have refused or held a call or plan (docs/contracts.md §9.10). An open union: readers
+ * ignore a value they don't know.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type WouldBeStage =
+  | 'arguments' | 'clock' | 'plan' | 'rolling_cap' | 'rules' | 'engine' | 'hold' | 'record'   // calls
+  | 'plan_targets' | 'plan_caps' | 'plan_engine'                                               // declare_intent
+  | (string & {});
+
 /** A decision about someone's request. */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
@@ -443,6 +454,21 @@ export type CallerEvidenceRecord = EvidenceBase & {
    * @since v2.0 (Phase 21)
    */
   readonly cut?: readonly ('args' | 'meta' | 'rulesFired' | 'scores' | (string & {}))[];
+  /**
+   * Watch mode only (docs/contracts.md §9.10): what enforce mode would have done with this call or plan, when it
+   * would have denied or held it. Absent when enforce mode would have allowed it.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly wouldBe?: { readonly outcome: 'deny' | 'hold'; readonly stage: WouldBeStage };
+  /**
+   * Watch mode only (docs/contracts.md §9.10): enforce mode's cumulative checks that this decision evaluated for this
+   * call or plan alone, because watch mode charges no quota and simulates no admission. Sorted; absent when none
+   * applied. An open set of values: readers ignore one they don't know.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly cumulativeSkipped?: readonly ('approval_window' | 'plan_usage' | 'rolling_cap' | 'plan_admission' | (string & {}))[];
 } & ToolRef;
 
 /** A gate record: about the gate, with no caller, tool, arguments, outcome or rules. */

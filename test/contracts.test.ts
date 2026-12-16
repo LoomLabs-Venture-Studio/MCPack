@@ -61,6 +61,7 @@ const MOVED = [
   'ClockEvidence',
   'EvidenceBase',
   'ToolRef',
+  'WouldBeStage',
   'CallerEvidenceRecord',
   'GateEvidenceRecord',
   'EvidenceRecord',
