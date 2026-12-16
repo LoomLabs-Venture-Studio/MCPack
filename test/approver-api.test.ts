@@ -779,6 +779,11 @@ describe('routes (ADR-004 decision 10, wire v0)', () => {
     expect((await d.api('POST', path, { token: erin, body: action({ args: { amount: 1 } }) })).body).toEqual({ error: 'invalid_request' });
     expect((await d.api('POST', path, { token: erin, body: action({ action: 'retry' }) })).status).toBe(400);
     expect((await d.api('POST', path, { token: erin, body: action({ executionId: 'exe_other' }) })).body).toEqual({ ok: false, reason: 'stale_execution' });
+    // 21A-05 (contracts draft §5.3): an execution ID of 1 to 64 bytes of [A-Za-z0-9_-]; any other shape is 400.
+    for (const executionId of ['', 'x'.repeat(65), 'exe.other', 'exe other']) {
+      expect([executionId, (await d.api('POST', path, { token: erin, body: action({ executionId }) })).status]).toEqual([executionId, 400]);
+    }
+    expect((await d.api('POST', path, { token: erin, body: action({ executionId: 'x'.repeat(64) }) })).body).toEqual({ ok: false, reason: 'stale_execution' });
     const notDone = await d.api('POST', path, { token: erin, body: action({ action: 'settle_not_done', reason: 'checked upstream' }) });
     expect(notDone).toMatchObject({ status: 403, body: { ok: false, reason: 'override_required' } });
     const done = await d.api('POST', path, { token: erin, body: action({ resultRef: 'txn-42' }) });

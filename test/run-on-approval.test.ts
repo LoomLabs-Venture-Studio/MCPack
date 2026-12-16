@@ -30,7 +30,7 @@ import type { ApprovalDecisionRequest } from '../src/approvals/rule-ar.js';
 import { createRunner, RUN_DEADLINE_MARGIN_MS, RUN_FAILED_TEXT } from '../src/approvals/run.js';
 import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/statement.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
-import { createHoldStore, holdKeyOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
+import { contentHashOf, createHoldStore, holdKeyOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest, StoredResult } from '../src/holds/hold-store.js';
 import { createPlanStore, planKeyOf, principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
@@ -1543,5 +1543,76 @@ describe('B-20-11: an engine approver role outside config.roles is an engine err
     expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny']]);
     approverRole = 'lead';
     expect(json(await declare()).status).toBe('held');
+  });
+});
+
+// ─── 21A-05: one argHash form for a held call (draft §5.1) and toolError by origin (draft §5.4) ───
+
+describe('21A-05: argHash and toolError on a run on approval', () => {
+  it('§5.1: held.argHash, the run\'s authorized.argHash and its completed.argHash are the hold\'s content hash; a direct call keeps the argument hash', async () => {
+    const f = fixture();
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    const content = (await f.record(holdId)).contentHash;
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const mine = (await f.evidence()).filter((e) => e.holdId === holdId);
+    for (const phase of ['held', 'authorized', 'completed']) {
+      expect([phase, mine.find((e) => e.phase === phase)!.argHash]).toEqual([phase, content]);
+    }
+    // A direct call's records name the argument hash, never the content hash.
+    await f.call(ALICE, 'note', { text: 'hi' });
+    const direct = (await f.evidence()).filter((e) => e.tool === 'note');
+    expect(direct.map((e) => e.phase).sort()).toEqual(['authorized', 'completed']);
+    expect(new Set(direct.map((e) => e.argHash)).size).toBe(1);
+    expect(direct[0]!.argHash).not.toBe(contentHashOf(f.content, 'note', canonicalise({ text: 'hi' })));
+  });
+
+  it('§5.4: toolError is set on a completed record when the tool\'s own result was an error, and nowhere else', async () => {
+    const f = fixture();
+    const error = { content: [{ type: 'text', text: 'export failed' }], isError: true };
+    f.behave.export_customers = () => error;
+    const failed = await f.held('export_customers', { segment: 'all', plan_handle: await f.planHandle(['export_customers']) });
+    expect(await f.decide(CAROL, failed)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const completed = (await f.evidence()).find((e) => e.holdId === failed && e.phase === 'completed')!;
+    expect(completed).toMatchObject({ outcome: 'allow', rulesFired: ['hold.failed'], toolError: true });
+
+    // A tool that isn't effect-free answers with an error: the record is `uncertain`, which never carries the flag.
+    f.behave.issue_refund = () => error;
+    const refund = await f.held('issue_refund', REFUND(await f.planHandle()));
+    await f.decide(BOB, refund);
+    await f.settled();
+    const uncertain = (await f.evidence()).find((e) => e.holdId === refund && e.phase === 'uncertain')!;
+    expect(uncertain.rulesFired).toContain('hold.tool_error');
+    expect(uncertain).not.toHaveProperty('toolError');
+
+    // A success never carries it, and neither does a failure MCPack made itself (a handler timeout is no answer).
+    const ok = await f.held('issue_refund', REFUND(await f.planHandle(), { invoice_id: 'inv-43' }));
+    delete f.behave.issue_refund;
+    await f.decide(BOB, ok);
+    await f.settled();
+    expect((await f.evidence()).find((e) => e.holdId === ok && e.phase === 'completed')).not.toHaveProperty('toolError');
+    const g = fixture();
+    g.hang('export_customers');
+    const hung = await g.held('export_customers', { segment: 'all', plan_handle: await g.planHandle(['export_customers']) });
+    await g.decide(CAROL, hung);
+    await g.settled();
+    const noAnswer = (await g.evidence()).find((e) => e.holdId === hung && e.phase === 'completed')!;
+    expect(noAnswer.rulesFired).toEqual(['hold.failed']);
+    expect(noAnswer).not.toHaveProperty('toolError');
+  });
+
+  it('§5.4: a direct call of a tool with a rule: a handler that throws sets toolError (the tool\'s answer); one that succeeds does not', async () => {
+    const f = fixture();
+    f.behave.note = () => {
+      throw new Error('boom');
+    };
+    expect((await f.call(ALICE, 'note', { text: 'a' })).isError).toBe(true);
+    const threw = (await f.evidence()).find((e) => e.tool === 'note' && e.phase === 'completed')!;
+    expect(threw).toMatchObject({ outcome: 'allow', toolError: true });
+    delete f.behave.note;
+    await f.call(ALICE, 'note', { text: 'b' });
+    const fine = (await f.evidence()).filter((e) => e.tool === 'note' && e.phase === 'completed' && !('toolError' in e));
+    expect(fine).toHaveLength(1);
   });
 });

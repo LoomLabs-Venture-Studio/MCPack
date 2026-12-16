@@ -27,7 +27,7 @@ import { keyedDigest } from '../src/crypto/digest.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { createGate } from '../src/gate.js';
 import type { GateOptions } from '../src/gate.js';
-import { holdKeyOf } from '../src/holds/hold-store.js';
+import { fittingArgHash, holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { ephemeralKeyRing, keyCheckValue } from '../src/keys/provider.js';
@@ -748,7 +748,7 @@ describe('EVD-5: the transports answer a scan refusal even when its record fails
 
 describe('EVD-6: a call of a tool with no rule writes authorized before its handler runs and completed after (board Q2 (a))', () => {
   /** A gate without a rulebook; the handler looks for its own authorized record. */
-  function noRule(opts: { riskEngine?: RiskEngine; failRecords?: boolean | 'throw' } = {}) {
+  function noRule(opts: { riskEngine?: RiskEngine; failRecords?: boolean | 'throw'; handler?: (ctx: { readonly signal: AbortSignal }) => unknown } = {}) {
     const seen: (string | undefined)[] = [];
     const commits: { phases: string[]; durable: boolean | undefined }[] = [];
     const memory = createMemoryStateStore();
@@ -768,11 +768,11 @@ describe('EVD-6: a call of a tool with no rule writes authorized before its hand
       {
         name: 'echo',
         inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
-        handler: async () => {
+        handler: async (_args: Record<string, unknown>, ctx: { readonly signal: AbortSignal }) => {
           const found: string[] = [];
           for await (const [key] of memory.scan('evidence/')) found.push(key.split('/').at(-1)!);
           seen.push(found.join(','));
-          return 'echoed';
+          return opts.handler === undefined ? 'echoed' : (opts.handler(ctx) as string);
         },
       },
     ];
@@ -838,6 +838,33 @@ describe('EVD-6: a call of a tool with no rule writes authorized before its hand
     const phases: string[] = [];
     for await (const [key] of memory.scan('evidence/')) phases.push(key);
     expect(phases.sort()).toEqual(['evidence/dec_x/authorized', 'evidence/dec_x/completed']);
+  });
+
+  it('21A-05 (§5.4): a handler that throws is the tool\'s answer and sets toolError on the unreserved path; a success, and a failure MCPack made itself, do not', async () => {
+    const threw = noRule({
+      handler: () => {
+        throw new Error('boom');
+      },
+    });
+    expect((await threw.gate.callTool(ALICE, 'echo', { text: 'hi' }, new AbortController().signal)).isError).toBe(true);
+    expect((await threw.records()).find((r) => r.phase === 'completed')).toMatchObject({ outcome: 'allow', toolError: true });
+
+    const ok = noRule();
+    await ok.gate.callTool(ALICE, 'echo', { text: 'hi' }, new AbortController().signal);
+    expect((await ok.records()).find((r) => r.phase === 'completed')).not.toHaveProperty('toolError');
+
+    // The gate's own abort passed on by the handler is no answer from the tool.
+    const abort = new AbortController();
+    const cancelled = noRule({
+      handler: (ctx) => {
+        abort.abort(new Error('caller left'));
+        ctx.signal.throwIfAborted();
+      },
+    });
+    await cancelled.gate.callTool(ALICE, 'echo', { text: 'hi' }, abort.signal);
+    const completed = (await cancelled.records()).filter((r) => r.phase === 'completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]).not.toHaveProperty('toolError');
   });
 });
 
@@ -997,5 +1024,18 @@ describe('T-S2: caller-controlled sizes are bounded or refused before persisting
     const [record] = await f.callers();
     expect(record).toMatchObject({ phase: 'denied', holdId: null, rulesFired: ['hold.check_back'] });
     expect(JSON.stringify(record)).not.toContain('zzzz');
+  });
+});
+
+// ─── 21A-05: fittingArgHash by hash setting (contracts draft §5.1) ────────────
+
+describe('21A-05: fittingArgHash names the method it was given', () => {
+  it.each(['sha256', 'sha384', 'sha512'] as const)('%s: a hash made under the active key and this method is kept; another method or another key gives null', (alg) => {
+    const active = ring('c1');
+    const hash = keyedDigest(active, 'label', Buffer.from('x'), alg);
+    expect(hash.startsWith(`hmac-${alg}:c1:`)).toBe(true);
+    expect(fittingArgHash(active, hash, alg)).toBe(hash);
+    for (const other of (['sha256', 'sha384', 'sha512'] as const).filter((a) => a !== alg)) expect(fittingArgHash(active, hash, other)).toBeNull();
+    expect(fittingArgHash(ring('c2'), hash, alg)).toBeNull();
   });
 });

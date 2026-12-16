@@ -436,6 +436,12 @@ Phase 19 (the full tables are in [`docs/manifest.md`](./docs/manifest.md#refusal
 - The checkpoint store's refusals (`MCPack: the journal ends at seq …, but the checkpoint store's latest checkpoint is seq …: …` and the others): see [`docs/evidence.md`](./docs/evidence.md#recovering-from-a-refusal).
 - `MCPack: config.evidence needs config.journal: …` and the other `MCPack: config.evidence.… …` messages: fix the named field.
 
+### Phase 21 (in progress)
+
+- **A run's `authorized` record carries the hold's content hash as `argHash` (B-21A-10).** Every record of a held call now names one hash: the held call's content hash (the tool's name and the canonical arguments), on `held`, `approval`, the run's or a dead letter's re-dispatch's `authorized`, and `completed`. A direct call keeps the hash of its canonical arguments. A reader that compared a run's `authorized.argHash` with a direct call's must compare it with the hold's. The operation record and the sealed result keep the argument hash.
+- **`completed` records gain `toolError: true` when the tool's own result was an error (provisional).** It is set where the tool answered with `isError` (a handler's throw included), on a call's settlement, its late completion, a call of a tool with no rule, a `sideEffects: 'none'` run on approval that failed, and the late records after an operator settled a run. It is never set for a failure MCPack made itself, never `false`, and never on `uncertain`. Analytics still counts an allowed `completed` record as a call whatever the flag says.
+- **A dead-letter action's `executionId` is 1 to 64 bytes of `[A-Za-z0-9_-]` (the execution-ID half of B-21A-23).** Any other string is a malformed action (`TypeError` in the queue, HTTP 400 from the approver API) before anything is read or recorded. The IDs MCPack mints always fit.
+
 ## [1.1.1] - 2026-12-06
 
 Hygiene and security patch. The runtime changes are the role-resolution fixes under Security and the `getAnalytics()` and `search_tools` `limit` fixes under Fixed. Read the upgrade note before updating: some configurations that started under 1.1.0 now fail at setup. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no runtime dependencies were added or changed; dev dependencies were updated (see Dependencies/CI). `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.

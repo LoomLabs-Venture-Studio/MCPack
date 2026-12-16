@@ -67,11 +67,11 @@ import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
-import { keyedDigest } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
-import { stateSealCounterStore } from '../holds/hold-store.js';
+import { fittingArgHash, stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
 import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
 import { CARRIED_KEY } from '../journal/chain.js';
@@ -147,6 +147,8 @@ export interface RunReservation {
   readonly notAfter: number;
   readonly holdId: string;
   readonly approval: ApprovalEvidence;
+  /** The hold's content hash: what the run's `authorized` record carries as `argHash` (contracts draft §5.1). */
+  readonly contentHash: KeyedDigest;
 }
 
 /**
@@ -550,7 +552,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly principal: Principal;
       readonly role: string | null | undefined;
       readonly tool: string;
-      readonly argHash: KeyedDigest;
+      readonly argHash: KeyedDigest | null;
       readonly outcome: Outcome;
       /** The first rule fired; none for a call of a tool with no rule (19-05). */
       readonly rule?: string;
@@ -562,6 +564,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly args?: unknown;
       readonly holdId?: string;
       readonly approval?: ApprovalEvidence;
+      /** On a `completed` record: the tool's own result was an error (contracts draft §5.4). */
+      readonly toolError?: boolean;
     },
   ): EvidenceRecord =>
     buildCallerEvidence({
@@ -580,6 +584,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       policyHash: policy,
       facts: input.facts ?? null,
       ...(input.approval === undefined ? {} : { approval: input.approval }),
+      ...(input.toolError === true ? { toolError: true as const } : {}),
     });
 
   // ─── Usage (before stage 6) ──────────────────────────────────────────────────
@@ -792,13 +797,16 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     sideEffects: NormalisedToolRule['sideEffects'],
   ): Reserved['settle'] => {
     const note =
-      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[]) =>
+      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[], toolError = false) =>
       (): EvidenceRecord =>
         evidence(ring, {
           phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash, outcome, rule, planId, now,
           facts: factsOf(ring, call),
           ...(also === undefined ? {} : { also }),
+          ...(toolError ? { toolError } : {}),
         });
+    // By origin (contracts draft §5.4): the tool's own error answer, never a failure MCPack made itself.
+    const toolErrorOf = (result: CallToolResult): boolean => result.isError === true && !isNoAnswer(result);
     // Only an operation ID MCPack set can be asked again, so only then is a result kept (D-18-44).
     const keeps = call.operationId !== call.decisionId;
     /**
@@ -829,7 +837,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           (op) => (mine(op) && LATE_SETTLES.has(op.status) ? { ...op, status: 'completed', result, keepUntil: settled } : undefined),
           (op) => (op.status === 'released' ? 'charge' : 'keep'),
           (before) =>
-            note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined)(),
+            note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined, toolErrorOf(settlement.result))(),
           now,
           false,
           undefined,
@@ -846,7 +854,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           opKey,
           (op) => (mine(op) ? { ...op, status: failed ? 'failed' : 'completed', result, keepUntil: settled } : undefined),
           () => (failed ? 'release' : 'keep'),
-          note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now),
+          note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now, undefined, toolErrorOf(settlement.result)),
           now,
           false,
           undefined,
@@ -902,7 +910,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const authorizeUnreserved = async (call: StagedCall): Promise<ReserveOutcome> => {
     const ring = opts.contentKey();
     const argHash = argHashOf(ring, call);
-    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown }): EvidenceRecord =>
+    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean }): EvidenceRecord =>
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
         outcome: 'allow', planId: null, now, facts: factsOf(ring, call), ...args,
@@ -915,7 +923,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       kind: 'reserved',
       timeoutMs: undefined,
       settle: async (settlement) => {
-        await store.commit(withRecords({ put: {} }, { evidence: [record('completed', clock(), {})] }), { durable: false }).catch(() => undefined);
+        // The tool's own error answer sets the flag; a thrown dispatch has no answer (§5.4).
+        const toolError = settlement.kind === 'result' && settlement.result.isError === true && !isNoAnswer(settlement.result);
+        await store.commit(withRecords({ put: {} }, { evidence: [record('completed', clock(), toolError ? { toolError } : {})] }), { durable: false }).catch(() => undefined);
         if (settlement.kind === 'error') throw settlement.error;
         // No handler timeout, so no 'timeout' and no 'late' settlement.
         return settlement.kind === 'timeout' ? undefined : settlement.result;
@@ -941,7 +951,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
+    // Two hashes, named apart (contracts draft §5.1): the operation's argument hash, which the operation record
+    // stores, the reconcile compares and the sealed result binds, and the one a run's `authorized` record carries
+    // (the hold's content hash, as every record of a held call does).
     const argHash = argHashOf(ring, call);
+    const evidenceArgHash = run === undefined ? argHash : fittingArgHash(ring, run.contentHash, DEFAULT_HASH_ALG);
     const opKey = callOpKeyOf(ring, call);
     const expect: Record<string, number> = { [opKey]: 0 };
     const put: Record<string, unknown> = {};
@@ -1022,7 +1036,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
             principal: call.principal,
             role: call.role,
             tool: call.tool,
-            argHash,
+            argHash: evidenceArgHash,
             outcome: 'allow',
             rule: 'hold.run',
             planId: op.planId,

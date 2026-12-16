@@ -1741,3 +1741,56 @@ describe('19-15: operation records named by their decision ID are deleted when t
     expect(await statuses()).toEqual(['completed', 'released']);
   });
 });
+
+// ─── 21A-05: toolError by origin on the reserved paths (contracts draft §5.4) ───
+
+describe('21A-05: toolError on the reserved settlement and a direct call\'s late completion', () => {
+  const completedOf = async (f: QuotaFixture, tool: string): Promise<CallerEvidenceRecord[]> =>
+    (await evidenceOf(f)).filter((e) => e.tool === tool && e.phase === 'completed');
+
+  it('a tool\'s own error answer sets it: allow for a tool with side effects, deny (quota.failed) for sideEffects none', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'job', tools: ['slow_job'] });
+    f.upstream.failNext(1);
+    await f.call(ALICE, 'slow_job', { job: 'x', plan_handle: handle });
+    f.upstream.failNext(1);
+    await f.call(ALICE, 'read_report', { id: 'a' });
+    expect(await completedOf(f, 'slow_job')).toEqual([expect.objectContaining({ outcome: 'allow', rulesFired: ['quota.completed'], toolError: true })]);
+    expect(await completedOf(f, 'read_report')).toEqual([expect.objectContaining({ outcome: 'deny', rulesFired: ['quota.failed'], toolError: true })]);
+  });
+
+  it('a success, a throw MCPack saw no answer for, and a timeout never set it; an uncertain record never carries it', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'job', tools: ['slow_job'] });
+    await f.call(ALICE, 'slow_job', { job: 'ok', plan_handle: handle });
+    f.upstream.throwNext(1);
+    await f.call(ALICE, 'slow_job', { job: 'threw', plan_handle: handle });
+    f.upstream.throwNext(1);
+    await f.call(ALICE, 'read_report', { id: 'b' });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'read_report', { id: 'c' });
+    const all = await evidenceOf(f);
+    expect(all.filter((e) => 'toolError' in e)).toEqual([]);
+    expect(all.some((e) => e.phase === 'uncertain')).toBe(true);
+    expect(all.filter((e) => e.phase === 'completed').map((e) => e.rulesFired[0]).sort()).toEqual(['quota.completed', 'quota.failed_error', 'quota.failed_timeout']);
+  });
+
+  it('a late result that is an error sets it on quota.completed_late', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    const running = f.call(ALICE, 'slow_job', { job: 'race', plan_handle: handle }, { operationId: 'op-race' });
+    while (f.upstream.received.length === 0) await Promise.resolve();
+    const paused = f.store.pauseNextCommit();
+    await paused.reached;
+    f.upstream.failNext(1);
+    f.upstream.release();
+    await quiesce();
+    paused.go();
+    await running;
+    await quiesce();
+    expect((await completedOf(f, 'slow_job')).filter((e) => e.rulesFired.includes('quota.completed_late'))).toEqual([
+      expect.objectContaining({ outcome: 'allow', toolError: true }),
+    ]);
+  });
+});
