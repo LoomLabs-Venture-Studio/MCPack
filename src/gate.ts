@@ -1068,11 +1068,11 @@ export function createGate(opts: GateOptions): Gate {
   /** Stage 8 as `admit`, watched: a refusal it records is a denial, not a hold (metrics). */
   const withAdmissionWatch = (hooks: PipelineHooks, admit: NonNullable<PipelineHooks['admitHold']>): PipelineHooks => ({
     ...hooks,
-    admitHold: async (call, decision) => {
+    admitHold: async (call, decision, runs) => {
       admitting.set(call.decisionId, undefined);
       let result: CallToolResult | undefined;
       try {
-        return (result = await admit(call, decision));
+        return (result = await admit(call, decision, runs));
       } finally {
         const refused = admitting.get(call.decisionId);
         admitting.delete(call.decisionId);

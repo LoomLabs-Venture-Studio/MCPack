@@ -670,6 +670,70 @@ describe('declare_intent: the configured engine and the store', () => {
     expect(plans.metrics()).toMatchObject({ plansApproved: 1, plansHeld: 2, refusals: { 'plan.engine_deny': 1 } });
   });
 
+  it('21A-16a: a plan the caps hold and the engine holds naming role X is held once only when the caps\' roles are exactly [X]; otherwise refused plan.approvers_incompatible with the engine\'s rule IDs; an engine naming none defers to the caps; the plan and hold are v: 2', async () => {
+    const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+    const { toolDefinitions } = createBuildBackend(
+      NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => 'ok' })),
+    );
+    const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    let named: string | undefined;
+    const build = () => {
+      const store = createMemoryStateStore();
+      const plans = createPlanStore({
+        store,
+        contentKey: () => ({ active: { id: 'k1', key: new Uint8Array(32), checkValue: 'x' }, retired: [], byId: () => undefined }),
+        rulebook: rb,
+        policyHash: policyHash(rb),
+        isVisible: () => true,
+        toolNames: new Set(NAMES),
+        riskEngine: {
+          name: 'e', version: '1', evaluateCall: () => { throw new Error('unused'); },
+          evaluatePlan: (ctx) => ({
+            outcome: 'hold', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {},
+            rulesFired: [{ id: 'risk.one' }, { id: 'risk.two' }], hold: { reason: 'r', ...(named === undefined ? {} : { approverRole: named }) },
+          }),
+        },
+      });
+      let n = 0;
+      // Above the caps for the agent (50 calls against 5): the caps hold it for the platform lead.
+      const above = (tools: string[] = ['delete_rows']) =>
+        plans.declare({ decisionId: `dec_${String(n++).padStart(22, 'a')}`, principal: AGENT, role: 'agent', args: { goal: 'g', tools, limits: { delete_rows: { max_calls: 50 } } } });
+      return { store, plans, above };
+    };
+    // A different role: refused, nothing created, the engine's rule IDs kept after the rule.
+    named = 'mail-admin';
+    const refused = build();
+    expect(norm(textOf(await refused.above()))).toBe(PLAN_DENIED);
+    expect(await records(refused.store, 'plan/')).toEqual([]);
+    expect(await records(refused.store, 'hold/')).toEqual([]);
+    const evidence = await records<CallerEvidenceRecord>(refused.store, 'evidence/');
+    expect(evidence.map((e) => [e.phase, e.outcome, e.rulesFired])).toEqual([['plan', 'deny', ['plan.approvers_incompatible', 'risk.one', 'risk.two']]]);
+    expect(refused.plans.metrics().refusals).toEqual({ 'plan.approvers_incompatible': 1 });
+    // The caps' roles are not exactly [X] when two tools are held for two roles, even if X is one of them.
+    named = 'platform-lead';
+    const same = build();
+    expect(bodyOf(await same.above()).status).toBe('held');
+    const [hold] = await records<PlanHoldRecord>(same.store, 'hold/');
+    expect(hold).toMatchObject({ v: 2, approverRole: 'platform-lead', approverRoles: ['platform-lead'] });
+    expect((await records<PlanRecord>(same.store, 'plan/'))[0]).toMatchObject({ v: 2, status: 'pending' });
+    expect(await records(same.store, 'hold/')).toHaveLength(1);
+    // The engine names no role: it defers to the caps' roles, held once.
+    named = undefined;
+    const defers = build();
+    expect(bodyOf(await defers.above()).status).toBe('held');
+    expect((await records<PlanHoldRecord>(defers.store, 'hold/'))[0]).toMatchObject({ approverRoles: ['platform-lead'] });
+    // Two caps-held tools (two approver roles) and an engine naming one of them: not exactly the caps' roles.
+    named = 'platform-lead';
+    const two = build();
+    const text = norm(textOf(await two.plans.declare({
+      decisionId: 'dec_bbbbbbbbbbbbbbbbbbbbbb', principal: AGENT, role: 'agent',
+      args: { goal: 'g', tools: ['delete_rows', 'send_email'], limits: { delete_rows: { max_calls: 50 }, send_email: { max_calls: 30 } } },
+    })));
+    // send_email's rule names mail-admin: the caps hold the plan for two roles.
+    expect(text).toBe(PLAN_DENIED);
+    expect((await records<CallerEvidenceRecord>(two.store, 'evidence/'))[0]!.rulesFired[0]).toBe('plan.approvers_incompatible');
+  });
+
   it('an engine hold without a rulebook has no approver and is denied', async () => {
     const plans = createPlanStore({
       store: createMemoryStateStore(),

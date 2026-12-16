@@ -33,11 +33,15 @@
  *    rule (`forbiddenFor`), then the rule engine and the configured
  *    `RiskEngine`, on the stored request with the stored principal and role.
  *    An `allow` passes. **FU-13, strict on purpose:** a `hold` passes only
- *    when it is exactly the hold the approver answered, its fired rules, as a
- *    set, and its approver role identical to those recorded when the hold was
- *    created (`Hold.holdRules`, `Hold.approverRole`). A hold for one rule more
- *    or one rule fewer, or for another role, is a reason no person has seen,
- *    and refuses the run even though a person approved it; so does a deny.
+ *    when it is exactly the hold the approver answered: every engine that
+ *    ran says, on its own, the same thing it said when the hold was created
+ *    (`Hold.holdRulesDigest`: `null` for an engine that didn't hold, the IDs
+ *    of its full list for one that did), every holder names the recorded
+ *    approver role, and the holders' union is at most 16 rules (21A-16a; a
+ *    `v: 1` hold has no digest and never passes). A hold for one rule more or
+ *    one rule fewer, from another engine, or for another role, is a reason no
+ *    person has seen, and refuses the run even though a person approved it;
+ *    so does a deny. Nothing holding at the run passes.
  *    An engine error or timeout refuses the decision instead
  *    (`engine_unavailable`), and the hold stays pending.
  *
@@ -90,8 +94,8 @@ import { open } from '../crypto/seal.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { matchesContentHash, readStoredPrincipal, requestKeyOf } from '../holds/hold-store.js';
-import type { BatchParts, CallHoldRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
+import { matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
+import type { BatchParts, CallHoldRecord, EngineRun, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
 import { D9_RULES, operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
@@ -378,22 +382,16 @@ export function createRunner(opts: RunnerOptions): Runner {
         mode: 'enforce' as const,
         now,
       });
-      let held: Decision | undefined;
+      const runs: EngineRun[] = [];
       for (const engine of engines) {
         const decision =
           engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
         if (engineFailed(decision)) return { kind: 'refuse', reason: 'engine_unavailable', rule: 'approval.engine_unavailable' };
         if (decision.outcome === 'deny') return final('rules_changed', 'rules.deny');
-        if (decision.outcome === 'hold') held ??= decision;
+        runs.push({ member: engine === ruleEngine ? 'rules' : 'engine', decision });
       }
-      if (held !== undefined) {
-        // FU-13: only the very hold the approver answered passes.
-        const fired = new Set(held.rulesFired.map((hit) => hit.id));
-        const recorded = new Set(record.holdRules);
-        const sameRules = fired.size === recorded.size && [...fired].every((id) => recorded.has(id));
-        const role2 = held.hold?.approverRole ?? rule?.hold?.approverRole;
-        if (!sameRules || role2 !== record.approverRole) return final('rules_changed', 'rules.other_hold');
-      }
+      // FU-13, across holders: only the very hold the approver answered passes; nothing holding passes as today.
+      if (!sameHold(record, runs, rule)) return final('rules_changed', 'rules.other_hold');
     }
 
     // The start batch: the hold moves to executing with a new execution, under one compare-and-set

@@ -28,6 +28,7 @@ import { DECIDE_ATTEMPTS } from '../src/approvals/queue.js';
 import { askCallerStatus, callerStatusFor } from '../src/approvals/caller-status.js';
 import { approverKeyOf, attestationRefusal, identityOverlap } from '../src/approvals/rule-ar.js';
 import type { ApprovalDecisionRequest } from '../src/approvals/rule-ar.js';
+import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import {
   actionDigestOf,
   DEFAULT_APPROVER_RESOURCE,
@@ -137,6 +138,8 @@ interface FixtureInput {
   readonly callerStatusTimeoutMs?: number;
   /** Put a wrapper between the gate and the memory store. */
   readonly wrap?: (memory: MemoryStateStore) => StateStore;
+  /** A configured risk engine (21A-16a). */
+  readonly riskEngine?: RiskEngine;
 }
 
 const gates: Gate[] = [];
@@ -189,6 +192,7 @@ function fixture(input: FixtureInput = {}) {
     ...(input.developerApprover === undefined ? {} : { developerApprover: input.developerApprover }),
     ...(input.approverResource === undefined ? {} : { approverResource: input.approverResource }),
     ...(input.callerStatusTimeoutMs === undefined ? {} : { callerStatusTimeoutMs: input.callerStatusTimeoutMs }),
+    ...(input.riskEngine === undefined ? {} : { riskEngine: input.riskEngine }),
   };
   const gate = createGate(options);
   gates.push(gate);
@@ -1832,5 +1836,93 @@ describe('an approver decision the journal can not take answers journal_unavaila
     const answer = await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: handle });
     expect(plain(textOf(answer))).toMatch(/^UNAVAILABLE: /);
     expect(f.gate.decisionMetrics()).toMatchObject({ held: 0, denied: 1 });
+  });
+});
+
+// ─── Alternates only under the rule's own role (21A-16a; contracts draft 4, N6) ───
+
+describe('alsoApprovedBy applies only to a hold of the rule\'s own role (21A-16a)', () => {
+  /** An engine that holds `issue_refund` for `state.role`, with `risk.a`, while `state.on`. */
+  const holdingEngine = () => {
+    const state = { on: true, role: 'lead' };
+    const engine: RiskEngine = {
+      name: 'role-engine',
+      version: '1',
+      evaluateCall(ctx) {
+        const base = { decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'role-engine', version: '1' }, scores: {} };
+        return state.on
+          ? ({ ...base, outcome: 'hold', rulesFired: [{ id: 'risk.a' }], hold: { reason: 'test', approverRole: state.role } } as Decision)
+          : ({ ...base, outcome: 'allow', rulesFired: [] } as Decision);
+      },
+    };
+    return { engine, state };
+  };
+  /** Rewrite a stored hold as a pre-21A (`v: 1`) record with `fields`. */
+  const asV1 = async (f: ReturnType<typeof fixture>, holdId: string, fields: Partial<CallHoldRecord>): Promise<void> => {
+    const key = holdKeyOf(f.content, holdId);
+    const found = (await f.memory.get<CallHoldRecord>(key))!;
+    const { holdRulesDigest: _digest, ...rest } = found.value;
+    const done = await f.memory.commit({ expect: { [key]: found.version }, put: { [key]: { ...rest, v: 1, holdRules: ['hold.threshold'], ...fields } } });
+    expect(done.ok).toBe(true);
+  };
+
+  it('an engine-chosen role approves alone: the controller may not approve a hold for lead, the lead may; the rule\'s own role keeps its alternate', async () => {
+    const { engine, state } = holdingEngine();
+    const f = fixture({ riskEngine: engine });
+    // The rule holds this refund for finance (alternate controller) and the engine for lead: two roles, refused.
+    const handle = await f.planHandle();
+    expect(plain(textOf(await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: handle })))).toBe(GENERIC_REFUSAL_TEXT);
+    // Under threshold the rule allows; the engine alone holds, naming lead: its alternates are none.
+    const chosen = await f.held(handle, 5_000, 'inv-43');
+    expect(await f.record(chosen)).toMatchObject({ v: 2, approverRole: 'lead', alsoApprovedBy: [] });
+    expect(await f.decide(DAVE, chosen, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    expect(await f.gate.approvals.get(DAVE, chosen)).toBeUndefined();
+    expect(await f.gate.approvals.get(CAROL, chosen)).toBeDefined();
+    expect(await f.decide(CAROL, chosen, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await f.idle();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([5_000]);
+    // Both for the rule's own role: the controller may approve it, as before.
+    state.role = 'finance';
+    const own = await f.held(handle, 20_000, 'inv-44');
+    expect(await f.record(own)).toMatchObject({ v: 2, approverRole: 'finance', alsoApprovedBy: ['controller'] });
+    expect(await f.decide(DAVE, own, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await f.idle();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([5_000, 20_000]);
+  });
+
+  it('a hold for different roles from the rule and the engine is refused hold.approvers_incompatible and records both sources\' IDs', async () => {
+    const { engine } = holdingEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle();
+    const reply = await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: handle });
+    expect(plain(textOf(reply))).toBe(GENERIC_REFUSAL_TEXT);
+    const [denied] = (await f.evidence()).filter((e) => e.phase === 'denied');
+    expect(denied!.rulesFired).toEqual(['hold.approvers_incompatible', 'hold.threshold', 'risk.a']);
+    expect((await f.scan('hold/')).filter(([, v]) => (v as { kind: string }).kind === 'call')).toHaveLength(0);
+  });
+
+  it('a v: 1 hold grants its rule\'s alternates only under the rule\'s own role: a hold for another role refuses the alternate; the rule\'s own role accepts it', async () => {
+    const f = fixture();
+    const handle = await f.planHandle();
+    const other = await f.held(handle, 20_000, 'inv-50');
+    await asV1(f, other, { approverRole: 'lead', alsoApprovedBy: ['controller'] });
+    expect(await f.decide(DAVE, other, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    expect(await f.gate.approvals.get(DAVE, other)).toBeUndefined();
+    const own = await f.held(handle, 20_000, 'inv-51');
+    await asV1(f, own, {});
+    expect(await f.gate.approvals.get(DAVE, own)).toBeDefined();
+    expect((await f.gate.approvals.list(DAVE, { status: 'pending' })).holds).toHaveLength(1);
+  });
+
+  it('a v: 1 executing or uncertain hold for another role is not shown to an alternate approver', async () => {
+    const f = fixture();
+    const handle = await f.planHandle();
+    for (const status of ['executing', 'uncertain'] as const) {
+      const holdId = await f.held(handle, 20_000, status === 'executing' ? 'inv-60' : 'inv-61');
+      const execution = { id: 'exe_x', attempt: 1, startedAt: f.now(), reservedAt: f.now(), deadline: f.now() + 60_000, outcome: status === 'executing' ? 'running' : 'uncertain', opKey: 'op/x' };
+      await asV1(f, holdId, { status, approverRole: 'lead', alsoApprovedBy: ['controller'], executions: [execution as never] });
+      expect(await f.gate.approvals.get(DAVE, holdId)).toBeUndefined();
+      expect(await f.gate.approvals.get(CAROL, holdId)).toBeDefined();
+    }
   });
 });
