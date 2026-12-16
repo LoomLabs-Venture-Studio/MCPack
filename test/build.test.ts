@@ -1014,7 +1014,7 @@ describe('21A-09b: build mode refuses an unknown key and runs the check before i
       },
     };
     await expect(startBuild({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), keys, tools })).rejects.toThrow(
-      /^MCPack: the separate-OS-user check failed: /,
+      /^MCPack: config\.enforce is given, but the separate-OS-user check failed: /,
     );
     expect(reads()).toBe(0);
     expect(loads).toEqual([]);

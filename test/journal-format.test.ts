@@ -265,9 +265,9 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
     expect(problem(canonicalise(event, { undefinedMembers: 'omit' }))).toBe('ok');
     expect(problem(canonicalise({ ...event, event: { seq: 3 } }, { undefinedMembers: 'omit' }))).toMatch(/event's seq isn't the record's/);
     expect(problem(canonicalise({ ...event, more: 1 }, { undefinedMembers: 'omit' }))).toMatch(/an event record has other keys/);
-    const writer = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'm', mcpack: 'x', node: 'n', prev: z, hash: z };
+    const writer = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'enforce', mcpack: 'x', node: 'n', prev: z, hash: z };
     expect(problem(canonicalise(writer, { undefinedMembers: 'omit' }))).toBe('ok');
-    for (const bad of [{ writer: 2 ** 32 }, { writer: 1.5 }, { ts: -1 }, { generation: '7' }, { manifest: 1 }, { writerId: 1 }, { fingerprint: 1 }, { mode: 1 }, { mcpack: 1 }, { node: 1 }]) {
+    for (const bad of [{ writer: 2 ** 32 }, { writer: 1.5 }, { ts: -1 }, { generation: '7' }, { manifest: 1 }, { writerId: 1 }, { fingerprint: 1 }, { mode: 1 }, { mode: 'm' }, { mode: '' }, { mcpack: 1 }, { node: 1 }]) {
       expect(problem(canonicalise({ ...writer, ...bad }, { undefinedMembers: 'omit' }))).toBe('shape: a writer record has an invalid field');
     }
     expect(problem(canonicalise({ ...writer, extra: 1 }, { undefinedMembers: 'omit' }))).toMatch(/a writer record has other keys/);
@@ -287,6 +287,71 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
     expect(problem(envelope({ ...cp, nextHash: { ...SETTING, alg: 'md5' } }))).toBe('shape: its checkpoint has an invalid nextHash (unknown method or key ID)');
     expect(problem(envelope({ ...cp, nextHash: { ...SETTING, contentKeyId: 'a b' } }))).toMatch(/invalid nextHash/);
     expect(problem(envelope({ ...cp, nextHash: { ...SETTING, extra: 1 } }))).toMatch(/invalid nextHash/);
+  });
+
+  // 21A-10 (contracts draft §1.6; A-8): the writer record keeps `mode` ('enforce' or 'watch') and gains `enforcement`;
+  // the shape check takes exactly the new keys or exactly the old ones, and refuses an inconsistent report.
+  describe('21A-10: the writer record\'s mode and enforcement', () => {
+    const z = zeroDigest('sha384');
+    const V0 = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'enforce', mcpack: 'x', node: 'n', prev: z, hash: z };
+    const V1 = { ...V0, enforcement: { checked: true, failed: [] as string[] } };
+    const problem = (record: object): string => {
+      const d = decodeRecord(Buffer.from(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8'));
+      return d.ok ? 'ok' : `${d.problem}: ${d.detail}`;
+    };
+    const INVALID = 'shape: a writer record has an invalid field';
+    const watch = (failed: unknown, checked: unknown = true) => ({ ...V1, mode: 'watch', enforcement: { checked, failed } });
+    const idOf = (length: number, char = 'a') => char.repeat(length);
+
+    it('accepts exactly the new keys or exactly the old, and no other mix', () => {
+      expect(problem(V1)).toBe('ok');
+      expect(problem(V0)).toBe('ok');
+      expect(problem({ ...V0, mode: 'watch' })).toBe('ok');
+      expect(problem({ ...V1, extra: 1 })).toMatch(/a writer record has other keys/);
+      const { mode: _mode, ...noMode } = V1;
+      expect(problem(noMode)).toMatch(/a writer record has other keys/);
+      // The report itself is closed: exactly `checked` and `failed`.
+      expect(problem({ ...V1, enforcement: { checked: true } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: true, failed: [], more: 1 } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: [] })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: null })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: 'yes', failed: [] } })).toBe(INVALID);
+      expect(problem(watch('root'))).toBe(INVALID);
+    });
+
+    it('refuses a mode that is not enforce or watch, old keys or new', () => {
+      for (const mode of ['', 'm', 'Enforce', 'WATCH', 'enforce ', 1, null]) {
+        expect(problem({ ...V1, mode })).toBe(INVALID);
+        expect(problem({ ...V0, mode })).toBe(INVALID);
+      }
+    });
+
+    it('bounds failed: 16 IDs pass, 17 do not; an ID of 64 bytes passes, 65 does not; upper case, empty, repeated and foreign characters are refused', () => {
+      const ids = (n: number) => Array.from({ length: n }, (_, i) => `${'a'.repeat(1 + Math.floor(i / 5))}${'b'.repeat(i % 5)}_c`);
+      expect(new Set(ids(17)).size).toBe(17);
+      expect(problem(watch(ids(16)))).toBe('ok');
+      expect(problem(watch(ids(17)))).toBe(INVALID);
+      expect(problem(watch([idOf(64)]))).toBe('ok');
+      expect(problem(watch([idOf(65)]))).toBe(INVALID);
+      expect(problem(watch([idOf(64, '_')]))).toBe('ok');
+      for (const bad of ['Root', 'ROOT', '', 'root1', 'ro-ot', 'ro ot', 'ro\nt', 'rôot', 'root\n']) expect(problem(watch([bad]))).toBe(INVALID);
+      expect(problem(watch(['root', 'root']))).toBe(INVALID);
+      expect(problem(watch(['root', 'launcher', 'root']))).toBe(INVALID);
+      expect(problem(watch([1]))).toBe(INVALID);
+      expect(problem(watch(null))).toBe(INVALID);
+      expect(problem(watch({ length: 0 }))).toBe(INVALID);
+    });
+
+    it('enforce needs checked: true and nothing failed; watch takes any consistent report, checked or not, failed or not', () => {
+      expect(problem({ ...V1, enforcement: { checked: false, failed: [] } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: true, failed: ['root'] } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: false, failed: ['root'] } })).toBe(INVALID);
+      expect(problem(watch([], false))).toBe('ok');
+      expect(problem(watch([], true))).toBe('ok');
+      expect(problem(watch(['ancestor_user', 'launcher', 'declaration'], true))).toBe('ok');
+      // An open set: an ID this version doesn't know is kept, not refused.
+      expect(problem(watch(['a_check_from_a_later_version']))).toBe('ok');
+    });
   });
 });
 
