@@ -58,7 +58,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { isNoAnswer } from '../backend.js';
 import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '../canonical.js';
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
-import type { GateMode, Principal, RuleHit } from '../contracts.js';
+import type { GateMode, Principal, RuleHit, WouldBeStage } from '../contracts.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { EngineRun } from '../holds/hold-store.js';
@@ -223,6 +223,31 @@ export interface StagedCall {
    * stage 7 only. Never set on a run of a hold. Internal.
    */
   readonly scores?: Readonly<Record<string, number>> | undefined;
+  /**
+   * A watch call (21A-17a; contracts draft 2.1, 2.2, 2.4): what is forwarded and what enforce would have done.
+   * Present on every call a watch copy forwards; it makes the call take the unreserved path and its `authorized`
+   * record a fitted watch record. Internal.
+   */
+  readonly watch?: WatchCall | undefined;
+}
+
+/**
+ * What a watch copy forwards and records for a call (21A-17a; contracts draft 2.1 to 2.4). Internal.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface WatchCall {
+  /**
+   * The arguments as sent: the copy the always-on checks made, reserved arguments removed, keys in the order sent.
+   * Undefined when the request omitted `arguments`: a wrap or proxy backend then sends none (a build handler gets `{}`).
+   */
+  readonly forward: Record<string, unknown> | undefined;
+  /** What enforce would have refused or held, at the first stage that would have; absent when it would have allowed. */
+  readonly wouldBe?: { readonly outcome: 'deny' | 'hold'; readonly stage: WouldBeStage } | undefined;
+  /** What enforce would have recorded as `rulesFired`: the deciding stage's rules, deciding rule first; none when it would have allowed. */
+  readonly rulesFired: readonly string[];
+  /** An engine's own cap dropped hits, so `rulesFired` is not all of them (`cut`). */
+  readonly rulesCapped?: true | undefined;
 }
 
 /**
@@ -342,6 +367,11 @@ export interface PipelineHooks {
    * Default: never (no journal).
    */
   journal?(): { readonly rule: string } | undefined;
+  /**
+   * A watch copy's stage 9 (21A-17a): the unreserved path for any tool. Its `authorized` record is durable before the
+   * call runs, and a `completed` record follows; nothing is reserved. Default: nothing to record, dispatch only.
+   */
+  authorize?(call: StagedCall): ReserveOutcome | Promise<ReserveOutcome>;
 }
 
 // ─── The per-person reservation queue (D-18-46) ─────────────────────────────────
@@ -552,6 +582,14 @@ function ownValue(args: unknown, key: string): unknown {
   return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
 }
 
+/** What a watch call's stages decided: enforce's outcome, the stage and the rules it would have recorded (21A-17a). */
+interface WouldBeVerdict {
+  readonly outcome: 'deny' | 'hold';
+  readonly stage: WouldBeStage;
+  readonly rules: readonly string[];
+  readonly capped?: boolean;
+}
+
 /**
  * Build the pipeline. The rule-only engine is built once from the rulebook.
  *
@@ -635,19 +673,171 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     }
 
     // Stage 5: arguments.
-    const raw = input.args === undefined ? {} : input.args;
+    const omitted = input.args === undefined;
+    const raw = omitted ? {} : input.args;
     if (!isRecord(raw) || !isPlainPrototype(raw)) return refuse(5, ['args.not_object']);
     const handle = ownValue(raw, 'plan_handle');
     const schema = schemas.get(tool) ?? {};
-    // P1-5: a tool without a rulebook entry that no engine reads and no operation records needs
-    // nothing but stage 9's commit of its `authorized` record (board Q2 (a); 19-05) and its
-    // dispatch: one copy of the arguments as sent goes to the tool, with no canonical round trip.
+    // P1-5: a tool without a rulebook entry that no engine reads and no operation records needs nothing but stage
+    // 9's commit of its `authorized` record (board Q2 (a); 19-05) and its dispatch: one copy of the arguments as sent
+    // goes to the tool, with no canonical round trip. A watch copy's calls all go on as sent (21A-17a, B-21A-24), and
+    // the always-on checks refuse in both modes, before anything else is read.
+    const direct = rule === undefined && engines.length === 0 && input.operationId === undefined;
+    const sent = direct || mode === 'watch' ? parseSent(schema, raw, true) : undefined;
+    if (sent !== undefined && !sent.ok) return refuse(5, [`args.${sent.reason}`]);
+
+    /**
+     * A watch copy's stages 5 to 9 (21A-17a; contracts draft 2.1, 2.4). The always-on argument checks refuse, as in
+     * enforce, before anything else is read. Past them nothing is refused on risk: each stage enforce would refuse at
+     * is evaluated in enforce's order, the first to refuse decides `wouldBe` and no later stage runs, and the call is
+     * forwarded as sent (D9 aside) through the unreserved path: no reservation, no turn, no operation ID, no reconcile.
+     * Quotas, stage 8's predictions and the `'record'` prediction are 21A-17b's, plans' dispositions 21A-19's.
+     */
+    const watched = async (): Promise<PipelineOutcome> => {
+      // The copy the always-on checks made, which is what goes on (checked below, as in enforce).
+      const copy = (sent as { readonly args: Record<string, unknown> }).args;
+      // MCPack's operation ID is no part of watch: no key, no reconcile (draft 2.1, row 9).
+      const operationId = decisionId;
+
+      // What is decided below: the call as staged, and what enforce would have done with it.
+      let staged: StagedCall;
+      let would: WouldBeVerdict | undefined;
+      // The one way out of the evaluation: a stage that would refuse sets `would` and leaves.
+      evaluate: {
+        // Nothing reads the arguments but the tool (P1-5): the copy as sent is the call.
+        if (rule === undefined && engines.length === 0) {
+          staged = { decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), measure: 1, plan: undefined, now, operationId };
+          break evaluate;
+        }
+        // Stage 5: the strict parse, the target and the measure. A failure is the verdict `'arguments'`; stages 6 and 7 are skipped.
+        let failed: string | undefined;
+        let measure = 1;
+        let canonicalArgs = canonicalise(copy);
+        let frozen: Readonly<Record<string, unknown>> | undefined;
+        if (rule !== undefined) {
+          const parsed = parseStrict(schema, stripReserved(raw));
+          if (!parsed.ok) failed = `args.${parsed.reason}`;
+          else {
+            const variant = rule.target === undefined ? { ok: true as const, args: parsed.args } : forwardTarget(rule.target, parsed.args);
+            if (!variant.ok) failed = 'target.variant';
+            else {
+              const read = readMeasure(rule, variant.args);
+              if (read === undefined) failed = resolvePointer(variant.args, rule.measure!.arg) === MISSING ? 'measure.missing' : 'measure.invalid';
+              else {
+                measure = read;
+                canonicalArgs = canonicalise(variant.args);
+                frozen = Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
+                const found = rule.target === undefined ? undefined : targetOfCall(rule.target, frozen);
+                if (found !== undefined && !found.ok) failed = `target.${found.reason}`;
+              }
+            }
+          }
+        }
+        // What a failed parse records is the canonical form of the copy forwarded (draft 2.4).
+        const args = frozen ?? Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
+        const memo = new CallMemo();
+        staged = Object.freeze({ decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo });
+        if (failed !== undefined) {
+          would = { outcome: 'deny', stage: 'arguments', rules: [failed] };
+          break evaluate;
+        }
+
+        // Stage 6: the clock alarm for a plan-gated tool (read without counting a refusal), then the plan checks.
+        if (rule?.needsPlan === true && config.clockRefuses?.() === true) {
+          would = { outcome: 'deny', stage: 'clock', rules: ['clock.unavailable'] };
+          break evaluate;
+        }
+        let plan: PlanView | undefined;
+        const planHandle = typeof handle === 'string' ? handle : undefined;
+        if (rule?.needsPlan === true) {
+          const check: PlanCheck =
+            handle === undefined
+              ? { ok: false, hint: 'invalid', rule: 'plan.required' }
+              : planHandle !== undefined
+                ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo })
+                : { ok: false, hint: 'invalid', rule: 'plan.handle_not_string' };
+          if (!check.ok) {
+            would = { outcome: 'deny', stage: 'plan', rules: [check.rule] };
+            break evaluate;
+          }
+          plan = check.plan;
+        }
+        // The keyed target hashes the engines see (quotas are 21A-17b's: nothing about the caps is read from this).
+        const read = hooks.usage === undefined ? undefined : await hooks.usage(staged);
+        if (read !== undefined && !read.ok) {
+          would = { outcome: 'deny', stage: 'arguments', rules: [read.rule] };
+          break evaluate;
+        }
+        staged = Object.freeze({
+          ...staged,
+          plan,
+          ...(plan === undefined ? {} : { planHandle }),
+          ...(read === undefined ? {} : { usage: read.view }),
+        });
+
+        // Stage 7: the rule engine, then the configured engine, told `mode: 'watch'`. A deny stops the loop, a hold doesn't;
+        // the strictest outcome wins (deny over hold), and the engine that gave it is the stage.
+        if (engines.length === 0) break evaluate;
+        const ctx: CallContext = Object.freeze({
+          decisionId,
+          principal,
+          role,
+          tool: Object.freeze({ name: tool, sensitive: rule?.target?.sensitive === true, needsPlan: rule?.needsPlan === true }),
+          args,
+          canonicalArgs,
+          ...(plan === undefined ? {} : { plan }),
+          ...(read?.view.target === undefined ? {} : { target: read.view.target }),
+          usedInWindow: read?.view.usedInWindow ?? 0,
+          policyHash: policy,
+          mode,
+          now,
+        });
+        const fired: string[] = [];
+        const scored: Readonly<Record<string, number>>[] = [];
+        let capped = false;
+        for (const engine of engines) {
+          const member = engine === ruleEngine ? 'rules' : 'engine';
+          const decision = engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
+          const before = fired.length;
+          for (const hit of decision.rulesFired) fired.push(hit.id);
+          scored.push(decision.scores);
+          capped ||= engineHitsOf(decision)?.capped === true;
+          if (decision.outcome === 'deny') {
+            would = { outcome: 'deny', stage: member, rules: decidingFirst(fired, before, decision.rulesFired), capped };
+            break;
+          }
+          if (decision.outcome === 'hold' && would === undefined) would = { outcome: 'hold', stage: member, rules: fired, capped };
+        }
+        // A hold's rules are every engine's hits, whatever ran after the holder.
+        if (would?.outcome === 'hold') would = { ...would, rules: fired, capped };
+        staged = withScores(staged, scored);
+      }
+
+      // The one forward: D9, then the unreserved commit and the dispatch; what enforce would have done goes on the record.
+      const call: StagedCall = Object.freeze({
+        ...staged,
+        watch: Object.freeze({
+          forward: omitted ? undefined : copy,
+          rulesFired: would?.rules ?? [],
+          ...(would === undefined ? {} : { wouldBe: Object.freeze({ outcome: would.outcome, stage: would.stage }) }),
+          ...(would?.capped === true ? { rulesCapped: true as const } : {}),
+        }),
+      });
+      // D9 (19-09): a call the journal can't record isn't dispatched, in watch as in enforce (draft 2.7).
+      const blocked = hooks.journal?.();
+      if (blocked !== undefined) return refuse(9, [blocked.rule], call);
+      const authorized = hooks.authorize === undefined || !recordsEvidence ? true : await hooks.authorize(call);
+      // Nothing is reserved, so nothing to retry against.
+      return finish(typeof authorized === 'object' && authorized.kind === 'retry' ? false : authorized, call, would?.rules ?? []);
+    };
+
+    if (mode === 'watch') return watched();
+
     // Without evidence (D-19-04) there is no record to commit: dispatch only.
-    if (rule === undefined && engines.length === 0 && input.operationId === undefined) {
-      const sent = parseSent(schema, raw, true);
-      if (!sent.ok) return refuse(5, [`args.${sent.reason}`]);
+    if (direct) {
+      const copy = (sent as { readonly args: Record<string, unknown> }).args;
       const staged: StagedCall = Object.freeze({
-        decisionId, principal, role, tool, args: sent.args, canonicalArgs: canonicalise(sent.args), argsAsSent: true,
+        decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), argsAsSent: true,
         measure: 1, plan: undefined, now, operationId: decisionId,
       });
       // D9 (19-09): a call the journal can't record isn't reserved or dispatched.

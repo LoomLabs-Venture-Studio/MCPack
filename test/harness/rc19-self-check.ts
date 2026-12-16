@@ -654,7 +654,7 @@ async function runA(d: Deployment): Promise<readonly [Session, Session]> {
       /send the release email: send_email 1 of \d+ call\(s\), 2 of 2 recipients/.test(checked.stdout) &&
       /call hold deploy_service: completed; rules deploy\.prod; approver role release-manager; .*runs 1 \(completed\)/.test(checked.stdout) &&
       new RegExp(`held\\s+deploy_service\\s+outcome=hold\\s+rules=deploy\\.prod\\s+plan=\\S+\\s+hold=${escapeRe(holdId)}\\s+role=agent`).test(checked.stdout) &&
-      /approval: approve by role release-manager \(static\), selfApproval false/.test(checked.stdout) &&
+      /approval: approve by role release-manager \(verified\), selfApproval false/.test(checked.stdout) &&
       count(checked.stdout, /denied\s+deploy_service\s+outcome=deny\s+rules=plan\.over_limits/) === 2 &&
       count(checked.stdout, /denied\s+restart_service\s+outcome=deny\s+rules=quota\.rolling_cap/) === 2,
     '--check: the plans\' usage (2 of 2 calls; 2 recipients), the hold completed on deploy.prod, approval evidence (static, not self), the plan-limit and rolling-cap refusals',

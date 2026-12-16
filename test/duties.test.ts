@@ -65,13 +65,15 @@ import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, createSweepDuty, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
+import { createSweepDuty, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { buildHoldEvent, withRecords } from '../src/state/records.js';
 import type { CommitBatch, EvidenceRecord, HashSetting, StateStore, Versioned } from '../src/state/store.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceConfig, JournalConfig, MCPackConfig } from '../src/types.js';
 import { testRing } from './support/counting-upstream.js';
+import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -2619,14 +2621,13 @@ async function servedCopies(
       );
       const config: MCPackConfig = {
         roles: { agent: { tools: '*' }, approver: { tools: '*' } },
-        defaultRole: 'agent',
+        // The stdio caller is the agent; the approver API takes verified approvers only (a separate approver, B-21A-4).
+        identity: stdioWithApproverApi('agent'),
         keys,
         manifest: { file, hash: loadManifest(file).hash },
         journal: { dir: journalDir, fsyncProbe: 'off', ...options.journal },
-        developerApprover: {
-          principal: { issuer: 'dev', subject: 'dev', tenant: 'local', userKey: 'dev', role: 'approver' },
-          tokenFile: join(root, 'token'),
-        },
+        // B-21A-4: a deployment that enforces has no developer approver; a separate, verified one decides.
+        roleMapping: separateApproverMapping('approver'),
         ...(options.sink === undefined && options.evidence === undefined ? {} : { evidence: { ...(options.sink === undefined ? {} : { sink: options.sink }), ...options.evidence } }),
         ...(options.holdEvents === true
           ? {
@@ -2645,9 +2646,8 @@ async function servedCopies(
             }
           : {}),
       };
-      if (!existsSync(join(root, 'token'))) writeFileSync(join(root, 'token'), `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
       const built = createBuildBackend(tools());
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         ...built,
         serverInfo: { name: 'du-test', version: '1.0.0' },
         holdSweepMs: 10,
@@ -2690,7 +2690,7 @@ describe('served copies with duties', () => {
     const held = JSON.parse(textOf(await a.gate.callTool(a.stdioPrincipal, 'gated', { big: true }, signal))) as { hold_id: string };
     // B, which wrote nothing, sees A's hold through the check-back and the approver list.
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'gated', { hold_id: held.hold_id }, signal))).toContain('HELD');
-    const dev = b.developer!.principal;
+    const dev = separateApprover('local');
     expect((await b.handle.approvals.list(dev)).holds.map((h) => h.holdId)).toEqual([held.hold_id]);
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'search_tools', { query: 'gated' }, signal))).toContain('gated');
     // Generation 2 starts: A's next reads catch up, see it, and are refused; A gives up its duties.

@@ -40,12 +40,12 @@ import {
 } from '../src/proxy.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
 import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
-import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, assembleEnforcing, enforceFixture } from './support/enforce.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { sameGenerationRefusal } from '../src/journal/file-store.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { PROXY_CONFIG_KEYS, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import { withRecords, buildCallerEvidence, withUpstreamEvidence, UNCHAINED } from '../src/state/records.js';
@@ -573,7 +573,7 @@ async function enforced(up: Upstream): Promise<Enforced> {
   const proxied = await createProxyBackend(readUpstreams([up.config]));
   cleanups.push(() => proxied.backend.close?.());
   const assembled = await startAssembled(
-    assemble(
+    assembleEnforcing(
       { roles: ROLES, defaultRole: 'agent', roleMapping: (principal) => ROLE_OF[principal.subject], rulebook: RULEBOOK, keys: keys() },
       {
         backend: proxied.backend,

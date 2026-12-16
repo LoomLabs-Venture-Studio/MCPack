@@ -9,9 +9,9 @@
  * Check it end to end without a client first:
  *   npx tsx test/harness/rc18-self-check.ts
  *
- * What it serves: watch mode (21A-11, B-21A-4: the developer approver is a
- * same-user convenience, so it refuses an enforce start; this server has no
- * `config.enforce`), a rulebook, and two no-op tools (nothing is deployed or
+ * What it serves: enforce mode (through the test seam, 21A-17a: watch no
+ * longer holds, and enforce has no developer approver, so the approver is a
+ * separate verified principal, see below), a rulebook, and two no-op tools (nothing is deployed or
  * sent anywhere).
  * - `deploy_service(service, env, image)` needs a plan; its target is the
  *   composite `[/service, /env]`; a call with env `prod` is held
@@ -23,8 +23,9 @@
  *   5 deploys; up to 5 emails and 10 recipients; any expiry up to 7 days).
  *
  * Identity: the stdio caller is a static principal with the `agent` role.
- * The approver is the developer approver (`config.developerApprover`), a
- * distinct static principal with the `release-manager` role, on the approver
+ * The approver is a separate verified principal (a verifier that knows only
+ * the token file's token; `test/support/separate-approver.ts`), a
+ * distinct person with the `release-manager` role, on the approver
  * listener's default Unix socket (`<os tmpdir>/mcpack-<uid>/approver.sock`).
  * Only one RC server can hold that socket: start one client at a time. A
  * start waits up to 5 s for a server that is stopping to free it (a client
@@ -72,7 +73,7 @@
  * @since v2.0 (Phase 18)
  */
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -88,7 +89,9 @@ import type { StaticPrincipalConfig } from '../../src/identity/config.js';
 import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import type { KeyProvider, KeyRing } from '../../src/keys/provider.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
-import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import { servingSurface, startAssembled } from '../../src/serve.js';
+import { assembleEnforcing } from '../support/enforce.js';
+import { tokenApprover } from '../support/separate-approver.js';
 import type { ServingSurface } from '../../src/serve.js';
 import type { MemoryStateStore } from '../../src/state/memory-store.js';
 import type { CallerEvidenceRecord } from '../../src/state/store.js';
@@ -102,7 +105,7 @@ const TAG = 'rc18-server';
 const USAGE = `Usage: npx tsx test/harness/rc18-server.ts [--mrtr] [--phase17-list]
 
 MCPack's Phase 18 real-client test server (plan 18-20): a stdio MCP server
-with two no-op tools (deploy_service, send_email), watch mode, a rulebook,
+with two no-op tools (deploy_service, send_email), enforce mode, a rulebook,
 the test-only in-memory store and the developer approver on the default
 approver socket. Run it from the repository root, as a client's stdio command.
 See .planning/phases/18-gate-pipeline-and-declared-plans/18-RC-real-clients.md.
@@ -687,13 +690,14 @@ const within = (promise: Promise<unknown> | undefined, ms: number): Promise<unkn
 const SOCKET_WAIT_MS = 5_000;
 
 /** The approver listener: on `socketPath` (--private-socket), else on the default socket, waiting for a stopping server. */
-async function listen(surface: ServingSurface, log: RunLog, socketPath: string | undefined): Promise<MCPackApproverListener> {
-  if (socketPath !== undefined) return surface.createApproverListener({ socketPath });
+async function listen(surface: ServingSurface, log: RunLog, socketPath: string, privateSocket: boolean): Promise<MCPackApproverListener> {
+  // An enforce copy refuses a default socket under the temporary directory (21A-17a), so the default's path is named.
+  if (privateSocket) return surface.createApproverListener({ socketPath });
   const deadline = Date.now() + SOCKET_WAIT_MS;
   let waiting = false;
   for (;;) {
     try {
-      return await surface.createApproverListener();
+      return await surface.createApproverListener({ socketPath });
     } catch (error: unknown) {
       const busy = /another process is listening/.test((error as Error).message);
       if (!busy || Date.now() >= deadline) {
@@ -841,13 +845,12 @@ async function main(): Promise<number> {
       roles: { [AGENT_ROLE]: { tools: ['deploy_service', 'send_email'] }, [APPROVER_ROLE]: { tools: [] } },
       rulebook: RULEBOOK,
       keys: generatedKeyProvider(),
-      identity: { static: CALLER },
-      developerApprover: { principal: APPROVER, tokenFile },
+      ...tokenApprover({ token: readFileSync(tokenFile, 'utf8').trim(), subject: APPROVER.subject, role: APPROVER_ROLE, caller: CALLER }),
       holdEvents: { subscribers: [subscriber] },
       holdPrompt: run.mrtr ? 'mrtr' : 'none',
     };
     const assembled = await startAssembled(
-      assemble(config, {
+      assembleEnforcing(config, {
         ...createBuildBackend(testTools(log, counts, nudge)),
         serverInfo: { name: 'mcpack-rc18-test', version: '1.0.0' },
         store,
@@ -857,7 +860,7 @@ async function main(): Promise<number> {
     const delivery = assembled.holdEventDelivery;
     if (delivery !== undefined) poll = () => delivery.poll();
     if (stopping) return finished;
-    listener = await listen(surface, log, run.privateSocket ? socketPath : undefined);
+    listener = await listen(surface, log, socketPath, run.privateSocket);
     const address = listener.address as { socketPath?: string };
     if (stopping) return finished;
 
@@ -877,7 +880,7 @@ async function main(): Promise<number> {
       `surface: ${run.phase17List ? 'phase 17 list (tools/list: search_tools, call_tool; no list_changed)' : 'phase 18 (tools/list: search_tools, declare_intent, call_tool)'}`,
     );
     say(`hold prompt: ${run.mrtr ? 'mrtr (the client may show a form; approve first, then Accept once)' : 'none (held calls return a hold_id; check back after approval)'}`);
-    say('store: test-only in-memory store, watch mode; holds last until their plan expires (1 hour by default)');
+    say('store: test-only in-memory store, enforce mode; holds last until their plan expires (1 hour by default)');
     say(`private dir: ${privateDir}`);
     say(`token file: ${tokenFile}`);
     const socket = address.socketPath ?? socketPath;

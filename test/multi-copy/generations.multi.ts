@@ -239,11 +239,20 @@ describe('the mode across copies and generations (MODE)', () => {
       const old = await d.start({ generation: 1, ...(older === undefined ? {} : { tweak: older }) });
       procs.push(old);
       expect(await old.request<string>('mode')).toBe(olderMode);
-      // A run on approval in flight on the older copy keeps it alive while it drains.
-      const holdId = await heldRefund(old);
-      await old.request('arm', { point: 'late' });
-      expect(await old.request<Decision>('approve', { holdId, as: 'fin1' })).toEqual({ ok: true, status: 'executing' });
-      await vi.waitFor(() => expect(d.upstream().some((l) => l.kind === 'seen' && l.holdId === holdId)).toBe(true));
+      // A run in flight on the older copy keeps it alive while it drains: an enforce copy's is a run on approval; a
+      // watch copy holds nothing (21A-17a), so its run is a direct call forwarded as it came in.
+      let holdId: string | undefined;
+      let direct: Promise<CallAnswer> | undefined;
+      if (olderMode === 'enforce') {
+        holdId = await heldRefund(old);
+        await old.request('arm', { point: 'late' });
+        expect(await old.request<Decision>('approve', { holdId, as: 'fin1' })).toEqual({ ok: true, status: 'executing' });
+        await vi.waitFor(() => expect(d.upstream().some((l) => l.kind === 'seen' && l.holdId === holdId)).toBe(true));
+      } else {
+        await old.request('arm', { point: 'late' });
+        direct = old.request<CallAnswer>('call', { tool: 'pay', args: { amount: 1 } });
+        await vi.waitFor(() => expect(d.upstream().some((l) => l.kind === 'seen' && l.tool === 'pay')).toBe(true));
+      }
 
       const next = await d.start({ generation: 2, ...(newer === undefined ? {} : { tweak: newer }) });
       procs.push(next);
@@ -263,7 +272,11 @@ describe('the mode across copies and generations (MODE)', () => {
       expect(await old.request<boolean>('release')).toBe(true);
       expect((await old.exited).code).toBe(SUPERSEDED_EXIT_CODE);
       expect(performance.now() - started).toBeLessThan(30_000);
-      expect(d.effects('refund').filter((l) => l.holdId === holdId)).toHaveLength(1);
+      if (holdId !== undefined) expect(d.effects('refund').filter((l) => l.holdId === holdId)).toHaveLength(1);
+      else {
+        expect((await direct!).isError).toBe(false);
+        expect(d.effects('pay')).toHaveLength(1);
+      }
       // The writer records say each copy's mode, in order, and the newer copy serves.
       expect(await writers(d.journalPath)).toEqual([
         [1, olderMode, REPORT[olderMode]],

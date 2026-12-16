@@ -69,4 +69,39 @@ describe('the generation fence across copies', () => {
     },
     90_000,
   );
+
+  // 21A-17a: the MODE case with a real watch copy. A watch copy authorises through the same journal batch as an
+  // enforce copy (the unreserved path), so the fence applies to it in both forms of the newer generation's record.
+  it.each([
+    { form: 'a writer record', compact: false },
+    { form: 'the mcpack/writers record of a compaction', compact: true },
+  ])(
+    'a watch copy stopped while an enforce copy of a newer generation starts is refused (journal.superseded) when it resumes ($form), and the upstream sees none',
+    async ({ compact }) => {
+      const d = copyDeployment(root(), { tipCap: 1_000_000, compactionTimers: false });
+      const old = await d.start({ generation: 1, tweak: { mode: 'watch' } });
+      procs.push(old);
+      expect(await old.request<string>('mode')).toBe('watch');
+      expect((await old.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+      expect(d.effects('tip')).toHaveLength(1);
+
+      old.signal('SIGSTOP');
+      const next = await d.start({ generation: 2 });
+      procs.push(next);
+      expect(await next.request<string>('mode')).toBe('enforce');
+      if (compact) expect(await next.request<{ done: boolean }>('compact')).toMatchObject({ done: true });
+      expect((await next.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+      expect(d.effects('tip')).toHaveLength(2);
+
+      old.signal('SIGCONT');
+      const refused = await old.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } });
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toMatch(/^Refused\. \(decision dec_/);
+      expect(d.effects('tip')).toHaveLength(2);
+      expect((await old.exited).code).toBe(SUPERSEDED_EXIT_CODE);
+      expect((await next.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+      expect(d.effects('tip')).toHaveLength(3);
+    },
+    90_000,
+  );
 });

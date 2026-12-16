@@ -63,6 +63,8 @@ export type { EvidenceProfile } from './evidence/profile.js';
 export type {
   EvidenceRecord,
   CallerEvidenceRecord,
+  // Phase 21 — where enforce mode would have refused or held a watch call (docs/contracts.md §9.10)
+  WouldBeStage,
   GateEvidenceRecord,
   EvidencePhase,
   // Phase 20 — the two halves of EvidencePhase, as docs/contracts.md's contract map lists them (20-RV-5)

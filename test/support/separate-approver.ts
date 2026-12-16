@@ -45,3 +45,39 @@ export function stdioWithApproverApi(role: string): IdentityConfig {
     static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: JSON.stringify(['static', 'stdio']), role },
   };
 }
+
+/**
+ * The real-client servers' approver (21A-17a): enforce mode has no developer approver, so `mcpack-approve --token-file`
+ * presents `token` to the approver API, where a verifier that knows only it gives the verified principal
+ * `subject` (client `<subject>-app`), whom `roleMapping` places in `role`. The stdio caller stays `caller`, a
+ * static principal.
+ */
+export function tokenApprover(input: {
+  readonly token: string;
+  readonly subject: string;
+  readonly role: string;
+  readonly caller: NonNullable<IdentityConfig['static']>;
+}): { readonly identity: IdentityConfig; readonly roleMapping: RoleMappingRule[] } {
+  const { token, subject, role, caller } = input;
+  return {
+    identity: {
+      issuers: [{ issuer: SEPARATE_APPROVER_ISSUER, namespace: caller.tenant, tenant: 'single', person: { claim: 'oid' } }],
+      resources: { approver: SEPARATE_APPROVER_AUDIENCE },
+      verifier: {
+        verifyAccessToken: async (presented: string) => {
+          if (presented !== token) throw new Error('not the approver token');
+          return {
+            token: presented,
+            clientId: `${subject}-app`,
+            scopes: [],
+            expiresAt: Math.floor(Date.now() / 1000) + 3600,
+            resource: new URL(SEPARATE_APPROVER_AUDIENCE),
+            extra: { iss: SEPARATE_APPROVER_ISSUER, aud: SEPARATE_APPROVER_AUDIENCE, sub: subject, claims: { oid: subject } },
+          };
+        },
+      },
+      static: caller,
+    } as IdentityConfig,
+    roleMapping: [{ when: { issuer: SEPARATE_APPROVER_ISSUER, subject }, role }],
+  };
+}
