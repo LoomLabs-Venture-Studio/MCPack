@@ -340,13 +340,21 @@ function mint(prefix: string): string {
   return `${prefix}${randomBytes(24).toString('base64url')}`;
 }
 
+/** Every tool of a plan with nothing used. */
+function zeroUsed(record: PlanRecord): Readonly<Record<string, Required<Limits>>> {
+  const used: Record<string, Required<Limits>> = {};
+  for (const tool of record.tools) used[tool] = Object.freeze({ calls: 0, measure: 0 });
+  return Object.freeze(used);
+}
+
 /** The view of a stored plan an engine and the reservation see. */
-function viewOf(record: PlanRecord): PlanView {
+function viewOf(record: PlanRecord, alone = false): PlanView {
   return Object.freeze({
     id: record.id,
     tools: record.tools,
     limits: record.limits,
-    used: record.used,
+    // A watch copy charges nothing (21A-17b): the stored usage is taken as zero.
+    used: alone ? zeroUsed(record) : record.used,
     targets: record.targets,
     expiresAt: record.expiresAt,
   });
@@ -608,7 +616,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       }
     }
     const limit = record.limits[query.tool]!;
-    const used = record.used[query.tool]!;
+    const used = query.alone === true ? { calls: 0, measure: 0 } : record.used[query.tool]!;
     const overCalls = used.calls + 1 > limit.calls;
     const overMeasure = used.measure + query.measure > limit.measure;
     if (overCalls || overMeasure) {
@@ -620,7 +628,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       return { ok: false, hint: 'over_limits', rule: 'plan.over_limits' };
     }
     markUsed(key);
-    return { ok: true, plan: viewOf(record) };
+    return { ok: true, plan: viewOf(record, query.alone === true) };
   };
 
   // ─── declare_intent ──────────────────────────────────────────────────────────

@@ -308,7 +308,7 @@ export interface QuotaOptions {
  * @since v2.0 (Phase 18)
  */
 export interface Quotas {
-  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'reserve' | 'authorize'>>;
+  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'usageAlone' | 'predictRecord' | 'reserve' | 'authorize'>>;
   /**
    * Stage 9 for an approved hold's run (18-11): the reservation, committed in
    * one batch with `run.parts`, under the earlier of `run.notAfter` and the
@@ -594,6 +594,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly toolError?: boolean;
       /** A watch call's `authorized` record (contracts draft 2.2): what enforce would have done, and the fields that say how it was cut. */
       readonly wouldBe?: CallerEvidenceRecord['wouldBe'];
+      readonly cumulativeSkipped?: CallerEvidenceRecord['cumulativeSkipped'];
       readonly cut?: readonly string[];
     },
   ): EvidenceRecord =>
@@ -616,6 +617,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       ...(input.approval === undefined ? {} : { approval: input.approval }),
       ...(input.toolError === true ? { toolError: true as const } : {}),
       ...(input.wouldBe === undefined ? {} : { wouldBe: input.wouldBe }),
+      ...(input.cumulativeSkipped === undefined ? {} : { cumulativeSkipped: input.cumulativeSkipped }),
       ...(input.cut === undefined ? {} : { cut: input.cut }),
     });
 
@@ -629,7 +631,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
   // ─── Usage (before stage 6) ──────────────────────────────────────────────────
 
-  const usage = async (call: StagedCall): Promise<UsageRead> => {
+  /**
+   * `alone` (a watch copy, 21A-17b; contracts draft 2.5): nothing is read or kept for the call but its keyed target
+   * hashes. Every stored usage is taken as zero, so the cumulative window is 0, a rolling cap is judged on this call's
+   * measure alone, and no snapshot is made to reserve against.
+   */
+  const usageOf = async (call: StagedCall, alone: boolean): Promise<UsageRead> => {
     const rule = ruleOf(call.tool);
     if (rule === undefined) return { ok: true, view: {}, snapshot: undefined, capsHaveRoom: true };
     // Refused at stage 5 with the generic refusal, before any usage is read.
@@ -646,8 +653,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     }
     // FU-11: a hold's run leaves its own earlier executions out of the cumulative windows its
     // rules re-check, for the part of their charge still inside the window.
-    const own = call.ownOperations === undefined ? undefined : new Map<string, number>();
-    for (const opKey of call.ownOperations ?? []) {
+    const own = call.ownOperations === undefined || alone ? undefined : new Map<string, number>();
+    for (const opKey of alone ? [] : (call.ownOperations ?? [])) {
       const op = (await store.get<OperationRecord>(opKey, { fresh: true }))?.value;
       if (op === undefined || op.status === 'released' || op.status === 'failed') continue;
       for (const charge of windowChargesOf(op.charges.windows)) {
@@ -659,7 +666,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const windows: { key: string; windowSeconds: number; version: number; record: WindowRecord }[] = [];
     // Q5 (a), 19-15: after a content-key switch, the windows the switch carried under a retired key count too,
     // until they end. Charges go to the active key's window only; an old one only ever shrinks, so it needs no expect.
-    const carried = ring.retired.length === 0 ? undefined : carriedIds((await store.get(CARRIED_KEY))?.value);
+    const carried = alone || ring.retired.length === 0 ? undefined : carriedIds((await store.get(CARRIED_KEY))?.value);
     const olderKeys = (prefix: string, label: string, value: unknown): string[] => {
       if (carried === undefined || carried.size === 0) return [];
       const keys: string[] = [];
@@ -682,6 +689,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       return { calls, measure };
     };
     const read = async (key: string, windowSeconds: number, old: readonly string[] = []): Promise<number> => {
+      if (alone) return 0;
       const got = await store.get<WindowRecord>(key, { fresh: true });
       const record = got?.value ?? EMPTY_WINDOW;
       windows.push({ key, windowSeconds, version: got?.version ?? 0, record });
@@ -718,6 +726,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // The per-person rolling caps.
     let capsHaveRoom = true;
     for (const cap of rollingCapsFor(rulebook, call.tool, call.role)) {
+      if (alone) {
+        if (!capHasRoom(cap, { calls: 0, measure: 0 }, call.measure)) capsHaveRoom = false;
+        continue;
+      }
       const key = `rolling/${keyed(`rolling\n${cap.id}`, ROLLING_LABEL, [person, cap.id])}`;
       await read(key, cap.windowSeconds);
       const entry = windows[windows.length - 1]!;
@@ -725,9 +737,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const old = await older(olderKeys('rolling/', ROLLING_LABEL, [person, cap.id]), cap.windowSeconds);
       if (!capHasRoom(cap, { calls: now.calls + old.calls, measure: now.measure + old.measure }, call.measure)) capsHaveRoom = false;
     }
-    const snapshot: Snapshot = { ring, windows };
+    const snapshot: Snapshot | undefined = alone ? undefined : { ring, windows };
     return { ok: true, view: Object.freeze(view), snapshot, capsHaveRoom };
   };
+  const usage = (call: StagedCall): Promise<UsageRead> => usageOf(call, false);
 
   // ─── Settling ────────────────────────────────────────────────────────────────
 
@@ -969,6 +982,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
               scores: call.scores,
               ...(wouldRules.length === 0 ? {} : { rule: wouldRules[0]!, also: wouldRules.slice(1) }),
               ...(watch?.wouldBe === undefined ? {} : { wouldBe: watch.wouldBe }),
+              ...(watch?.cumulativeSkipped === undefined ? {} : { cumulativeSkipped: watch.cumulativeSkipped }),
               ...(watch?.rulesCapped === true ? { cut: ['rulesFired'] } : {}),
             }
           : {}),
@@ -992,6 +1006,23 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         return settlement.kind === 'timeout' ? undefined : settlement.result;
       },
     };
+  };
+
+  /**
+   * A watch copy's `'record'` prediction (21A-17b; contracts draft 5.3): whether the `authorized` record enforce would write
+   * for this call fits, built from enforce's own fields (its rule, `quota.reserved` for a rulebook tool, and the plan it
+   * names; its arguments, facts and scores) and none of watch's, then fitted by steps 1 to 5.
+   */
+  const enforceRecordFits = (call: StagedCall): boolean => {
+    if (!records) return true;
+    const ring = opts.contentKey();
+    const record = evidence(ring, {
+      phase: 'authorized', decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool,
+      argHash: argHashOf(ring, call), outcome: 'allow',
+      ...(ruleOf(call.tool) === undefined ? {} : { rule: 'quota.reserved' }),
+      planId: call.plan?.id ?? null, now: call.now, facts: factsOf(ring, call), scores: call.scores, ...argsOf(call),
+    });
+    return fitRecord(store, record as CallerEvidenceRecord, 'enforce').fits;
   };
 
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
@@ -1298,6 +1329,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     hooks: Object.freeze({
       reconcile,
       usage,
+      usageAlone: (call: StagedCall) => usageOf(call, true),
+      predictRecord: enforceRecordFits,
       reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true),
       // A watch copy's calls (21A-17a): every tool takes the unreserved path; none without evidence (D-19-04).
       authorize: (call: StagedCall): ReserveOutcome | Promise<ReserveOutcome> => (records ? authorizeUnreserved(call) : true),

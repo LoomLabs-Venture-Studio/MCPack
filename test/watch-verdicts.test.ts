@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { canonicalise } from '../src/canonical.js';
 import type { StrictSchema } from '../src/canonical.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import { callArgHash, createQuotas } from '../src/pipeline/reserve.js';
@@ -19,7 +20,11 @@ import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../
 import type { GateMode } from '../src/contracts.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import { createHoldPrediction } from '../src/holds/admit.js';
+import { createHoldStore } from '../src/holds/hold-store.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { MemoryStateStore } from '../src/state/memory-store.js';
+import { evidenceKey, recordBytesOf } from '../src/state/records.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
 import type { ToolDefinition } from '../src/types.js';
 import { testRing } from './support/counting-upstream.js';
@@ -38,6 +43,10 @@ const TOOLS: ToolDefinition[] = [
   { name: 'lookup', inputSchema: { type: 'object', properties: { name: text, n: { type: 'integer' } }, required: ['name'] } },
   { name: 'drop_db', inputSchema: { type: 'object', properties: { name: text } } },
   { name: 'hidden', inputSchema: { type: 'object', properties: {} } },
+  // 21A-17b: arguments with no length bound, a target per recipient, and a tool under a rolling cap.
+  { name: 'big', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } },
+  { name: 'mail', inputSchema: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } } }, required: ['to'] } },
+  { name: 'metered', inputSchema: { type: 'object', properties: { note: { type: 'string' } } } },
 ];
 const ROLES = { owner: { tools: '*' as const }, lead: { tools: '*' as const }, viewer: { tools: '*' as const } };
 const RULEBOOK: Rulebook = {
@@ -59,9 +68,16 @@ const RULEBOOK: Rulebook = {
       target: { arg: '/name', canonicalise: ['trim', 'casefold'], pattern: '^[a-z]+$', onVariant: 'refuse' },
     },
     drop_db: { needsPlan: true, effect: 'drop', forbiddenFor: ['viewer'] },
+    big: { needsPlan: false, effect: 'note' },
+    mail: {
+      needsPlan: false, effect: 'mail', measure: { arg: '/to', of: 'length', unit: 'recipients' },
+      target: { arg: '/to', each: true, canonicalise: ['trim', 'casefold'], pattern: '^[a-z0-9]+$' },
+    },
+    metered: { needsPlan: false },
   },
   planApproverRole: 'lead',
   planCaps: {},
+  rollingCaps: [{ id: 'meter', tools: ['metered'], windowSeconds: 60, calls: 10 }],
 };
 const RB = normaliseRulebook(RULEBOOK, { tools: TOOLS, roles: ROLES, mode: 'enforce', keys: true, warn: () => undefined });
 const HASH = policyHash(RB);
@@ -94,20 +110,29 @@ function engineOf(outcome: Decision['outcome'], id = `test.${outcome}`): RiskEng
 }
 
 interface Built {
-  call(tool: string, args: unknown, role?: string): Promise<PipelineOutcome>;
+  call(tool: string, args: unknown, role?: string, principal?: Principal): Promise<PipelineOutcome>;
+  readonly memory: MemoryStateStore;
   readonly dispatched: StagedCall[];
   evidence(): Promise<CallerEvidenceRecord[]>;
   readonly alarm: { active: boolean };
 }
 
 function build(
-  opts: { mode?: GateMode; engine?: RiskEngine; hooks?: PipelineHooks; rulebook?: boolean; journalRule?: () => string | undefined } = {},
+  opts: {
+    mode?: GateMode; engine?: RiskEngine; hooks?: PipelineHooks; rulebook?: boolean; journalRule?: () => string | undefined;
+    /** 21A-17b: the evidence profile, and stage 8's prediction over a real hold store (with the roles its records may name). */
+    profile?: 'raw' | 'facts'; holds?: { readonly roles?: readonly string[] };
+  } = {},
 ): Built {
   const mode = opts.mode ?? 'watch';
   const now = Date.UTC(2026, 11, 16, 9);
   const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => now }) });
   const rulebook = opts.rulebook === false ? undefined : RB;
-  const quotas = createQuotas({ store: memory, contentKey: () => RING, rulebook, policyHash: HASH, now: () => now });
+  const quotas = createQuotas({
+    store: memory, contentKey: () => RING, rulebook, policyHash: HASH, now: () => now,
+    ...(opts.profile === undefined ? {} : { evidence: { profile: opts.profile, facts: () => null } }),
+  });
+  const holdStore = opts.holds === undefined ? undefined : createHoldStore({ store: memory, contentKey: () => RING, requestKey: () => testRing(), now: () => now });
   const dispatched: StagedCall[] = [];
   const alarm = { active: false };
   const run = createPipeline({
@@ -122,6 +147,9 @@ function build(
     clockRefuses: () => alarm.active,
     hooks: {
       ...quotas.hooks,
+      ...(holdStore === undefined
+        ? {}
+        : { predictHold: createHoldPrediction(holdStore, { rulebook, policyHash: HASH, evidenceProfile: opts.profile ?? 'facts', roles: opts.holds?.roles ?? [] }) }),
       ...(opts.journalRule === undefined ? {} : { journal: () => ((rule) => (rule === undefined ? undefined : { rule }))(opts.journalRule!()) }),
       ...opts.hooks,
     },
@@ -134,8 +162,9 @@ function build(
   return {
     dispatched,
     alarm,
-    call: (tool, args, role = 'owner') =>
-      run({ decisionId: `dec_${String(n++).padStart(22, '0')}`, principal: PRINCIPAL, role, tool, args, signal: new AbortController().signal }),
+    memory,
+    call: (tool, args, role = 'owner', principal = PRINCIPAL) =>
+      run({ decisionId: `dec_${String(n++).padStart(22, '0')}`, principal, role, tool, args, signal: new AbortController().signal }),
     async evidence() {
       const out: CallerEvidenceRecord[] = [];
       for await (const [, entry] of memory.scan('evidence/')) if ('principalKey' in (entry.value as object)) out.push(entry.value as CallerEvidenceRecord);
@@ -172,7 +201,13 @@ describe('WT-verdicts: what enforce would refuse on risk is recorded and forward
     expect(b.dispatched.map((c) => c.tool)).toEqual([tool]);
     const record = authorized(await b.evidence(), 0);
     expect(record).toMatchObject({ phase: 'authorized', outcome: 'allow', wouldBe: would, rulesFired: [...rules] });
-    expect(record.cumulativeSkipped).toBeUndefined();
+    // Quotas (21A-17b): a call that got past its plan check was judged on its own for the plan's limits, and one
+    // that got past the deny rules for the approval threshold; watch's quotas are in test/watch-quotas.test.ts.
+    const reached: Record<string, readonly string[]> = {
+      'rows.system_table': ['plan_usage'],
+      'rows.no_where': ['approval_window', 'plan_usage'],
+    };
+    expect(record.cumulativeSkipped).toEqual(reached[rules[0]!]);
   });
 
   it('a clock alarm is forwarded with wouldBe deny clock, only for a plan-gated tool', async () => {
@@ -466,5 +501,180 @@ describe('the hooks of a watch call', () => {
     await again('dec_b');
     expect(ran).toEqual(['dec_a', 'dec_b']);
     expect(calls.reconcile).toBe(0);
+  });
+});
+
+// ─── 21A-17b: stage 8's predictions, and the `'record'` prediction (contracts draft 2.1 row 8, 5.3) ──────────────────────
+
+describe('WT-verdicts, part 2: stage 8 is not run; its checks that need no stored state give wouldBe deny hold', () => {
+  const rule = (id: string, severity: 'low' | 'critical' = 'low') => ({ id, severity });
+  /** An engine that holds, naming `role` (none when null), with these rule IDs. */
+  const holder = (ids: readonly string[], role: string | null = 'lead', name = 'holder'): RiskEngine => ({
+    name, version: '1',
+    evaluateCall: (ctx): Decision => ({
+      outcome: 'hold', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name, version: '1' }, scores: {},
+      rulesFired: ids.map((id) => rule(id)), hold: { reason: 'test', ...(role === null ? {} : { approverRole: role }) },
+    }),
+  });
+  /** What the store holds under the hold prefixes: nothing may be sealed or stored. */
+  const holdKeys = async (b: Built): Promise<string[]> => {
+    const keys: string[] = [];
+    for (const prefix of ['hold/', 'hold-request/', 'hold-dedupe/', 'outbox/', 'admission/']) for await (const [key] of b.memory.scan(prefix)) keys.push(key);
+    return keys;
+  };
+  const ids = (n: number): string[] => Array.from({ length: n }, (_, i) => `r${String(i).padStart(2, '0')}`);
+
+  /** [the check, the tool, its arguments, an engine, the rule, the rules recorded beside it (first 3)]. */
+  const CHECKS: readonly (readonly [string, string, Record<string, unknown>, RiskEngine, string, readonly string[]])[] = [
+    ['hold.too_many_rules (17 across the holders)', 'free', { q: 'x' }, holder(ids(17)), 'hold.too_many_rules', ids(2)],
+    ['hold.no_approver (a holder with no role, a rule with none)', 'free', { q: 'x' }, holder(['a'], null), 'hold.no_approver', []],
+    ['hold.approvers_incompatible (the rule holds for owner, the engine for lead)', 'delete_rows', { table: 'users', limit: 1, ...LIVE }, holder(['a']), 'hold.approvers_incompatible', ['rows.no_where', 'a']],
+    ['hold.request_too_large (arguments over the held-request bound)', 'big', { note: 'x'.repeat(9000) }, holder(['a']), 'hold.request_too_large', []],
+    ['hold.facts_unshowable (facts over 1,024 bytes)', 'mail', { to: Array.from({ length: 60 }, (_, i) => `person${String(i).padStart(3, '0')}x`) }, holder(['a']), 'hold.facts_unshowable', []],
+  ];
+
+  it.each(CHECKS)('%s: wouldBe deny hold, the rule first; forwarded; nothing sealed or stored', async (_name, tool, args, engine, expected, beside) => {
+    const b = build({ engine, holds: { roles: ['owner', 'lead'] } });
+    const outcome = await b.call(tool, args);
+    expect(outcome).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(b.dispatched.map((c) => c.tool)).toEqual([tool]);
+    const record = authorized(await b.evidence(), 0);
+    expect(record.wouldBe).toEqual({ outcome: 'deny', stage: 'hold' });
+    expect(record.rulesFired[0]).toBe(expected);
+    expect(record.rulesFired.slice(1, 1 + beside.length)).toEqual(beside);
+    expect(await holdKeys(b)).toEqual([]);
+  });
+
+  it('hold.request_too_large for the principal: 2,049 bytes of JSON refused, a plain one a hold', async () => {
+    const b = build({ engine: holder(['a']), holds: { roles: ['lead'] } });
+    const bytes = (p: Principal): number => Buffer.byteLength(JSON.stringify(p), 'utf8');
+    const grow = (n: number): Principal => ({ ...PRINCIPAL, userKey: 'u'.repeat(n) }) as Principal;
+    const base = bytes(PRINCIPAL) - 1;
+    expect(bytes(grow(2048 - base))).toBe(2048);
+    await b.call('free', { q: 'x' }, 'owner', grow(2048 - base));
+    await b.call('free', { q: 'x' }, 'owner', grow(2049 - base));
+    const [fits, over] = (await b.evidence()).filter((r) => r.phase === 'authorized');
+    expect(fits!.wouldBe).toEqual({ outcome: 'hold', stage: 'engine' });
+    expect(over!.wouldBe).toEqual({ outcome: 'deny', stage: 'hold' });
+    expect(over!.rulesFired[0]).toBe('hold.request_too_large');
+  });
+
+  it('record_too_large for the held record: worst escaping at the held-request bound is refused (vector H4); the same call with an ordinary role is a plain hold', async () => {
+    const worst = '\u0001'.repeat(64);
+    const names = Array.from({ length: 16 }, (_, i) => `${i.toString(36).padStart(2, '\u0002')}${'\u0001'.repeat(62)}`);
+    const engine: RiskEngine = {
+      name: worst, version: worst,
+      evaluateCall: (ctx): Decision => ({
+        outcome: 'hold', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: worst, version: worst },
+        scores: Object.fromEntries(names.map((n) => [n, -0.0000012345678901234567])), rulesFired: names.map((id) => rule(id)), hold: { reason: 'test', approverRole: 'lead' },
+      }),
+    };
+    // Arguments whose canonical `{ tool, args }` is exactly at the held-request bound.
+    const base = Buffer.byteLength(canonicalise({ tool: 'big', args: { note: '' } }), 'utf8');
+    const args = { note: 'n'.repeat(PERSISTED_LIMITS.heldRequestBytes - base) };
+    const b = build({ engine, profile: 'raw', holds: { roles: [worst, 'lead'] } });
+    await b.call('big', args, worst);
+    const record = authorized(await b.evidence(), 0);
+    expect(record.wouldBe).toEqual({ outcome: 'deny', stage: 'hold' });
+    expect(record.rulesFired).toEqual(['record_too_large']);
+    expect(await holdKeys(b)).toEqual([]);
+    // Ordinary role and names: the same arguments are a plain hold.
+    const plain = build({ engine: holder(['a']), profile: 'raw', holds: { roles: ['owner', 'lead'] } });
+    await plain.call('big', args);
+    expect(authorized(await plain.evidence(), 0).wouldBe).toEqual({ outcome: 'hold', stage: 'engine' });
+  });
+
+  it('a plain hold is wouldBe hold, the call forwarded, and no hold, sealed request, dedupe entry, event or admission record is written', async () => {
+    const b = build({ engine: holder(['a', 'b']), holds: { roles: ['lead'] } });
+    expect((await b.call('free', { q: 'x' })).outcome).toBe('allow');
+    expect(authorized(await b.evidence(), 0)).toMatchObject({ wouldBe: { outcome: 'hold', stage: 'engine' }, rulesFired: ['a', 'b'] });
+    expect(await holdKeys(b)).toEqual([]);
+    // Calls of one person, over and over: no admission limit is evaluated, none can refuse.
+    for (let i = 0; i < 80; i++) await b.call('free', { q: String(i) });
+    const wouldBes = (await b.evidence()).filter((r) => r.phase === 'authorized').map((r) => r.wouldBe);
+    expect(wouldBes.every((w) => w?.outcome === 'hold' && w.stage === 'engine')).toBe(true);
+    expect(await holdKeys(b)).toEqual([]);
+    expect(b.dispatched).toHaveLength(81);
+  });
+
+  it('a would-be refusal at an earlier stage is never replaced by stage 8: a deny rule with a holder behind it', async () => {
+    const b = build({ engine: holder(['a'], null), holds: { roles: ['lead'] } });
+    await b.call('delete_rows', { table: 'pg_roles', limit: 1, where: 'id=1', ...LIVE });
+    expect(authorized(await b.evidence(), 0).wouldBe).toEqual({ outcome: 'deny', stage: 'rules' });
+  });
+});
+
+describe("WT-verdicts, part 2: the 'record' prediction (draft 2.1, 5.3)", () => {
+  const LIMIT = PERSISTED_LIMITS.recordBytes;
+  /** The bytes of the record enforce writes for `tool` with `note` of n characters, under `raw`, measured by running enforce. */
+  const enforceRecordBytes = async (tool: string, n: number): Promise<number> => {
+    const e = build({ mode: 'enforce', profile: 'raw', hooks: { admitHold: () => ({ content: [{ type: 'text', text: 'held' }] }) } });
+    await e.call(tool, { note: 'n'.repeat(n) });
+    const record = authorized(await e.evidence(), 0);
+    return recordBytesOf(evidenceKey(record), record);
+  };
+  /** The largest `n` for which enforce's own record fits, found from one probe (a byte of `note` is a byte of record). */
+  const largestFit = async (tool: string): Promise<number> => {
+    const at = 100;
+    const n = at + LIMIT - (await enforceRecordBytes(tool, at));
+    expect(await enforceRecordBytes(tool, n)).toBe(LIMIT);
+    return n;
+  };
+  const outcomeOf = async (mode: GateMode, tool: string, n: number) => {
+    const b = build({ mode, profile: 'raw' });
+    const out = await b.call(tool, { note: 'n'.repeat(n) });
+    return { b, out, record: (await b.evidence()).find((r) => r.phase === 'authorized')! };
+  };
+
+  it('enforce refuses a record one byte over (record_too_large, its args in no record); watch predicts exactly that, and forwards both', async () => {
+    const n = await largestFit('big');
+    const enforceOver = await outcomeOf('enforce', 'big', n + 1);
+    expect(enforceOver.out).toMatchObject({ outcome: 'deny' });
+    const enforceFit = await outcomeOf('enforce', 'big', n);
+    expect(enforceFit.out).toMatchObject({ outcome: 'allow' });
+
+    const fit = await outcomeOf('watch', 'big', n);
+    expect(fit.record).not.toHaveProperty('wouldBe');
+    expect(fit.record.args).toEqual({ note: 'n'.repeat(n) });
+    const over = await outcomeOf('watch', 'big', n + 1);
+    expect(over.out).toMatchObject({ outcome: 'allow' });
+    expect(over.b.dispatched).toHaveLength(1);
+    expect(over.record.wouldBe).toEqual({ outcome: 'deny', stage: 'record' });
+    expect(over.record.rulesFired).toEqual(['record_too_large']);
+    // The watch record itself is fitted by steps 1 to 7: its arguments were cut, and it says so.
+    expect(over.record).not.toHaveProperty('args');
+    expect(over.record.cut).toEqual(['args']);
+    expect(recordBytesOf(evidenceKey(over.record), over.record)).toBeLessThanOrEqual(LIMIT);
+  });
+
+  it('a rulebook tool is predicted on enforce\'s record (quota.reserved), not on watch\'s: watch-only fields alone that would push it over carry no wouldBe', async () => {
+    // `metered` has a rolling cap, so a watch record carries cumulativeSkipped (36 bytes) and no rule; enforce's carries
+    // `quota.reserved` (17 bytes more than no rule) and no watch field. So watch's record is the larger by 19 bytes.
+    const n = await largestFit('metered');
+    const fit = await outcomeOf('watch', 'metered', n);
+    expect(fit.record.cumulativeSkipped).toEqual(['rolling_cap']);
+    expect(fit.record).not.toHaveProperty('wouldBe');
+    // Watch's own record is over the limit as built, so it was fitted (its arguments cut) and the call forwarded.
+    expect(fit.record.cut).toEqual(['args']);
+    expect(fit.out).toMatchObject({ outcome: 'allow' });
+    expect(fit.b.dispatched).toHaveLength(1);
+    const over = await outcomeOf('watch', 'metered', n + 1);
+    expect(over.record.wouldBe).toEqual({ outcome: 'deny', stage: 'record' });
+    expect(over.record.cumulativeSkipped).toEqual(['rolling_cap']);
+    const enforceOver = await outcomeOf('enforce', 'metered', n + 1);
+    expect(enforceOver.out).toMatchObject({ outcome: 'deny' });
+  });
+
+  it('never after an earlier would-be: a call that would be held, or refused at an earlier stage, carries that verdict, however large its record', async () => {
+    const n = await largestFit('big');
+    const held = build({ profile: 'raw', engine: engineOf('hold') });
+    await held.call('big', { note: 'n'.repeat(n + 50) });
+    expect(authorized(await held.evidence(), 0).wouldBe).toEqual({ outcome: 'hold', stage: 'engine' });
+    const denied = build({ profile: 'raw', engine: engineOf('deny') });
+    await denied.call('big', { note: 'n'.repeat(n + 50) });
+    expect(authorized(await denied.evidence(), 0).wouldBe).toEqual({ outcome: 'deny', stage: 'engine' });
+    const wrongType = build({ profile: 'raw' });
+    await wrongType.call('mail', { to: 'x'.repeat(n) });
+    expect(authorized(await wrongType.evidence(), 0).wouldBe).toEqual({ outcome: 'deny', stage: 'arguments' });
   });
 });

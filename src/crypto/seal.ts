@@ -29,7 +29,8 @@ export type SealPurpose = 'request' | 'result';
 
 /** Nonce length: 96 bits. */
 export const NONCE_BYTES = 12;
-const TAG_BYTES = 16;
+/** The GCM tag length. */
+export const TAG_BYTES = 16;
 
 /** NIST SP 800-38D bound for random 96-bit nonces: at most 2^32 seals per key. */
 export const SEAL_LIMIT = 2 ** 32;

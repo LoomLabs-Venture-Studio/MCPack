@@ -26,7 +26,7 @@ import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { open, sealAd, SealCounter, SealLimitError } from '../src/crypto/seal.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
-import { admitCallHold, createHoldAdmission, DEFAULT_HOLD_TTL_MS, heldText, holdFacts, holdFitBytes } from '../src/holds/admit.js';
+import { admitCallHold, createHoldAdmission, createHoldPrediction, DEFAULT_HOLD_TTL_MS, heldText, holdFacts, holdFitBytes, sealedRequestBytesOf } from '../src/holds/admit.js';
 import { createCheckBack } from '../src/holds/check-back.js';
 import {
   callerKeysOf,
@@ -1726,7 +1726,9 @@ function limitsHarness(input: { readonly profile?: EvidenceProfile; readonly too
   };
   const rulebook = { version: 1, tools: { [tool]: rule }, planCaps: {}, planApproverRole: 'lead', rollingCaps: [], admission: { ...DEFAULT_ADMISSION, perRole: {} } } as unknown as NormalisedRulebook;
   const policy = `sha384:${'0'.repeat(96)}` as const;
-  const admit = createHoldAdmission(holdStore, { rulebook, policyHash: policy, evidenceProfile: profile, ...(input.roles === undefined ? {} : { roles: input.roles }) });
+  const options = { rulebook, policyHash: policy, evidenceProfile: profile, ...(input.roles === undefined ? {} : { roles: input.roles }) };
+  const admit = createHoldAdmission(holdStore, options);
+  const predict = createHoldPrediction(holdStore, options);
   const decisionId = 'dec_AAAAAAAAAAAAAAAAAAAAAA';
   const staged = (args: Record<string, unknown>, extra: { principal?: Principal; role?: string; scores?: Record<string, number> } = {}): StagedCall =>
     Object.freeze({
@@ -1762,7 +1764,7 @@ function limitsHarness(input: { readonly profile?: EvidenceProfile; readonly too
   };
   const phase = async (name: string): Promise<CallerEvidenceRecord[]> => (await all<CallerEvidenceRecord>('evidence/')).filter((r) => r.phase === name);
   return {
-    T, tool, store, content, request, holdStore, admit, staged, decision, all, phase, decisionId,
+    T, tool, store, content, request, holdStore, admit, predict, staged, decision, all, phase, decisionId,
     /** What admission wrote: holds, sealed requests and hold.created events. */
     written: async () => ({ holds: (await all('hold/')).length, requests: (await all('hold-request/')).length, events: (await all('outbox/')).length }),
     /** A written record as the journal writer measures it. */
@@ -2416,5 +2418,80 @@ describe('the startup proof of the stored hold (draft 5.3 "Hold limits" 4; vecto
     };
     expect(record.v).toBe(2);
     expect(recordBytesOf(key, largest)).toBeLessThanOrEqual(holdFitBytes('push', ['agent', 'lead'], []));
+  });
+});
+
+describe('stage 8 predicted without a hold (21A-17b; contracts draft 2.1 row 8)', () => {
+  const BOUND = PERSISTED_LIMITS.heldRequestBytes;
+  const WORST = worstText(PERSISTED_LIMITS.roleBytes);
+  const worstNames = { engine: { name: WORST, version: WORST }, rules: worstRules(16), scores: worstRules(16) };
+
+  /** One scenario: a harness, a call and a decision (with the runs, when given). */
+  interface Scenario {
+    readonly make: () => LimitsHarness;
+    readonly call: (h: LimitsHarness) => StagedCall;
+    readonly decision: (h: LimitsHarness) => Decision;
+  }
+  const worstScenario = (h: LimitsHarness, args: Record<string, unknown>): { call: StagedCall; decision: Decision } => ({
+    call: h.staged(args, { role: WORST, scores: scoresOf(worstNames.scores) }),
+    decision: h.decision(worstNames.rules, worstNames.engine, worstNames.rules),
+  });
+  const SCENARIOS: readonly (readonly [string, Scenario, string | undefined])[] = [
+    ['an ordinary hold', { make: () => limitsHarness({ roles: ['lead', 'agent'] }), call: (h) => h.staged({ note: 'a' }), decision: (h) => h.decision(['r']) }, undefined],
+    ['raw arguments at the held-request bound, an ordinary role', { make: () => limitsHarness({ roles: ['lead', 'agent'] }), call: (h) => h.staged(argsOfBytes('x', BOUND)), decision: (h) => h.decision(['r']) }, undefined],
+    ['17 rules (counted on the full list before the engine\'s cap)', { make: () => limitsHarness({ roles: ['lead', 'agent'] }), call: (h) => h.staged({ note: 'a' }), decision: (h) => h.decision(asciiRules(16), undefined, asciiRules(17)) }, 'hold.too_many_rules'],
+    ['arguments one byte over the held-request bound', { make: () => limitsHarness({ roles: ['lead', 'agent'] }), call: (h) => h.staged(argsOfBytes('x', BOUND + 1)), decision: (h) => h.decision(['r']) }, 'hold.request_too_large'],
+    ['a principal of 2,049 bytes', { make: () => limitsHarness({ roles: ['lead', 'agent'] }), call: (h) => h.staged({ note: 'a' }, { principal: principalOfBytes(PERSISTED_LIMITS.heldPrincipalBytes + 1) }), decision: (h) => h.decision(['r']) }, 'hold.request_too_large'],
+    ['a principal of 2,048 bytes', { make: () => limitsHarness({ roles: ['lead', 'agent'] }), call: (h) => h.staged({ note: 'a' }, { principal: principalOfBytes(PERSISTED_LIMITS.heldPrincipalBytes) }), decision: (h) => h.decision(['r']) }, undefined],
+    ['vector H4: raw arguments at the bound with worst escaping everywhere else', { make: () => limitsHarness({ roles: [WORST] }), call: (h) => worstScenario(h, argsOfBytes('x', BOUND)).call, decision: (h) => worstScenario(h, argsOfBytes('x', BOUND)).decision }, 'record_too_large'],
+    ['vector H2: worst escaping, small arguments (held after step 4)', { make: () => limitsHarness({ tool: worstText(128), roles: [WORST], profile: 'facts' }), call: (h) => worstScenario(h, { note: 'a' }).call, decision: (h) => worstScenario(h, { note: 'a' }).decision }, undefined],
+    ['step 5: a run record that would not fit (a 600-character upstream)', { make: () => limitsHarness({ roles: [WORST], upstream: 'u'.repeat(600) }), call: (h) => h.staged(argsOfBytes('x', BOUND), { role: WORST }), decision: (h) => h.decision(['r']) }, 'record_too_large'],
+  ];
+
+  it.each(SCENARIOS)('%s: the prediction names the rule hold admission refuses with, or none when it holds', async (_name, scenario, refused) => {
+    const predicting = scenario.make();
+    const predicted = predicting.predict(scenario.call(predicting), scenario.decision(predicting));
+    expect(predicted?.rule).toBe(refused);
+    // Nothing was sealed or stored: no record of any kind, not even a seal counter.
+    expect(await predicting.all('')).toEqual([]);
+
+    const admitting = scenario.make();
+    const out = await admitting.admit(scenario.call(admitting), scenario.decision(admitting));
+    if (refused === undefined) {
+      expect(statusOf(out)).toBe('held');
+    } else {
+      expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
+      const [denied] = await admitting.phase('denied');
+      // The rules the refusal records are the prediction's, in order (the record's own cut at 16 aside).
+      expect(denied!.rulesFired.slice(0, 1 + (predicted!.also.length > 15 ? 15 : predicted!.also.length))).toEqual([predicted!.rule, ...predicted!.also].slice(0, 16));
+    }
+  });
+
+  it('the held record at exactly 16,384 bytes is predicted a hold and one byte more record_too_large, as admission decides', async () => {
+    const names = { ...worstNames, scores: [] as string[] };
+    const heldBytes = async (args: Record<string, unknown>) => {
+      const h = limitsHarness({ roles: [WORST] });
+      const call = h.staged(args, { role: WORST });
+      return { h, call, decision: h.decision(names.rules, names.engine, names.rules) };
+    };
+    const probe = await heldBytes({ note: '' });
+    await probe.h.admit(probe.call, probe.decision);
+    const base = probe.h.bytes((await probe.h.phase('held'))[0]!);
+    for (const [target, refused] of [[PERSISTED_LIMITS.recordBytes - 1, undefined], [PERSISTED_LIMITS.recordBytes, undefined], [PERSISTED_LIMITS.recordBytes + 1, 'record_too_large']] as const) {
+      const one = await heldBytes({ note: 'n'.repeat(target - base) });
+      expect(one.h.predict(one.call, one.decision)?.rule).toBe(refused);
+    }
+  });
+
+  it('the sealed request\'s size is computed from its plaintext: equal to the record admission seals and stores', async () => {
+    const h = limitsHarness({ roles: ['lead', 'agent'] });
+    const call = h.staged({ note: 'a'.repeat(300) });
+    const predicted = sealedRequestBytesOf(h.holdStore, call, null, `sha384:${'0'.repeat(96)}`);
+    expect(statusOf(await h.admit(call, h.decision(['r'])))).toBe('held');
+    const stored: [string, unknown][] = [];
+    for await (const [key, entry] of h.store.scan('hold-request/')) stored.push([key, entry.value]);
+    expect(stored).toHaveLength(1);
+    const [[key, value]] = stored as [[string, unknown]];
+    expect(predicted).toBe(recordBytesOf(key, value));
   });
 });
