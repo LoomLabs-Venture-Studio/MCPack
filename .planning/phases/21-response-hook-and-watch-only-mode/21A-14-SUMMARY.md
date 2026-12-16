@@ -226,3 +226,28 @@ Three defensive rethrows (a non-syntax error inside the parsers) carry `/* v8 ig
 5. **Options I left neutral that may deserve a ruling**: `CWD=*`/`runcwd=*` (the caller picks the working directory), `closefrom_override` (the caller's open descriptors reach the launcher), `preserve_groups` (the agent's groups on the gate's process), and `umask=0777` (the caller's umask).
 6. **`%group` in a run-as list** that is neither one of the gate's groups nor an administrator group is "another user", even if root is a member: the reader doesn't list group members. This can under-report `declared`; it can't give a false pass for the gate's user.
 7. **Startup cost**: each distinct name a policy line needs costs one `/usr/bin/id` (lazy, cached). A large `sudoers` adds those spawns to startup.
+
+## 9. CTO follow-up (2026-12-16)
+
+**The rule (concern 1 of §8, decided).** The `sudo` check reads `/etc/sudo.conf` (under the policy root, like the other policy files), because it can replace the sudoers policy or move `plugin_dir`, and the check would then judge a file sudo doesn't use. Same class as an `nsswitch.conf` `sudoers:` source other than `files`, so the same status, `unreadable`; no new status, and nothing here turns a `fail` or `unreadable` into a `pass`.
+
+- File missing: no finding. Unreadable: `unreadable`. Failed read: unjudged, `fail`.
+- Blank lines and comments are skipped. Real sudo 1.9.15p5 (run in a container with a root-owned `sudo.conf`) treats a `#` at the start of a line, **indented with blanks or a tab**, or after blanks as a comment (a trailing `# note` and `#sudoers_file=…` after the words are cut too). Keywords are case-insensitive, and tabs separate words. The reader follows all of that; a `#` inside a word isn't a comment (the extra word then reads as another policy, the safe side). Sudo also ignores a `sudo.conf` that root doesn't own.
+- `Plugin sudoers_policy sudoers.so` with nothing after it (or a path ending `/sudoers.so`): the default, no finding. `Plugin sudoers_io …` and `Plugin sudoers_audit …` with a `sudoers.so` path: no finding.
+- Any other `Plugin` line: `unreadable`, `/etc/sudo.conf:<line> names a sudo policy other than /etc/sudoers`. A `Plugin` line with no path is unjudged (`fail`).
+- `Path plugin_dir …`: `unreadable`, same detail. Any other `Path`: no finding. `Debug …`: no finding.
+- `Set disable_coredump`, `group_source`, `max_groups`, `probe_interfaces`: no finding. `Set developer_mode` true, on, yes or 1 (any case): `fail`, `/etc/sudo.conf:<line> developer_mode lets sudo load plugins root doesn't own`; false, off, no, 0: no finding.
+- Any other line (another `Set`, an unknown keyword, a bad value): unjudged, `fail`.
+
+Code: `src/enforce/sudo/sudoconf.ts` (the parser) and the read in `judge.ts`. Tests: `test/enforce-sudo.test.ts`, `describe('sudo.conf (CTO 2026-12-16)')`: each line kind, missing, unreadable, failed, the policy root, Debian and Ubuntu's stock file (all comments) as a fixture, and an otherwise-passing policy turned from `pass` to `unreadable`. `SUDO_VECTORS` is unchanged (still the draft's vectors 1 to 29, for 21A-25). Vectors 20 and 26 now also assert the rendered `sudo unreadable (config.enforce.declaration covers it)` line through 21A-10's `enforcePassLine`. `sudoconf.ts` is at 100%.
+
+**Reviewed concerns (§8), recorded:**
+
+1. `/etc/sudo.conf`: built, as above.
+2. **The policy files' own modes aren't checked: no change.** Sudo itself refuses a policy file that isn't root's or is group- or world-writable, so an agent-writable policy file can't take effect.
+3. **macOS's stock `env_keep += "HOME MAIL"`.** The judge doesn't model order, so a later `-=` can't undo it; the operator must remove `HOME` from that stock line. Docs go to 21A-27c; the run is 21A-28's macOS run.
+4. **`CWD=*`, `closefrom_override`, `preserve_groups` and `umask=0777` stay neutral.** The reference launcher does `env -i`, `umask 077` and `cd`, and the operator docs (27c) will require a custom launcher to do the same.
+
+**Merge with `feat/21a-enforce-watch-meta` (`4371ddc`).** Conflicts in `CHANGELOG.md` (both lines kept) and `test/enforce-config.test.ts` (21A-10's text and report beside the `sudo` entry). `check.ts` and `io.ts` merged cleanly; 21A-10 removed `enforceRefusal`, so the sudo tests use `enforceFailText`. Three `test/enforce-report.test.ts` expectations assumed every check was a stub and now exclude `sudo`; the multi-copy runner gives a watch copy the same no-policy-file seam, so `generations.multi.ts` doesn't depend on the machine's sudoers.
+
+**Gates after the merge (Node 22.23.3):** build, typecheck and typecheck:test clean; `check:invisible` 797 files clean; `test:coverage` 123 files, 6,035 tests, statements 99.45%, `src/enforce/sudo/*` and `checks/sudo.ts` 100% (statements, branches, functions); full `test:multi` 21 files, 80 passed, 1 skipped; `example:e2e` all 30 checks; rc18 self-check 90 passed; rc19 self-check 83 passed.
