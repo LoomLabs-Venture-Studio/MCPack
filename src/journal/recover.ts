@@ -56,6 +56,8 @@ import {
   type HeaderProblem,
   type JournalRecord,
   type PayloadProblem,
+  FORMAT_VERSION,
+  READ_FORMATS,
 } from './format.js';
 
 /** The longest tail that can be a torn tail: one batch's payload limit, 4 MiB (§2.6). @since v2.0 (Phase 19) */
@@ -141,7 +143,7 @@ export interface RecoveryResult extends JournalSummary {
  *
  * @since v2.0 (Phase 19)
  */
-export type DamageKind = HeaderProblem | 'incomplete' | PayloadProblem | BatchProblem['kind'];
+export type DamageKind = HeaderProblem | 'incomplete' | PayloadProblem | BatchProblem['kind'] | 'newer_format';
 
 /**
  * The first invalid batch of a journal that isn't a torn tail.
@@ -213,7 +215,10 @@ export interface JournalReport extends JournalSummary {
   readonly damage: JournalDamage | null;
   readonly discard: DiscardList | null;
   readonly discardDigest: Digest | null;
-  /** The §11.1 refusal, when damaged. */
+  /**
+   * The §11.1 refusal, when damaged. For a newer format (`damage.kind` is
+   * `newer_format`): the newer-version text, with no discard list or digest.
+   */
   readonly message: string | null;
 }
 
@@ -259,6 +264,38 @@ export class JournalDamagedError extends Error {
     this.discard = discard;
     this.discardDigest = discardDigest;
   }
+}
+
+/**
+ * A batch's format is above what this version reads: the work of a newer
+ * MCPack, never damage and never a torn tail, so no truncation is offered
+ * (21A, §4; CTO round 4). `format` is the number in the header.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export class JournalNewerFormatError extends Error {
+  readonly code = 'MCPACK_JOURNAL_NEWER_FORMAT';
+  readonly format: number;
+  readonly offset: number;
+
+  constructor(format: number, offset: number) {
+    super(newerFormatMessage(format));
+    this.name = 'JournalNewerFormatError';
+    this.format = format;
+    this.offset = offset;
+  }
+}
+
+/**
+ * The refusal for a journal written by a newer MCPack, word for word as 21A
+ * §4 gives it. Startup, `mcpack journal verify`, `accept-truncation` and the
+ * other offline commands print it, and offer neither option of
+ * {@link damagedJournalMessage}.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function newerFormatMessage(format: number): string {
+  return `MCPack: the journal was written by a newer version of MCPack (format ${format}); this version reads formats ${READ_FORMATS.join(' and ')}. Upgrade this copy or stop it.`;
 }
 
 /**
@@ -578,11 +615,22 @@ function predicateOf(invalid: Invalid): string {
 
 /** The tail's verdict: torn, or the damage with its discard list. */
 type TailVerdict =
-  | { readonly torn: true; readonly offset: number; readonly bytes: number }
-  | { readonly torn: false; readonly damage: JournalDamage; readonly list: DiscardList; readonly digest: Digest; readonly message: string };
+  | { readonly torn: true; readonly newer?: undefined; readonly offset: number; readonly bytes: number }
+  | { readonly torn: false; readonly newer?: undefined; readonly damage: JournalDamage; readonly list: DiscardList; readonly digest: Digest; readonly message: string }
+  | { readonly torn: false; readonly newer: { readonly format: number; readonly offset: number } };
+
+/** The format a header names when it is above what this version reads (a valid header checksum, so it was written so). */
+function newerFormatOf(invalid: Invalid): number | null {
+  const decoded = invalid.decoded;
+  if (invalid.kind !== 'format' || decoded === null || decoded.ok || decoded.fields === undefined) return null;
+  return decoded.fields.format > FORMAT_VERSION ? decoded.fields.format : null;
+}
 
 async function judgeTail(journalPath: string, reader: BatchReader, invalid: Invalid, afterSeq: number): Promise<TailVerdict> {
   const at = invalid.offset;
+  // A newer MCPack's batch is neither a torn tail nor damage: no discard list, no digest, nothing to accept (21A, §4).
+  const newer = newerFormatOf(invalid);
+  if (newer !== null) return { torn: false, newer: { format: newer, offset: at } };
   const tail = reader.size - at;
   const batches = await completeBatchesFrom(reader, at);
   let why: string | null = null;
@@ -693,6 +741,7 @@ export async function recover(journalPath: string, fileOps: FileOps, options: Re
     }
     const afterSeq = chain.headSeq;
     const verdict = await judgeTail(journalPath, reader, invalid, afterSeq);
+    if (verdict.newer !== undefined) throw new JournalNewerFormatError(verdict.newer.format, verdict.newer.offset);
     if (!verdict.torn) throw new JournalDamagedError(verdict.message, verdict.damage, verdict.list, verdict.digest);
     const now = options.now ?? Date.now;
     const quarantineFile = await cutJournalTail(fileOps, journalPath, fd, verdict.offset, `torn-${afterSeq + 1}-${now()}.bin`);
@@ -717,6 +766,12 @@ export async function inspectJournal(journalPath: string, fileOps: FileOps, opti
     if (invalid === null) return base;
     const verdict = await judgeTail(journalPath, reader, invalid, chain.headSeq);
     if (verdict.torn) return { ...base, tornTail: { offset: verdict.offset, bytes: verdict.bytes } };
+    if (verdict.newer !== undefined) {
+      // Not damage to repair: `damage` is set so a caller that only asks "is it intact" refuses, but it carries no discard list or digest.
+      const message = newerFormatMessage(verdict.newer.format);
+      const damage: JournalDamage = { offset: verdict.newer.offset, kind: 'newer_format', batch: null, afterSeq: chain.headSeq, description: message };
+      return { ...base, damage, message };
+    }
     return { ...base, damage: verdict.damage, discard: verdict.list, discardDigest: verdict.digest, message: verdict.message };
   });
 }
