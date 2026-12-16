@@ -35,7 +35,7 @@ async function run(argv: readonly string[], reads: EnforceIo = HEALTHY_IO): Prom
   const io: McpackCliIo = { stdout: { write: (t: string) => (out += t) }, stderr: { write: (t: string) => (err += t) }, checkReads: reads };
   const code = await runMcpackCli(argv, io);
   // eslint-disable-next-line no-control-regex
-  expect(out + err).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩﻿]/);
+  expect(out + err).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/);
   return { code, out, err };
 }
 
@@ -349,7 +349,7 @@ describe('EC-5: --json', () => {
 
   it('a display-hostile path is escaped in the text and the JSON', async () => {
     const reads = seam();
-    const bad = '/srv/private/a‮b';
+    const bad = '/srv/private/a\u202Eb';
     const r = await run([...CHECK, '--path', bad], { ...reads, lstat: (p) => (p === bad ? { error: 'EACCES' } : reads.lstat!(p)) });
     expect(r.out).toContain('\\u{202e}');
     const json = await run([...CHECK, '--path', bad, '--json'], { ...reads, lstat: (p) => (p === bad ? { error: 'EACCES' } : reads.lstat!(p)) });

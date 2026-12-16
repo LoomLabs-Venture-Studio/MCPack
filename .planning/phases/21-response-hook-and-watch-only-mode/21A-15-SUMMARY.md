@@ -41,7 +41,7 @@ Branch `plan/21a-15-enforce-cli`, from `feat/21a-enforce-watch-meta` (`74a9d90`)
 None changes a signed format. Beyond `files_modified`:
 - `src/enforce/{report,paths,config,checks/privileges,checks/account-io}.ts`, `src/journal/tool.ts` (the command's options, help text and `enforce` group; the unknown-command messages now name `enforce`), `CHANGELOG.md`: as above.
 - `test/cli-mcpack.test.ts` (3 message strings), `test/checkpoints.test.ts`, `test/enforce-report.test.ts`, `test/support/{copy-runner,journal-process}.ts`, and 13 test files whose only change is the rename to `HEALTHY_IO`.
-- `test/enforce-upstream.test.ts` line 719 held a raw U+202E that `check:invisible` rejects (it was there at `74a9d90`); written as `‮`.
+- `test/enforce-upstream.test.ts` line 719 held a raw U+202E that `check:invisible` rejects (it was there at `74a9d90`); written as `U+202E`.
 - `ph2-timing.ts` and `journal-soak.ts` don't use the shortcut: their `mode: 'enforce'` is the gate's internal mode (`createGate`, a record's identity), never the startup check, so nothing moved. Both run and pass.
 - `docs/enforce-mode.md` doesn't exist yet (21A-27c); no docs page mentions the command.
 
