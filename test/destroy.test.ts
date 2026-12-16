@@ -33,6 +33,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { createMCPackProxy } from '../src/proxy.js';
 import { clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
 import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { EVIDENCE_PREFIX } from '../src/state/records.js';
 import type { CallerEvidenceRecord, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -154,8 +155,6 @@ function testSink(): EvidenceSink & { up: boolean; seen: number[]; writes: numbe
   return sink;
 }
 
-const DEVELOPER: Principal = { kind: 'static', issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), quotaKey: 'dev' } as Principal;
-
 interface Deployment {
   readonly started: Assembled;
   readonly tools: Tools;
@@ -200,9 +199,9 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
   const keys = options.keys ?? deploymentKeys();
   const t = tools();
   const logs: string[] = [];
-  const tokenFile = join(root, 'token');
-  if (options.root === undefined) writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
-  const developer = { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' };
+  // B-21A-4: enforce mode has no developer approver. A separate, verified approver decides in-process, and the
+  // approver API is served to verified approvers (its own audience), as a deployment's real approvers are.
+  const approverConfig = { identity: stdioWithApproverApi('agent'), roleMapping: separateApproverMapping('approver') };
   const serverInfo = { name: 'destroy-test', version: '1.0.0' };
   const log = options.console === true ? {} : { log: (line: string) => void (line.startsWith('MCPack: enforce mode:') || logs.push(line)) };
   const rulebook = rulebookFor(options);
@@ -215,10 +214,9 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     store = createTestMemoryStateStore();
     config = {
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
-      defaultRole: 'agent',
+      ...approverConfig,
       keys,
       rulebook,
-      developerApprover: { principal: developer, tokenFile },
     };
   } else {
     const file = join(root, options.generation === undefined ? 'manifest.json' : `manifest-g${options.generation}.json`);
@@ -231,11 +229,10 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     );
     config = {
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
-      defaultRole: 'agent',
+      ...approverConfig,
       keys,
       manifest: { file, hash: loadManifest(file).hash },
       journal: { dir: journalDir!, fsyncProbe: 'off', ...options.journalConfig },
-      developerApprover: { principal: developer, tokenFile },
       ...(options.evidence === undefined ? {} : { evidence: options.evidence }),
     };
   }
@@ -249,7 +246,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
   // Bounded, whatever a test left waiting.
   cleanups.push(() => assembled.handle.destroy({ timeoutMs: 0 }));
   const started = options.assembleOnly === true ? assembled : await startAssembled(assembled);
-  return { started, tools: t, logs, root, keys, journalDir, approver: started.developer?.principal ?? DEVELOPER, store };
+  return { started, tools: t, logs, root, keys, journalDir, approver: separateApprover(), store };
 }
 
 const signal = (): AbortSignal => new AbortController().signal;

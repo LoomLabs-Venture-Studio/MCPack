@@ -105,7 +105,7 @@ describe('single duties across copies', () => {
     'T-M6 and DU-1: the holder killed, then the next one SIGSTOPped: another copy takes every duty within the liveness timeout plus one retry, the stopped one gives them up after SIGCONT, epochs only rise, and holds, sink records, checkpoints and events stay single',
     async () => {
       const d = copyDeployment(root(), {
-        developerApprover: true,
+        approverToken: true,
         deploymentId: 'tm6',
         events: { subscribers: [{ name: 'fin', roles: ['finance'] }] },
       });

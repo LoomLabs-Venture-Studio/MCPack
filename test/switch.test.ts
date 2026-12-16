@@ -44,6 +44,7 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { startAssembled, unanchoredSwitchWarning, unrecordedSwitchWarning } from '../src/serve.js';
 import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
@@ -516,7 +517,7 @@ async function aRunAtSwitch(h: JournalHome, next: 'c2' | 'c2-alone'): Promise<{ 
   };
   const first = await servedHolding(h, table, 1, 'c1', handler);
   expect((await first.gate.callTool(first.stdioPrincipal, 'refund', { invoice: 'inv_1' }, signal())).isError).not.toBe(true);
-  const approver = first.developer!.principal;
+  const approver = separateApprover();
   const [pending] = (await first.handle.approvals.list(approver)).holds;
   const holdId = pending!.holdId;
   expect(await first.handle.approvals.decide(approver, holdId, { decision: 'approve', statementDigest: pending!.statementDigest })).toMatchObject({ ok: true });
@@ -526,7 +527,7 @@ async function aRunAtSwitch(h: JournalHome, next: 'c2' | 'c2-alone'): Promise<{ 
   return { second: await servedHolding(h, table, 2, next, handler), holdId, release };
 }
 
-/** A refund held for the developer approver, whose run outlives its copy; dead letters kept 2 days; the `minimal` profile. */
+/** A refund held for a separate approver, whose run outlives its copy; dead letters kept 2 days; the `minimal` profile. */
 const HELD_REFUND = {
   version: 1,
   planApproverRole: 'approver',
@@ -566,15 +567,14 @@ async function servedHolding(
       tools: tools.map((t) => manifestToolEntry(t, 'local')),
     }),
   );
-  const tokenFile = join(h.root, 'token');
-  writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
   const config: MCPackConfig = {
     roles: { agent: { tools: '*' }, approver: { tools: '*' } },
     defaultRole: 'agent',
     keys: keyConfig(content),
     manifest: { file, hash: loadManifest(file).hash },
     journal: { dir: h.dir, fsyncProbe: 'off' },
-    developerApprover: { principal: { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' }, tokenFile },
+    // B-21A-4: enforce mode has no developer approver; a separate, verified approver decides.
+    roleMapping: separateApproverMapping('approver'),
   };
   const assembled = assembleEnforcing(config, {
     ...createBuildBackend(tools),
