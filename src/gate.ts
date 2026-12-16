@@ -907,6 +907,7 @@ export function createGate(opts: GateOptions): Gate {
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     approverResource: resource,
     evidenceProfile: profile,
+    roles: roles === undefined ? [] : Object.keys(roles),
   });
   const checkBack = createCheckBack(holdStore);
   // Plan 19-12: the check-back carries authority (a stored result), so it reads after a catch-up, and a

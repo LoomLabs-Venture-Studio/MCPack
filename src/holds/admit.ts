@@ -5,25 +5,33 @@
  * A call the engine holds is admitted as a hold, or denied with the generic
  * refusal, in this order:
  *
- * 1. **Approver role.** The engine's `Decision.hold.approverRole`, else the
+ * 1. **Rule count** (A-29). The holder's rules, counted on the engine's full
+ *    list before its own cap of 16 (`engineHitsOf`): more than 16 distinct IDs
+ *    is denied `hold.too_many_rules` before anything is sealed or stored. The
+ *    union across holders is 21A-16a's.
+ * 2. **Approver role.** The engine's `Decision.hold.approverRole`, else the
  *    tool's `hold.approverRole`. With neither, nobody could approve it: denied
  *    (`hold.no_approver`, AP-7).
- * 2. **Held-request limit.** The canonical `{tool, args}` must fit
- *    `PERSISTED_LIMITS.heldRequestBytes` (8 KiB) before sealing; a larger one
+ * 3. **Held-request limit.** The canonical `{tool, args}` must fit
+ *    `PERSISTED_LIMITS.heldRequestBytes` (8 KiB), and the principal
+ *    `heldPrincipalBytes` (2,048 bytes of JSON), before sealing; a larger one
  *    is denied, not held, with the evidence fact `hold.request_too_large`
- *    (H-13). A configurable limit comes with the Phase 19 journal.
- * 3. **Mandatory facts** (ADR-004 decision 10, VW-3): the target in full
+ *    (H-13, A-29).
+ * 4. **Mandatory facts** (ADR-004 decision 10, VW-3): the target in full
  *    (canonical, every element or part, invisible characters escaped), the
  *    measure with its unit, the effect, the cumulative usage in the window,
  *    `mixedScript` (FU-09) and `nonAscii` (any character outside ASCII, which
  *    also flags a whole-word look-alike in one other script; R1-A-11). Every
  *    fact is mandatory, so none is truncated;
  *    facts over `factsBytes` (1 KiB) are denied (`hold.facts_unshowable`).
- * 4. **Record sizes** (RA-10): the worst-case `authorized` record (this call's
- *    raw arguments, principal and facts, plus a maximum-size attestation,
- *    approver fields and fired rules), the hold record with the maximum
- *    execution history, and the sealed request must each fit the 16 KiB record
- *    limit; otherwise denied (`record_too_large`).
+ * 4a. **Record sizes** (A-23; contracts draft 5.3, "At hold admission"): the
+ *    `held` record, built as it will be written and fitted by steps 1 to 5 of
+ *    the fitting order (`cut` says what went), and the run's `authorized`
+ *    record at its largest (the tool, the arguments under `raw`, the facts,
+ *    `hold.run`, the hold's ID, the upstream, the largest approval) are
+ *    measured as the writer will, and a call whose record won't fit is
+ *    denied (`record_too_large`). The sealed request and the stored hold at
+ *    its largest are guards: within the bounds above they always fit.
  * 5. **Dedupe.** The same principal, plan and keyed content hash while a hold
  *    is pending returns that hold. A hit on a hold past its expiry moves it to
  *    `expired` in the batch that creates the new hold (H-5).
@@ -55,6 +63,7 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { seal, sealAd, SealLimitError } from '../crypto/seal.js';
 import { escapeForDisplay, hasNonAscii, isMixedScript } from '../display.js';
 import type { Decision } from '../engine/risk-engine.js';
+import { engineHitsOf } from '../engine/rule-engine.js';
 import type { AdmissionLimits } from '../rulebook/types.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { limitsFor, pruneDeployment, EMPTY_DEPLOYMENT, EMPTY_USER } from '../plans/admission.js';
@@ -70,8 +79,9 @@ import type { EvidenceProfile } from '../evidence/profile.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, evidenceKey, recordBytesOf, toolRefOf, withRecords } from '../state/records.js';
-import type { EvidenceRecord, Facts, HoldEvent, StateStore } from '../state/store.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, toolRefOf, withRecords } from '../state/records.js';
+import type { ApprovalEvidence } from '../contracts.js';
+import type { CallerEvidenceRecord, EvidenceRecord, Facts, HoldEvent, StateStore } from '../state/store.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { retiredRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
@@ -132,15 +142,21 @@ export interface HoldAdmissionOptions {
   readonly approverResource?: string;
   /** What evidence records may disclose (19-05); default `'facts'`. Under `'raw'`, `held` and `denied` records carry the arguments. */
   readonly evidenceProfile?: EvidenceProfile;
+  /**
+   * The deployment's configured role names. The longest by its JSON form stands for the approver's role when a hold's
+   * later records are sized (contracts draft 5.3, "At hold admission" 5), and for the roles of the stored hold's
+   * guard. Optional; the rulebook's and the hold's own roles always count.
+   */
+  readonly roles?: readonly string[];
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
-// Admission checks the sealed request at its real size, and the hold and authorized records at their worst case, as
-// the writer measures them (`recordBytesOf`, its key included), so a call over the limit is refused here and the
-// writer never refuses a batch about it (20-07a, 20-07b). The authorized estimate leaves the upstream stamp of proxy and
-// wrap mode (at most 78 bytes) to its slack, measured at 3,234 bytes; the hold estimate's slack covers role names that
-// JSON escapes (test/admission.test.ts).
+// Admission checks the sealed request at its real size and the stored hold at its worst case, as the writer measures
+// them (`recordBytesOf`, its key included), and the `held` and run `authorized` records through `committedBytesOf`
+// (the store's upstream stamp and evidence profile applied), so a call over the limit is refused here and the writer
+// never refuses a batch about it (20-07a, 20-07b, 21A-07b). The hold estimate's slack covers role names that JSON
+// escapes (test/admission.test.ts).
 
 /** The mandatory facts of a held call (ADR-004 decision 10), or undefined when the target can't be read. */
 export function holdFacts(rule: NormalisedToolRule | undefined, call: StagedCall): Record<string, string | number | boolean> | undefined {
@@ -188,53 +204,61 @@ export function holdFacts(rule: NormalisedToolRule | undefined, call: StagedCall
   return facts;
 }
 
-/** The largest keyed digest and digest the records can hold (sha512). */
+/** The largest keyed digest the stored hold can hold (sha512). */
 const MAX_KEYED: KeyedDigest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
-const MAX_DIGEST: Digest = `sha512:${'0'.repeat(128)}`;
 const MAX_ID = 'x'.repeat(PERSISTED_LIMITS.ruleIdBytes);
-const MAX_RULES = Array.from({ length: PERSISTED_LIMITS.rulesFired }, () => MAX_ID);
 
-/** The worst-case `authorized` record of this call (ADR-003 §5.1; RA-10): its tool as the longer of a name and a hashed name, the longest role, the arguments as under `raw`. */
-function worstAuthorized(call: StagedCall, facts: Record<string, unknown>, policyHash: Digest): EvidenceRecord {
-  return buildCallerEvidence({
-    ts: Number.MAX_SAFE_INTEGER,
-    phase: 'authorized',
-    decisionId: `${call.decisionId}.authorized`,
-    principalKey: MAX_KEYED,
-    role: 'r'.repeat(PERSISTED_LIMITS.roleBytes),
-    delegation: call.principal.delegation.map((hop) => JSON.stringify([hop.issuer ?? null, hop.subject])),
-    tool: MAX_KEYED,
-    toolBytes: Number.MAX_SAFE_INTEGER,
-    argHash: MAX_KEYED,
-    args: call.args,
-    outcome: 'allow',
-    rulesFired: MAX_RULES,
-    scores: Object.fromEntries(MAX_RULES.map((id, i) => [`${id.slice(1)}${i}`, Number.MAX_SAFE_INTEGER])),
-    planId: MAX_ID,
-    holdId: MAX_ID,
-    policyHash,
-    engine: { name: MAX_ID, version: MAX_ID },
-    facts: facts as Facts,
-    approval: {
-      decision: 'approve',
-      executionId: MAX_ID,
-      approverKey: MAX_KEYED,
-      approverRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes),
-      approverKind: 'verified',
-      selfApproval: true,
-      statementDigest: MAX_DIGEST,
-      actionDigest: MAX_DIGEST,
-      attestation: 'A'.repeat(PERSISTED_LIMITS.attestationBytes),
-    },
-  });
+/** A keyed digest at its longest in 2.0 (`hmac-sha384` with a 32-character key ID, 141 bytes; a later method re-runs the vectors). */
+const LONGEST_KEYED: KeyedDigest = `hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}`;
+/** An unkeyed digest at its longest in 2.0 (`sha384`, 103 bytes). */
+const LONGEST_DIGEST: Digest = `sha384:${'0'.repeat(96)}`;
+/** A dead-letter execution ID at its longest (`PERSISTED_LIMITS`-sized: MCPack mints 26 characters, an operator names at most 64). */
+const LONGEST_EXECUTION_ID = 'x'.repeat(64);
+
+/**
+ * The role with the longest JSON form among `names` (the first of equals): what a worst-case record carries where a
+ * configured role could stand (contracts draft 5.3).
+ */
+function longestRole(names: readonly (string | null | undefined)[]): string {
+  let best = '';
+  let bestBytes = -1;
+  for (const name of names) {
+    if (name === null || name === undefined) continue;
+    const bytes = bytesOf(name);
+    if (bytes > bestBytes) {
+      best = name;
+      bestBytes = bytes;
+    }
+  }
+  return best;
+}
+
+/**
+ * The largest `ApprovalEvidence` a hold's run can carry (contracts draft 5.3, "At hold admission" 5): a re-dispatch with
+ * both execution IDs, the longest configured role as the approver's, two digests and a 4,096-byte attestation.
+ */
+function largestApproval(approverRole: string): ApprovalEvidence {
+  return {
+    decision: 'redispatch',
+    executionId: LONGEST_EXECUTION_ID,
+    newExecutionId: LONGEST_EXECUTION_ID,
+    approverKey: LONGEST_KEYED,
+    approverRole,
+    approverKind: 'verified',
+    selfApproval: false,
+    statementDigest: LONGEST_DIGEST,
+    actionDigest: LONGEST_DIGEST,
+    attestation: 'A'.repeat(PERSISTED_LIMITS.attestationBytes),
+  };
 }
 
 /**
  * The hold record at its largest: the maximum execution history, each with
  * its operation key (ADR-003 §5.10), a recorded decision, and every final
- * field.
+ * field, with `role` (the longest configured role by its JSON form) as the
+ * caller's and the approver's. A guard: the startup proof is 21A-16a's.
  */
-function worstHold(record: CallHoldRecord): CallHoldRecord {
+function worstHold(record: CallHoldRecord, role: string): CallHoldRecord {
   return {
     ...record,
     status: 'uncertain',
@@ -249,8 +273,8 @@ function worstHold(record: CallHoldRecord): CallHoldRecord {
       finishedAt: Number.MAX_SAFE_INTEGER,
       opKey: `op/${MAX_KEYED}`,
     })),
-    decided: { decision: 'approve', approverKey: MAX_KEYED, approverRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes), at: Number.MAX_SAFE_INTEGER },
-    callerRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes),
+    decided: { decision: 'approve', approverKey: MAX_KEYED, approverRole: role, at: Number.MAX_SAFE_INTEGER },
+    callerRole: role,
     deadLetterUntil: Number.MAX_SAFE_INTEGER,
     refusal: 'request_unreadable',
     genericAnswer: true,
@@ -372,6 +396,7 @@ export function createHoldAdmission(
     call: StagedCall,
     rule: string,
     facts: Record<string, string | number | boolean> | null,
+    also: readonly string[] = [],
   ): Promise<CallToolResult> => {
     const ring = holds.contentKey();
     const record = buildCallerEvidence({
@@ -381,7 +406,7 @@ export function createHoldAdmission(
       ...callerOf(call),
       argHash: contentHashOf(ring, call.tool, call.canonicalArgs),
       outcome: 'deny',
-      rulesFired: [rule],
+      rulesFired: [rule, ...also],
       planId: call.plan?.id ?? null,
       holdId: null,
       policyHash,
@@ -393,22 +418,28 @@ export function createHoldAdmission(
 
   return async (call, decision) => {
     const rule = ruleOf(call.tool);
+    const holdRules = decision.rulesFired.map((hit) => hit.id);
+    // Step 1 (A-29): the holder's rules, counted on its full list before any cap (contracts draft 4, "Counted before
+    // any cap"): a rulebook entry's sixteen conditions plus a crossed threshold are seventeen, which the engine's own
+    // cut to 16 would hide. The refusal's record names the rule first, then the hits the engine kept.
+    const hitIds = engineHitsOf(decision)?.holdIds ?? [...new Set(holdRules)];
+    if (hitIds.length > PERSISTED_LIMITS.rulesFired) return deny(call, 'hold.too_many_rules', null, holdRules);
+
     const approverRole = decision.hold?.approverRole ?? rule?.hold?.approverRole;
     if (approverRole === undefined) return deny(call, 'hold.no_approver', null);
 
+    // Step 2: the held-request bound, as before, and (A-29) the principal's bound, which the sealed request carries whole.
     const request = { tool: call.tool, args: call.args };
-    if (Buffer.byteLength(canonicalise(request), 'utf8') > PERSISTED_LIMITS.heldRequestBytes) {
+    if (
+      Buffer.byteLength(canonicalise(request), 'utf8') > PERSISTED_LIMITS.heldRequestBytes ||
+      bytesOf(call.principal) > PERSISTED_LIMITS.heldPrincipalBytes
+    ) {
       return deny(call, 'hold.request_too_large', { 'hold.request_too_large': true });
     }
 
     const facts = holdFacts(rule, call);
     if (facts === undefined || bytesOf(facts) > PERSISTED_LIMITS.factsBytes) {
       return deny(call, 'hold.facts_unshowable', null);
-    }
-    // As the writer measures it, its key included (20-07b; draft §7: never refused at the writer).
-    const authorized = worstAuthorized(call, facts, policyHash);
-    if (recordBytesOf(evidenceKey(authorized), authorized) > PERSISTED_LIMITS.recordBytes) {
-      return deny(call, 'record_too_large', null);
     }
 
     const ring = holds.contentKey();
@@ -420,7 +451,47 @@ export function createHoldAdmission(
     const dedupeKey = dedupeKeyOf(ring, call.principal.quotaKey, planId, contentHash);
     const userKey = userAdmissionKeyOf(ring, call.principal.userKey);
     const limits = limitsFor(rulebook, call.role);
-    const holdRules = decision.rulesFired.map((hit) => hit.id);
+
+    // Step 4: the `held` record, built as it will be written and fitted by steps 1 to 5; else refused. A hold ID has one
+    // length, so a probe measures what the real one will.
+    const heldOf = (holdId: string): CallerEvidenceRecord =>
+      buildCallerEvidence({
+        ts: now,
+        phase: 'held',
+        decisionId: call.decisionId,
+        ...callerOf(call),
+        argHash: contentHash,
+        outcome: 'hold',
+        rulesFired: holdRules,
+        ...(call.scores === undefined ? {} : { scores: call.scores }),
+        planId,
+        holdId,
+        policyHash,
+        engine: decision.engine,
+        facts,
+      });
+    const fittedHeld = fitRecord(store, heldOf(mintHoldId()), 'enforce');
+    if (!fittedHeld.fits) return deny(call, 'record_too_large', facts);
+
+    // Step 5: the run's `authorized` record at its largest, a guard (R1 to R3: within the held-request bound it fits).
+    const roles = [...(opts.roles ?? []), call.role, approverRole, ...(rule?.hold?.alsoApprovedBy ?? []), rule?.deadLetter?.role, rule?.deadLetter?.overrideRole];
+    const runRecord = buildCallerEvidence({
+      ts: now,
+      phase: 'authorized',
+      decisionId: `${call.decisionId}.authorized`,
+      ...callerOf(call),
+      argHash: contentHash,
+      outcome: 'allow',
+      rulesFired: ['hold.run'],
+      planId,
+      holdId: mintHoldId(),
+      policyHash,
+      facts,
+      approval: largestApproval(longestRole(roles)),
+    });
+    if (committedBytesOf(store, runRecord) > PERSISTED_LIMITS.recordBytes) return deny(call, 'record_too_large', facts);
+    // Step 6's role: the longest of the configured roles and a plain 64-byte one, as the guard always counted.
+    const guardRole = longestRole([...roles, 'r'.repeat(PERSISTED_LIMITS.roleBytes)]);
 
     for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
       // Dedupe: an identical pending call returns the same hold.
@@ -525,7 +596,7 @@ export function createHoldAdmission(
         resultSeals: seals.remaining,
       };
       if (
-        recordBytesOf(holdKey, worstHold(record)) > PERSISTED_LIMITS.recordBytes ||
+        recordBytesOf(holdKey, worstHold(record, guardRole)) > PERSISTED_LIMITS.recordBytes ||
         recordBytesOf(requestKeyOf(holdKey), sealedRequest) > PERSISTED_LIMITS.recordBytes
       ) {
         return deny(call, 'record_too_large', facts);
@@ -555,23 +626,7 @@ export function createHoldAdmission(
         evidence.push(parts.evidence);
         events.push(parts.event);
       }
-      evidence.push(
-        buildCallerEvidence({
-          ts: now,
-          phase: 'held',
-          decisionId: call.decisionId,
-          ...callerOf(call),
-          argHash: contentHash,
-          outcome: 'hold',
-          rulesFired: holdRules,
-          ...(call.scores === undefined ? {} : { scores: call.scores }),
-          planId,
-          holdId,
-          policyHash,
-          engine: decision.engine,
-          facts,
-        }),
-      );
+      evidence.push(Object.freeze({ ...fittedHeld.record, holdId }) as CallerEvidenceRecord);
       events.push(
         buildHoldEvent({
           eventId: `evt_${randomBytes(16).toString('base64url')}`,
