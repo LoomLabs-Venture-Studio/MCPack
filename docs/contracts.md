@@ -858,6 +858,23 @@ A run's tool may answer after its execution was marked `uncertain` (its own hand
 - The after-settled records keep their Phase 18 shape: the execution is settled, and the record states what the tool answered.
 - Readers tell them apart by `hold.after_uncertain` versus `hold.after_settled_*` or `settlement.contradicted`.
 
+### 6.4 Two sources holding for different approver roles **[PUBLIC, STABLE]**
+
+Stage 7 runs the built-in rule engine and then the configured `riskEngine`. Either can hold a call. In 2.0:
+
+- **Each holder's role** is its `hold.approverRole`, else the tool rule's.
+- **At hold admission,** before anything is stored: a holder with no role where the rule names none is refused `hold.no_approver`. Two holders whose roles differ are refused **`hold.approvers_incompatible`**: MCPack 2.0 asks one approver role. The `denied` record's `rulesFired` is that rule, then every engine's hits in firing order, not de-duplicated. The same role from every holder gives one hold and one approval.
+- **The held record's `rulesFired`** is the union of every holder's rule IDs, in firing order without repeats, so a second holder's reasons are part of what the approver answered.
+- **A union of more than 16 distinct IDs** is refused **`hold.too_many_rules`** (checked first). It is counted on each engine's full list, before the cap of 16 each engine's own output is cut to, so a hit the cap would hide still counts.
+- **Alternates only under the rule's own role.** A hold keeps the rule's `alsoApprovedBy` only when its role is the rule's `hold.approverRole`; an engine-chosen role approves alone.
+- **The re-check on approval** compares each engine on its own: the stored hold keeps `holdRulesDigest`, a digest of one member per engine that ran (`rules` for the built-in engine, `engine` for the configured one): `null` for an engine that didn't hold, and the sorted distinct IDs of its full list for one that did (`[]` for a hold with no hits). At the run, differing holder roles, a union of more than 16, or a fresh digest that differs end the hold with **`rules.other_hold`**, and nothing runs. An engine that didn't hold at admission and holds now, one whose reasons changed, and one removed or added all end it. When no engine holds any more, the run goes on.
+- **Plans.** When the caps hold a plan and the engine holds it naming role X, it is held once only when the caps' approver roles are exactly `[X]`; otherwise refused **`plan.approvers_incompatible`**, with the engine's rule IDs kept. An engine hold naming no role defers to the caps' roles.
+- **In watch mode** a call is `wouldBe` deny with stage `'hold'` and `hold.approvers_incompatible` first; a plan is `wouldBe` deny with stage `'plan_engine'` (§9.10).
+
+**Stored records are versioned.** Call holds, plan holds and plans written by 21A are `v: 2`. A `v: 1` record, written by an earlier development build of 2.0, can't say how many engines held it. So at the first start of a 21A build, before serving, such a call hold that is pending or approved is expired with **`hold.legacy`** (its sealed request deleted), a pending plan hold with **`plan.legacy`**, and a pending or approved plan is closed with `plan.legacy`. A hold already running or uncertain is left to settle. A plan the pass missed is refused `plan.legacy` at its call. A content-key switch at that start ends such items with the same records. A `v: 1` hold read after the pass grants its alternates only under the rule's own role, and a run of one that reaches the re-check ends `rules.other_hold`.
+
+**Journal format 2.** Every batch a 21A copy writes is journal format 2; a build that doesn't know it refuses the file at start, naming the format, and its writes fail at the catch-up. 21A reads formats 1 and 2.
+
 ## 7. The approver API and listener
 
 The approver API is served by a listener of its own (`createApproverListener`), a Unix socket by default (POSIX), with its own audience: approvers present their own bearer tokens. Its routes are `/v0/` ([docs/approvals.md](approvals.md#routes-v0)). With a journal, one copy of a deployment at a time holds the listener duty and binds the socket.
@@ -940,6 +957,8 @@ interface MCPackApproverListener {
   - At the call, a closed listener rejects with the close error, before an already-aborted signal is looked at.
   - After the call, whichever happens first decides.
 - **Cleanup.** The abort listener is removed when the promise settles.
+- **In watch mode** a copy's listener never listens: `createApproverListener()` returns a listener that never binds, so one script serves a deployment in either mode. `active` stays false and `whenActive()` rejects at once with `Error("MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.")`. A watch copy logs one operator line, once per copy, when the listener is first asked for: `MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.` Its options are still checked as an enforce copy's are.
+- **`handle.approvals` in watch mode.** `decide` and `act` answer `{ ok: false, reason: 'watch_mode' }` before reading or writing: `ApprovalRefusal` (and so `DeadLetterRefusal`) gains `'watch_mode'`, "this deployment runs in watch mode; nothing is approved here". The approver API answers HTTP 409 `{"ok":false,"reason":"watch_mode"}`. `list`, `get`, `deadLetters` and `deadLetter` answer as in enforce mode. Dead letters wait for an operator; settle them before switching to watch.
 
 ## 8. Hold events and webhooks
 
@@ -1489,6 +1508,23 @@ The operator's view (the reserves, the causes, the log line, `refusedD9`) is in 
   - when an ID or fact name in a released version's frozen list is missing from the code or the catalogue. The list is `test/fixtures/evidence-vocabulary-2.0.0.json`, written once at the 2.0.0 release and never edited; each later release adds its own frozen list.
 - **Before 2.0.0.** While the fixture doesn't exist, the test checks the code against the catalogue only. It also asserts that `package.json`'s version is below 2.0.0, so the release can't ship without the fixture.
 
+### 9.10 Watch mode: `wouldBe` and `cumulativeSkipped` **[PUBLIC, STABLE]**
+
+A watch copy forwards what enforce mode would refuse on risk, and records what enforce mode would have done. It screens no response and keeps no session; 21B adds those. The two fields and the stage type are copied from `src/contracts.ts` in §9.1 (`WouldBeStage`, `CallerEvidenceRecord.wouldBe` and `.cumulativeSkipped`).
+
+- **On which records.** `wouldBe` is on a watch call's `authorized` record and on a watch `plan` record of an approved `declare_intent`, never elsewhere and never in enforce mode. It is absent when enforce mode would have allowed the call. `cumulativeSkipped` is on the same records: on `authorized`, the checks the call reached; on a watch `plan` record, always `plan_admission`.
+- **One decision record per call,** then its completion record: `outcome: 'allow'` says what happened, `wouldBe` what enforce mode would have done. No second record, no new phase, no `watch.*` rule ID.
+- **Stages are names, not numbers.** A later release can move or split a stage. `WouldBeStage` is an open union; readers ignore a value they don't know.
+- **The strictest outcome wins:** a rule-engine hold and a configured engine's deny give `{ outcome: 'deny', stage: 'engine' }`. The first stage that would refuse decides, and no later stage is evaluated. A configured engine is told `mode: 'watch'` (`CallContext.mode`), and an engine that branches on it makes the prediction its own.
+- **`rulesFired`** holds what enforce mode would record: the refusing stage's rule, or every engine's hits.
+- **What still refuses in watch mode.** A closing or superseded copy; the raw scan, identity and transport limits; role visibility (`Unknown tool`); the `forbiddenFor` rule; the always-on argument checks (`args.not_object`, `args.forbidden_key`, `args.too_deep`, `args.not_finite`, `args.wrong_type`, and `args.unknown_key` where the schema sets `additionalProperties: false`); and D9 (§9.8). Nothing malformed is forwarded.
+- **What is only predicted.** A strict-parse failure (`args.*`, `target.*`, `measure.*`), the clock alarm, a plan check, a rolling cap, the rule engine and the configured engine, hold admission's stateless checks, and the record's own fit: each is forwarded with `wouldBe` deny (or hold for a rule or engine that holds). A call with no usable plan is forwarded with `wouldBe` `{ outcome: 'deny', stage: 'plan' }`.
+- **Every forwarded call carries its arguments as sent** (reserved arguments removed, keys in the parsed object's order). A request that omits `arguments` is forwarded without them by wrap and proxy mode; a build-mode handler still receives `{}`. A watch call takes the unreserved path for every tool: its `authorized` record is durable before dispatch and its `completed` record follows, but it makes no reservation, no operation ID, no idempotency key and no MCPack `_meta` key, and has no handler timeout.
+- **Nothing is charged** in 2.0: no usage window, rolling cap, plan counter or operation record changes. Single-call thresholds are still evaluated, every cumulative check as if the stored usage were zero. `cumulativeSkipped` names the checks that were not evaluated cumulatively: `approval_window` (a threshold above zero), `rolling_cap`, `plan_usage` and `plan_admission`. **An absent `wouldBe` is never a tested cumulative pass.** What an engine sees in watch: `usedInWindow` 0, each target's `usedInWindow` 0, a plan's `used` zeros, and `remaining` from the limits alone; `CallContext.remaining` is given in watch mode only.
+- **Plans.** `declare_intent` in a watch copy creates the plan as enforce mode would, except that what enforce mode would hold or deny on risk is approved with `wouldBe` (`'plan_targets'`, `'plan_caps'`, `'plan_engine'`). No plan hold is made and no approver is asked. A watch copy's plan admission uses its own keys and doesn't predict enforce mode's. An enforce copy refuses any plan a watch copy approved, with `plan.watch_only` (hint `expired`): the agent declares again.
+- **Duties.** `drain`, `compaction`, `sweep` and `events` run as in enforce mode; the `listener` duty is not taken (§7.2).
+- **Metrics and analytics.** A forwarded call is a `call` event whatever `wouldBe` says; the counts are in §13.1.
+
 ## 10. Hashes, keys and sealing
 
 Every persisted hash names its method. Keyed hashes name their key, never the key itself.
@@ -1634,6 +1670,8 @@ MCPack writes operator lines to stderr, each starting `MCPack: `. Software shoul
 | A duty's fence gone stale while held (at run time) | `MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.` (only after one of the duty's writes was refused on the stale fence, which is then renewed at once; once while the copy holds the duty) |
 | A switch that closed running holds without their record | `MCPack: warning: the hash or key switch closed 2 running holds without an evidence record (the old content key "c1" isn't loaded, or the record couldn't be built).` (the holds are dead letters all the same) |
 | A kept file that couldn't be deleted | `MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (…). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.` |
+| A watch copy's approver listener (§7.2), once per copy | `MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.` |
+| The separate-OS-user check's report (§13.4), once per copy | `MCPack: enforce mode: the separate-OS-user check passed: …`; `MCPack: watch mode (config.enforce isn't given): this copy records what enforce mode would do and blocks nothing on risk. …` |
 | A kept file past its deadline | `MCPack: warning: compaction's kept file (journal.kept) is past its raw-data deadline, but the evidence sink has acknowledged evidence only through … of the … it holds; …` |
 
 The last two lines of the table are the kept file's (compaction's replaced journal, `journal.kept`).
@@ -1641,6 +1679,51 @@ The last two lines of the table are the kept file's (compaction's replaced journ
 ### 13.3 CLI exit codes **[PUBLIC, STABLE]**
 
 `mcpack` and `mcpack-approve` share one set of exit codes: 0 done, 1 refused, 2 usage error, 3 damage (something that can't be read or pinned), 4 I/O. Each command's own meanings are with the command: `mcpack manifest pins` (§15.2), `mcpack keys init` (§15.3), the rest in [docs/journal.md](journal.md#the-mcpack-command) and [docs/approvals.md](approvals.md#exit-status). Usage and output texts are [DOCUMENTED].
+
+### 13.4 The separate-OS-user check and `config.enforce` **[PUBLIC, STABLE]**
+
+**Mode.** A deployment that gives `config.enforce` runs in enforce mode and refuses to start when a check fails; it never falls back to watch mode. One that doesn't runs in watch mode. `config.mode` is gone: naming it is a startup error.
+
+```
+MCPack: config.mode is gone in 2.0: give config.enforce to enforce; without it, MCPack runs in watch mode. See docs/enforce-mode.md.
+```
+
+**`EnforceConfig`** is exported from `@llvs/mcpack`. Its members:
+
+| Member | What it says |
+|---|---|
+| `launcher` | How the gate is started: a root-controlled chain fixes the working directory, environment and command line before Node runs, and the gate compares what it sees with these fields. `wrapper` (absolute, root-owned), `serviceFile` (optional), `cwd`, `command` (`[process.execPath, ...process.execArgv, ...process.argv.slice(1)]`, element by element) and `env` (every variable the launcher sets, with its exact value; `PATH` and `HOME` required) |
+| `paths` | At most 64 more paths the gate's user must own with no group or other access |
+| `upstreamCode` | Proxy mode, required there: the root-owned code the upstream runs, 1 to 16 paths. A directory is walked as a code tree; a file names a program |
+| `declaredPrograms` | Proxy mode: programs the operator vouches for (an interpreter such as Perl or Python, or any program that isn't this machine's own native executable), at most one entry per upstream and 16 in all: `{ upstream, program, code }`. For an upstream named here the `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list, and reports `declared`, not `pass`. The rest still applies, and MCPack doesn't learn the program's search path or loader variables: the protection is only as good as `code` |
+| `declaration` | What the check can't see, in the operator's words; every statement `true`: `noAgentRunsAsGateUser`, `agentCannotBecomeGateUser`, `startedOnlyThroughLauncher`, `toolsCannotActAsGateUser`, `approvalsFromElsewhere`, and, on WSL, `windowsSideTrusted` |
+
+**The checks.** Eleven, run in this order, each with a status of `pass`, `fail`, `declared` or `unreadable`: `root`, `privileges`, `ancestor_user`, `owner`, `mode`, `launcher`, `upstream`, `sudo`, `wsl`, `developer_approver`, `declaration`. The set of IDs is open: a reader ignores an ID it doesn't know. `declared` and `unreadable` are not failures; an `unreadable` `sudo` or `ancestor_user` is covered by the declaration. `wsl` is `declared` on WSL when `windowsSideTrusted` is `true`, and fails on WSL without it (so `mcpack enforce check`, which reads no declaration, fails there). The gate runs the check in both modes for a gated deployment; in watch mode a failure blocks nothing.
+
+**The report [DOCUMENTED],** to stderr (stdout is the protocol on stdio), once per copy:
+
+```
+MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; …; owner pass (12 paths); …; sudo unreadable (config.enforce.declaration covers it); …. Tamper alarm: remote.
+MCPack: config.enforce is given, but the separate-OS-user check failed: <id> (<detail>); <id> (<detail>). MCPack doesn't fall back to watch mode: fix these, or remove config.enforce to run in watch mode. See docs/enforce-mode.md.
+MCPack: watch mode (config.enforce isn't given): this copy records what enforce mode would do and blocks nothing on risk. The separate-OS-user check as enforce mode would run it: <items>. Tamper alarm: <alarm>. See docs/enforce-mode.md.
+```
+
+`Tamper alarm:` is `remote`, `local (not off-machine)` or `none`. A detail is fixed text from the check; its paths are display-escaped, and no secret and no environment value is in one.
+
+**Where else it shows.** `handle.metrics().copy.mode` and `.copy.enforcement` (§13.1), and the journal's `writer` record, which carries the copy's `mode` and `enforcement { checked, failed }` (the IDs only, at most 16). A writer record written before Phase 21 has no `enforcement` and is still read. `mcpack journal verify` prints one `writer:` line per writer record, and a `writers` key in `--json`, additively.
+
+**`mcpack enforce check`** is a dry run of the file and account checks for one gate user, to run before the first start. It runs the checks that need no running gate (`root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`) and prints the five it can't run (`ancestor_user`, `launcher`, `upstream`, `developer_approver`, `declaration`) as `not run here`, a word only this command prints. **Exit codes** are the shared set (§13.3): 0 no check it ran failed, 1 a check failed (an unreadable path included), 2 usage error, 4 I/O error. Exit 0 still lists every `unreadable`, `declared` and `not run here` item, so a clean exit never reads as "everything verified". `--json` prints `{ "checks": [{ "id", "status", "detail" }] }`; the output text is [DOCUMENTED], and a stable machine interface is not promised in 2.0. `--policy-root <dir>` reads `sudoers`, `doas.conf` and `nsswitch.conf` from `<dir>/etc/`, and must name an existing directory.
+
+### 13.5 The mode across copies and generations **[PUBLIC, STABLE]**
+
+- **The fingerprint** is `fingerprint: 2`. It adds the `mode`, a digest of `config.enforce`, the evidence member (the sink's `name` and `destination`, and for the file sink its directory; the checkpoint store's `destination`, whether it was declared and its `location`; the effective D9 limits and the effective durable wait), each secret file's keyed digest, and the values of the environment a proxy forwards (kept as a keyed digest; no value is stored). Copies of one generation must agree on all of it, so a copy whose mode, `config.enforce` or evidence setup differs is refused as another configuration.
+- **Two copies of one generation in different modes:** the second is refused. **A new generation of the other mode** supersedes the older copies as any new generation does: each learns of it at its next catch-up, drains, and exits 75 once its dispatched calls settle. A watch copy has no handler timeout, so a superseded watch copy exits only when its calls settle.
+- **The generation fence** has four parts:
+  1. **Supersession on either form of a writer record.** A copy learns of a newer generation from a `writer` record, or from the `mcpack/writers` record a compaction writes in its place, after every catch-up.
+  2. **Queued ordinary batches are fenced under the lock.** Once the catch-up under the lock has superseded the copy, every queued ordinary batch fails with the conflict `superseded`. Every call's `authorized` record is durable before it runs, so no call an older generation authorises is ordered after the newer generation's writer record. Calls authorised before it may still be running; their copy waits for them.
+  3. **Decision mutations are fenced too.** An approver's decision or a dead-letter action that changes a hold, call or plan, whatever its outcome, and a refused plan that took a creation-rate token, is fenced like an ordinary batch, so an approver the new generation removed can't close a hold.
+  4. **Every committer maps the fence and D9's causes.** A call, a plan and a call hold answer `journal.superseded` (or the D9 cause); a run on approval and an approver's decision answer `journal_unavailable` (§9.8).
+- **From watch to enforce:** give `config.enforce`, raise the manifest's generation, and start. Rehearse a protected deployment as its own deployment, or as a watch generation before the enforce one, never beside it: a watch rehearsal forwards every call.
 
 ## 14. The conformance suite: `@llvs/mcpack/conformance` **[PUBLIC, STABLE]**
 
