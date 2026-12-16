@@ -194,6 +194,14 @@ export const USER_ADMISSION_PREFIX = 'admission/user/';
 export const WATCH_USER_ADMISSION_PREFIX = 'admission/watch/user/';
 
 /**
+ * The deployment-wide admission record of a watch copy's plans (21A-19; A-16): its own key, so a watch plan never takes
+ * enforce's capacity (`admission/deployment`).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const WATCH_DEPLOYMENT_ADMISSION_KEY = 'admission/watch/deployment';
+
+/**
  * A person's admission record with the carried old ones added (19-15): every
  * listed instant counts, and the creation rate has the fewest tokens of any.
  * For decisions only; {@link pruneCarried} gives it the old records.
@@ -274,6 +282,12 @@ export interface Admit {
   readonly held: boolean;
   readonly aboveCap: boolean;
   readonly now: number;
+  /**
+   * Whether the entry is an auto-approved plan, which counts toward the unused-burst alert when it expires unused.
+   * Default: not held. A watch plan is never held (it weighs 1 and holds nothing) and is auto only when enforce would
+   * have approved it (21A-19).
+   */
+  readonly auto?: boolean | undefined;
 }
 
 /**
@@ -316,7 +330,7 @@ export function admit(
   return {
     ok: true,
     user: {
-      open: [...user.open, { key: plan.key, expiresAt: plan.expiresAt, auto: !plan.held }],
+      open: [...user.open, { key: plan.key, expiresAt: plan.expiresAt, auto: plan.auto ?? !plan.held }],
       holds,
       rate: { tokens: tokens - 1, at: now },
       aboveCap,

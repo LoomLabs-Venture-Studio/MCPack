@@ -69,11 +69,14 @@ import { inspectJournal } from '../src/journal/recover.js';
 import { runStartupSwitch } from '../src/journal/switch.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { createRecordSizes, NEAR_CAP_BYTES, NEAR_CAP_MIN_SAMPLES, nearCapWarning } from '../src/journal/sizes.js';
-import { requesterOf } from '../src/plans/plan-store.js';
+import { requesterOf, userAdmissionKeyOf } from '../src/plans/plan-store.js';
+import { WATCH_USER_ADMISSION_PREFIX } from '../src/plans/admission.js';
+import type { UserAdmission } from '../src/plans/admission.js';
+import type { Rulebook } from '../src/rulebook/types.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, buildGateEvidence, evidenceKey } from '../src/state/records.js';
 import type { HashSetting } from '../src/state/store.js';
-import { ALICE, BOB, journalBytes, journalHome, key, memoryLocks, OPS, ring, startGate, T0 } from './support/journal-gate.js';
+import { ALICE, BOB, journalBytes, journalHome, json, key, memoryLocks, OPS, RULEBOOK as GATE_RULEBOOK, ring, startGate, T0 } from './support/journal-gate.js';
 import type { GateKeys, JournalHome } from './support/journal-gate.js';
 
 const homes: JournalHome[] = [];
@@ -2821,5 +2824,59 @@ describe('21A-18: compaction and admission records under a retired content key',
     expect(keys).not.toContain(watch);
     const carriedRecord = snap.records.find((r) => r.kind === 'state' && r.key === CARRIED_KEY);
     expect(carriedRecord?.kind === 'state' && carriedIds(carriedRecord.value)).toEqual(new Set([named]));
+  });
+});
+
+// ─── 21A-19: a watch copy's admission records ────────────────────────────────
+
+describe('21A-19: a watch copy\'s admission record across a content-key switch and compaction', () => {
+  const C1 = key('c1');
+  const C2 = key('c2');
+  const P1 = key('p1');
+  const R1 = key('r1');
+  const k1 = (): GateKeys => ({ content: ring(C1), principal: ring(P1), request: ring(R1) });
+  const k2 = (): GateKeys => ({ content: ring(C2, [C1]), principal: ring(P1), request: ring(R1) });
+  /** Burst 2 and one token a minute on a frozen clock: no refill. */
+  const limited = { ...GATE_RULEBOOK, admission: { openPlans: 10, pendingHolds: 10, perMinute: 1, burst: 2, deploymentWide: 1_000 } } as Rulebook;
+  const declare = (g: Awaited<ReturnType<typeof startGate>>) => g.call(ALICE, 'declare_intent', { goal: 'run it', tools: ['issue_refund'] });
+  const approved = (r: Awaited<ReturnType<typeof declare>>): boolean => !r.isError && json(r).status === 'approved';
+
+  it('the record the switch carries is the watch one, plan admission after the switch counts it, compaction keeps it, and the journal verifies and reopens with the balance intact', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: k1(), rulebook: limited, mode: 'watch' });
+    expect(approved(await declare(g))).toBe(true);
+    const oldKey = userAdmissionKeyOf(ring(C1), ALICE.userKey, WATCH_USER_ADMISSION_PREFIX);
+    expect((await g.store.get<UserAdmission>(oldKey))!.value).toMatchObject({ rate: { tokens: 1 }, holds: [], aboveCap: [] });
+    expect((await g.store.get<UserAdmission>(oldKey))!.value.open).toHaveLength(1);
+    // Enforce's keys were never touched.
+    expect(await g.store.get(userAdmissionKeyOf(ring(C1), ALICE.userKey))).toBeUndefined();
+    expect(await g.store.get('admission/deployment')).toBeUndefined();
+    await g.close();
+
+    g = await startGate(h, { keys: k2(), rulebook: limited, mode: 'watch' });
+    const carried = (await g.store.get<{ items: Record<string, unknown> }>(CARRIED_KEY))!.value.items;
+    expect(Object.keys(carried)).toContain(oldKey);
+    // One token was left under the old key: one plan is admitted, not two, and the active record holds the merged balance.
+    expect(approved(await declare(g))).toBe(true);
+    const newKey = userAdmissionKeyOf(ring(C2, [C1]), ALICE.userKey, WATCH_USER_ADMISSION_PREFIX);
+    expect(((await g.store.get<UserAdmission>(newKey))!.value).rate.tokens).toBe(0);
+    expect(approved(await declare(g))).toBe(false);
+
+    await compactNow(g.store, h);
+    expect((await g.store.get<UserAdmission>(oldKey))!.value.open).toHaveLength(1);
+    expect(await g.store.get(newKey)).toBeDefined();
+    await g.close();
+    expect((await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps())).damage).toBeNull();
+
+    // Reopened (the compaction moved the clock a day on, so the bucket has refilled): the carried watch record is still
+    // listed and still there, the active one too, and enforce's deployment record was never written.
+    g = await startGate(h, { keys: k2(), rulebook: limited, mode: 'watch' });
+    expect(Object.keys((await g.store.get<{ items: Record<string, unknown> }>(CARRIED_KEY))!.value.items)).toContain(oldKey);
+    expect(await g.store.get(oldKey)).toBeDefined();
+    expect(await g.store.get(newKey)).toBeDefined();
+    expect(await g.store.get('admission/watch/deployment')).toBeDefined();
+    expect(await g.store.get('admission/deployment')).toBeUndefined();
+    expect(approved(await declare(g))).toBe(true);
+    await g.close();
   });
 });

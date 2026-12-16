@@ -79,7 +79,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.above_cap_limit` | `plan` (deny) | The plan would be held above its caps, but the person has used the role's allowance of above-cap requests for 24 hours (3 by default). |
 | `plan.deployment_limit` | `plan` (deny) | The deployment's open plans and pending holds are at their limit (10,000 by default). |
 | `plan.approvers_incompatible` | `plan` (deny) | The caps hold the plan for one set of approver roles and the risk engine holds it naming a role that isn't exactly that set, so one hold can't ask both. The engine's rule IDs are kept after this rule. |
-| `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are not kept. |
+| `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are kept after this rule. |
 | `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
 | `plan.handle_not_string` | `denied` | The tool needs a plan, and the call's `plan_handle` isn't a string. |
@@ -113,6 +113,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.tool_not_visible` | `plan` (deny) | The plan names a tool the caller's role can't see, or one MCPack doesn't serve. |
 | `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle. |
 | `plan.unused_burst` | `plan` (allow) | An alert, in the same batch as the declare's own record: the person had let the burst count of approved plans expire unused (10 in an hour by default). The declare goes on, and the count starts again. |
+| `plan.watch_only` | `denied`; `completed`, `dead_letter` (deny) | An enforcing deployment found a plan that a watch copy approved, which no person did. The plan is refused as an expired one and nothing runs: the agent declares again. Also on a run on approval and on a retried uncertain call. |
 
 ### `hold.*`: held calls
 

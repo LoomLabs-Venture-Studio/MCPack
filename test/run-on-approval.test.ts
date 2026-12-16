@@ -604,6 +604,18 @@ describe('run on approval: the checks', () => {
     expect(g.calls).toHaveLength(0);
   });
 
+  it('21A-19: an approval whose plan carries watch (a plan a watch copy approved) → refused, plan_expired, rule plan.watch_only; nothing runs, nothing is charged', async () => {
+    const f = fixture();
+    const handle = await f.planHandle();
+    const holdId = await f.held('issue_refund', REFUND(handle));
+    const [[planKey, plan]] = (await f.scan<PlanRecord>('plan/')) as [[string, PlanRecord]];
+    await f.memory.commit({ expect: { [planKey]: (await f.memory.get(planKey))!.version }, put: { [planKey]: { ...plan, watch: { wouldBe: null } } } });
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'refused', refusal: 'plan_expired' });
+    expect(f.calls).toHaveLength(0);
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 0, measure: 0 });
+    expect((await f.evidence()).some((e) => e.rulesFired.includes('plan.watch_only'))).toBe(true);
+  });
+
   it('H-4: an approval after a policy change → refused, policy_changed; nothing runs; the check-back tells the agent to declare a new plan', async () => {
     const f = fixture();
     const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
@@ -1542,7 +1554,7 @@ describe('B-20-11: an engine approver role outside config.roles is an engine err
     const f = fixture({ riskEngine: engine });
     const declare = () => f.call(ALICE, 'declare_intent', { goal: 'run it', tools: ['wire_funds'] });
     expect(plain(textOf(await declare()))).toBe('Plan denied.');
-    expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny']]);
+    expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny', 'engine.error']]);
     approverRole = 'lead';
     expect(json(await declare()).status).toBe('held');
   });
