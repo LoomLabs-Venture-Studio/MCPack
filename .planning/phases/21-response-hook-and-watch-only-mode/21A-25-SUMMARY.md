@@ -119,3 +119,23 @@ Every leg ends with a scan: none of the four secrets may appear in any line any 
 - macOS `sysadminctl`.
 
 The CTO should read the first real run for all of these.
+
+## First runner run (2026-12-16, CI run on `c2c460e`, fix 8)
+
+**Passed:** steps 1 to 10: OpenDoas; the four accounts; the native query forms (accepted); the install; the 26 sudo and doas cases, which agree with real sudo and OpenDoas, plus the `sudo.conf` case.
+
+**Failed:** step 11, leg `installed`: `mcpack enforce check --gate-user mcpack-gate` said `owner pass; mode fail (/opt is writable by group or others)`. The `flow`, `view-differs`, `own-user`, `service` and `declared` steps were skipped.
+
+**The `/opt` finding.** GitHub's ubuntu-24.04 image leaves `/opt` writable by group or others. On such a host any local user could swap `/opt/mcpack-gate`, so the check was right to refuse. The reference layout has `/opt` at 0755. The check is unchanged.
+
+**The preparation.** `test/harness/separate-user/prepare-runner.sh` and three steps after "Install the gate": (1) `proof` prints the owner and mode of every directory the layout's trusted paths pass through, then requires the installed `mcpack enforce check` to say `mode fail` naming one of the directories the image leaves writable (none writable: it says so and passes, an extra proof, not a gate); (2) `tighten` runs `chmod go-w` on exactly those directories, naming each in the log and in `$GITHUB_STEP_SUMMARY`, and fails if any is still writable; (3) `trees` looks (`find -perm /022`, links aside) inside `/opt/mcpack-node`, `/opt/mcpack-gate`, `/opt/mcpack-perl` and Perl's three library folders (resolved by the interpreter, plus `/usr/share/perl/5.38.2`, `/usr/lib/x86_64-linux-gnu/perl/5.38.2`, `/usr/lib/x86_64-linux-gnu/perl-base`), lists any hit with its dpkg package and fails without tightening it: whether a hit is the image's or how Perl ships is the board's decision. No `src/` file, no check, no `continue-on-error`. `docs/enforce-mode.md` (reference layout) and `docs/enforce-live-run.md` (a pre-check before Step 5) now say it.
+
+**Host assumptions re-read in the later legs (from the image's documented contents; none run):**
+- Perl is `/usr/bin/perl`, 5.38.2 on ubuntu-24.04 (`/usr/share/perl/5.38.2`, `/usr/lib/x86_64-linux-gnu/perl/5.38.2`, `/usr/lib/x86_64-linux-gnu/perl-base`). The harness asks the interpreter, so the version folders aren't hardcoded; the OpenDoas step already lists `/usr/bin/perl`.
+- The `declared` leg writes a 0666 file into one of those folders as root and removes it in `finally`; it needs them to be real directories, not read-only mounts (they're on the root filesystem).
+- The `service` leg needs systemd as PID 1 (`/run/systemd/system`) and `/usr/bin/systemd-run`; the runner has both. If `systemd-run` fails it reports SPIKE OUTCOME (the one allowed spike).
+- `/usr/bin/setpriv`, `/usr/bin/env`, `/usr/bin/sudo`, `/usr/bin/visudo` (`/usr/sbin/visudo`) are util-linux and sudo, present on the image.
+- The checkout under `/home/runner/work` is not a trusted path; `setup-accounts.sh` gives o+x on its ancestors.
+- `/srv` exists and is root's 0755 on the image; `stage` creates `/srv/mcpack-gate` and chowns it.
+
+**Open for the next run:** which directories `proof` names (expected `/opt`, maybe `/usr/local` or `/srv`); whether `trees` finds anything in Perl's folders; whether `flow`, `own-user` (the real `ancestor_user` text), `service` (systemd-run as `mcpack-gate`) and `declared` pass; sudo's `use_pty` and the stdio pipes; the walk's order, since `proof` accepts any listed directory, not necessarily the first.

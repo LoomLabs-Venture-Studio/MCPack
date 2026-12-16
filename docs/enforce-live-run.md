@@ -199,6 +199,21 @@ echo "$TARBALL"
 
 Success prints the path of one `llvs-mcpack-1.1.1.tgz` (the version in `package.json` until the release). This step runs as you and changes nothing outside `$WORK`. If the `git clone` fails because `$WORK/MCPack` exists, run `rm -rf "$WORK/MCPack"` and try again.
 
+### Pre-check. The modes above the gate's code
+
+MCPack's `mode` check refuses a trusted path when any directory above it is writable by group or others, because that user could swap what lies below. Some images leave `/opt` writable (GitHub's `ubuntu-24.04` runner does, and the `separate-user` CI job's first real run stopped on it). Print the modes now, before anything is installed:
+
+```bash
+case "$(uname -s)" in Darwin) STAT_FMT=(-f '%Lp %Su:%Sg %N') ;; *) STAT_FMT=(-c '%a %U:%G %n') ;; esac
+for target in "$NODE_DIR" "$GATE_DIR" "$GATE_HOME" "$LAUNCHER" /usr/bin; do
+  d="$target"
+  while [ "$d" != / ] && [ ! -e "$d" ]; do d="$(dirname "$d")"; done
+  while :; do stat "${STAT_FMT[@]}" "$d"; [ "$d" = / ] && break; d="$(dirname "$d")"; done
+done | sort -u
+```
+
+Success prints each directory with its mode and owner. Every one an install will pass through must be `root` (or the administrator group on macOS, `wheel`) with a mode whose group and other digits have no 2, 3, 6 or 7 (for example `755`). A directory that fails this is the machine's, not this run's: fix it with `sudo chmod go-w` on that directory and note which one in the capture's notes; do not go on with a writable one, because Step 10 will report `mode fail` naming it, by design.
+
 ### Step 5. Node for the gate, root-owned
 
 The gate's Node must be root's: your own (nvm's, Homebrew's) belongs to you, and the check would refuse it. Download the official archive and check it against the published digest:

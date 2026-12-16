@@ -58,6 +58,8 @@ describe('every script refuses to run for real outside a CI runner as root (exit
   const refusals: [string, string[], RegExp][] = [
     ['setup-accounts.sh', shell('setup-accounts.sh'), /setup-accounts: this creates accounts; it runs only on a CI runner as root/],
     ['install-fixture.sh', shell('install-fixture.sh'), /install-fixture: this installs into \/usr, \/opt, \/srv and \/etc\/sudoers\.d; it runs only on a CI runner as root/],
+    ['prepare-runner.sh proof', shell('prepare-runner.sh', 'proof'), /prepare-runner: proof changes or judges the installed layout; it runs only on a CI runner as root/],
+    ['prepare-runner.sh tighten', shell('prepare-runner.sh', 'tighten'), /prepare-runner: tighten changes or judges the installed layout; it runs only on a CI runner as root/],
     ['policy-vectors.ts --native-forms', tsx('policy-vectors.ts', '--native-forms'), /policy-vectors: --native-forms changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
     ['policy-vectors.ts --run', tsx('policy-vectors.ts', '--run'), /policy-vectors: --run changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
     ['enforce-example.ts stage', tsx('enforce-example.ts', 'stage'), /enforce-example: stage installs into \/ unless --dry-run; it runs only on a CI runner as root/],
@@ -185,6 +187,9 @@ describe('the separate-user job', () => {
       'setup-accounts.sh --workspace "$GITHUB_WORKSPACE"',
       'policy-vectors.ts --native-forms',
       'install-fixture.sh --node "$(command -v node)"',
+      'prepare-runner.sh proof',
+      'prepare-runner.sh tighten',
+      'prepare-runner.sh trees',
       'policy-vectors.ts --run',
       'enforce-example.ts run --leg installed',
       'enforce-example.ts run --leg flow\n',
@@ -196,6 +201,14 @@ describe('the separate-user job', () => {
     const at = order.map((step) => text.indexOf(step));
     expect(at.every((index) => index > -1), JSON.stringify(order.filter((_, i) => at[i] === -1))).toBe(true);
     expect([...at].sort((a, b) => a - b)).toEqual(at);
+  });
+
+  it('prepares the runner after the install and before every leg, and never relaxes the check', () => {
+    const text = job('separate-user');
+    expect(text.indexOf('prepare-runner.sh proof')).toBeGreaterThan(text.indexOf('install-fixture.sh'));
+    expect(text.indexOf('prepare-runner.sh trees')).toBeLessThan(text.indexOf('enforce-example.ts run --leg installed'));
+    const script = readFileSync(join(HARNESS, 'prepare-runner.sh'), 'utf8');
+    expect(script).not.toMatch(/--skip|mode_ok|\|\| true\s*$/m);
   });
 
   it('the view-differs self-test expects exit 1 and finds its own FAIL line and detail', () => {
