@@ -29,12 +29,13 @@ import {
 } from '../src/evidence/sink.js';
 import type { Checkpoint, EvidenceSink } from '../src/evidence/sink.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import { sameGenerationRefusal } from '../src/journal/file-store.js';
 import { dutyKey } from '../src/journal/duties.js';
 import { JournalFailedError } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { assemble, evidenceFingerprint, startAssembled } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { CommitBatch, CommitOptions, EvidenceRecord, HashSetting, Versioned } from '../src/state/store.js';
@@ -90,21 +91,24 @@ interface Deployment {
   readonly root: string;
   readonly journalDir: string;
   readonly calls: { count: number };
-  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo }): Promise<Assembled>;
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo; durableWaitTimeoutMs?: number; generation?: number }): Promise<Assembled>;
 }
 
 async function deployment(): Promise<Deployment> {
   const root = await tempDir('mcpack-sink-served-');
   const calls = { count: 0 };
   const keys = deploymentKeys();
-  const file = join(root, 'manifest.json');
-  writeFileSync(
-    file,
-    JSON.stringify({
-      mcpackManifest: 1, deployment: { id: 'sink-test', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
-      tools: tools(calls).map((tool) => manifestToolEntry(tool, 'local')),
-    }),
-  );
+  const manifestOf = (generation: number): NonNullable<MCPackConfig['manifest']> => {
+    const file = join(root, `manifest-${generation}.json`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        mcpackManifest: 1, deployment: { id: 'sink-test', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
+        tools: tools(calls).map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+    return { file, hash: loadManifest(file).hash };
+  };
   const d: Deployment = {
     root,
     journalDir: join(root, 'journal'),
@@ -114,8 +118,8 @@ async function deployment(): Promise<Deployment> {
         roles: { agent: { tools: '*' }, approver: { tools: '*' } },
         defaultRole: 'agent',
         keys,
-        manifest: { file, hash: loadManifest(file).hash },
-        journal: { dir: d.journalDir, fsyncProbe: 'off' },
+        manifest: manifestOf(over.generation ?? 1),
+        journal: { dir: d.journalDir, fsyncProbe: 'off', ...(over.durableWaitTimeoutMs === undefined ? {} : { durableWaitTimeoutMs: over.durableWaitTimeoutMs }) },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
       const assembled = assemble(config, {
@@ -1523,7 +1527,8 @@ describe('config.evidence (§6.1)', () => {
     // A torn tail: NUL bytes after the last batch, repaired (quarantined, with a gap record) at the next start.
     const { appendFileSync } = await import('node:fs');
     appendFileSync(join(d.journalDir, 'journal'), Buffer.alloc(64));
-    const second = await d.start();
+    // The default sink after the test's own: another configuration (21A-03), so generation 2.
+    const second = await d.start({ generation: 2 });
     expect(evidence(second).gapRecords).toBe(1);
     const gaps = (await journalEvidence(second)).filter((r) => r.phase === 'gap');
     expect(gaps).toHaveLength(1);
@@ -1768,5 +1773,63 @@ describe('21A-03: EvidenceSink.destination and CheckpointStore.destination (A-32
   it('fileEvidenceSink refuses a directory too long to name in 512 bytes', () => {
     expect(() => fileEvidenceSink({ dir: '/' + 'd'.repeat(500) })).toThrow("MCPack: fileEvidenceSink's dir is too long");
     expect(fileEvidenceSink({ dir: '/' + 'd'.repeat(480) }).checkpoints!.destination).toHaveLength('file:/'.length + 480 + '/checkpoints.jsonl'.length);
+  });
+});
+
+describe('21A-03: the evidence member of the fingerprint, as a served deployment builds it (draft §1.7)', () => {
+  const plainSink = (name: string, destination: string): EvidenceSink => ({
+    name,
+    destination,
+    write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }),
+    close: async () => undefined,
+  });
+
+  it('the default sink is the file sink under journal.dir, not declared; a declared fileEvidenceSink over it differs only by declared', async () => {
+    const d = await deployment();
+    const dir = join(d.journalDir, 'evidence');
+    const first = await d.start();
+    expect(evidenceFingerprint(first)).toEqual({
+      sink: { name: 'file', destination: `file:${dir}`, directory: dir },
+      checkpoints: { destination: `file:${join(dir, CHECKPOINTS_FILE)}`, declared: false, location: 'local' },
+      d9: { bufferLimitBytes: DEFAULT_BUFFER_LIMIT_BYTES, reserveFreeBytes: 67_108_864 },
+      durableWaitTimeoutMs: 2_000,
+    });
+    first.handle.destroy();
+    await first.journal!.close();
+    // The same files, declared: another fingerprint, so another copy of this generation refuses.
+    await expect(d.start({ evidence: { sink: fileEvidenceSink({ dir }) } })).rejects.toThrow(sameGenerationRefusal(1));
+  });
+
+  it('a declared sink is named by its own name and destination; a sink without a store has none; the limits and the wait are the effective ones', async () => {
+    const d = await deployment();
+    const sink = plainSink('mine', 's3://bucket/prefix');
+    const first = await d.start({ evidence: { sink }, io: { bufferLimitBytes: 20_000_000, reserveFreeBytes: 12_345 }, durableWaitTimeoutMs: 500 });
+    expect(evidenceFingerprint(first)).toEqual({
+      sink: { name: 'mine', destination: 's3://bucket/prefix', directory: null },
+      checkpoints: { destination: null, declared: true, location: null },
+      d9: { bufferLimitBytes: 20_000_000, reserveFreeBytes: 12_345 },
+      durableWaitTimeoutMs: 500,
+    });
+    first.handle.destroy();
+    await first.journal!.close();
+    const same = { evidence: { sink }, io: { bufferLimitBytes: 20_000_000, reserveFreeBytes: 12_345 }, durableWaitTimeoutMs: 500 };
+    // Each of these alone makes a copy of generation 1 a different configuration.
+    const refused = [
+      { ...same, evidence: { sink: plainSink('other', 's3://bucket/prefix') } },
+      { ...same, evidence: { sink: plainSink('mine', 's3://bucket/other') } },
+      { ...same, io: { ...same.io, bufferLimitBytes: 30_000_000 } },
+      { ...same, io: { ...same.io, reserveFreeBytes: 54_321 } },
+      { ...same, durableWaitTimeoutMs: 100 },
+    ];
+    for (const over of refused) await expect(d.start(over)).rejects.toThrow(sameGenerationRefusal(1));
+    // The same configuration starts again.
+    const again = await d.start(same);
+    expect(evidenceFingerprint(again)).toEqual(evidenceFingerprint(first));
+  });
+
+  it('without a journal there is no evidence member', async () => {
+    const assembled = assemble({ allowAll: true }, { ...createBuildBackend(tools({ count: 0 })), serverInfo: { name: 'x', version: '1.0.0' } });
+    cleanups.push(() => assembled.handle.destroy());
+    expect(evidenceFingerprint(assembled)).toBeNull();
   });
 });

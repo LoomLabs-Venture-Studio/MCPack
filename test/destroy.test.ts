@@ -791,7 +791,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(new Set(failed).size).toBe(failed.length);
     // The steps after them ran: the final drain sent everything, and the journal closed (its locks are free).
     expect(sorted(sink.seen)).toEqual(through(Math.max(...(await evidenceOnDisk(d.journalDir!)).map((r) => r.evidenceSeq))));
-    const again = await deployment({ root: d.root, keys: d.keys });
+    // The default sink after the test's own: another configuration (21A-03), so generation 2.
+    const again = await deployment({ root: d.root, keys: d.keys, generation: 2 });
     expect(textOf(await call(again, 'ping', { n: 2 }))).toBe('done');
   }, 60_000);
 

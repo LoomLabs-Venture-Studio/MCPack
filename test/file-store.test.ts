@@ -1079,7 +1079,8 @@ describe('the turn and the durable wait', () => {
     const handle = await declarePlan(setup);
     setup.handle.destroy();
     await setup.journal!.close();
-    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw } });
+    // A copy with another durable wait is another configuration (21A-03): generation 2.
+    const started = await d.start({ generation: 2, journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw } });
     const stall = latch();
     let stalled = true;
     fault.before('fsync', () => (stalled ? stall.wait : undefined));
@@ -1181,7 +1182,8 @@ describe('reconcile and assembly edges', () => {
     const handle = await declarePlan(setup);
     setup.handle.destroy();
     await setup.journal!.close();
-    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(1, { rulebook: retryable }) } });
+    // Another durable wait is another configuration (21A-03): generation 2.
+    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(2, { rulebook: retryable }) } });
     const store = started.journal!.store()!;
     const retry = () =>
       started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: 'retry', plan_handle: handle }, signal(), {

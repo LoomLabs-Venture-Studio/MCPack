@@ -18,7 +18,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drainingLine, SUPERSEDED_EXIT_CODE } from '../../src/serve.js';
 import { lowerGenerationRefusal, sameGenerationRefusal } from '../../src/journal/file-store.js';
 import { copyDeployment } from '../support/copy-runner.js';
-import type { CallAnswer, CopyProcess } from '../support/copy-runner.js';
+import type { CallAnswer, CopyProcess, CopyTweak } from '../support/copy-runner.js';
 
 const roots: string[] = [];
 const procs: CopyProcess[] = [];
@@ -109,3 +109,64 @@ describe('generations across copies', () => {
     60_000,
   );
 });
+
+// 21A-03 (contracts draft §1.7, A-27, A-32): copies of one generation must also agree on the upstream's forwarded
+// environment, the evidence sink and its checkpoint store, the D9 limits and the durable wait. Two real copies, each
+// pair differing in exactly one of them.
+describe('copies of one generation agree on what the fingerprint covers (fingerprint: 2)', () => {
+  /** A proxy-style upstream, a sink of its own with a remote store, explicit D9 limits and a durable wait. */
+  const BASE: CopyTweak = {
+    forwardedEnv: { PATH: '/usr/bin', MCPACK_TEST_TOKEN: 'value-a' },
+    sink: { name: 'mine', dir: 'sink-a', destination: 'bucket-a/prefix', store: { location: 'remote', destination: 'bucket-a/checkpoints' } },
+    evidenceIo: { bufferLimitBytes: 20_000_000, reserveFreeBytes: 10_000_000 },
+    durableWaitTimeoutMs: 2_000,
+  };
+  const over = (change: Partial<CopyTweak>): CopyTweak => ({ ...BASE, ...change });
+  const sinkOver = (change: NonNullable<CopyTweak['sink']>): CopyTweak => over({ sink: { ...BASE.sink, ...change } });
+
+  it(
+    'MODE: a copy that differs in one of them from the running one is refused as another configuration of its generation; the same one starts',
+    async () => {
+      const d = copyDeployment(root());
+      const first = await d.start({ generation: 3, tweak: BASE });
+      procs.push(first);
+      const differing: Record<string, CopyTweak> = {
+        'a forwarded variable\'s value': over({ forwardedEnv: { PATH: '/usr/bin', MCPACK_TEST_TOKEN: 'value-b' } }),
+        'the sink\'s name': sinkOver({ name: 'other' }),
+        'the sink\'s destination': sinkOver({ destination: 'bucket-b/prefix' }),
+        'the checkpoint store\'s destination (both remote)': sinkOver({ store: { location: 'remote', destination: 'bucket-b/checkpoints' } }),
+        'the checkpoint store\'s location': sinkOver({ store: { location: 'local', destination: 'bucket-a/checkpoints' } }),
+        'the buffer limit': over({ evidenceIo: { ...BASE.evidenceIo, bufferLimitBytes: 30_000_000 } }),
+        'the free-space reserve': over({ evidenceIo: { ...BASE.evidenceIo, reserveFreeBytes: 20_000_000 } }),
+        'the durable wait': over({ durableWaitTimeoutMs: 100 }),
+      };
+      for (const [what, tweak] of Object.entries(differing)) {
+        await expect(d.start({ generation: 3, tweak }), what).rejects.toThrow(sameGenerationRefusal(3));
+      }
+      const same = await d.start({ generation: 3, tweak: BASE });
+      procs.push(same);
+      expect((await same.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+    },
+    180_000,
+  );
+
+  it(
+    'MODE: the reference file sink: another directory, and declared against the default over the same directory, are refused',
+    async () => {
+      const d = copyDeployment(root());
+      const first = await d.start({ generation: 4, tweak: { sink: { plain: true, dir: 'sink-a' } } });
+      procs.push(first);
+      await expect(d.start({ generation: 4, tweak: { sink: { plain: true, dir: 'sink-b' } } })).rejects.toThrow(sameGenerationRefusal(4));
+      await first.close();
+      // The default sink (not declared) over the journal's own folder, then the same files declared.
+      const dflt = await d.start({ generation: 5 });
+      procs.push(dflt);
+      await expect(d.start({ generation: 5, tweak: { sink: { plain: true } } })).rejects.toThrow(sameGenerationRefusal(5));
+      const again = await d.start({ generation: 5 });
+      procs.push(again);
+      expect((await again.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+    },
+    120_000,
+  );
+});
+

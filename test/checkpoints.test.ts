@@ -172,20 +172,24 @@ function deploymentKeys(principal = 'p1'): DeploymentKeysConfig {
 interface Deployment {
   readonly journalDir: string;
   readonly journalPath: string;
-  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo }): Promise<Assembled>;
+  /** `generation`: a copy of another generation (a sink or store changed, so the fingerprint did: 21A-03), default the deployment's. */
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo; generation?: number }): Promise<Assembled>;
 }
 
 async function deployment(options: { generation?: number; keys?: DeploymentKeysConfig } = {}): Promise<Deployment> {
   const root = await tempDir('mcpack-cp-served-');
   const keys = options.keys ?? deploymentKeys();
-  const file = join(root, 'manifest.json');
-  writeFileSync(
-    file,
-    JSON.stringify({
-      mcpackManifest: 1, deployment: { id: DEPLOYMENT, generation: options.generation ?? 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
-      tools: tools().map((tool) => manifestToolEntry(tool, 'local')),
-    }),
-  );
+  const manifestOf = (generation: number): NonNullable<MCPackConfig['manifest']> => {
+    const file = join(root, `manifest-${generation}.json`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        mcpackManifest: 1, deployment: { id: DEPLOYMENT, generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
+        tools: tools().map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+    return { file, hash: loadManifest(file).hash };
+  };
   const journalDir = join(root, 'journal');
   return {
     journalDir,
@@ -195,7 +199,7 @@ async function deployment(options: { generation?: number; keys?: DeploymentKeysC
         roles: { agent: { tools: '*' }, approver: { tools: '*' } },
         defaultRole: 'agent',
         keys,
-        manifest: { file, hash: loadManifest(file).hash },
+        manifest: manifestOf(over.generation ?? options.generation ?? 1),
         journal: { dir: journalDir, fsyncProbe: 'off' },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
@@ -840,17 +844,18 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     const head = (await readJournal(d.journalPath)).report.headSeq;
     const store = memoryCheckpointStore();
     const sink = anchoredSink(store);
-    await expect(d.start({ evidence: { sink } })).rejects.toThrow(emptyCheckpointStore(DEPLOYMENT, head));
+    // The sink changed, so the fingerprint did: generation 2 (21A-03).
+    await expect(d.start({ generation: 2, evidence: { sink } })).rejects.toThrow(emptyCheckpointStore(DEPLOYMENT, head));
     expect(emptyCheckpointStore('payments', 1342)).toBe(
       'MCPack: the checkpoint store has no checkpoint for the deployment "payments", but the journal already holds records up to seq 1342: ' +
         'the store was reset, or it names another deployment. If checkpoints are being enabled for this existing journal, confirm it once ' +
         'with config.evidence.enableCheckpointsAtSeq = 1342, start, then remove it.',
     );
-    await expect(d.start({ evidence: confirming({ sink }, head - 1) })).rejects.toThrow(enableCheckpointsMismatch(head - 1, head));
+    await expect(d.start({ generation: 2, evidence: confirming({ sink }, head - 1) })).rejects.toThrow(enableCheckpointsMismatch(head - 1, head));
     expect(store.log).toEqual(['latest', 'latest']);
     expect((await readJournal(d.journalPath)).report.headSeq).toBe(head);
 
-    const confirmed = await d.start({ evidence: confirming({ sink }, head) });
+    const confirmed = await d.start({ generation: 2, evidence: confirming({ sink }, head) });
     const enabled = await confirmed.journal!.store()!.get<Record<string, unknown>>(CHECKPOINTS_ENABLED_KEY);
     const evidenceHead = (await journalEvidence(confirmed)).filter((r) => r.seq <= head).pop()!;
     expect(enabled?.value).toEqual({ v: 0, seq: head, evidenceSeq: evidenceHead.evidenceSeq, ts: expect.any(Number) });
@@ -859,10 +864,10 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     await stop(confirmed);
 
     // The confirmation left in the configuration: the store is no longer empty, so it does nothing.
-    await stop(await d.start({ evidence: confirming({ sink }, head) }));
+    await stop(await d.start({ generation: 2, evidence: confirming({ sink }, head) }));
     // Another empty store later: the confirmation names the old last seq, so it confirms nothing.
     const now = (await readJournal(d.journalPath)).report.headSeq;
-    await expect(d.start({ evidence: confirming({ sink: anchoredSink(memoryCheckpointStore()) }, head) })).rejects.toThrow(enableCheckpointsMismatch(head, now));
+    await expect(d.start({ generation: 2, evidence: confirming({ sink: anchoredSink(memoryCheckpointStore()) }, head) })).rejects.toThrow(enableCheckpointsMismatch(head, now));
   });
 
   it("CK-3: the default file sink's local store (not declared) starts anchoring an existing journal without confirmation", async () => {
@@ -870,7 +875,8 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     const plain = await d.start({ evidence: { sink: plainSink() } });
     await ping(plain);
     await stop(plain);
-    const started = await d.start();
+    // The default sink after a plain one: another configuration, so generation 2 (21A-03).
+    const started = await d.start({ generation: 2 });
     const [first] = await journalEvidence(started);
     const lines = readFileSync(join(d.journalDir, 'evidence', CHECKPOINTS_FILE), 'utf8').split('\n');
     expect(JSON.parse(lines[0]!)).toMatchObject({ seq: 1, head: first!.hash, prev: null, deployment: DEPLOYMENT });

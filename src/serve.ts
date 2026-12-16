@@ -40,6 +40,7 @@ import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { configFingerprint } from './manifest/fingerprint.js';
+import type { EvidenceFingerprint, FingerprintOptions } from './manifest/fingerprint.js';
 import {
   RULEBOOK_BESIDE_MANIFEST,
   UNSEALED_RISK_ENGINE,
@@ -93,8 +94,8 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
-import { fileEvidenceSink, fileSinkReopen } from './evidence/file-sink.js';
-import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
+import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen } from './evidence/file-sink.js';
+import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, RESERVE_FREE_BYTES, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
@@ -563,7 +564,13 @@ export function assemble(
      * Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it, and the
      * manifest pins them under its ID; its route (command, arguments, variable names) is in the fingerprint (19-06).
      */
-    readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>>;
+    readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>> & {
+        /**
+         * Proxy mode (21A-03; draft §1.7): the environment the upstream was started with, as `upstreamEnv` built it
+         * (`PATH` first, name to value). Held only until the fingerprint is made, then dropped; never stored.
+         */
+        readonly forwardedEnv?: Readonly<Record<string, string>>;
+      };
     /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
     readonly toolUpstream?: string;
     /** Internal (tests): the journal's I/O seams (D-19-35). */
@@ -782,6 +789,7 @@ export function assemble(
       : { hooks: { journal: () => (journalSlot.draining === undefined ? buffer.verdict() : { rule: SUPERSEDED_RULE, watch: false }) } }),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
+  if (input.upstream?.forwardedEnv !== undefined) FORWARDED_ENVS.set(gate, input.upstream.forwardedEnv);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
   SHUTDOWNS.set(gate, shutdown);
   // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision, and
@@ -1208,6 +1216,40 @@ type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: L
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
+
+/**
+ * The environment a proxy upstream was started with (21A-03; draft §1.7), kept from assembly only until the
+ * fingerprint is made (the route holds it keyed, never as a value), then dropped.
+ */
+const FORWARDED_ENVS = new WeakMap<Gate, Readonly<Record<string, string>>>();
+
+/**
+ * The evidence member of the fingerprint (draft §1.7, A-27, A-32): the sink's name and `destination` (and, for
+ * MCPack's own file sink, its directory), the checkpoint store's `destination`, whether `config.evidence.sink` was
+ * given and the store's `location`, the effective D9 limits and the effective durable wait. Null without a journal.
+ * A default sink is the reference file sink under `<journal.dir>/evidence`, built as {@link openJournal} builds it.
+ *
+ * @internal
+ */
+export function evidenceFingerprint(assembled: Pick<Assembled, 'gate' | 'journal'>): EvidenceFingerprint | null {
+  const journal = assembled.journal;
+  if (journal === undefined) return null;
+  const declared = journal.evidence.config.sink;
+  const sink = declared ?? fileEvidenceSink({ dir: join(journal.config.dir, 'evidence') });
+  return Object.freeze({
+    sink: Object.freeze({ name: sink.name, destination: sink.destination, directory: fileSinkDirectory(sink) ?? null }),
+    checkpoints: Object.freeze({
+      destination: sink.checkpoints?.destination ?? null,
+      declared: declared !== undefined,
+      location: sink.checkpoints?.location ?? null,
+    }),
+    d9: Object.freeze({
+      bufferLimitBytes: journal.evidence.buffer.limitBytes,
+      reserveFreeBytes: EVIDENCE_IO.get(assembled.gate)?.reserveFreeBytes ?? RESERVE_FREE_BYTES,
+    }),
+    durableWaitTimeoutMs: journal.config.durableWaitTimeoutMs,
+  });
+}
 
 /** The hold-event duty of one assembly: the gate's store, the duty once started, and whether the handle was destroyed. */
 interface HoldEventSlot {
@@ -2211,7 +2253,10 @@ export async function startAssembled(
     console.warn(NO_JOURNAL_NOTICE);
   }
   // A journal needs keys (assemble refuses one without), so a keyless deployment has nothing more to start.
-  if (assembled.keyProvider === undefined) return assembled;
+  if (assembled.keyProvider === undefined) {
+    FORWARDED_ENVS.delete(assembled.gate);
+    return assembled;
+  }
   let keys: DeploymentKeys;
   try {
     keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
@@ -2222,7 +2267,13 @@ export async function startAssembled(
     throw error;
   }
   // The fingerprint with the key IDs and check values (19-06), before any duty starts.
-  const fingerprint = configFingerprint(assembled, keys);
+  const forwardedEnv = FORWARDED_ENVS.get(assembled.gate);
+  const fingerprintOptions: FingerprintOptions = {
+    evidence: evidenceFingerprint(assembled),
+    ...(forwardedEnv === undefined ? {} : { forwardedEnv }),
+  };
+  const fingerprint = configFingerprint(assembled, keys, fingerprintOptions);
+  FORWARDED_ENVS.delete(assembled.gate);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
     slot.ring = keys.content;

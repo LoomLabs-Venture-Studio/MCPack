@@ -1298,7 +1298,7 @@ describe('a clock record the gate logged is in the journal after a clean shutdow
 describe("CL-4 follow-up (CTO hypothesis): a copy can't pay with a plan that had expired at the old mark while another copy's expiry moves aren't in the journal", () => {
   /** A plan of 6 h declared at T0, then records a day ahead, then the reset request (system clock T0 + 1 h). */
   async function aheadWithPlanAndRequest(d: Deployment): Promise<string> {
-    const z = await d.start(T0);
+    const z = await d.start(T0, { durableWaitTimeoutMs: 60_000 });
     const declared = await z.declare(2, 6 * 3_600);
     expect(declared.status).toBe('approved');
     z.wall = T0 + DAY;
@@ -1318,7 +1318,7 @@ describe("CL-4 follow-up (CTO hypothesis): a copy can't pay with a plan that had
     await held.blocked;
     // A has taken the reset: its own view shows the plan moved, from its queued (not yet written) batch.
     // B starts in the window and serves.
-    const b = await d.start(T0 + HOUR + SECOND);
+    const b = await d.start(T0 + HOUR + SECOND, { durableWaitTimeoutMs: 60_000 });
     expect(b.log).toHaveLength(1);
     expect(b.log[0]).toMatch(/^MCPack: clock reset: /);
     expect(b.assembled.gate.clockMetrics().active).toBe(false);
@@ -1340,13 +1340,13 @@ describe("CL-4 follow-up (CTO hypothesis): a copy can't pay with a plan that had
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const d = deployment();
     // The plan and the day-ahead records, without a request yet.
-    const z = await d.start(T0);
+    const z = await d.start(T0, { durableWaitTimeoutMs: 60_000 });
     const declared = await z.declare(2, 6 * 3_600);
     z.wall = T0 + DAY;
     expect(await z.call('ping')).toBe('pong');
     await z.stop();
     // B serves on the true clock: the journal is a day ahead, so B is in the clock alarm.
-    const b = await d.start(T0 + HOUR);
+    const b = await d.start(T0 + HOUR, { durableWaitTimeoutMs: 60_000 });
     expect(b.assembled.gate.clockMetrics().active).toBe(true);
     // A starts and serves; the request appears (written in process: offline tools need every copy stopped), and A
     // processes it with every write held from then on: its moves and its reset wait at the lock.
@@ -1386,7 +1386,7 @@ describe('CL-4 follow-up 2: two copies process one reset while the system clock 
    */
   async function twoCopies(step: StepAt) {
     const d = deployment();
-    const z = await d.start(T0);
+    const z = await d.start(T0, { durableWaitTimeoutMs: 60_000 });
     const declared = await z.declare(2, 6 * 3_600);
     expect(declared.status).toBe('approved');
     z.wall = T0 + DAY;

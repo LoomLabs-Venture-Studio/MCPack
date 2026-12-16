@@ -212,6 +212,11 @@ function connectFailure(id: string, error: unknown): Error {
  */
 export interface ProxyBackend extends ClientBackend {
   readonly upstream: { readonly id: string };
+  /**
+   * @internal The environment the child was started with, as {@link upstreamEnv} built it (`PATH` first, name to
+   * value). It reaches only the fingerprint's route, which is hashed keyed (draft §1.7), and is dropped after.
+   */
+  readonly forwardedEnv: Readonly<Record<string, string>>;
   /** @internal The child's transport, for tests (its `pid`). */
   readonly transport: UpstreamStdioTransport;
 }
@@ -247,10 +252,11 @@ export async function createProxyBackend(
   } = {},
 ): Promise<ProxyBackend> {
   const ClientClass = await loadClientClass(opts.importClient, PROXY_PEER_MISSING);
+  const forwardedEnv = upstreamEnv(upstream.env);
   const transport = new UpstreamStdioTransport({
     command: upstream.command,
     args: upstream.args,
-    env: upstreamEnv(upstream.env),
+    env: forwardedEnv,
     ...(upstream.cwd === undefined ? {} : { cwd: upstream.cwd }),
     ...opts.transport,
   });
@@ -280,6 +286,7 @@ export async function createProxyBackend(
     toolDefinitions: built.toolDefinitions,
     serverInfo: built.serverInfo,
     upstream: Object.freeze({ id: upstream.id }),
+    forwardedEnv: Object.freeze({ ...forwardedEnv }),
     transport,
   });
 }
@@ -343,7 +350,7 @@ export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPa
       serverInfo: proxied.serverInfo,
       configKeys: PROXY_CONFIG_KEYS,
       // The validated entry: its ID names evidence and the manifest's pins; its route is in the fingerprint (19-06).
-      upstream,
+      upstream: { ...upstream, forwardedEnv: proxied.forwardedEnv },
     });
     return servingSurface(await startAssembled(assembled));
   } catch (error: unknown) {

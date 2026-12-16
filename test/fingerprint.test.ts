@@ -16,8 +16,8 @@ import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { configKeyProvider } from '../src/keys/config-provider.js';
 import { keyCheckValue, loadDeploymentKeys } from '../src/keys/provider.js';
 import type { DeploymentKeys, DeploymentKeysConfig, KeyPurpose, LoadedKeyRing } from '../src/keys/provider.js';
-import { FINGERPRINT_KEY_PURPOSES, configFingerprint, fingerprintInput } from '../src/manifest/fingerprint.js';
-import type { FingerprintSource } from '../src/manifest/fingerprint.js';
+import { FINGERPRINT_KEY_PURPOSES, SECRET_FILE_LABEL, configFingerprint, fingerprintInput } from '../src/manifest/fingerprint.js';
+import type { EvidenceFingerprint, FingerprintSource, SecretFileInput } from '../src/manifest/fingerprint.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
@@ -140,12 +140,14 @@ describe('configuration fingerprint (FP-1)', () => {
     expect(a.fingerprint).toBe(`sha384:${createHash('sha384').update(canonicalise(input)).digest('hex')}`);
     expect(configFingerprint(a, a.keys)).toBe(a.fingerprint);
     expect(input).toMatchObject({
-      fingerprint: 1,
+      fingerprint: 2,
+      mode: 'enforce',
+      enforce: null,
       generation: 7,
       policyHash: a.policyHash,
       hashAlg: 'sha384',
       deployment: 'payments-prod',
-      checkpointStore: null,
+      evidence: null,
       evidenceProfile: 'facts',
       hooks: { identityResolver: '2026-11-30', personResolver: '3' },
       engine: null,
@@ -278,12 +280,11 @@ describe('configuration fingerprint (FP-1)', () => {
     expect(moved.fingerprint).not.toBe(dev.fingerprint);
   });
 
-  it('options: the active hash method and the checkpoint store\'s location count', async () => {
+  it('options: the active hash method counts; the defaults change nothing', async () => {
     const base = await started(BASE);
     const plain = configFingerprint(base, base.keys);
     expect(configFingerprint(base, base.keys, { hashAlg: 'sha512' })).not.toBe(plain);
-    expect(configFingerprint(base, base.keys, { checkpointLocation: 'local' })).not.toBe(plain);
-    expect(configFingerprint(base, base.keys, { checkpointLocation: null, hashAlg: 'sha384' })).toBe(plain);
+    expect(configFingerprint(base, base.keys, { evidence: null, hashAlg: 'sha384', secretFiles: [] })).toBe(plain);
   });
 
   it('order that decides nothing changes nothing: issuers, claims and retired keys', async () => {
@@ -347,7 +348,7 @@ describe('configuration fingerprint (FP-1)', () => {
 describe('configuration fingerprint: the upstream route (FP-3)', () => {
   const route = { id: 'payments', command: '/usr/bin/node', args: ['server.js', '--api-key=sk_test_1234'], env: ['PAYMENTS_TOKEN'] };
   const routeObject = (args: readonly string[]) => ({
-    upstream: 'payments', transport: 'stdio', command: route.command, args, env: route.env, cwd: null,
+    upstream: 'payments', transport: 'stdio', command: route.command, args, env: route.env, cwd: null, environment: {}, secretFiles: [],
   });
   const sha384Hex = (text: string): string => createHash('sha384').update(text, 'utf8').digest('hex');
 
@@ -373,6 +374,7 @@ describe('configuration fingerprint: the upstream route (FP-3)', () => {
       canonicalise(route.args),
       canonicalise(routeObject(route.args)),
       canonicalise({ upstream: 'payments', transport: 'stdio', command: route.command, args: route.args, env: route.env }),
+      canonicalise({ upstream: 'payments', transport: 'stdio', command: route.command, args: route.args, env: route.env, cwd: null }),
       canonicalise({ command: route.command, args: route.args, env: route.env }),
     ];
     for (const value of plain) {
@@ -475,5 +477,126 @@ describe('configuration fingerprint: keys (FP-2)', () => {
     // What it holds instead: the IDs and check values.
     expect(text).toContain(keyCheckValue(loaded.request.retired[0]!.key));
     expect(text).toContain('"request-1"');
+  });
+});
+
+// ─── fingerprint 2 (21A-03; contracts draft §1.7, A-27, A-32) ────────────────────
+
+describe('fingerprint: 2 (21A-03)', () => {
+  const route = { id: 'payments', command: '/usr/bin/node', args: ['server.js'], env: ['PAYMENTS_TOKEN'] };
+  // Built at run time: no secret-shaped literal in the source.
+  const credential = (label: string): string => `cred-${createHash('sha256').update(label).digest('hex').slice(0, 24)}`;
+  const pinned = () => manifest({ tools: TOOLS.map((tool) => manifestToolEntry(tool, 'payments')) });
+  const sha384Hex = (text: string): string => createHash('sha384').update(text, 'utf8').digest('hex');
+
+  const evidence = (over: Partial<EvidenceFingerprint> = {}): EvidenceFingerprint => ({
+    sink: { name: 'file', destination: 'file:/var/mcpack/evidence', directory: '/var/mcpack/evidence' },
+    checkpoints: { destination: 'file:/var/mcpack/evidence/checkpoints.jsonl', declared: false, location: 'local' },
+    d9: { bufferLimitBytes: 268_435_456, reserveFreeBytes: 67_108_864 },
+    durableWaitTimeoutMs: 2_000,
+    ...over,
+  });
+
+  it('golden: the input\'s member names, the fixed mode and enforce, and the evidence member\'s canonical form', async () => {
+    const base = await started(BASE);
+    const input = fingerprintInput(base, base.keys, { evidence: evidence() });
+    expect(Object.keys(input).sort()).toEqual([
+      'approvers', 'deployment', 'enforce', 'engine', 'evidence', 'evidenceProfile', 'fingerprint', 'generation', 'hashAlg', 'hooks',
+      'identity', 'keys', 'manifest', 'mode', 'policyHash', 'roleMapping', 'routes',
+    ]);
+    expect(input.fingerprint).toBe(2);
+    expect(canonicalise({ mode: input.mode, enforce: input.enforce, evidence: input.evidence })).toBe(
+      '{"enforce":null,"evidence":{"checkpoints":{"declared":false,"destination":"file:/var/mcpack/evidence/checkpoints.jsonl","location":"local"},' +
+        '"d9":{"bufferLimitBytes":268435456,"reserveFreeBytes":67108864},"durableWaitTimeoutMs":2000,' +
+        '"sink":{"destination":"file:/var/mcpack/evidence","directory":"/var/mcpack/evidence","name":"file"}},"mode":"enforce"}',
+    );
+    // No checkpointStore member any more: the evidence member replaces it.
+    expect(input).not.toHaveProperty('checkpointStore');
+  });
+
+  it('every part of the evidence member changes the fingerprint, and equal ones do not', async () => {
+    const base = await started(BASE);
+    const of = (e: EvidenceFingerprint | null) => configFingerprint(base, base.keys, { evidence: e });
+    const plain = of(evidence());
+    expect(of(evidence())).toBe(plain);
+    expect(of(null)).not.toBe(plain);
+    const e = evidence();
+    const variants: Record<string, EvidenceFingerprint> = {
+      'sink name': evidence({ sink: { ...e.sink, name: 'other' } }),
+      'sink destination': evidence({ sink: { ...e.sink, destination: 'file:/elsewhere' } }),
+      'sink directory': evidence({ sink: { ...e.sink, directory: '/elsewhere' } },),
+      'no directory': evidence({ sink: { ...e.sink, directory: null } }),
+      'store destination': evidence({ checkpoints: { ...e.checkpoints, destination: 'remote:chain-2' } }),
+      'no store': evidence({ checkpoints: { destination: null, declared: false, location: null } }),
+      'store declared': evidence({ checkpoints: { ...e.checkpoints, declared: true } }),
+      'store location': evidence({ checkpoints: { ...e.checkpoints, location: 'remote' } }),
+      'buffer limit': evidence({ d9: { ...e.d9, bufferLimitBytes: 536_870_912 } }),
+      'free-space reserve': evidence({ d9: { ...e.d9, reserveFreeBytes: 134_217_728 } }),
+      'durable wait': evidence({ durableWaitTimeoutMs: 100 }),
+    };
+    const seen = new Set<string>([plain]);
+    for (const [name, variant] of Object.entries(variants)) {
+      const fingerprint = of(variant);
+      expect(seen.has(fingerprint), name).toBe(false);
+      seen.add(fingerprint);
+    }
+  });
+
+  it('the forwarded environment\'s values are in the route, keyed: another value, another fingerprint; no value in the input', async () => {
+    const env = (value: string) => ({ PATH: '/usr/bin', PAYMENTS_TOKEN: value });
+    const a = await started({ ...BASE, manifest: pinned() }, { upstream: route });
+    const first = credential('first');
+    const second = credential('second');
+    const withFirst = configFingerprint(a, a.keys, { forwardedEnv: env(first) });
+    expect(configFingerprint(a, a.keys, { forwardedEnv: env(first) })).toBe(withFirst);
+    expect(configFingerprint(a, a.keys, { forwardedEnv: env(second) })).not.toBe(withFirst);
+    // The same name with no value forwarded (the variable unset) is another environment too.
+    expect(configFingerprint(a, a.keys, { forwardedEnv: { PATH: '/usr/bin' } })).not.toBe(withFirst);
+    expect(configFingerprint(a, a.keys, { forwardedEnv: { PATH: '/usr/local/bin', PAYMENTS_TOKEN: first } })).not.toBe(withFirst);
+
+    const input = fingerprintInput(a, a.keys, { forwardedEnv: env(first) });
+    const text = canonicalise(input);
+    expect(input.routes).toBe(
+      keyedDigest(
+        a.keys!.content,
+        'mcpack-fingerprint-route-v1',
+        Buffer.from(
+          canonicalise({
+            upstream: 'payments', transport: 'stdio', command: route.command, args: route.args, env: route.env, cwd: null,
+            environment: env(first), secretFiles: [],
+          }),
+          'utf8',
+        ),
+      ),
+    );
+    for (const value of [first, canonicalise(env(first)), sha384Hex(first), sha384Hex(canonicalise(env(first)))]) expect(text).not.toContain(value);
+  });
+
+  it('secret files: name, path and the bytes\' keyed digest are in the route; neither the bytes nor a plain hash of them', async () => {
+    const a = await started({ ...BASE, manifest: pinned() }, { upstream: route });
+    const bytesOf = (label: string) => Buffer.from(credential(label), 'utf8');
+    const files = (over: Partial<SecretFileInput> = {}): readonly SecretFileInput[] => [
+      { name: 'token', path: '/run/secrets/token', bytes: bytesOf('one'), ...over },
+      { name: 'cert', path: '/run/secrets/cert', bytes: bytesOf('two') },
+    ];
+    const plain = configFingerprint(a, a.keys, { secretFiles: files() });
+    expect(configFingerprint(a, a.keys, { secretFiles: [...files()].reverse() })).toBe(plain);
+    expect(configFingerprint(a, a.keys, { secretFiles: files({ name: 'token2' }) })).not.toBe(plain);
+    expect(configFingerprint(a, a.keys, { secretFiles: files({ path: '/run/secrets/other' }) })).not.toBe(plain);
+    expect(configFingerprint(a, a.keys, { secretFiles: files({ bytes: bytesOf('rotated') }) })).not.toBe(plain);
+    expect(configFingerprint(a, a.keys, { secretFiles: [] })).not.toBe(plain);
+
+    const digest = keyedDigest(a.keys!.content, SECRET_FILE_LABEL, bytesOf('one'));
+    expect(digest).toMatch(/^hmac-sha384:content-1:[0-9a-f]{96}$/);
+    expect(SECRET_FILE_LABEL).toBe('mcpack-secret-file-v1');
+    const text = canonicalise(fingerprintInput(a, a.keys, { secretFiles: files() }));
+    for (const label of ['one', 'two']) {
+      expect(text).not.toContain(credential(label));
+      expect(text).not.toContain(sha384Hex(credential(label)));
+      expect(text).not.toContain(createHash('sha384').update(credential(label)).digest('base64url'));
+    }
+    // Without a route (build or wrap mode) there is nothing to give files to: the options change nothing.
+    const built = await started(BASE);
+    expect(configFingerprint(built, built.keys, { secretFiles: files(), forwardedEnv: { PATH: '/bin' } })).toBe(configFingerprint(built, built.keys));
   });
 });
