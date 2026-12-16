@@ -292,7 +292,7 @@ writeFileSync(temp, JSON.stringify({
   mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: 'facts' },
   hooks: { roleMapping: variant === 'a' ? '1' : '2' }, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, upstreamId)),
-}));
+}), { mode: 0o600 });
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 // 21A-fix1: c2 with c1 retired, for a content-key switch.

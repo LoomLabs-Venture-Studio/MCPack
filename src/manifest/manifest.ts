@@ -23,6 +23,9 @@ import { isAbsolute } from 'node:path';
 import { canonicalise, fieldPath, findLoneSurrogate, hasLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS, RESERVED_TOOLS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
+import { octal, showPath } from '../enforce/walk.js';
+import { readCheckedFile } from '../keys/file-provider.js';
+import type { FileFinding } from '../keys/file-provider.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import { DEFAULT_MAX_DEPTH, scanRawJson } from '../transport/raw-scan.js';
 import type { ManifestConfig, ToolDefinition } from '../types.js';
@@ -439,9 +442,39 @@ export function parseManifest(bytes: Uint8Array, where: string): { readonly mani
   return Object.freeze({ manifest, hash: sha384Hex(canonicalise(parsed)) });
 }
 
-/** At most `MANIFEST_MAX_BYTES + 1` bytes of `file`: one more than allowed is enough to refuse. */
-function readBounded(file: string): Uint8Array {
+/**
+ * The refusal for a manifest the gate can't trust in enforce mode (21A-12b; draft §1.4 "Each path"): it names the
+ * check that judges the same thing, `owner` or `mode`, with that check's own detail (§1.6).
+ */
+function untrustedManifest(file: string, finding: FileFinding): string {
+  const shown = showPath(file);
+  const [id, detail] =
+    finding.kind === 'mode'
+      ? (['mode', `${shown} has mode ${octal(finding.mode)}; it must have no group or other access`] as const)
+      : finding.kind === 'owner'
+        ? (['owner', `${shown} belongs to user ${finding.uid}, not user ${process.getuid?.() ?? 'unknown'}`] as const)
+        : (['owner', `${shown} is a symbolic link`] as const);
+  return `MCPack: the manifest file fails the enforce check ${id}: ${detail}.`;
+}
+
+/**
+ * At most `MANIFEST_MAX_BYTES + 1` bytes of `file`: one more than allowed is enough to refuse. In enforce mode
+ * (`strict`) the file is opened `O_NOFOLLOW` and its descriptor checked by `fstat` before it is read, as the key
+ * file is: a regular file, this user's, with no group or other access.
+ */
+function readBounded(file: string, strict: boolean): Uint8Array {
   const where = q(file);
+  if (strict) {
+    let read: ReturnType<typeof readCheckedFile>;
+    try {
+      read = readCheckedFile(file, { maxBytes: MANIFEST_MAX_BYTES });
+    } catch (error: unknown) {
+      throw new Error(`MCPack: the manifest file ${where} can't be read (${(error as NodeJS.ErrnoException).code ?? 'error'}).`);
+    }
+    if ('bytes' in read) return read.bytes;
+    if (read.kind === 'type') throw new Error(`MCPack: the manifest file ${where} isn't a regular file.`);
+    throw new Error(untrustedManifest(file, read));
+  }
   let fd: number;
   try {
     fd = openSync(file, 'r');
@@ -465,12 +498,13 @@ function readBounded(file: string): Uint8Array {
 
 /**
  * Read and validate a manifest file ({@link parseManifest}). Reads at most
- * 4 MiB and one byte.
+ * 4 MiB and one byte. With `enforce` (21A-12b) the file is also held to the key file's checks: opened without
+ * following a link, and its descriptor a regular file of this user's with no group or other access.
  *
  * @since v2.0 (Phase 19)
  */
-export function loadManifest(file: string): LoadedManifest {
-  const { manifest, hash } = parseManifest(readBounded(file), q(file));
+export function loadManifest(file: string, options: { readonly enforce?: boolean } = {}): LoadedManifest {
+  const { manifest, hash } = parseManifest(readBounded(file, options.enforce === true), q(file));
   return Object.freeze({ file, hash, manifest });
 }
 
@@ -514,8 +548,8 @@ export function readManifestConfig(value: unknown): ManifestConfig | undefined {
  *
  * @since v2.0 (Phase 19)
  */
-export function sealManifest(config: ManifestConfig): LoadedManifest {
-  const loaded = loadManifest(config.file);
+export function sealManifest(config: ManifestConfig, options: { readonly enforce?: boolean } = {}): LoadedManifest {
+  const loaded = loadManifest(config.file, options);
   if (loaded.hash !== config.hash) {
     throw new Error(
       `MCPack: the manifest's hash is ${loaded.hash} but config.manifest.hash is ${config.hash}. ` +

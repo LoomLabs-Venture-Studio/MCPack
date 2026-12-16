@@ -5,7 +5,7 @@
  * covered at the end on a temporary directory, without judging who owns it.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -38,7 +38,7 @@ import {
 import type { AclAnswer, AclQuery, PathError, PathIo, PathSets, PathStat, PathType } from '../src/enforce/walk.js';
 import { fileEvidenceSink } from '../src/evidence/file-sink.js';
 import { JOURNAL_SUBDIRS } from '../src/journal/dir.js';
-import { fileKeyProvider } from '../src/keys/file-provider.js';
+import { fileKeyProvider, isLinkRefusal, ownFinding, readCheckedFile } from '../src/keys/file-provider.js';
 import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
@@ -999,5 +999,72 @@ describe('EN-12a-8: the real readers (a temporary tree; ownership not judged)', 
     // Whatever the components above it are, the tree itself was read: its file is never the finding.
     expect(JSON.stringify(verdicts)).not.toContain(`${tree}/a`);
     expect(verdicts.paths).toBe(1);
+  });
+});
+
+const statOf = (path: string) => lstatSync(path);
+
+describe('EN-12b-1: readCheckedFile, the one way a file MCPack trusts is read (draft §1.4, "Each path", last sentence)', () => {
+  const base = mkdtempSync(join(tmpdir(), 'mcpack-rcf-'));
+  afterAll(() => rmSync(base, { recursive: true, force: true }));
+  const file = (name: string, mode: number, text = 'x'): string => {
+    const path = join(base, `rcf-${name}`);
+    writeFileSync(path, text, { mode });
+    chmodSync(path, mode);
+    return path;
+  };
+
+  it('returns the bytes of a regular file this user owns with no group or other access', () => {
+    const read = readCheckedFile(file('good', 0o600, 'hello'));
+    expect('bytes' in read && read.bytes.toString('utf8')).toBe('hello');
+    expect(ownFinding(statOf(file('also', 0o400)))).toBeUndefined();
+  });
+
+  it('names why not: a link, a directory, any group or other bit, another user', () => {
+    const target = file('target', 0o600);
+    const link = join(base, 'rcf-link');
+    symlinkSync(target, link);
+    expect(readCheckedFile(link)).toEqual({ kind: 'symlink' });
+    const dangling = join(base, 'rcf-dangling');
+    symlinkSync(join(base, 'rcf-nowhere'), dangling);
+    expect(readCheckedFile(dangling)).toEqual({ kind: 'symlink' });
+    const folder = join(base, 'rcf-folder');
+    mkdirSync(folder, { mode: 0o700 });
+    expect(readCheckedFile(folder)).toEqual({ kind: 'type' });
+    for (const mode of [0o640, 0o604, 0o620, 0o602, 0o660, 0o666, 0o644]) {
+      expect(readCheckedFile(file(`m${mode.toString(8)}`, mode))).toEqual({ kind: 'mode', mode });
+    }
+    const stats = statOf(target);
+    expect(ownFinding({ ...stats, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false, mode: 0o100600, uid: process.getuid!() + 1 })).toEqual({
+      kind: 'owner',
+      uid: process.getuid!() + 1,
+    });
+  });
+
+  it('judges a directory as a directory, and does not judge the owner where the platform has no user ID', () => {
+    const folder = join(base, 'rcf-dir');
+    mkdirSync(folder, { mode: 0o700 });
+    expect(ownFinding(statOf(folder), true)).toBeUndefined();
+    expect(ownFinding(statOf(folder))).toEqual({ kind: 'type' });
+    chmodSync(folder, 0o750);
+    expect(ownFinding(statOf(folder), true)).toEqual({ kind: 'mode', mode: 0o750 });
+    const original = process.getuid;
+    (process as { getuid?: unknown }).getuid = undefined;
+    try {
+      expect(ownFinding({ ...statOf(folder), isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false, mode: 0o100600, uid: 123456 })).toBeUndefined();
+    } finally {
+      (process as { getuid?: unknown }).getuid = original;
+    }
+  });
+
+  it('reads at most maxBytes + 1, and lets a missing file throw its own error', () => {
+    const big = file('big', 0o600, 'abcdefghij');
+    const read = readCheckedFile(big, { maxBytes: 4 });
+    expect('bytes' in read && read.bytes.toString('utf8')).toBe('abcde');
+    expect(() => readCheckedFile(join(base, 'rcf-absent'))).toThrow(/ENOENT/);
+    expect(isLinkRefusal({ code: 'ELOOP' })).toBe(true);
+    expect(isLinkRefusal({ code: 'EMLINK' })).toBe(true);
+    expect(isLinkRefusal({ code: 'ENOENT' })).toBe(false);
+    expect(isLinkRefusal(null)).toBe(false);
   });
 });

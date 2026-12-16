@@ -115,7 +115,7 @@ const rulebook = {
 writeFileSync(cfg.manifestFile, JSON.stringify({
   mcpackManifest: 1, deployment: { id: 'restart', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
-}));
+}), { mode: 0o600 });
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 // B-21A-4 (21A-11): enforce mode has no developer approver; a separate, verified approver decides, placed by the
 // role mapping's rules.

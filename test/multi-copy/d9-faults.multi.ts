@@ -75,7 +75,7 @@ const rulebook = {
 writeFileSync(cfg.manifestFile, JSON.stringify({
   mcpackManifest: 1, deployment: { id: 'd9-faults', generation: cfg.generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
-}));
+}), { mode: 0o600 });
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 const assembled = assemble(
   {

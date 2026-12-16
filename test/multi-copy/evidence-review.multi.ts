@@ -81,7 +81,7 @@ const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
   mcpackManifest: 1, deployment: { id: 'review', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
-}));
+}), { mode: 0o600 });
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 // The sinks: 'file' is the reference file sink, configured; 'slow' keeps checkpoints whose first append (startup's

@@ -191,7 +191,13 @@ export interface ApproverListenerInput {
   readonly options?: ApproverListenerOptions | undefined;
   /** The socket path without `socketPath` (plan 19-12: the per-deployment path, §6.4); default {@link defaultApproverSocketPath}. */
   readonly defaultSocketPath?: string | undefined;
+  /** An enforce copy (21A-12b; CTO 2026-12-16): the refusal for a socket the listener would put under the temporary directory. */
+  readonly refuseDefaultSocket?: string | undefined;
 }
+
+/** The refusal for an approver socket under the temporary directory, in an enforce copy (draft §1.9, A-14, B-21A-16). */
+export const APPROVER_SOCKET_UNDER_TMPDIR =
+  'MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.';
 
 /** Where a listener listens, as validated. */
 type Place =
@@ -240,7 +246,7 @@ function isLoopback(host: string): boolean {
 }
 
 /** Validate the options: where to listen, the allowlists and the limits. */
-function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSocketPath?: string) {
+function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSocketPath?: string, refuseDefault?: string) {
   const options = readObject(raw, OPTION_KEYS, 'createApproverListener options');
   if (options.socketPath !== undefined && options.tcp !== undefined) {
     throw new Error('MCPack: createApproverListener takes socketPath or tcp, not both.');
@@ -261,6 +267,7 @@ function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSock
     }
     place = { kind: 'tcp', host, port };
   } else {
+    if (options.socketPath === undefined && refuseDefault !== undefined) throw new Error(refuseDefault);
     const path = options.socketPath ?? defaultSocketPath ?? defaultApproverSocketPath(env);
     if (typeof path !== 'string' || !isAbsolute(path)) {
       throw new Error(`MCPack: createApproverListener options.socketPath must be an absolute path, but it is ${describe(path)}.`);
@@ -460,7 +467,7 @@ interface Approver {
 /** Validate the options and read the developer token once; refusals as {@link startApproverListener}'s. */
 async function prepareApprover(input: ApproverListenerInput, env: ListenerEnvironment): Promise<Approver> {
   if (env.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
-  const options = readListenerOptions(input.options, env, input.defaultSocketPath);
+  const options = readListenerOptions(input.options, env, input.defaultSocketPath, input.refuseDefaultSocket);
   const { place } = options;
   const developer = input.developer;
   const developerToken = developer === undefined ? undefined : sha256(await readDeveloperToken(developer.tokenFile, env.uid));

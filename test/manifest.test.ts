@@ -8,7 +8,7 @@
  * mode's tools, and its refusals by index.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,11 +35,12 @@ import {
   manifestToolPins,
   parseManifest,
   readManifestConfig,
+  sealManifest,
 } from '../src/manifest/manifest.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, startAssembled } from '../src/serve.js';
-import { assembleEnforcing } from './support/enforce.js';
+import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, startAssembled } from '../src/serve.js';
+import { ENFORCE_IO, assembleEnforcing, enforceFixture } from './support/enforce.js';
 import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -67,7 +68,7 @@ let files = 0;
 function write(content: unknown): string {
   files += 1;
   const file = join(dir, `manifest-${files}.json`);
-  writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+  writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2), { mode: 0o600 });
   return file;
 }
 
@@ -551,6 +552,77 @@ function drifts(entries: ReturnType<typeof pins>, upstream: string) {
     },
   ];
 }
+
+describe('manifest: the file is read as the key file is, in enforce mode (21A-12b; draft §1.4 "Each path")', () => {
+  const configFor = (file: string, hash: string): ManifestConfig => ({ file, hash: hash as ManifestConfig['hash'] });
+
+  it('T-J5: a manifest that is a link, has group or other access, or is another user\'s refuses enforce startup, naming owner or mode', () => {
+    const good = write(doc({ rulebook: RULEBOOK }));
+    const hash = loadManifest(good).hash;
+    // A link to a good file.
+    const link = join(dir, `link-${files}.json`);
+    symlinkSync(good, link);
+    expect(() => loadManifest(link, { enforce: true })).toThrow(`MCPack: the manifest file fails the enforce check owner: ${link} is a symbolic link.`);
+    // A dangling link is the same refusal, not a read error.
+    const dangling = join(dir, `dangling-${files}.json`);
+    symlinkSync(join(dir, 'nowhere.json'), dangling);
+    expect(() => loadManifest(dangling, { enforce: true })).toThrow('fails the enforce check owner');
+    // Group or other access, each bit.
+    for (const mode of [0o640, 0o604, 0o644, 0o660, 0o666]) {
+      chmodSync(good, mode);
+      expect(() => loadManifest(good, { enforce: true })).toThrow(
+        `MCPack: the manifest file fails the enforce check mode: ${good} has mode 0${mode.toString(8)}; it must have no group or other access.`,
+      );
+    }
+    chmodSync(good, 0o600);
+    expect(loadManifest(good, { enforce: true }).hash).toBe(hash);
+    // Another user's.
+    const uid = process.getuid!();
+    vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+    expect(() => loadManifest(good, { enforce: true })).toThrow(
+      `MCPack: the manifest file fails the enforce check owner: ${good} belongs to user ${uid}, not user ${uid + 1}.`,
+    );
+    vi.restoreAllMocks();
+    // The refusal reaches startup through the seal.
+    chmodSync(good, 0o644);
+    expect(() => sealManifestFor(good, hash, true)).toThrow('fails the enforce check mode');
+  });
+
+  const sealManifestFor = (file: string, hash: string, enforce: boolean) => sealManifest(configFor(file, hash), { enforce });
+
+  it('in watch (and by default) the manifest is read as before: a link, mode 0644 or any owner is accepted', () => {
+    const good = write(doc({ rulebook: RULEBOOK }));
+    const link = join(dir, `watch-link-${files}.json`);
+    symlinkSync(good, link);
+    chmodSync(good, 0o644);
+    const hash = loadManifest(good).hash;
+    expect(loadManifest(link).hash).toBe(hash);
+    expect(loadManifest(link, { enforce: false }).hash).toBe(hash);
+    expect(sealManifestFor(good, hash, false).hash).toBe(hash);
+  });
+
+  it('in enforce mode a directory is not a regular file, a missing file can\'t be read, and the size bound holds', () => {
+    const folder = join(dir, 'enforce-directory');
+    mkdirSync(folder, { mode: 0o700 });
+    expect(() => loadManifest(folder, { enforce: true })).toThrow(`MCPack: the manifest file ${JSON.stringify(folder)} isn't a regular file.`);
+    const missing = join(dir, 'enforce-missing.json');
+    expect(() => loadManifest(missing, { enforce: true })).toThrow(`MCPack: the manifest file ${JSON.stringify(missing)} can't be read (ENOENT).`);
+    const big = write(' '.repeat(MANIFEST_MAX_BYTES + 1));
+    expect(() => loadManifest(big, { enforce: true })).toThrow('is larger than');
+  });
+
+  it('startup: an enforcing assembly refuses a manifest with group access with the seam healthy; a watch assembly accepts it', () => {
+    const manifest = sealed(doc({ rulebook: RULEBOOK }));
+    chmodSync(manifest.file, 0o644);
+    // Not through assembleEnforcing: that helper makes the file private first.
+    expect(() => assemble({ roles: ROLES, keys, manifest, enforce: enforceFixture() }, { ...input(productionStore()), enforceIo: ENFORCE_IO })).toThrow(
+      'MCPack: the manifest file fails the enforce check mode:',
+    );
+    const watching = assemble({ roles: ROLES, keys, manifest }, input(productionStore()));
+    cleanups.push(() => watching.handle.destroy());
+    expect(watching.mode).toBe('watch');
+  });
+});
 
 describe('manifest: the tool surface (SL-3)', () => {
   it.each(drifts(pins('local'), 'local').map((d) => [d.label, d] as const))(

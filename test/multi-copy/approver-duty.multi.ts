@@ -141,7 +141,8 @@ describe('the approver listener as a single duty', () => {
       const id = `du7long-${process.pid}`;
       const e = copyDeployment(deep, { approverToken: true, deploymentId: id });
       expect(journalSocketPath(e.journalDir)).toBeUndefined();
-      const b = await start(e);
+      // 21A-12b: an enforce copy refuses the temporary-directory fallback, so a copy with a long journal path is a watch copy.
+      const b = await start(e, { tweak: { mode: 'watch' } });
       const longState = await b.request<ListenerState>('listen');
       const expected = join(tmpdir(), `mcpack-${process.getuid!()}`, `${id}.sock`);
       expect(longState?.address.socketPath).toBe(expected);
@@ -172,11 +173,12 @@ describe('the approver listener as a single duty', () => {
         message: 'MCPack: no approver listener is listening at this socket yet; no token was sent.',
       });
 
-      const a = await start(d);
+      // 21A-12b: as above, watch copies.
+      const a = await start(d, { tweak: { mode: 'watch' } });
       await a.request('listen');
       // The first copy takes the duty: its whenActive() resolves once it listens.
       expect(await a.request<ListenerState>('whenActive')).toMatchObject({ active: true });
-      const b = await start(d);
+      const b = await start(d, { tweak: { mode: 'watch' } });
       await b.request('listen');
       expect(await active(b)).toBe(false);
       let standbyListening = false;

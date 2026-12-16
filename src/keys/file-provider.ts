@@ -13,7 +13,7 @@
  *
  * @since v2.0 (Phase 18)
  */
-import { constants, promises as fs } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { KEY_PURPOSES, ringFromConfig, type KeyProvider, type KeyPurpose, type KeyRing } from './provider.js';
 
 /**
@@ -65,30 +65,90 @@ export function fileKeyProviderPath(provider: unknown): string | undefined {
   return typeof provider === 'object' && provider !== null ? FILE_KEY_PATHS.get(provider) : undefined;
 }
 
-/** Refuse anything but a private regular file owned by this user. */
-function checkStats(stats: { isFile(): boolean; isSymbolicLink(): boolean; mode: number; uid: number }): void {
-  if (stats.isSymbolicLink()) throw new Error('MCPack: the key file is a symlink; name the file itself.');
-  if (!stats.isFile()) throw new Error('MCPack: the key file is not a regular file.');
-  if ((stats.mode & 0o077) !== 0) {
-    throw new Error(
-      `MCPack: the key file is readable or writable by group or others (mode ${(stats.mode & 0o777).toString(8)}); ` +
-        'run chmod 600 on it.',
-    );
-  }
+/**
+ * Why a file or directory MCPack reads isn't one it trusts (21A-12b; draft §1.4 "Each path"): a link, something of
+ * the wrong type, group or other access, or another user's.
+ *
+ * @internal
+ */
+export type FileFinding =
+  | { readonly kind: 'symlink' }
+  | { readonly kind: 'type' }
+  | { readonly kind: 'mode'; readonly mode: number }
+  | { readonly kind: 'owner'; readonly uid: number };
+
+/** The members of a `Stats` the checks read. */
+export interface OwnStats {
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+  readonly mode: number;
+  readonly uid: number;
+}
+
+/**
+ * The first reason `stats` isn't a private regular file (or, with `directory`, directory) owned by the user running
+ * MCPack, or undefined. Where Node has no `getuid` (Windows) the owner isn't judged.
+ *
+ * @internal
+ */
+export function ownFinding(stats: OwnStats, directory = false): FileFinding | undefined {
+  if (stats.isSymbolicLink()) return { kind: 'symlink' };
+  if (!(directory ? stats.isDirectory() : stats.isFile())) return { kind: 'type' };
+  // Where there are no POSIX modes or owners (native Windows) only the type is judged.
+  if (process.platform === 'win32') return undefined;
+  if ((stats.mode & 0o077) !== 0) return { kind: 'mode', mode: stats.mode & 0o777 };
   const uid = process.getuid?.();
-  if (stats.uid !== uid) throw new Error('MCPack: the key file is not owned by the user running MCPack.');
+  if (uid !== undefined && stats.uid !== uid) return { kind: 'owner', uid: stats.uid };
+  return undefined;
+}
+
+/** `open` refused to follow a link: `ELOOP` on Linux and macOS, `EMLINK` on the BSDs. */
+export function isLinkRefusal(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === 'ELOOP' || code === 'EMLINK';
+}
+
+/**
+ * Read `path` the way the key file always was (21A-12b; draft §1.4 "Each path"): `lstat`, then open with
+ * `O_NOFOLLOW`, then `fstat` on the descriptor before any byte is read, so the file can't be swapped between the
+ * check and the read. Returns the bytes, or why the file isn't trusted. A read or open that fails (a missing file)
+ * throws its own error. With `maxBytes`, at most `maxBytes + 1` bytes are read: one more than allowed is enough to
+ * refuse.
+ *
+ * @internal
+ */
+export function readCheckedFile(path: string, options: { readonly maxBytes?: number } = {}): { readonly bytes: Buffer } | FileFinding {
+  const before = ownFinding(lstatSync(path));
+  if (before !== undefined) return before;
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error: unknown) {
+    if (isLinkRefusal(error)) return { kind: 'symlink' };
+    throw error;
+  }
+  try {
+    const after = ownFinding(fstatSync(fd));
+    if (after !== undefined) return after;
+    if (options.maxBytes === undefined) return { bytes: readFileSync(fd) };
+    const buffer = Buffer.alloc(options.maxBytes + 1);
+    let length = 0;
+    for (;;) {
+      const n = readSync(fd, buffer, length, buffer.length - length, null);
+      length += n;
+      if (n === 0 || length === buffer.length) break;
+    }
+    return { bytes: buffer.subarray(0, length) };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 async function readKeyFile(path: string): Promise<Map<KeyPurpose, KeyRing>> {
-  checkStats(await fs.lstat(path));
-  const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-  let text: string;
-  try {
-    checkStats(await handle.stat());
-    text = await handle.readFile('utf8');
-  } finally {
-    await handle.close();
-  }
+  const read = readCheckedFile(path);
+  if (!('bytes' in read)) throw new Error(keyFileRefusal(read));
+  const text = read.bytes.toString('utf8');
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -104,4 +164,18 @@ async function readKeyFile(path: string): Promise<Map<KeyPurpose, KeyRing>> {
     out.set(purpose, ringFromConfig((parsed as Record<string, unknown>)[purpose], `key file ${purpose}`));
   }
   return out;
+}
+
+/** The refusal for a key file that isn't trusted (unchanged since Phase 18). */
+function keyFileRefusal(finding: FileFinding): string {
+  switch (finding.kind) {
+    case 'symlink':
+      return 'MCPack: the key file is a symlink; name the file itself.';
+    case 'type':
+      return 'MCPack: the key file is not a regular file.';
+    case 'mode':
+      return `MCPack: the key file is readable or writable by group or others (mode ${finding.mode.toString(8)}); run chmod 600 on it.`;
+    case 'owner':
+      return 'MCPack: the key file is not owned by the user running MCPack.';
+  }
 }

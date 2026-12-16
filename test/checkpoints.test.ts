@@ -10,7 +10,7 @@
  * in-memory store gives no rollback protection.
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync as writeFileRaw } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -76,6 +76,9 @@ import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
 import type { EvidenceConfig, MCPackConfig } from '../src/types.js';
 import { callRecord, firstCheckpoint, JournalBuilder, POLICY_HASH, restatement, SETTING, switchCheckpoint, writerRecord } from './support/journal-builder.js';
 import { lockTable } from './support/journal-gate.js';
+
+/** 21A-12b: the sink refuses a file with group or other access, so a test's files are private, as the sink's own are. */
+const writeFileSync = (path: Parameters<typeof writeFileRaw>[0], data: Parameters<typeof writeFileRaw>[1]): void => writeFileRaw(path, data, { mode: 0o600 });
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
