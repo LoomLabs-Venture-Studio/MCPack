@@ -1,6 +1,6 @@
 /**
  * The separate-OS-user check's entry point (21A-09a; contracts draft §1.1, §1.4). One result per check ID, in the
- * order of evaluation. Until each check's own plan lands its entry here is a stub that fails closed.
+ * order of evaluation. Each check's own plan replaced its stub here; since 21A-13b every check is built.
  *
  * @since v2.0 (Phase 21)
  */
@@ -13,10 +13,12 @@ import { ownerCheck } from './checks/owner.js';
 import { privilegesCheck } from './checks/privileges.js';
 import { rootCheck } from './checks/root.js';
 import { checkSudo } from './checks/sudo.js';
+import { upstreamResult } from './checks/upstream.js';
 import { wslCheck } from './checks/wsl.js';
 import type { EnforceSnapshot } from './config.js';
 import { SYSTEM_READS } from './io.js';
 import type { EnforceIo } from './io.js';
+import { upstreamLaunch } from './paths.js';
 import type { PathSubject } from './walk.js';
 
 /** The check IDs, in §1.4's order: the order of evaluation and of `enforcement.failed`. */
@@ -68,8 +70,8 @@ export interface EnforceCheckInput {
 /** One check: its result for the configuration and the seam. It never throws. */
 type Check = (input: EnforceCheckInput, io: EnforceIo) => EnforceCheckResult;
 
-/** The checks built so far, by ID; an ID not here is still a stub. */
-const CHECKS: Partial<Record<EnforceCheckId, Check>> = {
+/** Every check, by ID. */
+const CHECKS: Record<EnforceCheckId, Check> = {
   root: rootCheck,
   privileges: privilegesCheck,
   ancestor_user: ancestorUserCheck,
@@ -79,14 +81,16 @@ const CHECKS: Partial<Record<EnforceCheckId, Check>> = {
   owner: ownerCheck,
   mode: modeCheck,
   launcher: launcherCheck,
+  upstream,
   sudo,
 };
 
-/** The registry's stub: fails closed, unless the seam says unbuilt checks pass (tests only). */
-function stub(id: EnforceCheckId, io: EnforceIo): EnforceCheckResult {
-  return io.unbuiltChecksPass === true
-    ? Object.freeze({ id, status: 'pass', detail: 'not built; passed by the test seam' })
-    : Object.freeze({ id, status: 'fail', detail: 'not built' });
+/**
+ * `upstream` (21A-13b): each proxy upstream's launch, from the judgment the walk of `owner` and `mode` shares
+ * (`src/enforce/paths.ts`).
+ */
+function upstream(input: EnforceCheckInput, io: EnforceIo): EnforceCheckResult {
+  return upstreamResult(upstreamLaunch(input, io));
 }
 
 /** `sudo` (21A-14): the grants in `sudoers`, its includes and `doas.conf`, for the gate's user. */
@@ -113,5 +117,5 @@ function sudo(input: EnforceCheckInput, io: EnforceIo): EnforceCheckResult {
  * @since v2.0 (Phase 21)
  */
 export function runEnforceCheck(input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
-  return Object.freeze(CHECK_IDS.map((id) => CHECKS[id]?.(input, io) ?? stub(id, io)));
+  return Object.freeze(CHECK_IDS.map((id) => CHECKS[id](input, io)));
 }

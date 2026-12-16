@@ -181,13 +181,13 @@ describe('the mode across copies and generations (MODE)', () => {
   const WATCH: CopyTweak = { mode: 'watch' };
 
   /**
-   * What a copy's check reports (21A-10; §1.6). Every child gets the healthy answers for all nine built checks
-   * (test/support/enforce.ts), so the report is the same on any machine. The enforce copy also passes the stubs. The
-   * watch copy fails the two stubs (`launcher`, `upstream`) and `declaration` (no `config.enforce`).
+   * What a copy's check reports (21A-10; §1.6). Every child gets the healthy answers for all eleven checks
+   * (test/support/enforce.ts), so the report is the same on any machine. The watch copy fails `launcher` and
+   * `declaration` (no `config.enforce`); `upstream` passes, as it isn't a proxy deployment (21A-13b).
    */
   const REPORT = {
     enforce: { checked: true, failed: [] },
-    watch: { checked: true, failed: CHECK_IDS.filter((id) => id === 'launcher' || id === 'upstream' || id === 'declaration') },
+    watch: { checked: true, failed: CHECK_IDS.filter((id) => id === 'launcher' || id === 'declaration') },
   } as const;
 
   /** The journal's writer records, in order: `[generation, mode, enforcement]`. */

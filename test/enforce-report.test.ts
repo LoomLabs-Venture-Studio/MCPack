@@ -121,8 +121,10 @@ describe('21A-10 §1.6: the three lines', () => {
   it('the report: checked when results exist, failed holds the failed IDs in order, none otherwise', () => {
     expect(enforcementOf(undefined)).toEqual({ checked: false, failed: [] });
     expect(enforcementOf(PASSING)).toEqual({ checked: true, failed: [] });
-    // Every check fails: the account reads, the stubs, `owner` and `mode` on a platform the walk doesn't judge (21A-12a), and `sudo` on a policy file that can't be read (21A-14).
-    const failing = runEnforceCheck({ enforce: undefined, developerApprover: {} }, { ...BLIND, pathFacts: { platform: 'aix' }, readTextFile: () => 'failed' });
+    // Every check fails: the account reads, `owner` and `mode` on a platform the walk doesn't judge (21A-12a), `sudo` on a policy file that can't be
+    // read (21A-14), and `upstream` on a proxy deployment without config.enforce.upstreamCode (21A-13b).
+    const proxy = { upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node' }] };
+    const failing = runEnforceCheck({ enforce: undefined, developerApprover: {}, config: proxy }, { ...BLIND, pathFacts: { platform: 'aix' }, readTextFile: () => 'failed' });
     expect(enforcementOf(failing)).toEqual({ checked: true, failed: [...CHECK_IDS] });
     expect(Object.isFrozen(enforcementOf(failing).failed)).toBe(true);
   });
@@ -251,8 +253,8 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     expect(s.lines).toHaveLength(1);
     expect(s.lines[0]).toMatch(/^MCPack: watch mode \(config\.enforce isn't given\): this copy records what enforce mode would do and blocks nothing on risk\. The separate-OS-user check as enforce mode would run it: root fail \(the gate's user IDs can't be read\); privileges fail \(the gate's groups can't be read\);/);
     expect(s.lines[0]).toMatch(/developer_approver pass; declaration fail \(config\.enforce isn't given\)\. Tamper alarm: local \(not off-machine\)\. See docs\/enforce-mode\.md\.$/);
-    // BLIND's account reads fail and the stubs fail in a watch copy; `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers.
-    const failed = CHECK_IDS.filter((id) => !['owner', 'mode', 'sudo', 'developer_approver'].includes(id));
+    // BLIND's account reads fail in a watch copy; `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers, `upstream` as it isn't a proxy (21A-13b).
+    const failed = CHECK_IDS.filter((id) => !['owner', 'mode', 'upstream', 'sudo', 'developer_approver'].includes(id));
     expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed } });
     expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed } });
   });
@@ -340,9 +342,9 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
       message = (error as Error).message;
     }
     expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined, config }, BLIND)));
-    // No seam passes the stub here; `owner`, `mode`, `launcher` and `sudo` (21A-12a, 21A-13a, 21A-14) pass on HEALTHY_IO's answers,
-    // `developer_approver` and `declaration` on the configuration.
-    const passed = ['owner', 'mode', 'launcher', 'sudo', 'developer_approver', 'declaration'];
+    // `owner`, `mode`, `launcher` and `sudo` (21A-12a, 21A-13a, 21A-14) pass on HEALTHY_IO's answers, `upstream` (21A-13b: not a proxy
+    // deployment), `developer_approver` and `declaration` on the configuration.
+    const passed = ['owner', 'mode', 'launcher', 'upstream', 'sudo', 'developer_approver', 'declaration'];
     for (const id of CHECK_IDS.filter((one) => !passed.includes(one))) expect(message).toContain(`${id} (`);
     for (const id of passed) expect(message).not.toContain(`${id} (`);
     expect(message.indexOf('root (')).toBeLessThan(message.indexOf('wsl ('));

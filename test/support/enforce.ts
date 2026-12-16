@@ -1,12 +1,15 @@
 /**
  * How MCPack's own tests enforce (21A-09a; contracts draft §1.10). `config.mode` is gone: a deployment enforces when
- * it gives `config.enforce`, and the separate-OS-user check must pass. The checks no plan has built yet fail closed,
- * so a test passes the internal seam `enforceIo.unbuiltChecksPass` through `assemble`'s own input, the way it passes
- * `journalIo` and `evidenceIo`; the built checks read the seam's healthy answers (21A-11, 21A-12a, 21A-13a, 21A-14).
+ * it gives `config.enforce`, and the separate-OS-user check must pass. A test passes the internal seam `enforceIo`
+ * through `assemble`'s own input, the way it passes `journalIo` and `evidenceIo`, and every check reads the seam's
+ * healthy answers (21A-11, 21A-12a, 21A-13a, 21A-13b, 21A-14). `unbuiltChecksPass` is inert since 21A-13b built the
+ * last check; 21A-15 removes it.
  * No public option, environment variable or flag does this, and none may be added. `developer_approver` reads the
  * configuration, not the seam: an enforcing test never sets `config.developerApprover` (B-21A-4).
  */
 import { chmodSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { EnforceIo, EnforceUser, EnforceUserRead } from '../../src/enforce/io.js';
 import { assemble } from '../../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../../src/types.js';
@@ -47,9 +50,13 @@ export function fixtureLookup(user: string): EnforceUserRead {
  * - 21A-14's `sudo` reads (plan check M3): no `sudoers`, `doas.conf` or `nsswitch.conf` (absent, so the check passes),
  *   the fixture accounts ({@link FIXTURE_USERS}), and the gate running as `mcpack-gate`.
  * - 21A-12a's path reads (`owner`, `mode`): on Linux outside WSL, as user 0, every path a directory of that user's with
- *   mode 0700 and nothing in it, so both sets pass. 21A-15 replaces it with its degrade helper.
+ *   mode 0700 and nothing in it, so both sets pass. 21A-15 replaces it with its degrade helper. 21A-13b: a path ending
+ *   `.js`, `.mjs` or `.cjs`, or `/bin/node`, is a regular file of that user's (mode 0700), so a proxy upstream's Node and
+ *   entry point are files; and a command's first bytes are an ELF header.
  * - 21A-13a's `launcher` reads: the process started exactly as {@link enforceFixture}'s launcher says (its working
  *   directory, `/usr/bin/node` and the script with no Node option, `PATH` and `HOME` only), the script a regular file.
+ * - 21A-13b's `upstream` read: a command's first bytes, an ELF header. A proxy test's upstream (`process.execPath` and
+ *   a fixture in {@link PROXY_FIXTURES}) is the Node form, so it passes on the path answers above.
  */
 export const HEALTHY_IO_SOURCE = String.raw`({
   platform: 'linux',
@@ -68,8 +75,9 @@ export const HEALTHY_IO_SOURCE = String.raw`({
   lookupUser: ((users) => (user) => users.find((account) => account.name === user || String(account.uid) === user) ?? 'missing')(${JSON.stringify(FIXTURE_USERS)}),
   processUser: () => ({ name: 'mcpack-gate', uid: 1990 }),
   pathFacts: { platform: 'linux', wsl: false, uid: 0 },
-  lstat: () => ({ type: 'directory', uid: 0, mode: 0o40700 }),
+  lstat: (path) => (/(?:\.m?js|\.cjs|\/bin\/node)$/.test(path) ? { type: 'file', uid: 0, mode: 0o100700 } : { type: 'directory', uid: 0, mode: 0o40700 }),
   readdir: () => [],
+  commandHeader: () => new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]),
   launch: () => ({
     cwd: '/opt/mcpack-test',
     execPath: '/usr/bin/node',
@@ -84,22 +92,31 @@ export const HEALTHY_IO_SOURCE = String.raw`({
 export const ENFORCE_IO_SOURCE = `({ ...${HEALTHY_IO_SOURCE}, unbuiltChecksPass: true })`;
 
 /**
- * The healthy answers for all ten built checks ({@link HEALTHY_IO_SOURCE}, evaluated); the stub (`upstream`) still fails closed.
- * What a watch copy, and a test of a check's report, uses.
+ * The healthy answers for all eleven checks ({@link HEALTHY_IO_SOURCE}, evaluated). What a watch copy, and a test of a
+ * check's report, uses.
  */
 export const HEALTHY_IO: EnforceIo = Object.freeze(new Function(`return ${HEALTHY_IO_SOURCE};`)() as EnforceIo);
 
 /** The path checks' part of {@link HEALTHY_IO} alone (21A-12a), for a test that sets the other reads itself. */
 export const HEALTHY_PATHS = Object.freeze({
   pathFacts: Object.freeze({ platform: 'linux', wsl: false, uid: 0 }),
-  lstat: () => Object.freeze({ type: 'directory', uid: 0, mode: 0o40700 }),
+  lstat: HEALTHY_IO.lstat!,
   readdir: () => Object.freeze([]),
 } satisfies EnforceIo);
 
 /** The seam every enforcing test passes ({@link ENFORCE_IO_SOURCE}, evaluated): the healthy reads, and the stubs passing. */
 export const ENFORCE_IO: EnforceIo = Object.freeze({ ...HEALTHY_IO, unbuiltChecksPass: true });
 
-/** A valid `config.enforce`: the launcher block with absolute fixtures and the five declaration statements `true`. */
+/**
+ * Where the proxy tests' upstreams live (`test/support/proxy-upstream.mjs` and the rest): {@link enforceFixture}'s
+ * `upstreamCode`, so an enforcing proxy test's upstream (`process.execPath` and a fixture here) passes `upstream`.
+ */
+export const PROXY_FIXTURES = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * A valid `config.enforce`: the launcher block with absolute fixtures, `upstreamCode` naming the proxy fixtures'
+ * directory (21A-13b; judged only in a proxy deployment), and the five declaration statements `true`.
+ */
 export function enforceFixture(): EnforceConfig {
   return {
     launcher: {
@@ -108,6 +125,7 @@ export function enforceFixture(): EnforceConfig {
       command: ['/usr/bin/node', '/opt/mcpack-test/server.js'],
       env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' },
     },
+    upstreamCode: [PROXY_FIXTURES],
     declaration: {
       noAgentRunsAsGateUser: true,
       agentCannotBecomeGateUser: true,

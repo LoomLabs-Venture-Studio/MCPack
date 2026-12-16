@@ -1148,7 +1148,8 @@ describe('21A-09b: nothing starts and no credential is read until the check has 
     const keys = fileKeyProvider({ path: join(dir, `${randomBytes(4).toString('hex')}-missing-keys.json`) });
     const error = await startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] }).then(() => undefined, (e: unknown) => e as Error);
     expect(error?.message).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
-    expect(error?.message).not.toMatch(/key file|ENOENT/);
+    // (The check itself may name a path it can't examine on this machine, ENOENT included: 21A-13b's upstream check.)
+    expect(error?.message).not.toMatch(/key file|missing-keys/);
     expect(events(up.log)).toEqual([]);
   }, SPAWN_TIMEOUT);
 

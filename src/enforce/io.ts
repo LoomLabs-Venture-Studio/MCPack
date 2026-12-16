@@ -39,8 +39,8 @@ export type EnforceUserRead = EnforceUser | 'missing' | 'unreadable';
 
 export interface EnforceIo {
   /**
-   * The checks no plan has built yet fail closed (a stub that reports `not built`); with this set they pass, so MCPack's
-   * own tests can enforce. 21A-15 deletes this member and asserts no stub is left.
+   * The checks no plan had built failed closed (a stub that reported `not built`); with this set they passed, so MCPack's
+   * own tests could enforce. Since 21A-13b every check is built and nothing reads it; 21A-15 deletes this member.
    */
   readonly unbuiltChecksPass?: boolean;
 
@@ -100,6 +100,11 @@ export interface EnforceIo {
   readonly launch?: import('./checks/launcher.js').LauncherIo['launch'];
   /** Whether the script (`argv[1]`) is a regular file itself (`lstat`: a link isn't). */
   readonly scriptIsFile?: import('./checks/launcher.js').LauncherIo['scriptIsFile'];
+
+  // 21A-13b: the `upstream` check's read beyond the walk's (draft §1.4 row `upstream`, §1.10). Left out, the file is read
+  // (`src/enforce/binary.ts`).
+  /** A proxy upstream's command: its first bytes (an ELF or Mach-O header, a `#!` line), or the error's code. */
+  readonly commandHeader?: import('./binary.js').CommandHeaderRead;
 }
 
 function errorCode(error: unknown): string | undefined {

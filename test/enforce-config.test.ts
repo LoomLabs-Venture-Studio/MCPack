@@ -205,38 +205,35 @@ describe('EN-9b: config.enforce is read once, in both modes, and every bound of 
   });
 });
 
-describe('EN-9c: the check\'s stub registry fails closed; only the internal seam passes it', () => {
+describe('EN-9c: the check\'s registry: every check built (21A-13b), so the internal seam\'s old shortcut changes nothing', () => {
   // 21A-11: a machine whose account reads all fail (the other checks keep HEALTHY_IO's answers), so the account checks fail closed whatever this machine is.
   const BLIND: EnforceIo = { ...HEALTHY_IO, platform: 'unsupported', userIds: () => 'unreadable', groupIds: () => 'unreadable', groupNames: () => 'unreadable' };
   const DECLARED = { enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined };
-  // 21A-11, 21A-12a, 21A-13a and 21A-14 built ten checks, so only `upstream` is a stub. HEALTHY_IO answers every built check's reads, so the
-  // exact texts below don't depend on this machine (test/enforce-accounts.test.ts, enforce-paths.test.ts, enforce-launcher.test.ts and
-  // enforce-sudo.test.ts judge them).
-  const STUBS: readonly string[] = ['upstream'];
-
-  it('every ID in §1.4\'s order, each unbuilt one a failing stub, unless the seam says unbuilt checks pass', () => {
+  // 21A-11, 21A-12a, 21A-13a, 21A-13b and 21A-14 built all eleven checks: no stub is left. HEALTHY_IO answers every check's reads, so the exact
+  // texts below don't depend on this machine (test/enforce-accounts.test.ts, enforce-paths.test.ts, enforce-launcher.test.ts,
+  // enforce-upstream.test.ts and enforce-sudo.test.ts judge them).
+  it('every ID in §1.4\'s order, each one built: no `not built`, and the seam\'s old shortcut opens nothing', () => {
     expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
     const closed = runEnforceCheck({ enforce: undefined, developerApprover: {} }, BLIND);
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    // `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers; every other check fails (`launcher` as config.enforce isn't given), the stub as `not built`.
-    expect(closed.filter((result) => result.status === 'pass').map((result) => result.id)).toEqual(['owner', 'mode', 'sudo']);
-    expect(closed.filter((result) => result.detail === 'not built').map((result) => result.id)).toEqual(STUBS);
-    expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(.+\); privileges \(.+\); ancestor_user \(.+\); launcher \(config\.enforce isn't given\); upstream \(not built\)/);
+    // `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers, `upstream` as this isn't a proxy deployment; every other check fails (`launcher` as
+    // config.enforce isn't given).
+    expect(closed.filter((result) => result.status === 'pass').map((result) => result.id)).toEqual(['owner', 'mode', 'upstream', 'sudo']);
+    expect(closed.filter((result) => /not built/.test(result.detail))).toEqual([]);
+    expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(.+\); privileges \(.+\); ancestor_user \(.+\); launcher \(config\.enforce isn't given\); wsl/);
     const open = runEnforceCheck(DECLARED, ENFORCE_IO);
     expect(open.every((result) => result.status === 'pass')).toBe(true);
     expect(enforceFailText(open)).toBeUndefined();
-    // Anything but exactly true leaves the stubs closed.
-    const notTrue = runEnforceCheck(DECLARED, { ...HEALTHY_IO, unbuiltChecksPass: 1 as unknown as boolean });
-    expect(notTrue.filter((r) => STUBS.includes(r.id)).every((r) => r.status === 'fail')).toBe(true);
-    expect(notTrue.filter((r) => r.detail === 'not built')).toHaveLength(STUBS.length);
-    expect(notTrue.filter((r) => !STUBS.includes(r.id)).every((r) => r.status === 'pass')).toBe(true);
+    // The shortcut changes nothing now: a closed check stays closed with it.
+    const shortcut = runEnforceCheck({ enforce: undefined, developerApprover: {} }, { ...BLIND, unbuiltChecksPass: true });
+    expect(shortcut).toEqual(closed);
   });
 
   it('a deployment with config.enforce and no seam fails startup with the report text; with the seam it starts', () => {
     const config = { allowAll: true, enforce: enforceFixture() };
     expect(startupError(config, { enforceIo: HEALTHY_IO })).toBe(enforceFailText(runEnforceCheck({ ...DECLARED, config }, HEALTHY_IO)));
-    // No seam at all: the stub refuses whatever this machine is, and the launcher check finds this process wasn't started as declared.
-    expect(startupError(config)).toMatch(/the separate-OS-user check failed: .*launcher \(the working directory isn't config\.enforce\.launcher\.cwd\); upstream \(not built\)/);
+    // No seam at all: the launcher check finds this process wasn't started as declared, whatever this machine is.
+    expect(startupError(config)).toMatch(/the separate-OS-user check failed: .*launcher \(the working directory isn't config\.enforce\.launcher\.cwd\)/);
     expect(startupError(config, { enforceIo: ENFORCE_IO })).toBeUndefined();
     expect(startupError(config, { enforceIo: {} })).toMatch(/the separate-OS-user check failed/);
   });

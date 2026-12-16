@@ -182,13 +182,11 @@ describe('EN-14b: the statuses: worst wins; unreadable and declared never pass a
     expect(refusal({ files: { [SUDOERS]: [GRANT] } })).toMatch(/the separate-OS-user check failed: sudo \(/);
   });
 
-  it('every other check stays a stub: closed without the seam\'s shortcut, open with it', () => {
+  it('every check is built (21A-13b): each passes on the healthy seam, with or without the seam\'s old shortcut', () => {
     const results = runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, HEALTHY_IO);
     expect(results.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    // Ten checks are built (21A-11, 21A-12a, 21A-13a, 21A-14) and pass on HEALTHY_IO's answers; `upstream` is the stub left.
-    const isStub = (id: string): boolean => id === 'upstream';
-    expect(results.filter((result) => isStub(result.id)).every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
-    expect(results.filter((result) => !isStub(result.id)).every((result) => result.status === 'pass')).toBe(true);
+    // Eleven checks are built (21A-11, 21A-12a, 21A-13a, 21A-13b, 21A-14) and pass on HEALTHY_IO's answers; no stub is left.
+    expect(results.every((result) => result.status === 'pass' && result.detail !== 'not built')).toBe(true);
     expect(sudoOf(results)).toEqual(PASS);
     expect(Object.isFrozen(sudoOf(results))).toBe(true);
     expect(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, ENFORCE_IO).every((result) => result.status === 'pass')).toBe(true);
