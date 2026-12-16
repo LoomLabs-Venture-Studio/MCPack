@@ -136,3 +136,10 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-11's review): document the container-runtime group list `privileges` refuses (from `src/enforce/checks/privileges.ts`) and the detail texts 21A-11 added beyond §1.6 (three for `ancestor_user`, one for `/run/WSL`).
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-13a's review), for `docs/enforce-mode.md`:
+  - `config.enforce.launcher.command` must not contain `--`: Node never reports it, so a command naming it never matches and the `launcher` check fails every start. The script's path is absolute, so `--` is never needed.
+  - The launcher must be started directly (by `sudo`, `doas` or the service manager, which `exec` it through its `#!/bin/sh` line), never as `bash <launcher>`: bash started that way runs the caller's `BASH_ENV` file before the launcher's `env -i`. The service file's `ExecStart` names the launcher itself.
+  - Node rejects the `--name value` spelling of `--max-old-space-size`, `--max-semi-space-size` and `--stack-size`; write `--name=value`.
+  - The two refusal reasons 21A-13a added for a secret file beyond the draft's list: `isn't UTF-8` and `can't be read (<code>)`.
+</cto_notes>

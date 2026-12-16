@@ -129,3 +129,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-12b's review), add to the stricter-than-the-draft list: an enforce copy refuses any approver socket under the temporary directory, the no-journal default `<tmpdir>/mcpack-<uid>/approver.sock` included (A-14 names only the fallback past 103 bytes; same reason, the world-writable parent; same text).
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-13a's review), a board question for the gate (the launch-sensitive list is [DOCUMENTED; the list only grows], and growing it is the board's call): npm reads `NPM_CONFIG_*` in any letter case, while the documented `npm_` prefix matches case-sensitively. Proposed: match the `npm_` prefix in any case. Low impact meanwhile: the reference launcher's `env -i` passes only `PATH` and `HOME`, `config.enforce.env` is compared exactly with `process.env`, and npm isn't in the launch chain.
+</cto_notes>
