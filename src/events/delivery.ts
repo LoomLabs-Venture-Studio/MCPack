@@ -60,6 +60,7 @@
  * @since v2.0 (Phase 18)
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
+import { alternatesOf } from '../holds/hold-store.js';
 import type { CallHoldRecord } from '../holds/hold-store.js';
 import { refusedOnFence } from '../journal/duties.js';
 import type { JournalRecord } from '../journal/format.js';
@@ -103,6 +104,13 @@ export interface HoldEventDeliveryOptions {
    * a tool without `deadLetter`.
    */
   readonly deadLetterRoles?: (tool: string) => readonly string[];
+  /**
+   * A tool's rule, as far as the hold's alternates need it (`rulebook.tools[tool]`): a `v: 1` hold's `alsoApprovedBy`
+   * counts in its audience only when the hold's role is the rule's own `hold.approverRole`, as for the roles that may
+   * decide it (`alternatesOf`, contracts draft 4, N6). A `v: 2` hold stores them already filtered. Without it a `v: 1`
+   * hold has no alternates.
+   */
+  readonly ruleOf?: (tool: string) => { readonly hold?: { readonly approverRole: string } } | undefined;
   /** Outbox read interval. Default 1,000 ms. */
   readonly pollIntervalMs?: number;
   /** First retry delay after a failed delivery, doubled per failure up to `retryMaxMs`. Default 1,000 ms. */
@@ -379,7 +387,7 @@ interface Lane {
   failures: number;
 }
 
-type HoldView = Partial<Pick<CallHoldRecord, 'alsoApprovedBy' | 'deadLetterUntil'>> &
+type HoldView = Partial<Pick<CallHoldRecord, 'v' | 'alsoApprovedBy' | 'deadLetterUntil'>> &
   Partial<Pick<PlanHoldRecord, 'approverRoles'>> & {
     readonly kind: 'call' | 'plan';
     readonly tool: string;
@@ -500,7 +508,7 @@ export function createHoldEventDelivery(
       for (const role of record.approverRoles ?? [record.approverRole]) roles.add(role);
     } else {
       roles.add(record.approverRole);
-      for (const role of record.alsoApprovedBy ?? []) roles.add(role);
+      for (const role of alternatesOf({ v: record.v ?? 1, approverRole: record.approverRole, alsoApprovedBy: record.alsoApprovedBy ?? [] }, options.ruleOf?.(record.tool))) roles.add(role);
       if (event.status === 'uncertain' || record.deadLetterUntil !== undefined) {
         for (const role of options.deadLetterRoles?.(record.tool) ?? []) roles.add(role);
       }

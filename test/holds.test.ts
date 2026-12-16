@@ -50,6 +50,7 @@ import type { LockName } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admission.js';
 import { personDigest, principalDigest } from '../src/plans/plan-store.js';
+import type { PlanHoldRecord } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT, UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { JournalFailedError } from '../src/journal/fileops.js';
 import { OPERATION_RETENTION_MS } from '../src/pipeline/reserve.js';
@@ -1057,6 +1058,220 @@ describe('holds through the gate, and the hold sweep', () => {
     const now = holdStore.now();
     expect(now).toBeGreaterThanOrEqual(before);
     expect(now).toBeLessThanOrEqual(Date.now());
+  });
+
+  // ─── The legacy pass (21A-16b; contracts draft 4, A-26) ───────────────────────
+
+  describe('the legacy pass (21A-16b)', () => {
+    type G = ReturnType<typeof gateFixture>;
+    /** Rewrite a stored record as the code before 21A wrote it (`v: 1`), with `patch` over it. */
+    const asLegacy = async (g: G, key: string, patch: Record<string, unknown> = {}): Promise<void> => {
+      const read = (await g.memory.get<Record<string, unknown>>(key))!;
+      expect((await g.memory.commit({ expect: { [key]: read.version }, put: { [key]: { ...read.value, v: 1, ...patch } } })).ok).toBe(true);
+    };
+    const holdOf = async (g: G, id: string): Promise<CallHoldRecord> => (await g.memory.get<CallHoldRecord>(holdKeyOf(g.content, id)))!.value;
+    const planKeys = async (g: G): Promise<[string, { status: string; id: string }][]> => {
+      const out: [string, { status: string; id: string }][] = [];
+      for await (const [key, entry] of g.memory.scan('plan/')) out.push([key, entry.value as { status: string; id: string }]);
+      return out;
+    };
+    /** A fixture whose store runs `before` ahead of every commit (and counts them). */
+    const watched = (before: (batch: CommitBatch) => Promise<void> | void) =>
+      gateFixture({
+        wrap: (memory) => ({
+          durability: memory.durability,
+          sharing: memory.sharing,
+          open: () => memory.open(),
+          get: (k, o) => memory.get(k, o),
+          commit: async (b, o) => {
+            await before(b);
+            return memory.commit(b, o);
+          },
+          close: () => memory.close(),
+          scan: (prefix, o) => memory.scan(prefix, o),
+        }),
+      });
+    const evidence = async (g: G, phase: string): Promise<CallerEvidenceRecord[]> =>
+      ((await g.records('evidence/')) as CallerEvidenceRecord[]).filter((e) => e.phase === phase);
+    const events = async (g: G): Promise<HoldEvent[]> => (await g.records('outbox/')) as HoldEvent[];
+    const heldPush = async (g: G, plan: string, branch = 'feature'): Promise<string> =>
+      (JSON.parse(textOf(await g.call('push', { ...PUSH, branch, plan_handle: plan }))) as Record<string, string>).hold_id!;
+    /** A plan over the role's cap of 50 calls: held for the plan approver, its plan pending. Returns the hold ID. */
+    const heldPlan = async (g: G): Promise<string> =>
+      (JSON.parse(textOf(await g.call('declare_intent', { goal: 'g', tools: ['push'], limits: { push: { max_calls: 80 } } }))) as Record<string, string>).hold_id!;
+
+    it('a v: 1 call hold pending or approved expires with hold.legacy: its expired record, its request deleted, a hold.expired event, its dedupe entry freed; the plan it names (v: 2) is untouched', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      const g = gateFixture();
+      const plan = await g.plan();
+      const pending = await heldPush(g, plan, 'a');
+      const approved = await heldPush(g, plan, 'b');
+      const key = (id: string): string => holdKeyOf(g.content, id);
+      const dedupe = (await holdOf(g, pending)).dedupeKey;
+      expect((await g.memory.get<{ holdKey: string }>(dedupe))?.value.holdKey).toBe(key(pending));
+      await asLegacy(g, key(pending));
+      await asLegacy(g, key(approved), { status: 'approved' });
+      expect(await g.gate.legacyPass()).toEqual({ holds: 2, planHolds: 0, plans: 0 });
+      for (const id of [pending, approved]) {
+        expect(await holdOf(g, id)).toMatchObject({ v: 1, status: 'expired' });
+        expect(await g.memory.get(requestKeyOf(key(id)))).toBeUndefined();
+        expect(await g.memory.get((await holdOf(g, id)).dedupeKey)).toBeUndefined();
+      }
+      const expired = await evidence(g, 'expired');
+      expect(expired).toHaveLength(2);
+      for (const record of expired) expect(record).toMatchObject({ outcome: 'deny', rulesFired: ['hold.legacy'], tool: 'push' });
+      expect((await events(g)).filter((e) => e.type === 'hold.expired').map((e) => e.holdId).sort()).toEqual([pending, approved].sort());
+      expect((JSON.parse(textOf(await g.call('push', { hold_id: pending }))) as Record<string, string>).status).toBe('expired');
+      // The plan is v: 2 and still usable; a second pass ends nothing and writes nothing.
+      expect((await planKeys(g)).map(([, p]) => p.status)).toEqual(['approved']);
+      const written = (await g.records('evidence/')).length;
+      expect(await g.gate.legacyPass()).toEqual({ holds: 0, planHolds: 0, plans: 0 });
+      expect((await g.records('evidence/')).length).toBe(written);
+    });
+
+    it('a v: 1 plan hold pending expires with plan.legacy and a v: 1 plan pending or approved is closed with a plan record (deny, plan.legacy, its plan ID); each in one batch', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      let counting = false;
+      const batches: number[] = [];
+      const g = watched(() => {
+        if (counting) batches.push(1);
+      });
+      const approvedPlan = await g.plan();
+      const holdId = await heldPlan(g);
+      expect(holdId).toBeDefined();
+      await asLegacy(g, holdKeyOf(g.content, holdId));
+      for (const [key] of await planKeys(g)) await asLegacy(g, key);
+      const plans = await planKeys(g);
+      expect(plans.map(([, p]) => p.status).sort()).toEqual(['approved', 'pending']);
+      counting = true;
+      expect(await g.gate.legacyPass()).toEqual({ holds: 0, planHolds: 1, plans: 2 });
+      expect(batches).toHaveLength(3);
+      expect((await planKeys(g)).map(([, p]) => p.status)).toEqual(['closed', 'closed']);
+      const hold = (await g.memory.get<PlanHoldRecord>(holdKeyOf(g.content, holdId)))!.value;
+      expect(hold).toMatchObject({ v: 1, status: 'expired' });
+      expect(await g.memory.get(requestKeyOf(holdKeyOf(g.content, holdId)))).toBeUndefined();
+      expect(await evidence(g, 'expired')).toEqual([expect.objectContaining({ outcome: 'deny', rulesFired: ['plan.legacy'], tool: 'declare_intent', holdId })]);
+      const closed = await evidence(g, 'plan');
+      const legacy = closed.filter((r) => r.rulesFired[0] === 'plan.legacy');
+      expect(legacy).toHaveLength(2);
+      for (const record of legacy) expect(record).toMatchObject({ outcome: 'deny', tool: 'declare_intent', argHash: null, facts: null });
+      expect(new Set(legacy.map((r) => r.planId))).toEqual(new Set(plans.map(([, p]) => p.id)));
+      expect((await events(g)).filter((e) => e.type === 'hold.expired')).toEqual([expect.objectContaining({ holdId, status: 'expired', approverRoles: ['lead'] })]);
+      // The closed plan is gone for its caller.
+      expect(((await g.call('push', { ...PUSH, plan_handle: approvedPlan })) as { isError?: boolean }).isError).toBe(true);
+    });
+
+    it('holds already executing or uncertain, every final status, and every v: 2 record are left alone', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      const g = gateFixture();
+      const plan = await g.plan();
+      const ids = { executing: await heldPush(g, plan, 'e'), uncertain: await heldPush(g, plan, 'u'), completed: await heldPush(g, plan, 'c'), denied: await heldPush(g, plan, 'd'), modern: await heldPush(g, plan, 'm') };
+      for (const [status, id] of Object.entries(ids)) if (status !== 'modern') await asLegacy(g, holdKeyOf(g.content, id), { status });
+      const before = await g.records('hold/');
+      const written = (await g.records('evidence/')).length;
+      expect(await g.gate.legacyPass()).toEqual({ holds: 0, planHolds: 0, plans: 0 });
+      expect(await g.records('hold/')).toEqual(before);
+      expect((await g.records('evidence/')).length).toBe(written);
+      expect((await holdOf(g, ids.modern)).status).toBe('pending');
+    });
+
+    it('a v: 1 plan the pass missed is refused at use: plan.legacy, the expired hint, a denied record', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      const g = gateFixture();
+      const plan = await g.plan();
+      const planKey = (await planKeys(g))[0]![0];
+      await asLegacy(g, planKey);
+      const refused = await g.call('push', { ...PUSH, branch: 'x', plan_handle: plan });
+      expect(refused.isError).toBe(true);
+      expect(plain(textOf(refused))).toMatch(/expired/i);
+      const denied = await evidence(g, 'denied');
+      // As `plan.policy_changed`'s: a stage-6 refusal's record carries no plan ID (the check refused before one was staged).
+      expect(denied.at(-1)).toMatchObject({ rulesFired: ['plan.legacy'], outcome: 'deny' });
+      // The same plan at v: 2 is used as before.
+      await asLegacy(g, planKey, { v: 2 });
+      expect(JSON.parse(textOf(await g.call('push', { ...PUSH, branch: 'x', plan_handle: plan }))).status).toBe('held');
+    });
+
+    it('two passes at once end each record once; a record an approver changed meanwhile is read again and judged as it is now', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      const g = gateFixture();
+      const plan = await g.plan();
+      const ids = [await heldPush(g, plan, 'a'), await heldPush(g, plan, 'b'), await heldPush(g, plan, 'c')];
+      for (const id of ids) await asLegacy(g, holdKeyOf(g.content, id));
+      for (const [key] of await planKeys(g)) await asLegacy(g, key);
+      const reports = await Promise.all([g.gate.legacyPass(), g.gate.legacyPass()]);
+      expect(reports.reduce((n, r) => n + r.holds, 0)).toBe(3);
+      expect(reports.reduce((n, r) => n + r.plans, 0)).toBe(1);
+      expect((await evidence(g, 'expired')).filter((r) => r.rulesFired[0] === 'hold.legacy')).toHaveLength(3);
+      expect((await evidence(g, 'plan')).filter((r) => r.rulesFired[0] === 'plan.legacy')).toHaveLength(1);
+      expect((await events(g)).filter((e) => e.type === 'hold.expired')).toHaveLength(3);
+    });
+
+    it('a record that becomes executing between the scan and its batch is left alone', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      let key = '';
+      let race: (() => Promise<void>) | undefined;
+      let raced = false;
+      // The pass's batch finds the record changed: an approver's run moved the hold to executing just before it.
+      const g = watched(async (batch) => {
+        if (race !== undefined && batch.put[key] !== undefined && !raced) {
+          raced = true;
+          await race();
+        }
+      });
+      const plan = await g.plan();
+      const id = await heldPush(g, plan);
+      key = holdKeyOf(g.content, id);
+      await asLegacy(g, key);
+      race = () => asLegacy(g, key, { status: 'executing' });
+      expect(await g.gate.legacyPass()).toEqual({ holds: 0, planHolds: 0, plans: 0 });
+      expect(raced).toBe(true);
+      expect((await holdOf(g, id)).status).toBe('executing');
+    });
+
+    it('a record that changes under every attempt rejects the pass after eight tries rather than serving with it live', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      let key = '';
+      let changes = 0;
+      let race: (() => Promise<void>) | undefined;
+      const g = watched(async (batch) => {
+        if (race !== undefined && batch.put[key] !== undefined) {
+          changes += 1;
+          await race();
+        }
+      });
+      const plan = await g.plan();
+      const id = await heldPush(g, plan);
+      key = holdKeyOf(g.content, id);
+      await asLegacy(g, key);
+      // Every batch of the pass finds the record at a newer version (a bump that leaves it pending).
+      race = () => asLegacy(g, key);
+      await expect(g.gate.legacyPass()).rejects.toThrow('it kept changing');
+      expect(changes).toBe(8);
+      expect((await holdOf(g, id)).status).toBe('pending');
+    });
+
+    it('a batch the journal refuses rejects the pass, which fails startup; nothing is ended', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+      let refuse = false;
+      const g = gateFixture({
+        wrap: (memory) => ({
+          durability: memory.durability,
+          sharing: memory.sharing,
+          open: () => memory.open(),
+          get: (k, o) => memory.get(k, o),
+          commit: async (b, o) => (refuse && Object.keys(b.put).some((k) => k.startsWith('hold/')) ? { ok: false, conflict: 'journal.failed' } : memory.commit(b, o)),
+          close: () => memory.close(),
+          scan: (prefix, o) => memory.scan(prefix, o),
+        }),
+      });
+      const plan = await g.plan();
+      const id = await heldPush(g, plan);
+      await asLegacy(g, holdKeyOf(g.content, id));
+      refuse = true;
+      await expect(g.gate.legacyPass()).rejects.toThrow("couldn't end a hold or plan written before 21A (journal.failed)");
+      expect((await holdOf(g, id)).status).toBe('pending');
+    });
   });
 });
 

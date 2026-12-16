@@ -26,6 +26,8 @@ import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/pl
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import { runLegacyPass } from './holds/legacy.js';
+import type { LegacyReport } from './holds/legacy.js';
 import type { SweepReport } from './holds/hold-store.js';
 import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState, servedRevision } from './holds/mrtr.js';
 import type { HoldPromptCall, ServedProtocol } from './holds/mrtr.js';
@@ -414,6 +416,13 @@ export interface Gate {
    * it expired.
    */
   expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
+  /**
+   * Internal (21A-16b; contracts draft 4, A-26): the first 21A start's pass, run once the journal is open and before
+   * serving. Ends every `v: 1` call hold `pending` or `approved` (`hold.legacy`), `v: 1` plan hold `pending` and `v: 1`
+   * plan not closed (`plan.legacy`), each with its record, one batch each; holds `executing` or `uncertain` are left to
+   * settle. Rejects when a batch is refused for a reason other than another copy having ended the record.
+   */
+  legacyPass(): Promise<LegacyReport>;
   /**
    * Internal (19-14; CTO decision 2): the open plans (approved or pending)
    * and pending holds created after `at` and still unexpired then. After a
@@ -1468,6 +1477,7 @@ export function createGate(opts: GateOptions): Gate {
       countSweep(report);
       return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
     },
+    legacyPass: () => runLegacyPass({ store, holds: holdStore, now }),
     async openCreatedAfter(at) {
       const after = (record: { readonly createdAt?: unknown; readonly expiresAt?: unknown }): boolean =>
         typeof record.createdAt === 'number' && record.createdAt > at && typeof record.expiresAt === 'number' && record.expiresAt > at;

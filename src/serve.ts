@@ -71,6 +71,7 @@ import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { deadLetterRetentionMs } from './holds/hold-store.js';
 import { holdFitBytes } from './holds/admit.js';
+import type { LegacyReport } from './holds/legacy.js';
 import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
@@ -1950,6 +1951,21 @@ export function unrecordedSwitchWarning(report: SwitchReport): string {
   );
 }
 
+/**
+ * The startup warning when a switch ended holds or plans written before 21A without their `hold.legacy` or
+ * `plan.legacy` record (21A-16b; {@link SwitchReport.legacyUnrecorded}): the same causes as
+ * {@link unrecordedSwitchWarning}. They are ended all the same **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function legacyUnrecordedSwitchWarning(report: SwitchReport): string {
+  const n = report.legacyUnrecorded ?? 0;
+  return (
+    `MCPack: warning: the hash or key switch ended ${n} ${n === 1 ? 'hold or plan' : 'holds and plans'} written before this version ` +
+    `without an evidence record (the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
+  );
+}
+
 async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
   if (!(await waitForLock(() => locks.tryShared('presence'), { timeoutMs: waitMs, stepMs: PRESENCE_RETRY_MS }))) {
     throw new Error(PRESENCE_BUSY);
@@ -2093,6 +2109,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     const say = log ?? ((line: string) => console.error(line));
     // 20-FIX-1: evidence that couldn't be written is visible to an operator.
     if ((slot.switchReport.unrecorded ?? 0) > 0) say(unrecordedSwitchWarning(slot.switchReport));
+    if ((slot.switchReport.legacyUnrecorded ?? 0) > 0) say(legacyUnrecordedSwitchWarning(slot.switchReport));
     if (anchor === undefined) say(unanchoredSwitchWarning(slot.switchReport));
   }
   const opened = store;
@@ -2127,6 +2144,31 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   slot.confirmation = anchor?.unwrittenConfirmation ?? null;
   // A repaired torn tail's gap record (19-09: metrics().evidence.gapRecords).
   slot.startupGap = report.tornTailBytes > 0;
+}
+
+// ─── Holds and plans written before 21A (21A-16b) ────────────────────────────────
+
+/**
+ * The operator line when the first 21A start ended holds or plans written before 21A (21A-16b; contracts draft 4)
+ * **[DOCUMENTED]**: counts only, never what a hold or plan contains.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function legacyPassLine(report: LegacyReport): string {
+  const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+  const ended = [
+    report.holds > 0 ? count(report.holds, 'call hold', 'call holds') : '',
+    report.planHolds > 0 ? count(report.planHolds, 'plan hold', 'plan holds') : '',
+    report.plans > 0 ? count(report.plans, 'plan', 'plans') : '',
+  ].filter(Boolean);
+  return `MCPack: ended ${ended.join(', ')} written before this version (hold.legacy, plan.legacy): none can be approved or used now; the agent asks again.`;
+}
+
+/** The pass (Gate.legacyPass) with its operator line; a refusal fails startup (the copy never serves a hold it couldn't end). */
+async function endLegacy(assembled: Assembled): Promise<void> {
+  const report = await assembled.gate.legacyPass();
+  if (report.holds + report.planHolds + report.plans === 0) return;
+  (EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line)))(legacyPassLine(report));
 }
 
 // ─── A clock reset (19-14) ──────────────────────────────────────────────────────
@@ -2387,6 +2429,7 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
     contentKey: () => keys.content,
     now,
     deadLetterRoles: (tool) => deadLetterRolesOf(rulebook, tool),
+    ruleOf: (tool) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
     ...(fileStore === undefined
       ? {}
       : {
@@ -2471,6 +2514,8 @@ export async function startAssembled(
       await openJournal(assembled, journal, journalSlot, keys, fingerprint);
       // 19-14 (FU-07): an operator's clock reset request, processed before anything reads the time or serves.
       await applyClockReset(assembled, journal, journalSlot);
+      // 21A-16b (contracts draft 4, A-26): what an older version wrote is ended, with its records, before anything is served.
+      await endLegacy(assembled);
     } catch (error: unknown) {
       await assembled.handle.destroy({ timeoutMs: 0 });
       throw error;
