@@ -14,7 +14,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckResult, EnforceCheckStatus } from '../src/enforce/check.js';
-import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
+import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import { enforceFailText, enforcePassLine, enforcementOf, neutralise, watchLine } from '../src/enforce/report.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
@@ -112,8 +112,8 @@ describe('21A-10 §1.6: the three lines', () => {
   it('the report: checked when results exist, failed holds the failed IDs in order, none otherwise', () => {
     expect(enforcementOf(undefined)).toEqual({ checked: false, failed: [] });
     expect(enforcementOf(PASSING)).toEqual({ checked: true, failed: [] });
-    const failing = runEnforceCheck({ enforce: undefined });
-    expect(enforcementOf(failing)).toEqual({ checked: true, failed: [...CHECK_IDS] });
+    const failing = runEnforceCheck({ enforce: undefined }, HEALTHY_IO);
+    expect(enforcementOf(failing)).toEqual({ checked: true, failed: CHECK_IDS.filter((id) => id !== 'sudo') });
     expect(Object.isFrozen(enforcementOf(failing).failed)).toBe(true);
   });
 });
@@ -239,8 +239,14 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     expect(s.lines).toHaveLength(1);
     expect(s.lines[0]).toMatch(/^MCPack: watch mode \(config\.enforce isn't given\): this copy records what enforce mode would do and blocks nothing on risk\. The separate-OS-user check as enforce mode would run it: root fail \(not built\); privileges fail \(not built\);/);
     expect(s.lines[0]).toMatch(/declaration fail \(not built\)\. Tamper alarm: local \(not off-machine\)\. See docs\/enforce-mode\.md\.$/);
-    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: [...CHECK_IDS] } });
-    expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: [...CHECK_IDS] } });
+    // 21A-14 built `sudo`: it judges this machine's policy files, so it may or may not fail; the stubs always do.
+    const stubs = (failed: readonly string[]): readonly string[] => failed.filter((id) => id !== 'sudo');
+    const metric = s.assembled.handle.metrics().copy;
+    expect(metric).toMatchObject({ mode: 'watch', enforcement: { checked: true } });
+    expect(stubs(metric.enforcement.failed)).toEqual(CHECK_IDS.filter((id) => id !== 'sudo'));
+    const record = (await s.writers())[0] as unknown as { mode: string; enforcement: { checked: boolean; failed: string[] } };
+    expect(record).toMatchObject({ mode: 'watch', enforcement: { checked: true } });
+    expect(stubs(record.enforcement.failed)).toEqual(CHECK_IDS.filter((id) => id !== 'sudo'));
   });
 
   it('watch with a verified remote store and the same user: watch, Tamper alarm: remote (T-J4 (iv))', async () => {
@@ -323,7 +329,7 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
       message = (error as Error).message;
     }
     expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: undefined })));
-    for (const id of CHECK_IDS) expect(message).toContain(`${id} (not built)`);
+    for (const id of CHECK_IDS.filter((one) => one !== 'sudo')) expect(message).toContain(`${id} (not built)`);
     expect(message.indexOf('root (')).toBeLessThan(message.indexOf('declaration ('));
   });
 });

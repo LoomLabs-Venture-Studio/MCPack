@@ -4,7 +4,9 @@
  *
  * @since v2.0 (Phase 21)
  */
+import { checkSudo } from './checks/sudo.js';
 import type { EnforceSnapshot } from './config.js';
+import { SYSTEM_READS } from './io.js';
 import type { EnforceIo } from './io.js';
 
 /** The check IDs, in §1.4's order: the order of evaluation and of `enforcement.failed`. */
@@ -35,9 +37,16 @@ export interface EnforceCheckResult {
   readonly paths?: number;
 }
 
-/** What a check reads: the configuration's own fields as startup normalised them. */
+/** What a check reads: the configuration's own fields as startup normalised them, and the subject it judges. */
 export interface EnforceCheckInput {
   readonly enforce: EnforceSnapshot | undefined;
+  /**
+   * The gate's user by name or ID, for `mcpack enforce check --gate-user` run as another user; undefined: the user
+   * running the gate (plan check m2).
+   */
+  readonly gateUser?: string;
+  /** Read the policy files under this directory instead of `/` (`--policy-root`). */
+  readonly policyRoot?: string;
 }
 
 /** The registry's stub: fails closed, unless the seam says unbuilt checks pass (tests only). */
@@ -47,11 +56,29 @@ function stub(id: EnforceCheckId, io: EnforceIo): EnforceCheckResult {
     : Object.freeze({ id, status: 'fail', detail: 'not built' });
 }
 
+/** `sudo` (21A-14): the grants in `sudoers`, its includes and `doas.conf`, for the gate's user. */
+function sudo(input: EnforceCheckInput, io: EnforceIo): EnforceCheckResult {
+  const judged = checkSudo(
+    {
+      launcher: input.enforce?.launcher.wrapper,
+      ...(input.gateUser === undefined ? {} : { gateUser: input.gateUser }),
+      ...(input.policyRoot === undefined ? {} : { policyRoot: input.policyRoot }),
+    },
+    {
+      readTextFile: io.readTextFile ?? SYSTEM_READS.readTextFile,
+      listDirectory: io.listDirectory ?? SYSTEM_READS.listDirectory,
+      lookupUser: io.lookupUser ?? SYSTEM_READS.lookupUser,
+      processUser: io.processUser ?? SYSTEM_READS.processUser,
+    },
+  );
+  return Object.freeze({ id: 'sudo', status: judged.status, detail: judged.detail });
+}
+
 /**
- * Run every check, in order. Synchronous while every check is a stub; the real ones may make it asynchronous.
+ * Run every check, in order. Synchronous: each check's reads are synchronous.
  *
  * @since v2.0 (Phase 21)
  */
-export function runEnforceCheck(_input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
-  return Object.freeze(CHECK_IDS.map((id) => stub(id, io)));
+export function runEnforceCheck(input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
+  return Object.freeze(CHECK_IDS.map((id) => (id === 'sudo' ? sudo(input, io) : stub(id, io))));
 }
