@@ -721,6 +721,30 @@ async function gateStarted(proc: Proc, label: string): Promise<Started> {
   return { pid: Number(ready.slice('su-gate: ready pid '.length)), copy, startupLine };
 }
 
+/**
+ * The last evidenceSeq the journal holds, as `mcpack journal verify --json` reads it (complete batches only; it
+ * reads and is safe while copies run), or undefined when it holds none or can't be read.
+ */
+function journalEvidenceLast(journal: string): number | undefined {
+  const run = spawnSync(process.execPath, [MCPACK_BIN, 'journal', 'verify', journal, '--json'], { encoding: 'utf8', timeout: WAIT_MS });
+  try {
+    const last = (JSON.parse(run.stdout) as { evidenceSeq?: { last?: unknown } | null }).evidenceSeq?.last;
+    return typeof last === 'number' ? last : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The last evidenceSeq the file sink in `dir` holds (a write in progress, its torn tail, left out), or undefined. */
+async function sinkEvidenceLast(dir: string): Promise<number | undefined> {
+  try {
+    const last = (await readFileSinkRecords(dir)).at(-1) as { evidenceSeq?: unknown } | undefined;
+    return typeof last?.evidenceSeq === 'number' ? last.evidenceSeq : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 // ─── /proc ─────────────────────────────────────────────────────────────────────
 
 interface ProcInfo {
@@ -1061,6 +1085,25 @@ async function legFlow(ctx: Ctx): Promise<void> {
   const viaCallTool = textOf(await checkBack(b, holdId, 'call_tool'));
   check(direct === stored && viaCallTool === stored, 'agent', 'check back again, directly and through call_tool: the same stored result, nothing run again', `${direct} | ${viaCallTool}`);
 
+  // ── The sink catches up before the last copy stops ─────────────────────────
+  // destroy()'s final drain runs only in the copy that holds the drain duty. Copy A freed it as it stopped, and
+  // copy B takes each duty at its own try: the listener may come a heartbeat or a retry before the drain, so B can
+  // still stand by for the drain when its agent is done. Only the drain duty's holder sends, and B is the only copy
+  // left: once the sink holds the journal's last evidenceSeq, B holds the duty, and its final drain sends any later.
+  let journalAt: number | undefined;
+  let sinkAt: number | undefined;
+  const caughtUp = await until(async () => {
+    journalAt = journalEvidenceLast(layout.journal);
+    sinkAt = await sinkEvidenceLast(join(layout.journal, 'evidence'));
+    return journalAt !== undefined && sinkAt === journalAt;
+  });
+  check(
+    caughtUp,
+    'gate',
+    `copy B holds the drain duty: the sink holds the journal's last evidenceSeq (${String(journalAt)}) before B, the last copy, stops`,
+    `the sink holds through evidenceSeq ${String(sinkAt)}, the journal through ${String(journalAt)}`,
+  );
+
   // ── Copy B stops; the proxy's record ───────────────────────────────────────
   await b.request({ op: 'close' });
   const stoppedB = await b.waitFor('err', (line) => line.startsWith('su-gate: exit '));
@@ -1099,11 +1142,14 @@ async function legFlow(ctx: Ctx): Promise<void> {
   const records = await readFileSinkRecords(join(layout.journal, 'evidence'));
   const chain = verifyEvidenceChain(records, { setting: { alg: 'sha384', contentKeyId: keyIds.keyIds.content, principalKeyId: keyIds.keyIds.principal } });
   const evidence = records as readonly EvidenceRecord[];
+  // None missing: from evidenceSeq 1 through the journal's last, not only a sink without gaps (a sink the drain
+  // stopped short of the journal holds none either).
+  const journalLast = journalEvidenceLast(layout.journal);
   check(
-    chain.ok && evidence[0]?.evidenceSeq === 1 && chain.last?.evidenceSeq === records.length,
+    chain.ok && evidence[0]?.evidenceSeq === 1 && chain.last?.evidenceSeq === records.length && chain.last.evidenceSeq === journalLast,
     'auditor',
-    `readFileSinkRecords and verifyEvidenceChain: ${records.length} records from evidenceSeq 1, none missing, every hash recomputed (both copies wrote them)`,
-    chain.ok ? `first ${String(evidence[0]?.evidenceSeq)}, last ${String(chain.last?.evidenceSeq)}` : `${chain.problem} at ${chain.index}: ${chain.message}`,
+    `readFileSinkRecords and verifyEvidenceChain: ${records.length} records from evidenceSeq 1 through the journal's last (mcpack journal verify), none missing, every hash recomputed (both copies wrote them)`,
+    chain.ok ? `first ${String(evidence[0]?.evidenceSeq)}, last ${String(chain.last?.evidenceSeq)}; the journal's last ${String(journalLast)}` : `${chain.problem} at ${chain.index}: ${chain.message}`,
   );
   const caller = evidence.filter((record): record is CallerEvidenceRecord => 'principalKey' in record);
   const ofHold = caller.filter((record) => record.holdId === holdId);
