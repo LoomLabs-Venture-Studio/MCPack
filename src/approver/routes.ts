@@ -83,6 +83,7 @@ export const REFUSAL_STATUS: Readonly<Record<DeadLetterRefusal, number>> = Objec
   engine_unavailable: 503,
   clock_unavailable: 503,
   journal_unavailable: 503,
+  watch_mode: 409,
   attestation_invalid: 400,
 });
 

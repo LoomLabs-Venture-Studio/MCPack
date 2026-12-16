@@ -658,6 +658,39 @@ export async function startApproverListener(
   });
 }
 
+/**
+ * What `whenActive()` rejects with in a watch copy (21A-20; contracts draft 2.6, A-14, B-21A-13): signed text. A watch
+ * copy's approver listener never listens, so waiting for it would wait forever.
+ */
+export const WATCH_LISTENER_MESSAGE =
+  "MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.";
+
+/** The one operator line a watch copy logs when an approver listener is asked for (contracts draft 2.6) [DOCUMENTED]. */
+export const WATCH_LISTENER_LINE = "MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.";
+
+/**
+ * A watch copy's approver listener (21A-20; contracts draft 2.6): the options are checked as an enforce copy's are, so
+ * one script serves a deployment in either mode, and nothing is bound, created or read: no socket, no directory, no
+ * token file. `active` stays false and `whenActive()` rejects at once. `address` is where an enforce copy would listen.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function startWatchApproverListener(
+  input: ApproverListenerInput,
+  env: ListenerEnvironment = currentEnvironment(),
+): MCPackApproverListener {
+  if (env.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
+  const { place } = readListenerOptions(input.options, env, input.defaultSocketPath, undefined);
+  const address: MCPackApproverListener['address'] =
+    place.kind === 'socket' ? Object.freeze({ socketPath: place.path }) : Object.freeze({ host: place.host, port: place.port });
+  return Object.freeze({
+    address,
+    active: false,
+    whenActive: (): Promise<void> => Promise.reject(new Error(WATCH_LISTENER_MESSAGE)),
+    close: (): Promise<void> => Promise.resolve(),
+  });
+}
+
 // ─── The listener duty (plan 19-12) ─────────────────────────────────────────────
 
 /**
