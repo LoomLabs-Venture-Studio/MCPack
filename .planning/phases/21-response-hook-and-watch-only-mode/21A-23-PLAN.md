@@ -126,3 +126,7 @@ Draft §3.5 in full, §5.3's fitting steps 1 to 3, vectors M, H1-H5 and W with `
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-23-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-21a's review): `classifyMeta` returns `received` and `wouldDrop` uncapped. The evidence builder in this plan caps each at 16 entries and sets `truncated` when it cuts (§3.5).
+</cto_notes>

@@ -116,3 +116,8 @@ Operators have the pages the draft's §9 lists, and the CHANGELOG is complete fo
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-27c-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-03's review): the default sink's `directory` and `destination` come from `journal.dir` resolved with `path.resolve`, not `realpath`. The operator docs say to give every copy of a deployment the same spelling of `journal.dir`: a symlinked or `..`-spelled path is a different fingerprint, so the second copy is refused.
+- CTO, 2026-12-16 (from 21A-21a's review): the rulebook's `meta` list refuses `progressToken`, `traceparent`, `tracestate` and `baggage` in any letter case. Say so where the allow-list is documented.
+</cto_notes>
