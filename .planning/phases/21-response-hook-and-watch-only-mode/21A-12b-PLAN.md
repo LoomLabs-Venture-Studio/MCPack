@@ -115,3 +115,7 @@ A-33 and §1.9's socket rules built; the manifest is read as the key file is in 
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-12b-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+## CTO decision after the plan check (2026-12-16)
+
+The refusal text `MCPack: the approver socket's directory <path> fails the enforce check: <detail>.` is approved (`21A-PLAN-CHECK.md`, CTO decision (c)).

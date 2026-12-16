@@ -118,3 +118,7 @@ The classifier and the allow-list exist, tested alone; nothing is wired to the w
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-21a-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+## CTO decision after the plan check (2026-12-16)
+
+Rules 7 and 10 don't conflict in watch (`21A-PLAN-CHECK.md`, CTO decision (b)): an invalid `traceparent` is forwarded as sent under rule 6, so a valid `tracestate` is forwarded as sent too, both marked `wouldDrop`. Un-skip the test with that expectation.

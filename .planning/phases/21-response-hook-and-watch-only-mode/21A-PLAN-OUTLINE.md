@@ -258,3 +258,7 @@ Nothing in the draft is unbuildable as written. Every choice above is within it 
 1. Section 1.6 or ADR-001 section 4.8: S1 makes the watch fallback text in ADR-001 (lines about 369, 376 and T-J4 (i) about 428) wrong; A-7 doesn't list them. Add to 27a or leave?
 2. Section 3.2 rule 10 against rule 7 in watch (an invalid `traceparent` with a valid `tracestate`).
 3. The refusal text for an approver socket directory that fails the enforce check (21A-12b) isn't in the draft.
+
+## Quick latency gates (CTO, 2026-12-16)
+
+A plan's local quick latency gate that misses may be rerun once, with both results in the plan's SUMMARY; a second miss stops for the CTO. Judged runs follow the board method only (`21A-PLAN-CHECK.md`, CTO decision (d)).

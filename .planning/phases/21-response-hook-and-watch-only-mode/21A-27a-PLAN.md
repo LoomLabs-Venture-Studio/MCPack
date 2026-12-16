@@ -95,3 +95,7 @@ A-7's amendments are recorded and the open items are listed for the gate file.
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-27a-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+## CTO decision after the plan check (2026-12-16)
+
+Also bring ADR-001 §4.8's watch-fallback text (about lines 369 and 376) and T-J4 (i) (about line 428) into line with S1 (`21A-PLAN-CHECK.md`, CTO decision (a)).

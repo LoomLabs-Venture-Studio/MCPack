@@ -151,3 +151,10 @@ These are not resolved here because each changes or extends the signed draft.
 ## Wave 1 start
 
 Wave 1 can start: plans 02, 03, 04, 05, 06, 07a and 07b carry the contracts-page rule and their fixes. None of (a) to (d) blocks wave 1 (they touch 27a, 21a, 12b and the CI rule).
+
+## CTO decisions on "For the CTO" (2026-12-16)
+
+- **(a)** 27a covers it: ADR-001 §4.8's watch-fallback text (about lines 369 and 376) and T-J4 (i) (about line 428) are brought into line with S1, which the board already signed. Not a spec change.
+- **(b)** No conflict. In watch, rule 6 forwards an invalid `traceparent` as sent (`wouldDrop`), so rule 10's condition (a forwarded `traceparent`) holds and `tracestate` is forwarded as sent too, with `wouldDrop` on both: enforce would drop `traceparent` by rule 6 and `tracestate` by rule 10. Rule 11 can still drop `traceparent` for size, and rule 10 then drops `tracestate`. 21a un-skips the test with this expectation.
+- **(c)** Approved as written: `MCPack: the approver socket's directory <path> fails the enforce check: <detail>.`
+- **(d)** A local quick latency gate that misses may be rerun once; the plan's SUMMARY records both results. A second miss stops for the CTO. Judged runs follow the board method only, with no extra reruns.
