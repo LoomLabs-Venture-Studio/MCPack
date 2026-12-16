@@ -56,7 +56,7 @@ export function worstRecord(options: WorstOptions = {}): CallerEvidenceRecord {
     ...(options.args === undefined ? {} : { args: options.args }),
     outcome: phase === 'denied' ? 'deny' : 'allow',
     rulesFired: names(rules),
-    ...(scores === 0 ? {} : { scores: Object.fromEntries(names(scores).sort().map((name, i) => [name, -0.0000012345678901234567 - i])) }),
+    ...(scores === 0 ? {} : { scores: Object.fromEntries(names(scores).sort().map((name) => [name, -0.0000012345678901234567])) }),
     planId: null,
     holdId: null,
     policyHash: `sha384:${'0'.repeat(96)}`,

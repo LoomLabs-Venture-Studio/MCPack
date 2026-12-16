@@ -41,7 +41,7 @@ import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { buildCallerEvidence, buildClockEvidence, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
+import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
 import type { CommitBatch, GateEvidenceRecord, StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -738,9 +738,8 @@ export function createGate(opts: GateOptions): Gate {
   const base = opts.store ?? createMemoryStateStore();
   // Without evidence, the store leaves every evidence record out and the view hears of decisions from the
   // gate (D-19-04). With it, analytics' calls and denials are read from the records this store commits (19-11, D-19-33).
-  const composed = records
-    ? engine.analyticsView.observe(
-        withEvidenceProfile(
+  const shaped = records
+    ? withEvidenceProfile(
           mapEvidence(base, (record) => {
             if (!('principalKey' in record)) return record;
             if (record.facts !== null) {
@@ -750,16 +749,20 @@ export function createGate(opts: GateOptions): Gate {
             return record;
           }),
           profile,
-        ),
-      )
+        )
     : withoutEvidence(base);
+  const composed = records ? engine.analyticsView.observe(shaped) : shaped;
   // D-19-18: a clock record whose write failed is retried once, with the next batch any module commits.
-  const store = records
-    ? changingBatches(composed, (batch) => {
-        retryClockRecords();
-        return batch;
-      })
-    : composed;
+  // The wrappers change no record, so the store keeps how records are stamped and profiled (`fitRecord` measures it).
+  const store = carryEvidenceShape(
+    shaped,
+    records
+      ? changingBatches(composed, (batch) => {
+          retryClockRecords();
+          return batch;
+        })
+      : composed,
+  );
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
   const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
@@ -1003,6 +1006,8 @@ export function createGate(opts: GateOptions): Gate {
     readonly call?: StagedCall | undefined;
     /** Stage 7's scores, only for a refusal at stage 7 (contracts draft 5.2); never for stage 8 or 9. */
     readonly scores?: Readonly<Record<string, number>> | undefined;
+    /** Stage 7: an engine's own cap dropped hits, so `rulesFired` is not every hit (contracts draft 5.3). */
+    readonly rulesCapped?: boolean | undefined;
   }): Promise<void> => {
     const ring = contentKey();
     const { call } = input;
@@ -1017,6 +1022,7 @@ export function createGate(opts: GateOptions): Gate {
       });
       return;
     }
+    const argsRefused = profile === 'raw' && call !== undefined && input.rulesFired.includes('record_too_large');
     const record = buildCallerEvidence({
       ts: call?.now ?? now(),
       phase: 'denied',
@@ -1025,10 +1031,13 @@ export function createGate(opts: GateOptions): Gate {
       role: input.role ?? null,
       ...(input.tool === null ? { tool: null } : toolRefOf(ring, input.tool, input.known)),
       argHash: call === undefined ? null : callArgHash(ring, call),
-      ...(call !== undefined && profile === 'raw' ? { args: rawArgs(call) } : {}),
+      // A call refused because its own `authorized` record wouldn't fit was refused for its arguments: they are in no
+      // record (contracts draft 5.3), and the record says so.
+      ...(call !== undefined && profile === 'raw' && !argsRefused ? { args: rawArgs(call) } : {}),
       outcome: 'deny',
       rulesFired: input.rulesFired,
       ...(input.scores === undefined ? {} : { scores: input.scores }),
+      ...(input.rulesCapped === true || argsRefused ? { cut: Object.freeze([...(argsRefused ? ['args'] : []), ...(input.rulesCapped === true ? ['rulesFired'] : [])]) } : {}),
       planId: call?.plan?.id ?? null,
       holdId: null,
       policyHash: policy,
@@ -1254,7 +1263,7 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
-      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call, scores: outcome.stage === 7 ? outcome.call?.scores : undefined });
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call, scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped });
     }
     if (outcome.stage === 2) return deny(name);
     if (prompt !== undefined && !retry && outcome.stage === 8) {

@@ -1052,6 +1052,8 @@ describe('21A-05: fittingArgHash names the method it was given', () => {
 
 // ─── 21A-07a: exact record fitting and the `cut` field (contracts draft §5.3) ──────
 
+const LIMIT_BYTES = PERSISTED_LIMITS.recordBytes;
+
 describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says what was lost', () => {
   const LIMIT = PERSISTED_LIMITS.recordBytes;
   const sizeOf = (store: StateStore, record: CallerEvidenceRecord): number => committedBytesOf(store, record);
@@ -1299,6 +1301,22 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     expect(runs).toBe(1);
   });
 
+  it('RC-V: vectors E and D (draft §5.3) rebuilt with the real builders, without `meta` (it arrives in 21A-23, which re-asserts both): both fit, D with all four `cut` values', () => {
+    const store = shapedStore('raw', 'u'.repeat(64));
+    // 1,024 bytes of JSON in worst-escaped text.
+    let n = 1_000;
+    while (Buffer.byteLength(JSON.stringify({ effect: worstText(n) })) > PERSISTED_LIMITS.factsBytes) n -= 1;
+    const facts = { effect: worstText(n) };
+    const names = (count: number): string[] => Array.from({ length: count }, (_, i) => worstName(i));
+    const E = { ...worstRecord({ phase: 'authorized', rules: 0, scores: 16 }), rulesFired: ['quota.reserved'], facts } as unknown as CallerEvidenceRecord;
+    const D = { ...worstRecord({ phase: 'denied', rules: 0 }), rulesFired: names(4), facts, cut: ['args', 'meta', 'rulesFired', 'scores'] } as unknown as CallerEvidenceRecord;
+    // The draft's 11,206 and 4,963 include `meta`; these are the same records without it.
+    expect(sizeOf(store, E)).toBe(9_840);
+    expect(sizeOf(store, D)).toBe(4_847);
+    expect(fitRecord(store, E, 'enforce').fits).toBe(true);
+    expect(fitRecord(store, D, 'denied')).toMatchObject({ fits: true, record: D });
+  });
+
   it('RC-13: 10,000 seeded legal records: no record fitting returns as fitting is over 16,384 as the store commits it; what it cut is named in `cut`; the writer takes every one', async () => {
     const memory = createMemoryStateStore();
     const store = withUpstreamEvidence(memory, () => 'up');
@@ -1332,5 +1350,81 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
       }
       if (fitted.fits && i % 50 === 0) expect((await store.commit(withRecords({ put: {} }, { evidence: [fitted.record] }))).ok).toBe(true);
     }
+  });
+
+  // A gate with no rulebook (the unreserved path) and a configured engine, under the raw profile.
+  function rawGate(engine: RiskEngine, profile: 'raw' | 'facts' = 'raw') {
+    const memory = createMemoryStateStore();
+    const { backend, toolDefinitions } = createBuildBackend([{ name: 'echo', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'echoed' }]);
+    const eng = new MCPackEngine(toolDefinitions, { roles: undefined });
+    cleanups.push(() => eng.destroy());
+    const gate = createGate({
+      engine: eng, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set(['echo']), serverInfo: { name: 'fit', version: '0' }, store: memory,
+      riskEngine: engine, evidenceProfile: profile, contentKey: () => ring('c1'), principalKey: () => ring('p1'),
+    });
+    cleanups.push(() => gate.destroy());
+    return {
+      call: (text: string) => gate.callTool(ALICE, 'echo', { text }, new AbortController().signal),
+      async records(): Promise<CallerEvidenceRecord[]> {
+        const out: CallerEvidenceRecord[] = [];
+        for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
+        return out;
+      },
+    };
+  }
+  const decide = (outcome: 'allow' | 'deny', hits: readonly { id: string; severity?: 'low' | 'critical' }[], scores: Record<string, number> = {}): RiskEngine => ({
+    name: 'fit', version: '1',
+    evaluateCall: (ctx) => ({ decisionId: ctx.decisionId, policyHash: ctx.policyHash, outcome, rulesFired: hits.map((h) => ({ id: h.id, severity: h.severity ?? 'low' })), scores, engine: { name: 'fit', version: '1' } }),
+  });
+  const sixteenScores = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`score.${String(i).padStart(2, '0')}.${'s'.repeat(50)}`, 0.5 + i / 100]));
+
+  it('21A-07a RC: the unreserved path\'s authorized record loses its scores (steps 1 to 5) before the call is refused, and keeps its arguments, byte by byte', async () => {
+    const probe = rawGate(decide('allow', [], sixteenScores));
+    await probe.call('t'.repeat(100));
+    const small = (await probe.records()).find((r) => r.phase === 'authorized')!;
+    expect(Object.keys(small.scores!)).toHaveLength(16);
+    const bytes = (r: CallerEvidenceRecord): number => recordBytesOf(evidenceKey(r), r);
+    // One byte over with its scores: the scores past the first 4 go, the arguments stay.
+    const n = 100 + LIMIT_BYTES - bytes(small) + 1;
+    const f = rawGate(decide('allow', [], sixteenScores));
+    expect(textOf(await f.call('t'.repeat(n)))).toBe('echoed');
+    const authorized = (await f.records()).find((r) => r.phase === 'authorized')!;
+    expect(authorized).toMatchObject({ cut: ['scores'], args: { text: 't'.repeat(n) } });
+    expect(Object.keys(authorized.scores!)).toHaveLength(4);
+    expect(bytes(authorized)).toBeLessThanOrEqual(LIMIT_BYTES);
+    // Past what the scores can give back: refused record_too_large, before the call runs; the arguments are in no record.
+    const g = rawGate(decide('allow', [], sixteenScores));
+    expect(textOf(await g.call('t'.repeat(n + 3_000)))).toMatch(/^Refused\./);
+    const records = await g.records();
+    expect(records.map((r) => r.phase)).toEqual(['denied']);
+    expect(records[0]).toMatchObject({ rulesFired: ['record_too_large'], cut: ['args'] });
+    expect(JSON.stringify(records)).not.toContain('tttttttt');
+  });
+
+  it('21A-07a RC: the deciding rule is first on a stage 7 denied record whatever order the engine listed it, and an engine\'s 17 hits capped to 16 mark `cut: [rulesFired]`', async () => {
+    const hits = [...Array.from({ length: 5 }, (_, i) => ({ id: `low.${i}` })), { id: 'crit.fifth', severity: 'critical' as const }, { id: 'low.5' }];
+    const f = rawGate(decide('deny', hits));
+    await f.call('x');
+    const [denied] = await f.records();
+    expect(denied!.rulesFired).toEqual(['crit.fifth', 'low.0', 'low.1', 'low.2', 'low.3', 'low.4', 'low.5']);
+    expect(denied).not.toHaveProperty('cut');
+    const seventeen = Array.from({ length: 17 }, (_, i) => ({ id: `r.${i}` }));
+    const g = rawGate(decide('deny', seventeen));
+    await g.call('x');
+    const [capped] = await g.records();
+    expect(capped!.rulesFired).toHaveLength(16);
+    expect(capped!.cut).toEqual(['rulesFired']);
+  });
+
+  it('21A-07a RC: a stage 7 denied record with 16 scores over the limit loses scores past 4 first and keeps its arguments and rules', async () => {
+    const probe = rawGate(decide('deny', [{ id: 'deny.me' }], sixteenScores));
+    await probe.call('t'.repeat(100));
+    const small = (await probe.records())[0]!;
+    const n = 100 + LIMIT_BYTES - recordBytesOf(evidenceKey(small), small) + 1;
+    const f = rawGate(decide('deny', [{ id: 'deny.me' }], sixteenScores));
+    await f.call('t'.repeat(n));
+    const [denied] = await f.records();
+    expect(denied).toMatchObject({ cut: ['scores'], rulesFired: ['deny.me'], args: { text: 't'.repeat(n) } });
+    expect(Object.keys(denied!.scores!)).toHaveLength(4);
   });
 });

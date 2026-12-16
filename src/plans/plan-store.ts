@@ -54,7 +54,7 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, evidenceKey, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
@@ -708,9 +708,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const limits = limitsFor(rulebook, base.role);
     const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
     const full = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
-    // A record its arguments (the raw profile) would push past the record limit is written without them, so the refusal
-    // still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
-    const record = full !== undefined && !fitsRecord(full) ? withoutArgs(full) : full;
+    // A record its arguments (the raw profile) would push past the record limit is written without them, and says so
+    // (`cut: ['args']`), so the refusal still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
+    const record = full === undefined ? undefined : fitRecord(store, full, 'plan').record;
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
@@ -817,10 +817,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // refusal's record is (`deny`). The `raw` profile's arguments stay on the records that decide the plan (`admitted`,
     // measured above), and a plan within its own limits is never refused for an alert.
     const burstRecord = (): CallerEvidenceRecord => {
-      const full = evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' });
-      return fitsRecord(full) ? full : withoutArgs(full);
+      return fitRecord(store, evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }), 'plan').record;
     };
-    if (recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes || (admitted !== undefined && !fitsRecord(admitted))) {
+    if (recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes || (admitted !== undefined && committedBytesOf(store, admitted) > PERSISTED_LIMITS.recordBytes)) {
       planRecordTooLarge += 1;
       return deny(ring, base, 'record_too_large');
     }
@@ -923,7 +922,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
         // and the person's record then keeps its reset.
         const charged = takeToken(user, limits, now);
-        const records = recording ? [...extra, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] })] : [];
+        const records = recording ? [...extra, fitRecord(store, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] }), 'plan').record] : [];
         const kept = charged ?? (unusedBurst ? user : undefined);
         const batch: CommitBatch =
           kept === undefined ? { put: {} } : { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: kept } };
@@ -1004,17 +1003,6 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
 /** The largest keyed digest the records can hold (sha512, a 32-character key ID), as hold admission's estimates use. */
 const MAX_KEYED: KeyedDigest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
-
-/** Whether an evidence record is within `recordBytes`, measured as the writer measures it, its key included. */
-function fitsRecord(record: CallerEvidenceRecord): boolean {
-  return recordBytesOf(evidenceKey(record), record) <= PERSISTED_LIMITS.recordBytes;
-}
-
-/** The record without its arguments (the raw profile's `args`). */
-function withoutArgs(record: CallerEvidenceRecord): CallerEvidenceRecord {
-  const { args: _args, ...rest } = record;
-  return Object.freeze(rest) as CallerEvidenceRecord;
-}
 
 /**
  * The largest record a plan can become (20-RV-5): `approved` (the longest
