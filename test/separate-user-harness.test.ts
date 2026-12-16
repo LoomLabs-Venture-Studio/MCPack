@@ -60,6 +60,7 @@ describe('every script refuses to run for real outside a CI runner as root (exit
     ['install-fixture.sh', shell('install-fixture.sh'), /install-fixture: this installs into \/usr, \/opt, \/srv and \/etc\/sudoers\.d; it runs only on a CI runner as root/],
     ['prepare-runner.sh proof', shell('prepare-runner.sh', 'proof'), /prepare-runner: proof changes or judges the installed layout; it runs only on a CI runner as root/],
     ['prepare-runner.sh tighten', shell('prepare-runner.sh', 'tighten'), /prepare-runner: tighten changes or judges the installed layout; it runs only on a CI runner as root/],
+    ['prepare-runner.sh trees', shell('prepare-runner.sh', 'trees'), /prepare-runner: trees changes or judges the installed layout; it runs only on a CI runner as root/],
     ['policy-vectors.ts --native-forms', tsx('policy-vectors.ts', '--native-forms'), /policy-vectors: --native-forms changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
     ['policy-vectors.ts --run', tsx('policy-vectors.ts', '--run'), /policy-vectors: --run changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
     ['enforce-example.ts stage', tsx('enforce-example.ts', 'stage'), /enforce-example: stage installs into \/ unless --dry-run; it runs only on a CI runner as root/],
@@ -209,6 +210,21 @@ describe('the separate-user job', () => {
     expect(text.indexOf('prepare-runner.sh trees')).toBeLessThan(text.indexOf('enforce-example.ts run --leg installed'));
     const script = readFileSync(join(HARNESS, 'prepare-runner.sh'), 'utf8');
     expect(script).not.toMatch(/--skip|mode_ok|\|\| true\s*$/m);
+  });
+
+  it('the trees step proves the image is to blame from each package, tightens, re-checks, and never pipes into head', () => {
+    const script = readFileSync(join(HARNESS, 'prepare-runner.sh'), 'utf8');
+    const trees = script.slice(script.indexOf('  trees)\n'));
+    // The proof: the owning package (dpkg -S), the package's own listing (apt-get download, dpkg-deb -c).
+    for (const part of ['dpkg -S', 'apt-get download', 'dpkg-deb -c', 'SHIPPED-WRITABLE', 'NOT-LISTED', 'UNOWNED']) expect(trees, part).toContain(part);
+    // Tighten exactly the trees with hits, named; then look again with the same find.
+    expect(trees).toContain('chmod -R go-w "$tree"');
+    expect(trees).toContain('TIGHTENED $tree');
+    expect(trees.indexOf('dpkg-deb -c')).toBeLessThan(trees.indexOf('chmod -R'));
+    expect(trees.indexOf('chmod -R')).toBeLessThan(trees.indexOf('re-checked'));
+    expect(trees).toContain('find "$tree" -xdev ! -type l -perm /022');
+    // A long listing is never piped into `head` (SIGPIPE under pipefail made "echo: write error: Broken pipe").
+    expect(trees).not.toMatch(/\|\s*head\b/);
   });
 
   it('the view-differs self-test expects exit 1 and finds its own FAIL line and detail', () => {

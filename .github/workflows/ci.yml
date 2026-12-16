@@ -607,13 +607,16 @@ jobs:
       # any local user could swap /opt/mcpack-gate, so the `mode` check refused, rightly. A deployment that follows the
       # reference layout has /opt at 0755. The proof shows the check catches the image's weakness as built, the tightening
       # removes group and other write from only the directories it names, and the legs run the same check unchanged.
+      # Step 3 (21A-fix11): the second run found 1,406 entries at mode 777 in /usr/share/perl/5.38.2 (package
+      # perl-modules-5.38), where Debian ships them 644 and 755: the image's doing. The step proves it per package (the
+      # .deb's own listing), tightens only those trees and re-checks; a package that ships them writable fails the job.
       - name: 'Runner preparation 1: the check catches the image''s writable directories (proof, before any change)'
         run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY ./test/harness/separate-user/prepare-runner.sh proof
 
       - name: 'Runner preparation 2: tighten (chmod go-w) only the directories the image leaves writable, each named'
         run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY ./test/harness/separate-user/prepare-runner.sh tighten
 
-      - name: 'Runner preparation 3: the code trees (the layout''s and Perl''s library folders) hold nothing writable by group or others'
+      - name: 'Runner preparation 3: the code trees (the layout''s and Perl''s library folders): prove any group- or other-writable entry is the image''s (its package ships it without), tighten, re-check'
         run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY ./test/harness/separate-user/prepare-runner.sh trees
 
       - name: The sudo and doas vectors against real sudo and OpenDoas (and CTO note 1's sudo.conf case)
