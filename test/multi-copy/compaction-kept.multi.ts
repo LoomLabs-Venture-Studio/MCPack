@@ -5,7 +5,11 @@
  * Copy A compacts while evidence is unsent (a kept file), the sink catches
  * up, and A's settle commits `kept: null`; A then stalls right before the
  * deletion (its compaction store waits there for the test, which stops the
- * process with `SIGSTOP`: its heartbeats stop as a paused copy's do). Copy B
+ * process with `SIGSTOP`: its heartbeats stop as a paused copy's do). The
+ * stop waits until A's lock worker has really released the journal's write
+ * lock after the settle's flush (`stopOutsideWriteLock`, 21A-fix10): stopped
+ * before that, A would keep the lock, and B's writes would wait out their 2 s
+ * durable wait and be refused (`durable_timeout`). Copy B
  * takes the compaction duty over, writes evidence no sink has, and compacts:
  * a new kept file holds that evidence. A continues (`SIGCONT`) and runs its
  * deletion. The new kept file must survive, B's drain must send its evidence
@@ -32,6 +36,7 @@ import { KEPT_FILE } from '../../src/journal/compaction.js';
 import { prepareJournalDir } from '../../src/journal/dir.js';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { completeLines } from '../support/complete-lines.js';
+import { stopOutsideWriteLock } from '../support/copy-runner.js';
 
 /** The repository's built package. */
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -114,7 +119,7 @@ const ops = {
     for (let i = 0; i < n; i += 1) {
       const record = buildClockEvidence({ clock: { event: 'raised', wall: now(), highWater: now() + 1000 + i, stepMs: 1000 + i }, policyHash: cfg.policyHash });
       const written = await store.commit({ put: { [evidenceKey(record)]: record, ['state/' + record.decisionId]: { v: 0, pad: 'x'.repeat(2000) } } });
-      if (!written.ok) throw new Error('commit refused');
+      if (!written.ok) throw new Error('commit refused: ' + written.conflict);
       ids.push(record.decisionId);
     }
     return ids;
@@ -234,6 +239,10 @@ class Copy {
     }
   }
 
+  get pid(): number {
+    return this.#child.pid ?? 0;
+  }
+
   signal(signal: 'SIGSTOP' | 'SIGCONT' | 'SIGKILL'): void {
     if (this.#child.exitCode === null && this.#child.signalCode === null) this.#child.kill(signal);
   }
@@ -323,7 +332,8 @@ describe('the kept file across copies (I-1)', () => {
       expect(existsSync(keptPath)).toBe(true);
       await a.request('drain');
       await a.event((e) => e.event === 'settled');
-      a.signal('SIGSTOP');
+      // Not while A's lock worker still holds the write lock its settle's flush asked it to release (21A-fix10).
+      await stopOutsideWriteLock(a, { root, journalDir: dir });
 
       // B writes evidence no sink has; it takes the duty over once A's heartbeat is stale, and compacts.
       const [unsent] = await b.request<string[]>('write', { n: 2 });

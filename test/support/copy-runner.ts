@@ -834,16 +834,22 @@ export async function startLockHelper(root: string, launch?: (script: string, di
  * Stops `proc` with `SIGSTOP` at a moment it can't hold the journal's write lock (21A-fix6). A copy writes on its own
  * after a call's answer (the call's `completed` record 20 ms later, the drain's position about a second later), and a
  * process stopped inside one of those flushes keeps the lock: a copy started next waits out its 10 s startup lock wait,
- * and every other copy's batch waits until the stopped one resumes. So a lock helper takes the write lock first, which
- * it gets only between the copy's flushes; the copy is stopped while the helper holds it, and the helper exits (its
- * lock freed with it) once every thread of the copy has stopped. The copy may be stopped waiting for the lock: its
- * tries leave no lock behind (`src/journal/locks.ts`), and it takes the lock once resumed.
+ * and every other copy's batch waits until the stopped one resumes. So can a process stopped right after a flush, even
+ * one whose commit has already answered (21A-fix10): the flush asks the copy's lock worker thread to release the lock
+ * (`src/journal/wait.ts`), and a worker that hasn't run yet still holds it. So a lock helper takes the write lock
+ * first, which it gets only once the copy's worker has really let it go; the copy is stopped while the helper holds
+ * it, and the helper exits (its lock freed with it) once every thread of the copy has stopped. The copy may be stopped
+ * waiting for the lock: its tries leave no lock behind (`src/journal/locks.ts`), and it takes the lock once resumed.
  *
- * `at` is the deployment's root (where the helper's script goes) and journal directory.
+ * `proc` is any child with a pid and a `signal` (a {@link CopyProcess}, or a test's own bare copy); `at` is the
+ * deployment's root (where the helper's script goes) and journal directory.
  *
  * @since v2.0 (Phase 21)
  */
-export async function stopOutsideWriteLock(proc: CopyProcess, at: { readonly root: string; readonly journalDir: string }): Promise<void> {
+export async function stopOutsideWriteLock(
+  proc: Pick<CopyProcess, 'pid' | 'signal'>,
+  at: { readonly root: string; readonly journalDir: string },
+): Promise<void> {
   const lock = await startLockHelper(at.root);
   try {
     await lock.request('open', { dir: at.journalDir });
