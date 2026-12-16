@@ -1117,7 +1117,7 @@ describe('21A-09b: nothing starts and no credential is read until the check has 
     const up = upstream();
     const { order, keys } = probe(up.log);
     await expect(startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] })).rejects.toThrow(
-      /^MCPack: the separate-OS-user check failed: /,
+      /^MCPack: config\.enforce is given, but the separate-OS-user check failed: /,
     );
     expect(order).toEqual(['check:0']);
     expect(events(up.log)).toEqual([]);
@@ -1133,7 +1133,7 @@ describe('21A-09b: nothing starts and no credential is read until the check has 
     // The file does not exist: opening it would fail with its own text, not the check's.
     const keys = fileKeyProvider({ path: join(dir, `${randomBytes(4).toString('hex')}-missing-keys.json`) });
     const error = await startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] }).then(() => undefined, (e: unknown) => e as Error);
-    expect(error?.message).toMatch(/^MCPack: the separate-OS-user check failed: /);
+    expect(error?.message).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
     expect(error?.message).not.toMatch(/key file|ENOENT/);
     expect(events(up.log)).toEqual([]);
   }, SPAWN_TIMEOUT);

@@ -204,7 +204,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
   if (options.root === undefined) writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
   const developer = { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' };
   const serverInfo = { name: 'destroy-test', version: '1.0.0' };
-  const log = options.console === true ? {} : { log: (line: string) => void logs.push(line) };
+  const log = options.console === true ? {} : { log: (line: string) => void (line.startsWith('MCPack: enforce mode:') || logs.push(line)) };
   const rulebook = rulebookFor(options);
   let config: MCPackConfig;
   let store: StateStore | undefined;
@@ -349,7 +349,7 @@ describe('§5.1 the call: one promise, never a rejection, the invalid-option lin
     const proxy = new Proxy({}, { ownKeys: () => { throw new Error('no keys'); } });
     expect(() => (done = e.started.handle.destroy(proxy as never))).not.toThrow();
     await expect(done).resolves.toBeUndefined();
-    expect(errors.mock.calls.map(([line]) => line)).toEqual([INVALID_LINE, INVALID_LINE]);
+    expect(errors.mock.calls.map(([line]) => line).filter((line) => !String(line).startsWith('MCPack: enforce mode:'))).toEqual([INVALID_LINE, INVALID_LINE]);
   });
 
   it('the valid edges log nothing: none, {}, 0, 600,000, and an undefined timeoutMs', async () => {

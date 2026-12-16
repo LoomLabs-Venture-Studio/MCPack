@@ -340,7 +340,7 @@ function deployment(): Deployment {
             wall: () => copy.wall,
             ...(options.raw === undefined ? {} : { raw: options.raw }),
           },
-          ...(options.seam === false ? {} : { evidenceIo: { log: (line: string) => void log.push(line) } }),
+          ...(options.seam === false ? {} : { evidenceIo: { log: (line: string) => void (line.startsWith('MCPack: enforce mode:') || log.push(line)) } }),
         }),
       );
       let stopped = false;

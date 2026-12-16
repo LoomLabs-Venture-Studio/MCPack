@@ -91,6 +91,8 @@ const PHASE_19_KEYS = [
 ];
 
 /** The two fields the signed contracts draft adds (§9; 20-10). Nothing else changes, and `v` stays 1. */
+/** Phase 21 (21A-10; contracts draft §1.6): the copy's mode and report. `enforcement.failed` is an empty array here, so it has no path. */
+const SECTION_21_KEYS = ['copy.mode', 'copy.enforcement.checked'];
 const SECTION_9_KEYS = ['clock.recordsLost', ...DUTY_NAMES.map((name) => `duties.${name}.fenceRefusals`)];
 
 /** The gate's time at the start of a test that moves the system clock. */
@@ -183,10 +185,10 @@ describe('FS-12: handle.metrics()', () => {
     expect(before.v).toBe(1);
     // Not configured: no journal, evidence sink, duties, listener or hold events.
     expect([before.journal, before.evidence, before.duties, before.approverListener, before.holdEvents]).toEqual([null, null, null, null, null]);
-    expect(before.copy).toEqual({ writer: null, generation: null, startedAt: before.copy.startedAt });
+    expect(before.copy).toEqual({ writer: null, generation: null, startedAt: before.copy.startedAt, mode: 'watch', enforcement: { checked: false, failed: [] } });
     expect(before.records).toEqual({ sizeP99Bytes: 0, nearCap: 0, truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 });
     for (const section of ['copy', 'decisions', 'plans', 'holds', 'clock', 'records'] as const) {
-      expect(Object.keys(before[section])).toEqual(SECTIONS[section]);
+      expect(Object.keys(before[section])).toEqual(section === 'copy' ? [...SECTIONS['copy']!, 'mode', 'enforcement'] : SECTIONS[section]);
     }
     expect(isDeepFrozen(before)).toBe(true);
     checkUnits(before);
@@ -238,7 +240,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
     expect((await pay(started)).isError).not.toBe(true);
     const m = started.handle.metrics();
     expect(m.v).toBe(1);
-    expect(keyPaths(m)).toEqual([...PHASE_19_KEYS, ...SECTION_9_KEYS].sort());
+    expect(keyPaths(m)).toEqual([...PHASE_19_KEYS, ...SECTION_9_KEYS, ...SECTION_21_KEYS].sort());
     expect(m.clock.recordsLost).toBe(0);
     for (const name of DUTY_NAMES) expect(m.duties![name].fenceRefusals).toBe(0);
   });
@@ -293,7 +295,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
     const lowLog: string[] = [];
     const low = await journalDeployment({ evidenceIo: { freeBytes: async () => 0, log: (line) => void lowLog.push(line) } });
     expect((await pay(low)).isError).toBe(true);
-    expect(lowLog).toEqual([d9AlertLine('disk')]);
+    expect(lowLog).toEqual([expect.stringMatching(/^MCPack: enforce mode: /), d9AlertLine('disk')]);
     expect(low.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 1, refusedD9: 1 });
     expect(low.handle.metrics().decisions).toEqual(low.gate.decisionMetrics());
     // The buffer at its limit with the sink down (startup's own evidence fills a 1-byte buffer): evidence.buffer_full.
@@ -304,7 +306,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
       evidenceIo: { bufferLimitBytes: 1, reserveBytes: 0, log: (line) => void fullLog.push(line) },
     });
     for (let amount = 1; amount <= 3; amount += 1) expect((await pay(full, amount)).isError).toBe(true);
-    expect(fullLog).toEqual([d9AlertLine('buffer')]);
+    expect(fullLog).toEqual([expect.stringMatching(/^MCPack: enforce mode: /), d9AlertLine('buffer')]);
     expect(full.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 3, refusedD9: 3 });
     expect(full.handle.metrics().decisions).toEqual(full.gate.decisionMetrics());
   });
@@ -312,7 +314,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
 
 describe('the registry and the sample window', () => {
   it('registers, replaces and snapshots sections as frozen copies; a section without a provider is null', () => {
-    const copy = { writer: null, generation: null, startedAt: 7 };
+    const copy = { writer: null, generation: null, startedAt: 7, mode: 'watch' as const, enforcement: { checked: false, failed: [] } };
     const zero = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
     const registry = createMetricsRegistry(() => 9, {
       copy: () => copy,

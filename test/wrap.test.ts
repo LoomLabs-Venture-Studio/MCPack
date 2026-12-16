@@ -1207,7 +1207,7 @@ describe('21A-09b: wrap mode checks before it connects the wrapped server, and r
   it('a failed enforce check connects nothing and loads no key', async () => {
     const { server, connects } = countingServer();
     const { order, keys } = probe(connects);
-    await expect(startWrap(server, { allowAll: true, enforce: enforceFixture(), keys })).rejects.toThrow(/^MCPack: the separate-OS-user check failed: /);
+    await expect(startWrap(server, { allowAll: true, enforce: enforceFixture(), keys })).rejects.toThrow(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
     await expect(mcpack(server, { allowAll: true, enforce: enforceFixture(), keys })).rejects.toThrow(/separate-OS-user check failed/);
     expect(connects()).toBe(0);
     expect(order).toEqual(['check:0', 'check:0']);

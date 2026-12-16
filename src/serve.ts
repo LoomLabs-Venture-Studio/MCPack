@@ -34,7 +34,9 @@ import { describeValue, snapshotRoleConfig } from './roles.js';
 import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { CONFIG_MODE_REFUSAL, modeOf, readEnforceConfig } from './enforce/config.js';
-import { enforceRefusal, runEnforceCheck } from './enforce/check.js';
+import { runEnforceCheck } from './enforce/check.js';
+import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
+import type { EnforcementReport, TamperAlarm } from './enforce/report.js';
 import type { EnforceCheckResult } from './enforce/check.js';
 import type { EnforceSnapshot } from './enforce/config.js';
 import type { EnforceIo } from './enforce/io.js';
@@ -162,6 +164,10 @@ export interface Assembled {
   readonly config: Readonly<MCPackConfig>;
   /** `'enforce'` when `config.enforce` was given, else `'watch'` (S1). */
   readonly mode: GateMode;
+  /** The separate-OS-user check as this start ran it (21A-10; §1.6): the metric's and the writer record's `enforcement`. */
+  readonly enforcement: EnforcementReport;
+  /** The check's results, for the startup line; undefined when the check didn't apply. */
+  readonly enforcementResults: readonly EnforceCheckResult[] | undefined;
   readonly identity: IdentitySnapshot;
   readonly stdioPrincipal: Principal | undefined;
   readonly stdio: { readonly maxMessageBytes: number | undefined; readonly implicitSession: boolean };
@@ -491,6 +497,26 @@ export function startupCheckApplies(snapshot: MCPackConfig): boolean {
   );
 }
 
+/** The tamper alarm's word (§1.6): the sink's checkpoint store, which startup verified or refused; a local one never counts. */
+function tamperAlarmOf(sink: EvidenceSink | undefined): TamperAlarm {
+  const location = sink?.checkpoints?.location;
+  return location === 'remote' ? 'remote' : location === 'local' ? 'local (not off-machine)' : 'none';
+}
+
+/**
+ * Step 5 of the startup order (draft §1.5, §1.6): the one startup line, to stderr (never stdout: stdio's stdout is the
+ * protocol) through the operator log. Enforce: the check passed; watch: what the check as enforce mode would run it
+ * found, when it ran (a gated deployment). A deployment the check didn't run for logs no mode line, and there is no
+ * hourly line.
+ */
+function reportStartup(assembled: Assembled, sink: EvidenceSink | undefined): void {
+  const results = assembled.enforcementResults;
+  if (results === undefined) return;
+  const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
+  const alarm = tamperAlarmOf(sink);
+  log(assembled.mode === 'enforce' ? enforcePassLine(results, alarm) : watchLine(results, alarm));
+}
+
 /**
  * Step 2 (draft §1.5): the separate-OS-user check, before anything starts or any credential is read. In enforce mode
  * a failed check refuses startup here; in watch mode its results are the report (21A-10's) and nothing else. It runs
@@ -507,7 +533,7 @@ export function checkAtStartup(snapshot: MCPackConfig, internal: AssembleInterna
     const results = runEnforceCheck({ enforce: record.enforce }, internal.enforceIo);
     record.results = results;
     if (modeOf(snapshot) === 'enforce') {
-      const refusal = enforceRefusal(results);
+      const refusal = enforceFailText(results);
       if (refusal !== undefined) throw new Error(refusal);
     }
   }
@@ -693,6 +719,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   config = snapshotForStartup(config, input.configKeys ?? BUILD_CONFIG_KEYS);
   checkAtStartup(config, input);
   const mode = modeOf(config);
+  const enforcementResults = STARTUPS.get(config)?.results;
+  const enforcement = enforcementOf(enforcementResults);
   // The manifest (19-06; §5.4 steps 1–2): validated and checked against its pinned hash first.
   const manifestConfig = readManifestConfig(config.manifest);
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
@@ -961,7 +989,13 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const metrics = createMetricsRegistry(
     () => gate.now(),
     {
-      copy: () => ({ writer: journalSlot.store?.writerNumber ?? null, generation, startedAt: copy.startedAt }),
+      copy: () => ({
+        writer: journalSlot.store?.writerNumber ?? null,
+        generation,
+        startedAt: copy.startedAt,
+        mode,
+        enforcement: { checked: enforcement.checked, failed: enforcement.failed },
+      }),
       // The gate counts every D9 refusal itself, the evidence buffer's included (carry 12).
       decisions: () => gate.decisionMetrics(),
       plans: () => {
@@ -1004,6 +1038,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     handle,
     config: Object.freeze({ ...config }),
     mode,
+    enforcement,
+    enforcementResults,
     identity,
     stdioPrincipal,
     stdio,
@@ -2005,7 +2041,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       locks,
       clock: journal.clock,
       setting,
-      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode },
+      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode, enforcement: assembled.enforcement },
       policyHash: assembled.policyHash ?? policyHash(null),
       durableWaitTimeoutMs: config.durableWaitTimeoutMs,
       ...(startupCheck === undefined ? {} : { startupCheck }),
@@ -2400,6 +2436,7 @@ export async function startAssembled(
   // A journal needs keys (assemble refuses one without), so a keyless deployment has nothing more to start.
   if (assembled.keyProvider === undefined) {
     FORWARDED_ENVS.delete(assembled.gate);
+    reportStartup(assembled, undefined);
     return assembled;
   }
   let keys: DeploymentKeys;
@@ -2460,6 +2497,7 @@ export async function startAssembled(
       throw error;
     }
   }
+  reportStartup(assembled, journalSlot?.sink);
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
   const holdEventDelivery =

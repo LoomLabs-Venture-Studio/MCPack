@@ -157,6 +157,16 @@ export interface EventRecord {
   readonly hash: Digest;
 }
 
+/** What a writer record says of the separate-OS-user check (§1.6). @since v2.0 (Phase 21) */
+export interface WriterEnforcement {
+  readonly checked: boolean;
+  readonly failed: readonly string[];
+}
+
+/** The most failed-check IDs a writer record may name (§1.6's shape check; an ID is 1–64 bytes of `[a-z_]`). */
+const WRITER_FAILED_MAX = 16;
+const FAILED_ID = /^[a-z_]{1,64}$/;
+
 /**
  * A copy opened the journal (ADR-001 §4.3, §4.7 item 10). The field types
  * are this module's reading of §2.3, which names the fields only.
@@ -177,7 +187,14 @@ export interface WriterRecord {
   readonly fingerprint: string;
   /** The manifest hash; `null` without a manifest. */
   readonly manifest: string | null;
-  readonly mode: string;
+  /** `'enforce'` when `config.enforce` was given, else `'watch'` (21A-10; §1.6). */
+  readonly mode: 'enforce' | 'watch';
+  /**
+   * The separate-OS-user check as this copy ran it, as `metrics().copy.enforcement`: IDs only, never a path or a
+   * detail. Absent from a record written on unreleased `main` before Phase 21 ({@link WRITER_KEYS_V0}), whose `mode`
+   * was always `'enforce'`; `mcpack journal verify` prints its report as `not recorded`.
+   */
+  readonly enforcement?: WriterEnforcement;
   /** MCPack's version. */
   readonly mcpack: string;
   /** Node's version. */
@@ -347,7 +364,8 @@ export function isHashSetting(value: unknown): value is HashSetting {
 const SETTING_KEYS: readonly string[] = ['alg', 'contentKeyId', 'principalKeyId'];
 const STATE_KEYS: readonly string[] = ['hash', 'key', 'kind', 'prev', 'seq', 'v', 'value'];
 const EVENT_KEYS: readonly string[] = ['event', 'hash', 'kind', 'prev', 'seq', 'v'];
-const WRITER_KEYS: readonly string[] = [
+/** A writer record written before Phase 21 (unreleased `main`): without `enforcement`; still read (§1.6; B-21A-5). */
+const WRITER_KEYS_V0: readonly string[] = [
   'fingerprint',
   'generation',
   'hash',
@@ -363,6 +381,8 @@ const WRITER_KEYS: readonly string[] = [
   'writer',
   'writerId',
 ];
+/** A writer record as Phase 21 writes it: the old keys and `enforcement` (sorted, as {@link hasExactKeys} compares). */
+const WRITER_KEYS: readonly string[] = [...WRITER_KEYS_V0, 'enforcement'].sort();
 const ENVELOPE_KEYS: readonly string[] = ['kind', 'record', 'v'];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -402,6 +422,23 @@ function chainFieldsOk(record: Record<string, unknown>): boolean {
   return isSeq(record['seq']) && parseDigest(record['prev']) !== null && parseDigest(record['hash']) !== null;
 }
 
+/**
+ * The writer record's `mode` and report (§1.6): `mode` is `'enforce'` or `'watch'`; `failed` holds at most
+ * {@link WRITER_FAILED_MAX} IDs, each 1–64 bytes of `[a-z_]`, no repeats; `'enforce'` needs `checked: true` and
+ * `failed: []`. A record without `enforcement` (the old keys) has only its `mode` checked.
+ */
+function checkWriterMode(record: Record<string, unknown>): boolean {
+  const mode = record['mode'];
+  if (mode !== 'enforce' && mode !== 'watch') return false;
+  if (!Object.hasOwn(record, 'enforcement')) return true;
+  const report = record['enforcement'];
+  if (!isPlainObject(report) || !hasExactKeys(report, ['checked', 'failed'])) return false;
+  const failed = report['failed'];
+  if (typeof report['checked'] !== 'boolean' || !Array.isArray(failed) || failed.length > WRITER_FAILED_MAX) return false;
+  if (!failed.every((id) => typeof id === 'string' && FAILED_ID.test(id)) || new Set(failed).size !== failed.length) return false;
+  return mode === 'watch' || (report['checked'] === true && failed.length === 0);
+}
+
 function checkWriter(record: Record<string, unknown>): boolean {
   const generation = record['generation'];
   const manifest = record['manifest'];
@@ -416,7 +453,7 @@ function checkWriter(record: Record<string, unknown>): boolean {
     (generation === null || isTime(generation)) &&
     typeof record['fingerprint'] === 'string' &&
     (manifest === null || typeof manifest === 'string') &&
-    typeof record['mode'] === 'string' &&
+    checkWriterMode(record) &&
     typeof record['mcpack'] === 'string' &&
     typeof record['node'] === 'string'
   );
@@ -587,7 +624,7 @@ export function checkRecordShape(value: unknown): DecodedRecord {
       break;
     }
     case 'writer':
-      if (!hasExactKeys(value, WRITER_KEYS)) return shapeProblem('a writer record has other keys than §2.3 lists');
+      if (!hasExactKeys(value, WRITER_KEYS) && !hasExactKeys(value, WRITER_KEYS_V0)) return shapeProblem('a writer record has other keys than §2.3 lists');
       if (!chainFieldsOk(value) || !checkWriter(value)) return shapeProblem('a writer record has an invalid field');
       // Offline operator tools write under writer 0 and never write a writer record; copies number themselves from 1.
       if (value['writer'] === 0) return shapeProblem('a writer record names writer 0, which is reserved for offline operator tools');
