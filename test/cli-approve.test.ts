@@ -370,8 +370,13 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     // timestamp 4 s ahead of it, so the gate's time is ahead of the system clock as on the
     // board's host, within the 5 s tolerance (D-18-51): no alarm, and every time the gate
     // writes comes from the high-water mark or the floored system clock.
-    const clock = createGateClock({ wall: () => performance.timeOrigin + performance.now() });
-    clock.observe(Date.now() + 4_000.5);
+    // The mark is set from the same clock the gate reads, not from Date.now(): the two drift apart in a long-lived process
+    // (Date.now() steps with the host's wall clock, performance.now() doesn't; on the board's WSL2 machine by over a second
+    // within a minute), and a mark more than the 5 s tolerance ahead of the gate's own reading raises the clock alarm and
+    // refuses every call with CLOCK_UNAVAILABLE.
+    const wall = (): number => performance.timeOrigin + performance.now();
+    const clock = createGateClock({ wall });
+    clock.observe(wall() + 4_000.5);
     const { d, args, developer } = await developerDeployment({}, clock);
     const holdId = await d.held(d.assembled.runtime.staticPrincipal!);
     const view = (await d.surface.handle.approvals.get(developer, holdId))!;
