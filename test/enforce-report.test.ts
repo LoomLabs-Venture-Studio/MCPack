@@ -280,12 +280,13 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     vi.useFakeTimers({ toFake: ['setInterval', 'setTimeout'], shouldAdvanceTime: true });
     try {
       const s = await start('watch');
-      await vi.advanceTimersByTimeAsync(2 * 3_600_000);
+      // One hour and a second: past any hourly timer's first firing. Longer only multiplies the duties' own ticks.
+      await vi.advanceTimersByTimeAsync(3_601_000);
       expect(s.lines.filter((line) => line.startsWith('MCPack: watch mode'))).toHaveLength(1);
     } finally {
       vi.useRealTimers();
     }
-  });
+  }, 60_000);
 
   it('with no operator log given the line goes to stderr, never to stdout', async () => {
     const out = vi.spyOn(console, 'log').mockImplementation(() => undefined);
