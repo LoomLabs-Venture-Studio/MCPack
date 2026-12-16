@@ -3,6 +3,7 @@ import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
 import type { Client } from '@modelcontextprotocol/client';
+import { deepenConfig, isConfigSnapshot } from './enforce/snapshot.js';
 import { describeValue } from './roles.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
@@ -81,7 +82,7 @@ export function assertConfigObject(config: unknown): asserts config is object {
 /** A key that can follow a dot in a label: `config.tools`, else `config["a-b"]`. */
 const DOTTED_KEY = /^[A-Za-z_$][\w$]*$/;
 
-function keyLabel(base: string, key: string): string {
+export function keyLabel(base: string, key: string): string {
   return DOTTED_KEY.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
 }
 
@@ -118,16 +119,22 @@ export function ownKeysOnce(source: object, label: string): string[] {
  *   `MCPack: config.<key> could not be read.`
  *
  * A configuration that is not an object is refused first, as by
- * {@link assertConfigObject}. Nested values are not copied here; the role,
- * identity and tool snapshots copy their own parts.
+ * {@link assertConfigObject}. From Phase 21 the snapshot is deep for the data
+ * MCPack reads (`journal`, `keys` given as fields, `manifest`, `enforce`,
+ * `upstreams`, `evidence`'s own fields, `developerApprover`, an inline
+ * `rulebook`): each is copied here, once, into frozen null-prototype objects,
+ * and objects with behaviour are kept by reference (`enforce/snapshot.ts`;
+ * draft §1.5 step 1). The role, identity and tool snapshots copy their own
+ * parts. A snapshot given again is returned as it is.
  *
  * @since v2.0 (Phase 17)
  */
 export function snapshotConfig(config: unknown): Record<string, unknown> {
   assertConfigObject(config);
+  if (isConfigSnapshot(config)) return config as Record<string, unknown>;
   const copy = Object.create(null) as Record<string, unknown>;
   for (const key of ownKeysOnce(config, 'config')) copy[key] = readOnce(config, key, keyLabel('config', key));
-  return copy;
+  return deepenConfig(copy);
 }
 
 /**
