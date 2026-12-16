@@ -2132,7 +2132,7 @@ describe('the startup proof of the stored hold (draft 5.3 "Hold limits" 4; vecto
     const tools = [{ name: tool, description: 'd', inputSchema: { type: 'object' as const }, handler: async () => 'ok' }];
     const roles: Record<string, { tools: string[] }> = { [WORST]: { tools: [tool] } };
     for (const name of alternates) roles[name] = { tools: [tool] };
-    return assemble(
+    return assembleEnforcing(
       {
         roles,
         keys: { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') },
@@ -2178,11 +2178,11 @@ describe('the startup proof of the stored hold (draft 5.3 "Hold limits" 4; vecto
     const rulebook = { version: 1, tools: { [tool]: { needsPlan: false } }, planApproverRole: WORST, planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } } };
     const input = () => ({ ...createBuildBackend(tools as never), serverInfo: { name: 'hs', version: '1.0.0' }, store: createTestMemoryStateStore() });
     const quiet = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    assemble({ ...base, rulebook } as never, input()).handle.destroy();
+    assembleEnforcing({ ...base, rulebook } as never, input()).handle.destroy();
     quiet.mockRestore();
     // With a risk engine and no rulebook every tool is measured: the largest hold with no alternates fits.
     const engine = { name: 'e', version: '1', evaluateCall: () => ({}) } as unknown as RiskEngine;
-    assemble({ ...base, riskEngine: engine } as never, input()).handle.destroy();
+    assembleEnforcing({ ...base, riskEngine: engine } as never, input()).handle.destroy();
   });
 
   it('HS: the startup bound is no smaller than a real hold at its largest (the real sealing, the real fields; eight executions)', async () => {
