@@ -156,6 +156,9 @@ describe('EN-9b: config.enforce is read once, in both modes, and every bound of 
       expect(reading(withLauncher({ [key]: `/${'a'.repeat(4_096)}` }))).toThrow(/must be 1 to 4096 bytes, but it is 4097/);
     }
     expect(reading({ ...enforceFixture(), paths: ['/ok', './no'] })).toThrow(/paths\[1\] must be an absolute path/);
+    // A relative path is shown, cut after 64 characters (21A-13a: the branch 21A-11 left).
+    expect(reading(withLauncher({ cwd: 'relative/x' }))).toThrow('must be an absolute path, but it is "relative/x".');
+    expect(reading(withLauncher({ cwd: `r${'b'.repeat(69)}` }))).toThrow(`must be an absolute path, but it is "r${'b'.repeat(63)}…".`);
     expect(reading({ ...enforceFixture(), upstreamCode: ['/ok', 'no'] })).toThrow(/upstreamCode\[1\] must be an absolute path/);
   });
 

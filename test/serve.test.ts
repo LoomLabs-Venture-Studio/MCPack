@@ -917,6 +917,22 @@ describe('21A-09b: the configuration snapshot is deep and made once', () => {
     expect(() => snapshotConfig({ rulebook: root })).toThrow(/MCPack: config\.rulebook.* is nested too deeply/);
   });
 
+  it('an array\'s own key that isn\'t an index, and an index at or past its length, are skipped: the copy has neither', () => {
+    const named = Object.assign(['a'], { extra: 'x' });
+    const beyond = new Proxy(['a'], {
+      ownKeys: (target) => [...Reflect.ownKeys(target), '7'],
+      getOwnPropertyDescriptor: (target, key) =>
+        key === '7' ? { value: 'beyond', enumerable: true, configurable: true, writable: true } : Reflect.getOwnPropertyDescriptor(target, key),
+      get: (target, key, receiver) => (key === '7' ? 'beyond' : Reflect.get(target, key, receiver)),
+    });
+    const snapshot = snapshotConfig({ rulebook: { named, beyond } }) as { rulebook: { named: unknown[]; beyond: unknown[] } };
+    expect([...snapshot.rulebook.named]).toEqual(['a']);
+    expect(Object.hasOwn(snapshot.rulebook.named, 'extra')).toBe(false);
+    expect(snapshot.rulebook.beyond).toHaveLength(1);
+    expect(Object.hasOwn(snapshot.rulebook.beyond, '7')).toBe(false);
+    expect(Object.keys(snapshot.rulebook.beyond)).toEqual(['0']);
+  });
+
   it('a getter or trap that throws is refused with the read text, never the raw error', () => {
     const journal = { get dir(): string { throw new Error('secret detail'); } };
     expect(() => snapshotConfig({ journal })).toThrow('MCPack: config.journal.dir could not be read.');

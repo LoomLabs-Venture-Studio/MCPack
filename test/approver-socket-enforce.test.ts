@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { EnforceIo } from '../src/enforce/io.js';
-import { judgeSocketDirectory } from '../src/enforce/socket.js';
+import { judgeSocketDirectory, judgeSocketDirectoryOf } from '../src/enforce/socket.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -231,6 +231,24 @@ describe('21A-12b: a given socketPath\'s directory is held to the private set\'s
       }),
     ).toBe("MCPack: the approver socket's directory /x/sock fails the enforce check: / can't be examined (EIO).");
     expect(judgeSocketDirectory('/x/sock', ENFORCE_IO)).toBeUndefined();
+    // 21A-13a (the branches 21A-12b left): a throw without a string code reads `error`; a gate no seam was kept for is
+    // judged on the real system, as judgeSocketDirectory with no seam is.
+    for (const thrown of [5, null, Object.assign(new Error('odd'), { code: 13 })]) {
+      expect(
+        judgeSocketDirectory('/x/sock', {
+          ...ENFORCE_IO,
+          lstat: () => {
+            throw thrown;
+          },
+        }),
+      ).toBe("MCPack: the approver socket's directory /x/sock fails the enforce check: / can't be examined (error).");
+    }
+    const directory = mkdtempSync(join(tmpdir(), 'mcpack-sock-unremembered-'));
+    try {
+      expect(judgeSocketDirectoryOf({}, directory)).toBe(judgeSocketDirectory(directory));
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 
