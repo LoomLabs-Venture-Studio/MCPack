@@ -51,7 +51,7 @@ import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { configFingerprint } from './manifest/fingerprint.js';
-import type { EvidenceFingerprint, FingerprintOptions } from './manifest/fingerprint.js';
+import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput } from './manifest/fingerprint.js';
 import {
   RULEBOOK_BESIDE_MANIFEST,
   UNSEALED_RISK_ENGINE,
@@ -651,6 +651,11 @@ export interface AssembleInput extends AssembleInternals {
        * (`PATH` first, name to value). Held only until the fingerprint is made, then dropped; never stored.
        */
       readonly forwardedEnv?: Readonly<Record<string, string>>;
+      /**
+       * Proxy mode (21A-13a; draft §1.3): each secret file the gate read, its bytes for the route's keyed digest only.
+       * Held until the fingerprint is made, then dropped; the caller zeroes the bytes once startup settles.
+       */
+      readonly secrets?: readonly SecretFileInput[];
     };
   /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
   readonly toolUpstream?: string;
@@ -936,6 +941,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   if (input.upstream?.forwardedEnv !== undefined) FORWARDED_ENVS.set(gate, input.upstream.forwardedEnv);
+  if (input.upstream?.secrets !== undefined) SECRET_FILES.set(gate, input.upstream.secrets);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
   SHUTDOWNS.set(gate, shutdown);
   // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision, and
@@ -1414,6 +1420,9 @@ const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
  * fingerprint is made (the route holds it keyed, never as a value), then dropped.
  */
 const FORWARDED_ENVS = new WeakMap<Gate, Readonly<Record<string, string>>>();
+
+/** A proxy upstream's secret files (21A-13a; draft §1.3), kept like {@link FORWARDED_ENVS} and dropped with it. */
+const SECRET_FILES = new WeakMap<Gate, readonly SecretFileInput[]>();
 
 /**
  * The evidence member of the fingerprint (draft §1.7, A-27, A-32): the sink's name and `destination` (and, for
@@ -2499,6 +2508,7 @@ export async function startAssembled(
   // A journal needs keys (assemble refuses one without), so a keyless deployment has nothing more to start.
   if (assembled.keyProvider === undefined) {
     FORWARDED_ENVS.delete(assembled.gate);
+    SECRET_FILES.delete(assembled.gate);
     reportStartup(assembled, undefined);
     return assembled;
   }
@@ -2513,12 +2523,15 @@ export async function startAssembled(
   }
   // The fingerprint with the key IDs and check values (19-06), before any duty starts.
   const forwardedEnv = FORWARDED_ENVS.get(assembled.gate);
+  const secretFiles = SECRET_FILES.get(assembled.gate);
   const fingerprintOptions: FingerprintOptions = {
     evidence: evidenceFingerprint(assembled),
     ...(forwardedEnv === undefined ? {} : { forwardedEnv }),
+    ...(secretFiles === undefined ? {} : { secretFiles }),
   };
   const fingerprint = configFingerprint(assembled, keys, fingerprintOptions);
   FORWARDED_ENVS.delete(assembled.gate);
+  SECRET_FILES.delete(assembled.gate);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
     slot.ring = keys.content;

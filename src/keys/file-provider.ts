@@ -103,6 +103,26 @@ export function ownFinding(stats: OwnStats, directory = false): FileFinding | un
   return undefined;
 }
 
+/**
+ * What a refusal says of a file {@link readCheckedFile} didn't trust, as the key file's refusal says it (21A-13a: a
+ * proxy upstream's secret files; draft §1.3): `is a symbolic link`, `is not a regular file`, `is readable or writable
+ * by group or others (mode 644)`, `is not owned by the user running MCPack`.
+ *
+ * @internal
+ */
+export function checkedFileReason(finding: FileFinding): string {
+  switch (finding.kind) {
+    case 'symlink':
+      return 'is a symbolic link';
+    case 'type':
+      return 'is not a regular file';
+    case 'mode':
+      return `is readable or writable by group or others (mode ${finding.mode.toString(8)})`;
+    case 'owner':
+      return 'is not owned by the user running MCPack';
+  }
+}
+
 /** `open` refused to follow a link: `ELOOP` on Linux and macOS, `EMLINK` on the BSDs. */
 export function isLinkRefusal(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
