@@ -63,7 +63,21 @@ Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-
 
 ## Accumulated Context
 
+- **Phase 22 (board, 2026-12-14): open-source security hygiene.** `SECURITY.md` with private reporting (GitHub security advisories); a publishing rule for the public repo (no unfixed holes in released versions in public files until patched; no deployment rulebooks, keys or private detectors in the repo); the `license` field in `package.json`. The repository stays public and MIT: the guarantees don't depend on secrecy, and the evadable heuristics (risk scoring, flow detection) are pluggable so deployments can keep their own private. See `ROADMAP.md`, Phase 22.
+
+- **LIVE TEST AFTER THE PHASES (board, 2026-12-13):** once Phase 21's `_meta` design is built (Q7: progress relay, tracing keys, per-tool allow-list in enforce, pass-through in watch, reserved keys stripped, results cleaned), test it live with real clients (Claude Code, Claude Desktop and others) after the 2.0 phases are finished, before the release.
+
 - **TO CHECK LATER AND RETEST (board, 2026-12-13): CI's durable latency step is flaky on GitHub's runners.** The Phase 20 merge's run (48996579163) failed `latency` on a 3.4 s runner flush (32 calls refused by the 2 s durable wait) and passed on rerun; PR #10 (docs only) failed the same job on a durable cell's upper bound (G0′d N=32, 60.8 against 51.7 ms). Retest on `main` several times to measure the failure rate, then decide the fix with the board. Details: `20-PHASE-GATE.md`, Phase 22 carry list item 18.
+
+- Phase 22 carry (21A round 4, board 2026-12-15): a content-key switch whose carried list doesn't fit one journal record (more than 95 usage windows or 90 admission records) is refused at startup in 21A; partitioning the carried list, the snapshot restating `mcpack/carried` past 4 MiB of state, and whether a switch should carry creation-rate debt alone (today it doesn't) come here (`21A-CONTRACTS-DRAFT.md` §2.3, §15).
+
+- Phase 22 carry (21A round 4, board 2026-12-15): the reference file sink doesn't notice a file replaced (a same-name link) while it holds it open; check it with the cross-process file-sink lock. Until then the docs say not to rotate or replace files in the evidence directory while MCPack runs (§1.4, C21A-R4-6).
+
+- Phase 22 carry, **before the 2.0 release** (21A round 4): a running copy's unlocked reads stop silently at a batch of a newer journal format (`src/journal/catch-up.ts:281`); make them stop the copy as at startup, where 21A already refuses a newer format with its own message and no truncation offer, in `mcpack journal verify` and `accept-truncation` too (§4; round 5). 2.0 is the older copy at the next format change.
+
+- 2.1 carry, **first item** (board, 2026-12-16): held calls answered as MCP tasks (`io.modelcontextprotocol/tasks`), off by default; research in `.planning/MCP-TASKS-SPIKE.md`, decision in `MCP-TASKS-FOR-HOLDS.md`.
+
+- 2.1 carry (21A round 4, board 2026-12-15): exact answers after a hold or plan write times out. 21A answers `UNAVAILABLE` (outcome unknown; no retry advice, since a late hold can be approved and run before a retry) with no record; a retry after the original was approved makes a fresh hold, a dedupe hit can read a queued hold that never lands, and a plan that lands late is orphaned until it expires (§2.7).
 
 ### Open items from Phase 18 (moved from `18-CARRY.md` by 18-21, 2026-12-09)
 

@@ -58,7 +58,8 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09) (merged to `main` 2026-12-09, PR #3)
 - [x] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (merged to `main` 2026-12-11, PR #4)
 - [x] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once (merged to `main` 2026-12-12, PR #9)
-- [ ] **Phase 21: Response hook and watch-only mode** - Responses can only raise risk; watch-only mode; enforce mode requires a separate OS user; ADR-004 frozen
+- [ ] **Phase 21A: Separate-user enforcement, watch mode and `_meta`** - Enforce mode only with a separate OS user (else watch, one mode per deployment); watch-only mode; `_meta` forwarded under rules; the release guard's last switch
+- [ ] **Phase 21B: Response hook, sessions and cross-tool rules** - Responses can only raise risk; per-person sessions; cross-tool data flow; the four guarantees; ADR-004 frozen for 2.0.0
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
 
 ## Phase Details
@@ -316,27 +317,42 @@ Independent-review fixes (D-20-21), three rounds:
 - [x] 20-RV-12 — plan admission's record-size checks
 - [x] 20-RV-13 — shutdown's `quiet` waits for checkpoint appends (merged at `7c4f97c`)
 
-### Phase 21: Response hook and watch-only mode
-**Goal**: Responses can raise the risk of a session, a deployment can run the gate without blocking anything, and enforce mode is available only where the agent can't act as the gate's OS user.
+### Phase 21A: Separate-user enforcement, watch mode and `_meta`
+**Goal**: A deployment can run the gate without blocking anything, enforce mode is available only where the agent can't act as the gate's OS user, and `_meta` reaches upstreams under rules.
 **Depends on**: Phase 20
-**Requirements**: REQ-v2-response-hook, REQ-v2-watch-mode, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze, R-34, FU-14, FU-15
+**Requirements**: REQ-v2-watch-mode, R-34, FU-14, FU-15
+**Board decisions** (2026-12-14): Phase 21 split into 21A and 21B after three review rounds of one combined contracts draft; multi-step approvals (two engines holding one call for different approvers) deferred to 2.1, refused in 2.0. Board answers Q1 to Q7, Q12 and Q14 (`21-CONTEXT.md`) apply here.
 **Success Criteria** (what must be TRUE):
-  1. Watch-only mode runs the end-to-end example with a full evidence trail and zero calls blocked on risk; role-denied calls are still denied; forwarded calls match a gate-off run byte for byte, tested separately from the watch-mode verdicts.
-  2. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
-  3. The enforce-mode startup check works: with a separate OS user owning the journal, keys, configuration and upstream credentials, and a fixed launcher, the gate enforces; otherwise it runs in watch mode and says so in the log, a metric and its writer record (ADR-001 T-J2, T-J4 to T-J6); the docs name the approval channel for another device or account and the `sudo` condition (FU-14, FU-15).
-  4. ADR-004 is final for 2.0.0.
-**Carry from Phase 19** (the board's release-guard decision, 2026-12-10; `19-PHASE-GATE.md` "Release guard decision"): once the separate-OS-user start-up check of success criterion 3 is built and tested, set `package.json` `mcpack.sameUserCheckReady` to `true`, with the board's OK, and change `test/release-guard.test.ts`'s case for the repository in the same commit. Until then the release guard refuses to publish.
+  1. Watch-only mode runs the end-to-end example with a full evidence trail and zero calls blocked on risk; role-denied calls are still denied; forwarded calls match a gate-off run byte for byte (within the documented `_meta` and key-limit scope), tested separately from the watch-mode verdicts.
+  2. The enforce-mode startup check works: with a separate OS user owning the journal, keys, configuration and upstream credentials, and a fixed launcher, the gate enforces; otherwise it runs in watch mode and says so in the log, a metric and its writer record (ADR-001 T-J2, T-J4 to T-J6); one effective mode per deployment and generation; the docs name the approval channel for another device or account and the `sudo` condition (FU-14, FU-15).
+  3. Caller `_meta` follows the board's Q7 design: progress relayed, tracing keys forwarded, other keys allow-listed per tool in enforce and passed through in watch, reserved keys stripped, results cleaned.
+**Carry from Phase 19** (the board's release-guard decision, 2026-12-10; `19-PHASE-GATE.md` "Release guard decision"): once the separate-OS-user start-up check of success criterion 2 is built and tested, set `package.json` `mcpack.sameUserCheckReady` to `true`, with the board's OK, and change `test/release-guard.test.ts`'s case for the repository in the same commit. Until then the release guard refuses to publish.
+**Plans**: TBD
+
+### Phase 21B: Response hook, sessions and cross-tool rules
+**Goal**: Responses can raise the risk of a person's session, data copied between tools is caught, the four guarantees are proven, and ADR-004 is final for 2.0.0.
+**Depends on**: Phase 21A
+**Requirements**: REQ-v2-response-hook, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze
+**Board decisions**: answers Q8 to Q11 and Q13 (`21-CONTEXT.md`) apply here; its own contracts draft and review rounds. If its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the fallback (board's call then).
+**Success Criteria** (what must be TRUE):
+  1. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
+  2. The cross-agent data-flow tests pass: grouped agents are caught, the ungrouped gap is shown and documented.
+  3. ADR-004 is final for 2.0.0.
 **Plans**: TBD
 
 ### Phase 22: Hardening, docs and the 2.0.0 release
 **Goal**: The release is audited, documented and published.
-**Depends on**: Phase 21
+**Depends on**: Phase 21B
 **Requirements**: REQ-v2-threat-audit, REQ-v2-perf-verify, REQ-v2-docs, REQ-v2-migration-guide, REQ-v2-core-zero-deps, REQ-v2-v11-maintenance, REQ-v2-publish
 **Success Criteria** (what must be TRUE):
   1. The threat model is updated from Phases 17–21 and the `/gsd-secure-phase` audit passes; the gate's inputs (tool calls, `declare_intent`, the approver API, raw ingress) are fuzzed.
   2. The release candidate meets the latency budget on Linux CI storage and on the reference machine, on protocol 2026-07-28.
   3. The README leads with control; the docs and the v1 → v2 migration guide cover every breaking change and every documented limit; the v1.1.x maintenance policy is published.
   4. After the board checkpoint, `@llvs/mcpack@2.0.0` and the open-source adapter packages are published, with core at zero runtime dependencies.
+**Open-source security hygiene** (board, 2026-12-14; the repository stays public, MIT):
+  - `SECURITY.md` with private vulnerability reporting through GitHub security advisories: a vulnerability in a released version is fixed before it is described in public, never first in an open issue, plan or state file.
+  - A publishing rule for the public repository, written into the docs and the contributor guidance: design reviews of unbuilt work may be public; a known, unfixed hole in a released version stays out of `.planning/` and other public files until patched; deployment material (real rulebooks, manifests, keys, custom risk engines and detectors) never enters the repository.
+  - `package.json` gains its `license` field (`MIT`), so npm and GitHub show the license.
 **Plans**: TBD
 
 ### Board inputs on the critical path

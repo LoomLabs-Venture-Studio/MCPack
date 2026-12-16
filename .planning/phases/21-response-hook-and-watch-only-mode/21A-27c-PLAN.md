@@ -1,0 +1,118 @@
+---
+phase: 21-response-hook-and-watch-only-mode
+plan: 27c
+type: execute
+wave: 5
+depends_on: ["21A-15", "21A-20", "21A-24b", "21A-25", "21A-26", "21A-27b"]
+files_modified:
+  - docs/enforce-mode.md
+  - docs/watch-mode.md
+  - docs/journal.md
+  - docs/approvals.md
+  - docs/proxy.md
+  - docs/evidence.md
+  - docs/analytics.md
+  - docs/index.md
+  - mkdocs.yml
+  - README.md
+  - docs/docs.md
+  - CHANGELOG.md
+  - test/docs-links.test.ts
+autonomous: true
+board_checkpoint: "Stop before saying anything the board hasn't signed: the docs may not promise 21B's response hook, a cluster mode or Windows support, and may not say the separate-user check proves what the draft says it doesn't (the check reads what the machine says; a determined administrator can still lie to it)."
+requirements:
+  - R-34
+  - FU-14
+  - FU-15
+  - REQ-v2-watch-mode
+must_haves:
+  truths:
+    - "`docs/enforce-mode.md` explains the choice (config.enforce means enforce), the layout and the one grant (§1.3), the launcher, `secretFiles`, the Node option allow-list, `mcpack enforce check` with the 11 check IDs and their four statuses, `declared` and what it means, WSL and macOS, the developer-approver rule, and the startup lines and metrics; every command in it is paste-ready with real values"
+    - "`docs/watch-mode.md` states what watch records and what it blocks (the §2.1 table), `wouldBe` and `cumulativeSkipped`, what is not predicted (cumulative quotas, plan admission), the `_meta` rules and the per-tool allow-list, the byte-identity scope of §3.9, and the progress relay; and says plainly that a same-user agent can bypass any gate, that watch is a record and not a block"
+    - "`docs/proxy.md:63`'s sentence on `_meta` is rewritten to what 21A does; the other pages named in the file list carry only the changes 21A made (journal format 2, the generation fence, `argHash`, two sources holding, the legacy pass, the key-switch carried list, `toolError`, the progress relay, evidence `meta`, `destination`)"
+    - "`README.md` and `docs/docs.md` stay byte-identical (`cmp`); README links to repo files are absolute GitHub URLs; the CHANGELOG's 'Upgrade notes (2.0.0 in progress)' lists each breaking change and known limit 21A made (the code plans added their own lines; this plan orders and completes them)"
+---
+<objective>
+The operator documents (§9; G21A-13; B-21A-35 to 37's prose). Written after the behaviour is built and the CI job is green, so every command in it was run.
+
+Nothing here promises 21B, Phase 22 or 2.1 items beyond one line each under "Not in 2.0 yet".
+</objective>
+
+<context>
+@.planning/phases/21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md (signed 2026-12-16; it binds this plan: where this plan and the draft differ, the draft wins)
+@.planning/phases/21-response-hook-and-watch-only-mode/21-CONTEXT.md (the board's answers and decisions)
+@.planning/phases/21-response-hook-and-watch-only-mode/21A-PLAN-OUTLINE.md (waves, merge order for shared files, the questions the CTO answered)
+
+**Shell rule.** Begin every command with `. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && `. Commit per task as `type(21A-27c): ...` (type: feat, fix, refactor, test, docs, chore); never `git commit -a`.
+
+**Branch.** `plan/21a-27c-operator-docs` from `feat/21a-enforce-watch-meta`, in its own worktree. Rebase on the phase branch before merging; merge into it without asking (D-21-01). The phase PR's merge into `main` stops for the board.
+
+**Rules every plan keeps.**
+- No new npm dependency. No new environment variable (the draft adds none; any other needs the board).
+- No secret-shaped literals in tests, even fake ones: build them at run time (GitHub push protection rejects them).
+- Grep every changed file against `~/mcpack-local/private-terms.txt`: `git diff --name-only feat/21a-enforce-watch-meta... | xargs -r grep -n -i -f ~/mcpack-local/private-terms.txt` finds 0 hits.
+- Short test timeouts only for tests whose subject is a timeout; every multi-process test gets at least 30 s. Time every interval with `performance.now()`, never `Date.now()` (the board's WSL2 wall clock steps back about 2.6 s every 32 s).
+- Test first: each behaviour gets a test that fails on the phase branch's head before the change; commit on green only; the 99% statement floor holds.
+- CHANGELOG: one line under "Upgrade notes (2.0.0 in progress)" for each B-21A item this plan lands (keep both sides on a conflict). A rule ID written for the first time goes into `docs/evidence-rules.md` and `test/evidence-vocabulary.test.ts` in this plan.
+- Where the code can't be built as the draft says, or a signed format or decision would change, stop and report to the CTO. Don't decide.
+@docs/ (the existing pages and their tone), `mkdocs.yml`, `CHANGELOG.md` ("Upgrade notes (2.0.0 in progress)"), `test/harness/separate-user/` (21A-25: the grant and layout as built), `test/fixtures/enforce/` (the launcher)
+Draft §9 in full, §1.3, §1.6 to §1.11, §2.1, §2.5, §2.8, §3.9, §6 (the product text for the startup lines).
+</context>
+
+<tasks>
+
+<task type="auto">
+  <name>Task 1: enforce-mode.md and watch-mode.md</name>
+  <files>docs/enforce-mode.md, docs/watch-mode.md, mkdocs.yml</files>
+  <read_first>
+    - The draft sections listed in the context; the built check's own report text (run `mcpack enforce check` against the fixture and copy the real output)
+  </read_first>
+  <action>
+    Write both pages. Every command and every sample output comes from a real run (paste the run's output; the account names are the CI harness's). The pages carry the draft's honesty about limits: what `declared` means, what the check can't see, what watch can't predict, that nothing here defends against a same-user agent in watch.
+    - `docs/enforce-mode.md` also states, each from the draft (plan check M23): the trust assumption of N18 (the gate user's account is the boundary, and what the check can't see); upstreams of different trust belong behind different gates; rehearsals and the watch-to-enforce move (a new generation, copies stopped first); N14; N20 and the `UNAVAILABLE` text; that evidence files are not to be rotated by hand; the section-10 items marked unverified (WSL's own account rules say 'unverified' until 21A-28 answers them).
+  </action>
+  <verify>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/docs-links.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && grep -c "mcpack enforce check" docs/enforce-mode.md</automated>
+  </verify>
+  <acceptance_criteria>
+    - Every check ID and status in the draft appears once, with what causes it; every startup line of §1.6 appears verbatim.
+    - mkdocs nav includes both pages; no private term; no invisible character.
+  </acceptance_criteria>
+  <done>An operator can set up enforce and read watch from these two pages.</done>
+</task>
+
+<task type="auto">
+  <name>Task 2: The existing pages, README, CHANGELOG</name>
+  <files>docs/journal.md, docs/approvals.md, docs/proxy.md, docs/evidence.md, docs/analytics.md, docs/index.md, README.md, docs/docs.md, CHANGELOG.md, test/docs-links.test.ts</files>
+  <read_first>
+    - `docs/proxy.md` around line 63; the CHANGELOG's upgrade notes as the code plans left them
+  </read_first>
+  <action>
+    Update each page with only what 21A changed (list in the must_haves). README gets the watch/enforce choice in its quick start and the new pages' links as absolute GitHub URLs; copy it to `docs/docs.md` (`cmp` must pass). Order the CHANGELOG's upgrade notes by importance: `config.mode` removal, `ApprovalRefusal` `'watch_mode'`, journal format 2 (a Phase 20 copy can't read it; the notes say so and name no downgrade steps, because none is in the signed draft: moving back means restoring a backup made before the upgrade), `Principal` limits, `toolError`, required `wouldDeny` and `wouldHold`, the `_meta` behaviour change (RA-11 reversed), the legacy pass, the key-switch limit. `test/docs-links.test.ts` (new, small): every relative link in `docs/*.md` resolves to a file in the nav or the tree.
+    - Page-by-page checklist (plan check M23): `docs/journal.md` gains stopping older copies before the first 21A start, journal format 2, and a 'Switching keys' section (the key-switch limit of 21A-18); `docs/evidence.md:296` and `:300` lose the 'unrecorded' calls-continue text (D9 refuses in both modes now; `SwitchReport.unrecorded` stays described where it concerns key switches); `docs/approvals.md` gets the late-hold note (a hold made by one holder set, `hold.approvers_incompatible`); `docs/proxy.md:63` is rewritten for the `_meta` rule (RA-11 reversed) and the passthrough page of 21A-21b's tests agrees.
+  </action>
+  <verify>
+    <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/docs-links.test.ts && npm run typecheck && npm run typecheck:test && npm run build && npm run test:coverage && npm run check:invisible && cmp README.md docs/docs.md</automated>
+  </verify>
+  <acceptance_criteria>
+    - Each breaking change and known limit the code plans' summaries recorded appears in the CHANGELOG once (a checklist in the summary).
+    - `cmp README.md docs/docs.md` passes; `docs/proxy.md` no longer says `_meta` is dropped.
+  </acceptance_criteria>
+  <done>The docs describe 2.0 as built, with its breaking changes listed.</done>
+</task>
+
+</tasks>
+
+<threat_model>
+| Threat ID | Category | Component | Disposition | Mitigation |
+|---|---|---|---|---|
+| T-21A-27c-01 | Repudiation | The docs overstate what the check or watch gives | mitigate | Draft's limits restated; every command run; board stop on anything unsigned |
+</threat_model>
+
+<success_criteria>
+Operators have the pages the draft's §9 lists, and the CHANGELOG is complete for 21A.
+</success_criteria>
+
+<output>
+After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-27c-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
+</output>

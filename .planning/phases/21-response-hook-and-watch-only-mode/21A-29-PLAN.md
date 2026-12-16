@@ -1,0 +1,121 @@
+---
+phase: 21-response-hook-and-watch-only-mode
+plan: 29
+type: execute
+wave: 5
+depends_on: ["21A-24b", "21A-25", "21A-26", "21A-27a", "21A-27b", "21A-27c", "21A-28"]
+files_modified:
+  - .planning/phases/21-response-hook-and-watch-only-mode/21A-PHASE-GATE.md
+  - .planning/STATE.md
+  - .planning/ROADMAP.md
+  - .planning/REQUIREMENTS.md
+  - CLAUDE.md
+  - package.json
+  - scripts/release-guard.mjs
+  - test/release-guard.test.ts
+  - docs/enforce-mode.md
+autonomous: false
+board_checkpoint: "BOARD STOPS: (1) a judged latency run that misses a limit (the runs themselves are unconditional); (2) a review finding that would change a signed contract or decision; (3) the merge of the phase PR into main; (4) `sameUserCheckReady` -> true, only on the board's explicit OK after Q14's evidence, in its own commit. Review findings that need no contract change are fixed or logged by the CTO (D-21-21, at most three rounds) and are not a stop."
+requirements:
+  - REQ-v2-watch-mode
+  - R-34
+  - FU-14
+  - FU-15
+must_haves:
+  truths:
+    - "The full gate passes on the phase branch's head: build, typecheck, typecheck:test, `test:coverage` (99% statements), `check:invisible`, `test:multi`, the `ph2-timing` command, the latency quick cells (gated and durable), `rc18` and `rc19` self-checks, `rc21a` self-check, `npm run example:e2e` and every fault, `cmp README.md docs/docs.md`, and the private-terms grep over the whole diff against main; every CI job is green on the PR (including `separate-user`), each job's own command run locally (`journal-multi`, `journal-macos` on the board's Mac if available, `latency`, `e2e-example` with all 11 faults, `npm audit`, zero runtime dependencies)"
+    - "The MRTR and MCP-tasks drafts and the SDK release are checked once more at close-out, with the result in the gate file (D-21-23's start-of-phase check is done; 21A-21b's SDK facts are checked in that plan)"
+    - "Independent reviews (D-21-21) of the contracts implementation: a Gemini review in an isolated clone, plus a fresh-Claude pass on the separate-user check and the `_meta` rules; findings fixed or logged by the CTO with a decision; the review scope is the whole diff against main, in this order: Gemini in an isolated clone, then a fresh Claude pass"
+    - "Judged latency (N9) is not conditional: the close-out runs the judged gated run (`npx tsx test/harness/latency-v2.ts --gated --reps 15 --limits board`, Node 22.23.3, idle machine) and the judged durable run (`--durable --reps 15 --limits board`); a miss stops for the board; the durable cell that failed in Phase 20 (with a plan, N=32: upper bound 39.2 ms against a 32.12 ms limit) is reported against Phase 20's and Phase 19's figures and a repeat failure is a stop; all figures are in the gate file"
+    - "`sameUserCheckReady` is flipped to `true` only on the board's explicit OK, in a commit that changes nothing else; until then the release guard blocks publishing and the gate file says so"
+---
+<objective>
+Phase 21A's close-out: the gate, the reviews, the judged-latency decision, the phase gate file and the docs of record (D-21-21, D-21-23, N9; Q14). The merge into `main` stops for the board.
+</objective>
+
+<context>
+@.planning/phases/21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md (signed 2026-12-16; it binds this plan: where this plan and the draft differ, the draft wins)
+@.planning/phases/21-response-hook-and-watch-only-mode/21-CONTEXT.md (the board's answers and decisions)
+@.planning/phases/21-response-hook-and-watch-only-mode/21A-PLAN-OUTLINE.md (waves, merge order for shared files, the questions the CTO answered)
+
+**Shell rule.** Begin every command with `. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && `. Commit per task as `type(21A-29): ...` (type: feat, fix, refactor, test, docs, chore); never `git commit -a`.
+
+**Branch.** `plan/21a-29-closeout` from `feat/21a-enforce-watch-meta`, in its own worktree. Rebase on the phase branch before merging; merge into it without asking (D-21-01). The phase PR's merge into `main` stops for the board.
+
+**Rules every plan keeps.**
+- No new npm dependency. No new environment variable (the draft adds none; any other needs the board).
+- No secret-shaped literals in tests, even fake ones: build them at run time (GitHub push protection rejects them).
+- Grep every changed file against `~/mcpack-local/private-terms.txt`: `git diff --name-only feat/21a-enforce-watch-meta... | xargs -r grep -n -i -f ~/mcpack-local/private-terms.txt` finds 0 hits.
+- Short test timeouts only for tests whose subject is a timeout; every multi-process test gets at least 30 s. Time every interval with `performance.now()`, never `Date.now()` (the board's WSL2 wall clock steps back about 2.6 s every 32 s).
+- Test first: each behaviour gets a test that fails on the phase branch's head before the change; commit on green only; the 99% statement floor holds.
+- CHANGELOG: one line under "Upgrade notes (2.0.0 in progress)" for each B-21A item this plan lands (keep both sides on a conflict). A rule ID written for the first time goes into `docs/evidence-rules.md` and `test/evidence-vocabulary.test.ts` in this plan.
+- Where the code can't be built as the draft says, or a signed format or decision would change, stop and report to the CTO. Don't decide.
+Phase 20's `20-PHASE-GATE.md` (the shape), `.planning/STATE.md` and `ROADMAP.md` (21A rows), `CLAUDE.md` ("What This Is", "Known Issues"), `scripts/release-guard.mjs` and `test/release-guard.test.ts:188-196`, the memory notes `feedback_mirror_ci_in_merge_gates.md`, `feedback_independent_ai_reviews.md`, `project_latency_runs.md`, `feedback_check_ci_after_push.md`.
+</context>
+
+<tasks>
+
+<task type="auto">
+  <name>Task 1: Gate, checks and reviews</name>
+  <files>.planning/phases/21-response-hook-and-watch-only-mode/21A-PHASE-GATE.md</files>
+  <read_first>
+    - `20-PHASE-GATE.md`; the CI file's job list (mirror every job's command locally, not only the tests)
+  </read_first>
+  <action>
+    Run the gate as the must_haves list it, paste each command's last lines into the gate file. Re-check MRTR and MCP tasks. Prepare the review packages (the diff against main, `21A-CONTRACTS-DRAFT.md`, the question list); the CTO sends them (the board's Gemini route needs an isolated clone; Codex is blocked). Record each finding with a decision. Quick latency cells: record each cell's margin to its limit (collected from the plans' summaries), then run the judged gated and durable runs unconditionally; a miss stops for the board. Apply the findings of 21A-28 (WSL and macOS) to `docs/enforce-mode.md` (plan check M22).
+  </action>
+  <verify>
+    <automated>npm run build && npm run typecheck && npm run typecheck:test && npm run test:coverage && npm run check:invisible && npm run test:multi && cmp README.md docs/docs.md</automated>
+  </verify>
+  <acceptance_criteria>
+    - Every command in the must_haves has its output in the gate file; every CI job on the PR is green (record the run URL).
+    - The private-terms grep over `git diff main...HEAD` is 0.
+  </acceptance_criteria>
+  <done>The gate file shows the phase green and what's open for the board.</done>
+</task>
+
+<task type="checkpoint:decision" gate="blocking">
+  <decision>Judged-latency misses, if any; review findings that would change a signed contract, if any; `sameUserCheckReady`.</decision>
+  <context>The gate file lists the judged figures, the review findings and Q14's three items: the CI job green, the board's WSL and macOS runs, and the review.</context>
+  <options>
+    <option id="flip"><name>Flip `sameUserCheckReady`</name><pros>Releases stop being blocked by this switch</pros><cons>Irreversible in effect once 21B ships and 2.0 is published</cons></option>
+    <option id="hold"><name>Leave it false</name><pros>The guard stays on until 21B</pros><cons>Nothing else</cons></option>
+  </options>
+  <resume-signal>The board's explicit word for each of the three.</resume-signal>
+</task>
+
+<task type="auto">
+  <name>Task 2: Records of the phase</name>
+  <files>.planning/STATE.md, .planning/ROADMAP.md, .planning/REQUIREMENTS.md, CLAUDE.md, package.json</files>
+  <read_first>
+    - Phase 20's close-out commits for what a phase's records change
+  </read_first>
+  <action>
+    Update STATE.md (21A done, 21B next, the carry list: what 21A deferred), ROADMAP.md (21A's row and criteria status), REQUIREMENTS.md (the IDs 21A closes), and CLAUDE.md ("What This Is", Architecture additions for `src/enforce/` and `src/meta/`, Key Patterns for watch, `_meta`, the generation fence, the check; Known Issues; test counts from the final run). Flip `mcpack.sameUserCheckReady` to `true` in `package.json` in its own commit and only on the board's explicit OK; the same commit updates `test/release-guard.test.ts:188-196` and the guard's refusal texts in `scripts/release-guard.mjs:48-56`, and nothing else (add both files to the plan's files; plan check M22). The carry list in STATE.md is itemised: the `argHash` decision's outcome, 21B's items, Phase 22's items, what 21A deferred. Open the draft PR to `main` and stop.
+  </action>
+  <verify>
+    <automated>npm run build && npm test -- test/release-guard.test.ts</automated>
+  </verify>
+  <acceptance_criteria>
+    - The records match what was built (test counts from the final run); the flag is unchanged unless the board said so, and its commit changes only the flag and its test.
+    - The PR is a draft; nothing is merged or pushed to `main`.
+  </acceptance_criteria>
+  <done>The phase is recorded and waiting on the board to merge.</done>
+</task>
+
+</tasks>
+
+<threat_model>
+| Threat ID | Category | Component | Disposition | Mitigation |
+|---|---|---|---|---|
+| T-21A-29-01 | Elevation | The release guard's second switch flipped without the board's OK | mitigate | Own commit, explicit OK, test updated with it |
+| T-21A-29-02 | Repudiation | A green local gate hides a red CI job | mitigate | Every CI job's command run locally; every PR job read |
+</threat_model>
+
+<success_criteria>
+21A is gated, reviewed, recorded and waiting on the board's merge.
+</success_criteria>
+
+<output>
+After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-29-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
+</output>
