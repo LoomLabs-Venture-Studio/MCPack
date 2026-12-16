@@ -98,6 +98,7 @@ import { join } from 'node:path';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
+import { isFencedBatch } from '../evidence/buffer.js';
 import type { Checkpoint } from '../evidence/sink.js';
 import { SampleWindow, round3 } from '../metrics.js';
 import type { MCPackMetrics } from '../metrics.js';
@@ -1186,6 +1187,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       keys: new Set([...Object.keys(batch.expect ?? {}), ...Object.keys(batch.put)]),
       durable: queued.durable,
       decides,
+      fenced: isFencedBatch(batch),
       notAfter: batch.notAfter,
       bytes: payload,
       done: (records, at) => done(queued, records, at),
@@ -1284,6 +1286,20 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (supersededBy !== null && record.generation <= supersededBy) return;
     supersededBy = record.generation;
     options.onSuperseded?.(record.generation);
+  };
+
+  /**
+   * After every catch-up (21A-04; draft 1.7 part 1): the highest generation the tally names against this copy's. A
+   * compaction's `mcpack/writers` record raises it without any `writer` record in the file, so this is what
+   * supersedes a copy that was paused across one. Once per generation, as {@link noteWriterRecord}.
+   */
+  const noteTally = (): void => {
+    const mine = identity.generation;
+    const highest = writers.generation;
+    if (mine === null || highest === null || highest <= mine) return;
+    if (supersededBy !== null && highest <= supersededBy) return;
+    supersededBy = highest;
+    options.onSuperseded?.(highest);
   };
 
   /** One batch another copy wrote, validated by catch-up: into the view and the indexes, as recovery applies them. */
@@ -1385,6 +1401,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       throw failedWith('SETTING_CHANGED', `the journal's hash setting changed under this copy to ${now.alg} with "${now.contentKeyId}" and "${now.principalKeyId}".`);
     }
     if (keys !== null) revalidate(keys);
+    noteTally();
   };
 
   let stopLogged = false;
@@ -1654,6 +1671,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           ...(options.flushStamps === undefined ? {} : { stamped: options.flushStamps }),
         },
         beforeWrite,
+        superseded: () => supersededBy !== null,
         othersActive: () => clock.now() - othersAt < OTHERS_ACTIVE_MS,
         beforeLock: () => catchUp(),
         onPrepended(records, at) {

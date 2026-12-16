@@ -55,7 +55,7 @@ import { JournalFailedError } from '../journal/fileops.js';
 import type { MCPackMetrics } from '../metrics.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
 import type { Digest } from '../crypto/digest.js';
-import { buildGateEvidence, EVIDENCE_PREFIX, withRecords } from '../state/records.js';
+import { buildGateEvidence, EVIDENCE_PREFIX, OUTBOX_PREFIX, withRecords } from '../state/records.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, StateStore } from '../state/store.js';
 import type { EvidenceProfile } from './profile.js';
 
@@ -130,6 +130,39 @@ export function isOrdinaryBatch(batch: CommitBatch): boolean {
     return true;
   }
   return false;
+}
+
+/** The evidence phases of an approver's decision and of a dead-letter action. */
+const DECISION_PHASES: ReadonlySet<string> = new Set(['approval', 'dead_letter']);
+
+/**
+ * Whether the generation fence stops a batch (21A-04; draft 1.7 part 3): it
+ * is ordinary; or it writes state (any `put` outside `evidence/` and
+ * `outbox/`) together with an `approval` or `dead_letter` record, whatever
+ * its outcome (every approver decision and dead-letter action that changes a
+ * hold, call or plan); or it writes state together with a `plan` record whose
+ * outcome is `deny` (a refusal that takes a creation-rate token writes the
+ * person's admission record beside it). A refusal that only writes evidence is
+ * not fenced, nor are what a run leaves behind, the sweep's expiry or a gate
+ * record. Judged when the batch is queued.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function isFencedBatch(batch: CommitBatch): boolean {
+  if (isOrdinaryBatch(batch)) return true;
+  let writesState = false;
+  let decision = false;
+  for (const key of Object.keys(batch.put)) {
+    if (key.startsWith(OUTBOX_PREFIX)) continue;
+    if (!key.startsWith(EVIDENCE_PREFIX)) {
+      writesState = true;
+      continue;
+    }
+    const record = batch.put[key] as Partial<Record<'outcome' | 'phase', unknown>> | null;
+    if (record === null || typeof record !== 'object') continue;
+    if (DECISION_PHASES.has(String(record.phase)) || (record.phase === 'plan' && record.outcome === 'deny')) decision = true;
+  }
+  return writesState && decision;
 }
 
 /**
