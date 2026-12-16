@@ -1349,9 +1349,11 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
 
   it('RC-V2: the later records of a held call, pinned at their attainable maxima (vectors S, A, L; draft §5.3): each fits with worst escaping, so a change that grows one fails here before an admitted hold\'s record can become unwritable', () => {
     const store = shapedStore('raw', 'u'.repeat(64));
-    let n = 1_000;
-    while (Buffer.byteLength(JSON.stringify({ effect: worstText(n) })) > PERSISTED_LIMITS.factsBytes) n -= 1;
-    const facts = { effect: worstText(n) };
+    // The legal maxima (21A-27b): `facts` of exactly 1,024 bytes of JSON (168 control characters, 6 bytes each, and 3 ASCII)
+    // and a plan ID of 27 characters on every record, since a call held under a plan's handle carries both.
+    const facts = { effect: `${worstText(168)}eee` };
+    expect(Buffer.byteLength(JSON.stringify(facts), 'utf8')).toBe(PERSISTED_LIMITS.factsBytes);
+    const planId = `plan_${'A'.repeat(22)}`;
     const digest = `sha384:${'0'.repeat(96)}` as const;
     const key = `hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}` as KeyedDigest;
     const later = (phase: string, extra: Record<string, unknown> = {}): CallerEvidenceRecord =>
@@ -1360,6 +1362,7 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
         phase,
         decisionId: `dec_AAAAAAAAAAAAAAAAAAAAAA.${phase}`,
         holdId: `hold_${'h'.repeat(32)}`,
+        planId,
         facts,
         ...extra,
       }) as unknown as CallerEvidenceRecord;
@@ -1378,10 +1381,10 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     const completed = sizeOf(store, later('completed', { toolError: true }));
     const uncertain = sizeOf(store, later('uncertain'));
     const expired = sizeOf(store, later('expired'));
-    expect([completed, uncertain, expired]).toEqual([4_128, 4_111, 4_103]);
+    expect([completed, uncertain, expired]).toEqual([4_156, 4_139, 4_131]);
     // A: the `approval` record, a 4,096-byte attestation.
     const approval = sizeOf(store, later('approval', { rulesFired: [worstName(0)], approval: approvalOf({ decision: 'approve' }) }));
-    expect(approval).toBe(8_719);
+    expect(approval).toBe(8_747);
     // L: the `dead_letter` record of an accepted override: 500 characters each escaped to 10 bytes of JSON, a 256-byte
     // proof reference, a 64-byte execution ID and an attestation. A refused action's record carries a subset.
     const override = approvalOf({
@@ -1392,7 +1395,7 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
       reason: '\\u{e01ef}'.repeat(PERSISTED_LIMITS.overrideReasonChars),
     });
     const deadLetter = sizeOf(store, later('dead_letter', { rulesFired: [worstName(0)], approval: override }));
-    expect(deadLetter).toBe(14_118);
+    expect(deadLetter).toBe(14_146);
     for (const bytes of [completed, uncertain, expired, approval, deadLetter]) expect(bytes).toBeLessThanOrEqual(LIMIT);
     // Held at 8 attempts, an `uncertain` record names the earlier attempts' rules: the rule list stays within the 16.
     expect(sizeOf(store, later('uncertain', { rulesFired: names16() }))).toBeLessThanOrEqual(LIMIT);
