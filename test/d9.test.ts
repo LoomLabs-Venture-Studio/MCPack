@@ -42,6 +42,7 @@ import type { PipelineHooks } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { journalSlotStore, startAssembled } from '../src/serve.js';
 import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { CommitBatch, EvidenceRecord, StateStore } from '../src/state/store.js';
 import type { EvidenceConfig, JournalConfig, MCPackConfig } from '../src/types.js';
@@ -131,14 +132,14 @@ async function start(over: { evidence?: EvidenceConfig; io?: EvidenceIo; journal
       tools: tools(calls).map((tool) => manifestToolEntry(tool, 'local')),
     }),
   );
-  const developer = { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' };
   const config: MCPackConfig = {
     roles: { agent: { tools: '*' }, approver: { tools: '*' } },
     defaultRole: 'agent',
     keys: deploymentKeys(),
     manifest: { file, hash: loadManifest(file).hash },
     journal: { dir: join(root, 'journal'), fsyncProbe: 'off', ...over.journal },
-    developerApprover: { principal: developer, tokenFile: join(root, 'token') },
+    // B-21A-4: enforce mode has no developer approver; a separate, verified approver decides.
+    roleMapping: separateApproverMapping('approver'),
     ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
   };
   const assembled = assembleEnforcing(config, {
@@ -152,7 +153,7 @@ async function start(over: { evidence?: EvidenceConfig; io?: EvidenceIo; journal
     started.handle.destroy();
     await started.journal?.close();
   });
-  return { started, calls, logs, approver: started.developer!.principal };
+  return { started, calls, logs, approver: separateApprover() };
 }
 
 const signal = (): AbortSignal => new AbortController().signal;

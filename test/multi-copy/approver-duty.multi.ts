@@ -84,7 +84,7 @@ describe('the approver listener as a single duty', () => {
   it(
     'DU-6: two copies start at once; one listens and one stands by; the holder exits and the standby takes the socket within one retry interval; a short-lived probe copy that takes the duty and is killed hands over the same way',
     async () => {
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'du6' });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'du6' });
       const [a, b] = await d.startMany(2);
       procs.push(a!, b!);
       const [la, lb] = await Promise.all([a!.request<ListenerState>('listen'), b!.request<ListenerState>('listen')]);
@@ -105,7 +105,7 @@ describe('the approver listener as a single duty', () => {
       await standby.close();
 
       // Probe, then the real process (carry C2): the probe takes the duty and is killed.
-      const e = copyDeployment(root(), { developerApprover: true, deploymentId: 'du6p' });
+      const e = copyDeployment(root(), { approverToken: true, deploymentId: 'du6p' });
       const probe = await start(e);
       await probe.request('listen');
       await untilActive(probe, 15_000);
@@ -126,7 +126,7 @@ describe('the approver listener as a single duty', () => {
     'DU-7: the default socket path follows §6.4 (the journal directory, else per deployment under the OS temp directory), and mcpack-approve --journal finds it',
     async () => {
       // A journal directory whose approver socket path fits 103 bytes.
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'du7short' });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'du7short' });
       const a = await start(d);
       const state = await a.request<ListenerState>('listen');
       expect(state?.address.socketPath).toBe(join(d.journalDir, 'approver', 'approver.sock'));
@@ -139,7 +139,7 @@ describe('the approver listener as a single duty', () => {
       const deep = join(root(), 'x'.repeat(40), 'y'.repeat(40));
       mkdirSync(deep, { recursive: true });
       const id = `du7long-${process.pid}`;
-      const e = copyDeployment(deep, { developerApprover: true, deploymentId: id });
+      const e = copyDeployment(deep, { approverToken: true, deploymentId: id });
       expect(journalSocketPath(e.journalDir)).toBeUndefined();
       const b = await start(e);
       const longState = await b.request<ListenerState>('listen');
@@ -163,7 +163,7 @@ describe('the approver listener as a single duty', () => {
       const deep = join(root(), 'w'.repeat(40), 'z'.repeat(40));
       mkdirSync(deep, { recursive: true });
       const id = `wa-${process.pid}`;
-      const d = copyDeployment(deep, { developerApprover: true, deploymentId: id });
+      const d = copyDeployment(deep, { approverToken: true, deploymentId: id });
       expect(journalSocketPath(d.journalDir)).toBeUndefined();
       const client = createApproverClient({ journal: d.journalDir, token: readFileSync(d.tokenFile!, 'utf8').trim() });
       // Before any copy ran: nothing is listening yet, and nothing is sent.
@@ -203,7 +203,7 @@ describe('the approver listener as a single duty', () => {
   it(
     "T-M2: a hold created through copy A, approved through copy B's API, runs once; check-backs through either copy find it and A returns the stored result; one operation sent to A and B at once makes one hold",
     async () => {
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'tm2' });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'tm2' });
       // B starts first and holds the listener duty; A stands by.
       const b = await start(d);
       await b.request('listen');
@@ -249,7 +249,7 @@ describe('the approver listener as a single duty', () => {
   it(
     'T-M10 (reads form): a generation-1 copy holding the listener answers no approver read, dead-letter view, check-back or search_tools after a generation-2 copy starts, gives up the listener within one retry interval, and exits after draining',
     async () => {
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'tm10', exitDelayMs: 1_000 });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'tm10', exitDelayMs: 1_000 });
       const old = await start(d, { generation: 1 });
       await old.request('listen');
       await untilActive(old, 15_000);

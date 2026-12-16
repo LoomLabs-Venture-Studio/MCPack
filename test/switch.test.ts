@@ -48,6 +48,7 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { legacyPassLine, legacyUnrecordedSwitchWarning, startAssembled, unanchoredSwitchWarning, unrecordedSwitchWarning } from '../src/serve.js';
 import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
@@ -328,7 +329,7 @@ describe('holds and plans written before 21A, inside a content-key switch (21A-1
   async function servedV1Hold(h: JournalHome, table: ReturnType<typeof lockTable>): Promise<{ holdId: string; key: string }> {
     const first = await servedHolding(h, table, 1, 'c1', async () => 'done');
     expect((await first.gate.callTool(first.stdioPrincipal, 'refund', { invoice: 'inv_1' }, signal())).isError).not.toBe(true);
-    const [pending] = (await first.handle.approvals.list(first.developer!.principal)).holds;
+    const [pending] = (await first.handle.approvals.list(separateApprover())).holds;
     const store = first.journal!.store()!;
     const key = holdKeyOf(first.keys!.content, pending!.holdId);
     const read = (await store.get<Record<string, unknown>>(key, { fresh: true }))!;
@@ -350,7 +351,7 @@ describe('holds and plans written before 21A, inside a content-key switch (21A-1
     expect(legacyPassLine({ holds: 2, planHolds: 1, plans: 3 })).toBe(
       'MCPack: ended 2 call holds, 1 plan hold, 3 plans written before this version (hold.legacy, plan.legacy): none can be approved or used now; the agent asks again.',
     );
-    expect(await second.handle.approvals.get(second.developer!.principal, holdId)).toMatchObject({ status: 'expired' });
+    expect(await second.handle.approvals.get(separateApprover(), holdId)).toMatchObject({ status: 'expired' });
     await second.handle.destroy({ timeoutMs: 0 });
     await second.journal?.close();
     const all = await batches(h.dir);
@@ -663,7 +664,7 @@ async function aRunAtSwitch(h: JournalHome, next: 'c2' | 'c2-alone'): Promise<{ 
   };
   const first = await servedHolding(h, table, 1, 'c1', handler);
   expect((await first.gate.callTool(first.stdioPrincipal, 'refund', { invoice: 'inv_1' }, signal())).isError).not.toBe(true);
-  const approver = first.developer!.principal;
+  const approver = separateApprover();
   const [pending] = (await first.handle.approvals.list(approver)).holds;
   const holdId = pending!.holdId;
   expect(await first.handle.approvals.decide(approver, holdId, { decision: 'approve', statementDigest: pending!.statementDigest })).toMatchObject({ ok: true });
@@ -673,7 +674,7 @@ async function aRunAtSwitch(h: JournalHome, next: 'c2' | 'c2-alone'): Promise<{ 
   return { second: await servedHolding(h, table, 2, next, handler), holdId, release };
 }
 
-/** A refund held for the developer approver, whose run outlives its copy; dead letters kept 2 days; the `minimal` profile. */
+/** A refund held for a separate approver, whose run outlives its copy; dead letters kept 2 days; the `minimal` profile. */
 const HELD_REFUND = {
   version: 1,
   planApproverRole: 'approver',
@@ -713,15 +714,14 @@ async function servedHolding(
       tools: tools.map((t) => manifestToolEntry(t, 'local')),
     }),
   );
-  const tokenFile = join(h.root, 'token');
-  writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
   const config: MCPackConfig = {
     roles: { agent: { tools: '*' }, approver: { tools: '*' } },
     defaultRole: 'agent',
     keys: keyConfig(content),
     manifest: { file, hash: loadManifest(file).hash },
     journal: { dir: h.dir, fsyncProbe: 'off' },
-    developerApprover: { principal: { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' }, tokenFile },
+    // B-21A-4: enforce mode has no developer approver; a separate, verified approver decides.
+    roleMapping: separateApproverMapping('approver'),
   };
   const assembled = assembleEnforcing(config, {
     ...createBuildBackend(tools),

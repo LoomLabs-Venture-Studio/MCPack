@@ -49,9 +49,9 @@ interface Policy {
 function seam(policy: Policy, over: Partial<EnforceIo> = {}): EnforceIo & { readonly reads: string[] } {
   const reads: string[] = [];
   return {
-    unbuiltChecksPass: true,
-    // 21A-12a: a test of the sudo check never walks this machine's paths.
-    ...HEALTHY_PATHS,
+    // The merged healthy seam (test/support/enforce.ts): a test of the sudo check never reads this machine's accounts,
+    // processes or paths (21A-11, 21A-12a); `readTextFile`, `listDirectory`, `lookupUser` and `processUser` are its own below.
+    ...ENFORCE_IO,
     readTextFile: (path) => {
       reads.push(path);
       const file = policy.files?.[path];
@@ -77,7 +77,7 @@ function sudoOf(results: readonly EnforceCheckResult[]): EnforceCheckResult {
 }
 
 function judge(policy: Policy, input: Partial<EnforceCheckInput> = {}, over: Partial<EnforceIo> = {}): EnforceCheckResult {
-  return sudoOf(runEnforceCheck({ enforce: SNAPSHOT, ...input }, seam(policy, over)));
+  return sudoOf(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT, ...input }, seam(policy, over)));
 }
 const sudoers = (...lines: string[]): EnforceCheckResult => judge({ files: { [SUDOERS]: lines } });
 const doas = (...lines: string[]): EnforceCheckResult => judge({ files: { [DOAS]: lines } });
@@ -175,7 +175,7 @@ describe('EN-14b: the statuses: worst wins; unreadable and declared never pass a
   });
 
   it('unreadable and declared don\'t refuse; fail refuses naming sudo', () => {
-    const refusal = (policy: Policy): string | undefined => enforceFailText(runEnforceCheck({ enforce: SNAPSHOT }, seam(policy)));
+    const refusal = (policy: Policy): string | undefined => enforceFailText(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, seam(policy)));
     expect(refusal({ files: { [SUDOERS]: 'unreadable' } })).toBeUndefined();
     expect(refusal({ files: { [SUDOERS]: ['%mcpack-admins ALL=(ALL:ALL) ALL'] } })).toBeUndefined();
     expect(refusal({ files: { [SUDOERS]: [SECURE_PATH, GRANT] } })).toBeUndefined();
@@ -183,18 +183,20 @@ describe('EN-14b: the statuses: worst wins; unreadable and declared never pass a
   });
 
   it('every other check stays a stub: closed without the seam\'s shortcut, open with it', () => {
-    const results = runEnforceCheck({ enforce: SNAPSHOT }, HEALTHY_IO);
+    const results = runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, HEALTHY_IO);
     expect(results.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    // `owner` and `mode` (21A-12a) are built: they judge the paths, never `not built`.
-    expect(results.filter((result) => !['sudo', 'owner', 'mode'].includes(result.id)).every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
+    // Nine checks are built (21A-11, 21A-12a, 21A-14) and pass on HEALTHY_IO's answers; `launcher` and `upstream` are the stubs left.
+    const isStub = (id: string): boolean => id === 'launcher' || id === 'upstream';
+    expect(results.filter((result) => isStub(result.id)).every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
+    expect(results.filter((result) => !isStub(result.id)).every((result) => result.status === 'pass')).toBe(true);
     expect(sudoOf(results)).toEqual(PASS);
     expect(Object.isFrozen(sudoOf(results))).toBe(true);
-    expect(runEnforceCheck({ enforce: SNAPSHOT }, ENFORCE_IO).every((result) => result.status === 'pass')).toBe(true);
+    expect(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, ENFORCE_IO).every((result) => result.status === 'pass')).toBe(true);
   });
 
   it('without config.enforce no command is the launcher, so even the reference grant fails', () => {
-    expect(sudoOf(runEnforceCheck({ enforce: undefined }, seam({ files: { [SUDOERS]: [SECURE_PATH, GRANT] } })))).toEqual(fail(LETS(SUDOERS, 2)));
-    expect(sudoOf(runEnforceCheck({ enforce: undefined }, seam({})))).toEqual(PASS);
+    expect(sudoOf(runEnforceCheck({ developerApprover: undefined, enforce: undefined }, seam({ files: { [SUDOERS]: [SECURE_PATH, GRANT] } })))).toEqual(fail(LETS(SUDOERS, 2)));
+    expect(sudoOf(runEnforceCheck({ developerApprover: undefined, enforce: undefined }, seam({})))).toEqual(PASS);
   });
 });
 
@@ -247,7 +249,7 @@ describe('EN-14c2: the unreadable startup wording, through 21A-10\'s renderer (v
     ['20: /etc/sudoers unreadable', { files: { [SUDOERS]: 'unreadable' as const } }],
     ['26: sudoers: files sss', { files: { [NSS]: ['sudoers: files sss'] } }],
   ])('vector %s', (_label, policy) => {
-    const results = runEnforceCheck({ enforce: SNAPSHOT }, seam(policy));
+    const results = runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, seam(policy));
     expect(sudoOf(results).status).toBe('unreadable');
     expect(UNREADABLE_WORDING).toBe('unreadable (config.enforce.declaration covers it)');
     expect(enforcePassLine(results.filter((r) => r.id === 'sudo'), 'none')).toBe(`MCPack: enforce mode: the separate-OS-user check passed: ${WORDING}. Tamper alarm: none.`);
@@ -258,7 +260,7 @@ describe('EN-14c2: the unreadable startup wording, through 21A-10\'s renderer (v
 describe('EN-14d: absent, unreadable and failed files (G21A-R2-7)', () => {
   it('no policy file at all: pass, reading /etc/sudoers, /etc/doas.conf and /etc/nsswitch.conf in that order', () => {
     const io = seam({});
-    expect(sudoOf(runEnforceCheck({ enforce: SNAPSHOT }, io))).toEqual(PASS);
+    expect(sudoOf(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, io))).toEqual(PASS);
     expect(io.reads).toEqual([SUDOERS, DOAS, NSS, SUDO_CONF]);
   });
 
@@ -297,7 +299,7 @@ describe('EN-14d: absent, unreadable and failed files (G21A-R2-7)', () => {
 
   it('an @includedir reads its files in sorted order, skipping names that end in ~ or hold a dot', () => {
     const io = seam({ files: { [SUDOERS]: ['@includedir /etc/sudoers.d'] }, dirs: { '/etc/sudoers.d': ['b', 'a~', 'c.rpmsave', 'README', 'a'] } });
-    runEnforceCheck({ enforce: SNAPSHOT }, io);
+    runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, io);
     expect(io.reads).toEqual([SUDOERS, '/etc/sudoers.d/', '/etc/sudoers.d/README', '/etc/sudoers.d/a', '/etc/sudoers.d/b', DOAS, NSS, SUDO_CONF]);
   });
 
@@ -345,7 +347,7 @@ describe('EN-14d: absent, unreadable and failed files (G21A-R2-7)', () => {
       [`${root}/etc/sudoers.d/gate`]: ['mcpack-agent ALL=(mcpack-gate) /bin/sh'],
     };
     const io = seam({ files, dirs: { [`${root}/etc/sudoers.d/more`]: [] } });
-    expect(sudoOf(runEnforceCheck({ enforce: SNAPSHOT, policyRoot: root }, io))).toEqual(fail(LETS('/etc/sudoers.d/gate', 1)));
+    expect(sudoOf(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT, policyRoot: root }, io))).toEqual(fail(LETS('/etc/sudoers.d/gate', 1)));
     expect(io.reads).toEqual([`${root}/etc/sudoers`, `${root}/etc/sudoers.d/gate`, `${root}/etc/sudoers.d/more/`, `${root}/etc/doas.conf`, `${root}/etc/nsswitch.conf`, `${root}/etc/sudo.conf`]);
   });
 
@@ -1115,7 +1117,7 @@ describe('sudo.conf (CTO 2026-12-16)', () => {
     expect(judge({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: 'unreadable' } })).toEqual({ id: 'sudo', status: 'unreadable', detail: "/etc/sudo.conf can't be read" });
     expect(judge({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: 'failed' } })).toEqual(fail(UNJUDGED(SUDO_CONF, 0)));
     const io = seam({ files: { [`/root/etc/sudoers`]: POLICY, '/root/etc/sudo.conf': ['Plugin foo foo.so'] } });
-    expect(sudoOf(runEnforceCheck({ enforce: SNAPSHOT, policyRoot: '/root' }, io))).toEqual(OTHER(1));
+    expect(sudoOf(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT, policyRoot: '/root' }, io))).toEqual(OTHER(1));
     expect(io.reads).toContain('/root/etc/sudo.conf');
   });
 
@@ -1193,10 +1195,10 @@ describe('sudo.conf (CTO 2026-12-16)', () => {
   });
 
   it('startup: an unreadable sudo.conf starts (the declaration covers it) and prints the unreadable wording; developer_mode refuses', () => {
-    const results = runEnforceCheck({ enforce: SNAPSHOT }, seam({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Plugin foo foo.so'] } }));
+    const results = runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, seam({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Plugin foo foo.so'] } }));
     expect(enforcePassLine(results.filter((r) => r.id === 'sudo'), 'none')).toContain(`sudo ${UNREADABLE_WORDING}`);
     expect(enforceFailText(results.filter((r) => r.id === 'sudo'))).toBeUndefined();
-    const refused = runEnforceCheck({ enforce: SNAPSHOT }, seam({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Set developer_mode true'] } }));
+    const refused = runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, seam({ files: { [SUDOERS]: POLICY, [SUDO_CONF]: ['Set developer_mode true'] } }));
     expect(enforceFailText(refused)).toContain("sudo (/etc/sudo.conf:1 developer_mode lets sudo load plugins root doesn't own)");
   });
 

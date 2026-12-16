@@ -4,9 +4,15 @@
  *
  * @since v2.0 (Phase 21)
  */
+import { ancestorUserCheck } from './checks/ancestor-user.js';
+import { declarationCheck } from './checks/declaration.js';
+import { developerApproverCheck } from './checks/developer-approver.js';
 import { modeCheck } from './checks/mode.js';
 import { ownerCheck } from './checks/owner.js';
+import { privilegesCheck } from './checks/privileges.js';
+import { rootCheck } from './checks/root.js';
 import { checkSudo } from './checks/sudo.js';
+import { wslCheck } from './checks/wsl.js';
 import type { EnforceSnapshot } from './config.js';
 import { SYSTEM_READS } from './io.js';
 import type { EnforceIo } from './io.js';
@@ -43,6 +49,8 @@ export interface EnforceCheckResult {
 /** What a check reads: the configuration's own fields as startup normalised them, and the subject it judges. */
 export interface EnforceCheckInput {
   readonly enforce: EnforceSnapshot | undefined;
+  /** `config.developerApprover` as the snapshot holds it: set when it isn't undefined (21A-11, `developer_approver`). */
+  readonly developerApprover: unknown;
   /** The configuration snapshot the sets of paths are built from (21A-12a, `owner` and `mode`); undefined: `config.enforce`'s only. */
   readonly config?: object;
   /** Whose the private set must be (21A-12a): the gate's own user when undefined; `--gate-user`'s from 21A-15. */
@@ -61,6 +69,12 @@ type Check = (input: EnforceCheckInput, io: EnforceIo) => EnforceCheckResult;
 
 /** The checks built so far, by ID; an ID not here is still a stub. */
 const CHECKS: Partial<Record<EnforceCheckId, Check>> = {
+  root: rootCheck,
+  privileges: privilegesCheck,
+  ancestor_user: ancestorUserCheck,
+  wsl: wslCheck,
+  developer_approver: developerApproverCheck,
+  declaration: declarationCheck,
   owner: ownerCheck,
   mode: modeCheck,
   sudo,

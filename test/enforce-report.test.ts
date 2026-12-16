@@ -1,8 +1,9 @@
 /**
  * The enforce report (21A-10; contracts draft §1.6): the three log lines and their detail texts, the metric's `mode`
  * and `enforcement`, and the writer record's `enforcement`, through real starts over a journal. The pure renderers
- * are tested against the draft's example lines word for word; the starts against the stubs the check plans replace
- * (a failing stub reads `not built`) and the internal seam that passes them.
+ * are tested against the draft's example lines word for word; the starts against a seam whose every account read
+ * fails (21A-11: the built checks fail closed; an unbuilt one's stub reads `not built`) and the internal seam that
+ * passes them.
  */
 import { randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
@@ -15,6 +16,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckResult, EnforceCheckStatus } from '../src/enforce/check.js';
 import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import type { EnforceIo } from '../src/enforce/io.js';
 import { enforceFailText, enforcePassLine, enforcementOf, neutralise, watchLine } from '../src/enforce/report.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
 import type { JournalRecord } from '../src/journal/format.js';
@@ -35,6 +37,12 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
+
+/**
+ * 21A-11: a machine whose every account read fails, so the account checks fail closed, whatever this machine is. The
+ * other built checks keep HEALTHY_IO's answers (21A-12a, 21A-14), so none reads this machine's paths or policy files.
+ */
+const BLIND: EnforceIo = { ...HEALTHY_IO, platform: 'unsupported', userIds: () => 'unreadable', groupIds: () => 'unreadable', groupNames: () => 'unreadable' };
 
 // ─── The renderers ─────────────────────────────────────────────────────────────
 
@@ -113,9 +121,9 @@ describe('21A-10 §1.6: the three lines', () => {
   it('the report: checked when results exist, failed holds the failed IDs in order, none otherwise', () => {
     expect(enforcementOf(undefined)).toEqual({ checked: false, failed: [] });
     expect(enforcementOf(PASSING)).toEqual({ checked: true, failed: [] });
-    // Every check but `sudo` fails: the stubs, and `owner` and `mode` on a platform the walk doesn't judge (21A-12a).
-    const failing = runEnforceCheck({ enforce: undefined }, { ...HEALTHY_IO, pathFacts: { platform: 'aix' } });
-    expect(enforcementOf(failing)).toEqual({ checked: true, failed: CHECK_IDS.filter((id) => id !== 'sudo') });
+    // Every check fails: the account reads, the stubs, `owner` and `mode` on a platform the walk doesn't judge (21A-12a), and `sudo` on a policy file that can't be read (21A-14).
+    const failing = runEnforceCheck({ enforce: undefined, developerApprover: {} }, { ...BLIND, pathFacts: { platform: 'aix' }, readTextFile: () => 'failed' });
+    expect(enforcementOf(failing)).toEqual({ checked: true, failed: [...CHECK_IDS] });
     expect(Object.isFrozen(enforcementOf(failing).failed)).toBe(true);
   });
 });
@@ -199,7 +207,9 @@ async function start(
       ? assembleEnforcing(config, input)
       : how === 'watch-seam'
         ? assemble(config, { ...input, enforceIo: ENFORCE_IO })
-        : assemble(config, input);
+        : how === 'watch'
+          ? assemble(config, { ...input, enforceIo: BLIND })
+          : assemble(config, input);
   const started = await startAssembled(assembled);
   cleanups.push(async () => {
     started.handle.destroy();
@@ -239,16 +249,12 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
   it('watch, a gated deployment: one line with every failed check, the metric and the record list them in table order', async () => {
     const s = await start('watch');
     expect(s.lines).toHaveLength(1);
-    expect(s.lines[0]).toMatch(/^MCPack: watch mode \(config\.enforce isn't given\): this copy records what enforce mode would do and blocks nothing on risk\. The separate-OS-user check as enforce mode would run it: root fail \(not built\); privileges fail \(not built\);/);
-    expect(s.lines[0]).toMatch(/declaration fail \(not built\)\. Tamper alarm: local \(not off-machine\)\. See docs\/enforce-mode\.md\.$/);
-    // 21A-14 built `sudo`: it judges this machine's policy files, so it may or may not fail; the stubs always do.
-    const stubs = (failed: readonly string[]): readonly string[] => failed.filter((id) => id !== 'sudo');
-    const metric = s.assembled.handle.metrics().copy;
-    expect(metric).toMatchObject({ mode: 'watch', enforcement: { checked: true } });
-    expect(stubs(metric.enforcement.failed)).toEqual(CHECK_IDS.filter((id) => id !== 'sudo'));
-    const record = (await s.writers())[0] as unknown as { mode: string; enforcement: { checked: boolean; failed: string[] } };
-    expect(record).toMatchObject({ mode: 'watch', enforcement: { checked: true } });
-    expect(stubs(record.enforcement.failed)).toEqual(CHECK_IDS.filter((id) => id !== 'sudo'));
+    expect(s.lines[0]).toMatch(/^MCPack: watch mode \(config\.enforce isn't given\): this copy records what enforce mode would do and blocks nothing on risk\. The separate-OS-user check as enforce mode would run it: root fail \(the gate's user IDs can't be read\); privileges fail \(the gate's groups can't be read\);/);
+    expect(s.lines[0]).toMatch(/developer_approver pass; declaration fail \(config\.enforce isn't given\)\. Tamper alarm: local \(not off-machine\)\. See docs\/enforce-mode\.md\.$/);
+    // BLIND's account reads fail and the stubs fail in a watch copy; `owner`, `mode` and `sudo` pass on HEALTHY_IO's answers.
+    const failed = CHECK_IDS.filter((id) => !['owner', 'mode', 'sudo', 'developer_approver'].includes(id));
+    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed } });
+    expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed } });
   });
 
   it('watch with a verified remote store and the same user: watch, Tamper alarm: remote (T-J4 (iv))', async () => {
@@ -259,11 +265,11 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     expect(s.assembled.handle.metrics().copy.mode).toBe('watch');
   });
 
-  it('watch where every check passes: checked, nothing failed (the line and the record agree)', async () => {
+  it('watch where every check but declaration passes: declaration fails, since config.enforce isn\'t given (the line and the record agree)', async () => {
     const s = await start('watch-seam');
-    expect(s.lines[0]).toMatch(/^MCPack: watch mode .* root pass; privileges pass;/);
-    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: [] } });
-    expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: [] } });
+    expect(s.lines[0]).toMatch(/^MCPack: watch mode .* root pass; privileges pass;.* declaration fail \(config\.enforce isn't given\)\./);
+    expect(s.assembled.handle.metrics().copy).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['declaration'] } });
+    expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed: ['declaration'] } });
   });
 
   it('a deployment the check did not run for logs no mode line and reports checked: false', async () => {
@@ -327,14 +333,15 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     const config = { allowAll: true, enforce: enforceFixture() } as MCPackConfig;
     let message = '';
     try {
-      assemble(config, {} as Parameters<typeof assemble>[1]);
+      assemble(config, { enforceIo: BLIND } as Parameters<typeof assemble>[1]);
     } catch (error) {
       message = (error as Error).message;
     }
-    expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(config.enforce), config })));
-    // `owner` and `mode` (21A-12a) judge this machine's paths: whatever they find, never `not built`; `sudo` (21A-14) too.
-    for (const id of CHECK_IDS.filter((one) => one !== 'sudo')) expect(message).toContain(id === 'owner' || id === 'mode' ? `${id} (` : `${id} (not built)`);
-    expect(message).not.toContain('owner (not built)');
-    expect(message.indexOf('root (')).toBeLessThan(message.indexOf('declaration ('));
+    expect(message).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined, config }, BLIND)));
+    // No seam passes the stubs here; `owner`, `mode` and `sudo` (21A-12a, 21A-14) pass on HEALTHY_IO's answers, `developer_approver` and `declaration` on the configuration.
+    const passed = ['owner', 'mode', 'sudo', 'developer_approver', 'declaration'];
+    for (const id of CHECK_IDS.filter((one) => !passed.includes(one))) expect(message).toContain(`${id} (`);
+    for (const id of passed) expect(message).not.toContain(`${id} (`);
+    expect(message.indexOf('root (')).toBeLessThan(message.indexOf('wsl ('));
   });
 });

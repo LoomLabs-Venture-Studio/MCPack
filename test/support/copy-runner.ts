@@ -56,6 +56,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { ENFORCE_IO_SOURCE, HEALTHY_IO_SOURCE } from './enforce.js';
 
 /** The repository's built package. */
 export const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -101,8 +102,11 @@ export interface CopyOptions {
    * and optionally a webhook (scope `finance`) to `webhookUrl`.
    */
   readonly events?: { readonly subscribers: readonly { readonly name: string; readonly roles: readonly string[] }[]; readonly webhookUrl?: string };
-  /** Enable the developer approver (role `finance`) with a token file the deployment writes (19-12). */
-  readonly developerApprover?: boolean;
+  /**
+   * A separate approver (role `finance`) whose token the deployment writes to a file (19-12; 21A-11: before B-21A-4,
+   * the developer approver's). The copies verify only that token, at the approver API's own audience.
+   */
+  readonly approverToken?: boolean;
   /** A drained copy exits this much later, so its last answers reach the test (19-12). Default 0. */
   readonly exitDelayMs?: number;
   /** The rulebook's admission limits (19-12: FL-3 makes more holds a minute than the default allows). */
@@ -173,7 +177,7 @@ export interface CopyDeployment {
   readonly effectsFile: string;
   /** The webhook key, base64url (19-12: the receiver verifies deliveries). */
   readonly webhookKey: string;
-  /** The developer approver's token file, with `developerApprover`. */
+  /** The separate approver's token file, with `approverToken`. */
   readonly tokenFile: string | undefined;
   /** Every line the counting upstream logged, across copies. */
   upstream(): UpstreamLine[];
@@ -196,8 +200,6 @@ const upstreamId = tweak.forwardedEnv === undefined ? 'local' : 'up';
 // reaches journalIo) unless its tweak says 'watch'; a prior build's copy (argument 6) keeps the old-shape configuration,
 // which has no config.enforce and no seam.
 const enforceOn = !process.argv[6] && tweak.mode !== 'watch';
-// 21A-12a: the path checks' healthy answer (test/support/enforce.ts's ENFORCE_IO): every path user 0's directory, 0700, empty.
-const HEALTHY_PATHS = { pathFacts: { platform: 'linux', wsl: false, uid: 0 }, lstat: () => ({ type: 'directory', uid: 0, mode: 0o40700 }), readdir: () => [] };
 const enforceConfig = {
   launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
   declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
@@ -333,9 +335,25 @@ const holdEvents = cfg.events === undefined ? undefined : {
   subscribers: cfg.events.subscribers.map(subscriberOf),
   ...(cfg.events.webhookUrl === undefined ? {} : { webhooks: [{ name: 'hook', url: cfg.events.webhookUrl, scope: { tenant: 'local', roles: ['finance'] } }] }),
 };
-const developerApprover = cfg.tokenFile === undefined ? undefined : {
-  principal: { issuer: 'dev', subject: 'fin-dev', tenant: 'local', userKey: 'dev|fin-dev', role: 'finance' },
-  tokenFile: cfg.tokenFile,
+// B-21A-4 (21A-11): enforce mode has no developer approver. With a token file, a separate approver presents that token
+// at the approver API: a verifier that knows only it gives the verified subject 'fin-approver' (role finance through
+// the role mapping), in tenant 'local' like the stdio caller, who stays defaultRole's shorthand principal.
+const approverToken = cfg.tokenFile === undefined ? undefined : readFileSync(cfg.tokenFile, 'utf8').trim();
+const approverIssuer = 'https://approver-issuer.test';
+const approverAudience = 'https://approver.test/v0';
+const identity = approverToken === undefined ? undefined : {
+  issuers: [{ issuer: approverIssuer, namespace: 'local', tenant: 'single', person: { claim: 'oid' } }],
+  resources: { approver: approverAudience },
+  verifier: {
+    verifyAccessToken: async (token) => {
+      if (token !== approverToken) throw new Error('not the approver token');
+      return {
+        token, clientId: 'fin-approver-app', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 3600, resource: new URL(approverAudience),
+        extra: { iss: approverIssuer, aud: approverAudience, sub: 'fin-approver', claims: { oid: 'fin-approver' } },
+      };
+    },
+  },
+  static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: JSON.stringify(['static', 'stdio']), role: 'agent' },
 };
 // 21A-03: a sink of this copy's own (name, destination, store), or the reference file sink declared.
 let evidenceConfig;
@@ -358,22 +376,21 @@ try {
   const assembled = assemble(
     {
       roles: { agent: { tools: '*' }, finance: { tools: '*' }, ops: { tools: '*' } },
-      defaultRole: 'agent',
+      ...(identity === undefined ? { defaultRole: 'agent' } : { identity }),
       roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : undefined),
       keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: keyOf('p1') },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: tweak.durableWaitTimeoutMs ?? cfg.durableWaitTimeoutMs },
       ...(evidenceConfig === undefined ? {} : { evidence: evidenceConfig }),
       ...(holdEvents === undefined ? {} : { holdEvents }),
-      ...(developerApprover === undefined ? {} : { developerApprover }),
       ...(enforceOn ? { enforce: enforceConfig } : {}),
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
-      // 21A-14: no policy file is read, so the sudo check passes without this machine's sudoers (a watch copy runs the
-      // same check, and its report must not depend on this machine either); the other checks are stubs that pass only
-      // in an enforce copy. 21A-12a: every copy gets the healthy answer for the path checks, so none walks this machine.
-      enforceIo: { ...(enforceOn ? { unbuiltChecksPass: true } : {}), ...HEALTHY_PATHS, readTextFile: () => 'missing', listDirectory: () => 'missing' },
+      // Every copy, watch or enforce, gets the healthy answers for all nine built checks, so none reads this machine's
+      // accounts, processes, policy files or paths (a watch copy runs the checks too, and its report must not depend on
+      // the machine). Only an enforce copy has the stubs that no plan has built pass.
+      enforceIo: enforceOn ? ${ENFORCE_IO_SOURCE} : ${HEALTHY_IO_SOURCE},
       ...(tweak.forwardedEnv === undefined ? {} : {
         upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
       }),
@@ -727,8 +744,8 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
   const scripts = writeScripts(root);
   const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'w1', 'p1'].map((id) => [id, randomBytes(32).toString('base64url')]));
   const journalDir = join(root, 'journal');
-  // 19-12: the developer approver's token file, private (mode 600).
-  const tokenFile = options.developerApprover === true ? join(root, 'approver.token') : undefined;
+  // 19-12: the approver's token file, private (mode 600).
+  const tokenFile = options.approverToken === true ? join(root, 'approver.token') : undefined;
   if (tokenFile !== undefined) writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
   const configFile = join(root, 'copies.json');
   writeFileSync(

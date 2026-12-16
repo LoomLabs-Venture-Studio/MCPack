@@ -43,7 +43,7 @@ import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
-import { assembleEnforcing } from './support/enforce.js';
+import { ENFORCE_IO, assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, CallerEvidenceRecord, StateStore } from '../src/state/store.js';
@@ -170,6 +170,11 @@ interface DeploymentInput {
    * rulebook is sealed in a manifest (19-06, board Q3 (b)).
    */
   readonly failing?: boolean;
+  /**
+   * Enforce mode (`config.enforce` and the seam), or watch (the seam alone). By default enforce, except with
+   * `config.developerApprover`, which refuses an enforce start (B-21A-4: the `developer_approver` check).
+   */
+  readonly enforce?: boolean;
 }
 
 /** The rulebook sealed in a manifest file with these tools pinned, as enforce mode needs outside the test store (19-06). */
@@ -221,12 +226,10 @@ async function deployment(input: DeploymentInput = {}) {
     roleMapping: (principal) => ROLE_OF[principal.subject],
     ...input.extra,
   };
+  const enforce = input.enforce ?? input.extra?.developerApprover === undefined;
+  const assembleInput = { ...createBuildBackend(tools), serverInfo: { name: 'approver-api-test', version: '1.0.0' }, store };
   const assembled: Assembled = await startAssembled(
-    assembleEnforcing(config, {
-      ...createBuildBackend(tools),
-      serverInfo: { name: 'approver-api-test', version: '1.0.0' },
-      store,
-    }),
+    enforce ? assembleEnforcing(config, assembleInput) : assemble(config, { ...assembleInput, enforceIo: ENFORCE_IO }),
   );
   const surface: MCPackServer = servingSurface(assembled);
   cleanups.push(() => surface.handle.destroy());
@@ -973,6 +976,7 @@ async function tokenFile(mode = 0o600, value = randomBytes(32).toString('base64u
   return { path, token: value };
 }
 
+// B-21A-4 (21A-11): the developer approver refuses an enforce start, so the tests that enable it run in watch mode.
 describe('AP-12 (server side): a static approver only with the developer approver, never for HTTP in enforce mode', () => {
   it('AP-12: without the developer approver, a static approver principal is refused: at the approver API (401) and by the queue (not_found)', async () => {
     const staticApprover = createStaticPrincipal(DEVELOPER);
@@ -1027,7 +1031,7 @@ describe('AP-12 (server side): a static approver only with the developer approve
 
   it('AP-12: never for an HTTP deployment in enforce mode: with identity.resources.mcp set, startup is refused', async () => {
     const file = await tokenFile();
-    await expect(
+    const http = (enforce: boolean) =>
       deployment({
         identity: {
           issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
@@ -1036,10 +1040,13 @@ describe('AP-12 (server side): a static approver only with the developer approve
         },
         extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path } },
         listener: false,
-      }),
-    ).rejects.toThrow(
+        enforce,
+      });
+    await expect(http(false)).rejects.toThrow(
       'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
     );
+    // In enforce mode the separate-OS-user check refuses it first, HTTP or not (B-21A-4).
+    await expect(http(true)).rejects.toThrow(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: developer_approver \(config\.developerApprover is set; /);
   });
 
   it('refuses an unsafe or malformed developer token file when the listener starts; no error repeats the token', async () => {

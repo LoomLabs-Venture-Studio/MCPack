@@ -16,8 +16,10 @@
  * listener duty (19-12). Claude Desktop and Cursor start two copies of one
  * configured server; they need no launcher and no flag.
  *
- * What it serves: enforce mode, a sealed rulebook (in the manifest), and three
- * no-op tools (nothing is deployed, sent or restarted anywhere).
+ * What it serves: watch mode (21A-11, B-21A-4: the developer approver is a
+ * same-user convenience, so it refuses an enforce start; this server has no
+ * `config.enforce`), a sealed rulebook (in the manifest), and three no-op
+ * tools (nothing is deployed, sent or restarted anywhere).
  * - `deploy_service(service, env, image)` needs a plan; its target is the
  *   composite `[/service, /env]`; a call with env `prod` is held (`hold.when`,
  *   rule `deploy.prod`) for the `release-manager` role.
@@ -119,7 +121,6 @@ import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
-import { assembleEnforcing } from '../support/enforce.js';
 import type { Assembled } from '../../src/serve.js';
 import { CALLER_PHASES } from '../../src/state/store.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
@@ -234,7 +235,7 @@ const MAX_PLAN_EXPIRY_SECONDS = 7 * 24 * 3600;
 
 /**
  * The rulebook (rc18's, plus `restart_service` and its rolling cap). It goes in
- * the manifest: enforce mode refuses an inline rulebook (board Q3 (b)).
+ * the manifest: MCPack refuses an inline rulebook outside its test store (board Q3 (b)).
  * `deploy.prod` compares a target part, so MCPack warns at startup that it sees
  * the canonical value: intended (`Prod` is held too, D-18-32).
  */
@@ -994,7 +995,7 @@ async function serve(root: string): Promise<number> {
     };
     const tools = testTools(paths, log, () => status.writer);
     assembled = await startAssembled(
-      assembleEnforcing(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
+      assemble(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
     );
     const writer = assembled.journal?.store()?.writerNumber ?? assembled.handle.metrics().copy.writer;
     status.writer = writer;

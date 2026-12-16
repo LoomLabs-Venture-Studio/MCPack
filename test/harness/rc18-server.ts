@@ -9,8 +9,10 @@
  * Check it end to end without a client first:
  *   npx tsx test/harness/rc18-self-check.ts
  *
- * What it serves: enforce mode, a rulebook, and two no-op tools (nothing is
- * deployed or sent anywhere).
+ * What it serves: watch mode (21A-11, B-21A-4: the developer approver is a
+ * same-user convenience, so it refuses an enforce start; this server has no
+ * `config.enforce`), a rulebook, and two no-op tools (nothing is deployed or
+ * sent anywhere).
  * - `deploy_service(service, env, image)` needs a plan; its target is the
  *   composite `[/service, /env]`; a call with env `prod` is held
  *   (`hold.when`, rule `deploy.prod`) for the `release-manager` role.
@@ -87,7 +89,6 @@ import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import type { KeyProvider, KeyRing } from '../../src/keys/provider.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
-import { assembleEnforcing } from '../support/enforce.js';
 import type { ServingSurface } from '../../src/serve.js';
 import type { MemoryStateStore } from '../../src/state/memory-store.js';
 import type { CallerEvidenceRecord } from '../../src/state/store.js';
@@ -101,7 +102,7 @@ const TAG = 'rc18-server';
 const USAGE = `Usage: npx tsx test/harness/rc18-server.ts [--mrtr] [--phase17-list]
 
 MCPack's Phase 18 real-client test server (plan 18-20): a stdio MCP server
-with two no-op tools (deploy_service, send_email), enforce mode, a rulebook,
+with two no-op tools (deploy_service, send_email), watch mode, a rulebook,
 the test-only in-memory store and the developer approver on the default
 approver socket. Run it from the repository root, as a client's stdio command.
 See .planning/phases/18-gate-pipeline-and-declared-plans/18-RC-real-clients.md.
@@ -846,7 +847,7 @@ async function main(): Promise<number> {
       holdPrompt: run.mrtr ? 'mrtr' : 'none',
     };
     const assembled = await startAssembled(
-      assembleEnforcing(config, {
+      assemble(config, {
         ...createBuildBackend(testTools(log, counts, nudge)),
         serverInfo: { name: 'mcpack-rc18-test', version: '1.0.0' },
         store,
@@ -876,7 +877,7 @@ async function main(): Promise<number> {
       `surface: ${run.phase17List ? 'phase 17 list (tools/list: search_tools, call_tool; no list_changed)' : 'phase 18 (tools/list: search_tools, declare_intent, call_tool)'}`,
     );
     say(`hold prompt: ${run.mrtr ? 'mrtr (the client may show a form; approve first, then Accept once)' : 'none (held calls return a hold_id; check back after approval)'}`);
-    say('store: test-only in-memory store, enforce mode; holds last until their plan expires (1 hour by default)');
+    say('store: test-only in-memory store, watch mode; holds last until their plan expires (1 hour by default)');
     say(`private dir: ${privateDir}`);
     say(`token file: ${tokenFile}`);
     const socket = address.socketPath ?? socketPath;

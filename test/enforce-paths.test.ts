@@ -42,7 +42,7 @@ import { fileKeyProvider } from '../src/keys/file-provider.js';
 import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
-import { enforceFixture } from './support/enforce.js';
+import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -117,6 +117,8 @@ class FakeFs {
 
   io(facts: Partial<PathFacts> = {}): EnforceIo {
     return {
+      // The account and sudo reads' healthy answers: a path test never reads this machine's accounts or policy files.
+      ...HEALTHY_IO,
       pathFacts: { ...FACTS, ...facts },
       lstat: (path) => {
         this.calls.lstat++;
@@ -212,7 +214,7 @@ function deployment(extra: Record<string, unknown> = {}): Record<string, unknown
 }
 
 function inputOf(config: Record<string, unknown> = deployment()): EnforceCheckInput {
-  return { enforce: readEnforceConfig(config.enforce), config };
+  return { enforce: readEnforceConfig(config.enforce), developerApprover: undefined, config };
 }
 
 function results(fs: FakeFs, config?: Record<string, unknown>, facts: Partial<PathFacts> = {}): { owner: EnforceCheckResult; mode: EnforceCheckResult } {
@@ -305,7 +307,7 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
     expect(sets.private).toEqual([{ path: JOURNAL, kind: 'tree', mayBeMissing: true }]);
     expect(sets.trusted.map((entry) => entry.path)).toEqual(['/usr/bin/node', PACKAGE, '/usr/lib/node']);
     // No snapshot at all: nothing but the process's own.
-    expect(runEnforceCheck({ enforce: undefined }, healthy().io()).find((r) => r.id === 'owner')).toMatchObject({ status: 'pass' });
+    expect(runEnforceCheck({ developerApprover: undefined, enforce: undefined }, healthy().io()).find((r) => r.id === 'owner')).toMatchObject({ status: 'pass' });
   });
 
   it('PATH and HOME come from launcher.env; a script found past Node\'s options; no PATH or HOME, no entries', () => {
@@ -381,7 +383,7 @@ describe('EN-12a-2: a healthy deployment passes both, and the startup line count
           ...createBuildBackend(tools),
           serverInfo: { name: 'paths', version: '1.0.0' },
           store: createTestMemoryStateStore(),
-          enforceIo: { unbuiltChecksPass: true, ...io },
+          enforceIo: { ...ENFORCE_IO, ...io },
         }).handle.destroy();
       } catch (error) {
         return (error as Error).message;
