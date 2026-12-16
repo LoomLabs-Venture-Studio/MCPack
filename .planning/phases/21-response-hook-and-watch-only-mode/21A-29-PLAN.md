@@ -132,3 +132,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-13a's review), a board question for the gate (the launch-sensitive list is [DOCUMENTED; the list only grows], and growing it is the board's call): npm reads `NPM_CONFIG_*` in any letter case, while the documented `npm_` prefix matches case-sensitively. Proposed: match the `npm_` prefix in any case. Low impact meanwhile: the reference launcher's `env -i` passes only `PATH` and `HOME`, `config.enforce.env` is compared exactly with `process.env`, and npm isn't in the launch chain.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16: 21A-13b's board checkpoint fired; two questions sent to the board (Slack, 2026-12-16), and the gate can't close until both are answered and built. Q1: names for the refused list's two unnamed categories ("other JavaScript runtimes", "container runtimes' clients") and further interpreters and wrappers found on the build machine (21A-13b-SUMMARY.md, "Pending the board"); recommended: adopt all. Q2: the native form's header test; recommended: only this platform's own executable format and processor, with `binfmt_misc` documented as a 2.1 item. 21A-13b was built to the signed text meanwhile, with the list one constant and the header test one function.
+</cto_notes>
