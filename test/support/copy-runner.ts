@@ -56,7 +56,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ENFORCE_IO_SOURCE, HEALTHY_IO_SOURCE } from './enforce.js';
+import { HEALTHY_IO_SOURCE } from './enforce.js';
 
 /** The repository's built package. */
 export const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -390,7 +390,7 @@ try {
       // Every copy, watch or enforce, gets the healthy answers for all nine built checks, so none reads this machine's
       // accounts, processes, policy files or paths (a watch copy runs the checks too, and its report must not depend on
       // the machine). Only an enforce copy has the stubs that no plan has built pass.
-      enforceIo: enforceOn ? ${ENFORCE_IO_SOURCE} : ${HEALTHY_IO_SOURCE},
+      enforceIo: ${HEALTHY_IO_SOURCE},
       ...(tweak.forwardedEnv === undefined ? {} : {
         upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
       }),

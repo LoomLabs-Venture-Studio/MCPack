@@ -36,7 +36,7 @@ import type { JournalRecord } from '../src/journal/format.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, evidenceFingerprint, startAssembled } from '../src/serve.js';
-import { ENFORCE_IO, HEALTHY_IO, assembleEnforcing } from './support/enforce.js';
+import { HEALTHY_IO, assembleEnforcing } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { CommitBatch, CommitOptions, EvidenceRecord, HashSetting, Versioned } from '../src/state/store.js';

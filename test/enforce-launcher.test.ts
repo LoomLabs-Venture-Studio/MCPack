@@ -21,7 +21,7 @@ import { NODE_OPTION_ALLOW_LIST, scanNodeOptions } from '../src/enforce/node-opt
 import { enforceFailText } from '../src/enforce/report.js';
 import { LAUNCH_SENSITIVE_NAMES as SUDO_NAMES, LAUNCH_SENSITIVE_PREFIXES as SUDO_PREFIXES } from '../src/enforce/sudo/defaults.js';
 import type { EnforceConfig } from '../src/types.js';
-import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const FIXTURE = join(ROOT, 'test', 'fixtures', 'enforce', 'mcpack-gate-launcher');
@@ -406,7 +406,7 @@ describe('EN: the launcher check (§1.2, §1.4 row `launcher`, §1.6)', () => {
       [{ enforce, developerApprover: undefined }, seam({ env: { ...REFERENCE.launcher.env, NODE_OPTIONS: '--require=/tmp/agent.cjs' } }), "launcher (the environment has 1 name config.enforce.launcher.env doesn't list)"],
     ];
     for (const [input, io, text] of cases) {
-      const message = enforceFailText(runEnforceCheck(input, { ...ENFORCE_IO, ...io }));
+      const message = enforceFailText(runEnforceCheck(input, { ...HEALTHY_IO, ...io }));
       expect(message).toContain(text);
       expect(message).not.toContain('/tmp/agent.cjs');
     }

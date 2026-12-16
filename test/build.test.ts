@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { createMCPackServer, startBuild } from '../src/build.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
 import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
-import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import type { MCPackHandlerContext, MCPackServer, MCPackServerConfig, MCPackToolDefinition } from '../src/types.js';
 import { createStdioPair } from './support/line-transport.js';
 
@@ -1031,7 +1031,7 @@ describe('21A-09b: build mode refuses an unknown key and runs the check before i
         return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
       },
     };
-    const surface = await startBuild({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), keys, tools }, { enforceIo: ENFORCE_IO });
+    const surface = await startBuild({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), keys, tools }, { enforceIo: HEALTHY_IO });
     started.push(surface);
     expect(order[0]).toBe('check:0');
     expect(order.slice(1).every((line) => line.endsWith(':tools-read'))).toBe(true);

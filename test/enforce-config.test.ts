@@ -10,9 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
+import type { EnforceCheckId } from '../src/enforce/check.js';
 import { enforceFailText } from '../src/enforce/report.js';
 import { CONFIG_MODE_REFUSAL, ENFORCE_LIMITS, modeOf, readEnforceConfig } from '../src/enforce/config.js';
-import { createMCPackProxy } from '../src/proxy.js';
+import { createMCPackProxy, startProxy } from '../src/proxy.js';
 import { createMCPackServer } from '../src/build.js';
 import { mcpack } from '../src/wrap.js';
 import { Server } from '@modelcontextprotocol/server';
@@ -22,7 +23,7 @@ import type { StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
 import type { EnforceIo } from '../src/enforce/io.js';
-import { ENFORCE_IO, HEALTHY_IO, enforceFixture, enforcing } from './support/enforce.js';
+import { HEALTHY_IO, degraded, enforceFixture, enforcing } from './support/enforce.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const TOOLS = [{ name: 'list_payments', description: 'List payments', inputSchema: { type: 'object' as const } }];
@@ -205,14 +206,14 @@ describe('EN-9b: config.enforce is read once, in both modes, and every bound of 
   });
 });
 
-describe('EN-9c: the check\'s registry: every check built (21A-13b), so the internal seam\'s old shortcut changes nothing', () => {
+describe('EN-9c: the check\'s registry: every check built, and none a stub (21A-15)', () => {
   // 21A-11: a machine whose account reads all fail (the other checks keep HEALTHY_IO's answers), so the account checks fail closed whatever this machine is.
   const BLIND: EnforceIo = { ...HEALTHY_IO, platform: 'unsupported', userIds: () => 'unreadable', groupIds: () => 'unreadable', groupNames: () => 'unreadable' };
   const DECLARED = { enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined };
   // 21A-11, 21A-12a, 21A-13a, 21A-13b and 21A-14 built all eleven checks: no stub is left. HEALTHY_IO answers every check's reads, so the exact
   // texts below don't depend on this machine (test/enforce-accounts.test.ts, enforce-paths.test.ts, enforce-launcher.test.ts,
   // enforce-upstream.test.ts and enforce-sudo.test.ts judge them).
-  it('every ID in §1.4\'s order, each one built: no `not built`, and the seam\'s old shortcut opens nothing', () => {
+  it('every ID in §1.4\'s order, each one built: no `not built`', () => {
     expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
     const closed = runEnforceCheck({ enforce: undefined, developerApprover: {} }, BLIND);
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
@@ -221,12 +222,9 @@ describe('EN-9c: the check\'s registry: every check built (21A-13b), so the inte
     expect(closed.filter((result) => result.status === 'pass').map((result) => result.id)).toEqual(['owner', 'mode', 'upstream', 'sudo']);
     expect(closed.filter((result) => /not built/.test(result.detail))).toEqual([]);
     expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(.+\); privileges \(.+\); ancestor_user \(.+\); launcher \(config\.enforce isn't given\); wsl/);
-    const open = runEnforceCheck(DECLARED, ENFORCE_IO);
+    const open = runEnforceCheck(DECLARED, HEALTHY_IO);
     expect(open.every((result) => result.status === 'pass')).toBe(true);
     expect(enforceFailText(open)).toBeUndefined();
-    // The shortcut changes nothing now: a closed check stays closed with it.
-    const shortcut = runEnforceCheck({ enforce: undefined, developerApprover: {} }, { ...BLIND, unbuiltChecksPass: true });
-    expect(shortcut).toEqual(closed);
   });
 
   it('a deployment with config.enforce and no seam fails startup with the report text; with the seam it starts', () => {
@@ -234,14 +232,14 @@ describe('EN-9c: the check\'s registry: every check built (21A-13b), so the inte
     expect(startupError(config, { enforceIo: HEALTHY_IO })).toBe(enforceFailText(runEnforceCheck({ ...DECLARED, config }, HEALTHY_IO)));
     // No seam at all: the launcher check finds this process wasn't started as declared, whatever this machine is.
     expect(startupError(config)).toMatch(/the separate-OS-user check failed: .*launcher \(the working directory isn't config\.enforce\.launcher\.cwd\)/);
-    expect(startupError(config, { enforceIo: ENFORCE_IO })).toBeUndefined();
+    expect(startupError(config, { enforceIo: HEALTHY_IO })).toBeUndefined();
     expect(startupError(config, { enforceIo: {} })).toMatch(/the separate-OS-user check failed/);
   });
 
   it('N11 (a): a deployment with neither rulebook, manifest nor risk engine runs the check only when config.enforce is given', () => {
     expect(startupError({ allowAll: true })).toBeUndefined();
     expect(startupError({ allowAll: true, enforce: enforceFixture() })).toMatch(/the separate-OS-user check failed/);
-    expect(startupError({ allowAll: true, enforce: enforceFixture() }, { enforceIo: ENFORCE_IO })).toBeUndefined();
+    expect(startupError({ allowAll: true, enforce: enforceFixture() }, { enforceIo: HEALTHY_IO })).toBeUndefined();
   });
 
   it('the check runs before anything is built: a refusal names no later problem', () => {
@@ -255,7 +253,7 @@ describe('EN-9d: admission is the same in both modes, so watch can\'t weaken it 
   const durable: StateStore = { ...createMemoryStateStore(), durability: 'durable', sharing: 'host' };
   const modes: ReadonlyArray<[string, (config: MCPackConfig) => MCPackConfig, object]> = [
     ['watch', (config) => config, {}],
-    ['enforce', (config) => ({ ...config, enforce: enforceFixture() }), { enforceIo: ENFORCE_IO }],
+    ['enforce', (config) => ({ ...config, enforce: enforceFixture() }), { enforceIo: HEALTHY_IO }],
   ];
 
   it.each(modes)('%s: a gated deployment (a rulebook or a risk engine) with no journal and no injected store is refused', (_mode, make, extra) => {
@@ -306,9 +304,9 @@ describe('EN-9e: the static principal over HTTP is refused in every mode, gated 
 
   it.each([
     ['ungated watch', {}, {}],
-    ['ungated enforce', { enforce: enforceFixture() }, { enforceIo: ENFORCE_IO }],
+    ['ungated enforce', { enforce: enforceFixture() }, { enforceIo: HEALTHY_IO }],
     ['gated watch', {}, gatedRulebook],
-    ['gated enforce', { enforce: enforceFixture() }, { ...gatedRulebook, enforceIo: ENFORCE_IO }],
+    ['gated enforce', { enforce: enforceFixture() }, { ...gatedRulebook, enforceIo: HEALTHY_IO }],
   ])('%s: identity.allowStaticOverHttp: true does not open it', async (_label, mode, extra) => {
     const config = { roles: { admin: { tools: '*' } }, identity: { static: STATIC, allowStaticOverHttp: true }, ...mode } as unknown as MCPackConfig;
     // A gated deployment needs a store the guard accepts, and its rulebook an entry per tool: the guard-only rulebook
@@ -334,16 +332,26 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
 
   it('the seam\'s names appear only in src/enforce/ and the internal input of src/serve.ts', () => {
     const users = walk(src)
-      .filter((file) => /enforceIo|EnforceIo|unbuiltChecksPass/.test(readFileSync(file, 'utf8')))
+      .filter((file) => /enforceIo|EnforceIo/.test(readFileSync(file, 'utf8')))
       .map((file) => file.slice(ROOT.length));
     expect(users.filter((file) => !file.startsWith('src/enforce/'))).toEqual(['src/serve.ts']);
     expect(users).toEqual(expect.arrayContaining(['src/enforce/check.ts', 'src/enforce/io.ts']));
     // In serve.ts: the type import, the input member and its one use; nowhere in a config reader or a public type.
-    const lines = readFileSync(join(src, 'serve.ts'), 'utf8').split('\n').filter((line) => /enforceIo|EnforceIo|unbuiltChecksPass/.test(line));
+    const lines = readFileSync(join(src, 'serve.ts'), 'utf8').split('\n').filter((line) => /enforceIo|EnforceIo/.test(line));
     expect(lines.length).toBeLessThanOrEqual(4);
     for (const file of ['src/types.ts', 'src/index.ts', 'src/build.ts', 'src/wrap.ts', 'src/proxy.ts']) {
-      expect(readFileSync(join(ROOT, file), 'utf8'), file).not.toMatch(/enforceIo|EnforceIo|unbuiltChecksPass|ENFORCE_IO/);
+      expect(readFileSync(join(ROOT, file), 'utf8'), file).not.toMatch(/enforceIo|EnforceIo|HEALTHY_IO/);
     }
+  });
+
+  it('the operator command\'s read seam (`checkReads`, 21A-15) is in tool.ts and the command only; the bin passes none, and no public entry reaches either', () => {
+    const users = walk(src)
+      .filter((file) => /checkReads/.test(readFileSync(file, 'utf8')))
+      .map((file) => file.slice(ROOT.length));
+    expect(users).toEqual(['src/journal/tool.ts']);
+    expect(readFileSync(join(src, 'bin', 'mcpack.ts'), 'utf8')).not.toMatch(/checkReads/);
+    for (const file of ['src/index.ts', 'src/types.ts']) expect(readFileSync(join(ROOT, file), 'utf8'), file).not.toMatch(/journal\/tool/);
+    for (const file of walk(join(src, 'conformance'))) expect(readFileSync(file, 'utf8')).not.toMatch(/journal\/tool|checkReads/);
   });
 
   it('index.ts exports nothing from src/enforce/ except the EnforceConfig type, and the exports map is `.` and `./conformance`', () => {
@@ -374,10 +382,12 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
   });
 
   it('no public configuration key reaches it: config.enforce refuses the seam\'s name, and so does the top level', () => {
-    expect(reading({ ...enforceFixture(), unbuiltChecksPass: true })).toThrow(/unknown key "unbuiltChecksPass"/);
-    expect(reading({ ...enforceFixture(), enforceIo: { unbuiltChecksPass: true } })).toThrow(/unknown key "enforceIo"/);
-    expect(startupError({ allowAll: true, enforceIo: { unbuiltChecksPass: true } } as unknown as MCPackConfig)).toMatch(/unknown key "enforceIo"/);
-    expect(startupError({ allowAll: true, enforce: { ...enforceFixture(), unbuiltChecksPass: true } } as unknown as MCPackConfig, {})).toMatch(/unknown key "unbuiltChecksPass"/);
+    // The shortcut 21A-15 deleted, by its old name (built here, so no source or test names it).
+    const OLD = ['unbuilt', 'ChecksPass'].join('');
+    expect(reading({ ...enforceFixture(), [OLD]: true })).toThrow(new RegExp(`unknown key "${OLD}"`));
+    expect(reading({ ...enforceFixture(), enforceIo: { [OLD]: true } })).toThrow(/unknown key "enforceIo"/);
+    expect(startupError({ allowAll: true, enforceIo: { [OLD]: true } } as unknown as MCPackConfig)).toMatch(/unknown key "enforceIo"/);
+    expect(startupError({ allowAll: true, enforce: { ...enforceFixture(), [OLD]: true } } as unknown as MCPackConfig, {})).toMatch(new RegExp(`unknown key "${OLD}"`));
   });
 
   it('the public entry points never enforce on a same-user run: config.enforce through createMCPackServer fails closed', async () => {
@@ -395,8 +405,73 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
     } catch {
       return;
     }
-    expect(built).not.toMatch(/enforceIo|EnforceIo|unbuiltChecksPass/);
+    expect(built).not.toMatch(/enforceIo|EnforceIo|checkReads/);
     const exported = execFileSync(process.execPath, ['--input-type=module', '-e', `import('${join(dist, 'index.js')}').then((m) => console.log(JSON.stringify(Object.keys(m))))`], { encoding: 'utf8' });
     expect((JSON.parse(exported) as string[]).filter((name) => /enforce|seam|test|unbuilt/i.test(name))).toEqual([]);
+  });
+});
+
+describe('EN-15: no check is a stub: each fails on its own degraded read, in enforce mode and in the report (21A-15)', () => {
+  const walk = (dir: string): string[] =>
+    readdirSync(dir).flatMap((name) => {
+      const path = join(dir, name);
+      return statSync(path).isDirectory() ? walk(path) : path.endsWith('.ts') ? [path] : [];
+    });
+  // One case for each of the 11 CHECK_IDS, named here so that a twelfth or a stubbed one can't pass unseen. `config` is what the check
+  // judges when it isn't a read.
+  const declared = enforceFixture();
+  const CASES: readonly (readonly [
+    EnforceCheckId,
+    {
+      readonly io: EnforceIo;
+      readonly config?: Record<string, unknown>;
+      readonly enforce?: ReturnType<typeof enforceFixture>;
+      /** Checks that fail with it because they read the same thing (`root`'s IDs are `ancestor_user`'s). */
+      readonly also?: readonly EnforceCheckId[];
+    },
+  ])[] = [
+    ['root', { io: degraded('root'), also: ['ancestor_user'] }],
+    ['privileges', { io: degraded('privileges') }],
+    ['ancestor_user', { io: degraded('ancestor_user') }],
+    ['owner', { io: degraded('owner') }],
+    ['mode', { io: degraded('mode') }],
+    ['launcher', { io: degraded('launcher') }],
+    // A proxy deployment whose config.enforce names no upstreamCode.
+    ['upstream', { io: HEALTHY_IO, config: { upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node' }] }, enforce: { launcher: declared.launcher, declaration: declared.declaration } }],
+    ['sudo', { io: degraded('sudo') }],
+    ['wsl', { io: degraded('wsl') }],
+    ['developer_approver', { io: HEALTHY_IO, config: { developerApprover: { principal: 'dev', tokenFile: '/nowhere' } } }],
+    ['declaration', { io: HEALTHY_IO, enforce: { ...declared, declaration: { ...declared.declaration, noAgentRunsAsGateUser: false } as never } }],
+  ];
+
+  it('the cases are exactly the registry: the 11 IDs, each named once', () => {
+    expect(CASES.map(([id]) => id)).toEqual([...CHECK_IDS]);
+    expect(CHECK_IDS).toHaveLength(11);
+  });
+
+  it('no source under src/enforce/ holds a stub: no `not built`, no unbuilt-check wording', () => {
+    for (const file of walk(join(ROOT, 'src', 'enforce'))) {
+      expect(readFileSync(file, 'utf8'), file).not.toMatch(/not built|unbuilt|\bstub\b/i);
+    }
+  });
+
+  it.each(CASES)('%s: healthy passes; its one degraded read or setting fails it and no other check', (id, scenario) => {
+    const healthy = runEnforceCheck({ enforce: readEnforceConfig(declared), developerApprover: undefined, config: {} }, HEALTHY_IO);
+    expect(healthy.find((result) => result.id === id)!.status).toBe('pass');
+    const config = scenario.config ?? {};
+    const results = runEnforceCheck(
+      { enforce: readEnforceConfig(scenario.enforce ?? declared), developerApprover: config.developerApprover, config },
+      scenario.io,
+    );
+    expect(results.filter((result) => result.status === 'fail').map((result) => result.id)).toEqual([id, ...(scenario.also ?? [])]);
+    expect(results.find((result) => result.id === id)!.detail).not.toMatch(/not built/);
+  });
+
+  it.each(CASES)('%s: in enforce mode it refuses startup, naming the check', async (id, scenario) => {
+    const config = { allowAll: true, ...(scenario.config ?? {}), enforce: scenario.enforce ?? declared };
+    const named = new RegExp(`the separate-OS-user check failed: .*\\b${id} \\(`);
+    // `upstreams` belongs to proxy mode, which judges it before it starts anything.
+    if (id === 'upstream') await expect(startProxy(config as never, { enforceIo: scenario.io })).rejects.toThrow(named);
+    else expect(startupError(config as MCPackConfig, { enforceIo: scenario.io })).toMatch(named);
   });
 });

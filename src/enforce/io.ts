@@ -6,8 +6,9 @@
  * this module, and `createMCPackServer`, `mcpack` and `createMCPackProxy` build their input themselves, without it. There
  * is no option, environment variable or flag that reaches it: "No public option enforces as the same user" (Q2 (a)).
  *
- * Each check plan adds the members its own reads need (the operating-system reads of §1.10) and deletes its stub. A
- * member left out reads the real system ({@link SYSTEM_READS}).
+ * Each check has the members its own reads need (the operating-system reads of §1.10). A member left out reads the real
+ * system ({@link SYSTEM_READS}). No member makes a check pass: MCPack's own tests enforce through a seam whose every
+ * read answers as a correctly installed gate would (`test/support/enforce.ts`).
  *
  * @since v2.0 (Phase 21)
  */
@@ -38,12 +39,6 @@ export interface EnforceUser {
 export type EnforceUserRead = EnforceUser | 'missing' | 'unreadable';
 
 export interface EnforceIo {
-  /**
-   * The checks no plan had built failed closed (a stub that reported `not built`); with this set they passed, so MCPack's
-   * own tests could enforce. Since 21A-13b every check is built and nothing reads it; 21A-15 deletes this member.
-   */
-  readonly unbuiltChecksPass?: boolean;
-
   // 21A-11: the account checks' reads (`root`, `privileges`, `ancestor_user`, `wsl`; draft §1.4, §1.10). A member left
   // out is read from the operating system (`src/enforce/checks/account-io.ts`).
   /** `process.platform`: `linux` reads `/proc`, `darwin` runs `/bin/ps`; any other platform fails the checks that read either. */
@@ -52,8 +47,11 @@ export interface EnforceIo {
   readonly userIds?: () => { readonly real: number; readonly effective: number } | 'unreadable';
   /** `process.getgid()`, `process.getegid()` and `process.getgroups()` (which may omit the primary group); `'unreadable'`. */
   readonly groupIds?: () => { readonly real: number; readonly effective: number; readonly supplementary: readonly number[] } | 'unreadable';
-  /** `/usr/bin/id -Gn`'s standard output; `'unreadable'` when it can't run, exits non-zero or times out. */
-  readonly groupNames?: () => string | 'unreadable';
+  /**
+   * `/usr/bin/id -Gn`'s standard output (given a user, `/usr/bin/id -Gn -- <user>`, for `mcpack enforce check
+   * --gate-user`); `'unreadable'` when it can't run, exits non-zero or times out.
+   */
+  readonly groupNames?: (user?: string) => string | 'unreadable';
   /** `process.ppid`: where the walk of the gate's ancestors starts. */
   readonly parentPid?: () => number;
   /**

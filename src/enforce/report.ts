@@ -51,8 +51,11 @@ export function enforcementOf(results: readonly EnforceCheckResult[] | undefined
   });
 }
 
-/** One check as the lines print it: `root pass`, `owner pass (12 paths)`, `ancestor_user fail (<detail>)`. */
-function item(result: EnforceCheckResult): string {
+/**
+ * One check as the lines print it: `root pass`, `owner pass (12 paths)`, `ancestor_user fail (<detail>)`.
+ * `mcpack enforce check` prints its `pass` and `fail` lines this way too.
+ */
+export function checkItem(result: EnforceCheckResult): string {
   switch (result.status) {
     case 'pass':
       return result.paths === undefined ? `${result.id} pass` : `${result.id} pass (${result.paths} ${result.paths === 1 ? 'path' : 'paths'})`;
@@ -66,7 +69,7 @@ function item(result: EnforceCheckResult): string {
 }
 
 function items(results: readonly EnforceCheckResult[]): string {
-  return results.map(item).join('; ');
+  return results.map(checkItem).join('; ');
 }
 
 /** Enforce mode, every check passed: one line per copy, to stderr. */

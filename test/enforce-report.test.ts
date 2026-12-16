@@ -15,7 +15,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckResult, EnforceCheckStatus } from '../src/enforce/check.js';
-import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { FAILING_READS, HEALTHY_IO, degraded, enforceFixture } from './support/enforce.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { enforceFailText, enforcePassLine, enforcementOf, neutralise, watchLine } from '../src/enforce/report.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
@@ -171,7 +171,7 @@ interface Started {
 
 async function start(
   how: 'enforce' | 'watch' | 'watch-seam' | 'ungated',
-  over: { sink?: ReturnType<typeof remoteSink> } = {},
+  over: { sink?: ReturnType<typeof remoteSink>; io?: EnforceIo } = {},
 ): Promise<Started> {
   const root = await mkdtemp(join(tmpdir(), 'mcpack-report-'));
   dirs.push(root);
@@ -208,7 +208,7 @@ async function start(
     how === 'enforce'
       ? assembleEnforcing(config, input)
       : how === 'watch-seam'
-        ? assemble(config, { ...input, enforceIo: ENFORCE_IO })
+        ? assemble(config, { ...input, enforceIo: over.io ?? HEALTHY_IO })
         : how === 'watch'
           ? assemble(config, { ...input, enforceIo: BLIND })
           : assemble(config, input);
@@ -265,6 +265,15 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     expect(s.lines[0]).toMatch(/^MCPack: watch mode /);
     expect(s.lines[0]).toMatch(/Tamper alarm: remote\. See docs\/enforce-mode\.md\.$/);
     expect(s.assembled.handle.metrics().copy.mode).toBe('watch');
+  });
+
+  it.each(Object.keys(FAILING_READS) as (keyof typeof FAILING_READS)[])('watch, only `%s`\'s read degraded (21A-15): the report has a `fail` entry for it, in the line, the metric and the record', async (id) => {
+    const s = await start('watch-seam', { io: degraded(id) });
+    expect(s.lines[0]).toContain(`${id} fail (`);
+    // `launcher` and `declaration` fail in every watch copy (config.enforce isn't given); `root`'s IDs are `ancestor_user`'s too.
+    const failed = [...s.assembled.handle.metrics().copy.enforcement!.failed];
+    expect(failed).toContain(id);
+    expect((await s.writers())[0]).toMatchObject({ mode: 'watch', enforcement: { checked: true, failed } });
   });
 
   it('watch where every check but launcher and declaration passes: both fail, since config.enforce isn\'t given (the line and the record agree)', async () => {

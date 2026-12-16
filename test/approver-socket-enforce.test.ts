@@ -19,7 +19,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { APPROVER_SOCKET_UNDER_TMPDIR, assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import type { MCPackApproverListener, MCPackConfig } from '../src/types.js';
-import { ENFORCE_IO, HEALTHY_IO, assembleEnforcing } from './support/enforce.js';
+import { HEALTHY_IO, assembleEnforcing } from './support/enforce.js';
 import { separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
@@ -96,7 +96,7 @@ async function start(options: { root?: string; watch?: boolean; io?: EnforceIo }
 /** The healthy seam with `lstat` answering for given paths (a `PathStat`, or a `PathError`). */
 function seam(answers: Record<string, { type: 'directory'; uid: number; mode: number } | { error: string }>): EnforceIo {
   return {
-    ...ENFORCE_IO,
+    ...HEALTHY_IO,
     lstat: (path: string) => answers[path] ?? { type: 'directory', uid: 0, mode: 0o40700 },
   } as EnforceIo;
 }
@@ -219,24 +219,24 @@ describe('21A-12b: a given socketPath\'s directory is held to the private set\'s
   });
 
   it('judgeSocketDirectory: a seam that fails to answer, and a platform with no user ID, fail with the walk\'s own details', () => {
-    expect(judgeSocketDirectory('/x/sock', { ...ENFORCE_IO, pathFacts: { uid: undefined } })).toBe(
+    expect(judgeSocketDirectory('/x/sock', { ...HEALTHY_IO, pathFacts: { uid: undefined } })).toBe(
       "MCPack: the approver socket's directory /x/sock fails the enforce check: / can't be examined (no user ID).",
     );
     expect(
       judgeSocketDirectory('/x/sock', {
-        ...ENFORCE_IO,
+        ...HEALTHY_IO,
         lstat: () => {
           throw Object.assign(new Error('boom'), { code: 'EIO' });
         },
       }),
     ).toBe("MCPack: the approver socket's directory /x/sock fails the enforce check: / can't be examined (EIO).");
-    expect(judgeSocketDirectory('/x/sock', ENFORCE_IO)).toBeUndefined();
+    expect(judgeSocketDirectory('/x/sock', HEALTHY_IO)).toBeUndefined();
     // 21A-13a (the branches 21A-12b left): a throw without a string code reads `error`; a gate no seam was kept for is
     // judged on the real system, as judgeSocketDirectory with no seam is.
     for (const thrown of [5, null, Object.assign(new Error('odd'), { code: 13 })]) {
       expect(
         judgeSocketDirectory('/x/sock', {
-          ...ENFORCE_IO,
+          ...HEALTHY_IO,
           lstat: () => {
             throw thrown;
           },

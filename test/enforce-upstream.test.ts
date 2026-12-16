@@ -23,7 +23,7 @@ import { watchLine } from '../src/enforce/report.js';
 import type { PathError, PathType } from '../src/enforce/walk.js';
 import { startProxy } from '../src/proxy.js';
 import type { EnforceConfig, MCPackProxyConfig } from '../src/types.js';
-import { ENFORCE_IO, HEALTHY_IO, PROXY_FIXTURES, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, PROXY_FIXTURES, enforceFixture } from './support/enforce.js';
 
 /** At least 30 s for a test that starts a process (project rule). */
 const SPAWN_TIMEOUT = 30_000;
@@ -716,7 +716,7 @@ describe('EN-13b-8: each upstream is judged; the first failure is the detail', (
     // `upstreams` not a list (readUpstreams refuses it first): judged as one entry, which has no command.
     expect(upstreamLaunch(inputOf({ id: 'odd' }), healthy().io()).failure).toBe(D.relative('odd', '""'));
     expect(upstreamLaunch(inputOf([7]), healthy().io()).failure).toBe(D.relative('', '""'));
-    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, id: 'a‮b', command: 'x' }]), healthy().io()).failure).toBe(D.relative('a\\u{202e}b', 'x'));
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, id: 'a\u202eb', command: 'x' }]), healthy().io()).failure).toBe(D.relative('a\\u{202e}b', 'x'));
     expect(upstreamLaunch(inputOf([]), healthy().io())).toEqual({ failure: undefined, trusted: [{ path: '/opt/mcpack-upstream', kind: 'tree' }], private: [] });
   });
 
@@ -808,7 +808,7 @@ describe('EN-13b-10: a proxy start (§1.5 steps 2 and 3): the upstream is judged
         },
       ],
     };
-    await expect(startProxy(refused, { enforceIo: ENFORCE_IO })).rejects.toThrow(
+    await expect(startProxy(refused, { enforceIo: HEALTHY_IO })).rejects.toThrow(
       'MCPack: config.enforce is given, but the separate-OS-user check failed: upstream (upstream "payments" runs /usr/bin/timeout, an interpreter, launcher or process wrapper MCPack refuses in enforce mode).',
     );
     expect(startsIn(log)).toBe(0);
@@ -816,7 +816,7 @@ describe('EN-13b-10: a proxy start (§1.5 steps 2 and 3): the upstream is judged
     const okLog = join(root, 'ok.log');
     const surface = await startProxy(
       { allowAll: true, enforce: enforceFixture(), upstreams: [{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${okLog}`] }] },
-      { enforceIo: ENFORCE_IO },
+      { enforceIo: HEALTHY_IO },
     );
     try {
       expect(surface.handle.metrics().copy).toMatchObject({ mode: 'enforce', enforcement: { checked: true, failed: [] } });
