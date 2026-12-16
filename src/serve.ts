@@ -35,6 +35,7 @@ import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { CONFIG_MODE_REFUSAL, modeOf, readEnforceConfig } from './enforce/config.js';
 import { runEnforceCheck } from './enforce/check.js';
+import { judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
 import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
 import type { EnforcementReport, TamperAlarm } from './enforce/report.js';
 import type { EnforceCheckResult } from './enforce/check.js';
@@ -72,7 +73,7 @@ import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { deadLetterRetentionMs } from './holds/hold-store.js';
 import { holdFitBytes } from './holds/admit.js';
 import type { LegacyReport } from './holds/legacy.js';
-import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
+import { currentEnvironment, journalApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
 import type { Duties, DutyHandle, DutyWork, HeartbeatIo } from './journal/duties.js';
@@ -104,10 +105,10 @@ import { buildClockEvidence, withRecords, withUpstreamEvidence } from './state/r
 import { DEFAULT_EVIDENCE_PROFILE, withEvidenceProfile } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 // Evidence sinks and D9 (19-09).
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
-import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen } from './evidence/file-sink.js';
+import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen, fileSinkStartupCheck } from './evidence/file-sink.js';
 import { EvidenceBuffer, RESERVE_FREE_BYTES, guardApprovals, isFencedBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
@@ -958,6 +959,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           // 20-11a: the journal closes as the last step of the copy's shutdown; this one waits for nothing first.
           close: () => destroy({ timeoutMs: 0 }),
         });
+  rememberEnforceSeam(gate, input);
   if (journal !== undefined) {
     JOURNAL_SLOTS.set(gate, journalSlot);
     EVIDENCE_IO.set(gate, evidenceIo);
@@ -1857,6 +1859,19 @@ export interface JournalSlot {
 /** Each assembled gate's journal slot. */
 const JOURNAL_SLOTS = new WeakMap<Gate, JournalSlot>();
 
+/** An enforce copy's refusal of the approver socket's temporary-directory fallback (draft §1.9, A-14, B-21A-16). */
+export const APPROVER_SOCKET_UNDER_TMPDIR =
+  'MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.';
+
+/** `socketPath` as the caller gave it to `createApproverListener`, when it is a string; any other shape is the listener's to refuse. */
+function givenSocketPath(opts: unknown): string | undefined {
+  const value = typeof opts === 'object' && opts !== null && Object.hasOwn(opts, 'socketPath') ? (opts as { socketPath?: unknown }).socketPath : undefined;
+  return typeof value === 'string' && value !== '' && isAbsolute(value) ? value : undefined;
+}
+
+/** Each assembled gate's enforce-check seam, for the approver socket's directory (21A-12b; tests). */
+const ENFORCE_IOS = new WeakMap<Gate, EnforceIo | undefined>();
+
 /** Each assembled gate's evidence seams (19-09; tests). */
 const EVIDENCE_IO = new WeakMap<Gate, EvidenceIo>();
 
@@ -2041,6 +2056,10 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   // The sink (19-09: configured, else the reference file sink), built now: its checkpoint store is read before the journal opens.
   const sink = journal.evidence.config.sink ?? fileEvidenceSink({ dir: join(config.dir, 'evidence') });
   slot.sink = sink;
+  // 21A-12b (draft §1.4, A-33): a reference file sink the deployment gave is checked, in both modes, before its checkpoint
+  // store is read and before the drain starts: its directory, then the files it would read or append to first. (The
+  // default sink is under the journal directory, which `owner` and `mode` judge in enforce mode.)
+  if (journal.evidence.config.sink !== undefined) await fileSinkStartupCheck(sink)?.();
   const checkpointTimer = EVIDENCE_IO.get(assembled.gate)?.checkpointTimer;
   const readAnchor = async () =>
     sink.checkpoints === undefined
@@ -3105,6 +3124,17 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     // 20-11a (draft §5.1 step 1): a closing copy starts no listener; one that started meanwhile is closed.
     if (gate.isClosing()) throw new Error(LISTENER_AFTER_DESTROY);
     const slot = JOURNAL_SLOTS.get(gate);
+    // 21A-12b (draft §1.9, A-14): an enforce copy listens only where `owner` and `mode` accept the socket's directory.
+    if (mode === 'enforce') {
+      const given = givenSocketPath(opts);
+      const refusal =
+        given !== undefined
+          ? judgeSocketDirectoryOf(gate, dirname(given))
+          : assembled.journal !== undefined && journalSocketPath(assembled.journal.config.dir) === undefined
+            ? APPROVER_SOCKET_UNDER_TMPDIR
+            : undefined;
+      if (refusal !== undefined) throw new Error(refusal);
+    }
     const listener =
       assembled.journal === undefined || slot?.duties === undefined
         ? await startApproverListener(input)

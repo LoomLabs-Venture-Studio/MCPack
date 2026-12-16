@@ -95,6 +95,8 @@ export interface OwnStats {
 export function ownFinding(stats: OwnStats, directory = false): FileFinding | undefined {
   if (stats.isSymbolicLink()) return { kind: 'symlink' };
   if (!(directory ? stats.isDirectory() : stats.isFile())) return { kind: 'type' };
+  // Where there are no POSIX modes or owners (native Windows) only the type is judged.
+  if (process.platform === 'win32') return undefined;
   if ((stats.mode & 0o077) !== 0) return { kind: 'mode', mode: stats.mode & 0o777 };
   const uid = process.getuid?.();
   if (uid !== undefined && stats.uid !== uid) return { kind: 'owner', uid: stats.uid };

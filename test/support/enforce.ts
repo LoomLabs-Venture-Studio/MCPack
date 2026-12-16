@@ -129,7 +129,8 @@ export function enforcing<C extends object, I extends object = object>(
   }
   return [
     { ...config, enforce: given ?? enforceFixture() },
-    { ...(input ?? ({} as I)), enforceIo: ENFORCE_IO },
+    // A test of a check's own refusals gives its seam (21A-12b); the rest enforce through the healthy one.
+    { ...(input ?? ({} as I)), enforceIo: (input as { enforceIo?: EnforceIo } | undefined)?.enforceIo ?? ENFORCE_IO },
   ];
 }
 

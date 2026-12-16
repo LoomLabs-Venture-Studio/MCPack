@@ -46,10 +46,14 @@
  *
  * @since v2.0 (Phase 19)
  */
+import { constants } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { canonicalise } from '../canonical.js';
+import { escapeForDisplay } from '../display.js';
+import { isLinkRefusal, ownFinding } from '../keys/file-provider.js';
+import type { FileFinding } from '../keys/file-provider.js';
 import { describeValue } from '../roles.js';
 import type { EvidenceRecord } from '../state/store.js';
 import { appendVerdict, checkpointProblem, laterCheckpointVersion } from './checkpoint.js';
@@ -139,16 +143,49 @@ export function evidenceFileName(evidenceSeq: number): string {
 export interface FileSinkIo {
   mkdir(path: string, options: { recursive: true; mode: number }): Promise<unknown>;
   readdir(path: string): Promise<string[]>;
-  open(path: string, flags: string, mode?: number): Promise<FileHandle>;
+  /**
+   * `noFollow` (21A-12b): open without following a link (`O_NOFOLLOW`), for each evidence or checkpoint file the sink
+   * reads or appends to; a seam that doesn't honour it only loses the link refusal, the descriptor check still runs.
+   */
+  open(path: string, flags: string, mode?: number, noFollow?: boolean): Promise<FileHandle>;
   /** Unused since 19-13 (the checkpoint store reads only its file's tail, through `open`); optional so existing seams still fit. */
   readFile?(path: string, encoding: 'utf8'): Promise<string>;
 }
 
+/** The flags `r`, `r+` and `a` mean, as numbers, so `O_NOFOLLOW` can be added. */
+const NUMERIC_FLAGS: Readonly<Record<string, number>> = {
+  r: constants.O_RDONLY,
+  'r+': constants.O_RDWR,
+  a: constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT,
+};
+
 const NODE_IO: FileSinkIo = {
   mkdir: (path, options) => fsp.mkdir(path, options),
   readdir: (path) => fsp.readdir(path),
-  open: (path, flags, mode) => fsp.open(path, flags, mode),
+  open: (path, flags, mode, noFollow) =>
+    fsp.open(path, noFollow === true && flags in NUMERIC_FLAGS ? NUMERIC_FLAGS[flags]! | (constants.O_NOFOLLOW ?? 0) : flags, mode),
 };
+
+/** What the key file's refusal says of each finding (`src/keys/file-provider.ts`), for a file or directory of the sink. */
+function sinkReason(finding: FileFinding, directory: boolean): string {
+  switch (finding.kind) {
+    case 'symlink':
+      return 'is a symlink';
+    case 'type':
+      return directory ? 'is not a directory' : 'is not a regular file';
+    case 'mode':
+      return `is readable or writable by group or others (mode ${finding.mode.toString(8)})`;
+    case 'owner':
+      return 'is not owned by the user running MCPack';
+  }
+}
+
+/** `MCPack: the evidence file sink's <directory|file> <path> <reason>; see docs/evidence.md.` (21A-12b; draft §1.4, A-33). */
+function sinkRefusal(path: string, finding: FileFinding, directory: boolean): Error {
+  return new Error(
+    `MCPack: the evidence file sink's ${directory ? 'directory' : 'file'} ${escapeForDisplay(path)} ${sinkReason(finding, directory)}; see docs/evidence.md.`,
+  );
+}
 
 /**
  * The reference file sink (module comment; §6.3).
@@ -198,6 +235,20 @@ const REOPEN = new WeakMap<object, () => Promise<void>>();
 
 /** Each reference file sink's resolved directory, by the sink object (the fingerprint names it, draft §1.7). */
 const DIRECTORIES = new WeakMap<object, string>();
+
+/** Each reference file sink's startup check (21A-12b), by the sink object. */
+const STARTUP_CHECKS = new WeakMap<object, () => Promise<void>>();
+
+/**
+ * Internal: when `sink` is a reference file sink, its startup check (21A-12b; draft §1.4, A-33): the directory, then
+ * the files it would read or append to first, each opened without following a link and checked by descriptor. `serve.ts`
+ * runs it before the drain starts, in both modes; it rejects with the refusal text. Undefined for any other sink.
+ *
+ * @internal
+ */
+export function fileSinkStartupCheck(sink: unknown): (() => Promise<void>) | undefined {
+  return typeof sink === 'object' && sink !== null ? STARTUP_CHECKS.get(sink) : undefined;
+}
 
 /**
  * Internal: the resolved directory of `sink` when it is a reference file sink (made by {@link fileEvidenceSink} or
@@ -256,6 +307,33 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     throw new Error("MCPack: fileEvidenceSink's dir is too long: the destination it names, file: and the path of its checkpoints file, must fit in 512 bytes.");
   }
 
+  /**
+   * Open a file the sink reads or appends to (21A-12b; draft §1.4, A-33): without following a link, then its
+   * descriptor checked by `fstat` (a regular file this user owns, no group or other access) before the first byte is
+   * read or written, as the key file is. A refusal here fails the write that asked; the drain tries again.
+   */
+  const openChecked = async (path: string, flags: string, mode?: number): Promise<FileHandle> => {
+    let handle: FileHandle;
+    try {
+      handle = await io.open(path, flags, mode, true);
+    } catch (error: unknown) {
+      if (isLinkRefusal(error)) throw sinkRefusal(path, { kind: 'symlink' }, false);
+      throw error;
+    }
+    let finding: FileFinding | undefined;
+    try {
+      finding = ownFinding(await handle.stat());
+    } catch (error: unknown) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
+    if (finding !== undefined) {
+      await handle.close().catch(() => undefined);
+      throw sinkRefusal(path, finding, false);
+    }
+    return handle;
+  };
+
   /** The highest `evidenceSeq` held, as this instance last read or wrote it; 0 for none. */
   let held = 0;
   /** The newest file, open for appending: its name, and its size as this instance last read or wrote it. */
@@ -281,7 +359,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       return;
     }
     const path = join(dir, newest);
-    const handle = await io.open(path, 'r+');
+    const handle = await openChecked(path, 'r+');
     let keep: number;
     try {
       const { size } = await handle.stat();
@@ -329,7 +407,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       await handle.close();
     }
     // Appends only (O_APPEND): a write never lands anywhere but the end.
-    current = { handle: await io.open(path, 'a', 0o600), name: newest, bytes: keep };
+    current = { handle: await openChecked(path, 'a', 0o600), name: newest, bytes: keep };
   };
 
   /**
@@ -409,7 +487,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
             current = undefined;
           }
           text = '';
-          current = { handle: await io.open(join(dir, evidenceFileName(seq)), 'a', 0o600), name: evidenceFileName(seq), bytes: 0 };
+          current = { handle: await openChecked(join(dir, evidenceFileName(seq)), 'a', 0o600), name: evidenceFileName(seq), bytes: 0 };
           created = true;
         }
         text += line;
@@ -451,7 +529,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   const tail = async (passLater = false): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly size: number } | null> => {
     let handle: FileHandle;
     try {
-      handle = await io.open(checkpointsPath, 'r');
+      handle = await openChecked(checkpointsPath, 'r');
     } catch (error: unknown) {
       if (errorCode(error) === 'ENOENT') return null;
       throw error;
@@ -519,7 +597,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
     if (found !== null && found.end < found.size) {
       // An append that never completed: cut it, so the new line starts on a line of its own.
-      const torn = await io.open(checkpointsPath, 'r+');
+      const torn = await openChecked(checkpointsPath, 'r+');
       try {
         await torn.truncate(found.end);
         await torn.sync();
@@ -527,7 +605,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         await torn.close();
       }
     }
-    const handle = await io.open(checkpointsPath, 'a', 0o600);
+    const handle = await openChecked(checkpointsPath, 'a', 0o600);
     try {
       await writeAll(handle, `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`);
       await handle.sync();
@@ -564,8 +642,48 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     checkpoints,
     close: () => serial(closeCurrent),
   });
+  /**
+   * The startup check (21A-12b; draft §1.4, A-33), run before the drain starts and in both modes: the directory by
+   * `lstat` (not a link) and by `fstat` on a descriptor opened `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` (a directory this
+   * user owns, no group or other access), then the files the sink would read or append to first, the newest evidence
+   * file and `checkpoints.jsonl`, each opened and checked as every later open is. A directory or file that isn't there
+   * yet is the sink's to create (0700, 0600). A refusal names the directory or file and stops startup.
+   */
+  const startupCheck = async (): Promise<void> => {
+    try {
+      const found = ownFinding(await fsp.lstat(dir), true);
+      if (found !== undefined) throw sinkRefusal(dir, found, true);
+    } catch (error: unknown) {
+      if (errorCode(error) === 'ENOENT') return;
+      throw error;
+    }
+    let handle: FileHandle;
+    try {
+      handle = await fsp.open(dir, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+    } catch (error: unknown) {
+      if (isLinkRefusal(error)) throw sinkRefusal(dir, { kind: 'symlink' }, true);
+      throw error;
+    }
+    try {
+      const found = ownFinding(await handle.stat(), true);
+      if (found !== undefined) throw sinkRefusal(dir, found, true);
+    } finally {
+      await handle.close();
+    }
+    const names = (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
+    const candidates = [...(names.length === 0 ? [] : [join(dir, names[names.length - 1]!)]), checkpointsPath];
+    for (const path of candidates) {
+      try {
+        await (await openChecked(path, 'r')).close();
+      } catch (error: unknown) {
+        if (errorCode(error) !== 'ENOENT') throw error;
+      }
+    }
+  };
+
   // The reopen is a close in turn with the writes: the next write prepares again (the newest file, its torn tail, `held`).
   REOPEN.set(sink, () => serial(closeCurrent));
   DIRECTORIES.set(sink, resolvedDir);
+  STARTUP_CHECKS.set(sink, startupCheck);
   return sink;
 }
