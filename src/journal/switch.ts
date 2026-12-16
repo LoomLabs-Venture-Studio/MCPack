@@ -39,6 +39,7 @@
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
+import { canonicalise } from '../canonical.js';
 import type { Principal } from '../contracts.js';
 import { open, sealAd } from '../crypto/seal.js';
 import type { SealedBlob } from '../crypto/seal.js';
@@ -52,11 +53,12 @@ import { principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { withRecords } from '../state/records.js';
 import type { HashSetting, StateStore, Versioned } from '../state/store.js';
-import { CARRIED_KEY, evidenceTagMismatch, sameSetting } from './chain.js';
+import { CARRIED_KEY, evidenceTagMismatch, sameSetting, zeroDigest } from './chain.js';
 import { stateFits } from './compaction.js';
 import type { FileStateStore } from './file-store.js';
 import { SWITCH_NEEDS_ALONE } from './file-store.js';
 import type { FileOps } from './fileops.js';
+import { MAX_FRAME_BYTES, MAX_SEQ, RECORD_VERSION } from './format.js';
 import type { LockProvider } from './locks.js';
 import { inspectJournal } from './recover.js';
 
@@ -189,6 +191,26 @@ function windowLive(value: unknown, now: number): boolean {
   }
   // An admission counter: live while it lists anything (open plans, holds, above-cap or unused instants).
   return ['open', 'holds', 'aboveCap', 'unused'].some((name) => Array.isArray(value[name]) && (value[name] as unknown[]).length > 0);
+}
+
+/**
+ * The bytes of the `mcpack/carried` record's frame for `items`, as the writer would encode it at the largest sequence
+ * number (`encodeRecord`: the canonical JSON of the record with its chain fields, here a state record's `seq`, `prev` and
+ * `hash` at their longest under `alg`).
+ */
+export function carriedFrameBytes(items: Readonly<Record<string, HashSetting>>, alg: HashSetting['alg']): number {
+  const digest = zeroDigest(alg);
+  const record = { v: RECORD_VERSION, kind: 'state', key: CARRIED_KEY, value: { v: 0, items }, seq: MAX_SEQ, prev: digest, hash: digest };
+  return Buffer.byteLength(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8');
+}
+
+/** The text of a switch refused because its carried list doesn't fit one journal record (21A-18; A-28, round 4). */
+export function carriedTooLargeMessage(count: number, bytes: number): string {
+  return (
+    `MCPack: the content-key switch would carry ${count} items made under the current key, more than one journal record holds ` +
+    `(${bytes.toLocaleString('en-US')} bytes; the limit is ${MAX_FRAME_BYTES.toLocaleString('en-US')}). The switch changed nothing. ` +
+    'Keep the current content key; a later release lifts this limit. See docs/journal.md ("Switching keys or the hash method").'
+  );
 }
 
 /** A change one closing batch makes. */
@@ -376,10 +398,31 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
 
   if (closesItems) {
     const commitTo = options.records ?? store;
+    // The carried list this switch will write, measured before the first closing batch (21A-18): a list one record can't
+    // hold stops the start with nothing closed, where the encoder would throw at every start after the closing batches
+    // had closed the old key's holds and plans. The closing batches change no record the list names but a running
+    // call's hold, which becomes a dead letter (`uncertain`), so it is counted as one now.
+    const holdEntries = await scan('hold/');
+    const willCarry: Record<string, HashSetting> = { ...carried };
+    for (const [key, entry] of holdEntries) {
+      const hold = entry.value;
+      if (!isObject(hold) || stateFits(key, hold, to) || Object.hasOwn(willCarry, key)) continue;
+      if (hold['status'] === 'uncertain' || (hold['status'] === 'executing' && hold['kind'] !== 'plan')) willCarry[key] = from;
+    }
+    if (to.contentKeyId !== from.contentKeyId) {
+      for (const prefix of ['rolling/', 'usage/', 'admission/']) {
+        for (const [key, entry] of await scan(prefix)) {
+          if (stateFits(key, entry.value, to) || Object.hasOwn(willCarry, key) || !windowLive(entry.value, now)) continue;
+          willCarry[key] = from;
+        }
+      }
+    }
+    const frameBytes = carriedFrameBytes(willCarry, from.alg);
+    if (frameBytes > MAX_FRAME_BYTES) throw new Error(carriedTooLargeMessage(Object.keys(willCarry).length, frameBytes));
     const closeRun = runCloser(from, now, commitTo, options);
     const endLegacy = legacyCloser(from, now, commitTo, options);
     const closings: ClosingChange[] = [];
-    for (const [key, entry] of await scan('hold/')) {
+    for (const [key, entry] of holdEntries) {
       const hold = entry.value;
       if (!isObject(hold) || stateFits(key, hold, to) || Object.hasOwn(carried, key)) continue;
       const status = hold['status'];

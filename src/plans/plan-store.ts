@@ -63,9 +63,13 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
+  mergeAdmission,
+  pruneCarried,
   pruneDeployment,
   pruneUser,
   takeToken,
+  USER_ADMISSION_PREFIX,
+  withMergedBalance,
 } from './admission.js';
 import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
 import {
@@ -78,6 +82,9 @@ import {
 } from './declare.js';
 import { clockUnavailable, unavailable } from '../pipeline/refusals.js';
 import { commitUnresolved, neverWrittenRule, rejectionConflict } from '../evidence/buffer.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { carriedIds } from '../journal/compaction.js';
+import { retiredRing } from '../keys/provider.js';
 
 /** Plan handle prefix (ADR-003 §1). */
 export const PLAN_HANDLE_PREFIX = 'pln_';
@@ -373,8 +380,33 @@ export function holdKeyOf(ring: LoadedKeyRing, holdId: string): string {
  *
  * @since v2.0 (Phase 18)
  */
-export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string {
-  return admissionKeyOfPerson(personDigest(ring, userKey));
+export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string, prefix: string = USER_ADMISSION_PREFIX): string {
+  return admissionKeyOfPerson(personDigest(ring, userKey), prefix);
+}
+
+/**
+ * A person's admission counters the switch carried under retired content keys
+ * (19-15; board Q5 (a)): read only, never written. `prefix` is the record's
+ * family, `admission/user/` or watch's `admission/watch/user/` (21A-18).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function carriedAdmission(
+  store: Pick<StateStore, 'get'>,
+  ring: LoadedKeyRing,
+  userKey: string,
+  prefix: string = USER_ADMISSION_PREFIX,
+): Promise<UserAdmission[]> {
+  if (ring.retired.length === 0) return [];
+  const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+  const out: UserAdmission[] = [];
+  for (const retired of ring.retired) {
+    const key = userAdmissionKeyOf(retiredRing(ring, retired.id)!, userKey, prefix);
+    if (!carried.has(key)) continue;
+    const found = await store.get<UserAdmission>(key, { fresh: true });
+    if (found !== undefined) out.push(found.value);
+  }
+  return out;
 }
 
 /**
@@ -384,8 +416,8 @@ export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string
  *
  * @since v2.0 (Phase 18)
  */
-export function admissionKeyOfPerson(person: KeyedDigest): string {
-  return `admission/user/${person}`;
+export function admissionKeyOfPerson(person: KeyedDigest, prefix: string = USER_ADMISSION_PREFIX): string {
+  return `${prefix}${person}`;
 }
 
 /**
@@ -729,7 +761,11 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
-        const next = takeToken(found?.value ?? EMPTY_USER, limits, base.now);
+        const own = found?.value ?? EMPTY_USER;
+        // After a content-key switch the merged bucket is what is spent (21A-18): the carried counters' tokens count too.
+        const older = pruneCarried(await carriedAdmission(store, ring, base.principal.userKey), base.now, burst);
+        const charged = takeToken(older.length === 0 ? own : mergeAdmission(own, older, limits, base.now), limits, base.now);
+        const next = charged === undefined ? undefined : withMergedBalance(own, charged);
         const batch: CommitBatch = next === undefined ? { put: {} } : { expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } };
         const committed = await store.commit(withRecords(batch, { evidence: record === undefined ? [] : [record] }));
         if (committed.ok || !committed.conflict.startsWith('version:')) break;
@@ -933,6 +969,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
       const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
       let user = pruneUser(userRec?.value ?? EMPTY_USER, now, wasUsed, burst);
+      // The person's counters carried under a retired content key count too, pruned at `now` first, and the merged
+      // bucket is what is spent (21A-18); only the active key's record is written.
+      const older = pruneCarried(await carriedAdmission(store, ring, principal.userKey), now, burst);
       const extra: EvidenceRecord[] = [];
       const unusedBurst = isUnusedBurst(user, burst);
       if (unusedBurst) {
@@ -940,14 +979,20 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         if (recording) extra.push(burstRecord());
         user = { ...user, unused: [] };
       }
-      const result = admit(user, pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now), limits, {
+      const deployment = pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now);
+      const what = {
         key: planKey,
         expiresAt: planned.expiresAt,
         held,
         // Only a plan above its caps counts toward the above-cap limit, never an engine hold within them (R1-B-10).
         aboveCap: planned.held,
         now,
-      });
+      };
+      const merged = older.length === 0 ? user : mergeAdmission(user, older, limits, now);
+      const judged = older.length === 0 ? undefined : admit(merged, deployment, limits, what);
+      const own = admit(user, deployment, limits, what);
+      // The merged record is what is judged; the active record's own lists are what is written, with the merged bucket.
+      const result = judged !== undefined && !judged.ok ? judged : judged === undefined || !own.ok ? own : { ...own, user: withMergedBalance(own.user, judged.user) };
       const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
       if (!result.ok) {
         refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
@@ -955,7 +1000,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         // left (R1-B-15), and its evidence, naming the limit, is written every
         // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
         // and the person's record then keeps its reset.
-        const charged = takeToken(user, limits, now);
+        const taken = takeToken(merged, limits, now);
+        const charged = taken === undefined ? undefined : withMergedBalance(user, taken);
         const records = recording ? [...extra, fitRecord(store, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] }), 'plan').record] : [];
         const kept = charged ?? (unusedBurst ? user : undefined);
         const batch: CommitBatch =
