@@ -29,7 +29,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ENFORCE_IO_SOURCE } from './enforce.js';
+import { HEALTHY_IO_SOURCE } from './enforce.js';
 
 /** The repository's built package. */
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -140,7 +140,7 @@ const assembled = assemble(
       declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
     },
   },
-  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, enforceIo: ${ENFORCE_IO_SOURCE}, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
+  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, enforceIo: ${HEALTHY_IO_SOURCE}, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
 );
 started = await startAssembled(assembled);
 const caller = started.stdioPrincipal;

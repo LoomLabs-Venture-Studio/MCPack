@@ -40,7 +40,7 @@ import {
 } from '../src/proxy.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
 import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
-import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { sameGenerationRefusal } from '../src/journal/file-store.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
@@ -1156,7 +1156,7 @@ describe('21A-09b: nothing starts and no credential is read until the check has 
   it('with the seam the order is the draft\'s: the check, then the upstream starts, then the keys load', async () => {
     const up = upstream();
     const { order, keys } = probe(up.log);
-    const surface = await startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] }, { enforceIo: ENFORCE_IO });
+    const surface = await startProxy({ allowAll: true, enforce: enforceFixture(), keys, upstreams: [up.config] }, { enforceIo: HEALTHY_IO });
     cleanups.push(() => surface.handle.destroy());
     expect(order[0]).toBe('check:0');
     expect(order.slice(1).every((line) => line.startsWith('keys:') && line.endsWith(':1'))).toBe(true);
@@ -1167,7 +1167,7 @@ describe('21A-09b: nothing starts and no credential is read until the check has 
 
   it('the check runs once: assemble does not repeat what the entry point did', async () => {
     const up = upstream();
-    const surface = await startProxy({ allowAll: true, enforce: enforceFixture(), upstreams: [up.config] }, { enforceIo: ENFORCE_IO });
+    const surface = await startProxy({ allowAll: true, enforce: enforceFixture(), upstreams: [up.config] }, { enforceIo: HEALTHY_IO });
     cleanups.push(() => surface.handle.destroy());
     expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(1);
   }, SPAWN_TIMEOUT);
@@ -1452,7 +1452,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
         const entry = withSecrets(up, { [name]: missing });
         const message = await refusal(
           { allowAll: true, ...(enforce === undefined ? {} : { enforce }), upstreams: [entry] },
-          enforce === undefined ? {} : { enforceIo: ENFORCE_IO },
+          enforce === undefined ? {} : { enforceIo: HEALTHY_IO },
         );
         expect(message, name).toBe(text);
         expect(startsOf(up.log)).toBe(0);
@@ -1513,7 +1513,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     // The file doesn't exist: opening it would refuse with its own text, not the check's.
     const path = join(secretDirectory, 'token');
     const seamWith = (dirStat: { type: string; uid: number; mode: number }): EnforceIo => ({
-      ...ENFORCE_IO,
+      ...HEALTHY_IO,
       lstat: (p: string) => (p === secretDirectory ? dirStat : HEALTHY_IO.lstat!(p)),
     } as EnforceIo);
     const cases: Array<[EnforceIo, RegExp]> = [
@@ -1550,7 +1550,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     const value = secretValue();
     const path = secretFile(value);
     const judged: string[] = [];
-    const io = { ...ENFORCE_IO, lstat: (p: string) => (judged.push(p), HEALTHY_IO.lstat!(p)) } as EnforceIo;
+    const io = { ...HEALTHY_IO, lstat: (p: string) => (judged.push(p), HEALTHY_IO.lstat!(p)) } as EnforceIo;
     const up = upstream();
     const surface = await startProxy({ ...config(up), enforce: enforceFixture(), upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })] }, { enforceIo: io });
     cleanups.push(() => surface.handle.destroy());
@@ -1600,7 +1600,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     const path = secretFile('first-credential');
     const up = upstream();
     const internal = {
-      enforceIo: ENFORCE_IO,
+      enforceIo: HEALTHY_IO,
       journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const },
       evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 } },
     };

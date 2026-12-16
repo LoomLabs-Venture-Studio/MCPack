@@ -60,9 +60,12 @@ function run(file: string, args: readonly string[]): { readonly status: number |
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-/** `/usr/bin/id -Gn` (`file` is for MCPack's own tests): the group names, or `'unreadable'` on any failure. */
-export function systemGroupNames(file = '/usr/bin/id'): string | 'unreadable' {
-  const result = run(file, ['-Gn']);
+/**
+ * `/usr/bin/id -Gn` (`file` is for MCPack's own tests), or `id -Gn -- <user>` for another account: the group names, or
+ * `'unreadable'` on any failure.
+ */
+export function systemGroupNames(file = '/usr/bin/id', user?: string): string | 'unreadable' {
+  const result = run(file, user === undefined ? ['-Gn'] : ['-Gn', '--', user]);
   return result !== 'error' && result.status === 0 ? result.stdout : 'unreadable';
 }
 
@@ -156,7 +159,7 @@ export function accountReads(io: EnforceIo): AccountReads {
     platform: io.platform ?? process.platform,
     userIds: io.userIds ?? systemUserIds,
     groupIds: io.groupIds ?? systemGroupIds,
-    groupNames: io.groupNames ?? (() => systemGroupNames()),
+    groupNames: io.groupNames ?? ((user) => systemGroupNames(undefined, user)),
     parentPid: io.parentPid ?? (() => process.ppid),
     processStatus: io.processStatus ?? ((pid) => systemProcessStatus(pid)),
     ps: io.ps ?? ((fields, pid) => systemPs(fields, pid)),

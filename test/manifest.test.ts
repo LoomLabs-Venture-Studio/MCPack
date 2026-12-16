@@ -40,7 +40,7 @@ import {
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, startAssembled } from '../src/serve.js';
-import { ENFORCE_IO, assembleEnforcing, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, assembleEnforcing, enforceFixture } from './support/enforce.js';
 import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -615,7 +615,7 @@ describe('manifest: the file is read as the key file is, in enforce mode (21A-12
     const manifest = sealed(doc({ rulebook: RULEBOOK }));
     chmodSync(manifest.file, 0o644);
     // Not through assembleEnforcing: that helper makes the file private first.
-    expect(() => assemble({ roles: ROLES, keys, manifest, enforce: enforceFixture() }, { ...input(productionStore()), enforceIo: ENFORCE_IO })).toThrow(
+    expect(() => assemble({ roles: ROLES, keys, manifest, enforce: enforceFixture() }, { ...input(productionStore()), enforceIo: HEALTHY_IO })).toThrow(
       'MCPack: the manifest file fails the enforce check mode:',
     );
     const watching = assemble({ roles: ROLES, keys, manifest }, input(productionStore()));

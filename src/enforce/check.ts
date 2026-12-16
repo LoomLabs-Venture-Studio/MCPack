@@ -1,6 +1,6 @@
 /**
  * The separate-OS-user check's entry point (21A-09a; contracts draft §1.1, §1.4). One result per check ID, in the
- * order of evaluation. Each check's own plan replaced its stub here; since 21A-13b every check is built.
+ * order of evaluation. Every check is built; the registry below holds no placeholder (21A-15).
  *
  * @since v2.0 (Phase 21)
  */
@@ -19,7 +19,7 @@ import type { EnforceSnapshot } from './config.js';
 import { SYSTEM_READS } from './io.js';
 import type { EnforceIo } from './io.js';
 import { upstreamLaunch } from './paths.js';
-import type { PathSubject } from './walk.js';
+import type { PathSubject, TrustedPath } from './walk.js';
 
 /** The check IDs, in §1.4's order: the order of evaluation and of `enforcement.failed`. */
 export const CHECK_IDS = [
@@ -65,6 +65,8 @@ export interface EnforceCheckInput {
   readonly gateUser?: string;
   /** Read the policy files under this directory instead of `/` (`--policy-root`). */
   readonly policyRoot?: string;
+  /** Trusted code roots beyond the configuration's (`mcpack enforce check --upstream-code`, 21A-15). */
+  readonly extraTrusted?: readonly TrustedPath[];
 }
 
 /** One check: its result for the configuration and the seam. It never throws. */
@@ -112,10 +114,15 @@ function sudo(input: EnforceCheckInput, io: EnforceIo): EnforceCheckResult {
 }
 
 /**
- * Run every check, in order. Synchronous: each check's reads are synchronous.
+ * Run the checks, in order: every one, or just the IDs given (`mcpack enforce check` runs six). Synchronous: each
+ * check's reads are synchronous.
  *
  * @since v2.0 (Phase 21)
  */
-export function runEnforceCheck(input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
-  return Object.freeze(CHECK_IDS.map((id) => CHECKS[id](input, io)));
+export function runEnforceCheck(
+  input: EnforceCheckInput,
+  io: EnforceIo = {},
+  ids: readonly EnforceCheckId[] = CHECK_IDS,
+): readonly EnforceCheckResult[] {
+  return Object.freeze(CHECK_IDS.filter((id) => ids.includes(id)).map((id) => CHECKS[id](input, io)));
 }

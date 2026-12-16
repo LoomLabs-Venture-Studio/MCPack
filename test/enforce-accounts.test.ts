@@ -47,7 +47,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../src/types.js';
-import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 
 const GATE = 1001;
 const AGENT = 1002;
@@ -498,7 +498,7 @@ describe('EN-11d: wsl: any one mark is WSL; declared only with windowsSideTruste
 describe('EN-11e: developer_approver and declaration read the configuration, not the seam (§1.4, §1.2; M8)', () => {
   it('developer_approver: set (any value but undefined) fails; not set passes', () => {
     expect(DEVELOPER_APPROVER_DETAIL).toBe('config.developerApprover is set; the developer approver is a same-user convenience');
-    expect(check('developer_approver', ENFORCE_IO, inputWith(enforceFixture().declaration, { principal: {}, tokenFile: '/x' }))).toEqual(
+    expect(check('developer_approver', HEALTHY_IO, inputWith(enforceFixture().declaration, { principal: {}, tokenFile: '/x' }))).toEqual(
       fail('developer_approver', DEVELOPER_APPROVER_DETAIL),
     );
     expect(developerApproverCheck({ enforce: undefined, developerApprover: null })).toEqual(fail('developer_approver', DEVELOPER_APPROVER_DETAIL));
@@ -537,7 +537,7 @@ describe('EN-11f: the six are real in the registry; unreadable only from ancesto
       else expect(result, result.id).toEqual(pass(result.id));
     }
     expect(Object.isFrozen(results)).toBe(true);
-    expect(runEnforceCheck(FIXTURE_INPUT, ENFORCE_IO).every((r) => r.status === 'pass')).toBe(true);
+    expect(runEnforceCheck(FIXTURE_INPUT, HEALTHY_IO).every((r) => r.status === 'pass')).toBe(true);
   });
 
   it('enumerated over every seam answer that isn\'t text, every platform and both inputs: unreadable appears only for ancestor_user', () => {
@@ -819,7 +819,7 @@ async function refusal(over: Parameters<typeof start>[0]): Promise<string> {
 
 describe('EN-11i: B-21A-4 and M8 at startup: the developer approver and the declaration refuse an enforce start', () => {
   it('B-21A-4: config.enforce, the seam and config.developerApprover: refused, naming developer_approver and nothing else', async () => {
-    const message = await refusal({ enforce: enforceFixture(), developerApprover: true, io: ENFORCE_IO });
+    const message = await refusal({ enforce: enforceFixture(), developerApprover: true, io: HEALTHY_IO });
     expect(message).toBe(
       'MCPack: config.enforce is given, but the separate-OS-user check failed: developer_approver (config.developerApprover is set; the developer approver is a same-user convenience). ' +
         "MCPack doesn't fall back to watch mode: fix these, or remove config.enforce to run in watch mode. See docs/enforce-mode.md.",
@@ -827,7 +827,7 @@ describe('EN-11i: B-21A-4 and M8 at startup: the developer approver and the decl
   });
 
   it('B-21A-4: the same configuration without config.enforce starts in watch, and the report says why enforce isn\'t available', async () => {
-    const s = await start({ developerApprover: true, io: ENFORCE_IO });
+    const s = await start({ developerApprover: true, io: HEALTHY_IO });
     expect(s.assembled.mode).toBe('watch');
     expect(s.lines).toHaveLength(1);
     expect(s.lines[0]).toContain(`developer_approver fail (${DEVELOPER_APPROVER_DETAIL}); declaration fail (config.enforce isn't given).`);
@@ -844,14 +844,14 @@ describe('EN-11i: B-21A-4 and M8 at startup: the developer approver and the decl
       { launcher: fixture.launcher } as unknown as EnforceConfig,
     ];
     for (const enforce of variants) {
-      expect(await refusal({ enforce, io: ENFORCE_IO })).toMatch(
+      expect(await refusal({ enforce, io: HEALTHY_IO })).toMatch(
         /^MCPack: config\.enforce is given, but the separate-OS-user check failed: declaration \(not every statement of config\.enforce\.declaration is true\)\. /,
       );
     }
   });
 
   it('enforce refuses on each of the four seam-read checks, naming each in table order', async () => {
-    const io = { ...ENFORCE_IO, ...linux({ groupNames: () => 'docker\n', runWsl: () => 'present', userIds: () => ({ real: 0, effective: 0 }) }, { 7: proc('sh', 0, 1) }, 7) };
+    const io = { ...HEALTHY_IO, ...linux({ groupNames: () => 'docker\n', runWsl: () => 'present', userIds: () => ({ real: 0, effective: 0 }) }, { 7: proc('sh', 0, 1) }, 7) };
     const message = await refusal({ enforce: enforceFixture(), io });
     expect(message).toContain(
       'failed: root (the gate runs as root); privileges (the gate\'s user is in group "docker"); ancestor_user (process 7 ("sh"), an ancestor, runs as the gate\'s user 0; ' +
@@ -862,7 +862,7 @@ describe('EN-11i: B-21A-4 and M8 at startup: the developer approver and the decl
   it('unreadable (ancestor_user under hidepid) and declared (WSL with windowsSideTrusted) don\'t refuse on their own: the declaration covers them', async () => {
     const fixture = enforceFixture();
     const enforce = { ...fixture, declaration: { ...fixture.declaration, windowsSideTrusted: true } } as EnforceConfig;
-    const io = { ...ENFORCE_IO, ...linux({ runWsl: () => 'present' }, { 300: 'unreadable' }, 300) };
+    const io = { ...HEALTHY_IO, ...linux({ runWsl: () => 'present' }, { 300: 'unreadable' }, 300) };
     const s = await start({ enforce, io });
     expect(s.assembled.mode).toBe('enforce');
     expect(s.lines[0]).toContain('ancestor_user unreadable (config.enforce.declaration covers it);');

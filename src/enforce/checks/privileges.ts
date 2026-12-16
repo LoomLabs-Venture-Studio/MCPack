@@ -13,7 +13,7 @@
  */
 import { escapeForDisplay } from '../../display.js';
 import type { EnforceCheckInput, EnforceCheckResult } from '../check.js';
-import type { EnforceIo } from '../io.js';
+import type { EnforceIo, EnforceUser } from '../io.js';
 import { accountReads, fourIds, groupIdsOf, statusFields, textOf } from './account-io.js';
 
 /**
@@ -106,6 +106,20 @@ export function gatePrivileges(io: EnforceIo): PrivilegesSubject {
     }
   }
   return { groupNames, groupIds, capabilities };
+}
+
+/**
+ * Another account's groups, as `mcpack enforce check --gate-user` judges them (§1.8): the names `id -Gn -- <user>`
+ * prints and the numeric IDs of the account's groups (`account.groups`, from `id <user>`). The capability sets belong
+ * to a process, not an account, so they are `'none'` here and the command prints them `not run here`.
+ */
+export function userPrivileges(io: EnforceIo, account: EnforceUser): PrivilegesSubject {
+  const namesText = textOf(accountReads(io).groupNames(account.name));
+  return {
+    groupNames: namesText === undefined ? 'unreadable' : namesOf(namesText),
+    groupIds: account.groups.map((group) => group.gid),
+    capabilities: 'none',
+  };
 }
 
 /**

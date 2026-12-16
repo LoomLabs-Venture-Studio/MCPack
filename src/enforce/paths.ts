@@ -64,6 +64,8 @@ export interface PathCheckInput {
   readonly config?: object;
   /** Whose the private set must be: the process's own user by default; `mcpack enforce check --gate-user`'s (21A-15). */
   readonly subject?: PathSubject;
+  /** Trusted roots the gate's own configuration doesn't name: `mcpack enforce check --upstream-code` (21A-15). */
+  readonly extraTrusted?: readonly TrustedPath[];
 }
 
 /**
@@ -182,7 +184,7 @@ const gateTrustedPaths: PathContributor = ({ config, enforce, gate }, builder) =
   builder.addTrustedRoots([{ path: gate.execPath, kind: 'leaf' }]);
   const launcher = enforce?.launcher;
   if (launcher !== undefined) {
-    builder.addTrustedRoots([{ path: launcher.wrapper, kind: 'leaf' }]);
+    if (launcher.wrapper !== undefined) builder.addTrustedRoots([{ path: launcher.wrapper, kind: 'leaf' }]);
     if (launcher.serviceFile !== undefined) builder.addTrustedRoots([{ path: launcher.serviceFile, kind: 'leaf' }]);
     const path = launcher.env.PATH;
     if (path !== undefined) builder.addTrustedRoots(path.split(':').map((dir) => ({ path: dir, kind: 'leaf' as const })));
@@ -309,7 +311,8 @@ function walk(input: PathCheckInput, io: PathCheckIo): PathVerdicts {
     const uid = input.subject?.uid ?? gate.uid;
     if (uid === undefined) return unexaminable('no user ID');
     const config = (input.config ?? NO_CONFIG) as Readonly<Record<string, unknown>>;
-    const sets = gatePathSets({ config, enforce: input.enforce, gate, upstream: upstreamLaunch(input, io, gate) });
+    const gated = gatePathSets({ config, enforce: input.enforce, gate, upstream: upstreamLaunch(input, io, gate) });
+    const sets = input.extraTrusted === undefined ? gated : Object.freeze({ ...gated, trusted: Object.freeze([...gated.trusted, ...input.extraTrusted]) });
     return judgePaths(sets, { uid }, { platform: gate.platform, wsl: gate.wsl }, io);
   } catch (error) {
     // A check never throws: a read that threw instead of answering fails both, as one that can't be examined.

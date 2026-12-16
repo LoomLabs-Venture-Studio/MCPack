@@ -18,7 +18,8 @@ import { describeValue } from '../roles.js';
  */
 export interface EnforceSnapshot {
   readonly launcher: {
-    readonly wrapper: string;
+    /** Always given by `config.enforce`; only `mcpack enforce check` (21A-15) may leave it out, when `--wrapper` isn't given. */
+    readonly wrapper?: string;
     readonly serviceFile?: string;
     readonly cwd: string;
     readonly command: readonly string[];

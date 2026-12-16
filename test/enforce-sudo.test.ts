@@ -23,7 +23,7 @@ import { MAX_INCLUDE_DEPTH, parseSudoers } from '../src/enforce/sudo/sudoers.js'
 import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
-import { ENFORCE_IO, FIXTURE_USERS, HEALTHY_IO, HEALTHY_PATHS, enforceFixture, fixtureLookup } from './support/enforce.js';
+import { HEALTHY_IO, FIXTURE_USERS, HEALTHY_PATHS, enforceFixture, fixtureLookup } from './support/enforce.js';
 import { GRANT, SECURE_PATH, SUDO_VECTORS, fillVector } from './support/sudo-vectors.js';
 
 const L = '/usr/local/sbin/mcpack-gate-launcher';
@@ -51,7 +51,7 @@ function seam(policy: Policy, over: Partial<EnforceIo> = {}): EnforceIo & { read
   return {
     // The merged healthy seam (test/support/enforce.ts): a test of the sudo check never reads this machine's accounts,
     // processes or paths (21A-11, 21A-12a); `readTextFile`, `listDirectory`, `lookupUser` and `processUser` are its own below.
-    ...ENFORCE_IO,
+    ...HEALTHY_IO,
     readTextFile: (path) => {
       reads.push(path);
       const file = policy.files?.[path];
@@ -189,7 +189,7 @@ describe('EN-14b: the statuses: worst wins; unreadable and declared never pass a
     expect(results.every((result) => result.status === 'pass' && result.detail !== 'not built')).toBe(true);
     expect(sudoOf(results)).toEqual(PASS);
     expect(Object.isFrozen(sudoOf(results))).toBe(true);
-    expect(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, ENFORCE_IO).every((result) => result.status === 'pass')).toBe(true);
+    expect(runEnforceCheck({ developerApprover: undefined, enforce: SNAPSHOT }, HEALTHY_IO).every((result) => result.status === 'pass')).toBe(true);
   });
 
   it('without config.enforce no command is the launcher, so even the reference grant fails', () => {

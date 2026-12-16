@@ -952,8 +952,8 @@ describe('BIN-3: every copy stopped, and a "yes"', () => {
 
 describe('BIN-4: usage errors, --help and --version', () => {
   it.each([
-    [[], 'a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins; keys init'],
-    [['frob'], 'unknown command "frob"; the commands are journal, manifest and keys'],
+    [[], 'a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins; keys init; enforce check'],
+    [['frob'], 'unknown command "frob"; the commands are journal, manifest, keys and enforce'],
     [['journal'], 'journal needs a command: verify, restore, accept-truncation or clock-reset'],
     [['manifest'], 'manifest needs a command: hash, check or pins'],
     [['keys'], 'keys needs a command: init'],
@@ -1020,7 +1020,7 @@ describe('BIN-4: usage errors, --help and --version', () => {
       process.argv = [argv[0]!, 'mcpack', 'frobnicate'];
       await import('../src/bin/mcpack.js');
       expect(process.exitCode).toBe(MCPACK_EXIT.usage);
-      expect(written(err)).toBe('mcpack: unknown command "frobnicate"; the commands are journal, manifest and keys (see mcpack --help)\n');
+      expect(written(err)).toBe('mcpack: unknown command "frobnicate"; the commands are journal, manifest, keys and enforce (see mcpack --help)\n');
       vi.resetModules();
       process.argv = [argv[0]!, 'mcpack', '--version'];
       await import('../src/bin/mcpack.js');

@@ -21,7 +21,7 @@ import type { EvidenceFingerprint, FingerprintSource, SecretFileInput } from '..
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
-import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
@@ -519,7 +519,7 @@ describe('fingerprint: 2 (21A-03)', () => {
   it('21A-09a: the mode and the digest of config.enforce are in the fingerprint; the digest is over its canonical JSON', async () => {
     const enforce = enforceFixture();
     const watch = await started(BASE);
-    const enforcing = await started({ ...BASE, enforce }, { enforceIo: ENFORCE_IO });
+    const enforcing = await started({ ...BASE, enforce }, { enforceIo: HEALTHY_IO });
     const a = fingerprintInput(watch, watch.keys);
     const b = fingerprintInput(enforcing, enforcing.keys);
     expect([a.mode, a.enforce]).toEqual(['watch', null]);
@@ -527,12 +527,12 @@ describe('fingerprint: 2 (21A-03)', () => {
     expect(b.enforce).toBe(`sha384:${createHash('sha384').update(canonicalise(enforce)).digest('hex')}`);
     // Identical but for config.enforce: another fingerprint; the same config.enforce: the same one.
     expect(enforcing.fingerprint).not.toBe(watch.fingerprint);
-    const again = await started({ ...BASE, enforce: enforceFixture() }, { enforceIo: ENFORCE_IO });
+    const again = await started({ ...BASE, enforce: enforceFixture() }, { enforceIo: HEALTHY_IO });
     expect(again.fingerprint).toBe(enforcing.fingerprint);
     // Any member of it is another fingerprint, and key order isn't one.
     const other = enforceFixture();
     // (The wrapper: the healthy seam's launch still matches it, so the launcher check passes; 21A-13a.)
-    const changed = await started({ ...BASE, enforce: { ...other, launcher: { ...other.launcher, wrapper: '/opt/other/launch' } } }, { enforceIo: ENFORCE_IO });
+    const changed = await started({ ...BASE, enforce: { ...other, launcher: { ...other.launcher, wrapper: '/opt/other/launch' } } }, { enforceIo: HEALTHY_IO });
     expect(changed.fingerprint).not.toBe(enforcing.fingerprint);
     const reordered = await started(
       {
@@ -543,7 +543,7 @@ describe('fingerprint: 2 (21A-03)', () => {
           launcher: { env: enforce.launcher.env, command: enforce.launcher.command, cwd: enforce.launcher.cwd, wrapper: enforce.launcher.wrapper },
         },
       },
-      { enforceIo: ENFORCE_IO },
+      { enforceIo: HEALTHY_IO },
     );
     expect(reordered.fingerprint).toBe(enforcing.fingerprint);
     // No value of it is held in the input beyond the digest.

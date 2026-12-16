@@ -42,7 +42,7 @@ import { fileKeyProvider, isLinkRefusal, ownFinding, readCheckedFile } from '../
 import { assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
-import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -399,7 +399,7 @@ describe('EN-12a-2: a healthy deployment passes both, and the startup line count
           ...createBuildBackend(tools),
           serverInfo: { name: 'paths', version: '1.0.0' },
           store: createTestMemoryStateStore(),
-          enforceIo: { ...ENFORCE_IO, ...io },
+          enforceIo: { ...HEALTHY_IO, ...io },
         }).handle.destroy();
       } catch (error) {
         return (error as Error).message;

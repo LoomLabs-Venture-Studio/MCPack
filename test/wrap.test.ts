@@ -9,7 +9,7 @@ import { createMCPackServer } from '../src/build.js';
 import { mcpack, startWrap } from '../src/wrap.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
 import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
-import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from '../src/types.js';
 import { deepContains, newCanary } from './support/canary.js';
 import { AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
@@ -1225,7 +1225,7 @@ describe('21A-09b: wrap mode checks before it connects the wrapped server, and r
   it('with the seam the order is: the check, the connection, then the keys', async () => {
     const { server, connects } = countingServer();
     const { order, keys } = probe(connects);
-    const surface = await startWrap(server, { allowAll: true, enforce: enforceFixture(), keys }, { enforceIo: ENFORCE_IO });
+    const surface = await startWrap(server, { allowAll: true, enforce: enforceFixture(), keys }, { enforceIo: HEALTHY_IO });
     cleanups.push(() => surface.handle.destroy());
     expect(connects()).toBe(1);
     expect(order[0]).toBe('check:0');

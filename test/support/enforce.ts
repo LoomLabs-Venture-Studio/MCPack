@@ -1,15 +1,17 @@
 /**
  * How MCPack's own tests enforce (21A-09a; contracts draft §1.10). `config.mode` is gone: a deployment enforces when
  * it gives `config.enforce`, and the separate-OS-user check must pass. A test passes the internal seam `enforceIo`
- * through `assemble`'s own input, the way it passes `journalIo` and `evidenceIo`, and every check reads the seam's
- * healthy answers (21A-11, 21A-12a, 21A-13a, 21A-13b, 21A-14). `unbuiltChecksPass` is inert since 21A-13b built the
- * last check; 21A-15 removes it.
+ * through `assemble`'s own input, the way it passes `journalIo` and `evidenceIo`, and every one of the eleven checks
+ * reads the seam's healthy answers ({@link HEALTHY_IO}: 21A-11, 21A-12a, 21A-13a, 21A-13b, 21A-14). There is no
+ * shortcut that makes a check pass (21A-15 deleted the old one); a test of one check's failure degrades one
+ * read ({@link degrade}).
  * No public option, environment variable or flag does this, and none may be added. `developer_approver` reads the
  * configuration, not the seam: an enforcing test never sets `config.developerApprover` (B-21A-4).
  */
 import { chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { EnforceCheckId } from '../../src/enforce/check.js';
 import type { EnforceIo, EnforceUser, EnforceUserRead } from '../../src/enforce/io.js';
 import { assemble } from '../../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../../src/types.js';
@@ -50,7 +52,7 @@ export function fixtureLookup(user: string): EnforceUserRead {
  * - 21A-14's `sudo` reads (plan check M3): no `sudoers`, `doas.conf` or `nsswitch.conf` (absent, so the check passes),
  *   the fixture accounts ({@link FIXTURE_USERS}), and the gate running as `mcpack-gate`.
  * - 21A-12a's path reads (`owner`, `mode`): on Linux outside WSL, as user 0, every path a directory of that user's with
- *   mode 0700 and nothing in it, so both sets pass. 21A-15 replaces it with its degrade helper. 21A-13b: a path ending
+ *   mode 0700 and nothing in it, so both sets pass ({@link degrade} breaks one). 21A-13b: a path ending
  *   `.js`, `.mjs` or `.cjs`, or `/bin/node`, is a regular file of that user's (mode 0700), so a proxy upstream's Node and
  *   entry point are files; and a command's first bytes are an ELF header.
  * - 21A-13a's `launcher` reads: the process started exactly as {@link enforceFixture}'s launcher says (its working
@@ -88,14 +90,41 @@ export const HEALTHY_IO_SOURCE = String.raw`({
   scriptIsFile: (path) => path === '/opt/mcpack-test/server.js',
 })`;
 
-/** {@link HEALTHY_IO_SOURCE} with the checks no plan has built yet passing (`unbuiltChecksPass`): what an enforcing child embeds. */
-export const ENFORCE_IO_SOURCE = `({ ...${HEALTHY_IO_SOURCE}, unbuiltChecksPass: true })`;
-
 /**
- * The healthy answers for all eleven checks ({@link HEALTHY_IO_SOURCE}, evaluated). What a watch copy, and a test of a
- * check's report, uses.
+ * The healthy answers for all eleven checks ({@link HEALTHY_IO_SOURCE}, evaluated): what every enforcing test, a watch
+ * copy and a test of a check's report read. An enforcing child embeds {@link HEALTHY_IO_SOURCE} itself.
  */
 export const HEALTHY_IO: EnforceIo = Object.freeze(new Function(`return ${HEALTHY_IO_SOURCE};`)() as EnforceIo);
+
+/**
+ * One degraded read for each check the seam can fail (21A-15): `degrade(FAILING_READS.root)` is the healthy machine with
+ * only the user IDs unreadable. Each makes its own check fail and no other. `upstream`, `developer_approver` and
+ * `declaration` judge the configuration, not a read, so a test degrades those with the configuration ({@link degraded}).
+ */
+export const FAILING_READS = Object.freeze({
+  root: { userIds: () => 'unreadable' },
+  privileges: { groupNames: () => 'unreadable' },
+  // The gate's parent is a process of the gate's own user (ID 1001 in the healthy answers).
+  ancestor_user: {
+    parentPid: () => 4242,
+    processStatus: (pid: number | 'self') =>
+      pid === 4242
+        ? 'Name:\tshell\nPPid:\t1\nUid:\t1001\t1001\t1001\t1001\n'
+        : (HEALTHY_IO.processStatus!(pid) as string),
+  },
+  // Another user's file: `owner` fails, the mode is still private.
+  owner: { lstat: () => ({ type: 'directory', uid: 1500, mode: 0o40700 }) },
+  // Everyone can write: `mode` fails, the owner is still root.
+  mode: { lstat: () => ({ type: 'directory', uid: 0, mode: 0o40777 }) },
+  // The process was started elsewhere than the launcher says.
+  launcher: { launch: () => ({ ...HEALTHY_IO.launch!(), cwd: '/somewhere/else' }) },
+  // A grant that lets the agent run the launcher's user's programs.
+  sudo: { readTextFile: (path: string) => (path === '/etc/sudoers' ? { text: 'mcpack-agent ALL=(mcpack-gate) NOPASSWD: ALL\n' } : 'missing') },
+  wsl: { runWsl: () => 'present' },
+} satisfies Partial<Record<EnforceCheckId, Partial<EnforceIo>>>);
+
+/** The healthy seam with `reads` degraded (see {@link FAILING_READS}). */
+export const degraded = (id: keyof typeof FAILING_READS): EnforceIo => degrade(FAILING_READS[id] as Partial<EnforceIo>);
 
 /** The path checks' part of {@link HEALTHY_IO} alone (21A-12a), for a test that sets the other reads itself. */
 export const HEALTHY_PATHS = Object.freeze({
@@ -104,8 +133,14 @@ export const HEALTHY_PATHS = Object.freeze({
   readdir: () => Object.freeze([]),
 } satisfies EnforceIo);
 
-/** The seam every enforcing test passes ({@link ENFORCE_IO_SOURCE}, evaluated): the healthy reads, and the stubs passing. */
-export const ENFORCE_IO: EnforceIo = Object.freeze({ ...HEALTHY_IO, unbuiltChecksPass: true });
+/**
+ * The healthy seam with some reads answering otherwise (21A-15): `degrade({ userIds: () => 'unreadable' })` is a machine
+ * where only the user IDs can't be read, so `root` fails and nothing else changes. A test passes the reads one check
+ * needs to fail; every other read stays healthy.
+ */
+export function degrade(reads: Partial<EnforceIo>): EnforceIo {
+  return Object.freeze({ ...HEALTHY_IO, ...reads });
+}
 
 /**
  * Where the proxy tests' upstreams live (`test/support/proxy-upstream.mjs` and the rest): {@link enforceFixture}'s
@@ -158,7 +193,7 @@ export function enforcing<C extends object, I extends object = object>(
   return [
     { ...config, enforce: given ?? enforceFixture() },
     // A test of a check's own refusals gives its seam (21A-12b); the rest enforce through the healthy one.
-    { ...(input ?? ({} as I)), enforceIo: (input as { enforceIo?: EnforceIo } | undefined)?.enforceIo ?? ENFORCE_IO },
+    { ...(input ?? ({} as I)), enforceIo: (input as { enforceIo?: EnforceIo } | undefined)?.enforceIo ?? HEALTHY_IO },
   ];
 }
 

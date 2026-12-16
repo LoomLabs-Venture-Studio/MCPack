@@ -43,7 +43,7 @@ import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
-import { ENFORCE_IO, assembleEnforcing } from './support/enforce.js';
+import { HEALTHY_IO, assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, CallerEvidenceRecord, StateStore } from '../src/state/store.js';
@@ -229,7 +229,7 @@ async function deployment(input: DeploymentInput = {}) {
   const enforce = input.enforce ?? input.extra?.developerApprover === undefined;
   const assembleInput = { ...createBuildBackend(tools), serverInfo: { name: 'approver-api-test', version: '1.0.0' }, store };
   const assembled: Assembled = await startAssembled(
-    enforce ? assembleEnforcing(config, assembleInput) : assemble(config, { ...assembleInput, enforceIo: ENFORCE_IO }),
+    enforce ? assembleEnforcing(config, assembleInput) : assemble(config, { ...assembleInput, enforceIo: HEALTHY_IO }),
   );
   const surface: MCPackServer = servingSurface(assembled);
   cleanups.push(() => surface.handle.destroy());
