@@ -47,7 +47,8 @@ import { NATIVE_WINDOWS_REFUSAL } from '../src/journal/dir.js';
 import { LOCK_SELF_CHECK_REFUSAL } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry, UNSEALED_RULEBOOK } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, JOURNAL_NEEDS_KEYS, JOURNAL_NEEDS_MANIFEST, JOURNAL_REQUIRED, PRESENCE_BUSY, startAssembled } from '../src/serve.js';
+import { JOURNAL_NEEDS_KEYS, JOURNAL_NEEDS_MANIFEST, JOURNAL_REQUIRED, PRESENCE_BUSY, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
@@ -873,7 +874,7 @@ async function deployment(): Promise<Deployment> {
         journal: { dir: d.journalDir, fsyncProbe: 'off', ...over.journal },
         ...over.config,
       };
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         ...createBuildBackend(paymentTools(calls)),
         serverInfo: { name: 'fs-test', version: '1.0.0' },
         journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.io },
@@ -1232,10 +1233,10 @@ describe('reconcile and assembly edges', () => {
       serverInfo: { name: 'fs-test', version: '1.0.0' },
       journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const },
     };
-    expect(() => assemble(config, { ...input, store: createMemoryStateStore() })).toThrow(
+    expect(() => assembleEnforcing(config, { ...input, store: createMemoryStateStore() })).toThrow(
       'MCPack: internal: an injected store and config.journal exclude each other.',
     );
-    const assembled = assemble(config, input);
+    const assembled = assembleEnforcing(config, input);
     cleanups.push(() => assembled.handle.destroy());
     // The store throws ("the journal isn't open yet"); the call fails closed, undispatched.
     const early = await assembled.gate.callTool(assembled.stdioPrincipal, 'list_payments', {}, signal());

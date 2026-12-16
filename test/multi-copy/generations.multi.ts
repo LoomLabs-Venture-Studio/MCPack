@@ -17,6 +17,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { drainingLine, SUPERSEDED_EXIT_CODE } from '../../src/serve.js';
 import { lowerGenerationRefusal, sameGenerationRefusal } from '../../src/journal/file-store.js';
+import { createFileOps } from '../../src/journal/fileops.js';
+import { inspectJournal } from '../../src/journal/recover.js';
 import { copyDeployment } from '../support/copy-runner.js';
 import type { CallAnswer, CopyProcess, CopyTweak } from '../support/copy-runner.js';
 
@@ -170,3 +172,95 @@ describe('copies of one generation agree on what the fingerprint covers (fingerp
   );
 });
 
+
+// 21A-09a (contracts draft §0.3, §1.7; MODE): the mode is a configuration choice and a change of it is a change of
+// generation. Until 21A-17a the pipeline still enforces whatever the label says, so these assert the label, the
+// same-generation refusal, supersession and the drain, not what a watch copy forwards.
+describe('the mode across copies and generations (MODE)', () => {
+  const WATCH: CopyTweak = { mode: 'watch' };
+
+  /** The journal's writer records, in order: `[generation, mode]`. */
+  async function writers(journalPath: string): Promise<Array<[number | null, string]>> {
+    const found: Array<[number | null, string]> = [];
+    const report = await inspectJournal(journalPath, createFileOps(), {
+      onBatch: (batch) => {
+        for (const record of batch.records) {
+          if (record.kind === 'writer') found.push([record.generation, record.mode]);
+        }
+      },
+    });
+    expect(report.damage).toBeNull();
+    return found;
+  }
+
+  it(
+    'MODE: two copies of one generation, one with config.enforce and one without, are refused as another configuration of the generation, in both orders',
+    async () => {
+      const d = copyDeployment(root());
+      const enforcing = await d.start({ generation: 3 });
+      procs.push(enforcing);
+      expect(await enforcing.request<string>('mode')).toBe('enforce');
+      await expect(d.start({ generation: 3, tweak: WATCH })).rejects.toThrow(sameGenerationRefusal(3));
+      // A copy of the same mode still starts beside it.
+      const beside = await d.start({ generation: 3 });
+      procs.push(beside);
+      // The other order, on a deployment of its own (the journal remembers the first configuration of a generation):
+      // a watch copy first, an enforce copy refused.
+      const e = copyDeployment(root());
+      const watch = await e.start({ generation: 3, tweak: WATCH });
+      procs.push(watch);
+      expect(await watch.request<string>('mode')).toBe('watch');
+      await expect(e.start({ generation: 3 })).rejects.toThrow(sameGenerationRefusal(3));
+      const watchBeside = await e.start({ generation: 3, tweak: WATCH });
+      procs.push(watchBeside);
+      expect((await watchBeside.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+    },
+    120_000,
+  );
+
+  it.each([
+    ['a watch generation superseded by an enforce one', WATCH, undefined, ['watch', 'enforce']],
+    ['an enforce generation superseded by a watch one', undefined, WATCH, ['enforce', 'watch']],
+  ] as const)(
+    'MODE: %s: the older copy learns of the newer writer record, drains and exits 75, authorises nothing after it, and the newer copy and its writer record say its mode',
+    async (_label, older, newer, [olderMode, newerMode]) => {
+      const d = copyDeployment(root(), { handlerTimeoutMs: 20_000 });
+      const old = await d.start({ generation: 1, ...(older === undefined ? {} : { tweak: older }) });
+      procs.push(old);
+      expect(await old.request<string>('mode')).toBe(olderMode);
+      // A run on approval in flight on the older copy keeps it alive while it drains.
+      const holdId = await heldRefund(old);
+      await old.request('arm', { point: 'late' });
+      expect(await old.request<Decision>('approve', { holdId, as: 'fin1' })).toEqual({ ok: true, status: 'executing' });
+      await vi.waitFor(() => expect(d.upstream().some((l) => l.kind === 'seen' && l.holdId === holdId)).toBe(true));
+
+      const next = await d.start({ generation: 2, ...(newer === undefined ? {} : { tweak: newer }) });
+      procs.push(next);
+      expect(await next.request<string>('mode')).toBe(newerMode);
+
+      const before = d.effects('tip').length;
+      const started = performance.now();
+      await old.request('catchUp');
+      expect(old.stderr).toContain(drainingLine(2, 1, 1));
+      // Nothing of the older copy is authorised after the newer writer record: its call is the generic refusal and
+      // the counting upstream sees no run of it.
+      const refused = await old.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } });
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toMatch(/^Refused\. \(decision dec_/);
+      expect(d.effects('tip')).toHaveLength(before);
+      // Once its dispatched run settles, it exits (75), and the run ran once.
+      expect(await old.request<boolean>('release')).toBe(true);
+      expect((await old.exited).code).toBe(SUPERSEDED_EXIT_CODE);
+      expect(performance.now() - started).toBeLessThan(30_000);
+      expect(d.effects('refund').filter((l) => l.holdId === holdId)).toHaveLength(1);
+      // The writer records say each copy's mode, in order, and the newer copy serves.
+      expect(await writers(d.journalPath)).toEqual([
+        [1, olderMode],
+        [2, newerMode],
+      ]);
+      expect((await next.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+      expect(d.effects('tip')).toHaveLength(before + 1);
+    },
+    120_000,
+  );
+});

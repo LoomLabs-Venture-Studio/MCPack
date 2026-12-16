@@ -119,6 +119,7 @@ import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import { assembleEnforcing } from '../support/enforce.js';
 import type { Assembled } from '../../src/serve.js';
 import { CALLER_PHASES } from '../../src/state/store.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
@@ -993,7 +994,7 @@ async function serve(root: string): Promise<number> {
     };
     const tools = testTools(paths, log, () => status.writer);
     assembled = await startAssembled(
-      assemble(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
+      assembleEnforcing(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
     );
     const writer = assembled.journal?.store()?.writerNumber ?? assembled.handle.metrics().copy.writer;
     status.writer = writer;

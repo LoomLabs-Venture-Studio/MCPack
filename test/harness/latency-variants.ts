@@ -35,6 +35,7 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMCPackServer, mcpack } from '../../src/index.js';
 import type { MCPackHttpListener } from '../../src/index.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import { assembleEnforcing } from '../support/enforce.js';
 import type { JournalIo } from '../../src/serve.js';
 import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
@@ -401,7 +402,7 @@ export function noPlanTools(): BuildToolDefinition[] {
 export async function makeDurableNoPlan(identity: IdentitySetup, setup: DurableSetup): Promise<DurableHarness> {
   const tools = noPlanTools();
   const durable = durableDeployment(setup, 'latency-g0d', tools, null);
-  const assembled = assemble(
+  const assembled = assembleEnforcing(
     {
       roles: { bench: '*' },
       identity: {

@@ -51,6 +51,7 @@ import * as publicApi from '../src/index.js';
 import type { DeploymentKeysConfig, KeyRing } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HoldEvent } from '../src/state/store.js';
@@ -204,7 +205,7 @@ async function world(input: WorldInput = {}) {
     principal: { active: { id: 'pr-1', key: randomBytes(32) } },
   };
   const assembled: Assembled = await startAssembled(
-    assemble(
+    assembleEnforcing(
       {
         roles: ROLES,
         rulebook: RULEBOOK,

@@ -54,7 +54,8 @@ import type { ServedProtocol } from '../src/holds/mrtr.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { GENERIC_REFUSAL_TEXT, genericRefusal } from '../src/pipeline/refusals.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { servingSurface, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
@@ -177,7 +178,7 @@ async function deployment(extra: Partial<MCPackConfig> = {}) {
     ...extra,
   };
   const assembled: Assembled = await startAssembled(
-    assemble(config, { ...createBuildBackend(tools), serverInfo: { name: 'mrtr-test', version: '1.0.0' }, store: memory }),
+    assembleEnforcing(config, { ...createBuildBackend(tools), serverInfo: { name: 'mrtr-test', version: '1.0.0' }, store: memory }),
   );
   const surface: MCPackServer = servingSurface(assembled);
   cleanups.push(() => surface.handle.destroy());

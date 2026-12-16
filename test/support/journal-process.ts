@@ -125,8 +125,13 @@ const assembled = assemble(
     manifest: { file: cfg.manifestFile, hash: loadManifest(cfg.manifestFile).hash },
     journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
     developerApprover: { principal: developer, tokenFile: cfg.tokenFile },
+    // 21A-09a: this child enforces, through the internal seam (as journalIo is reached); no public option does this.
+    enforce: {
+      launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
+      declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
+    },
   },
-  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
+  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, enforceIo: { unbuiltChecksPass: true }, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
 );
 started = await startAssembled(assembled);
 const caller = started.stdioPrincipal;

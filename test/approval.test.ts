@@ -725,7 +725,7 @@ describe('identity scoping (AP-15, AP-16)', () => {
     ...extra,
   });
   const identity = (issuers: TrustedIssuerConfig[]) =>
-    snapshotIdentityConfig({ issuers, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } } as IdentityConfig, { mode: 'enforce' });
+    snapshotIdentityConfig({ issuers, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } } as IdentityConfig);
   const mapped = async (
     issuer: TestIssuer,
     claims: Json,
@@ -824,7 +824,6 @@ describe('identity scoping (AP-15, AP-16)', () => {
           resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
           issuerMetadata: { [issuerA.issuer]: { subjectTypesSupported: ['pairwise'] } },
         } as unknown as IdentityConfig,
-        { mode: 'enforce' },
       ),
     ).toThrow(/^MCPack: /);
   });

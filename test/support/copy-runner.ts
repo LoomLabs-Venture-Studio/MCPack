@@ -133,6 +133,8 @@ export interface CopyTweak {
   readonly evidenceIo?: { readonly bufferLimitBytes?: number; readonly reserveFreeBytes?: number };
   /** `journal.durableWaitTimeoutMs`, over the deployment's. */
   readonly durableWaitTimeoutMs?: number;
+  /** 21A-09a: `'watch'` runs the copy without `config.enforce` (and without the seam); default it enforces, through the seam. */
+  readonly mode?: 'watch';
 }
 
 /** @since v2.0 (Phase 19) */
@@ -150,7 +152,7 @@ export interface StartOptions {
   /**
    * The built package this copy runs, as a `file:` URL ending in `/` (default: this checkout's `dist/`). 21A-02: a
    * build of Phase 20's `main` (`priorBuildDist`) runs a pre-21A copy on the same journal. The child code is this
-   * file's, so it gets the same configuration (no `mode`: it didn't exist before 21A-09a).
+   * file's, so it gets the same configuration (no `config.enforce` and no seam: they didn't exist before 21A-09a).
    */
   readonly dist?: string;
 }
@@ -182,6 +184,14 @@ const generation = Number(process.argv[3]);
 const variant = process.argv[4];
 const tweak = JSON.parse(process.argv[7] ?? '{}');
 const upstreamId = tweak.forwardedEnv === undefined ? 'local' : 'up';
+// 21A-09a: the mode is a configuration choice. A copy enforces (config.enforce, through the internal seam, the way it
+// reaches journalIo) unless its tweak says 'watch'; a prior build's copy (argument 6) keeps the old-shape configuration,
+// which has no config.enforce and no seam.
+const enforceOn = !process.argv[6] && tweak.mode !== 'watch';
+const enforceConfig = {
+  launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
+  declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
+};
 // The copy's system clock (19-14): the real one plus an offset, or pinned at a time; never a real clock change.
 let wallOffset = Number(process.argv[5] ?? '0');
 let wallAt = null;
@@ -344,9 +354,11 @@ try {
       ...(evidenceConfig === undefined ? {} : { evidence: evidenceConfig }),
       ...(holdEvents === undefined ? {} : { holdEvents }),
       ...(developerApprover === undefined ? {} : { developerApprover }),
+      ...(enforceOn ? { enforce: enforceConfig } : {}),
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
+      ...(enforceOn ? { enforceIo: { unbuiltChecksPass: true } } : {}),
       ...(tweak.forwardedEnv === undefined ? {} : {
         upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
       }),
@@ -431,6 +443,7 @@ const ops = {
   runsIdle: () => started.gate.runsIdle(),
   metrics: async () => started.handle.metrics().journal,
   metricsAll: async () => started.handle.metrics(),
+  mode: async () => started.mode,
   listen: async ({ socketPath }) => {
     listener = await surface.createApproverListener(socketPath === undefined ? undefined : { socketPath });
     return listenerState();

@@ -1213,7 +1213,9 @@ describe('a restart while the checkpoint store is behind two compactions: the al
     await expect(restart(gone.h, gone.cps)).rejects.toThrow(
       keptFileRefusal(gone.latest.seq, gone.second, `its ${KEPT_FILE} file is missing and no alarm_gap record names seq ${gone.latest.seq + 1}–${gone.second - 1}`),
     );
-  });
+    // No bound in this test: it builds ten journals with two snapshots each (about 2.8 s alone, the same before Phase 21), so the
+    // default 5 s is too tight on a loaded runner, with coverage on.
+  }, 60_000);
 });
 
 // ─── 20-04: the restart residuals (carry 21; D-20-19) ────────────────────────

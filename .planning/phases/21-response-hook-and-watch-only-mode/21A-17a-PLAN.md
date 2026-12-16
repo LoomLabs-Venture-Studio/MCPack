@@ -128,3 +128,7 @@ Watch's stage rules, `wouldBe`, argument forwarding and the unreserved path are 
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-17a-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-09a's review): until this plan, a deployment without `config.enforce` is labelled watch but runs the enforce pipeline. Tests 09a left on the old path still pass "labelled watch, judged as enforce" and must move to `assembleEnforcing` (or assert watch behaviour) here: `test/duties.test.ts`, `test/cli-approve.test.ts`, `test/compaction.test.ts`, `test/proxy.test.ts`, and the multi-process children in `test/multi-copy/d9-faults.multi.ts`, `destroy.multi.ts` and `evidence-review.multi.ts`. A test that expects a refusal from a watch-labelled deployment will see an allow once watch is real: read each one.
+</cto_notes>

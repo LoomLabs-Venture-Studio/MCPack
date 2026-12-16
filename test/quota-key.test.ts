@@ -346,9 +346,8 @@ describe('quotaKey (B-20-1)', () => {
         };
         const identity = snapshotIdentityConfig(
           { resolver: () => named(ALICE) as unknown as Principal, verifier, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } },
-          { mode: 'enforce' },
         );
-        const runtime = createIdentityRuntime(identity, { mode: 'enforce' });
+        const runtime = createIdentityRuntime(identity);
         const token = { token: 'opaque', clientId: '', scopes: [] };
         expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp', token })).toBeNull();
         expect(await runtime.resolve({ transport: 'http', endpoint: 'approver', token })).toBeNull();

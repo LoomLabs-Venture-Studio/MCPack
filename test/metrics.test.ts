@@ -22,7 +22,8 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createMetricsRegistry, METRIC_SAMPLES, round3, SampleWindow } from '../src/metrics.js';
 import type { MCPackMetrics } from '../src/metrics.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { MCPackConfig, MCPackServer } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
@@ -146,7 +147,7 @@ async function journalDeployment(
     }),
   );
   const audit: HoldEventSubscriber = { name: 'audit', scope: { tenant: 'local', roles: ['agent'] }, deliver: async () => ({ ackedThroughSeq: 0 }) };
-  const assembled = assemble(
+  const assembled = assembleEnforcing(
     {
       roles: { agent: { tools: '*' } },
       defaultRole: 'agent',

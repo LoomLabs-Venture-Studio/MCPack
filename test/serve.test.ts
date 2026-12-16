@@ -9,6 +9,7 @@ import { MCPackStdioTransport } from '../src/transport/stdio.js';
 import { Client as Sdk1Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createBuildBackend } from '../src/backend.js';
+import { CONFIG_MODE_REFUSAL } from '../src/enforce/config.js';
 import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../src/backend.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { createMCPackServer } from '../src/build.js';
@@ -151,8 +152,9 @@ describe('assemble: startup refusals, each before the embedding provider is call
   const DEFS: ToolDefinition[] = [{ name: 'list_payments', inputSchema: { type: 'object' } }];
 
   it.each([
-    ['SR-6: mode "watch"', { mode: 'watch' }, 'MCPack: config.mode is "watch", but watch-only mode is not available yet.'],
-    ['a mode that is not a gate mode', { mode: 'audit' }, "MCPack: config.mode must be 'enforce'"],
+    ['A-25: mode "watch"', { mode: 'watch' }, CONFIG_MODE_REFUSAL],
+    ['A-25: mode "enforce"', { mode: 'enforce' }, CONFIG_MODE_REFUSAL],
+    ['A-25: a mode that is not a gate mode', { mode: 'audit' }, CONFIG_MODE_REFUSAL],
     [
       'defaultRole together with an identity config',
       { defaultRole: 'reader', identity: { static: STATIC } },
@@ -231,12 +233,12 @@ describe('assemble: startup refusals, each before the embedding provider is call
 describe('W6-L1: an unknown top-level config key is refused, before the embedding provider is called', () => {
   const DEFS: ToolDefinition[] = [{ name: 'list_payments', inputSchema: { type: 'object' } }];
   const BUILD_ACCEPTS =
-    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
+    '"roles", "allowAll", "defaultRole", "enforce", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
     '"proofVerifiers", "developerApprover", "holdEvents", "holdPrompt", "index", "session", "embeddings", "manifest", "journal", "evidence", "name", "version", "tools"';
 
   it('pins the accepted keys: MCPackConfig\'s, plus name, version and tools (build), tools (wrap) or upstreams (proxy)', () => {
     const declared = [
-      'roles', 'allowAll', 'defaultRole', 'mode', 'identity', 'roleMapping', 'stdio', 'keys', 'rulebook', 'riskEngine',
+      'roles', 'allowAll', 'defaultRole', 'enforce', 'identity', 'roleMapping', 'stdio', 'keys', 'rulebook', 'riskEngine',
       'callerStatus', 'proofVerifiers', 'developerApprover', 'holdEvents', 'holdPrompt', 'index', 'session', 'embeddings',
       'manifest', 'journal', 'evidence',
     ];
@@ -293,10 +295,10 @@ describe('createHttpListener: refused without verified-token identity', () => {
     );
   });
 
-  it('SR-3: with allowStaticOverHttp: true, enforce mode still refuses the static principal over HTTP', async () => {
+  it('SR-3: with allowStaticOverHttp: true, every mode still refuses the static principal over HTTP (A-13)', async () => {
     const { surface } = build({ roles: ROLES, identity: { static: STATIC, allowStaticOverHttp: true } });
     await expect(surface.createHttpListener()).rejects.toThrow(
-      'MCPack: enforce mode never runs the static principal over HTTP, even with identity.allowStaticOverHttp: true.',
+      'MCPack: the static principal is never run over HTTP, in any mode, even with identity.allowStaticOverHttp: true.',
     );
   });
 

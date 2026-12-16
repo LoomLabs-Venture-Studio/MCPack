@@ -533,9 +533,8 @@ describe('the dead-letter view', () => {
           resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
           verifier,
         },
-        { mode: 'enforce' },
       );
-      const runtime = createIdentityRuntime(identity, { mode: 'enforce' });
+      const runtime = createIdentityRuntime(identity);
       const callerToken = a.mint({}, { aud: AUDIENCE_MCP });
       const caller = await runtime.authenticate('mcp', `Bearer ${callerToken}`);
       const f = fixture();

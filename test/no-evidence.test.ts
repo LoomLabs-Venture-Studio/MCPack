@@ -35,7 +35,8 @@ import { createPipeline, NO_RULEBOOK_POLICY_HASH } from '../src/pipeline/stages.
 import type { StagedCall } from '../src/pipeline/stages.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { NormalisedRulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import * as records from '../src/state/records.js';
@@ -367,12 +368,12 @@ describe('ND-3: a journal (or an injected store in its place), a rulebook or a r
 
   it('ND-3: recordsEvidence is false only without all four; the store of an injected-store deployment gets the records as before', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const roleOnly = assemble({ allowAll: true }, input());
+    const roleOnly = assembleEnforcing({ allowAll: true }, input());
     cleanups.push(() => roleOnly.handle.destroy());
     expect(roleOnly.recordsEvidence).toBe(false);
 
     const store = createTestMemoryStateStore();
-    const injected = await startAssembled(assemble({ allowAll: true }, input(store)));
+    const injected = await startAssembled(assembleEnforcing({ allowAll: true }, input(store)));
     cleanups.push(() => injected.handle.destroy());
     expect(injected.recordsEvidence).toBe(true);
     expect(textOf(await injected.gate.callTool(injected.stdioPrincipal, 'echo', {}, signal()))).toBe('ok');
@@ -382,7 +383,7 @@ describe('ND-3: a journal (or an injected store in its place), a rulebook or a r
     ]);
     expect(injected.handle.getAnalytics().calls.map((e) => e.tool)).toEqual(['echo']);
 
-    const withEngine = assemble({ allowAll: true, riskEngine: allow }, input(createTestMemoryStateStore()));
+    const withEngine = assembleEnforcing({ allowAll: true, riskEngine: allow }, input(createTestMemoryStateStore()));
     cleanups.push(() => withEngine.handle.destroy());
     expect(withEngine.recordsEvidence).toBe(true);
   });

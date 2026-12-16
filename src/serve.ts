@@ -11,14 +11,14 @@
 import type { Readable, Writable } from 'node:stream';
 import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio';
 import type { ToolBackend } from './backend.js';
-import type { CallContext, PlanContext, Principal } from './contracts.js';
+import type { CallContext, GateMode, PlanContext, Principal } from './contracts.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';
 import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
 import type { StrictSchema } from './canonical.js';
 import { hasLoneSurrogate } from './canonical.js';
 import type { Gate, WorkCount } from './gate.js';
-import { resolveGateMode, snapshotIdentityConfig } from './identity/config.js';
+import { snapshotIdentityConfig } from './identity/config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './identity/config.js';
 import { createIdentityRuntime } from './identity/resolver.js';
 import type { IdentityRuntime } from './identity/resolver.js';
@@ -32,6 +32,9 @@ import {
 import { describeValue, snapshotRoleConfig } from './roles.js';
 import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
+import { CONFIG_MODE_REFUSAL, modeOf, readEnforceConfig } from './enforce/config.js';
+import { enforceRefusal, runEnforceCheck } from './enforce/check.js';
+import type { EnforceIo } from './enforce/io.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
@@ -154,7 +157,8 @@ export interface Assembled {
   roleOf(principal: Principal): string | undefined;
   readonly handle: MCPackHandle;
   readonly config: Readonly<MCPackConfig>;
-  readonly mode: 'enforce';
+  /** `'enforce'` when `config.enforce` was given, else `'watch'` (S1). */
+  readonly mode: GateMode;
   readonly identity: IdentitySnapshot;
   readonly stdioPrincipal: Principal | undefined;
   readonly stdio: { readonly maxMessageBytes: number | undefined; readonly implicitSession: boolean };
@@ -364,12 +368,19 @@ const LOCAL_STATIC_CONFIG: StaticPrincipalConfig = Object.freeze({
   role: 'local',
 });
 
+/**
+ * The mode admission rules are judged in (draft §2.9, A-7): the same in both modes, so one configuration starts in
+ * either and watch can't weaken what enforce admits. A rulebook is complete (every tool has an entry), and needs keys,
+ * as `normaliseRulebook` judges it under `'enforce'`; the role rules are the same already.
+ */
+const ADMISSION_MODE = 'enforce' satisfies GateMode;
+
 /** Every top-level key `MCPackConfig` declares. */
 const CONFIG_KEYS = [
   'roles',
   'allowAll',
   'defaultRole',
-  'mode',
+  'enforce',
   'identity',
   'roleMapping',
   'stdio',
@@ -428,6 +439,8 @@ export const PROXY_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEY
  * @since v2.0 (Phase 18)
  */
 export function assertConfigKeys(config: object, keys: readonly string[]): void {
+  // `config.mode` is gone (A-25): named, whatever its value, it gets its own text, not the unknown-key one.
+  if (typeof config === 'object' && config !== null && Object.hasOwn(config, 'mode')) throw new Error(CONFIG_MODE_REFUSAL);
   readOptions(config, keys, 'config');
 }
 
@@ -499,16 +512,19 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  * 0. the top-level keys: anything outside `input.configKeys` (default
  *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
  *    back to a default silently (W6-L1);
- * 1. the gate mode (`'watch'` is refused, D-17-20); then `config.manifest`
+ *    `config.mode` is refused with its own text (A-25);
+ * 1. `config.enforce` (21A-09a; draft §0.3, §1.2): read once in either mode, and, when given, the
+ *    separate-OS-user check, whose failure refuses startup (the mode is derived: given is enforce, else watch);
+ *    then `config.manifest`
  *    (19-06; 19-FORMAT-DRAFT §5.4 steps 1 and 2): the file is read and
  *    validated and its hash must be `config.manifest.hash`, and
  *    `config.rulebook` beside it is refused; then `config.journal` (19-07,
- *    §6.1): native Windows is refused (board Q7 (a)), and enforce mode with a
+ *    §6.1): native Windows is refused (board Q7 (a)), and a deployment (in either mode) with a
  *    rulebook (`config.rulebook`, the manifest's, or `input.rulebook`) or a
  *    risk engine needs `journal.dir` unless a store is injected (board Q1
  *    (b)); an injected store is guarded as before (the in-memory store only
  *    from the test factory; D-18-07, D-18-36); then sealing (board Q3 (b)):
- *    outside tests, enforce mode refuses an inline `config.rulebook`, and a
+ *    outside tests, an inline `config.rulebook` is refused, and a
  *    risk engine without a manifest; then a journal needs the manifest and
  *    `config.keys`;
  * 2. server name and version, a non-empty tool list with unique names, no
@@ -579,12 +595,28 @@ export function assemble(
     readonly journalIo?: JournalIo;
     /** Internal (tests): the evidence side's seams (19-09). */
     readonly evidenceIo?: EvidenceIo;
+    /**
+     * Internal (tests; 21A-09a, draft §1.10): the enforce check's seam. Only MCPack's own tests build this input:
+     * no public option, environment variable or flag reaches it.
+     */
+    readonly enforceIo?: EnforceIo;
     /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
     readonly holdSweepMs?: number;
   },
 ): Assembled {
-  readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
-  const mode = resolveGateMode(config.mode);
+  assertConfigKeys(config, input.configKeys ?? BUILD_CONFIG_KEYS);
+  // The mode is a configuration choice (S1; draft §0.3): `config.enforce` given is enforce, else watch. It is read once,
+  // in both modes, into a frozen copy, which is what the fingerprint and the check see from here on.
+  const enforce = readEnforceConfig(config.enforce);
+  if (enforce !== undefined) config = { ...config, enforce: enforce as unknown as NonNullable<MCPackConfig['enforce']> };
+  const mode = modeOf(config);
+  // The separate-OS-user check runs when `config.enforce` is given, before anything starts or any credential is read
+  // (draft §1.1, §1.5). Until each check's own plan lands its entry fails closed, so only the test seam gets past it.
+  // In watch mode its report is 21A-10's.
+  if (mode === 'enforce') {
+    const refusal = enforceRefusal(runEnforceCheck({ enforce }, input.enforceIo));
+    if (refusal !== undefined) throw new Error(refusal);
+  }
   // The manifest (19-06; §5.4 steps 1–2): validated and checked against its pinned hash first.
   const manifestConfig = readManifestConfig(config.manifest);
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
@@ -594,7 +626,7 @@ export function assemble(
   // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
   // injected store, then sealing, then what a journal needs.
   const journalConfig = readJournalConfig(config.journal);
-  const gated = mode === 'enforce' && (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
+  const gated = (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
   if (input.store !== undefined && journalConfig !== undefined) {
     throw new Error('MCPack: internal: an injected store and config.journal exclude each other.');
   }
@@ -627,8 +659,8 @@ export function assemble(
   const journalSlot: JournalSlot = {};
   const journalStore =
     journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);
-  assertStoreAllowed({ mode, rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
-  assertSealed({ mode, rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
+  assertStoreAllowed({ rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
+  assertSealed({ rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
   if (journalConfig !== undefined) {
     if (sealed === undefined) throw new Error(JOURNAL_NEEDS_MANIFEST);
     if (config.keys === undefined) throw new Error(JOURNAL_NEEDS_KEYS);
@@ -645,14 +677,14 @@ export function assemble(
   assertNoReservedArguments(input.toolDefinitions);
 
   // One role snapshot, given to both the engine and the gate.
-  const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
+  const roles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true });
   const rulebook =
     rulebookSource === undefined
       ? undefined
       : normaliseRulebook(rulebookSource, {
           tools: input.toolDefinitions,
           roles,
-          mode,
+          mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
@@ -678,13 +710,13 @@ export function assemble(
   if (config.defaultRole !== undefined && config.identity !== undefined) {
     throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');
   }
-  const identity = snapshotIdentityConfig(config.identity, { mode });
+  const identity = snapshotIdentityConfig(config.identity);
   const staticConfig = identity.static ?? staticConfigFromDefaultRole(config.defaultRole);
   if (staticConfig !== undefined) validateStaticConfig(staticConfig, roles);
   const allowlistedClaims = new Set<string>();
   for (const issuer of identity.issuers.values()) for (const claim of issuer.claims) allowlistedClaims.add(claim);
   const roleMapping = createRoleMapping(config.roleMapping, { roles, allowlistedClaims });
-  const runtime = createIdentityRuntime(identity, { mode, staticConfig });
+  const runtime = createIdentityRuntime(identity, { staticConfig });
   const stdio = readStdioConfig(config.stdio);
   const riskEngine = readRiskEngine(config.riskEngine);
   const keyProvider = resolveKeyProvider(config.keys);
@@ -769,6 +801,7 @@ export function assemble(
     rulebook,
     // Every served gate decides under a hex policy hash, null's without a rulebook or a risk engine (D-19-05).
     policyHash: rulebookHash ?? policyHash(null),
+    mode,
     riskEngine,
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
@@ -956,26 +989,25 @@ function guardDraining(queue: ApprovalQueue, slot: JournalSlot): ApprovalQueue {
 }
 
 /**
- * Sealing (board Q3 (b); 19-FORMAT-DRAFT §5.3): in enforce mode, outside
+ * Sealing (board Q3 (b); 19-FORMAT-DRAFT §5.3): in every mode (§2.9), outside
  * tests, an inline `config.rulebook` is refused (the rulebook goes in the
  * manifest), and so is a risk engine without a manifest.
  *
  * Runs right after the journal requirement and {@link assertStoreAllowed}:
- * in enforce mode with a rulebook or a risk engine, an injected store is
+ * with a rulebook or a risk engine, an injected store is
  * either the test store or neither memory nor process-shared, and without an
  * injected store there is a journal (19-07). So a memory or process-shared
  * store here is the test store, where inline rulebooks stay allowed (Phase
  * 18's tests); `store` undefined is the journal or a roles-only deployment.
  */
 function assertSealed(input: {
-  readonly mode: 'enforce';
   readonly rulebook: unknown;
   readonly riskEngine: unknown;
   readonly manifest: LoadedManifest | undefined;
   readonly store: StateStore | undefined;
 }): void {
   const { store } = input;
-  if (input.mode !== 'enforce' || (store !== undefined && (store.durability === 'memory' || store.sharing === 'process'))) return;
+  if (store !== undefined && (store.durability === 'memory' || store.sharing === 'process')) return;
   if (input.rulebook !== undefined) throw new Error(UNSEALED_RULEBOOK);
   if (input.riskEngine !== undefined && input.manifest === undefined) throw new Error(UNSEALED_RISK_ENGINE);
 }
@@ -2793,7 +2825,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
 
   const serveStdio = async (opts?: StdioServeOptions): Promise<{ close(): Promise<void> }> => {
     const streams = readOptions(opts, STDIO_SERVE_KEYS, 'serveStdio options');
-    assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', mode, allowStaticOverHttp: identity.allowStaticOverHttp });
+    assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', allowStaticOverHttp: identity.allowStaticOverHttp });
     const principal = assembled.stdioPrincipal;
     if (principal === undefined) {
       throw new Error(
@@ -2848,7 +2880,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     const resource = identity.resources.mcp;
     if (identity.verifier === undefined || resource === undefined) {
       if (runtime.staticPrincipal !== undefined) {
-        assertStaticAllowed({ transport: 'http', endpoint: 'mcp', mode, allowStaticOverHttp: identity.allowStaticOverHttp });
+        assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: identity.allowStaticOverHttp });
       }
       throw new Error('MCPack: HTTP serving needs identity.verifier and identity.resources.mcp.');
     }

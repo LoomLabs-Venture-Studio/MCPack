@@ -40,7 +40,8 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 import type { PipelineHooks } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, journalSlotStore, startAssembled } from '../src/serve.js';
+import { journalSlotStore, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { CommitBatch, EvidenceRecord, StateStore } from '../src/state/store.js';
 import type { EvidenceConfig, JournalConfig, MCPackConfig } from '../src/types.js';
@@ -140,7 +141,7 @@ async function start(over: { evidence?: EvidenceConfig; io?: EvidenceIo; journal
     developerApprover: { principal: developer, tokenFile: join(root, 'token') },
     ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
   };
-  const assembled = assemble(config, {
+  const assembled = assembleEnforcing(config, {
     ...createBuildBackend(tools(calls)),
     serverInfo: { name: 'd9-test', version: '1.0.0' },
     journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journalIo },
