@@ -106,7 +106,7 @@ export type CheckpointReason = (typeof CHECKPOINT_REASONS)[number];
 const OUTCOMES: readonly unknown[] = ['allow', 'deny', 'hold'];
 
 /** Why a `gap` record was written (§3.4). */
-const GAP_CAUSES: readonly unknown[] = ['torn_tail', 'accepted_truncation', 'unrecorded'];
+const GAP_CAUSES: readonly unknown[] = ['torn_tail', 'accepted_truncation'];
 
 /** What a `clock` record reports (§3.4). */
 const CLOCK_EVENTS: readonly unknown[] = ['raised', 'cleared', 'reset'];

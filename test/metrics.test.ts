@@ -81,7 +81,7 @@ const PHASE_19_KEYS = [
   ...PROBE.map((k) => `journal.fsyncProbe.${k}`),
   ...[
     'profile', 'headEvidenceSeq', 'ackedThroughEvidenceSeq', 'bufferBytes', 'bufferLimitBytes', 'atLimit', 'sinkWrites', 'sinkFailures',
-    'lastAckAt', 'checkpoints', 'checkpointFailures', 'lastCheckpointSeq', 'gapRecords', 'unrecorded',
+    'lastAckAt', 'checkpoints', 'checkpointFailures', 'lastCheckpointSeq', 'gapRecords',
   ].map((k) => `evidence.${k}`),
   ...SECTIONS['records']!.map((k) => `records.${k}`),
   ...DUTY_NAMES.flatMap((name) => ['held', 'epoch', 'takeovers'].map((k) => `duties.${name}.${k}`)),

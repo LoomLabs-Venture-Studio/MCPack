@@ -18,7 +18,6 @@ import type { DrainStore } from '../evidence/drain.js';
 import type { EvidenceSink } from '../evidence/sink.js';
 import type { JournalRecord } from '../journal/format.js';
 import type { CommitBatch, CommitResult, Versioned } from '../state/store.js';
-import { POLICY_HASH } from './records.js';
 import { BASE_NOW } from './seeded.js';
 
 /** The suite's drain timings (§3.1): no pacing, a short backoff. */
@@ -78,7 +77,7 @@ export async function startStandInDrain(journal: readonly JournalRecord[], sink:
   const store = journalStandIn(journal);
   const buffer = new EvidenceBuffer({ limitBytes: Number.MAX_SAFE_INTEGER, log: () => {} });
   const gateNow = (): number => BASE_NOW;
-  await buffer.start({ store, freeBytes: async () => Number.MAX_SAFE_INTEGER, gateNow, policyHash: POLICY_HASH, ackedEvidenceSeq: 0 });
+  await buffer.start({ freeBytes: async () => Number.MAX_SAFE_INTEGER, ackedEvidenceSeq: 0 });
   const drain = createEvidenceDrain({ store, sink, buffer, sinkTimeoutMs, gateNow, ...FAST_TIMINGS });
   await drain.start({ evidenceSeq: 0, seq: 0 });
   return { buffer, stop: () => drain.stop() };

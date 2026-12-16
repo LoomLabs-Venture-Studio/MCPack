@@ -612,8 +612,6 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     counts.lastAckAt = options.gateNow();
     wait = backoff.min;
     retryAfter = 0;
-    // The buffer shrank: a gap the watch branch owes may be writable now.
-    void buffer.writeGap();
     return true;
   };
 
@@ -720,7 +718,6 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       await readNew();
       poll = setInterval(() => {
         buffer.cause();
-        void buffer.writeGap();
         // Several copies (plan 19-12): on standby, catch up first, so what other copies wrote and acknowledged is
         // measured and adopted. A sender catches up through its own writes and its duty's retry (every 5 s), so a
         // lone copy's flushes never wait on a catch-up from here.

@@ -40,8 +40,8 @@
  * {@link PipelineHooks.journal} once before stage 8 or stage 9. While the
  * journal can't take a decision (the evidence buffer at its limit, the disk
  * nearly full, the journal failed), the call gets the generic refusal at the
- * stage it reached, and nothing is held, reserved or dispatched; D9's
- * internal watch branch dispatches it unrecorded instead.
+ * stage it reached, and nothing is held, reserved or dispatched (in every
+ * mode, S2).
  *
  * In one process, one person's calls of tools with a rulebook entry take
  * turns from stage 6 through stage 9's reservation commit (D-18-46; see
@@ -335,15 +335,12 @@ export interface PipelineHooks {
    * once, by a call that got past stage 7, before stage 8's admission or
    * stage 9's reservation; a call refused earlier is never asked (its
    * refusal record uses the journal's reserve). Undefined: go on. Otherwise
-   * `rule` names the cause, and:
-   * - `watch: false` (enforce mode): the generic refusal under `rule`;
-   *   nothing is reserved, held or dispatched;
-   * - `watch: true` (D9's internal watch branch, D-19-25): the call is
-   *   dispatched with nothing reserved and nothing recorded.
+   * `rule` names the cause: the generic refusal under `rule`; nothing is
+   * reserved, held or dispatched (in every mode).
    *
    * Default: never (no journal).
    */
-  journal?(): { readonly rule: string; readonly watch: boolean } | undefined;
+  journal?(): { readonly rule: string } | undefined;
 }
 
 // ─── The per-person reservation queue (D-18-46) ─────────────────────────────────
@@ -649,9 +646,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         decisionId, principal, role, tool, args: sent.args, canonicalArgs: canonicalise(sent.args), argsAsSent: true,
         measure: 1, plan: undefined, now, operationId: decisionId,
       });
-      // D9 (19-09): a call the journal can't record isn't reserved; the watch branch dispatches it unrecorded.
+      // D9 (19-09): a call the journal can't record isn't reserved or dispatched.
       const blocked = hooks.journal?.();
-      if (blocked !== undefined) return blocked.watch ? finish(true, staged, []) : refuse(9, [blocked.rule], staged);
+      if (blocked !== undefined) return refuse(9, [blocked.rule], staged);
       const reserved = hooks.reserve === undefined || !recordsEvidence ? true : await hooks.reserve(staged);
       // Nothing to reserve, so nothing to retry against.
       return finish(typeof reserved === 'object' && reserved.kind === 'retry' ? false : reserved, staged, []);
@@ -709,7 +706,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     let held: Decision | undefined;
     let attempt = 0;
     // D9 (19-09): the journal's answer when it can't record the call.
-    let blocked: { readonly rule: string; readonly watch: boolean } | undefined;
+    let blocked: { readonly rule: string } | undefined;
     for (;;) {
       if (person !== undefined) {
         const turn = queue.enter(person);
@@ -810,11 +807,11 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       // Stage 8: hold admission, unless the journal can't record the hold (D9, 19-09).
       if (held !== undefined) {
         const d9 = hooks.journal?.();
-        if (d9 !== undefined) return d9.watch ? finish(true, staged, fired) : refuse(8, [d9.rule], staged);
+        if (d9 !== undefined) return refuse(8, [d9.rule], staged);
         const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
         return { stage: 8, outcome: 'hold', rulesFired: fired, result };
       }
-      if (blocked !== undefined) return blocked.watch ? finish(true, staged, fired) : refuse(9, [blocked.rule], staged);
+      if (blocked !== undefined) return refuse(9, [blocked.rule], staged);
       // Contention on the same counters past every attempt (writers in other processes): nothing was reserved.
       if (reserved === undefined) return refuse(9, ['quota.contention'], staged);
       // D-19-09: the reservation was only queued; dispatch waits for the disk, outside the turn.
