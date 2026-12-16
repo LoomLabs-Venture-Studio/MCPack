@@ -35,6 +35,13 @@ hide:
     <h3 class="mp-card__title">Wrap, Proxy or Build</h3>
     <p class="mp-card__text">Wrap any existing MCP server in one call and add RBAC on top, put MCPack in front of a server you start as a command (proxy mode), or build a new server from scratch with roles baked in from the start.</p>
   </div>
+  <div class="mp-card">
+    <div class="mp-card__icon mp-card__icon--roles">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M12 1 3 5v6c0 5.5 3.8 10.7 9 12 5.2-1.3 9-6.5 9-12V5z"/></svg>
+    </div>
+    <h3 class="mp-card__title">Watch, then Enforce (2.0, in progress)</h3>
+    <p class="mp-card__text">Watch mode records what the gate would refuse or hold and blocks nothing on risk. Enforce mode checks at every start that the gate runs as an OS user the agent can't act as, and refuses to start if it doesn't. See <a href="watch-mode/">watch mode</a> and <a href="enforce-mode/">enforce mode</a>.</p>
+  </div>
 </div>
 
 ---
