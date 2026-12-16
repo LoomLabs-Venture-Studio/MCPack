@@ -496,6 +496,30 @@ describe('21A-02: a newer format is never damage and never a truncation (§4; CT
     expect(list.truncateAt).toBe(newer.offset);
   });
 
+  it('a newer-format batch behind damage, or behind a torn batch, is still the newer-format refusal: startup refuses, the file untouched', async () => {
+    for (const mode of ['damage', 'torn'] as const) {
+      const b = smallJournal(3);
+      const target = b.batches[2] as BuiltBatch;
+      const { bytes: withNewer, newer } = withNewerBatch(b, 3);
+      const head = withNewer.subarray(0, target.offset);
+      const damaged = mode === 'damage' ? flipByte(withNewer, target.offset + HEADER_BYTES + 9) : Buffer.concat([head, withNewer.subarray(target.offset, target.offset + 30), withNewer.subarray(newer.offset)]);
+      const { path } = journalWith(damaged);
+      const before = readFileSync(path);
+      const error = await rejection<JournalNewerFormatError>(recover(path, ops));
+      expect(error).toBeInstanceOf(JournalNewerFormatError);
+      expect(error.message).toBe(NEWER_TEXT(3));
+      const report = await inspectJournal(path, ops);
+      expect(report).toMatchObject({ discard: null, discardDigest: null, message: NEWER_TEXT(3), damage: { kind: 'newer_format' } });
+      expect(readFileSync(path)).toEqual(before);
+    }
+    // A newer header whose checksum is broken proves nothing: it stays damage.
+    const b = smallJournal(3);
+    const { bytes } = withNewerBatch(b, 3);
+    const broken = flipByte(bytes, b.batches.at(-1)!.offset + 41);
+    const err = await rejection<JournalDamagedError>(recover(journalWith(flipByte(broken, (b.batches[2] as BuiltBatch).offset + HEADER_BYTES + 9)).path, ops));
+    expect(err).toBeInstanceOf(JournalDamagedError);
+  });
+
   it('a header that fails its checksum is still a torn tail, whatever format it names; format 0 is still damage', async () => {
     const b = smallJournal(3);
     const last = b.batches[3] as BuiltBatch;

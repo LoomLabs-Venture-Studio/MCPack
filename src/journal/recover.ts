@@ -619,18 +619,30 @@ type TailVerdict =
   | { readonly torn: false; readonly newer?: undefined; readonly damage: JournalDamage; readonly list: DiscardList; readonly digest: Digest; readonly message: string }
   | { readonly torn: false; readonly newer: { readonly format: number; readonly offset: number } };
 
-/** The format a header names when it is above what this version reads (a valid header checksum, so it was written so). */
-function newerFormatOf(invalid: Invalid): number | null {
-  const decoded = invalid.decoded;
-  if (invalid.kind !== 'format' || decoded === null || decoded.ok || decoded.fields === undefined) return null;
-  return decoded.fields.format > FORMAT_VERSION ? decoded.fields.format : null;
+/**
+ * The first header at or after `from`, at any byte offset, whose checksum is valid and whose format is above what this
+ * version reads (a valid checksum, so it was written so). A broken header proves nothing about its writer, so it is skipped.
+ */
+async function newerFormatFrom(reader: BatchReader, from: number): Promise<{ readonly format: number; readonly offset: number } | null> {
+  let at = from;
+  while (at + HEADER_BYTES <= reader.size) {
+    const marker = await reader.findMarker(at);
+    if (marker < 0) return null;
+    const decoded = await reader.header(marker);
+    if (!decoded.ok && decoded.problem === 'format' && decoded.fields !== undefined && decoded.fields.format > FORMAT_VERSION) {
+      return { format: decoded.fields.format, offset: marker };
+    }
+    at = marker + 1;
+  }
+  return null;
 }
 
 async function judgeTail(journalPath: string, reader: BatchReader, invalid: Invalid, afterSeq: number): Promise<TailVerdict> {
   const at = invalid.offset;
   // A newer MCPack's batch is neither a torn tail nor damage: no discard list, no digest, nothing to accept (21A, §4).
-  const newer = newerFormatOf(invalid);
-  if (newer !== null) return { torn: false, newer: { format: newer, offset: at } };
+  // Behind damage or a torn tail too: a newer batch that follows is never cut by a truncation.
+  const newer = await newerFormatFrom(reader, at);
+  if (newer !== null) return { torn: false, newer };
   const tail = reader.size - at;
   const batches = await completeBatchesFrom(reader, at);
   let why: string | null = null;

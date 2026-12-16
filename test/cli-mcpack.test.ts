@@ -807,6 +807,26 @@ describe('21A-02: a journal of a newer format is refused by every command, with 
     }
   });
 
+  it('a newer batch behind damage: verify exits 3 with no digest or accept-truncation line, accept-truncation exits 1 and leaves the file byte-identical', async () => {
+    const b = smallJournal(3);
+    const target = b.batches[2]!;
+    const { bytes } = withNewerBatch(b, 3);
+    const { dir, path } = journalDir(flipByte(bytes, target.offset + HEADER_BYTES + 9));
+    const before = readFileSync(path);
+    const run = await cli(['journal', 'verify', dir]);
+    expect(run).toMatchObject({ code: MCPACK_EXIT.invalid, stderr: `${TEXT}\n` });
+    expect(run.stdout + run.stderr).not.toMatch(OFFERS);
+    const json = JSON.parse((await cli(['journal', 'verify', dir, '--json'])).stdout) as { damage: Record<string, unknown> };
+    expect(json.damage).toMatchObject({ kind: 'newer_format', description: TEXT });
+    expect(json.damage).not.toHaveProperty('discard');
+    expect(json.damage).not.toHaveProperty('discardDigest');
+    for (const afterSeq of [1, 6]) {
+      const cut = await cli(['journal', 'accept-truncation', dir, '--after-seq', String(afterSeq), '--discard-digest', `sha384:${'0'.repeat(96)}`, '--yes']);
+      expect(cut).toMatchObject({ code: MCPACK_EXIT.refused, stdout: '', stderr: `${TEXT}\n` });
+    }
+    expect(readFileSync(path)).toEqual(before);
+  });
+
   it('journal clock-reset exits 1 with the text and writes nothing (it would otherwise append a format-2 batch behind the newer one)', async () => {
     const { dir, path } = newerJournal();
     const before = readFileSync(path);

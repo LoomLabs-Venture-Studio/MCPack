@@ -43,9 +43,11 @@ Branch `plan/21a-02-journal-format-2`, from `feat/21a-enforce-watch-meta` (`efb4
 ## 2. Decisions
 
 - **`damage` set for a newer format in `JournalReport`** (rather than a separate field): see above. Rests on §4 "everywhere the journal is opened".
-- **The JSON shape for a newer format.** The plan says the text goes "under the field that carries the damage text today" and that there are "no `damage`, `discard` or `discardDigest` fields". Both can't hold literally (the damage text lives in `damage.description`). I kept the documented key `damage` (keys are pinned by `JOURNAL_VERIFY_JSON_KEYS` and `docs/journal.md`) and left out the `discard` and `discardDigest` members. **Flagged for the CTO.**
+- **The JSON shape for a newer format.** The plan says the text goes "under the field that carries the damage text today" and that there are "no `damage`, `discard` or `discardDigest` fields". Both can't hold literally (the damage text lives in `damage.description`). I kept the documented key `damage` (keys are pinned by `JOURNAL_VERIFY_JSON_KEYS` and `docs/journal.md`) and left out the `discard` and `discardDigest` members. **CTO, 2026-12-16: the plan's two conditions conflict; the documented `damage` key is kept.**
 - **Exit codes.** `verify`: 3 (`MCPACK_EXIT.invalid`, what damage gets). `accept-truncation`, `restore`, `clock-reset`: 1 (`MCPACK_EXIT.refused`).
 - **Extra `format 0` case.** Format 0 stays damage (only `> FORMAT_VERSION` is "newer").
+
+- **A newer batch behind damage or a torn batch (CTO, 2026-12-16, deviation from the plan).** `judgeTail` now scans every header at or after the first invalid batch (`newerFormatFrom`); a header with a valid checksum and a format above `READ_FORMATS` makes the verdict the newer-format refusal, so startup, `verify` and `accept-truncation` refuse and offer no truncation. A header with a broken checksum stays damage or torn. Tests in `journal-recovery.test.ts` (damage, torn, broken-checksum cases) and `cli-mcpack.test.ts`.
 
 ## 3. Tests
 
@@ -80,6 +82,5 @@ Other engineers' plans ran on this machine at the same time; no gate needed a re
 ## 5. Things to look at
 
 1. **The old copy holds the write lock after it fails.** A pre-21A copy that meets a format-2 batch fails closed and keeps the write lock until it exits (Phase 19's rule, T-J1), so a 21A copy's writes wait on it and fail until the old copy is stopped. The multi test kills it before checking that the 21A copy serves again. This is consistent with §4's "stop every older copy first"; the upgrade note in the changelog says so. `docs/journal.md` is 21A-18's and 27c's.
-2. **A newer-format batch after damage.** `completeBatchesFrom` can't decode a newer-format header, so if damage comes first, an `accept-truncation` after the last good batch would list nothing for the newer batches behind it and cut them. Only the first invalid batch is judged. §4 speaks only of the first batch that isn't readable; a fix would scan for newer-format headers in the discard scan. Not done: outside the plan's scope.
-3. **The unlocked-read limit** stays as the draft says (Phase 22); the test asserts it.
-4. **`catch-up.ts` coverage** is 94.11% statement for that file (lines 166 and 226, both pre-existing and exercised by the multi suites); the 99% floor is the global figure.
+2. **The unlocked-read limit** stays as the draft says (Phase 22); the test asserts it.
+3. **`catch-up.ts` coverage** is 94.11% statement for that file (lines 166 and 226, both pre-existing and exercised by the multi suites); the 99% floor is the global figure.
