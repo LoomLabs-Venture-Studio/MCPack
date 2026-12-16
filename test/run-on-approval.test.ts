@@ -1542,7 +1542,7 @@ describe('B-20-11: an engine approver role outside config.roles is an engine err
     const f = fixture({ riskEngine: engine });
     const declare = () => f.call(ALICE, 'declare_intent', { goal: 'run it', tools: ['wire_funds'] });
     expect(plain(textOf(await declare()))).toBe('Plan denied.');
-    expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny']]);
+    expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny', 'engine.error']]);
     approverRole = 'lead';
     expect(json(await declare()).status).toBe('held');
   });
