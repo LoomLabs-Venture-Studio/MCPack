@@ -16,6 +16,13 @@
  *   existing path is root's or the gate user's, never another user's.
  * The first failure, in that order, is the check's detail.
  *
+ * A declared program (`config.enforce.declaredPrograms`, board decision of 2026-12-16) overrides the program rules for
+ * its upstream only: the refused list (both name checks), the form's identification and the Node option allow-list
+ * are skipped, and the rest is applied as for the native form. Its `program` must lead, through its links, to the file
+ * `command` leads to; the program joins the trusted set as a leaf and each `code` path as an `upstreamCode` entry
+ * does. When no upstream fails and one was judged under a declaration, the check is `declared`: the operator's word,
+ * not MCPack's.
+ *
  * The code trees and operands this finds join the sets `owner` and `mode` judge (`src/enforce/paths.ts`): each
  * `upstreamCode` root and the directory of each file it names; the entry point and its directory (with every
  * `node_modules` and `package.json` above it); the selected Node's `<prefix>/lib/node`; the CommonJS global folders
@@ -32,7 +39,7 @@ import { escapeForDisplay } from '../../display.js';
 import { nativeHeader, systemCommandHeader } from '../binary.js';
 import type { CommandHeaderRead } from '../binary.js';
 import type { EnforceCheckResult } from '../check.js';
-import type { EnforceSnapshot } from '../config.js';
+import type { DeclaredProgram, EnforceSnapshot } from '../config.js';
 import { launchSensitive } from '../names.js';
 import { scanNodeOptions } from '../node-options.js';
 import type { PathCheckInput, PathCheckIo, PathFacts } from '../paths.js';
@@ -46,12 +53,14 @@ export interface UpstreamIo extends PathCheckIo {
 }
 
 /**
- * What the check found: its detail when it fails, and the paths it adds to the sets.
+ * What the check found: its detail when it fails, else its detail when an upstream was judged under a declaration
+ * (`declared`, absent otherwise), and the paths it adds to the sets.
  *
  * @since v2.0 (Phase 21)
  */
 export interface UpstreamLaunch {
   readonly failure: string | undefined;
+  readonly declared?: string;
   readonly trusted: readonly TrustedPath[];
   readonly private: readonly PrivatePath[];
 }
@@ -72,7 +81,20 @@ export const UPSTREAM_DETAIL = Object.freeze({
   argument: (id: string, path: string, uid: number) => `upstream "${id}": its argument ${path} belongs to user ${uid}`,
   env: (id: string, name: string) => `upstream "${id}": env names ${name}, a launch-sensitive variable`,
   unexaminable: (id: string, path: string, code: string) => `upstream "${id}": ${path} can't be examined (${code})`,
+  // Declared programs (board decision of 2026-12-16; the draft's amendment of that date).
+  declaredElsewhere: (id: string, program: string, command: string) =>
+    `upstream "${id}": config.enforce.declaredPrograms names ${program}, which doesn't lead to its command ${command}`,
+  declared: (id: string, program: string) => `upstream "${id}" runs ${program}, which the operator vouches for (config.enforce.declaredPrograms)`,
 });
+
+/** How many characters of a declared program the `declared` detail shows, escaped (as `ancestor_user` shows a name). */
+const DECLARED_SHOWN = 128;
+
+/** A declared program as the `declared` detail shows it: escaped, at most {@link DECLARED_SHOWN} characters. */
+function shortPath(path: string): string {
+  const escaped = showPath(path);
+  return escaped.length > DECLARED_SHOWN ? `${escaped.slice(0, DECLARED_SHOWN - 1)}…` : escaped;
+}
 
 /** What the Node form's detail shows for an entry point that isn't there (`node`, `node --`: the REPL reads stdin). */
 export const NO_ENTRY_POINT = '(none)';
@@ -115,6 +137,8 @@ interface CodeRoots {
 class LaunchJudge {
   readonly trusted: TrustedPath[] = [];
   readonly private: PrivatePath[] = [];
+  /** The `declared` detail's part for each upstream that passed under a declaration, in order. */
+  readonly declared: string[] = [];
   private readonly lstat: (path: string) => PathStat | { readonly error: string };
   private readonly readlink: (path: string) => string | { readonly error: string };
   private readonly header: CommandHeaderRead;
@@ -137,8 +161,11 @@ class LaunchJudge {
   /** One upstream's first failure, or undefined. */
   judge(upstream: unknown): string | undefined {
     const id = escapeForDisplay(typeof member(upstream, 'id') === 'string' ? (member(upstream, 'id') as string) : '');
+    const declared = this.enforce.declaredPrograms?.find((entry) => entry.upstream === member(upstream, 'id'));
     try {
-      return this.launch(id, upstream);
+      const failure = this.launch(id, upstream, declared);
+      if (failure === undefined && declared !== undefined) this.declared.push(UPSTREAM_DETAIL.declared(id, shortPath(declared.program)));
+      return failure;
     } catch (error) {
       return error instanceof Unexaminable
         ? UPSTREAM_DETAIL.unexaminable(id, showPath(error.path), escapeForDisplay(error.code))
@@ -146,12 +173,14 @@ class LaunchJudge {
     }
   }
 
-  private launch(id: string, upstream: unknown): string | undefined {
+  /** One upstream, under its declaration when it has one (`declared`): its first failure, or undefined. */
+  private launch(id: string, upstream: unknown, declared: DeclaredProgram | undefined): string | undefined {
     const given = member(upstream, 'command');
     const command = typeof given === 'string' ? given : '';
     const shown = showPath(command);
     if (!command.startsWith('/')) return UPSTREAM_DETAIL.relative(id, shown);
-    if (refusedProgram(posix.basename(command))) return UPSTREAM_DETAIL.refused(id, shown);
+    // A declared program skips the refused list (both name checks), the form's identification and the option allow-list.
+    if (declared === undefined && refusedProgram(posix.basename(command))) return UPSTREAM_DETAIL.refused(id, shown);
     const env = strings(member(upstream, 'env'));
     const sensitive = env.find((name) => launchSensitive(name, 'upstreamEnv'));
     if (sensitive !== undefined) return UPSTREAM_DETAIL.env(id, escapeForDisplay(sensitive));
@@ -160,19 +189,26 @@ class LaunchJudge {
     const program = this.where(command);
     if (program.kind === 'missing') throw new Unexaminable(program.physical, 'ENOENT');
     if (program.stat.type !== 'file') throw new Unexaminable(program.physical, program.stat.type);
-    if (refusedProgram(posix.basename(program.physical))) return UPSTREAM_DETAIL.refused(id, shown);
+    if (declared === undefined && refusedProgram(posix.basename(program.physical))) return UPSTREAM_DETAIL.refused(id, shown);
 
     const roots = this.codeRoots();
-    let node = program.physical === this.where(this.facts!.execPath).physical;
-    if (!node) {
-      const header = this.header(program.physical);
-      if (!(header instanceof Uint8Array)) throw new Unexaminable(program.physical, header.error);
-      const verdict = nativeHeader(header);
-      if (!verdict.native) {
-        return verdict.wanted === undefined ? UPSTREAM_DETAIL.unsupported(id, shown) : UPSTREAM_DETAIL.wrongMachine(id, shown, verdict.wanted);
+    let node = false;
+    if (declared !== undefined) {
+      // Judged as the native form from here: every argument, no entry point, no option scan.
+      const failure = this.declaredProgram(id, declared, program.physical, shown);
+      if (failure !== undefined) return failure;
+    } else {
+      node = program.physical === this.where(this.facts!.execPath).physical;
+      if (!node) {
+        const header = this.header(program.physical);
+        if (!(header instanceof Uint8Array)) throw new Unexaminable(program.physical, header.error);
+        const verdict = nativeHeader(header);
+        if (!verdict.native) {
+          return verdict.wanted === undefined ? UPSTREAM_DETAIL.unsupported(id, shown) : UPSTREAM_DETAIL.wrongMachine(id, shown, verdict.wanted);
+        }
+        if (!roots.files.has(program.physical)) return UPSTREAM_DETAIL.notNamed(id, shown);
+        node = posix.basename(program.physical) === 'node';
       }
-      if (!roots.files.has(program.physical)) return UPSTREAM_DETAIL.notNamed(id, shown);
-      node = posix.basename(program.physical) === 'node';
     }
 
     // The upstream gets the gate's `HOME`, which `launcher` checked is `launcher.env.HOME`, when `env` names it.
@@ -244,6 +280,25 @@ class LaunchJudge {
     return undefined;
   }
 
+  /**
+   * A declared program (board decision of 2026-12-16): `program` must lead, through its links, to `physical`, the file
+   * `command` leads to (a missing one leads nowhere). Then it joins the trusted set as a leaf, and each `code` path as
+   * an `upstreamCode` entry does: a tree (a missing one is `owner`'s to fail), and a file's directory a tree too.
+   */
+  private declaredProgram(id: string, declared: DeclaredProgram, physical: string, command: string): string | undefined {
+    const program = this.where(declared.program);
+    if (program.kind === 'missing' || program.physical !== physical) {
+      return UPSTREAM_DETAIL.declaredElsewhere(id, showPath(declared.program), command);
+    }
+    this.trusted.push({ path: declared.program, kind: 'leaf' });
+    for (const path of declared.code) {
+      this.trusted.push({ path, kind: 'tree' });
+      const place = this.where(path);
+      if (place.kind === 'found' && place.stat.type === 'file') this.trusted.push({ path: posix.dirname(place.physical), kind: 'tree' });
+    }
+    return undefined;
+  }
+
   /** The `upstreamCode` entries resolved once; the directory of each file entry joins the code trees. */
   private codeRoots(): CodeRoots {
     if (this.roots !== undefined) return this.roots;
@@ -292,16 +347,25 @@ export function judgeUpstreams(input: PathCheckInput, io: UpstreamIo, gate: () =
   const judge = new LaunchJudge(input, enforce, code, gate, io);
   let failure: string | undefined;
   for (const upstream of Array.isArray(upstreams) ? upstreams : [upstreams]) failure ??= judge.judge(upstream);
-  return Object.freeze({ failure, trusted: Object.freeze(judge.trusted), private: Object.freeze(judge.private) });
+  // A failure in any upstream is the check's; otherwise one judged under a declaration makes it `declared`.
+  const declared = failure === undefined && judge.declared.length > 0 ? judge.declared.join('; ') : undefined;
+  return Object.freeze({
+    failure,
+    ...(declared === undefined ? {} : { declared }),
+    trusted: Object.freeze(judge.trusted),
+    private: Object.freeze(judge.private),
+  });
 }
 
 /**
- * The check's result from its judgment.
+ * The check's result from its judgment: `fail` with the first failure; else `declared` when an upstream was judged
+ * under a declaration, naming each such upstream and its program; else `pass`.
  *
  * @since v2.0 (Phase 21)
  */
 export function upstreamResult(launch: UpstreamLaunch): EnforceCheckResult {
-  return launch.failure === undefined
+  if (launch.failure !== undefined) return Object.freeze({ id: 'upstream', status: 'fail', detail: launch.failure });
+  return launch.declared === undefined
     ? Object.freeze({ id: 'upstream', status: 'pass', detail: '' })
-    : Object.freeze({ id: 'upstream', status: 'fail', detail: launch.failure });
+    : Object.freeze({ id: 'upstream', status: 'declared', detail: launch.declared });
 }

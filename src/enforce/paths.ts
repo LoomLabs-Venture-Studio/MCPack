@@ -229,8 +229,9 @@ const upstreamSecretFiles: PathContributor = ({ config }, builder) => {
 /**
  * Each proxy upstream's code trees and operands (21A-13b; draft §1.3 "A proxy upstream's launch chain", §1.4): the
  * `upstreamCode` roots and the directories of the files it names, the entry point and its directory, the selected
- * Node's `<prefix>/lib/node`, the CommonJS global folders under the upstream's `HOME`, and the upstream's `cwd` and
- * existing arguments by owner. The `upstream` check found them (`src/enforce/checks/upstream.ts`).
+ * Node's `<prefix>/lib/node`, the CommonJS global folders under the upstream's `HOME`, a declared program and its `code`
+ * paths (board decision of 2026-12-16), and the upstream's `cwd` and existing arguments by owner. The `upstream` check
+ * found them (`src/enforce/checks/upstream.ts`).
  */
 const upstreamLaunchPaths: PathContributor = ({ upstream }, builder) => {
   if (upstream === undefined) return;

@@ -27,7 +27,20 @@ export interface EnforceSnapshot {
   };
   readonly paths?: readonly string[];
   readonly upstreamCode?: readonly string[];
+  readonly declaredPrograms?: readonly DeclaredProgram[];
   readonly declaration?: Readonly<Partial<Record<DeclarationName, boolean>>>;
+}
+
+/**
+ * One `config.enforce.declaredPrograms` entry as read (board decision of 2026-12-16, "declared programs"): the upstream
+ * it applies to, by `id`, the program the operator vouches for, and the paths that program loads code from.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface DeclaredProgram {
+  readonly upstream: string;
+  readonly program: string;
+  readonly code: readonly string[];
 }
 
 /** The statements of `config.enforce.declaration`, in the draft's order. */
@@ -49,11 +62,15 @@ export const ENFORCE_LIMITS = Object.freeze({
   envBytes: 64 * 1_024,
   paths: 64,
   upstreamCode: 16,
+  /** `declaredPrograms`: at most 16 entries, each with 1 to 16 `code` paths (board decision of 2026-12-16). */
+  declaredPrograms: 16,
+  declaredProgramCode: 16,
 });
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
-const ENFORCE_KEYS = ['launcher', 'paths', 'upstreamCode', 'declaration'] as const;
+const ENFORCE_KEYS = ['launcher', 'paths', 'upstreamCode', 'declaredPrograms', 'declaration'] as const;
 const LAUNCHER_KEYS = ['wrapper', 'serviceFile', 'cwd', 'command', 'env'] as const;
+const DECLARED_PROGRAM_KEYS = ['upstream', 'program', 'code'] as const;
 
 /** The refusal for a configuration that names `config.mode` (A-25), whatever its value. */
 export const CONFIG_MODE_REFUSAL =
@@ -177,6 +194,59 @@ function readPaths(value: unknown, path: string, min: number, max: number): read
   return Object.freeze(list(value, path, min, max).map((entry, index) => absolutePath(entry, `${path}[${index}]`)));
 }
 
+/** A configuration string as a refusal shows it: JSON, cut after 64 characters (as a relative path is). */
+function shown(value: string): string {
+  return JSON.stringify(value.length > 64 ? `${value.slice(0, 64)}…` : value);
+}
+
+/**
+ * `config.enforce.declaredPrograms` (board decision of 2026-12-16): at most 16 entries of exactly `upstream`, `program`
+ * and `code`; `upstream` a string within the bounds, each upstream named at most once; `program` an absolute path;
+ * `code` 1 to 16 absolute paths. Whether each `upstream` names a `config.upstreams` entry is
+ * {@link checkDeclaredUpstreams}'s, which reads the snapshot's `upstreams`.
+ */
+function readDeclaredPrograms(value: unknown): readonly DeclaredProgram[] {
+  const path = 'config.enforce.declaredPrograms';
+  const seen = new Set<string>();
+  return Object.freeze(
+    list(value, path, 0, ENFORCE_LIMITS.declaredPrograms).map((item, index) => {
+      const at = `${path}[${index}]`;
+      const entry = plainObject(item, at);
+      refuseUnknown(entry, DECLARED_PROGRAM_KEYS, at);
+      const upstream = text(read(entry, 'upstream'), `${at}.upstream`);
+      if (seen.has(upstream)) fail(`${at}.upstream`, `names the upstream ${shown(upstream)} again; each upstream is declared at most once.`);
+      seen.add(upstream);
+      const program = absolutePath(read(entry, 'program'), `${at}.program`);
+      const code = readPaths(read(entry, 'code'), `${at}.code`, 1, ENFORCE_LIMITS.declaredProgramCode);
+      return Object.freeze({ upstream, program, code });
+    }),
+  );
+}
+
+function member(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * `config.enforce.declaredPrograms` against `config.upstreams` (board decision of 2026-12-16), at startup, in every
+ * mode of use, before anything starts: given without `config.upstreams`, or with an entry whose `upstream` is no
+ * upstream's `id`, it refuses (`MCPack: config.enforce.declaredPrograms…`). `upstreams` is the configuration
+ * snapshot's, before `readUpstreams` judges its shape: an entry that isn't an object with a string `id` names nothing
+ * here, so a declaration can't apply to it.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function checkDeclaredUpstreams(enforce: EnforceSnapshot | undefined, upstreams: unknown): void {
+  const declared = enforce?.declaredPrograms;
+  if (declared === undefined) return;
+  const path = 'config.enforce.declaredPrograms';
+  if (upstreams === undefined) fail(path, "is given, but config.upstreams isn't: only a proxy upstream's program can be declared.");
+  const ids = new Set((Array.isArray(upstreams) ? upstreams : []).map((upstream) => member(upstream, 'id')));
+  declared.forEach((entry, index) => {
+    if (!ids.has(entry.upstream)) fail(`${path}[${index}].upstream`, `names ${shown(entry.upstream)}, which is no config.upstreams entry's id.`);
+  });
+}
+
 /**
  * Read `config.enforce` once, in both modes: unknown keys, the bounds of draft §1.2 and the shape of each member are
  * refused (`MCPack: config.enforce…`). Returns a frozen copy, or undefined when `config.enforce` isn't given (watch
@@ -192,11 +262,13 @@ export function readEnforceConfig(value: unknown): EnforceSnapshot | undefined {
   const launcher = readLauncher(read(options, 'launcher'));
   const paths = read(options, 'paths');
   const upstreamCode = read(options, 'upstreamCode');
+  const declaredPrograms = read(options, 'declaredPrograms');
   const declaration = read(options, 'declaration');
   return Object.freeze({
     launcher,
     ...(paths === undefined ? {} : { paths: readPaths(paths, `${path}.paths`, 0, ENFORCE_LIMITS.paths) }),
     ...(upstreamCode === undefined ? {} : { upstreamCode: readPaths(upstreamCode, `${path}.upstreamCode`, 1, ENFORCE_LIMITS.upstreamCode) }),
+    ...(declaredPrograms === undefined ? {} : { declaredPrograms: readDeclaredPrograms(declaredPrograms) }),
     ...(declaration === undefined ? {} : { declaration: readDeclaration(declaration) }),
   });
 }

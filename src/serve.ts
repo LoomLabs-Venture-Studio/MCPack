@@ -33,7 +33,7 @@ import {
 import { describeValue, snapshotRoleConfig } from './roles.js';
 import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
-import { CONFIG_MODE_REFUSAL, modeOf, readEnforceConfig } from './enforce/config.js';
+import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, modeOf, readEnforceConfig } from './enforce/config.js';
 import { runEnforceCheck } from './enforce/check.js';
 import { judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
 import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
@@ -469,7 +469,7 @@ const STARTUPS = new WeakMap<object, StartupRecord>();
 /**
  * Step 1 of the startup order (draft §1.5): the configuration's snapshot, deep and made once (`enforce/snapshot.ts`),
  * then its unknown-key check, then `config.enforce` read once into its normalised frozen copy, which replaces the
- * raw value in the snapshot. A snapshot given again is returned as it is, so an entry point that did this before it
+ * raw value in the snapshot, its `declaredPrograms` checked against `config.upstreams`. A snapshot given again is returned as it is, so an entry point that did this before it
  * started anything and `assemble` agree on one set of values. Throws `MCPack: …`; nothing has started.
  *
  * @since v2.0 (Phase 21)
@@ -480,6 +480,8 @@ export function snapshotForStartup(config: unknown, keys: readonly string[]): MC
   assertConfigKeys(snapshot, keys);
   // The mode is a configuration choice (S1; draft §0.3): `config.enforce` given is enforce, else watch.
   const enforce = readEnforceConfig(snapshot.enforce);
+  // Declared programs name proxy upstreams (board decision of 2026-12-16): checked here, in every mode of use.
+  checkDeclaredUpstreams(enforce, snapshot.upstreams);
   if (enforce !== undefined) snapshot.enforce = enforce;
   STARTUPS.set(snapshot, { enforce, checked: false });
   return snapshot as MCPackConfig;
