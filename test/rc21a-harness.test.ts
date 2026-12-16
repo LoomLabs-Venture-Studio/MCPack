@@ -135,13 +135,18 @@ describe('the upstream role under plain Node', () => {
     const wire = join(dir, 'wire.jsonl');
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ['--no-warnings', join(import.meta.dirname, 'harness/rc21a-server.ts'), '--upstream', `--log=${log}`, `--wire=${wire}`],
+      args: ['--no-warnings', join(import.meta.dirname, 'harness/rc21a-upstream.mjs'), '--upstream', `--log=${log}`, `--wire=${wire}`],
     });
     const client = new Client({ name: 'rc21a-test', version: '1.0.0' }, { capabilities: {} });
     await client.connect(transport);
     const progress: number[] = [];
     const slow = await client.callTool({ name: 'slow', arguments: { steps: 2, delay_ms: 5 }, _meta: { traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' } }, { onprogress: (p) => progress.push(p.progress) });
-    expect(progress).toEqual([1, 2]);
+    // The SDK client hands a progress notification to its handler a microtask after reading it, and drops the handler
+    // when the result arrives: a progress report that shares a read with the result (the role sends the last one right
+    // before it) is lost on the client's side, though the role sent it. So the client's list is a prefix of [1, 2]; the
+    // role's own wire log, written as it sends, is what holds both (asserted below).
+    expect(progress.every((value, index) => value === index + 1)).toBe(true);
+    expect(progress.length).toBeLessThanOrEqual(2);
     expect(JSON.stringify(slow)).toContain('slow finished: 2 steps');
     const action = await client.callTool({ name: 'result_with_action_key', arguments: {} });
     expect(resultMetaKeys(action)).toContain('result:mcp/www_authenticate');
@@ -150,13 +155,13 @@ describe('the upstream role under plain Node', () => {
     expect(lines.map((line) => line.tool)).toEqual(['slow', 'result_with_action_key']);
     expect((lines[0]!.meta as Record<string, unknown>).traceparent).toBe('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01');
     const events = parseLog(readFileSync(wire, 'utf8'));
-    expect(events.filter((event) => event.ev === 'progress')).toHaveLength(2);
+    expect(events.filter((event) => event.ev === 'progress').map((event) => event.progress)).toEqual([1, 2]);
     expect(events.find((event) => event.ev === 'client')).toMatchObject({ clientInfo: { name: 'rc21a-test' } });
     expect(events.filter((event) => event.ev === 'result').map((event) => event.tool)).toEqual(['slow', 'result_with_action_key']);
   }, 30_000);
 
   it('refuses to start without a log', async () => {
-    const child = spawn(process.execPath, ['--no-warnings', join(import.meta.dirname, 'harness/rc21a-server.ts'), '--upstream'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, ['--no-warnings', join(import.meta.dirname, 'harness/rc21a-upstream.mjs'), '--upstream'], { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', (text: string) => (stderr += text));
     const code = await new Promise<number | null>((done) => child.on('close', done));

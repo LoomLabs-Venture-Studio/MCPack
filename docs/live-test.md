@@ -69,7 +69,7 @@ npm run build
 npx tsx test/harness/rc21a-self-check.ts
 ```
 
-`node -v` prints `v22.23.3`. `npm run build` makes the approver command (`dist/bin/mcpack-approve.js`). The self-check runs the six checks below with a minimal SDK client, through all three servers, and ends with `rc21a self-check: PASS: 32 passed, 0 failed`, with a matrix of the checks by server. Fix any failure before using a real client: the servers are broken, not the client. (Each of the six faults, `npx tsx test/harness/rc21a-self-check.ts --fault keep-result-key` for one, runs a deliberately broken gate in place of the real one and must exit 1 with the matching check failing; the faults are `drop-progress`, `drop-traceparent`, `leak-extension`, `leak-reserved`, `keep-result-key` and `no-hold`.)
+`node -v` prints `v22.23.3`. (The servers need Node 22.13 or later. The test upstream the gates start is plain JavaScript, `test/harness/rc21a-upstream.mjs`, so it needs no type stripping; the rest runs under `tsx`.) `npm run build` makes the approver command (`dist/bin/mcpack-approve.js`). The self-check runs the six checks below with a minimal SDK client, through all three servers, and ends with `rc21a self-check: PASS: 32 passed, 0 failed`, with a matrix of the checks by server. Fix any failure before using a real client: the servers are broken, not the client. (Each of the six faults, `npx tsx test/harness/rc21a-self-check.ts --fault keep-result-key` for one, runs a deliberately broken gate in place of the real one and must exit 1 with the matching check failing; the faults are `drop-progress`, `drop-traceparent`, `leak-extension`, `leak-reserved`, `keep-result-key` and `no-hold`.)
 
 Expected on stderr when a gate starts: an SQLite `ExperimentalWarning`, and in enforce a line starting `MCPack: enforce mode: the separate-OS-user check passed`. Neither is a failure.
 
@@ -116,7 +116,7 @@ It is read-only and safe while the servers run. A gate sends its evidence to the
 Prompt, for each server in turn: `Using only the mcpack-meta-control server, call the slow tool with steps 8 and delay_ms 700, and wait for it to finish.` (For a gate, the server is `mcpack-meta-watch` or `mcpack-meta-enforce`, called through `call_tool`.)
 
 - **Watch the client while it runs** (a progress bar, a counter or a status line, depending on the client) and write down what you saw.
-- **Capture:** the `wire out  progress` lines in `--check` (8 per run) and what the client showed.
+- **Capture:** the `wire out  progress` lines in `--check` (8 per run) and what the client showed. The `wire out  progress` lines are what the server sent; a client may not show the last one when it arrives together with the result (the MCP SDK client drops it), so a missing last step in the client is not a gate failure if the line is in the log.
 - **Pass:** the gated server's progress lines match the control's (8 notifications, rising, `/8`), and the client shows what it showed for the control. If the control shows no progress in this client, the client doesn't display it: record `NOT SHOWN BY CLIENT`; the wire lines are the pass.
 - **If it fails:** progress that the control shows and a gate doesn't means the gate dropped the relay (or the token). Report it.
 

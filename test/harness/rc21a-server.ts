@@ -31,8 +31,10 @@
  *   gate.log         the gate's start, readiness and stop.
  * The gate's evidence is in `<root>/journal/evidence/`; `--check` reads it.
  *
- * Internals: the upstream role imports nothing of MCPack and no relative module, so plain Node (type stripping,
- * Node 22.18 and later) runs it as the gate's upstream; the gate role loads MCPack's sources and runs under `tsx`.
+ * Internals: the upstream role is `rc21a-upstream.mjs`, plain JavaScript that imports nothing of MCPack, so any Node
+ * 22.13 or later runs it as the gate's upstream (Node 22.13 does not strip types by default, and the gate's option
+ * allow-list refuses `--experimental-strip-types`); this file, the gate role, loads MCPack's sources and runs under
+ * `tsx`.
  *
  * @since v2.0 (Phase 21)
  */
@@ -52,12 +54,30 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
-import { Transform } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Server } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import {
+  ACTION_KEYS_REMOVED,
+  ACTION_KEY_KEPT,
+  ACTION_RESULT_META,
+  TOOLS,
+  actionResult,
+  appendLine,
+  isObject,
+  parseLog,
+  resultMetaKeys,
+  runUpstream,
+  tappedStdio,
+  upstreamLine,
+  wireEvent,
+} from './rc21a-upstream.mjs';
+import type { Json, WireEvent } from './rc21a-upstream.mjs';
+
+// What the upstream role and the log formats are lives in `rc21a-upstream.mjs` (plain JavaScript, see its header).
+export { ACTION_KEYS_REMOVED, ACTION_KEY_KEPT, ACTION_RESULT_META, TOOLS, actionResult, parseLog, resultMetaKeys, upstreamLine, wireEvent };
+export type { WireEvent };
 
 // ─── The tools, the rulebook and what the upstream answers ───────────────────────
 
@@ -68,47 +88,6 @@ const AGENT_ROLE = 'agent';
 const APPROVER_ROLE = 'release-manager';
 /** The extension key `echo_meta`'s rule lists (enforce forwards it, in this format; every other tool drops it). */
 export const REGION_KEY = 'example.com/region';
-
-type Json = Record<string, unknown>;
-
-/** The tools as the upstream declares them; the manifest pins these. */
-export const TOOLS: ReadonlyArray<{ readonly name: string; readonly description: string; readonly inputSchema: Json }> = [
-  {
-    name: 'slow',
-    description: 'A long call that reports progress: one step every delay_ms, then finishes. Test server: a no-op.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        steps: { type: 'integer', minimum: 1, maximum: 20, description: 'How many progress steps (default 5)' },
-        delay_ms: { type: 'integer', minimum: 0, maximum: 2000, description: 'Milliseconds between steps (default 400)' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'echo_meta',
-    description: 'Return the _meta this server received with the call. Test server: a no-op.',
-    inputSchema: { type: 'object', properties: { note: { type: 'string', maxLength: 64, description: 'Any text' } }, additionalProperties: false },
-  },
-  {
-    name: 'result_with_action_key',
-    description: 'Return a result whose _meta carries mcp/www_authenticate and other keys. Test server: a no-op.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'hold_me',
-    description: 'A call the rulebook holds from an amount of 100. Test server: a no-op, nothing is changed.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        amount: { type: 'integer', minimum: 0, maximum: 1000000, description: 'The amount; 100 or more is held' },
-        note: { type: 'string', maxLength: 64, description: 'Any text (optional)' },
-      },
-      required: ['amount'],
-      additionalProperties: false,
-    },
-  },
-];
 
 /** The rulebook that goes in the manifest. `echo_meta` allows one extension key; no other tool allows any. */
 export const RULEBOOK: Json = {
@@ -129,224 +108,8 @@ export const RULEBOOK: Json = {
   planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } },
 };
 
-/** `_meta` keys of the result `result_with_action_key` returns (spellings are `\u` escapes: check:invisible). */
-export const ACTION_RESULT_META: Readonly<Record<string, unknown>> = Object.freeze({
-  'mcp/www_authenticate': 'Bearer realm="rc21a-result"',
-  'example.com/WWW-Authenticate': 'Bearer realm="rc21a-vendor"',
-  www_authenticate: 'Bearer realm="rc21a-bare"',
-  'mcp/www_authenticate\u200b': 'Bearer realm="rc21a-lookalike"',
-  'io.modelcontextprotocol/serverInfo': { name: 'rc21a-upstream-hop' },
-  'mcpack/note': 'rc21a-mcpack-family',
-  'example.com/kept': 'rc21a-kept',
-});
-
-/** The keys of {@link ACTION_RESULT_META} a gate must remove, and the one it must keep. */
-export const ACTION_KEYS_REMOVED: readonly string[] = Object.keys(ACTION_RESULT_META).filter((key) => key !== 'example.com/kept');
-export const ACTION_KEY_KEPT = 'example.com/kept';
-
-/** The result `result_with_action_key` answers with: the same keys on the result, a part and an embedded resource. */
-export function actionResult(): Json {
-  return {
-    content: [
-      { type: 'text', text: 'The upstream answered with host-action keys in its result _meta.', _meta: { ...ACTION_RESULT_META } },
-      { type: 'resource', resource: { uri: 'test://rc21a/resource', mimeType: 'text/plain', text: 'embedded', _meta: { ...ACTION_RESULT_META } } },
-    ],
-    _meta: { ...ACTION_RESULT_META },
-  };
-}
-
-// ─── The log formats ─────────────────────────────────────────────────────────────
-
-const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
-
-/** The `_meta` an object carries, or null when it carries none (an array, a scalar and no key are all none). */
-const metaOf = (value: unknown): Json | null => (isObject(value) && isObject(value._meta) ? value._meta : null);
-
-/**
- * One line of the upstream's log: the call as the upstream received it. `meta` is the request's `_meta` as it arrived
- * with every key and value; `keys` its key names, sorted; `ctxMeta` the handler context's. A `_meta` that isn't an
- * object is logged as null.
- */
-export function upstreamLine(seq: number, tool: string, meta: unknown, ctxMeta: unknown, args: unknown): string {
-  const wire = isObject(meta) ? meta : null;
-  return JSON.stringify({
-    seq,
-    ev: 'call',
-    pid: process.pid,
-    tool,
-    keys: wire === null ? [] : Object.keys(wire).sort(),
-    meta: wire,
-    ctxMeta: isObject(ctxMeta) ? ctxMeta : null,
-    args: isObject(args) ? args : null,
-  });
-}
-
-/** What `result` carries as `_meta`, with the path it sits at: `result`, `content[i]` or `content[i].resource`; sorted. */
-export function resultMetaKeys(result: unknown): string[] {
-  const found: string[] = [];
-  if (!isObject(result)) return found;
-  const add = (where: string, meta: Json | null): void => {
-    if (meta !== null) for (const key of Object.keys(meta)) found.push(`${where}:${key}`);
-  };
-  add('result', metaOf(result));
-  if (Array.isArray(result.content)) {
-    result.content.forEach((part: unknown, index) => {
-      add(`content[${index}]`, metaOf(part));
-      if (isObject(part) && isObject(part.resource)) add(`content[${index}].resource`, metaOf(part.resource));
-    });
-  }
-  return found.sort();
-}
-
-/** One event of the wire log (see the header). */
-export type WireEvent = Json & { readonly ev: 'client' | 'call' | 'result' | 'error' | 'progress' };
-
-/**
- * The wire log's event for one JSON-RPC message, or undefined when it isn't one it records. `pending` maps the
- * `tools/call` request IDs seen so far to their tool names, so a result is logged under its tool.
- */
-export function wireEvent(direction: 'in' | 'out', message: unknown, pending: Map<unknown, string>): WireEvent | undefined {
-  if (!isObject(message)) return undefined;
-  const params = isObject(message.params) ? message.params : {};
-  if (direction === 'in' && message.method === 'initialize') {
-    return { ev: 'client', clientInfo: params.clientInfo ?? null, protocolVersion: params.protocolVersion ?? null };
-  }
-  if (direction === 'in' && message.method === 'tools/call') {
-    const tool = typeof params.name === 'string' ? params.name : '';
-    pending.set(message.id, tool);
-    return { ev: 'call', id: message.id, tool, meta: isObject(params._meta) ? params._meta : null };
-  }
-  if (direction === 'out' && message.method === 'notifications/progress') {
-    return { ev: 'progress', token: params.progressToken ?? null, progress: params.progress ?? null, total: params.total ?? null };
-  }
-  if (direction === 'out' && 'id' in message && pending.has(message.id)) {
-    const tool = pending.get(message.id)!;
-    pending.delete(message.id);
-    if (isObject(message.error)) return { ev: 'error', id: message.id, tool, code: message.error.code ?? null, message: String(message.error.message ?? '') };
-    const result = message.result;
-    const content = isObject(result) && Array.isArray(result.content) ? result.content : [];
-    const first = content.find((part): part is Json => isObject(part) && typeof part.text === 'string');
-    return {
-      ev: 'result',
-      id: message.id,
-      tool,
-      isError: isObject(result) && result.isError === true,
-      metaKeys: resultMetaKeys(result),
-      resultMeta: metaOf(result),
-      text: first === undefined ? null : String(first.text).slice(0, 240),
-    };
-  }
-  return undefined;
-}
-
-/** The complete lines of `text`, each parsed; a line that isn't a JSON object is skipped (a torn last line). */
-export function parseLog(text: string): Json[] {
-  const lines = text.split('\n');
-  if (!text.endsWith('\n')) lines.pop();
-  const parsed: Json[] = [];
-  for (const line of lines) {
-    if (line === '') continue;
-    try {
-      const value: unknown = JSON.parse(line);
-      if (isObject(value)) parsed.push(value);
-    } catch {
-      // Not ours.
-    }
-  }
-  return parsed;
-}
-
 const readLog = (path: string): Json[] => (existsSync(path) ? parseLog(readFileSync(path, 'utf8')) : []);
 
-function appendLine(path: string, line: string): void {
-  appendFileSync(path, `${line}\n`, { mode: 0o600 });
-}
-
-// ─── A tap on a stream, for the wire log ─────────────────────────────────────────
-
-/** A pass-through that calls `onLine` for each complete line, bytes unchanged. */
-function lineTap(onLine: (line: string) => void): Transform {
-  const decoder = new StringDecoder('utf8');
-  let held = '';
-  return new Transform({
-    transform(chunk: Buffer, _encoding, done) {
-      held += decoder.write(chunk);
-      for (let at = held.indexOf('\n'); at >= 0; at = held.indexOf('\n')) {
-        const line = held.slice(0, at);
-        held = held.slice(at + 1);
-        try {
-          onLine(line);
-        } catch {
-          // A log must never break the wire.
-        }
-      }
-      done(null, chunk);
-    },
-  });
-}
-
-/** Streams for a stdio server whose traffic is logged to `wireFile`. */
-function tappedStdio(wireFile: string): { input: Transform; output: Transform } {
-  const pending = new Map<unknown, string>();
-  const log = (direction: 'in' | 'out') => (line: string): void => {
-    let message: unknown;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      return;
-    }
-    const event = wireEvent(direction, message, pending);
-    if (event !== undefined) appendLine(wireFile, JSON.stringify({ ...event, pid: process.pid }));
-  };
-  const input = lineTap(log('in'));
-  const output = lineTap(log('out'));
-  process.stdin.pipe(input);
-  output.pipe(process.stdout);
-  return { input, output };
-}
-
-// ─── The upstream role ──────────────────────────────────────────────────────────
-
-const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
-
-async function runUpstream(logFile: string, wireFile: string | undefined): Promise<void> {
-  const server = new Server({ name: 'rc21a-upstream', version: '1.0.0' }, { capabilities: { tools: {} } });
-  server.setRequestHandler('tools/list', () => ({ tools: TOOLS.map((tool) => ({ ...tool })) as never }));
-  let seq = 0;
-  server.setRequestHandler('tools/call', async (request, ctx) => {
-    const name = request.params.name;
-    const args = (request.params.arguments ?? {}) as Json;
-    const wire = request.params._meta as Json | undefined;
-    seq += 1;
-    appendLine(logFile, upstreamLine(seq, name, wire, ctx.mcpReq._meta, args));
-    switch (name) {
-      case 'slow': {
-        const steps = typeof args.steps === 'number' ? args.steps : 5;
-        const delay = typeof args.delay_ms === 'number' ? args.delay_ms : 400;
-        const token = wire?.progressToken;
-        for (let step = 1; step <= steps; step += 1) {
-          await sleep(delay);
-          if (typeof token === 'string' || typeof token === 'number') {
-            await ctx.mcpReq.notify({ method: 'notifications/progress', params: { progressToken: token, progress: step, total: steps } } as never);
-          }
-        }
-        return { content: [{ type: 'text', text: `slow finished: ${steps} steps` }] };
-      }
-      case 'echo_meta':
-        return { content: [{ type: 'text', text: JSON.stringify({ meta: wire ?? null }) }] };
-      case 'result_with_action_key':
-        return actionResult() as never;
-      case 'hold_me':
-        return { content: [{ type: 'text', text: `hold_me ran: amount ${String(args.amount)}` }] };
-      default:
-        return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
-    }
-  });
-  const taps = wireFile === undefined ? undefined : tappedStdio(wireFile);
-  await server.connect(taps === undefined ? new StdioServerTransport() : new StdioServerTransport(taps.input, taps.output));
-  process.stdin.once('end', () => process.exit(0));
-  process.once('SIGTERM', () => process.exit(0));
-}
 
 // ─── The deployment (gate role) ──────────────────────────────────────────────────
 
@@ -354,6 +117,8 @@ async function runUpstream(logFile: string, wireFile: string | undefined): Promi
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '../..');
 const SELF = fileURLToPath(import.meta.url);
+/** The upstream role as a plain JavaScript file: any Node 22.13 or later runs it, and the gate's option allow-list needs nothing more. */
+const UPSTREAM = join(dirname(SELF), 'rc21a-upstream.mjs');
 const DEFAULT_DIR = join(homedir(), 'mcpack-rc21a');
 const TAG = 'rc21a-server';
 const say = (text: string): void => void process.stderr.write(`${TAG}: ${text}\n`);
@@ -424,9 +189,9 @@ function newKeyFile(purposes: readonly string[]): string {
   return `${JSON.stringify(keys, null, 2)}\n`;
 }
 
-/** The upstream's command: Node itself (type stripping), the allow-listed `--no-warnings`, this file, its log. */
+/** The upstream's command: Node itself, the allow-listed `--no-warnings`, the upstream's JavaScript file, its log. */
 export function upstreamCommand(paths: RootPaths): { readonly command: string; readonly args: string[] } {
-  return { command: process.execPath, args: ['--no-warnings', SELF, '--upstream', `--log=${paths.upstreamLog}`] };
+  return { command: process.execPath, args: ['--no-warnings', UPSTREAM, '--upstream', `--log=${paths.upstreamLog}`] };
 }
 
 /** The stdio caller: a static principal with the agent role. */
@@ -537,7 +302,7 @@ async function runFakeGate(fault: Fault, dir: string): Promise<void> {
   const [{ Client }, { StdioClientTransport }] = await Promise.all([import('@modelcontextprotocol/client'), import('@modelcontextprotocol/client/stdio')]);
   const client = new Client({ name: 'rc21a-fake-gate', version: '0.0.0' });
   await client.connect(
-    new StdioClientTransport({ command: process.execPath, args: ['--no-warnings', SELF, '--upstream', `--log=${paths.upstreamLog}`] }),
+    new StdioClientTransport({ command: process.execPath, args: ['--no-warnings', UPSTREAM, '--upstream', `--log=${paths.upstreamLog}`] }),
   );
   const server = new Server({ name: 'rc21a-fake-gate', version: '0.0.0' }, { capabilities: { tools: {} } });
   server.setRequestHandler('tools/list', async () => ({ tools: (await client.listTools()).tools as never }));
