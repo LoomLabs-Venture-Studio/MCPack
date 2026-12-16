@@ -344,6 +344,16 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
     }
   });
 
+  it('the operator command\'s read seam (`checkReads`, 21A-15) is in tool.ts and the command only; the bin passes none, and no public entry reaches either', () => {
+    const users = walk(src)
+      .filter((file) => /checkReads/.test(readFileSync(file, 'utf8')))
+      .map((file) => file.slice(ROOT.length));
+    expect(users).toEqual(['src/journal/tool.ts']);
+    expect(readFileSync(join(src, 'bin', 'mcpack.ts'), 'utf8')).not.toMatch(/checkReads/);
+    for (const file of ['src/index.ts', 'src/types.ts']) expect(readFileSync(join(ROOT, file), 'utf8'), file).not.toMatch(/journal\/tool/);
+    for (const file of walk(join(src, 'conformance'))) expect(readFileSync(file, 'utf8')).not.toMatch(/journal\/tool|checkReads/);
+  });
+
   it('index.ts exports nothing from src/enforce/ except the EnforceConfig type, and the exports map is `.` and `./conformance`', () => {
     const index = readFileSync(join(src, 'index.ts'), 'utf8');
     expect(index).not.toMatch(/from '\.\/enforce\//);
@@ -395,7 +405,7 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
     } catch {
       return;
     }
-    expect(built).not.toMatch(/enforceIo|EnforceIo/);
+    expect(built).not.toMatch(/enforceIo|EnforceIo|checkReads/);
     const exported = execFileSync(process.execPath, ['--input-type=module', '-e', `import('${join(dist, 'index.js')}').then((m) => console.log(JSON.stringify(Object.keys(m))))`], { encoding: 'utf8' });
     expect((JSON.parse(exported) as string[]).filter((name) => /enforce|seam|test|unbuilt/i.test(name))).toEqual([]);
   });
