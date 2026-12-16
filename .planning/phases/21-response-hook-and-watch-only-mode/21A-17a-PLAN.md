@@ -132,3 +132,7 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-09a's review): until this plan, a deployment without `config.enforce` is labelled watch but runs the enforce pipeline. Tests 09a left on the old path still pass "labelled watch, judged as enforce" and must move to `assembleEnforcing` (or assert watch behaviour) here: `test/duties.test.ts`, `test/cli-approve.test.ts`, `test/compaction.test.ts`, `test/proxy.test.ts`, and the multi-process children in `test/multi-copy/d9-faults.multi.ts`, `destroy.multi.ts` and `evidence-review.multi.ts`. A test that expects a refusal from a watch-labelled deployment will see an allow once watch is real: read each one.
 </cto_notes>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-11's review): 21A-11 (B-21A-4: a developer approver refuses an enforce start) moved AP-12's developer-approver tests and the rc18 and rc19 servers to watch; tests that enforce and approve use `test/support/separate-approver.ts`. When this plan takes holds and the approver listener out of watch, those break: move the rc18 and rc19 servers (and any test left approving in watch) to enforce through the test seam with the separate approver, keeping each self-check's count (rc18 90, rc19 83) unless a check is about watch itself, and run both self-checks as gates. AP-12 keeps the developer approver in watch only where it tests watch.
+</cto_notes>

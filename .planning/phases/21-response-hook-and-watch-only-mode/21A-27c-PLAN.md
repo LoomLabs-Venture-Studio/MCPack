@@ -133,3 +133,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-12a's review), for `docs/enforce-mode.md` and `docs/journal.md`: the check also runs in watch, as a report, and walks the trusted and private sets at every start (about 40 ms on a small tree, up to about a second at 100,000 entries, mostly `node_modules`); a journal under `/tmp` fails `mode` (a world-writable component), which in watch is only reported. Say both where watch mode and `journal.dir` are described.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-11's review): document the container-runtime group list `privileges` refuses (from `src/enforce/checks/privileges.ts`) and the detail texts 21A-11 added beyond §1.6 (three for `ancestor_user`, one for `/run/WSL`).
+</cto_notes>
