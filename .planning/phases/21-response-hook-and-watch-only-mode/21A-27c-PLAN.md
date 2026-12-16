@@ -130,3 +130,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
   - `/etc/sudo.conf` naming a policy other than `/etc/sudoers` (another policy plugin, `sudoers_policy` with arguments, `Path plugin_dir`) is `unreadable`, as a `sudoers:` source other than `files` is: the operator declares `agentCannotBecomeGateUser`. `Set developer_mode` on fails.
   - The reader is stricter than the draft in four places, each fail-closed: `env_file`, `restricted_env_file` and `runchroot` fail a launcher grant, and `env_check` counts like `env_keep`. List them with the refused constructs.
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-12a's review), for `docs/enforce-mode.md` and `docs/journal.md`: the check also runs in watch, as a report, and walks the trusted and private sets at every start (about 40 ms on a small tree, up to about a second at 100,000 entries, mostly `node_modules`); a journal under `/tmp` fails `mode` (a world-writable component), which in watch is only reported. Say both where watch mode and `journal.dir` are described.
+</cto_notes>
