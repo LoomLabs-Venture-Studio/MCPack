@@ -5,7 +5,7 @@
  * The private set (the gate user's, no group or other access): the journal directory and every entry below it (its
  * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's macOS ACLs; the manifest;
  * `config.enforce.paths`; a reference file sink's directory and its entries when it lies outside the journal; and
- * each proxy upstream's `secretFiles` (21A-13a, through {@link PATH_CONTRIBUTORS}).
+ * each proxy upstream's `secretFiles` and their directories (21A-13a, through {@link PATH_CONTRIBUTORS}).
  *
  * The trusted set (root's, not writable by group or others): `process.execPath`; `launcher.wrapper` and
  * `serviceFile`; each `PATH` directory of `launcher.env`; each proxy upstream's absolute `command`; and the code trees,
@@ -25,6 +25,7 @@ import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fileSinkDirectory } from '../evidence/file-sink.js';
 import type { EnforceSnapshot } from './config.js';
+import { scanNodeOptions } from './node-options.js';
 import { snapshotFacts } from './snapshot.js';
 import { inside, judgePaths, systemLstat, systemReaddir, systemText } from './walk.js';
 import type { PathError, PathIo, PathSets, PathStat, PathSubject, PathVerdicts, PrivatePath, TrustedPath } from './walk.js';
@@ -63,29 +64,15 @@ export interface PathCheckInput {
   readonly subject?: PathSubject;
 }
 
-/** The Node options of the allow-list that take a value, which the `--x v` spelling gives as the next element (§1.2). */
-const VALUE_OPTIONS: ReadonlySet<string> = new Set([
-  '--disable-warning',
-  '--max-old-space-size',
-  '--max-semi-space-size',
-  '--stack-size',
-  '--unhandled-rejections',
-  '--title',
-]);
-
 /**
  * The script element of `config.enforce.launcher.command` (§1.2: element 0 is `process.execPath`, then Node's
- * options, ended by `--` or by the first element that isn't one, then the script). Undefined when there is none; the
- * `launcher` check judges the command itself.
+ * options, ended by `--` or by the first element that isn't one, then the script), as the allow-list reads it
+ * (`src/enforce/node-options.ts`, shared with the `launcher` check). Undefined when there is none, or when an option
+ * isn't on the list: the `launcher` check fails then, and judges the command itself.
  */
 export function scriptOf(command: readonly string[]): string | undefined {
-  for (let index = 1; index < command.length; index++) {
-    const element = command[index] as string;
-    if (element === '--') return command[index + 1];
-    if (!element.startsWith('-')) return element;
-    if (!element.includes('=') && VALUE_OPTIONS.has(element)) index++;
-  }
-  return undefined;
+  const scan = scanNodeOptions(command, 1);
+  return scan.kind === 'script' ? command[scan.index] : undefined;
 }
 
 /** The reads WSL's marks take. */
@@ -214,11 +201,33 @@ const gateTrustedPaths: PathContributor = ({ config, enforce, gate }, builder) =
 };
 
 /**
+ * Each proxy upstream's secret files and their directories (21A-13a; draft §1.3 "A proxy upstream's credentials",
+ * §1.4 "The private set"): the directory first, so its parents are judged before the file. The gate reads each file
+ * only after the check (§1.5 step 3), so in enforce mode a file whose directory another user owns or can write is
+ * refused before it is opened.
+ */
+const upstreamSecretFiles: PathContributor = ({ config }, builder) => {
+  const upstreams = member(config, 'upstreams');
+  for (const upstream of Array.isArray(upstreams) ? upstreams : []) {
+    const files = member(upstream, 'secretFiles');
+    if (typeof files !== 'object' || files === null) continue;
+    for (const name of Object.keys(files)) {
+      const path = nonEmpty(member(files, name));
+      if (path !== undefined) builder.addPrivatePaths([{ path: posix.dirname(path), kind: 'leaf' }, { path, kind: 'leaf' }]);
+    }
+  }
+};
+
+/**
  * Everything that adds to the sets, in the order judged. 21A-13a and 21A-13b each add one entry here.
  *
  * @since v2.0 (Phase 21)
  */
-export const PATH_CONTRIBUTORS: readonly PathContributor[] = Object.freeze([gatePrivatePaths, gateTrustedPaths]);
+export const PATH_CONTRIBUTORS: readonly PathContributor[] = Object.freeze([
+  gatePrivatePaths,
+  gateTrustedPaths,
+  upstreamSecretFiles,
+]);
 
 /**
  * Both sets for one configuration snapshot.

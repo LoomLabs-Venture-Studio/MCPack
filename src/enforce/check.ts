@@ -7,6 +7,7 @@
 import { ancestorUserCheck } from './checks/ancestor-user.js';
 import { declarationCheck } from './checks/declaration.js';
 import { developerApproverCheck } from './checks/developer-approver.js';
+import { launcherCheck } from './checks/launcher.js';
 import { modeCheck } from './checks/mode.js';
 import { ownerCheck } from './checks/owner.js';
 import { privilegesCheck } from './checks/privileges.js';
@@ -77,6 +78,7 @@ const CHECKS: Partial<Record<EnforceCheckId, Check>> = {
   declaration: declarationCheck,
   owner: ownerCheck,
   mode: modeCheck,
+  launcher: launcherCheck,
   sudo,
 };
 

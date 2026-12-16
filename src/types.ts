@@ -417,6 +417,8 @@ export interface MCPackServerConfig extends MCPackConfig {
  *   skipped. Name variables here, never values: a refusal never repeats an
  *   entry.
  * - `cwd`: the upstream's working directory; default MCPack's own.
+ * - `secretFiles` (Phase 21): variables whose values MCPack reads from files
+ *   it checks, given to the upstream only (below).
  *
  * The upstream's stderr is MCPack's stderr (inherited), so its logs appear
  * wherever MCPack's do; its stdout carries only MCP.
@@ -430,6 +432,17 @@ export interface UpstreamConfig {
   args?: readonly string[];
   env?: readonly string[];
   cwd?: string;
+  /**
+   * Variables the upstream receives whose values MCPack reads from files (docs/proxy.md): name → absolute path. Each
+   * file is read once, at startup, after the separate-OS-user check and before the upstream starts, with the key file's
+   * checks: not a symbolic link, opened with O_NOFOLLOW, its descriptor a regular file owned by this user with no group
+   * or other access; at most 4,096 bytes of UTF-8 without NUL; one trailing "\n" or "\r\n" removed, any other line break
+   * refused. The value goes into the upstream's environment only, never MCPack's own. At most 16; names as `env`'s,
+   * in neither `env` nor docs/enforce-mode.md's launch-sensitive list (`PATH` and `HOME` among them), in every mode.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly secretFiles?: Readonly<Record<string, string>>;
 }
 
 /**

@@ -290,6 +290,22 @@ describe('EN-12a-1: the sets, built from the snapshot (draft §1.4, "The private
     expect(odd.trusted).toHaveLength(gatePathSets(context(deployment())).trusted.length);
   });
 
+  it('proxy mode (21A-13a): each secret file and, first, its directory are private leaves; a malformed entry adds nothing (readUpstreams refuses it first)', () => {
+    const upstream = (secretFiles: unknown) => deployment({ upstreams: [{ id: 'up', transport: 'stdio', command: '/usr/bin/node', secretFiles }] });
+    const base = gatePathSets(context(deployment())).private;
+    const sets = gatePathSets(context(upstream({ UPSTREAM_TOKEN: '/srv/mcpack-gate/private/upstream-token', OTHER: '/run/secrets/other' })));
+    expect(sets.private).toEqual([
+      ...base,
+      { path: '/srv/mcpack-gate/private', kind: 'leaf' },
+      { path: '/srv/mcpack-gate/private/upstream-token', kind: 'leaf' },
+      { path: '/run/secrets', kind: 'leaf' },
+      { path: '/run/secrets/other', kind: 'leaf' },
+    ]);
+    for (const odd of [undefined, null, 'token', { TOKEN: '' }, { TOKEN: 7 }]) {
+      expect(gatePathSets(context(upstream(odd))).private, JSON.stringify(odd)).toEqual(base);
+    }
+  });
+
   it('a relative key path is read against the working directory; a reference file sink outside the journal is a private tree, inside it is the journal\'s', () => {
     const relative = gatePathSets(context(deployment({ keys: fileKeyProvider({ path: 'keys/k.json' }) }), { cwd: '/srv/gate' }));
     expect(relative.private).toContainEqual({ path: '/srv/gate/keys', kind: 'leaf' });

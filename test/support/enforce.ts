@@ -2,9 +2,9 @@
  * How MCPack's own tests enforce (21A-09a; contracts draft §1.10). `config.mode` is gone: a deployment enforces when
  * it gives `config.enforce`, and the separate-OS-user check must pass. The checks no plan has built yet fail closed,
  * so a test passes the internal seam `enforceIo.unbuiltChecksPass` through `assemble`'s own input, the way it passes
- * `journalIo` and `evidenceIo`; the built checks read the seam's healthy answers (21A-11, 21A-12a, 21A-14). No public
- * option, environment variable or flag does this, and none may be added. `developer_approver` reads the configuration,
- * not the seam: an enforcing test never sets `config.developerApprover` (B-21A-4).
+ * `journalIo` and `evidenceIo`; the built checks read the seam's healthy answers (21A-11, 21A-12a, 21A-13a, 21A-14).
+ * No public option, environment variable or flag does this, and none may be added. `developer_approver` reads the
+ * configuration, not the seam: an enforcing test never sets `config.developerApprover` (B-21A-4).
  */
 import { chmodSync } from 'node:fs';
 import type { EnforceIo, EnforceUser, EnforceUserRead } from '../../src/enforce/io.js';
@@ -48,6 +48,8 @@ export function fixtureLookup(user: string): EnforceUserRead {
  *   the fixture accounts ({@link FIXTURE_USERS}), and the gate running as `mcpack-gate`.
  * - 21A-12a's path reads (`owner`, `mode`): on Linux outside WSL, as user 0, every path a directory of that user's with
  *   mode 0700 and nothing in it, so both sets pass. 21A-15 replaces it with its degrade helper.
+ * - 21A-13a's `launcher` reads: the process started exactly as {@link enforceFixture}'s launcher says (its working
+ *   directory, `/usr/bin/node` and the script with no Node option, `PATH` and `HOME` only), the script a regular file.
  */
 export const HEALTHY_IO_SOURCE = String.raw`({
   platform: 'linux',
@@ -68,13 +70,21 @@ export const HEALTHY_IO_SOURCE = String.raw`({
   pathFacts: { platform: 'linux', wsl: false, uid: 0 },
   lstat: () => ({ type: 'directory', uid: 0, mode: 0o40700 }),
   readdir: () => [],
+  launch: () => ({
+    cwd: '/opt/mcpack-test',
+    execPath: '/usr/bin/node',
+    execArgv: [],
+    argv: ['/usr/bin/node', '/opt/mcpack-test/server.js'],
+    env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' },
+  }),
+  scriptIsFile: (path) => path === '/opt/mcpack-test/server.js',
 })`;
 
 /** {@link HEALTHY_IO_SOURCE} with the checks no plan has built yet passing (`unbuiltChecksPass`): what an enforcing child embeds. */
 export const ENFORCE_IO_SOURCE = `({ ...${HEALTHY_IO_SOURCE}, unbuiltChecksPass: true })`;
 
 /**
- * The healthy answers for all nine built checks ({@link HEALTHY_IO_SOURCE}, evaluated); the stubs still fail closed.
+ * The healthy answers for all ten built checks ({@link HEALTHY_IO_SOURCE}, evaluated); the stub (`upstream`) still fails closed.
  * What a watch copy, and a test of a check's report, uses.
  */
 export const HEALTHY_IO: EnforceIo = Object.freeze(new Function(`return ${HEALTHY_IO_SOURCE};`)() as EnforceIo);

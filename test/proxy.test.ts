@@ -16,7 +16,8 @@
  */
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,10 +27,23 @@ import { createMCPackProxy } from '../src/index.js';
 import { connectClientBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY, INVALID_RESULT_REASON, isNoAnswer } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { configFingerprint } from '../src/manifest/fingerprint.js';
-import { createProxyBackend, HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, readUpstreams, startProxy, upstreamEnv } from '../src/proxy.js';
+import {
+  createProxyBackend,
+  HTTP_UPSTREAM_REFUSED,
+  PROXY_PEER_MISSING,
+  readSecretFiles,
+  readUpstreams,
+  SECRET_FILE_MAX_BYTES,
+  SECRET_FILES_MAX,
+  startProxy,
+  upstreamEnv,
+} from '../src/proxy.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
 import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
-import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
+import { ENFORCE_IO, HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import type { EnforceIo } from '../src/enforce/io.js';
+import { sameGenerationRefusal } from '../src/journal/file-store.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
@@ -39,7 +53,7 @@ import type { CommitBatch, CallerEvidenceRecord, StateStore } from '../src/state
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import { UpstreamStartError, UpstreamStdioTransport } from '../src/transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from '../src/transport/upstream-stdio.js';
-import type { MCPackConfig, MCPackProxyConfig, MCPackServer, UpstreamConfig } from '../src/types.js';
+import type { MCPackConfig, MCPackProxyConfig, MCPackServer, ToolDefinition, UpstreamConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { createStdioPair } from './support/line-transport.js';
 
@@ -437,7 +451,7 @@ describe('the upstream entry is validated before anything is started', () => {
     ['an entry that is not an object', ['x'], 'MCPack: config.upstreams[0] must be an upstream object, but it is a string.'],
     ['a hole', [, ] as unknown[], 'MCPack: config.upstreams[0] must be an upstream object, but it is undefined.'],
     ['an array entry', [[]], 'MCPack: config.upstreams[0] must be an upstream object, but it is an array.'],
-    ['an unknown key', [{ ...base(), stderr: 'pipe' }], 'MCPack: config.upstreams[0] has the unknown key "stderr"; it accepts "id", "transport", "command", "args", "env", "cwd".'],
+    ['an unknown key', [{ ...base(), stderr: 'pipe' }], 'MCPack: config.upstreams[0] has the unknown key "stderr"; it accepts "id", "transport", "command", "args", "env", "cwd", "secretFiles".'],
     ['a missing id', [{ ...base(), id: undefined }], ID_RULE],
     ['an uppercase id', [{ ...base(), id: 'Payments' }], ID_RULE],
     ['an id starting with a digit', [{ ...base(), id: '1pay' }], ID_RULE],
@@ -806,7 +820,7 @@ describe('startup failures stop the upstream and echo nothing it was started wit
   }, SPAWN_TIMEOUT);
 
   it('a start failure without an error code names only the upstream', async () => {
-    await expect(createProxyBackend({ id: 'payments', command: 'node\u0000', args: [], env: [] })).rejects.toThrow(
+    await expect(createProxyBackend({ id: 'payments', command: 'node\u0000', args: [], env: [], secretFiles: [] })).rejects.toThrow(
       new Error('MCPack: upstream "payments" could not be started.'),
     );
   });
@@ -1203,4 +1217,415 @@ describe('21A-09b: nothing starts and no credential is read until the check has 
     expect(startsOf(up.log)).toBe(1);
     // afterEach checks that its PID is gone.
   }, SPAWN_TIMEOUT);
+});
+
+// ─── 21A-13a: secretFiles (draft §1.3, §1.5 step 3, A-27) ───────────────────────
+
+describe('21A-13a: a proxy upstream\'s credentials come only from files the gate checked (secretFiles)', () => {
+  const startsOf = (log: string): number => events(log).filter((event) => event.event === 'start').length;
+
+  /** A secret built at run time, never a literal. */
+  const secretValue = (): string => `px-secret-${randomBytes(12).toString('hex')}`;
+
+  /** A private directory (0700) under the test's directory. */
+  function privateDir(): string {
+    const made = join(dir, `secrets-${randomBytes(6).toString('hex')}`);
+    mkdirSync(made, { mode: 0o700 });
+    chmodSync(made, 0o700);
+    return made;
+  }
+
+  /** A secret file (0600 unless told) in a private directory. */
+  function secretFile(content: string | Uint8Array, mode = 0o600, name = 'token'): string {
+    const path = join(privateDir(), name);
+    writeFileSync(path, content, { mode });
+    chmodSync(path, mode);
+    return path;
+  }
+
+  /** An upstream entry naming `files` as its secretFiles. */
+  function withSecrets(up: Upstream, files: Record<string, string>, extra: Partial<UpstreamConfig> = {}): UpstreamConfig {
+    return { ...up.config, ...extra, secretFiles: files };
+  }
+
+  /** startProxy's refusal, as text; nothing may have started. */
+  async function refusal(config: MCPackProxyConfig, internal: Parameters<typeof startProxy>[1] = {}): Promise<string> {
+    const error = await startProxy(config, internal).then(
+      (surface) => {
+        cleanups.push(() => surface.handle.destroy());
+        return undefined;
+      },
+      (caught: unknown) => caught as Error,
+    );
+    expect(error, 'startup should have been refused').toBeInstanceOf(Error);
+    return error!.message;
+  }
+
+  afterEach(() => {
+    vi.mocked(runEnforceCheck).mockClear();
+  });
+
+  it('the value reaches the upstream\'s environment, after PATH and the listed names; never MCPack\'s own environment, nor any process\'s arguments', async () => {
+    const value = secretValue();
+    setEnv('PX_LISTED', 'listed');
+    const up = upstream({ env: ['PX_LISTED'] });
+    const path = secretFile(`${value}\n`);
+    const surface = await proxy({ ...config(up), upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path }, { env: ['PX_LISTED'] })] });
+    const report = await ENV_REPORT(await connect(surface));
+    expect(report.keys).toEqual(['PATH', 'PX_LISTED', 'UPSTREAM_TOKEN']);
+    expect(report.env.UPSTREAM_TOKEN).toBe(value);
+    expect(process.env.UPSTREAM_TOKEN).toBeUndefined();
+    expect(JSON.stringify(process.env)).not.toContain(value);
+    if (process.platform === 'linux') {
+      const pid = pidOf(up.log);
+      // The launch made one process: the upstream, started without a shell. Its arguments and MCPack's hold no secret;
+      // its environment does (the positive control).
+      expect(readFileSync(`/proc/${pid}/cmdline`, 'utf8')).not.toContain(value);
+      expect(readFileSync('/proc/self/cmdline', 'utf8')).not.toContain(value);
+      expect(readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')).toContain(`UPSTREAM_TOKEN=${value}`);
+    }
+  }, SPAWN_TIMEOUT);
+
+  it('the fingerprint gets each file\'s name, path and bytes (keyed there); the environment it gets holds no secret; the bytes are zeroed once startup settles', async () => {
+    const value = secretValue();
+    const up = upstream();
+    const path = secretFile(`${value}\r\n`);
+    const actual = await vi.importActual<typeof import('../src/manifest/fingerprint.js')>('../src/manifest/fingerprint.js');
+    let seen: { name: string; path: string; bytes: string }[] | undefined;
+    let forwarded: Readonly<Record<string, string>> | undefined;
+    let held: Uint8Array[] = [];
+    vi.mocked(configFingerprint).mockImplementationOnce((assembled, deploymentKeys, options) => {
+      seen = options?.secretFiles?.map((file) => ({ name: file.name, path: file.path, bytes: Buffer.from(file.bytes).toString('utf8') }));
+      held = options?.secretFiles?.map((file) => file.bytes) ?? [];
+      forwarded = options?.forwardedEnv;
+      return actual.configFingerprint(assembled, deploymentKeys, options);
+    });
+    const surface = await createMCPackProxy({ allowAll: true, keys: keys(), upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })] });
+    cleanups.push(() => surface.handle.destroy());
+    expect(seen).toEqual([{ name: 'UPSTREAM_TOKEN', path, bytes: `${value}\r\n` }]);
+    expect(forwarded).toEqual(upstreamEnv([]));
+    expect(JSON.stringify(forwarded)).not.toContain(value);
+    expect(held).toHaveLength(1);
+    expect(held[0]!.every((byte) => byte === 0)).toBe(true);
+  }, SPAWN_TIMEOUT);
+
+  it('the transport keeps no secret once the child has spawned, and forwardedEnv never had one', async () => {
+    const value = secretValue();
+    const up = upstream();
+    const proxied = await createProxyBackend(readUpstreams([up.config]), { secrets: [{ name: 'UPSTREAM_TOKEN', value }] });
+    cleanups.push(() => proxied.backend.close?.());
+    expect(proxied.forwardedEnv).toEqual(upstreamEnv([]));
+    const kept = (proxied.transport as unknown as { options: { env: Record<string, string> } }).options.env;
+    expect(kept).toEqual(upstreamEnv([]));
+    expect(JSON.stringify(kept)).not.toContain(value);
+    if (process.platform === 'linux') expect(readFileSync(`/proc/${pidOf(up.log)}/environ`, 'utf8')).toContain(`UPSTREAM_TOKEN=${value}`);
+  }, SPAWN_TIMEOUT);
+
+  it('a link, a shared mode, another owner, not a regular file, a missing file, over 4,096 bytes and a line break each refuse startup with their text, never the content, with nothing started', async () => {
+    const value = secretValue();
+    const real = secretFile(value);
+    const link = join(privateDir(), 'link');
+    symlinkSync(real, link);
+    const shared = secretFile(value, 0o644);
+    const groupOnly = secretFile(value, 0o640);
+    const directory = privateDir();
+    const missing = join(privateDir(), 'missing');
+    const long = secretFile(`${value}${'x'.repeat(SECRET_FILE_MAX_BYTES)}`);
+    const broken = secretFile(`${value}\n${value}\n`);
+    const cases: Array<[string, string, string]> = [
+      [link, 'is a symbolic link', 'link'],
+      [shared, 'is readable or writable by group or others (mode 644)', 'mode 0644'],
+      [groupOnly, 'is readable or writable by group or others (mode 640)', 'mode 0640'],
+      [directory, 'is not a regular file', 'a directory'],
+      [missing, "can't be read (ENOENT)", 'missing'],
+      [long, 'is over 4,096 bytes', 'over-long'],
+      [broken, 'holds a NUL or a line break', 'an inner line break'],
+    ];
+    for (const [path, reason, label] of cases) {
+      const up = upstream();
+      const message = await refusal({ allowAll: true, upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })] });
+      expect(message, label).toBe(`MCPack: upstream "payments": secret file for UPSTREAM_TOKEN (${path}) ${reason}; see docs/proxy.md.`);
+      expect(message, label).not.toContain(value);
+      expect(startsOf(up.log), label).toBe(0);
+    }
+    // Another owner: the file is this user's, so the process claims to be another (as the evidence sink's test does).
+    const up = upstream();
+    const owned = secretFile(value);
+    const spy = vi.spyOn(process, 'getuid').mockReturnValue(process.getuid!() + 1);
+    const message = await refusal({ allowAll: true, upstreams: [withSecrets(up, { UPSTREAM_TOKEN: owned })] });
+    spy.mockRestore();
+    expect(message).toBe(`MCPack: upstream "payments": secret file for UPSTREAM_TOKEN (${owned}) is not owned by the user running MCPack; see docs/proxy.md.`);
+    expect(startsOf(up.log)).toBe(0);
+  }, SPAWN_TIMEOUT);
+
+  it('a path is shown escaped; a read that fails without a code says error', () => {
+    const odd = join(privateDir(), 'to\u202eken');
+    expect(() => readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: odd })]))).toThrow(
+      `MCPack: upstream "payments": secret file for UPSTREAM_TOKEN (${odd.replace('\u202e', '\\u{202e}')}) can't be read (ENOENT); see docs/proxy.md.`,
+    );
+    // fs's own lstatSync, swapped for one read (the built-in module's exports synced both ways), throws without a code.
+    const fsModule = createRequire(import.meta.url)('node:fs') as { lstatSync: typeof import('node:fs').lstatSync };
+    const path = secretFile('value');
+    const original = fsModule.lstatSync;
+    fsModule.lstatSync = (() => {
+      throw 5;
+    }) as typeof fsModule.lstatSync;
+    syncBuiltinESMExports();
+    try {
+      expect(() => readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: path })]))).toThrow(
+        `MCPack: upstream "payments": secret file for UPSTREAM_TOKEN (${path}) can't be read (error); see docs/proxy.md.`,
+      );
+    } finally {
+      fsModule.lstatSync = original;
+      syncBuiltinESMExports();
+    }
+    expect(readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: path })]))[0]!.value).toBe('value');
+  });
+
+  it('the contents: up to 4,096 bytes; one trailing \\n or \\r\\n removed; any other line break, a NUL or bytes that aren\'t UTF-8 refused; the files read earlier are zeroed on a refusal', () => {
+    const read = (content: string | Uint8Array): string => {
+      const [first] = readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: secretFile(content) })]));
+      return first!.value;
+    };
+    const refused = (content: string | Uint8Array): string => {
+      try {
+        read(content);
+      } catch (error: unknown) {
+        return (error as Error).message.replace(/^.*\) /, '');
+      }
+      return 'read';
+    };
+    const max = 'a'.repeat(SECRET_FILE_MAX_BYTES);
+    expect(SECRET_FILE_MAX_BYTES).toBe(4_096);
+    expect(read(max)).toBe(max);
+    expect(refused(`${max}a`)).toBe('is over 4,096 bytes; see docs/proxy.md.');
+    // The limit is the file's: a full value and its line break are one byte over.
+    expect(refused(`${max}\n`)).toBe('is over 4,096 bytes; see docs/proxy.md.');
+    expect(read(`${max.slice(1)}\n`)).toBe(max.slice(1));
+    expect(read('value\n')).toBe('value');
+    expect(read('value\r\n')).toBe('value');
+    expect(read('')).toBe('');
+    expect(read('\n')).toBe('');
+    expect(read('caf\u00e9 \u4e2d')).toBe('caf\u00e9 \u4e2d');
+    for (const bad of ['value\n\n', 'value\r', 'va\nlue', 'va\rlue', '\r\n\r\n', 'va\u000blue', 'va\u000clue', 'va\u0085lue', 'va\u2028lue', 'va\u2029lue', 'va\u0000lue', '\u0000']) {
+      expect(refused(bad), JSON.stringify(bad)).toBe('holds a NUL or a line break; see docs/proxy.md.');
+    }
+    expect(refused(Uint8Array.from([0x76, 0xff, 0x0a]))).toBe("isn't UTF-8; see docs/proxy.md.");
+    expect(refused(Uint8Array.from([0xed, 0xa0, 0x80]))).toBe("isn't UTF-8; see docs/proxy.md.");
+
+    // Two files, the second refused: the first one's bytes are zeroed before the refusal leaves.
+    const first = secretFile('first-value');
+    const second = secretFile('x\ny');
+    const upstreamEntry = readUpstreams([withSecrets(upstream(), { A_TOKEN: first, B_TOKEN: second })]);
+    const fills = vi.spyOn(Buffer.prototype, 'fill');
+    expect(() => readSecretFiles(upstreamEntry)).toThrow(/secret file for B_TOKEN .* holds a NUL or a line break/);
+    expect(fills.mock.calls.filter(([value]) => value === 0)).toHaveLength(2);
+  });
+
+  it('16 names are read in the order given; a 17th is refused before any file is read', async () => {
+    const files: Record<string, string> = {};
+    const values: Record<string, string> = {};
+    for (let index = 0; index < SECRET_FILES_MAX; index++) {
+      const name = `TOKEN_${String.fromCharCode(65 + index)}`;
+      values[name] = secretValue();
+      files[name] = secretFile(values[name]!);
+    }
+    const reads = readSecretFiles(readUpstreams([withSecrets(upstream(), files)]));
+    expect(reads.map((read) => [read.name, read.value])).toEqual(Object.entries(values));
+    const up = upstream();
+    const report = await ENV_REPORT(await connect(await proxy({ ...config(up), upstreams: [withSecrets(up, files)] })));
+    expect(report.keys).toEqual(['PATH', ...Object.keys(values)].sort());
+    for (const [name, value] of Object.entries(values)) expect(report.env[name]).toBe(value);
+    const seventeen = { ...files, TOKEN_Q: join(dir, 'never-read') };
+    expect(() => readUpstreams([withSecrets(upstream(), seventeen)])).toThrow(
+      'MCPack: config.upstreams[0].secretFiles must name at most 16 variables, but it names 17.',
+    );
+  }, SPAWN_TIMEOUT);
+
+  it('PATH, HOME, NODE_OPTIONS and every launch-sensitive name are refused before any file is read, in both modes', async () => {
+    const missing = join(dir, 'never-read-token');
+    for (const name of ['PATH', 'HOME', 'NODE_OPTIONS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'npm_config_registry', 'BASH_FUNC_x', 'BASH_ENV', 'IFS', 'TMPDIR', 'SSL_CERT_FILE', 'OPENSSL_CONF']) {
+      const text = `MCPack: upstream "payments": secretFiles can't set ${name}, a launch-sensitive variable; see docs/enforce-mode.md.`;
+      for (const enforce of [undefined, enforceFixture()]) {
+        const up = upstream();
+        const entry = withSecrets(up, { [name]: missing });
+        const message = await refusal(
+          { allowAll: true, ...(enforce === undefined ? {} : { enforce }), upstreams: [entry] },
+          enforce === undefined ? {} : { enforceIo: ENFORCE_IO },
+        );
+        expect(message, name).toBe(text);
+        expect(startsOf(up.log)).toBe(0);
+      }
+    }
+    // Before the check, too: it never ran.
+    expect(vi.mocked(runEnforceCheck)).not.toHaveBeenCalled();
+  }, SPAWN_TIMEOUT);
+
+  it('names: env\'s rule, never repeated when invalid; a name also in env is refused; the object itself is checked', () => {
+    const path = join(dir, 'never-read');
+    const read = (files: unknown, extra: Partial<UpstreamConfig> = {}) => () => readUpstreams([{ ...upstream().config, ...extra, secretFiles: files }]);
+    for (const name of ['lower', '1ABC', 'A-B', 'X=px-written-value', '', 'CAF\u00c9']) {
+      expect(read({ [name]: path }), name).toThrow(
+        'MCPack: config.upstreams[0].secretFiles has a key that is not a variable name: names match [A-Z_][A-Z0-9_]*. Name the variable; MCPack reads its value from the file.',
+      );
+      try {
+        read({ [name]: path })();
+      } catch (error: unknown) {
+        if (name !== '') expect((error as Error).message).not.toContain(name);
+      }
+    }
+    expect(read({ TOKEN: path }, { env: ['TOKEN'] })).toThrow('MCPack: upstream "payments": secretFiles and env both name TOKEN; give the variable one source.');
+    for (const [files, kind] of [[[path], 'an array'], ['TOKEN', 'a string'], [null, 'null'], [7, 'a number']] as const) {
+      expect(read(files), kind).toThrow(`MCPack: config.upstreams[0].secretFiles must be an object of variable names to absolute paths, but it is ${kind}.`);
+    }
+    expect(readUpstreams([upstream().config]).secretFiles).toEqual([]);
+    const parsed = readUpstreams([{ ...upstream().config, secretFiles: { B: '/b', A: '/a' } }]);
+    expect(parsed.secretFiles).toEqual([{ name: 'B', path: '/b' }, { name: 'A', path: '/a' }]);
+    expect(Object.isFrozen(parsed.secretFiles)).toBe(true);
+    expect(Object.isFrozen(parsed.secretFiles[0])).toBe(true);
+  });
+
+  it('paths: absolute, at most 4,096 bytes, without NUL or a lone surrogate; an invalid one is never repeated', () => {
+    const read = (path: unknown) => () => readUpstreams([{ ...upstream().config, secretFiles: { TOKEN: path } }]);
+    const text = 'MCPack: config.upstreams[0].secretFiles.TOKEN must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.';
+    for (const path of ['px-relative-value', './token', '', '/a\u0000b', '/a\ud800', `/${'a'.repeat(4_096)}`, 42, null, undefined]) {
+      expect(read(path), String(path)).toThrow(text);
+    }
+    expect(read(`/${'a'.repeat(4_095)}`)).not.toThrow();
+  });
+
+  it('POSIX only, as the key file: on Windows secretFiles is refused', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'win32' });
+    try {
+      expect(() => readUpstreams([{ ...upstream().config, secretFiles: { TOKEN: '/t' } }])).toThrow(
+        'MCPack: upstream "payments": secretFiles is POSIX only; on Windows a file\'s mode and owner don\'t say who can read it.',
+      );
+      expect(readUpstreams([{ ...upstream().config, secretFiles: {} }]).secretFiles).toEqual([]);
+    } finally {
+      Object.defineProperty(process, 'platform', descriptor);
+    }
+  });
+
+  it('enforce: a secret directory another user owns fails owner, one others can write fails mode, before the file is opened (nothing started)', async () => {
+    const secretDirectory = privateDir();
+    // The file doesn't exist: opening it would refuse with its own text, not the check's.
+    const path = join(secretDirectory, 'token');
+    const seamWith = (dirStat: { type: string; uid: number; mode: number }): EnforceIo => ({
+      ...ENFORCE_IO,
+      lstat: (p: string) => (p === secretDirectory ? dirStat : HEALTHY_IO.lstat!(p)),
+    } as EnforceIo);
+    const cases: Array<[EnforceIo, RegExp]> = [
+      [seamWith({ type: 'directory', uid: 4242, mode: 0o40700 }), new RegExp(`owner \\(${secretDirectory.replace(/[/.]/g, '\\$&')} belongs to user 4242, not user 0\\)`)],
+      [seamWith({ type: 'directory', uid: 0, mode: 0o40777 }), new RegExp(`mode \\(${secretDirectory.replace(/[/.]/g, '\\$&')} `)],
+    ];
+    for (const [io, text] of cases) {
+      const up = upstream();
+      const message = await refusal({ allowAll: true, enforce: enforceFixture(), upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })] }, { enforceIo: io });
+      expect(message).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
+      expect(message).toMatch(text);
+      expect(message).not.toMatch(/secret file/);
+      expect(startsOf(up.log)).toBe(0);
+    }
+  }, SPAWN_TIMEOUT);
+
+  it('enforce: a failed check opens no key file and no secret file, and starts nothing', async () => {
+    const { fileKeyProvider } = await import('../src/keys/file-provider.js');
+    const up = upstream();
+    const keyFile = fileKeyProvider({ path: join(dir, `${randomBytes(4).toString('hex')}-missing-keys.json`) });
+    const message = await refusal({
+      allowAll: true,
+      enforce: enforceFixture(),
+      keys: keyFile,
+      upstreams: [withSecrets(up, { UPSTREAM_TOKEN: join(dir, 'missing-secret') })],
+    });
+    expect(message).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
+    // The walk may judge the missing secret path by lstat (the check's own text); nothing opened either file.
+    expect(message).not.toMatch(/secret file for|key file/);
+    expect(startsOf(up.log)).toBe(0);
+  }, SPAWN_TIMEOUT);
+
+  it('enforce with the seam: the secret file and its directory are in the private set, and the file is read after the check', async () => {
+    const value = secretValue();
+    const path = secretFile(value);
+    const judged: string[] = [];
+    const io = { ...ENFORCE_IO, lstat: (p: string) => (judged.push(p), HEALTHY_IO.lstat!(p)) } as EnforceIo;
+    const up = upstream();
+    const surface = await startProxy({ ...config(up), enforce: enforceFixture(), upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })] }, { enforceIo: io });
+    cleanups.push(() => surface.handle.destroy());
+    expect(judged).toContain(path);
+    expect(judged).toContain(join(path, '..'));
+    expect(judged.indexOf(join(path, '..'))).toBeLessThan(judged.indexOf(path));
+    expect((await ENV_REPORT(await connect(surface))).env.UPSTREAM_TOKEN).toBe(value);
+  }, SPAWN_TIMEOUT);
+
+  it('A-27: two copies given different bytes at the same path are refused by the generation check; the same bytes start again; a rotated credential is a new generation', async () => {
+    const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object' as const, properties, required });
+    // The fixture upstream's tools as it declares them (test/manifest.test.ts pins the same list).
+    const UPSTREAM_TOOLS: ToolDefinition[] = [
+      { name: 'echo', description: 'Echo the request it received', inputSchema: object({ text: { type: 'string' } }) },
+      { name: 'env_report', description: 'Report its own environment', inputSchema: object({}) },
+      { name: 'die', description: 'Exit without answering', inputSchema: object({}) },
+      {
+        name: 'issue_refund',
+        description: 'Refund an invoice',
+        inputSchema: object({ invoice_id: { type: 'string' }, amount: { type: 'integer', minimum: 0 } }, ['invoice_id', 'amount']),
+      },
+      { name: 'note', description: 'Write a note', inputSchema: object({ text: { type: 'string' } }) },
+    ];
+    const root = privateDir();
+    const manifestOf = (generation: number): NonNullable<MCPackConfig['manifest']> => {
+      const file = join(root, `manifest-${generation}.json`);
+      writeFileSync(
+        file,
+        JSON.stringify({
+          mcpackManifest: 1,
+          deployment: { id: 'secret-files', generation },
+          evidence: { profile: 'facts' },
+          hooks: {},
+          rulebook: {
+            version: 1,
+            tools: Object.fromEntries(UPSTREAM_TOOLS.map((tool) => [tool.name, { needsPlan: false }])),
+            planApproverRole: 'lead',
+            planCaps: {},
+          },
+          tools: UPSTREAM_TOOLS.map((tool) => manifestToolEntry(tool, 'payments')),
+        }),
+        { mode: 0o600 },
+      );
+      return { file, hash: loadManifest(file).hash };
+    };
+    const deploymentKeys = keys();
+    const path = secretFile('first-credential');
+    const up = upstream();
+    const internal = {
+      enforceIo: ENFORCE_IO,
+      journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const },
+      evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 } },
+    };
+    const start = (generation: number) =>
+      startProxy(
+        {
+          roles: ROLES,
+          defaultRole: 'agent',
+          keys: deploymentKeys,
+          manifest: manifestOf(generation),
+          journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+          enforce: enforceFixture(),
+          upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })],
+        },
+        internal,
+      );
+    const first = await start(1);
+    await first.handle.destroy();
+    writeFileSync(path, 'second-credential');
+    await expect(start(1)).rejects.toThrow(sameGenerationRefusal(1));
+    writeFileSync(path, 'first-credential');
+    const again = await start(1);
+    await again.handle.destroy();
+    writeFileSync(path, 'rotated-credential');
+    const rotated = await start(2);
+    await rotated.handle.destroy();
+    expect(startsOf(up.log)).toBe(4);
+  }, 60_000);
 });
