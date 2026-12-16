@@ -50,6 +50,11 @@ function neverForwarded(key: string): boolean {
   return !isValidMetaKeySyntax(key) || isAlwaysStrippedMetaKey(key) || key === META_PROGRESS_TOKEN;
 }
 
+/** An inner client's `onprogress` for the call's relay: the numbers only (draft 3.4). */
+function relayProgress(report: (progress: number, total?: number) => void): (progress: { progress: number; total?: number }) => void {
+  return (progress) => report(progress.progress, progress.total);
+}
+
 /**
  * The outgoing `_meta` of a call (contracts draft 3.1), built fresh as a plain object: the caller's keys the gate
  * forwards, in their order, each value a copy; then MCPack's own, `mcpack/idempotency-key` and `mcpack/execution-id`,
@@ -86,7 +91,7 @@ export function outgoingMeta(
  * the gate judged this call may pass on, never one of MCPack's own or an
  * MCP-reserved one. Given only on a live call that has some; never on a run
  * on approval or a re-dispatch (draft 3.6). Wrap and proxy mode put them on
- * the outgoing `_meta`; build mode hands them to no handler yet (21A-22).
+ * the outgoing `_meta`; build mode hands them to the handler as `ctx.meta`, a deep, frozen copy (21A-22).
  *
  * @since v2.0 (Phase 17)
  */
@@ -433,7 +438,12 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
   }
 
   const backend: ToolBackend = {
-    async call(name, args, ctx) {
+    async call(name, args, gateCtx, callerKeys) {
+      // The handler's `meta`: a deep, frozen copy of the keys this live call passes on; none on a run (21A-22; draft 3.8).
+      const ctx: GateHandlerContext =
+        callerKeys === undefined || Object.keys(callerKeys).length === 0
+          ? gateCtx
+          : Object.freeze({ ...gateCtx, meta: deepFreeze(structuredClone(callerKeys)) });
       const handler = handlers.get(name);
       // The gate only forwards names in its snapshot, which comes from these
       // same definitions; reaching this means the two were wired apart.
@@ -653,7 +663,13 @@ export async function connectClientBackend(
               ...(args === undefined ? {} : { arguments: structuredClone(args) }),
               ...(meta === undefined ? {} : { _meta: meta }),
             },
-            { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
+            {
+              signal: ctx.signal,
+              timeout: WRAP_CALL_TIMEOUT_MS,
+              // The relay (21A-22; draft 3.4): the SDK sends its own token for the request, never the caller's, and
+              // only the numbers go on; the notification's `message` is not relayed in 2.0.
+              ...(ctx.reportProgress === undefined ? {} : { onprogress: relayProgress(ctx.reportProgress) }),
+            },
           );
         } catch (error: unknown) {
           if (isInvalidResultRejection(error)) return invalidResult(name);

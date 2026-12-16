@@ -13,7 +13,10 @@ import type { Digest } from './crypto/digest.js';
 import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, judgeCallerMeta, reservedArgumentOf } from './pipeline/stages.js';
+import { isRelayableToken } from './meta/classify.js';
 import type { MetaRuleView } from './meta/classify.js';
+import { createRelayHost } from './meta/relay.js';
+import type { ProgressChannel, ProgressRelay, ProgressToken } from './meta/relay.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { genericRefusal, isUnavailable, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
@@ -367,6 +370,11 @@ export interface Gate {
        * operation ID, an idempotency key or an execution ID: MCPack's own keys go on the outgoing `_meta` last.
        */
       readonly callerMeta?: unknown;
+      /**
+       * Internal (21A-22; draft 3.4): the request's `notify` and the tokens relaying on its connection, given by the
+       * wire handler only. A call whose `callerMeta` carries a relayable `progressToken` takes a relay slot from them.
+       */
+      readonly progress?: ProgressChannel;
       /**
        * Internal (21A-21b; draft 3.1): the operation ID MCPack's own code names for this call; a retry carrying it
        * reconciles (ADR-003 §5.9). Only MCPack's code and tests set it; the wire handler never does.
@@ -1170,6 +1178,8 @@ export function createGate(opts: GateOptions): Gate {
           role: call.role,
           signal,
           ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
+          // The progress relay starts here, at dispatch (draft 3.4); a live call whose token got a slot only.
+          ...(call.meta?.relay === undefined ? {} : { reportProgress: call.meta.relay.report }),
         }),
         call.meta?.forwarded,
       );
@@ -1265,6 +1275,21 @@ export function createGate(opts: GateOptions): Gate {
     },
   });
 
+  // The progress relay's tables (draft 3.4), one set per copy.
+  const relays = createRelayHost();
+  /** A relay slot for a live call whose `_meta` carries a relayable `progressToken`, else none (draft 3.2 rule 5). */
+  const takeRelay = (
+    caller: Principal,
+    callerMeta: unknown,
+    progress: ProgressChannel | undefined,
+    signal: AbortSignal,
+  ): ProgressRelay | undefined => {
+    if (progress === undefined || !isPlainObject(callerMeta) || !Object.hasOwn(callerMeta, 'progressToken')) return undefined;
+    const token = callerMeta['progressToken'];
+    if (!isRelayableToken(token)) return undefined;
+    return relays.take(caller.quotaKey, token as ProgressToken, progress, signal);
+  };
+
   /**
    * The single call path for a direct call and for `call_tool`'s inner call:
    * stage 1's identity check, the name snapshot, then the pipeline.
@@ -1284,6 +1309,7 @@ export function createGate(opts: GateOptions): Gate {
     operationId?: string,
     prompt?: HoldPromptCall,
     callerMeta?: unknown,
+    progress?: ProgressChannel,
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
@@ -1300,18 +1326,26 @@ export function createGate(opts: GateOptions): Gate {
     }
     const retry = prompt !== undefined && prompt.requestState !== undefined;
     // The caller's `_meta`, judged once here, where the tool resolved (draft 3.1): by this tool's rule, in this mode.
-    const meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode);
-    const outcome = await pipeline({
-      decisionId,
-      principal: caller,
-      role,
-      tool: name,
-      args: retry ? { hold_id: holdIdOfState(requestStateKey(), prompt.requestState, caller, now()) } : args,
-      signal,
-      // Without MCPack's operation ID, the pipeline uses the fresh decision ID.
-      ...(operationId === undefined ? {} : { operationId }),
-      ...(meta === undefined ? {} : { meta }),
-    });
+    // The relay slot is taken first, so the call's `_meta` counts a token that got none (draft 3.4); a check-back
+    // relays nothing. It is released when the call settles or aborts, and on every exit before dispatch.
+    const relay = retry ? undefined : takeRelay(caller, callerMeta, progress, signal);
+    let outcome: Awaited<ReturnType<typeof pipeline>>;
+    try {
+      const meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode, relay);
+      outcome = await pipeline({
+        decisionId,
+        principal: caller,
+        role,
+        tool: name,
+        args: retry ? { hold_id: holdIdOfState(requestStateKey(), prompt.requestState, caller, now()) } : args,
+        signal,
+        // Without MCPack's operation ID, the pipeline uses the fresh decision ID.
+        ...(operationId === undefined ? {} : { operationId }),
+        ...(meta === undefined ? {} : { meta }),
+      });
+    } finally {
+      relay?.close();
+    }
     // Every refusal's record, before it is answered (stage 8 writes its own and is counted there).
     if (outcome.outcome === 'allow') decisionCounts.allowed += 1;
     if (outcome.outcome === 'deny') {
@@ -1349,6 +1383,7 @@ export function createGate(opts: GateOptions): Gate {
     const named = callOpts?.operationId;
     const operationId = typeof named === 'string' && named.length > 0 && named.length <= 128 ? named : undefined;
     const callerMeta = callOpts?.callerMeta;
+    const progress = callOpts?.progress;
     if (name === 'search_tools') {
       if (!isUsablePrincipal(principal)) return deny(name);
       // Plan 19-12: what a role may see is authority; a superseded copy (old roles) answers nothing.
@@ -1387,9 +1422,9 @@ export function createGate(opts: GateOptions): Gate {
       // An inner call that omits `arguments` is a call that omits them, as a direct call is (21A-17a, B-21A-24).
       const omitted = isPlainObject(args) && args['arguments'] === undefined;
       // The outer request's `_meta` is the inner call's, judged by the inner tool's rule (draft 3.1).
-      return callPath(principal, inner.name, omitted ? undefined : innerArgs, signal, operationId, callOpts?.prompt, callerMeta);
+      return callPath(principal, inner.name, omitted ? undefined : innerArgs, signal, operationId, callOpts?.prompt, callerMeta, progress);
     }
-    return callPath(principal, name, args, signal, operationId, callOpts?.prompt, callerMeta);
+    return callPath(principal, name, args, signal, operationId, callOpts?.prompt, callerMeta, progress);
   };
 
   /**
@@ -1420,6 +1455,8 @@ export function createGate(opts: GateOptions): Gate {
     const implicitHandle = serverOpts?.implicitHandle;
     const protocol = serverOpts?.protocol;
     const server = new Server({ ...serverInfo }, { capabilities: { tools: { listChanged: true } } });
+    // The tokens relaying on this connection (draft 3.4): one set per SDK server, so over HTTP, one request's.
+    const activeTokens = new Set<string>();
     // The standard surface changed with declare_intent (D-18-01): tell a client
     // that may have cached the old list, where the connection allows a push.
     server.oninitialized = () => {
@@ -1447,7 +1484,12 @@ export function createGate(opts: GateOptions): Gate {
         request.params.name,
         request.params.arguments,
         ctx.mcpReq.signal,
-        prompt === undefined ? { implicitHandle, callerMeta } : { implicitHandle, prompt, callerMeta },
+        {
+          implicitHandle,
+          callerMeta,
+          progress: { notify: (notification) => ctx.mcpReq.notify(notification), active: activeTokens },
+          ...(prompt === undefined ? {} : { prompt }),
+        },
       );
       const held = prompt?.held;
       // The served revision comes from the transport that built this instance (20-06, S3).

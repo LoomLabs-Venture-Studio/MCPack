@@ -68,6 +68,7 @@ import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { classify } from '../meta/classify.js';
 import type { MetaClassification, MetaRuleView } from '../meta/classify.js';
+import type { ProgressRelay } from '../meta/relay.js';
 import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { clockUnavailable, genericRefusal, planHint, planRequired } from './refusals.js';
@@ -251,17 +252,27 @@ export interface StagedCall {
 export interface CallerMeta extends MetaClassification {
   /** Every key the gate saw (after the SDK lifted its envelope keys), past the 32 judged included (draft 3.1). */
   readonly keys: number;
+  /**
+   * The call's progress relay (21A-22; draft 3.4), when its token got a slot. Only a live call's dispatch reads it; a
+   * refusal's or a hold's meta ({@link forwardingNothing}) has none, and the gate closes it when the call settles.
+   */
+  readonly relay?: ProgressRelay | undefined;
 }
 
 /**
  * Judges a request's `_meta` for one call (contracts draft 3.1, 3.2): undefined when it had none, an empty one, or
- * one that isn't a plain object (which is none). The progress relay's slot is 21A-22's: until then no token is
- * relayed, and a token is counted as dropped.
+ * one that isn't a plain object (which is none). A `relay` is the call's progress relay, its slot already taken: its
+ * token is relayed and not counted as dropped; without one a token is counted as dropped (draft 3.2 rule 5).
  *
  * @since v2.0 (Phase 21)
  */
-export function judgeCallerMeta(received: unknown, rule: MetaRuleView | undefined, mode: GateMode): CallerMeta | undefined {
-  const judged = classify(received, rule, mode, false);
+export function judgeCallerMeta(
+  received: unknown,
+  rule: MetaRuleView | undefined,
+  mode: GateMode,
+  relay?: ProgressRelay,
+): CallerMeta | undefined {
+  const judged = classify(received, rule, mode, relay !== undefined);
   // `classify` answers none for anything but a plain object; an empty one is none too.
   if (judged.received.length === 0 && judged.dropped === 0) return undefined;
   return Object.freeze({
@@ -270,6 +281,7 @@ export function judgeCallerMeta(received: unknown, rule: MetaRuleView | undefine
     dropped: judged.dropped,
     wouldDrop: Object.freeze(judged.wouldDrop),
     keys: Object.keys(received as object).length,
+    ...(relay === undefined ? {} : { relay }),
   });
 }
 
