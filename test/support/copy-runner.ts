@@ -20,7 +20,7 @@
  *
  * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `approve`,
  * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
- * `runsIdle`, `metrics`, `journalMetrics` (the store's, internal fields
+ * `runsIdle`, `scan` (the entries under a prefix) and `journal` (the journal's evidence and events in order; 21A-16b), `metrics`, `journalMetrics` (the store's, internal fields
  * included), `stamps` (each flush's and each exclusive section's moments,
  * epoch ms, and 1 for an exclusive section), `now` (the clock of stamps and
  * stalls, epoch ms), `stalls`
@@ -437,6 +437,22 @@ const ops = {
     return record === undefined ? null : { status: record.status, executions: record.executions.map((e) => ({ id: e.id, outcome: e.outcome })) };
   },
   request: async ({ holdId }) => (await store.get(requestKeyOf(holdKeyOf(content, holdId)), { fresh: true })) !== undefined,
+  // 21A-16b: every entry under a prefix (a hold, a plan), and the journal's evidence and events in order.
+  scan: async ({ prefix }) => {
+    const out = [];
+    for await (const [key, entry] of store.scan(prefix, { fresh: true })) out.push([key, entry.value]);
+    return out;
+  },
+  journal: async () => {
+    await store.catchUp();
+    return (await store.readAfter(0, { limit: 1000000 })).map((r) =>
+      r.kind === 'evidence'
+        ? { kind: 'evidence', seq: r.record.seq, phase: r.record.phase, rulesFired: r.record.rulesFired ?? [], holdId: r.record.holdId ?? null, planId: r.record.planId ?? null, decisionId: r.record.decisionId }
+        : r.kind === 'event'
+          ? { kind: 'event', seq: r.seq, type: r.event.type, holdId: r.event.holdId }
+          : { kind: r.kind, seq: r.seq },
+    );
+  },
   holdKey: async ({ holdId }) => holdKeyOf(content, holdId),
   planKey: async ({ handle }) => planKeyOf(content, handle),
   catchUp: () => store.catchUp(),

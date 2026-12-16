@@ -921,6 +921,10 @@ describe('the evidence vocabulary (draft §8.6; plan 20-15c)', () => {
     for (const id of ['hold.approvers_incompatible', 'plan.approvers_incompatible', 'rules.other_hold']) expect(page().ruleIds.has(id), id).toBe(true);
   });
 
+  it('the catalogue holds the rule IDs 21A-16b added (draft §4)', () => {
+    for (const id of ['hold.legacy', 'plan.legacy']) expect(page().ruleIds.has(id), id).toBe(true);
+  });
+
   it('the catalogue holds the rule IDs Phase 20 added (draft §8.6)', () => {
     for (const id of ['hold.after_uncertain', 'hold.after_settled_done', 'hold.after_settled_not_done', 'gate.closing']) expect(page().ruleIds.has(id), id).toBe(true);
     // 21A-08a: the D9 rules, and the fence's, are catalogued as also refusing at a call's commit.

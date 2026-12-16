@@ -143,13 +143,14 @@ async function committedOldJournal(): Promise<OldJournal> {
 
 /**
  * Draft §8.1's test, on a journal from before the rename: it restarts,
- * HoldView reads the call hold and the plan hold, the held call (a `v: 1` hold
- * since 21A-16a) is decided and ends `rules.other_hold`, then a principal-key switch recomputes both stored
+ * HoldView reads the call hold and the plan hold, the held call (a `v: 1` hold on a `v: 1` plan since 21A-16a and
+ * 21A-16b) is decided and ends at its plan check (`plan.legacy`: the legacy pass, which serve.ts runs at a start and this
+ * harness doesn't, would have ended it first; the next test runs it), then a principal-key switch recomputes both stored
  * requests' pseudonyms, and both are still decided under the new key.
  */
 async function restartRunAndSwitch(old: OldJournal, v1: boolean): Promise<void> {
-  /** What deciding the call hold answers: a pre-21A hold ends `rules.other_hold`; one made here runs. */
-  const answer = v1 ? ({ ok: true, status: 'refused', refusal: 'rules_changed' } as const) : ({ ok: true, status: 'executing' } as const);
+  /** What deciding the call hold answers: a pre-21A hold's `v: 1` plan is refused at the run (`plan.legacy`); one made here runs. */
+  const answer = v1 ? ({ ok: true, status: 'refused', refusal: 'plan_expired' } as const) : ({ ok: true, status: 'executing' } as const);
   const ran = (id: string, amount: number) => (v1 ? [] : [{ tool: 'issue_refund', args: { invoice_id: id, amount } }]);
   const { home: h, keys, run, pending, plan } = old;
   let g = await startGate(h, { keys });
@@ -168,8 +169,9 @@ async function restartRunAndSwitch(old: OldJournal, v1: boolean): Promise<void> 
   expect(planView).toMatchObject({ kind: 'plan', status: 'pending', requester: requesterOf(ALICE) });
   expect(planView.statement).toBeDefined();
 
-  // The held call is read and decided under the caller its sealed request names. It is a pre-21A (`v: 1`) hold, which
-  // can't say how many engines held it: its run ends `rules.other_hold` and nothing runs (21A-16a; draft 4).
+  // The held call is read and decided under the caller its sealed request names. It is a pre-21A (`v: 1`) hold on a
+  // `v: 1` plan: its run ends at the plan check, `plan.legacy`, and nothing runs (21A-16b; draft 4). Its own rules
+  // check would end it `rules.other_hold` (21A-16a), which a `v: 2` plan the pass left alone would reach.
   expect(await g.decide(BOB, run)).toEqual(answer);
   await g.settled();
   expect(g.calls).toEqual(ran('inv-1', 15_000));
@@ -191,7 +193,7 @@ async function restartRunAndSwitch(old: OldJournal, v1: boolean): Promise<void> 
   expect((await g.record(pending))!.principalKey).toBe(pseudonym);
   expect((await g.store.get<PlanHoldRecord>(holdKeyOf(keys.content, plan), { fresh: true }))!.value.principalKey).toBe(pseudonym);
 
-  // Both are still decided under the new principal key (the call, a `v: 1` hold, ends as above).
+  // Both are still decided under the new principal key (the call, a `v: 1` hold on a `v: 1` plan, ends as above).
   expect(await g.decide(BOB, pending)).toEqual(answer);
   await g.settled();
   expect(g.calls).toEqual(ran('inv-2', 16_000));
@@ -200,6 +202,30 @@ async function restartRunAndSwitch(old: OldJournal, v1: boolean): Promise<void> 
 }
 
 describe('a journal written before the rename (draft §8.1)', () => {
+  it('21A-16b: the first 21A start\'s pass ends its two call holds, its plan hold and its two plans with their records, and a decision after it is refused (already decided) and runs nothing; the journal verifies', async () => {
+    const old = await committedOldJournal();
+    const { home: h, keys, run, pending, plan } = old;
+    const g = await startGate(h, { keys });
+    expect(await g.gate.legacyPass()).toEqual({ holds: 2, planHolds: 1, plans: 2 });
+    for (const holdId of [run, pending]) expect(await g.record(holdId)).toMatchObject({ v: 1, status: 'expired' });
+    expect((await g.store.get<PlanHoldRecord>(holdKeyOf(keys.content, plan), { fresh: true }))!.value).toMatchObject({ v: 1, status: 'expired' });
+    expect(await g.decide(BOB, run)).toEqual({ ok: false, reason: 'already_decided' });
+    await g.settled();
+    expect(g.calls).toEqual([]);
+    await g.close();
+    const { records, chain, verifyExit } = await journalEvidence(h, keys);
+    expect(chain.ok).toBe(true);
+    expect(verifyExit).toBe(0);
+    const legacy = records.filter((r) => ((r.record['rulesFired'] as string[] | undefined) ?? []).some((rule) => rule.endsWith('.legacy')));
+    expect(legacy.map((r) => [r.record['phase'], (r.record['rulesFired'] as string[])[0]]).sort()).toEqual([
+      ['expired', 'hold.legacy'],
+      ['expired', 'hold.legacy'],
+      ['expired', 'plan.legacy'],
+      ['plan', 'plan.legacy'],
+      ['plan', 'plan.legacy'],
+    ]);
+  });
+
   it('the journal the code at c6c6c96 wrote: it restarts, HoldView reads the call and plan holds, the held call runs once, and a principal-key switch recomputes both', async () => {
     await restartRunAndSwitch(await committedOldJournal(), true);
   });
