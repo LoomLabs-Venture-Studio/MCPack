@@ -92,6 +92,8 @@ export interface PlanQuery {
   readonly now: number;
   /** The call's memo (P1-3): the handle's keyed digest is computed once per call. Internal. */
   readonly memo?: CallMemo | undefined;
+  /** A watch copy's check (21A-17b): the plan's stored usage is taken as zero, so this call alone can trip its limits. Internal. */
+  readonly alone?: true | undefined;
 }
 
 /**
@@ -248,6 +250,8 @@ export interface WatchCall {
   readonly rulesFired: readonly string[];
   /** An engine's own cap dropped hits, so `rulesFired` is not all of them (`cut`). */
   readonly rulesCapped?: true | undefined;
+  /** The cumulative checks (contracts draft 2.5) this call evaluated alone: sorted; absent when none applied. */
+  readonly cumulativeSkipped?: readonly string[] | undefined;
 }
 
 /**
@@ -353,6 +357,12 @@ export interface PipelineHooks {
   reconcile?(call: StagedCall): Promise<Exclude<ReserveOutcome, boolean | { readonly kind: 'retry' }> | undefined>;
   /** Usage and targets for stages 5 to 7 (18-09). Default: none. */
   usage?(call: StagedCall): Promise<UsageRead>;
+  /**
+   * A watch copy's usage (21A-17b; contracts draft 2.5): the keyed target hashes and the caps' room judged on this call
+   * alone, every stored usage taken as zero; nothing is read from a usage window, rolling cap or operation record.
+   * Default: none.
+   */
+  usageAlone?(call: StagedCall): Promise<UsageRead>;
   /** Stage 9. Default: nothing to reserve. */
   reserve?(call: StagedCall, snapshot?: unknown): ReserveOutcome | Promise<ReserveOutcome>;
   /**
@@ -702,6 +712,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       // What is decided below: the call as staged, and what enforce would have done with it.
       let staged: StagedCall;
       let would: WouldBeVerdict | undefined;
+      // The cumulative checks this call evaluated on its own (draft 2.5): watch charges and reads no usage.
+      const skipped = new Set<string>();
       // The one way out of the evaluation: a stage that would refuse sets `would` and leaves.
       evaluate: {
         // Nothing reads the arguments but the tool (P1-5): the copy as sent is the call.
@@ -754,18 +766,26 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
             handle === undefined
               ? { ok: false, hint: 'invalid', rule: 'plan.required' }
               : planHandle !== undefined
-                ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo })
+                ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo, alone: true })
                 : { ok: false, hint: 'invalid', rule: 'plan.handle_not_string' };
+          // The plan's limits were judged on this call alone: a limit tripped by it, or a pass, is that evaluation.
+          if (check.ok || check.rule === 'plan.over_limits' || check.rule === 'plan.over_cap_limit') skipped.add('plan_usage');
           if (!check.ok) {
             would = { outcome: 'deny', stage: 'plan', rules: [check.rule] };
             break evaluate;
           }
           plan = check.plan;
         }
-        // The keyed target hashes the engines see (quotas are 21A-17b's: nothing about the caps is read from this).
-        const read = hooks.usage === undefined ? undefined : await hooks.usage(staged);
+        // The keyed target hashes the engines see, every stored usage taken as zero (draft 2.5): no window is read.
+        const read = hooks.usageAlone === undefined ? undefined : await hooks.usageAlone(staged);
         if (read !== undefined && !read.ok) {
           would = { outcome: 'deny', stage: 'arguments', rules: [read.rule] };
+          break evaluate;
+        }
+        // Check 6: the rolling caps, on this call's measure alone.
+        if (rollingCapsFor(rulebook, tool, role).length > 0) skipped.add('rolling_cap');
+        if (read !== undefined && !read.capsHaveRoom) {
+          would = { outcome: 'deny', stage: 'rolling_cap', rules: ['quota.rolling_cap'] };
           break evaluate;
         }
         staged = Object.freeze({
@@ -786,6 +806,10 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           args,
           canonicalArgs,
           ...(plan === undefined ? {} : { plan }),
+          // What is left of the plan's limits, from the limits alone: nothing of it is used (draft 2.5).
+          ...(plan === undefined || plan.limits[tool] === undefined
+            ? {}
+            : { remaining: Object.freeze({ plan: Object.freeze({ calls: plan.limits[tool]!.calls, measure: plan.limits[tool]!.measure }) }) }),
           ...(read?.view.target === undefined ? {} : { target: read.view.target }),
           usedInWindow: read?.view.usedInWindow ?? 0,
           policyHash: policy,
@@ -802,6 +826,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           for (const hit of decision.rulesFired) fired.push(hit.id);
           scored.push(decision.scores);
           capped ||= engineHitsOf(decision)?.capped === true;
+          // The approval threshold was judged on this call's measure alone, unless a deny rule ended the rule engine first.
+          if (engine === ruleEngine && decision.outcome !== 'deny' && (rule?.hold?.approvalThreshold ?? 0) > 0) skipped.add('approval_window');
           if (decision.outcome === 'deny') {
             would = { outcome: 'deny', stage: member, rules: decidingFirst(fired, before, decision.rulesFired), capped };
             break;
@@ -821,6 +847,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           rulesFired: would?.rules ?? [],
           ...(would === undefined ? {} : { wouldBe: Object.freeze({ outcome: would.outcome, stage: would.stage }) }),
           ...(would?.capped === true ? { rulesCapped: true as const } : {}),
+          ...(skipped.size === 0 ? {} : { cumulativeSkipped: Object.freeze([...skipped].sort()) }),
         }),
       });
       // D9 (19-09): a call the journal can't record isn't dispatched, in watch as in enforce (draft 2.7).
