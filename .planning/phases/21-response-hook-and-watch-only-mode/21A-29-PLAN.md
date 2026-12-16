@@ -119,3 +119,7 @@ Phase 20's `20-PHASE-GATE.md` (the shape), `.planning/STATE.md` and `ROADMAP.md`
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-29-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16: the phase gate lists, for the board's sign-off, every place the build is stricter than the signed draft (each fail-closed, none turning a `fail` or `unreadable` into `pass`): 21A-14's `env_file`, `restricted_env_file`, `runchroot` and `env_check`; 21A-14's `/etc/sudo.conf` rule (another policy is `unreadable`, `developer_mode` fails). Also the 2.1 candidate: honour a launcher-scoped `Defaults!<launcher> env_keep = ""` (sudo applies command-scoped `Defaults` after global ones, by type, not by line order), which would spare macOS operators the stock `HOME` edit.
+</cto_notes>
