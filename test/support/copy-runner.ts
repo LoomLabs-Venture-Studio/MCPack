@@ -358,7 +358,8 @@ try {
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
-      ...(enforceOn ? { enforceIo: { unbuiltChecksPass: true } } : {}),
+      // 21A-14: no policy file is read, so the sudo check passes without this machine sudoers.
+      ...(enforceOn ? { enforceIo: { unbuiltChecksPass: true, readTextFile: () => 'missing', listDirectory: () => 'missing' } } : {}),
       ...(tweak.forwardedEnv === undefined ? {} : {
         upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
       }),
