@@ -2573,6 +2573,16 @@ interface ServedCopies {
   start(generation?: number, io?: JournalIo, evidenceIo?: EvidenceIo): Promise<Assembled>;
 }
 
+/**
+ * A `ping` that has to run. The tests that use it set `journal.durableWaitTimeoutMs` to its 100 ms minimum to keep a
+ * bound short, and a stall of a loaded runner longer than that in the call's own commit refuses it
+ * (`journal.durable_timeout`, correctly: the call isn't run). So the call is made again, for a bounded wait, until it
+ * runs; a call refused for any lasting reason still fails here.
+ */
+async function pingUntilItRuns(copy: Assembled, signal: AbortSignal): Promise<void> {
+  await vi.waitFor(async () => expect(textOf(await copy.gate.callTool(copy.stdioPrincipal, 'ping', {}, signal))).toBe('pong'), { timeout: 10_000, interval: 20 });
+}
+
 /** Served build-mode copies on one journal, in process: one lock table; duties driven by the test (no timers). */
 async function servedCopies(
   options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink; readonly evidence?: Partial<EvidenceConfig>; readonly journal?: Partial<JournalConfig> } = {},
@@ -2937,7 +2947,7 @@ describe('served copies with duties', () => {
     const signal = new AbortController().signal;
     expect(a.handle.metrics().duties!.drain.held).toBe(true);
     hangNext = true;
-    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    await pingUntilItRuns(a, signal);
     await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
     // A does not beat: B takes the duty over once its heartbeat has stood still.
     await vi.waitFor(
@@ -3004,7 +3014,7 @@ describe('served copies with duties', () => {
     const b = how === 'lost' ? await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } }) : a;
     const signal = new AbortController().signal;
     hangNext = true;
-    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    await pingUntilItRuns(a, signal);
     await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
     if (how === 'lost') {
       await vi.waitFor(
