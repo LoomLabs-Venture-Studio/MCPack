@@ -308,7 +308,7 @@ export interface QuotaOptions {
  * @since v2.0 (Phase 18)
  */
 export interface Quotas {
-  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'reserve'>>;
+  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'reserve' | 'authorize'>>;
   /**
    * Stage 9 for an approved hold's run (18-11): the reservation, committed in
    * one batch with `run.parts`, under the earlier of `run.notAfter` and the
@@ -592,6 +592,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly scores?: Readonly<Record<string, number>> | undefined;
       /** On a `completed` record: the tool's own result was an error (contracts draft §5.4). */
       readonly toolError?: boolean;
+      /** A watch call's `authorized` record (contracts draft 2.2): what enforce would have done, and the fields that say how it was cut. */
+      readonly wouldBe?: CallerEvidenceRecord['wouldBe'];
+      readonly cut?: readonly string[];
     },
   ): EvidenceRecord =>
     buildCallerEvidence({
@@ -612,6 +615,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       facts: input.facts ?? null,
       ...(input.approval === undefined ? {} : { approval: input.approval }),
       ...(input.toolError === true ? { toolError: true as const } : {}),
+      ...(input.wouldBe === undefined ? {} : { wouldBe: input.wouldBe }),
+      ...(input.cut === undefined ? {} : { cut: input.cut }),
     });
 
   /**
@@ -619,7 +624,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
    * only `meta` details and `scores`, never its arguments or its rule. Still too large, it is the store that refuses
    * it (`record_too_large`), so the call doesn't run.
    */
-  const fitted = (record: EvidenceRecord): EvidenceRecord => fitRecord(store, record as CallerEvidenceRecord, 'enforce').record;
+  const fitted = (record: EvidenceRecord, kind: 'enforce' | 'denied' = 'enforce'): EvidenceRecord =>
+    fitRecord(store, record as CallerEvidenceRecord, kind).record;
 
   // ─── Usage (before stage 6) ──────────────────────────────────────────────────
 
@@ -948,14 +954,29 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const authorizeUnreserved = async (call: StagedCall): Promise<ReserveOutcome> => {
     const ring = opts.contentKey();
     const argHash = argHashOf(ring, call);
+    // A watch call (21A-17a; contracts draft 2.2): what enforce would have done rides on its `authorized` record, the
+    // rules that decided it first; the record is fitted by steps 1 to 7, so its core always fits. A strict-parse
+    // failure has no facts to give.
+    const watch = call.watch;
+    const wouldRules = watch?.rulesFired ?? [];
     const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean }): EvidenceRecord =>
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
-        outcome: 'allow', planId: null, now, facts: factsOf(ring, call), ...args,
+        outcome: 'allow', planId: null, now, facts: watch?.wouldBe?.stage === 'arguments' ? null : factsOf(ring, call), ...args,
         // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21B).
-        ...(phase === 'authorized' ? { scores: call.scores } : {}),
+        ...(phase === 'authorized'
+          ? {
+              scores: call.scores,
+              ...(wouldRules.length === 0 ? {} : { rule: wouldRules[0]!, also: wouldRules.slice(1) }),
+              ...(watch?.wouldBe === undefined ? {} : { wouldBe: watch.wouldBe }),
+              ...(watch?.rulesCapped === true ? { cut: ['rulesFired'] } : {}),
+            }
+          : {}),
       });
-    const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [fitted(record('authorized', call.now, argsOf(call)))] })).durable;
+    const committed = await commitInTwo(
+      store,
+      withRecords({ put: {} }, { evidence: [fitted(record('authorized', call.now, argsOf(call)), watch === undefined ? 'enforce' : 'denied')] }),
+    ).durable;
     if (!committed.ok) {
       return { kind: 'refused', rule: callCommitRule(committed.conflict) };
     }
@@ -1274,7 +1295,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   };
 
   return {
-    hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true) }),
+    hooks: Object.freeze({
+      reconcile,
+      usage,
+      reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true),
+      // A watch copy's calls (21A-17a): every tool takes the unreserved path; none without evidence (D-19-04).
+      authorize: (call: StagedCall): ReserveOutcome | Promise<ReserveOutcome> => (records ? authorizeUnreserved(call) : true),
+    }),
     reserveRun: (call, snapshot, run) => reserve(call, snapshot, run),
     settleOperation,
     release,

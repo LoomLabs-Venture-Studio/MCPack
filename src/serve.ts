@@ -889,7 +889,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // shuts down, finishes them first.
   const shutdown: ShutdownState = { listeners: new Set(), dispatched: createWorkCount() };
   const backend: ToolBackend = Object.freeze({
-    call: (name: string, args: Record<string, unknown>, ctx: Parameters<ToolBackend['call']>[2]) => {
+    call: (name: string, args: Record<string, unknown> | undefined, ctx: Parameters<ToolBackend['call']>[2]) => {
       shutdown.dispatched.enter();
       return input.backend.call(name, args, ctx).finally(shutdown.dispatched.leave);
     },

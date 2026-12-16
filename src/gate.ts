@@ -1070,7 +1070,13 @@ export function createGate(opts: GateOptions): Gate {
     try {
       // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
       // that went straight to dispatch already has its own copy, as sent (P1-5).
-      const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
+      // A watch call goes on as sent (21A-17a, B-21A-24): the copy its always-on checks made, or none when the request had no `arguments`.
+      const args =
+        call.watch !== undefined
+          ? call.watch.forward
+          : call.argsAsSent === true
+            ? (call.args as Record<string, unknown>)
+            : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
       return await backend.call(call.tool, args, ctx);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
@@ -1112,7 +1118,8 @@ export function createGate(opts: GateOptions): Gate {
   const pipeline = createPipeline({
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
     now,
-    clockRefuses,
+    // A watch call is never refused for the alarm: it reads the alarm without counting a refusal (draft 2.6).
+    clockRefuses: (opts.mode ?? 'enforce') === 'watch' ? () => clockState.active : clockRefuses,
     schemas: opts.schemas ?? new Map(),
     isVisible,
     rulebook,
@@ -1349,7 +1356,9 @@ export function createGate(opts: GateOptions): Gate {
         innerArgs = { ...innerArgs };
         Reflect.deleteProperty(innerArgs, '__proto__');
       }
-      return callPath(principal, inner.name, innerArgs, signal, operationId, callOpts?.prompt);
+      // An inner call that omits `arguments` is a call that omits them, as a direct call is (21A-17a, B-21A-24).
+      const omitted = isPlainObject(args) && args['arguments'] === undefined;
+      return callPath(principal, inner.name, omitted ? undefined : innerArgs, signal, operationId, callOpts?.prompt);
     }
     return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
   };

@@ -49,7 +49,7 @@ export const EXECUTION_META_KEY = 'mcpack/execution-id';
  * @since v2.0 (Phase 17)
  */
 export interface ToolBackend {
-  call(name: string, args: Record<string, unknown>, ctx: GateHandlerContext): Promise<CallToolResult>;
+  call(name: string, args: Record<string, unknown> | undefined, ctx: GateHandlerContext): Promise<CallToolResult>;
   close?(): Promise<void>;
 }
 
@@ -392,7 +392,8 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
       // same definitions; reaching this means the two were wired apart.
       if (handler === undefined) throw new Error(`MCPack: no handler for tool ${JSON.stringify(name)}.`);
       try {
-        const value: unknown = await handler(args, ctx);
+        // A request that omitted `arguments` (watch mode forwards it so, 21A-17a) still gives a handler `{}`.
+        const value: unknown = await handler(args ?? {}, ctx);
         const result = normalizeResult(value);
         // From a string or nothing, normalizeResult builds a single text block:
         // a valid tool result by construction, so the schema check is skipped.
@@ -605,7 +606,7 @@ export async function connectClientBackend(
           result = await inner.callTool(
             {
               name,
-              arguments: structuredClone(args),
+              ...(args === undefined ? {} : { arguments: structuredClone(args) }),
               ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
             },
             { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
