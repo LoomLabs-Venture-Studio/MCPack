@@ -1380,3 +1380,54 @@ The first review closed all its round-4 findings with no new finding and signed 
 | C21A-R5-S6 | `journal verify` and `accept-truncation` bypass startup's refusal of a newer format | **Fixed** | Both refuse a newer format with the same text and offer no truncation; the running copy's unlocked reads stay Phase 22's, before the 2.0 release (§4) |
 
 **Counts:** 10 rows. **Fixed 10.** **Known limit:** none new. Round 5 changes no record kind, field, state, key, option, file or timer: the one added code path is a case in `isFencedBatch`, a function that already exists, and `UNAVAILABLE`'s text is a string.
+
+---
+
+## Amendment (board, 2026-12-16): declared programs
+
+The board's decision of 2026-12-16 (`21-CONTEXT.md`, "Board decision: declared programs, a per-upstream override of `upstream`'s program rules") adds a per-upstream override of the `upstream` check's program rules, which decisions Q1 (the refused list's additions) and Q2 (the strict native header test) made refuse interpreters, runtimes, container clients, wrappers and any program that isn't this machine's own native executable. The refused list stays MCPack's, the same for every deployment. **§1.3's and §1.4's signed text stays as it was:** for an upstream named in `config.enforce.declaredPrograms` this amendment applies where the two differ; every other upstream is judged by the signed text alone. Built in 21A-13c.
+
+**`config.enforce.declaredPrograms`** **[PUBLIC, STABLE]**, a new optional member of §1.2's `EnforceConfig`:
+
+```ts
+  /**
+   * Proxy mode: programs the operator vouches for, at most one entry per upstream and 16 in all (an interpreter such
+   * as Perl or Python, or any program that isn't this machine's own native executable). For an upstream named here the
+   * `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list,
+   * and reports `declared`, not `pass`; the rest still applies (an absolute `command` that is a regular file, the
+   * `env` rule, the working directory, each argument's path root's or the gate user's, `upstreamCode` given). MCPack
+   * doesn't learn the program's search path or loader variables: the protection is only as good as `code`.
+   */
+  readonly declaredPrograms?: readonly {
+    /** The `id` of a `config.upstreams` entry; another value refuses startup. */
+    readonly upstream: string;
+    /** Absolute; it must lead, through its links, to the same file as that upstream's `command`, else `upstream` fails. */
+    readonly program: string;
+    /** 1–16 absolute paths the program loads code from (the script, its module folders, the runtime's own library folders), each judged as an `upstreamCode` entry is. */
+    readonly code: readonly string[];
+  }[];
+```
+
+- **Bounds** (§1.2's; `ENFORCE_LIMITS.declaredPrograms` and `ENFORCE_LIMITS.declaredProgramCode`): at most 16 entries (0 to 16); each entry exactly `upstream`, `program` and `code`, an unknown key refused; `upstream` a string of 1–4,096 bytes; `program` an absolute path and `code` 1–16 absolute paths, by §1.2's path rules (at most 4,096 bytes, no lone surrogate, no NUL). A violation is a startup error, `MCPack: config.enforce.declaredPrograms…`, with §1.2's texts. Watch mode has no `config.enforce`, so nothing is declared there.
+- **Against `config.upstreams`** [DOCUMENTED texts]: read with `config.enforce` at step 1 of the startup order (§1.5; `snapshotForStartup`, in build, wrap and proxy mode), so a refusal starts nothing and reads no credential. A shown value is cut after 64 characters, as a relative path is.
+  - An upstream named twice: `MCPack: config.enforce.declaredPrograms[<i>].upstream names the upstream "<upstream>" again; each upstream is declared at most once.`
+  - `declaredPrograms` given (an empty list included) without `config.upstreams`: `MCPack: config.enforce.declaredPrograms is given, but config.upstreams isn't: only a proxy upstream's program can be declared.`
+  - An `upstream` that is no `config.upstreams` entry's `id`: `MCPack: config.enforce.declaredPrograms[<i>].upstream names "<upstream>", which is no config.upstreams entry's id.`
+- **The fingerprint:** §1.7's `enforce` member digests the normalised `config.enforce` whole, so a deployment that gives `declaredPrograms` gets a different digest, and copies of one generation must agree on it; one that doesn't give it keeps the digest it had. No other fingerprint member, record, journal format or manifest changes.
+
+**The check for an upstream with an entry** (§1.3, "A proxy upstream's launch chain", in its order):
+- **Still applied:** `upstreamCode` given; `command` an absolute path; `upstreams[].env` naming no launch-sensitive variable but `HOME`; the working directory's rule; `command`, resolved through its links, an existing regular file (§1.4 already puts `command` in the trusted set); and the native form's argument rule, for every argument: one that resolves to an existing path is root's or the gate user's, never another user's.
+- **Skipped:** the refused list, both its checks (the name as given and as resolved); the program form's identification: the Node form, the native header test and "`upstreamCode` names itself"; and the Node option allow-list. No header is read, and there is no entry point: every argument is an argument.
+- **The program:** `program`, resolved through its links, must be the same file as `command` resolved, by resolved path (a hard link is another path, so it fails). Otherwise `upstream` fails: `upstream "<id>": config.enforce.declaredPrograms names <program>, which doesn't lead to its command <command>` [DOCUMENTED]. A missing `program` leads nowhere and fails the same way; one that can't be examined fails with §1.6's `upstream "<id>": <path> can't be examined (<code>)`.
+- **The sets** (§1.4, "The trusted set"): `program` as given joins the trusted set as a leaf; each `code` path joins it as an `upstreamCode` entry does: a code tree, and the directory of a `code` path that is a file a code tree too. So `owner` and `mode` require each, and every directory above it, to be root's and not writable by group or others; a missing `code` path fails `owner`, and one that can't be examined fails `upstream`. `upstreamCode`'s own entries, `HOME`'s CommonJS folders, `cwd` and the arguments are added as for any upstream of the native form.
+
+**The report** (§1.1, §1.6):
+- **Status:** a failure in any upstream is the check's `fail`, with the first failure (§1.3's order, upstream by upstream). Otherwise, when at least one upstream was judged under an entry, the status is `declared`; otherwise `pass`. `declared` lets enforce mode start, as `wsl`'s does.
+- **Detail** [DOCUMENTED]: `upstream "<id>" runs <program>, which the operator vouches for (config.enforce.declaredPrograms)`, one for each upstream judged under an entry, in `config.upstreams`' order, joined by `; `. The ID and the program are display-escaped; the program is shown at most 128 characters (127 and `…`), as `ancestor_user` shows a process name, and there are at most 16 parts.
+- **Where it appears,** exactly as `wsl`'s `declared`: the startup line's `upstream declared` (§1.6 prints a `declared` item without its detail); `metrics().copy.enforcement` and the writer record's `enforcement`, where `upstream` isn't in `failed`; `journal verify`'s writer line, `failed none` when nothing else failed. No check ID, status, field or record kind is added.
+- **`mcpack enforce check`** (§1.8) can't run `upstream` and is unchanged; an operator dry-runs a declared program's paths by giving the program and each `code` path as `--upstream-code`.
+
+**What the operator vouches for** [docs requirement: `docs/enforce-mode.md` and `docs/proxy.md`, Phase 22]:
+- MCPack doesn't learn a runtime's search path or its loader variables (`PERL5LIB`, `PYTHONPATH`, `RUBYLIB` and the like). The operator lists the folders in `code` (`perl -V`, `python3 -c 'import sys; print(sys.path)'`), and the protection is only as good as that list.
+- An argument that carries a path inside an option (`-I/home/agent/lib`, `-Mlib=/home/agent`, `--import=/home/agent/x.mjs`) isn't a path, so the argument rule doesn't judge it; nor is a declared Node's option list judged, nor the interpreter a declared `#!` script names. Declare the runtime itself, give it its script as an argument, and list what it loads in `code`.
+- A runtime-aware Python form stays a 2.1 candidate.
