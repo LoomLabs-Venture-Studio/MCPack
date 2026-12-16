@@ -87,6 +87,7 @@ import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import type { KeyProvider, KeyRing } from '../../src/keys/provider.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import { assembleEnforcing } from '../support/enforce.js';
 import type { ServingSurface } from '../../src/serve.js';
 import type { MemoryStateStore } from '../../src/state/memory-store.js';
 import type { CallerEvidenceRecord } from '../../src/state/store.js';
@@ -845,7 +846,7 @@ async function main(): Promise<number> {
       holdPrompt: run.mrtr ? 'mrtr' : 'none',
     };
     const assembled = await startAssembled(
-      assemble(config, {
+      assembleEnforcing(config, {
         ...createBuildBackend(testTools(log, counts, nudge)),
         serverInfo: { name: 'mcpack-rc18-test', version: '1.0.0' },
         store,
