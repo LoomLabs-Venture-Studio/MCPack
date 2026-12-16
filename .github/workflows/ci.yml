@@ -603,6 +603,19 @@ jobs:
       - name: Install the gate (§1.3's layout, Q3's private directory, the one grant)
         run: sudo --preserve-env=CI ./test/harness/separate-user/install-fixture.sh --node "$(command -v node)"
 
+      # Runner preparation (21A-fix8). The first real run found GitHub's image leaving /opt writable by group or others:
+      # any local user could swap /opt/mcpack-gate, so the `mode` check refused, rightly. A deployment that follows the
+      # reference layout has /opt at 0755. The proof shows the check catches the image's weakness as built, the tightening
+      # removes group and other write from only the directories it names, and the legs run the same check unchanged.
+      - name: 'Runner preparation 1: the check catches the image''s writable directories (proof, before any change)'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY ./test/harness/separate-user/prepare-runner.sh proof
+
+      - name: 'Runner preparation 2: tighten (chmod go-w) only the directories the image leaves writable, each named'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY ./test/harness/separate-user/prepare-runner.sh tighten
+
+      - name: 'Runner preparation 3: the code trees (the layout''s and Perl''s library folders) hold nothing writable by group or others'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY ./test/harness/separate-user/prepare-runner.sh trees
+
       - name: The sudo and doas vectors against real sudo and OpenDoas (and CTO note 1's sudo.conf case)
         run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/policy-vectors.ts --run
 

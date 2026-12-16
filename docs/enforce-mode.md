@@ -54,6 +54,8 @@ One machine, one gate user, one unprivileged account for the agent, and one gran
 | `/srv/mcpack-gate/private` | **mcpack-gate 0700** | `journal/`, `keys.json`, `manifest.json`, the upstream's secret file |
 | `/etc/sudoers.d/mcpack-gate` | root:root 0440 | The one grant |
 
+**`/opt` and every directory above the gate's code must not be writable by group or others.** The `mode` check judges each directory on the way to a trusted path, so a writable `/opt` lets any local user swap `/opt/mcpack-gate` and is refused. A standard system has `/opt` at 0755 root; some images, CI runners for example, leave it writable. MCPack refuses that, by design: tighten it (`sudo chmod go-w /opt`) and check the others with `stat -c '%a %U:%G %n' / /opt /srv /usr /usr/local /usr/local/sbin`. The repository's `separate-user` CI job does this on its runner and names each directory it changes.
+
 **Why `HOME` belongs to root.** Node looks for CommonJS code in `$HOME/.node_modules` and `$HOME/.node_libraries`, and MCPack judges both as code folders, present or not: every component of each path must be root's. If the gate's own `HOME` belonged to the gate's user, a tool running as that user (a proxy upstream does) could create `.node_modules` and the next start would load it. So `HOME` is root's, and everything private goes one level down, in a directory the gate user owns with no group or other access.
 
 ### Accounts
