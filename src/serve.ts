@@ -530,7 +530,7 @@ export function checkAtStartup(snapshot: MCPackConfig, internal: AssembleInterna
   if (record === undefined) throw new Error('MCPack: internal: the check needs a configuration snapshot.');
   if (record.checked) return;
   if (startupCheckApplies(snapshot)) {
-    const results = runEnforceCheck({ enforce: record.enforce }, internal.enforceIo);
+    const results = runEnforceCheck({ enforce: record.enforce, developerApprover: snapshot.developerApprover }, internal.enforceIo);
     record.results = results;
     if (modeOf(snapshot) === 'enforce') {
       const refusal = enforceFailText(results);

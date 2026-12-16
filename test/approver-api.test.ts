@@ -1045,6 +1045,8 @@ describe('AP-12 (server side): a static approver only with the developer approve
     await expect(http(false)).rejects.toThrow(
       'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode (identity.resources.mcp is set); approvers there present verified tokens.',
     );
+    // In enforce mode the separate-OS-user check refuses it first, HTTP or not (B-21A-4).
+    await expect(http(true)).rejects.toThrow(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: developer_approver \(config\.developerApprover is set; /);
   });
 
   it('refuses an unsafe or malformed developer token file when the listener starts; no error repeats the token', async () => {

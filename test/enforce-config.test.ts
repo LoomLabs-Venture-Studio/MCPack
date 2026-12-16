@@ -21,6 +21,7 @@ import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
+import type { EnforceIo } from '../src/enforce/io.js';
 import { ENFORCE_IO, enforceFixture, enforcing } from './support/enforce.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -202,22 +203,27 @@ describe('EN-9b: config.enforce is read once, in both modes, and every bound of 
 });
 
 describe('EN-9c: the check\'s stub registry fails closed; only the internal seam passes it', () => {
-  it('every ID in §1.4\'s order, each a failing stub, unless the seam says unbuilt checks pass', () => {
+  // 21A-11: a machine whose every account read fails, so the built checks fail closed too, whatever this machine is.
+  const BLIND: EnforceIo = { platform: 'unsupported', userIds: () => 'unreadable', groupIds: () => 'unreadable', groupNames: () => 'unreadable' };
+  const DECLARED = { enforce: readEnforceConfig(enforceFixture()), developerApprover: undefined };
+
+  it('every ID in §1.4\'s order, each unbuilt one a failing stub, unless the seam says unbuilt checks pass', () => {
     expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
-    const closed = runEnforceCheck({ enforce: undefined });
+    const closed = runEnforceCheck({ enforce: undefined, developerApprover: {} }, BLIND);
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    expect(closed.every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
-    expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(not built\); privileges \(not built\)/);
-    const open = runEnforceCheck({ enforce: undefined }, ENFORCE_IO);
+    expect(closed.every((result) => result.status === 'fail')).toBe(true);
+    expect(closed.filter((result) => result.detail === 'not built').map((result) => result.id)).toEqual(['owner', 'mode', 'launcher', 'upstream', 'sudo']);
+    expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(.+\); privileges \(.+\); ancestor_user \(.+\); owner \(not built\)/);
+    const open = runEnforceCheck(DECLARED, ENFORCE_IO);
     expect(open.every((result) => result.status === 'pass')).toBe(true);
     expect(enforceFailText(open)).toBeUndefined();
     // Anything but exactly true leaves the stubs closed.
-    expect(runEnforceCheck({ enforce: undefined }, { unbuiltChecksPass: 1 as unknown as boolean }).every((r) => r.status === 'fail')).toBe(true);
+    expect(runEnforceCheck({ enforce: undefined, developerApprover: {} }, { ...BLIND, unbuiltChecksPass: 1 as unknown as boolean }).every((r) => r.status === 'fail')).toBe(true);
   });
 
   it('a deployment with config.enforce and no seam fails startup with the report text; with the seam it starts', () => {
     const config = { allowAll: true, enforce: enforceFixture() };
-    expect(startupError(config)).toBe(enforceFailText(runEnforceCheck({ enforce: undefined })));
+    expect(startupError(config)).toBe(enforceFailText(runEnforceCheck(DECLARED)));
     expect(startupError(config, { enforceIo: ENFORCE_IO })).toBeUndefined();
     expect(startupError(config, { enforceIo: {} })).toMatch(/the separate-OS-user check failed/);
   });
@@ -320,7 +326,8 @@ describe('EN-9f: nothing public reaches the seam (Q2 (a); the board checkpoint)'
     const users = walk(src)
       .filter((file) => /enforceIo|EnforceIo|unbuiltChecksPass/.test(readFileSync(file, 'utf8')))
       .map((file) => file.slice(ROOT.length));
-    expect(users.sort()).toEqual(['src/enforce/check.ts', 'src/enforce/io.ts', 'src/serve.ts']);
+    expect(users.filter((file) => !file.startsWith('src/enforce/'))).toEqual(['src/serve.ts']);
+    expect(users).toEqual(expect.arrayContaining(['src/enforce/check.ts', 'src/enforce/io.ts']));
     // In serve.ts: the type import, the input member and its one use; nowhere in a config reader or a public type.
     const lines = readFileSync(join(src, 'serve.ts'), 'utf8').split('\n').filter((line) => /enforceIo|EnforceIo|unbuiltChecksPass/.test(line));
     expect(lines.length).toBeLessThanOrEqual(4);

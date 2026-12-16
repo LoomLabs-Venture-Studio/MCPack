@@ -15,7 +15,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CHECK_IDS } from '../../src/enforce/check.js';
 import { drainingLine, SUPERSEDED_EXIT_CODE } from '../../src/serve.js';
 import { lowerGenerationRefusal, sameGenerationRefusal } from '../../src/journal/file-store.js';
 import { createFileOps } from '../../src/journal/fileops.js';
@@ -180,10 +179,14 @@ describe('copies of one generation agree on what the fingerprint covers (fingerp
 describe('the mode across copies and generations (MODE)', () => {
   const WATCH: CopyTweak = { mode: 'watch' };
 
-  /** What a copy's check reports (21A-10; §1.6): the enforce copy passed its seam; the watch copy runs the stubs, which fail closed. */
+  /**
+   * What a copy's check reports (21A-10; §1.6): the enforce copy passed its seam. The watch copy has no seam, so the
+   * built checks read this machine (21A-11): what else fails depends on it, but `ancestor_user` always does (the
+   * copy's parent is the test, of the same user), and `declaration` (no `config.enforce`).
+   */
   const REPORT = {
     enforce: { checked: true, failed: [] },
-    watch: { checked: true, failed: [...CHECK_IDS] },
+    watch: { checked: true, failed: expect.arrayContaining(['ancestor_user', 'declaration']) },
   } as const;
 
   /** The journal's writer records, in order: `[generation, mode, enforcement]`. */

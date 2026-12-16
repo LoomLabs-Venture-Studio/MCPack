@@ -4,6 +4,12 @@
  *
  * @since v2.0 (Phase 21)
  */
+import { ancestorUserCheck } from './checks/ancestor-user.js';
+import { declarationCheck } from './checks/declaration.js';
+import { developerApproverCheck } from './checks/developer-approver.js';
+import { privilegesCheck } from './checks/privileges.js';
+import { rootCheck } from './checks/root.js';
+import { wslCheck } from './checks/wsl.js';
 import type { EnforceSnapshot } from './config.js';
 import type { EnforceIo } from './io.js';
 
@@ -38,7 +44,22 @@ export interface EnforceCheckResult {
 /** What a check reads: the configuration's own fields as startup normalised them. */
 export interface EnforceCheckInput {
   readonly enforce: EnforceSnapshot | undefined;
+  /** `config.developerApprover` as the snapshot holds it: set when it isn't undefined (21A-11, `developer_approver`). */
+  readonly developerApprover: unknown;
 }
+
+/** One check: its result for the configuration and the seam. It never throws. */
+type Check = (input: EnforceCheckInput, io: EnforceIo) => EnforceCheckResult;
+
+/** The checks built so far, by ID; an ID not here is still a stub. */
+const CHECKS: Partial<Record<EnforceCheckId, Check>> = {
+  root: rootCheck,
+  privileges: privilegesCheck,
+  ancestor_user: ancestorUserCheck,
+  wsl: wslCheck,
+  developer_approver: developerApproverCheck,
+  declaration: declarationCheck,
+};
 
 /** The registry's stub: fails closed, unless the seam says unbuilt checks pass (tests only). */
 function stub(id: EnforceCheckId, io: EnforceIo): EnforceCheckResult {
@@ -48,10 +69,10 @@ function stub(id: EnforceCheckId, io: EnforceIo): EnforceCheckResult {
 }
 
 /**
- * Run every check, in order. Synchronous while every check is a stub; the real ones may make it asynchronous.
+ * Run every check, in order. Synchronous: every read a check makes so far is.
  *
  * @since v2.0 (Phase 21)
  */
-export function runEnforceCheck(_input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
-  return Object.freeze(CHECK_IDS.map((id) => stub(id, io)));
+export function runEnforceCheck(input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
+  return Object.freeze(CHECK_IDS.map((id) => CHECKS[id]?.(input, io) ?? stub(id, io)));
 }
