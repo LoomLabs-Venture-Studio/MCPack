@@ -113,7 +113,8 @@ const MAX_USED_TRACKED = 100_000;
  * @since v2.0 (Phase 18)
  */
 export interface PlanRecord {
-  readonly v: 1;
+  /** 2 from 21A: judged with the engine's hold counted beside the caps' (a `v: 1` plan may have dropped it). */
+  readonly v: 1 | 2;
   readonly id: string;
   readonly principalKey: KeyedDigest;
   readonly userKey: KeyedDigest;
@@ -152,7 +153,8 @@ export interface RequestedLimits {
  * @since v2.0 (Phase 18)
  */
 export interface PlanHoldRecord {
-  readonly v: 1;
+  /** 2 from 21A, as {@link PlanRecord}. */
+  readonly v: 1 | 2;
   readonly kind: 'plan';
   readonly status: 'pending' | 'approved' | 'denied' | 'expired';
   readonly planKey: string;
@@ -713,11 +715,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     ring: LoadedKeyRing,
     base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null },
     rule: string,
+    also: readonly string[] = [],
   ): Promise<CallToolResult> => {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
     const limits = limitsFor(rulebook, base.role);
     const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
-    const full = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
+    const full = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule, ...also] }) : undefined;
     // A record its arguments (the raw profile) would push past the record limit is written without them, and says so
     // (`cut: ['args']`), so the refusal still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
     const record = full === undefined ? undefined : fitRecord(store, full, 'plan').record;
@@ -790,12 +793,20 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const decision = await runEngine(opts.riskEngine, ctx, opts.engineOptions);
       for (const hit of decision.rulesFired) fired.push(hit.id);
       if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
-      if (decision.outcome === 'hold' && !held) {
-        held = true;
-        const approver =
-          decision.hold?.approverRole ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
-        if (approver === undefined) return deny(ring, base, 'plan.no_approver');
-        (planned.approvers as string[]).push(approver);
+      if (decision.outcome === 'hold') {
+        const named = decision.hold?.approverRole;
+        if (held) {
+          // The caps hold it too (21A, A-21): one hold, so one approver set. The engine's role must be exactly the
+          // caps' roles; an engine that names none defers to them. The engine's rule IDs stay on the refusal's record.
+          if (named !== undefined && !(planned.approvers.length === 1 && planned.approvers[0] === named)) {
+            return deny(ring, base, 'plan.approvers_incompatible', decision.rulesFired.map((hit) => hit.id));
+          }
+        } else {
+          held = true;
+          const approver = named ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
+          if (approver === undefined) return deny(ring, base, 'plan.no_approver');
+          (planned.approvers as string[]).push(approver);
+        }
       }
     }
 
@@ -807,7 +818,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const used: Record<string, Required<Limits>> = {};
     for (const tool of request.tools) used[tool] = Object.freeze({ calls: 0, measure: 0 });
     const plan: PlanRecord = {
-      v: 1,
+      v: 2,
       id: planId,
       principalKey: principalDigest(principalRing(), principal),
       userKey: personDigest(ring, principal.userKey),
@@ -879,7 +890,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       }
       const callerKeys = callerKeysOf(ring, principal);
       const record = (countsUntil: number): PlanHoldRecord => ({
-        v: 1,
+        v: 2,
         kind: 'plan',
         status: 'pending',
         planKey,

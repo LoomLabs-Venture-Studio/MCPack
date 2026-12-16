@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { canonicalise } from '../src/canonical.js';
@@ -25,13 +26,14 @@ import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { open, sealAd, SealCounter, SealLimitError } from '../src/crypto/seal.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
-import { admitCallHold, createHoldAdmission, DEFAULT_HOLD_TTL_MS, heldText, holdFacts } from '../src/holds/admit.js';
+import { admitCallHold, createHoldAdmission, DEFAULT_HOLD_TTL_MS, heldText, holdFacts, holdFitBytes } from '../src/holds/admit.js';
 import { createCheckBack } from '../src/holds/check-back.js';
 import {
   callerKeysOf,
   contentHashOf,
   createHoldStore,
   holdKeyOf,
+  holdRulesDigestOf,
   requestKeyOf,
   resultKeyOf,
   sealCounterKey,
@@ -39,7 +41,7 @@ import {
   truncateResult,
   TRUNCATED_RESULT_TEXT,
 } from '../src/holds/hold-store.js';
-import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredExecution, StoredRequest } from '../src/holds/hold-store.js';
+import type { CallHoldRecord, EngineRun, HoldStore, HoldStoreOptions, StoredExecution, StoredRequest } from '../src/holds/hold-store.js';
 import { dutyKey } from '../src/journal/duties.js';
 import type { DutyHandle } from '../src/journal/duties.js';
 import { nodeRawFs } from '../src/journal/fileops.js';
@@ -63,7 +65,7 @@ import { createGateClock, createMemoryStateStore } from '../src/state/memory-sto
 import { noteEngineHits } from '../src/engine/rule-engine.js';
 import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
 import type { NormalisedRulebook } from '../src/rulebook/types.js';
-import { buildCallerEvidence, committedBytesOf } from '../src/state/records.js';
+import { buildCallerEvidence, committedBytesOf, recordBytesOf } from '../src/state/records.js';
 import type { EvidenceProfile } from '../src/evidence/profile.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
@@ -277,7 +279,8 @@ describe('hold admission (stage 8)', () => {
     const [[key, record]] = await callHolds(f);
     expect(key).not.toContain(body.hold_id);
     expect(JSON.stringify(record)).not.toContain(body.hold_id);
-    expect(record).toMatchObject({ status: 'pending', tool: 'push', approverRole: 'lead', holdRules: ['push.force'], resultSeals: 8 });
+    expect(record).toMatchObject({ status: 'pending', tool: 'push', approverRole: 'lead', v: 2, holdRulesDigest: holdRulesDigestOf({ rules: ['push.force'] }), resultSeals: 8 });
+    expect(record).not.toHaveProperty('holdRules');
     expect(f.holdStore.holdIdOf(key, record)).toBe(body.hold_id);
 
     // The sealed request opens under the request key, with the salted digests and the idempotency key inside.
@@ -1969,5 +1972,234 @@ describe('a call hold whose commit did not resolve (21A-08b; draft 2.7)', () => 
     expect(plain(textOf(outcome.result))).toBe(GENERIC_REFUSAL_TEXT);
     expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired[0])).toEqual([rule]);
     expect(await callHolds(f)).toHaveLength(0);
+  });
+});
+
+// ─── Two sources holding for different approver roles (21A-16a; contracts draft 4) ─────────────────────────
+
+describe('two sources holding (21A-16a, draft 4)', () => {
+  const RULES_ENGINE = { name: 'mcpack-rules', version: '1' };
+  const CONFIGURED = { name: 'engine', version: '1' };
+  /** A hold decision of `member` with its own rule IDs and role (`null`: none named), its full list noted. */
+  const holder = (h: LimitsHarness, member: 'rules' | 'engine', ids: readonly string[], role: string | null = 'lead', found: readonly string[] = ids): EngineRun => {
+    const base = h.decision(ids, member === 'rules' ? RULES_ENGINE : CONFIGURED, found);
+    const made = Object.freeze({ ...base, hold: { reason: 'test', ...(role === null ? {} : { approverRole: role }) } }) as Decision;
+    noteEngineHits(made, found, ids);
+    return { member, decision: made };
+  };
+  /** A decision that allowed (an engine that ran and didn't hold). */
+  const allowed = (h: LimitsHarness, member: 'rules' | 'engine'): EngineRun => ({
+    member,
+    decision: Object.freeze({ outcome: 'allow' as const, decisionId: h.decisionId, policyHash: `sha384:${'0'.repeat(96)}`, engine: member === 'rules' ? RULES_ENGINE : CONFIGURED, scores: {}, rulesFired: [] }) as Decision,
+  });
+  const admitRuns = (h: LimitsHarness, runs: readonly EngineRun[], call = h.staged({ note: 'a' })) => {
+    const first = runs.find((run) => run.decision.outcome === 'hold')!;
+    return h.admit(call, first.decision, runs);
+  };
+  const holdOf = async (h: LimitsHarness): Promise<CallHoldRecord> => (await h.all<CallHoldRecord>('hold/'))[0]!;
+
+  it('AP: the same role from both holders: one hold, one approval; rulesFired is the union in firing order without repeats; the hold keeps one digest, v: 2, no IDs', async () => {
+    const h = limitsHarness({ roles: ['lead'] });
+    const runs = [holder(h, 'rules', ['a', 'b']), holder(h, 'engine', ['b', 'c'])];
+    expect(statusOf(await admitRuns(h, runs))).toBe('held');
+    expect(await h.written()).toEqual({ holds: 1, requests: 1, events: 1 });
+    expect((await h.phase('held'))[0]!.rulesFired).toEqual(['a', 'b', 'c']);
+    const record = await holdOf(h);
+    expect(record).toMatchObject({ v: 2, approverRole: 'lead', holdRulesDigest: holdRulesDigestOf({ rules: ['a', 'b'], engine: ['b', 'c'] }) });
+    expect(record).not.toHaveProperty('holdRules');
+  });
+
+  it('AP: the digest has one member per engine that ran: null for one that ran and did not hold, [] for a hold with no hits, sorted distinct IDs otherwise', async () => {
+    const cases: [string, (h: LimitsHarness) => EngineRun[], Record<string, string[] | null>][] = [
+      ['rules holds, engine allowed', (h) => [holder(h, 'rules', ['z', 'a', 'a']), allowed(h, 'engine')], { rules: ['a', 'z'], engine: null }],
+      ['engine holds with no hits', (h) => [allowed(h, 'rules'), holder(h, 'engine', [])], { rules: null, engine: [] }],
+      ['the engine alone ran', (h) => [holder(h, 'engine', ['r'])], { engine: ['r'] }],
+    ];
+    const digests = new Set<string>();
+    for (const [, build, members] of cases) {
+      const h = limitsHarness({ roles: ['lead'] });
+      expect(statusOf(await admitRuns(h, build(h)))).toBe('held');
+      const digest = (await holdOf(h)).holdRulesDigest;
+      expect(digest).toBe(holdRulesDigestOf(members));
+      digests.add(digest!);
+    }
+    expect(digests.size).toBe(3);
+    expect(holdRulesDigestOf({ engine: null })).not.toBe(holdRulesDigestOf({ engine: [] }));
+  });
+
+  it('AP: holders naming different roles are refused hold.approvers_incompatible: that rule first, then every engine\'s hits in firing order, the content hash as argHash; nothing stored', async () => {
+    const h = limitsHarness({ roles: ['lead', 'finance'] });
+    const args = { note: 'a' };
+    const out = await admitRuns(h, [holder(h, 'rules', ['a', 'b']), holder(h, 'engine', ['c'], 'finance')], h.staged(args));
+    expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await h.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    const [denied] = await h.phase('denied');
+    expect(denied).toMatchObject({ outcome: 'deny', holdId: null, rulesFired: ['hold.approvers_incompatible', 'a', 'b', 'c'], argHash: contentHashOf(h.content, 'x', canonicalise(args)) });
+    // An engine that only allowed, with hits of its own, is listed too (every engine's hits), and doesn't make the roles differ.
+    const g = limitsHarness({ roles: ['lead', 'finance'] });
+    const noisy = allowed(g, 'rules');
+    const withHits = { member: 'rules' as const, decision: Object.freeze({ ...noisy.decision, rulesFired: [{ id: 'q', severity: 'high' as const }] }) as Decision };
+    expect(statusOf(await admitRuns(g, [withHits, holder(g, 'engine', ['c'])]))).toBe('held');
+    expect((await g.phase('held'))[0]!.rulesFired).toEqual(['c']);
+  });
+
+  it('AP: a holder with no role where the rule names none is refused hold.no_approver, whichever holder it is', async () => {
+    for (const order of ['second', 'first'] as const) {
+      const h = limitsHarness({ roles: ['lead'] });
+      // A tool with no rulebook entry: the roles are the decisions' own.
+      const call = { ...h.staged({ note: 'a' }), tool: 'unlisted' } as StagedCall;
+      const named = holder(h, 'rules', ['a'], 'lead');
+      const none = holder(h, 'engine', ['b'], null);
+      const out = await admitRuns(h, order === 'second' ? [named, none] : [none, named], call);
+      expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
+      expect((await h.phase('denied'))[0]!.rulesFired).toEqual(['hold.no_approver']);
+      expect(await h.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    }
+    // A holder naming none defers to the rule's role: both holders hold for the rule's.
+    const ok = limitsHarness({ roles: ['lead'] });
+    expect(statusOf(await admitRuns(ok, [holder(ok, 'rules', ['a'], null), holder(ok, 'engine', ['b'], null)]))).toBe('held');
+  });
+
+  it('AP: the union is counted across holders on their full lists: 16 held (shared IDs once), 17 refused hold.too_many_rules, though each list alone is 16 or fewer', async () => {
+    const ids = asciiRules(18);
+    const ok = limitsHarness({ roles: ['lead'] });
+    expect(statusOf(await admitRuns(ok, [holder(ok, 'rules', ids.slice(0, 9)), holder(ok, 'engine', ids.slice(7, 16))]))).toBe('held');
+    expect((await ok.phase('held'))[0]!.rulesFired).toEqual(ids.slice(0, 16));
+    const over = limitsHarness({ roles: ['lead'] });
+    const out = await admitRuns(over, [holder(over, 'rules', ids.slice(0, 9)), holder(over, 'engine', ids.slice(8, 17))]);
+    expect(plain(textOf(out))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await over.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    const [denied] = await over.phase('denied');
+    expect(denied!.rulesFired[0]).toBe('hold.too_many_rules');
+    expect(denied!.rulesFired).toHaveLength(16);
+    expect(denied!.cut).toEqual(['rulesFired']);
+    // A configured engine's 17 hits, capped to 16 by its own cut, count in full beside the rule engine's one.
+    const capped = limitsHarness({ roles: ['lead'] });
+    const engineRun = holder(capped, 'engine', ids.slice(0, 16), 'lead', ids.slice(0, 17));
+    expect(plain(textOf(await admitRuns(capped, [holder(capped, 'rules', ['solo']), engineRun])))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await capped.phase('denied'))[0]!.rulesFired[0]).toBe('hold.too_many_rules');
+  });
+
+  it('AP: the rule\'s alternates are stored only when the hold\'s role is the rule\'s own; an engine-chosen role approves alone', async () => {
+    const own = limitsHarness({ roles: ['lead', 'finance', 'controller'], alsoApprovedBy: ['controller'] });
+    expect(statusOf(await admitRuns(own, [holder(own, 'rules', ['a'], 'lead'), holder(own, 'engine', ['b'], 'lead')]))).toBe('held');
+    expect(await holdOf(own)).toMatchObject({ approverRole: 'lead', alsoApprovedBy: ['controller'] });
+    const chosen = limitsHarness({ roles: ['lead', 'finance', 'controller'], alsoApprovedBy: ['controller'] });
+    expect(statusOf(await admitRuns(chosen, [holder(chosen, 'engine', ['b'], 'finance')]))).toBe('held');
+    expect(await holdOf(chosen)).toMatchObject({ approverRole: 'finance', alsoApprovedBy: [] });
+    // Two holders that both name the other role: the same.
+    const both = limitsHarness({ roles: ['lead', 'finance', 'controller'], alsoApprovedBy: ['controller'] });
+    expect(statusOf(await admitRuns(both, [holder(both, 'rules', ['a'], 'finance'), holder(both, 'engine', ['b'], 'finance')]))).toBe('held');
+    expect(await holdOf(both)).toMatchObject({ approverRole: 'finance', alsoApprovedBy: [] });
+  });
+
+  it('H2 and H5 (draft 5.3) with the rules split between two holders any way: the same held record, the same bytes, nothing refused', async () => {
+    const WORST = worstText(PERSISTED_LIMITS.roleBytes);
+    const names = { role: WORST, engine: { name: WORST, version: WORST }, rules: worstRules(16), scoreNames: worstRules(16) };
+    for (const split of [0, 1, 8, 15, 16]) {
+      const h = limitsHarness({ profile: 'facts', tool: worstText(128), roles: [WORST] });
+      const call = h.staged({ note: 'a' }, { role: names.role, scores: scoresOf(names.scoreNames) });
+      const a = h.decision(names.rules.slice(0, split), names.engine, names.rules.slice(0, split));
+      const b = h.decision(names.rules.slice(split), names.engine, names.rules.slice(split));
+      const runs: EngineRun[] = [{ member: 'rules', decision: a }, { member: 'engine', decision: b }];
+      expect(statusOf(await h.admit(call, split === 0 ? b : a, runs))).toBe('held');
+      const [held] = await h.phase('held');
+      expect(held!.cut).toEqual(['scores']);
+      expect(held!.rulesFired).toEqual(names.rules);
+      expect(h.bytes(held!)).toBe(FIGURES.H2);
+    }
+    const raw = limitsHarness({ roles: [WORST] });
+    const call = raw.staged(argsOfBytes('x', PERSISTED_LIMITS.heldRequestBytes), { role: names.role, scores: scoresOf(names.scoreNames) });
+    const ascii16 = asciiRules(16);
+    const a = raw.decision(ascii16.slice(0, 5), names.engine, ascii16.slice(0, 5));
+    const b = raw.decision(ascii16.slice(5), names.engine, ascii16.slice(5));
+    expect(statusOf(await raw.admit(call, a, [{ member: 'rules', decision: a }, { member: 'engine', decision: b }]))).toBe('held');
+    const [held] = await raw.phase('held');
+    expect(held!.cut).toEqual(['scores']);
+    expect(raw.bytes(held!)).toBe(FIGURES.H5);
+  });
+});
+
+// ─── The stored hold at its largest, proven at startup (limit 4; vector HS; 21A-16a) ──────────────────────
+
+describe('the startup proof of the stored hold (draft 5.3 "Hold limits" 4; vector HS)', () => {
+  const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+  const WORST = worstText(PERSISTED_LIMITS.roleBytes);
+  const TOOL = worstText(PERSISTED_LIMITS.toolNameBytes);
+  /** The nth worst-escaped alternate: 64 control characters, the last one telling them apart. */
+  const alternate = (n: number): string => `${worstText(63)}${String.fromCharCode(2 + n)}`;
+  const start = (alternates: readonly string[], tool = TOOL) => {
+    const tools = [{ name: tool, description: 'd', inputSchema: { type: 'object' as const }, handler: async () => 'ok' }];
+    const roles: Record<string, { tools: string[] }> = { [WORST]: { tools: [tool] } };
+    for (const name of alternates) roles[name] = { tools: [tool] };
+    return assembleEnforcing(
+      {
+        roles,
+        keys: { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') },
+        rulebook: {
+          version: 1,
+          tools: { [tool]: { needsPlan: false, effect: 'e', hold: { approvalThreshold: 0, approverRole: WORST, alsoApprovedBy: alternates }, sideEffects: 'none' } },
+          planApproverRole: WORST,
+          planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } },
+        },
+      } as never,
+      { ...createBuildBackend(tools as never), serverInfo: { name: 'hs', version: '1.0.0' }, store: createTestMemoryStateStore() },
+    );
+  };
+  const alts = (n: number): string[] => Array.from({ length: n }, (_, i) => alternate(i));
+
+  it('HS: a tool of 128 control characters under worst-escaped roles starts with 0 to 4 alternates and 5 refuses startup with the fixed text and the figure', () => {
+    // 14,822 with none, 386 for the first alternate and 387 for each after (a comma): 16,369 with 4, 16,756 with 5.
+    expect([0, 1, 2, 3, 4, 5].map((n) => holdFitBytes(TOOL, [WORST], alts(n)))).toEqual([14_822, 15_208, 15_595, 15_982, 16_369, 16_756]);
+    for (const n of [0, 1, 4]) start(alts(n)).handle.destroy();
+    expect(() => start(alts(5))).toThrow(
+      `MCPack: config.rulebook.tools[${JSON.stringify(TOOL)}]: a hold of this tool might not fit the journal's record limit (16756 bytes at its largest); shorten its role names or list fewer alsoApprovedBy roles.`,
+    );
+  });
+
+  it('HS: 16,384 bytes at the largest starts, 16,385 refuses (the limit is inclusive)', () => {
+    // Five alternates, the fifth shortened to the byte: a plain name of 12 characters makes 16,384, one of 13 makes 16,385.
+    const exact = [...alts(4), 'p'.repeat(12)];
+    const over = [...alts(4), 'p'.repeat(13)];
+    expect(holdFitBytes(TOOL, [WORST], exact)).toBe(PERSISTED_LIMITS.recordBytes);
+    expect(holdFitBytes(TOOL, [WORST], over)).toBe(PERSISTED_LIMITS.recordBytes + 1);
+    start(exact).handle.destroy();
+    expect(() => start(over)).toThrow(/\(16385 bytes at its largest\)/);
+  });
+
+  it('HS: a tool whose rule can not hold is not measured, and every tool is when a risk engine is configured', () => {
+    // The check is the rulebook tool's: a tool with no `hold` has no alternates and is not refused for a long name.
+    const tool = worstText(128);
+    const tools = [{ name: tool, description: 'd', inputSchema: { type: 'object' as const }, handler: async () => 'ok' }];
+    const base = {
+      roles: { [WORST]: { tools: [tool] } },
+      keys: { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') },
+    };
+    const rulebook = { version: 1, tools: { [tool]: { needsPlan: false } }, planApproverRole: WORST, planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } } };
+    const input = () => ({ ...createBuildBackend(tools as never), serverInfo: { name: 'hs', version: '1.0.0' }, store: createTestMemoryStateStore() });
+    const quiet = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    assembleEnforcing({ ...base, rulebook } as never, input()).handle.destroy();
+    quiet.mockRestore();
+    // With a risk engine and no rulebook every tool is measured: the largest hold with no alternates fits.
+    const engine = { name: 'e', version: '1', evaluateCall: () => ({}) } as unknown as RiskEngine;
+    assembleEnforcing({ ...base, riskEngine: engine } as never, input()).handle.destroy();
+  });
+
+  it('HS: the startup bound is no smaller than a real hold at its largest (the real sealing, the real fields; eight executions)', async () => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan });
+    const [[key, record]] = await callHolds(f);
+    const at = record.createdAt;
+    const execution = { id: 'x'.repeat(64), attempt: 1, startedAt: at, reservedAt: at, deadline: at, outcome: 'settled_not_done' as const, errorClass: 'handler_timeout' as const, finishedAt: at, opKey: `op/hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}` };
+    const largest = {
+      ...record,
+      status: 'uncertain',
+      executions: Array.from({ length: PERSISTED_LIMITS.attempts }, (_, i) => ({ ...execution, attempt: i + 1 })),
+      decided: { decision: 'approve', approverKey: `hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}`, approverRole: 'lead', at },
+      deadLetterUntil: at, refusal: 'request_unreadable', genericAnswer: true, finishedAt: at, resultUntil: at, tombstoneUntil: at,
+    };
+    expect(record.v).toBe(2);
+    expect(recordBytesOf(key, largest)).toBeLessThanOrEqual(holdFitBytes('push', ['agent', 'lead'], []));
   });
 });

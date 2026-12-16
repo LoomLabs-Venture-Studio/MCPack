@@ -50,11 +50,15 @@
  *
  * @since v2.0 (Phase 18)
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { DEFAULT_HASH_ALG, keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
+import type { Decision } from '../engine/risk-engine.js';
+import { engineHitsOf, RULE_ENGINE } from '../engine/rule-engine.js';
+import { parseDigest } from '../journal/format.js';
 import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
@@ -232,6 +236,85 @@ export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest, alg: Hash
   return hash.startsWith(`hmac-${alg}:${ring.active.id}:`) ? hash : null;
 }
 
+// ─── Two sources holding (21A-16a; contracts draft 4) ───────────────────────────
+
+/** Which source held: the built-in rule engine (`rules`) or `config.riskEngine` (`engine`). */
+export type EngineMember = 'rules' | 'engine';
+
+/** One engine's answer at stage 7 (or at a run's re-check), with the source it came from. */
+export interface EngineRun {
+  readonly member: EngineMember;
+  readonly decision: Decision;
+}
+
+/** The `member` of a decision that arrived without its run (a direct admission): the built-in engine names itself. */
+export const memberOf = (decision: Decision): EngineMember => (decision.engine.name === RULE_ENGINE.name ? 'rules' : 'engine');
+
+/** The runs of the engines that decided `hold`, in firing order. */
+export const holdersOf = (runs: readonly EngineRun[]): readonly EngineRun[] => runs.filter((run) => run.decision.outcome === 'hold');
+
+/**
+ * The distinct IDs of every hit an engine returned, sorted: its full list before any cap (`engineHitsOf`), else the
+ * listed ones.
+ */
+export function fullRuleIds(decision: Decision): readonly string[] {
+  return engineHitsOf(decision)?.holdIds ?? [...new Set(decision.rulesFired.map((hit) => hit.id))].sort();
+}
+
+/** The distinct IDs of every holder's full list: what the hold limit of 16 counts. */
+export const holdUnionSize = (holders: readonly EngineRun[]): number => new Set(holders.flatMap((run) => fullRuleIds(run.decision))).size;
+
+/** A holder's approver role: its own `hold.approverRole`, else the tool rule's; undefined when neither names one. */
+export const holderRole = (run: EngineRun, rule: { readonly hold?: { readonly approverRole: string } } | undefined): string | undefined =>
+  run.decision.hold?.approverRole ?? rule?.hold?.approverRole;
+
+/**
+ * One member per engine that ran: `null` when it ran and didn't hold, else the sorted distinct IDs of its full list
+ * (`[]` for a hold with no hits). An engine that didn't run has no member, so a removed or added engine differs.
+ */
+export function holdMembersOf(runs: readonly EngineRun[]): Readonly<Record<string, readonly string[] | null>> {
+  const members: Record<string, readonly string[] | null> = {};
+  for (const run of runs) members[run.member] = run.decision.outcome === 'hold' ? fullRuleIds(run.decision) : null;
+  return members;
+}
+
+/** The digest of {@link holdMembersOf}, in hash method `alg` (the active one when a hold is made, the stored one's at a run). */
+export function holdRulesDigestOf(members: Readonly<Record<string, readonly string[] | null>>, alg: HashAlg = DEFAULT_HASH_ALG): Digest {
+  return `${alg}:${createHash(alg).update(canonicalise(members), 'utf8').digest('hex')}`;
+}
+
+/**
+ * FU-13 across holders (contracts draft 4, "At the re-check"): whether what the engines say now is exactly the hold the
+ * approver answered. Nothing holding passes (the rules relaxed). Otherwise every holder names one role and it is the
+ * stored one, the union of the holders' full lists is at most 16, and the digest of every engine's fresh member, made in
+ * the method the stored digest names, equals the stored one. A `v: 1` hold has no digest and never passes.
+ */
+export function sameHold(
+  record: Pick<CallHoldRecord, 'approverRole' | 'holdRulesDigest'>,
+  runs: readonly EngineRun[],
+  rule: { readonly hold?: { readonly approverRole: string } } | undefined,
+): boolean {
+  const holders = holdersOf(runs);
+  if (holders.length === 0) return true;
+  const roles = new Set(holders.map((run) => holderRole(run, rule)));
+  if (roles.size !== 1 || !roles.has(record.approverRole)) return false;
+  if (holdUnionSize(holders) > PERSISTED_LIMITS.rulesFired) return false;
+  const alg = parseDigest(record.holdRulesDigest)?.alg;
+  return alg !== undefined && holdRulesDigestOf(holdMembersOf(runs), alg) === record.holdRulesDigest;
+}
+
+/**
+ * The alternates that may also decide a hold: its `alsoApprovedBy` when it is the rule's own role that holds (a `v: 2`
+ * hold stores it already filtered), never beside an engine-chosen role. A `v: 1` hold can't say how many engines held
+ * it, so its alternates apply only under the rule's own role (contracts draft 4, N6).
+ */
+export function alternatesOf(
+  record: Pick<CallHoldRecord, 'v' | 'approverRole' | 'alsoApprovedBy'>,
+  rule: { readonly hold?: { readonly approverRole: string } } | undefined,
+): readonly string[] {
+  return record.v === 2 || rule?.hold?.approverRole === record.approverRole ? record.alsoApprovedBy : [];
+}
+
 /** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
 export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
 
@@ -290,7 +373,11 @@ export type HoldRefusal =
  * @since v2.0 (Phase 18)
  */
 export interface CallHoldRecord {
-  readonly v: 1;
+  /**
+   * 2 from 21A: `holdRulesDigest` in place of `holdRules`, and `alsoApprovedBy` already filtered to a hold whose role is
+   * the rule's own (contracts draft 4). A `v: 1` record, from before, still reads.
+   */
+  readonly v: 1 | 2;
   readonly kind: 'call';
   readonly status: HoldStatus;
   /** The keyed digest of the caller's `quotaKey` ({@link principalDigest}); never the raw key (R1-C-4). */
@@ -307,7 +394,13 @@ export interface CallHoldRecord {
   readonly approverRole: string;
   readonly alsoApprovedBy: readonly string[];
   readonly callerKeys: CallerKeys;
-  readonly holdRules: readonly string[];
+  /** `v: 1` only: the rule IDs of the first holder. */
+  readonly holdRules?: readonly string[];
+  /**
+   * `v: 2` only: the digest, in the hash method it names, of what each engine that ran at stage 7 said
+   * ({@link holdMembersOf}), so FU-13 compares every holder on its own at the run ({@link sameHold}).
+   */
+  readonly holdRulesDigest?: Digest;
   readonly tenant?: string;
   readonly createdAt: number;
   readonly expiresAt: number;

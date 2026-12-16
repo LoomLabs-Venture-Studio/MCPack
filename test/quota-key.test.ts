@@ -143,11 +143,14 @@ async function committedOldJournal(): Promise<OldJournal> {
 
 /**
  * Draft §8.1's test, on a journal from before the rename: it restarts,
- * HoldView reads the call hold and the plan hold, the held call runs once
- * and completes, then a principal-key switch recomputes both stored
+ * HoldView reads the call hold and the plan hold, the held call (a `v: 1` hold
+ * since 21A-16a) is decided and ends `rules.other_hold`, then a principal-key switch recomputes both stored
  * requests' pseudonyms, and both are still decided under the new key.
  */
-async function restartRunAndSwitch(old: OldJournal): Promise<void> {
+async function restartRunAndSwitch(old: OldJournal, v1: boolean): Promise<void> {
+  /** What deciding the call hold answers: a pre-21A hold ends `rules.other_hold`; one made here runs. */
+  const answer = v1 ? ({ ok: true, status: 'refused', refusal: 'rules_changed' } as const) : ({ ok: true, status: 'executing' } as const);
+  const ran = (id: string, amount: number) => (v1 ? [] : [{ tool: 'issue_refund', args: { invoice_id: id, amount } }]);
   const { home: h, keys, run, pending, plan } = old;
   let g = await startGate(h, { keys });
   // What the journal holds: each sealed principal names budgetKey, and no quotaKey.
@@ -165,18 +168,19 @@ async function restartRunAndSwitch(old: OldJournal): Promise<void> {
   expect(planView).toMatchObject({ kind: 'plan', status: 'pending', requester: requesterOf(ALICE) });
   expect(planView.statement).toBeDefined();
 
-  // The held call runs once and completes, under the caller its sealed request names.
-  expect(await g.decide(BOB, run)).toEqual({ ok: true, status: 'executing' });
+  // The held call is read and decided under the caller its sealed request names. It is a pre-21A (`v: 1`) hold, which
+  // can't say how many engines held it: its run ends `rules.other_hold` and nothing runs (21A-16a; draft 4).
+  expect(await g.decide(BOB, run)).toEqual(answer);
   await g.settled();
-  expect(g.calls).toEqual([{ tool: 'issue_refund', args: { invoice_id: 'inv-1', amount: 15_000 } }]);
-  expect((await g.record(run))!.status).toBe('completed');
+  expect(g.calls).toEqual(ran('inv-1', 15_000));
+  expect((await g.record(run))!.status).toBe(v1 ? 'refused' : 'completed');
   await g.close();
   const { records, chain, verifyExit } = await journalEvidence(h, keys);
   expect(chain.ok).toBe(true);
   expect(verifyExit).toBe(0);
-  // The run's records carry the caller's pseudonym, computed from the quota key the sealed request names.
-  const authorized = records.filter((r) => r.record['phase'] === 'authorized').at(-1)!.record;
-  expect(authorized['principalKey']).toBe(principalDigest(keys.principal, ALICE));
+  // The decision's records carry the caller's pseudonym, computed from the quota key the sealed request names.
+  const approval = records.filter((r) => r.record['phase'] === (v1 ? 'approval' : 'authorized')).at(-1)!.record;
+  expect(approval['principalKey']).toBe(principalDigest(keys.principal, ALICE));
 
   // A principal-key switch recomputes both stored requests' pseudonyms; the completed call's request is gone.
   const switched: GateKeys = { content: keys.content, principal: ring(key('p2'), [keys.principal.active]), request: keys.request };
@@ -187,21 +191,21 @@ async function restartRunAndSwitch(old: OldJournal): Promise<void> {
   expect((await g.record(pending))!.principalKey).toBe(pseudonym);
   expect((await g.store.get<PlanHoldRecord>(holdKeyOf(keys.content, plan), { fresh: true }))!.value.principalKey).toBe(pseudonym);
 
-  // Both are still decided, and the call runs, under the new principal key.
-  expect(await g.decide(BOB, pending)).toEqual({ ok: true, status: 'executing' });
+  // Both are still decided under the new principal key (the call, a `v: 1` hold, ends as above).
+  expect(await g.decide(BOB, pending)).toEqual(answer);
   await g.settled();
-  expect(g.calls).toEqual([{ tool: 'issue_refund', args: { invoice_id: 'inv-2', amount: 16_000 } }]);
+  expect(g.calls).toEqual(ran('inv-2', 16_000));
   expect(await g.decide(BOB, plan)).toEqual({ ok: true, status: 'approved' });
   await g.close();
 }
 
 describe('a journal written before the rename (draft §8.1)', () => {
   it('the journal the code at c6c6c96 wrote: it restarts, HoldView reads the call and plan holds, the held call runs once, and a principal-key switch recomputes both', async () => {
-    await restartRunAndSwitch(await committedOldJournal());
+    await restartRunAndSwitch(await committedOldJournal(), true);
   });
 
   it('a journal made here with every sealed principal in the old shape: the same', async () => {
-    await restartRunAndSwitch(await generatedOldJournal());
+    await restartRunAndSwitch(await generatedOldJournal(), false);
   });
 });
 

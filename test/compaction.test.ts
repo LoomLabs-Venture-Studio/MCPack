@@ -53,6 +53,7 @@ import {
   SEALED_DATA_COMPACTION_MS,
   sealSnapshot,
   SIZE_TRIGGER,
+  stateFits,
   SNAPSHOT_TEMP_FILE,
   switchStateTags,
   WRITERS_KEY,
@@ -895,6 +896,19 @@ describe('compaction: when it runs', () => {
     expect(duty.held).toBe(false);
     await duty.tick();
     await store.close();
+  });
+
+  it('21A-16a: a v: 2 hold\'s holdRulesDigest is tagged as a digest, so a change of hash method reads it by the method it names', () => {
+    const digest = `sha384:${'2'.repeat(96)}`;
+    const hold = { contentHash: tag(), statementDigest: `sha384:${'1'.repeat(96)}`, holdRulesDigest: digest };
+    expect(switchStateTags('hold/x', hold)!.tags).toContainEqual({ field: 'holdRulesDigest', value: digest, purpose: 'digest' });
+    const setting = (alg: 'sha384' | 'sha512') => ({ alg, contentKeyId: 'k1', principalKeyId: 'p1' }) as const;
+    // Made under sha384, it fits a sha384 setting and not a sha512 one (the record is then carried, as its statement is).
+    const withoutOther = { holdRulesDigest: digest };
+    expect(stateFits('hold/x', withoutOther, setting('sha384'))).toBe(true);
+    expect(stateFits('hold/x', withoutOther, setting('sha512'))).toBe(false);
+    // A v: 1 hold has none.
+    expect(switchStateTags('hold/x', { contentHash: tag() })!.tags.map((t) => t.field)).toEqual(['contentHash']);
   });
 
   it('the state tag source names hold content hashes and keyed window names, nothing else', () => {

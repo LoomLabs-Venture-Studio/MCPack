@@ -65,6 +65,7 @@ import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { deadLetterRetentionMs } from './holds/hold-store.js';
+import { holdFitBytes } from './holds/admit.js';
 import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
@@ -687,6 +688,9 @@ export function assemble(
           keys: config.keys !== undefined,
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
+  // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
+  // refuses startup, so admission's own check of it is only a guard.
+  if (gated) assertHoldsFit(names, Object.keys(roles ?? {}), rulebook, config.riskEngine !== undefined);
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
   const toolSource: ToolSource = Object.freeze({
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
@@ -1213,6 +1217,31 @@ function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, id
     throw new Error(`MCPack: config.developerApprover.tokenFile must name the token file, but it is ${describeValue(tokenFile)}.`);
   }
   return Object.freeze({ principal: createStaticPrincipal(config), role: config.role, tokenFile });
+}
+
+/**
+ * Contracts draft 5.3, "Hold limits" 4 (vector HS): every tool whose rule can hold (a `hold` in its rule; every tool when a
+ * risk engine is configured) must have a largest stored hold, with the longest configured role as caller's and approver's
+ * and the rule's alternates, within the journal's record limit. Else startup is refused, so the hold admission checks at
+ * its largest is only a guard.
+ */
+function assertHoldsFit(
+  names: readonly string[],
+  roles: readonly string[],
+  rulebook: NormalisedRulebook | undefined,
+  riskEngine: boolean,
+): void {
+  for (const tool of names) {
+    const rule = rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
+    if (rule?.hold === undefined && !riskEngine) continue;
+    const bytes = holdFitBytes(tool, roles, rule?.hold?.alsoApprovedBy ?? []);
+    if (bytes > PERSISTED_LIMITS.recordBytes) {
+      throw new Error(
+        `MCPack: config.rulebook.tools[${JSON.stringify(tool)}]: a hold of this tool might not fit the journal's record limit ` +
+          `(${bytes} bytes at its largest); shorten its role names or list fewer alsoApprovedBy roles.`,
+      );
+    }
+  }
 }
 
 /**

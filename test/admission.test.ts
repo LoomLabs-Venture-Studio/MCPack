@@ -800,19 +800,19 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     };
   };
 
-  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,694 bytes of JSON is held and one of 9,695 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
+  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,601 bytes of JSON is held and one of 9,602 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
     const outcome = async (bytes: number) => {
       const g = await startGate(await journalHome(), { keys: longKeys(), ...withApprovers(approvers(bytes)) });
       return { g, outcome: await attempt(g, ALICE, 'x') };
     };
-    const over = await outcome(9_695);
+    const over = await outcome(9_602);
     try {
       expect(over.outcome).toEqual({ refused: expect.arrayContaining(['record_too_large']) });
       writerRefusedNothing(over.g);
     } finally {
       await over.g.close();
     }
-    const { g, outcome: held } = await outcome(9_694);
+    const { g, outcome: held } = await outcome(9_601);
     try {
       expect(held).toEqual({ held: expect.any(String) });
       await approveAll(g, [(held as { held: string }).held]);

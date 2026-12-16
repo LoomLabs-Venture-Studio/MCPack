@@ -61,6 +61,7 @@ import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
 import type { GateMode, Principal, RuleHit } from '../contracts.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import type { EngineRun } from '../holds/hold-store.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { createRuleEngine, engineHitsOf } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
@@ -318,7 +319,7 @@ export interface PipelineHooks {
    * Stage 8 (18-10: `createHoldAdmission`, which answers `HeldResult`).
    * Default without the hook: the generic refusal, so a hold fails closed.
    */
-  admitHold?(call: StagedCall, decision: Decision): CallToolResult | Promise<CallToolResult>;
+  admitHold?(call: StagedCall, decision: Decision, runs?: readonly EngineRun[]): CallToolResult | Promise<CallToolResult>;
   /**
    * Direct-call reconcile (ADR-003 §5.9), after stage 5, only for a request
    * carrying an operation ID: the recorded outcome, a claim to complete an
@@ -707,6 +708,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     let staged: StagedCall = base;
     let fired: string[] = [];
     let held: Decision | undefined;
+    // Stage 7's answers, one per engine that ran: every holder counts (contracts draft 4), not the first only.
+    let runs: EngineRun[] = [];
     let attempt = 0;
     // D9 (19-09): the journal's answer when it can't record the call.
     let blocked: { readonly rule: string } | undefined;
@@ -753,6 +756,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
 
           // Stage 7: argument-dependent hard rules (the rule engine), then the configured engine.
           fired = [];
+          runs = [];
           if (engines.length > 0) {
             const ctx: CallContext = Object.freeze({
               decisionId,
@@ -779,6 +783,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               const decision =
                 engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
               const before = fired.length;
+              runs.push({ member: engine === ruleEngine ? 'rules' : 'engine', decision });
               for (const hit of decision.rulesFired) fired.push(hit.id);
               scored.push(decision.scores);
               capped ||= engineHitsOf(decision)?.capped === true;
@@ -811,7 +816,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       if (held !== undefined) {
         const d9 = hooks.journal?.();
         if (d9 !== undefined) return refuse(8, [d9.rule], staged);
-        const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
+        const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held, runs);
         return { stage: 8, outcome: 'hold', rulesFired: fired, result };
       }
       if (blocked !== undefined) return refuse(9, [blocked.rule], staged);

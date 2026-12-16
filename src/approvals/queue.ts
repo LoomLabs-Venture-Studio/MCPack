@@ -48,7 +48,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Principal } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
-import { finalTimes, grantKeyOf, holdKeyOf, requestKeyOf } from '../holds/hold-store.js';
+import { alternatesOf, finalTimes, grantKeyOf, holdKeyOf, requestKeyOf } from '../holds/hold-store.js';
 import type {
   BatchParts,
   CallHoldRecord,
@@ -234,6 +234,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const selfApprovalRoles = opts.selfApprovalRoles ?? new Set<string>();
 
   const roleFor = (principal: Principal): string | undefined => opts.roleOf(principal);
+  const ruleOf = (tool: string) => (opts.rulebook !== undefined && Object.hasOwn(opts.rulebook.tools, tool) ? opts.rulebook.tools[tool] : undefined);
 
   /** The hold, call or plan, unless unknown or past its tombstone. */
   const readHold = async (ring: LoadedKeyRing, holdId: string, now: number): Promise<AnyHold | undefined> => {
@@ -263,7 +264,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     return {
       status: r.status,
       ...(r.tenant === undefined ? {} : { tenant: r.tenant }),
-      roles: [r.approverRole, ...r.alsoApprovedBy],
+      roles: [r.approverRole, ...alternatesOf(r, ruleOf(r.tool))],
       callerKeys: r.callerKeys,
       statementDigest: r.statementDigest,
       expiresAt: r.expiresAt,
