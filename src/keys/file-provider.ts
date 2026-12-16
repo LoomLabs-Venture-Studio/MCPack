@@ -43,13 +43,26 @@ export function fileKeyProvider(options: FileKeyProviderOptions): KeyProvider {
   }
   const path = options.path;
   let rings: Promise<Map<KeyPurpose, KeyRing>> | undefined;
-  return Object.freeze({
+  const provider: KeyProvider = Object.freeze({
     name: 'file',
     load: async (purpose: KeyPurpose) => {
       rings ??= readKeyFile(path);
       return (await rings).get(purpose) as KeyRing;
     },
   });
+  FILE_KEY_PATHS.set(provider, path);
+  return provider;
+}
+
+/**
+ * The path each `fileKeyProvider` was made with (21A-09b; draft §1.5 step 1). Internal: the configuration snapshot
+ * reads it once, and 21A-12a's owner check reads it from there. Not exported from the package.
+ */
+const FILE_KEY_PATHS = new WeakMap<object, string>();
+
+/** The path `provider` was made with by {@link fileKeyProvider}, or undefined for any other provider. @internal */
+export function fileKeyProviderPath(provider: unknown): string | undefined {
+  return typeof provider === 'object' && provider !== null ? FILE_KEY_PATHS.get(provider) : undefined;
 }
 
 /** Refuse anything but a private regular file owned by this user. */

@@ -321,7 +321,7 @@ const WINDOW_PREFIXES: readonly string[] = Object.freeze(['rolling/', 'usage/', 
  * The tags in the state records MCPack's switches care about (ADR-004
  * decision 9; red team RT-16; board Q5), for the chain
  * (`ChainOptions.stateTags`): a hold record's `contentHash` (content key) and
- * `statementDigest` (the method), and the keyed digest that names a usage
+ * `statementDigest` and `holdRulesDigest` (the method), and the keyed digest that names a usage
  * window, rolling cap or admission counter in its key (wherever it is after
  * the prefix: `admission/user/<digest>`). The carried ID is the
  * state key. Pseudonyms (principal key) are verified under any loaded
@@ -336,6 +336,8 @@ export function switchStateTags(key: string, value: unknown): StateTags | null {
     const tags: FoundTag[] = [];
     if (typeof value['contentHash'] === 'string') tags.push({ field: 'contentHash', value: value['contentHash'], purpose: 'content' });
     if (typeof value['statementDigest'] === 'string') tags.push({ field: 'statementDigest', value: value['statementDigest'], purpose: 'digest' });
+    // A `v: 2` call hold's digest of what each engine said (21A-16a): read by the method it names, as the statement's.
+    if (typeof value['holdRulesDigest'] === 'string') tags.push({ field: 'holdRulesDigest', value: value['holdRulesDigest'], purpose: 'digest' });
     return tags.length === 0 ? null : { tags, carriedId: key };
   }
   const prefix = WINDOW_PREFIXES.find((p) => key.startsWith(p));

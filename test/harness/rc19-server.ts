@@ -1396,7 +1396,10 @@ async function check(paths: DeploymentPaths): Promise<number> {
     if (!key.startsWith('hold/') || !isObject(value) || (value.kind !== 'call' && value.kind !== 'plan')) continue;
     holds += 1;
     const executions = Array.isArray(value.executions) ? value.executions.map((e) => (isObject(e) ? shown(e.outcome, 24) : '?')) : [];
-    const rules = Array.isArray(value.holdRules) ? value.holdRules.join(',') : '-';
+    // A v: 1 hold stores holdRules; a v: 2 hold stores only a digest, so its deciding rules are read from its `held` evidence record (that record's argHash is the hold's contentHash).
+    const heldRecord = evidence.find((e) => e.phase === 'held' && (e as unknown as Json).argHash === value.contentHash);
+    const heldRules = (heldRecord as unknown as Json | undefined)?.rulesFired;
+    const rules = Array.isArray(value.holdRules) ? value.holdRules.join(',') : Array.isArray(heldRules) && heldRules.length > 0 ? heldRules.join(',') : '-';
     out(
       `  ${shown(value.kind, 8)} hold ${shown(value.tool, 64)}: ${shown(value.status, 16)}; rules ${shown(rules, 120)}; approver role ${shown(value.approverRole, 64)}; ` +
         `created ${clock(Number(value.createdAt))}; runs ${executions.length}${executions.length === 0 ? '' : ` (${executions.join(', ')})`}`,

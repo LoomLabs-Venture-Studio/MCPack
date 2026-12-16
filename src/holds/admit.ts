@@ -5,13 +5,14 @@
  * A call the engine holds is admitted as a hold, or denied with the generic
  * refusal, in this order:
  *
- * 1. **Rule count** (A-29). The holder's rules, counted on the engine's full
- *    list before its own cap of 16 (`engineHitsOf`): more than 16 distinct IDs
- *    is denied `hold.too_many_rules` before anything is sealed or stored. The
- *    union across holders is 21A-16a's.
- * 2. **Approver role.** The engine's `Decision.hold.approverRole`, else the
- *    tool's `hold.approverRole`. With neither, nobody could approve it: denied
- *    (`hold.no_approver`, AP-7).
+ * 1. **Rule count** (A-29). The rules of every holding engine, counted on
+ *    their full lists before any cap of 16 (`engineHitsOf`): more than 16
+ *    distinct IDs in the union is denied `hold.too_many_rules` before
+ *    anything is sealed or stored.
+ * 2. **Approver role.** Each holder's `Decision.hold.approverRole`, else the
+ *    tool's `hold.approverRole`. A holder with neither: nobody could approve
+ *    it, denied (`hold.no_approver`, AP-7). Holders whose roles differ: denied
+ *    (`hold.approvers_incompatible`, 21A-16a); the same role gives one hold.
  * 3. **Held-request limit.** The canonical `{tool, args}` must fit
  *    `PERSISTED_LIMITS.heldRequestBytes` (8 KiB), and the principal
  *    `heldPrincipalBytes` (2,048 bytes of JSON), before sealing; a larger one
@@ -63,7 +64,6 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { seal, sealAd, SealLimitError } from '../crypto/seal.js';
 import { escapeForDisplay, hasNonAscii, isMixedScript } from '../display.js';
 import type { Decision } from '../engine/risk-engine.js';
-import { engineHitsOf } from '../engine/rule-engine.js';
 import type { AdmissionLimits } from '../rulebook/types.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { limitsFor, pruneDeployment, EMPTY_DEPLOYMENT, EMPTY_USER } from '../plans/admission.js';
@@ -91,11 +91,17 @@ import {
   callerKeysOf,
   contentHashOf,
   dedupeKeyOf,
+  holdersOf,
   holdKeyOf,
+  holdMembersOf,
+  holdRulesDigestOf,
+  holderRole,
+  holdUnionSize,
+  memberOf,
   mintHoldId,
   requestKeyOf,
 } from './hold-store.js';
-import type { CallHoldRecord, DedupeEntry, HoldStore, ReadHold, StoredRequest } from './hold-store.js';
+import type { CallHoldRecord, DedupeEntry, EngineRun, HoldStore, ReadHold, StoredRequest } from './hold-store.js';
 
 /** Default hold lifetime when nobody decides it; never later than the plan's expiry. */
 export const DEFAULT_HOLD_TTL_MS = 24 * 3600 * 1000;
@@ -257,7 +263,7 @@ function largestApproval(approverRole: string): ApprovalEvidence {
  * The hold record at its largest: the maximum execution history, each with
  * its operation key (ADR-003 §5.10), a recorded decision, and every final
  * field, with `role` (the longest configured role by its JSON form) as the
- * caller's and the approver's. A guard: the startup proof is 21A-16a's.
+ * caller's and the approver's. At admission a guard; {@link holdFitBytes} proves it at startup (21A-16a).
  */
 function worstHold(record: CallHoldRecord, role: string): CallHoldRecord {
   return {
@@ -283,6 +289,69 @@ function worstHold(record: CallHoldRecord, role: string): CallHoldRecord {
     resultUntil: Number.MAX_SAFE_INTEGER,
     tombstoneUntil: Number.MAX_SAFE_INTEGER,
   };
+}
+
+/** A hold's key in the store: `hold/` and a keyed digest. */
+const WORST_HOLD_KEY = `hold/${LONGEST_KEYED}`;
+
+/**
+ * A hold record at its largest in 21A (contracts draft 5.3, "Hold limits" 4): `v: 2`, the tool's own name, the principal-derived
+ * fields at the identity limits (an OAuth client, nine `alone` digests and eight hops each with its `subjectOnly`, a tenant of
+ * 289 bytes), 1,024 bytes of facts, one digest and the rule's alternates; `worstHold` then adds the eight executions and every
+ * final field. `role` stands for the caller's and the approver's role (the longest configured one by JSON form).
+ */
+function largestStoredHold(tool: string, role: string, alsoApprovedBy: readonly string[], tenant: string): CallHoldRecord {
+  const hops = PERSISTED_LIMITS.delegationHops;
+  const sealedId = `aes256gcm:${'k'.repeat(32)}:${'A'.repeat(Math.ceil(((12 + Buffer.byteLength(mintHoldId()) + 16) * 4) / 3))}` as CallHoldRecord['sealedId'];
+  return {
+    v: 2,
+    kind: 'call',
+    status: 'pending',
+    principalKey: LONGEST_KEYED,
+    userKey: LONGEST_KEYED,
+    callerRole: role,
+    tool,
+    contentHash: LONGEST_KEYED,
+    planId: `plan_${'A'.repeat(22)}`,
+    planExpiresAt: Number.MAX_SAFE_INTEGER,
+    policyHash: LONGEST_DIGEST,
+    approverRole: role,
+    alsoApprovedBy,
+    callerKeys: {
+      person: LONGEST_KEYED,
+      subject: LONGEST_KEYED,
+      issuer: LONGEST_KEYED,
+      client: LONGEST_KEYED,
+      alone: Array.from({ length: hops + 1 }, () => LONGEST_KEYED),
+      hops: Array.from({ length: hops }, () => ({ hop: LONGEST_KEYED, subjectOnly: LONGEST_KEYED })),
+    },
+    holdRulesDigest: LONGEST_DIGEST,
+    tenant,
+    createdAt: Number.MAX_SAFE_INTEGER,
+    expiresAt: Number.MAX_SAFE_INTEGER,
+    // The facts at their bound: one entry of 1,024 bytes in all (a stand-in; its name is no fact's).
+    facts: Object.fromEntries([['f', 'x'.repeat(PERSISTED_LIMITS.factsBytes - 8)]]),
+    statementDigest: LONGEST_DIGEST,
+    executions: [],
+    sealedId,
+    dedupeKey: `hold-dedupe/${LONGEST_KEYED}`,
+    sealKeyId: 'k'.repeat(32),
+    sealKeyCheck: 'A'.repeat(22),
+    resultSeals: PERSISTED_LIMITS.attempts,
+  };
+}
+
+/**
+ * The bytes of a tool's largest stored hold, as the writer measures a record (contracts draft 5.3, "Hold limits" 4; vector
+ * HS): over {@link PERSISTED_LIMITS.recordBytes} the tool's hold might not fit, which startup refuses. `roles` are the
+ * deployment's role names (the longest by JSON form stands for the caller's and the approver's), `alsoApprovedBy` the rule's
+ * alternates, counted even though a hold keeps them only under the rule's own role.
+ */
+export function holdFitBytes(tool: string, roles: readonly string[], alsoApprovedBy: readonly string[]): number {
+  const role = longestRole([...roles, 'r'.repeat(PERSISTED_LIMITS.roleBytes)]);
+  // The tenant at its limit, worst-escaped: a control character takes six bytes of JSON.
+  const tenant = '\u0001'.repeat(PERSISTED_LIMITS.tenantBytes);
+  return recordBytesOf(WORST_HOLD_KEY, worstHold(largestStoredHold(tool, role, alsoApprovedBy, tenant), role));
 }
 
 /** Tokens in the creation-rate bucket at `now` (the plans' bucket, ADR-003 §3). */
@@ -375,7 +444,7 @@ export function admitCallHold(
 export function createHoldAdmission(
   holds: HoldStore,
   opts: HoldAdmissionOptions,
-): (call: StagedCall, decision: Decision) => Promise<CallToolResult> {
+): (call: StagedCall, decision: Decision, runs?: readonly EngineRun[]) => Promise<CallToolResult> {
   const { rulebook, policyHash } = opts;
   const { store } = holds;
   const ttl = opts.holdTtlMs ?? DEFAULT_HOLD_TTL_MS;
@@ -417,17 +486,31 @@ export function createHoldAdmission(
     return genericRefusal(call.decisionId);
   };
 
-  return async (call, decision) => {
+  return async (call, decision, runs) => {
     const rule = ruleOf(call.tool);
-    const holdRules = decision.rulesFired.map((hit) => hit.id);
-    // Step 1 (A-29): the holder's rules, counted on its full list before any cap (contracts draft 4, "Counted before
+    // Every engine that ran (stage 7 gives them all; a direct admission of one decision stands for its own engine).
+    const ran: readonly EngineRun[] = runs ?? [{ member: memberOf(decision), decision }];
+    const found = holdersOf(ran);
+    const holders: readonly EngineRun[] = found.length > 0 ? found : [{ member: memberOf(decision), decision }];
+    // The union of every holder's rule IDs, in firing order without repeats: what the approver answered (contracts
+    // draft 4; a second holder's reasons are part of it).
+    const holdRules = [...new Set(holders.flatMap((run) => run.decision.rulesFired.map((hit) => hit.id)))];
+    // Step 1 (A-29): the holders' rules, counted on their full lists before any cap (contracts draft 4, "Counted before
     // any cap"): a rulebook entry's sixteen conditions plus a crossed threshold are seventeen, which the engine's own
-    // cut to 16 would hide. The refusal's record names the rule first, then the hits the engine kept.
-    const hitIds = engineHitsOf(decision)?.holdIds ?? [...new Set(holdRules)];
-    if (hitIds.length > PERSISTED_LIMITS.rulesFired) return deny(call, 'hold.too_many_rules', null, holdRules);
+    // cut to 16 would hide, and two engines can fire 16 each. The refusal's record names the rule first, then the hits
+    // the engines kept.
+    if (holdUnionSize(holders) > PERSISTED_LIMITS.rulesFired) return deny(call, 'hold.too_many_rules', null, holdRules);
 
-    const approverRole = decision.hold?.approverRole ?? rule?.hold?.approverRole;
-    if (approverRole === undefined) return deny(call, 'hold.no_approver', null);
+    // Step 1b: every holder's role is its own `hold.approverRole`, else the rule's; one without a role can't be asked
+    // (`hold.no_approver`, any holder), and holders that differ can't be asked at once (21A, A-21).
+    const roleOf = holders.map((run) => holderRole(run, rule));
+    const approverRole = roleOf[0];
+    if (approverRole === undefined || roleOf.some((role) => role === undefined)) return deny(call, 'hold.no_approver', null);
+    if (roleOf.some((role) => role !== approverRole)) {
+      return deny(call, 'hold.approvers_incompatible', null, ran.flatMap((run) => run.decision.rulesFired.map((hit) => hit.id)));
+    }
+    // N6: the rule's alternates approve only a hold whose role is the rule's own; an engine-chosen role approves alone.
+    const alsoApprovedBy = approverRole === rule?.hold?.approverRole ? (rule.hold.alsoApprovedBy ?? []) : [];
 
     // Step 2: the held-request bound, as before, and (A-29) the principal's bound, which the sealed request carries whole.
     const request = { tool: call.tool, args: call.args };
@@ -475,7 +558,7 @@ export function createHoldAdmission(
     if (!fittedHeld.fits) return deny(call, 'record_too_large', facts);
 
     // Step 5: the run's `authorized` record at its largest, a guard (R1 to R3: within the held-request bound it fits).
-    const roles = [...(opts.roles ?? []), call.role, approverRole, ...(rule?.hold?.alsoApprovedBy ?? []), rule?.deadLetter?.role, rule?.deadLetter?.overrideRole];
+    const roles = [...(opts.roles ?? []), call.role, approverRole, ...alsoApprovedBy, rule?.deadLetter?.role, rule?.deadLetter?.overrideRole];
     const runRecord = buildCallerEvidence({
       ts: now,
       phase: 'authorized',
@@ -568,7 +651,7 @@ export function createHoldAdmission(
         }),
       );
       const record: CallHoldRecord = {
-        v: 1,
+        v: 2,
         kind: 'call',
         status: 'pending',
         // Keyed digests, never the raw keys (R1-B-6 for call holds; R1-C-4); the pseudonym under the principal key.
@@ -581,9 +664,9 @@ export function createHoldAdmission(
         planExpiresAt,
         policyHash,
         approverRole,
-        alsoApprovedBy: rule?.hold?.alsoApprovedBy ?? [],
+        alsoApprovedBy,
         callerKeys: callerKeysOf(ring, call.principal),
-        holdRules,
+        holdRulesDigest: holdRulesDigestOf(holdMembersOf(ran)),
         ...(call.principal.tenant === undefined ? {} : { tenant: call.principal.tenant }),
         createdAt: now,
         expiresAt,

@@ -601,6 +601,16 @@ describe('opening', () => {
     expect(writers[0]!.mcpack).toMatch(/^\d+\.\d+\.\d+/);
   });
 
+  it('21A-10: the writer record carries the report it is given, and the one a start with no check would give when it is given none', async () => {
+    const report = { checked: true, failed: ['ancestor_user', 'launcher'] };
+    const given = await opened({ identity: { ...IDENTITY, mode: 'watch', enforcement: report } });
+    expect((await recordsOn(given.dir)).find((r): r is WriterRecord => r.kind === 'writer')).toMatchObject({ mode: 'watch', enforcement: report });
+    const enforcing = await opened();
+    expect((await recordsOn(enforcing.dir)).find((r): r is WriterRecord => r.kind === 'writer')).toMatchObject({ mode: 'enforce', enforcement: { checked: true, failed: [] } });
+    const watching = await opened({ identity: { ...IDENTITY, mode: 'watch' } });
+    expect((await recordsOn(watching.dir)).find((r): r is WriterRecord => r.kind === 'writer')).toMatchObject({ mode: 'watch', enforcement: { checked: false, failed: [] } });
+  });
+
   it('T-M10: a lower generation, or the same generation with another fingerprint, is refused before it writes anything', async () => {
     const { store, dir, locks } = await opened({ identity: { ...IDENTITY, generation: 7 } });
     await store.close();

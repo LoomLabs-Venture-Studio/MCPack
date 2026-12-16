@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -5,11 +6,27 @@ import { InMemoryTransport, McpServer, Server } from '@modelcontextprotocol/serv
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createMCPackServer } from '../src/build.js';
-import { mcpack } from '../src/wrap.js';
+import { mcpack, startWrap } from '../src/wrap.js';
+import { runEnforceCheck } from '../src/enforce/check.js';
+import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
+import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from '../src/types.js';
 import { deepContains, newCanary } from './support/canary.js';
 import { AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { createStdioPair } from './support/line-transport.js';
+
+// The real check, recorded: the startup-order tests read when it ran, against the wrapped server's connection (21A-09b).
+const checkProbe = vi.hoisted(() => ({ onCheck: undefined as undefined | (() => void) }));
+vi.mock('../src/enforce/check.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/enforce/check.js')>();
+  return {
+    ...actual,
+    runEnforceCheck: vi.fn((...args: Parameters<typeof actual.runEnforceCheck>) => {
+      checkProbe.onCheck?.();
+      return actual.runEnforceCheck(...args);
+    }),
+  };
+});
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
 
@@ -1151,4 +1168,89 @@ describe('W7-M1: wrap mode forwards cancellation and adds no timeout, like build
       await expect(p.aborted).resolves.toBeDefined();
     });
   }
+});
+
+// ─── 21A-09b: the startup order (draft §1.5; MODE) ──────────────────────────────
+
+describe('21A-09b: wrap mode checks before it connects the wrapped server, and reads no credential first', () => {
+  /** A wrapped server that counts the transports it was connected to. */
+  function countingServer(): { readonly server: Server; readonly connects: () => number } {
+    const server = createMockServer();
+    const connect = server.connect.bind(server);
+    let count = 0;
+    server.connect = (async (transport: Parameters<Server['connect']>[0]) => {
+      count += 1;
+      return connect(transport);
+    }) as Server['connect'];
+    cleanups.push(() => server.close().catch(() => undefined));
+    return { server, connects: () => count };
+  }
+
+  function probe(connects: () => number): { readonly order: string[]; readonly keys: KeyProvider } {
+    const order: string[] = [];
+    checkProbe.onCheck = () => order.push(`check:${connects()}`);
+    const keys: KeyProvider = {
+      name: 'counting',
+      load: async (purpose: KeyPurpose) => {
+        order.push(`keys:${purpose}:${connects()}`);
+        return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
+      },
+    };
+    return { order, keys };
+  }
+
+  afterEach(() => {
+    checkProbe.onCheck = undefined;
+    vi.mocked(runEnforceCheck).mockClear();
+  });
+
+  it('a failed enforce check connects nothing and loads no key', async () => {
+    const { server, connects } = countingServer();
+    const { order, keys } = probe(connects);
+    await expect(startWrap(server, { allowAll: true, enforce: enforceFixture(), keys })).rejects.toThrow(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
+    await expect(mcpack(server, { allowAll: true, enforce: enforceFixture(), keys })).rejects.toThrow(/separate-OS-user check failed/);
+    expect(connects()).toBe(0);
+    expect(order).toEqual(['check:0', 'check:0']);
+  });
+
+  it('an unknown key (name and version included) is refused before the wrapped server is connected', async () => {
+    const { server, connects } = countingServer();
+    for (const key of ['surprise', 'name', 'version']) {
+      await expect(mcpack(server, { allowAll: true, [key]: 'x' } as unknown as WrapConfig), key).rejects.toThrow(new RegExp(`unknown key "${key}"`));
+    }
+    await expect(mcpack(server, { allowAll: true, mode: 'watch' } as unknown as WrapConfig)).rejects.toThrow(/config\.mode/);
+    expect(connects()).toBe(0);
+  });
+
+  it('with the seam the order is: the check, the connection, then the keys', async () => {
+    const { server, connects } = countingServer();
+    const { order, keys } = probe(connects);
+    const surface = await startWrap(server, { allowAll: true, enforce: enforceFixture(), keys }, { enforceIo: ENFORCE_IO });
+    cleanups.push(() => surface.handle.destroy());
+    expect(connects()).toBe(1);
+    expect(order[0]).toBe('check:0');
+    expect(order.length).toBeGreaterThan(1);
+    expect(order.slice(1).every((line) => line.startsWith('keys:') && line.endsWith(':1'))).toBe(true);
+    expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a deployment naming a manifest runs the check before the connection; one naming none of the four runs none', async () => {
+    const { server, connects } = countingServer();
+    const { order } = probe(connects);
+    await expect(
+      mcpack(server, { allowAll: true, manifest: { file: '/nonexistent/manifest.json', hash: `sha384:${'a'.repeat(96)}` } }),
+    ).rejects.toThrow(/^MCPack: /);
+    expect(order).toEqual(['check:0']);
+    vi.mocked(runEnforceCheck).mockClear();
+    const plain = await mcpack(createMockServer(), { allowAll: true });
+    cleanups.push(() => plain.handle.destroy());
+    expect(vi.mocked(runEnforceCheck)).not.toHaveBeenCalled();
+  });
+
+  it('a refusal at assembly disconnects the wrapped server again (it can be wrapped once more)', async () => {
+    const { server } = countingServer();
+    await expect(mcpack(server, { allowAll: true, roles: { agent: ['x'] } } as WrapConfig)).rejects.toThrow(/^MCPack: /);
+    const again = await mcpack(server, { allowAll: true });
+    cleanups.push(() => again.handle.destroy());
+  });
 });

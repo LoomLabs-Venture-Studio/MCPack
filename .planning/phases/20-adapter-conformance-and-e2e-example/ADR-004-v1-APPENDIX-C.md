@@ -138,3 +138,14 @@ This appendix lists each amendment by change-log item: items 1–19 are in `18-C
 ## C.3 Items that went to ADR-004 v1 instead
 
 For 20-15b's Appendix A, which gives each its disposition. **Went to ADR-004 v1 instead:** 4, 5, 7, 8, 9 (superseded by 20), 10, 11 (superseded: never shipped), 21, 22, 26, 29, 32, 37, 38, 39, 52, 53, 54, 56, 57, 58, 59, 60, 61, 62, 66, 67, 68, 70, 82, 84, 87, 93, 103, 105, 106, 107, 108, 109, 119, 121, 123, 125, 128 and 139 (a).
+
+## C.4 Phase 21A
+
+**Plan:** 21A-27a. **Date:** 2026-12-16. Source: `../21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md` (signed 2026-12-16), §0.4 row A-7 and S1. Each amended ADR gets a "Revision (Phase 21A)" section, as in Phase 20. These revisions record; they decide nothing.
+
+| Item | ADR and section | The change | Source |
+|---|---|---|---|
+| A-7 (a) | ADR-001 §4.2 | The in-memory store is for tests only; watch mode needs the journal (the one in-place edit, line 100) | Draft §0.4 A-7, §2.9 |
+| A-7 (b) | ADR-001 §4.8 (a) | A `sudo` run-as list of `ALL` or root, or a `doas` rule `as root`, is an administrator's right the declaration covers (FU-15) | Draft §0.4 A-7, §1.4 |
+| A-7 (c) | ADR-001 §4.7 item 10 | The writer record carries the check's report (`enforcement: { checked, failed }`) | Draft §0.4 A-7, §1.6 (Q14) |
+| S1 | ADR-001 §4.8, T-J4 (i) and (iv), §8 decision 11, the RT-01 note (Revision 2026-12-05) | Watch mode is a choice, never a fallback: `config.enforce` given and a failed check refuses startup. The "watches but doesn't enforce" bullet, T-J4 (iv), decision 11 and the RT-01 note got inline notes (CTO decision (a), extended) | Draft §0.3 (S1); CTO decision (a), `21A-PLAN-CHECK.md` |

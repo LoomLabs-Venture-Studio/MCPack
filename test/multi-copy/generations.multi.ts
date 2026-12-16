@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CHECK_IDS } from '../../src/enforce/check.js';
 import { drainingLine, SUPERSEDED_EXIT_CODE } from '../../src/serve.js';
 import { lowerGenerationRefusal, sameGenerationRefusal } from '../../src/journal/file-store.js';
 import { createFileOps } from '../../src/journal/fileops.js';
@@ -179,13 +180,19 @@ describe('copies of one generation agree on what the fingerprint covers (fingerp
 describe('the mode across copies and generations (MODE)', () => {
   const WATCH: CopyTweak = { mode: 'watch' };
 
-  /** The journal's writer records, in order: `[generation, mode]`. */
-  async function writers(journalPath: string): Promise<Array<[number | null, string]>> {
-    const found: Array<[number | null, string]> = [];
+  /** What a copy's check reports (21A-10; §1.6): the enforce copy passed its seam; the watch copy runs the stubs, which fail closed. */
+  const REPORT = {
+    enforce: { checked: true, failed: [] },
+    watch: { checked: true, failed: [...CHECK_IDS] },
+  } as const;
+
+  /** The journal's writer records, in order: `[generation, mode, enforcement]`. */
+  async function writers(journalPath: string): Promise<Array<[number | null, string, unknown]>> {
+    const found: Array<[number | null, string, unknown]> = [];
     const report = await inspectJournal(journalPath, createFileOps(), {
       onBatch: (batch) => {
         for (const record of batch.records) {
-          if (record.kind === 'writer') found.push([record.generation, record.mode]);
+          if (record.kind === 'writer') found.push([record.generation, record.mode, record.enforcement]);
         }
       },
     });
@@ -255,8 +262,8 @@ describe('the mode across copies and generations (MODE)', () => {
       expect(d.effects('refund').filter((l) => l.holdId === holdId)).toHaveLength(1);
       // The writer records say each copy's mode, in order, and the newer copy serves.
       expect(await writers(d.journalPath)).toEqual([
-        [1, olderMode],
-        [2, newerMode],
+        [1, olderMode, REPORT[olderMode]],
+        [2, newerMode, REPORT[newerMode]],
       ]);
       expect((await next.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
       expect(d.effects('tip')).toHaveLength(before + 1);

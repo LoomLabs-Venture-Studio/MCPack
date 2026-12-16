@@ -33,6 +33,8 @@ export interface EnforceCheckResult {
   readonly id: EnforceCheckId;
   readonly status: EnforceCheckStatus;
   readonly detail: string;
+  /** How many paths the check examined (set by `owner` and `mode`, 21A-12a); the report prints it after `pass`. */
+  readonly paths?: number;
 }
 
 /** What a check reads: the configuration's own fields as startup normalised them, and the subject it judges. */
@@ -79,10 +81,4 @@ function sudo(input: EnforceCheckInput, io: EnforceIo): EnforceCheckResult {
  */
 export function runEnforceCheck(input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
   return Object.freeze(CHECK_IDS.map((id) => (id === 'sudo' ? sudo(input, io) : stub(id, io))));
-}
-
-/** The interim refusal (21A-10 gives it its final text and report). */
-export function enforceRefusal(results: readonly EnforceCheckResult[]): string | undefined {
-  const failed = results.filter((result) => result.status === 'fail').map((result) => result.id);
-  return failed.length === 0 ? undefined : `MCPack: the separate-OS-user check failed: ${failed.join(', ')}.`;
 }

@@ -114,3 +114,8 @@ No `v: 1` hold or plan can be approved or used after the first 21A start, and ea
 <output>
 After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/21A-16b-SUMMARY.md`: what changed, each decision the plan made (with the draft section it rests on), any deviation (none may change a signed format), the figures measured (record sizes, timings) and the CI results.
 </output>
+
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-16a's review): `src/events/delivery.ts` still adds a `v: 1` hold's alternates to its subscriber audience whatever the role; 16a made alternates count only under the rule's own role at approval (`alternatesOf`). Align delivery with it here, with a test.
+- 16a changed `test/quota-key.test.ts`: its committed pre-rename journal's `v: 1` call hold now ends `rules.other_hold` at its run. Check that this is what the legacy pass leaves, and keep the test's expectation in step.
+</cto_notes>

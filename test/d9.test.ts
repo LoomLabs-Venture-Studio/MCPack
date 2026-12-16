@@ -145,7 +145,7 @@ async function start(over: { evidence?: EvidenceConfig; io?: EvidenceIo; journal
     ...createBuildBackend(tools(calls)),
     serverInfo: { name: 'd9-test', version: '1.0.0' },
     journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journalIo },
-    evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, log: (line) => logs.push(line), ...over.io },
+    evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, log: (line) => void (line.startsWith('MCPack: enforce mode:') || logs.push(line)), ...over.io },
   });
   const started = await startAssembled(assembled);
   cleanups.push(async () => {

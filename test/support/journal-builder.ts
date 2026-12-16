@@ -53,7 +53,8 @@ export function eventRecord(holdId: string, at = T0): UnchainedRecord {
   };
 }
 
-export function writerRecord(writer: number, ts = T0): UnchainedRecord {
+/** A writer record in the shape unreleased `main` wrote before Phase 21 (no `enforcement`); `extra` replaces or adds members (21A-10). */
+export function writerRecord(writer: number, ts = T0, extra: Partial<Extract<UnchainedRecord, { kind: 'writer' }>> = {}): UnchainedRecord {
   return {
     kind: 'writer',
     ts,
@@ -65,6 +66,7 @@ export function writerRecord(writer: number, ts = T0): UnchainedRecord {
     mode: 'enforce',
     mcpack: '2.0.0',
     node: '22.23.3',
+    ...extra,
   };
 }
 

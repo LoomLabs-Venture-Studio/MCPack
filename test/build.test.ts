@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
@@ -7,9 +8,25 @@ import type { MCPackHandle } from '../src/types.js';
 import { connectGate } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
 import { Client } from '@modelcontextprotocol/client';
-import { createMCPackServer } from '../src/build.js';
-import type { MCPackHandlerContext, MCPackServerConfig, MCPackToolDefinition } from '../src/types.js';
+import { createMCPackServer, startBuild } from '../src/build.js';
+import { runEnforceCheck } from '../src/enforce/check.js';
+import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
+import { ENFORCE_IO, enforceFixture } from './support/enforce.js';
+import type { MCPackHandlerContext, MCPackServer, MCPackServerConfig, MCPackToolDefinition } from '../src/types.js';
 import { createStdioPair } from './support/line-transport.js';
+
+// The real check, recorded: the startup-order tests read when it ran (21A-09b).
+const checkProbe = vi.hoisted(() => ({ onCheck: undefined as undefined | (() => void) }));
+vi.mock('../src/enforce/check.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/enforce/check.js')>();
+  return {
+    ...actual,
+    runEnforceCheck: vi.fn((...args: Parameters<typeof actual.runEnforceCheck>) => {
+      checkProbe.onCheck?.();
+      return actual.runEnforceCheck(...args);
+    }),
+  };
+});
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
 
@@ -947,5 +964,88 @@ describe('createMCPackServer() on SDK 2.x', () => {
       expect(ctx.role).toBe('admin');
       expect(ctx.signal).toBeInstanceOf(AbortSignal);
     }
+  });
+});
+
+// ─── 21A-09b: the startup order (draft §1.5; MODE) ──────────────────────────────
+
+describe('21A-09b: build mode refuses an unknown key and runs the check before it reads the tools or loads a key', () => {
+  const started: MCPackServer[] = [];
+  /** A tool list that counts every read of a tool's name (the first thing the tool snapshot reads). */
+  function countingTools(): { readonly tools: MCPackToolDefinition[]; readonly reads: () => number } {
+    let reads = 0;
+    const tool = {
+      get name(): string {
+        reads += 1;
+        return 'ping';
+      },
+      description: 'Ping',
+      inputSchema: { type: 'object' as const },
+      handler: () => 'pong',
+    };
+    return { tools: [tool as unknown as MCPackToolDefinition], reads: () => reads };
+  }
+
+  afterEach(() => {
+    for (const surface of started.splice(0)) surface.handle.destroy();
+    checkProbe.onCheck = undefined;
+    vi.mocked(runEnforceCheck).mockClear();
+  });
+
+  it('an unknown key is refused before any tool is read', async () => {
+    const { tools, reads } = countingTools();
+    await expect(createMCPackServer({ name: 'n', version: '1', allowAll: true, tools, surprise: 1 } as unknown as MCPackServerConfig)).rejects.toThrow(
+      /unknown key "surprise"/,
+    );
+    await expect(createMCPackServer({ name: 'n', version: '1', allowAll: true, tools, mode: 'enforce' } as unknown as MCPackServerConfig)).rejects.toThrow(
+      /config\.mode/,
+    );
+    expect(reads()).toBe(0);
+  });
+
+  it('a failed enforce check reads no tool and loads no key', async () => {
+    const { tools, reads } = countingTools();
+    const loads: KeyPurpose[] = [];
+    const keys: KeyProvider = {
+      name: 'counting',
+      load: async (purpose) => {
+        loads.push(purpose);
+        return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
+      },
+    };
+    await expect(startBuild({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), keys, tools })).rejects.toThrow(
+      /^MCPack: config\.enforce is given, but the separate-OS-user check failed: /,
+    );
+    expect(reads()).toBe(0);
+    expect(loads).toEqual([]);
+  });
+
+  it('with the seam the order is: the check, the tools, then the keys', async () => {
+    const { tools, reads } = countingTools();
+    const order: string[] = [];
+    checkProbe.onCheck = () => order.push(`check:${reads()}`);
+    const keys: KeyProvider = {
+      name: 'counting',
+      load: async (purpose) => {
+        order.push(`keys:${purpose}:${reads() > 0 ? 'tools-read' : 'tools-unread'}`);
+        return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
+      },
+    };
+    const surface = await startBuild({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), keys, tools }, { enforceIo: ENFORCE_IO });
+    started.push(surface);
+    expect(order[0]).toBe('check:0');
+    expect(order.slice(1).every((line) => line.endsWith(':tools-read'))).toBe(true);
+    expect(order.length).toBeGreaterThan(1);
+    expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a deployment naming none of the four runs no check; the public entry point still fails closed on config.enforce', async () => {
+    const { tools } = countingTools();
+    const plain = await createMCPackServer({ name: 'n', version: '1', allowAll: true, tools });
+    started.push(plain);
+    expect(vi.mocked(runEnforceCheck)).not.toHaveBeenCalled();
+    await expect(createMCPackServer({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), tools })).rejects.toThrow(
+      /separate-OS-user check failed/,
+    );
   });
 });

@@ -1,6 +1,15 @@
-import { createBuildBackend, snapshotConfig, snapshotToolDefinitions } from './backend.js';
+import { createBuildBackend, snapshotToolDefinitions } from './backend.js';
 import type { BuildToolDefinition } from './backend.js';
-import { assemble, assertUniqueToolNames, servingSurface, startAssembled } from './serve.js';
+import {
+  BUILD_CONFIG_KEYS,
+  assemble,
+  assertUniqueToolNames,
+  checkAtStartup,
+  servingSurface,
+  snapshotForStartup,
+  startAssembled,
+} from './serve.js';
+import type { AssembleInternals } from './serve.js';
 import type { MCPackConfig, MCPackServer, MCPackServerConfig } from './types.js';
 
 /**
@@ -41,10 +50,24 @@ function isEmptyNonArray(value: unknown): boolean {
  * @returns a Promise of `{ handle, serveStdio, createHttpListener }`
  */
 export async function createMCPackServer(config: MCPackServerConfig): Promise<MCPackServer> {
+  return startBuild(config);
+}
+
+/**
+ * Build mode with MCPack's own seams (`internal`: test stores and I/O, and the check's seam). The public entry point
+ * is {@link createMCPackServer}, which gives none. Not exported from the package.
+ *
+ * @internal
+ * @since v2.0 (Phase 21)
+ */
+export async function startBuild(config: MCPackServerConfig, internal: AssembleInternals = {}): Promise<MCPackServer> {
   // Not an object (null, an array…): refused before any key is read (QA W7-L1).
   // Then each own key is read once into a copy, which is all that is checked
   // and used: no inherited key, no second read of a getter (QA W8-L5).
-  const snapshot = snapshotConfig(config);
+  // The snapshot is deep, and its unknown keys are refused, before anything else (draft §1.5 steps 1 and 2); then
+  // the separate-OS-user check. Build starts no backend, but the check still comes before the handlers are built.
+  const snapshot = snapshotForStartup(config, BUILD_CONFIG_KEYS) as MCPackServerConfig & Record<string, unknown>;
+  checkAtStartup(snapshot as MCPackConfig, internal);
   // v1.1.1 checks and texts, before the tools are read.
   if (!snapshot.name) {
     throw new Error('MCPack: config.name is required');
@@ -66,6 +89,7 @@ export async function createMCPackServer(config: MCPackServerConfig): Promise<MC
   assertUniqueToolNames(tools.map((tool) => tool.name));
 
   const assembled = assemble(snapshot as MCPackConfig, {
+    ...internal,
     ...createBuildBackend(tools),
     serverInfo: { name: snapshot.name as string, version: snapshot.version as string },
   });

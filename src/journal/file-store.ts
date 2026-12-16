@@ -96,6 +96,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalise } from '../canonical.js';
+import type { GateMode } from '../contracts.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { isFencedBatch } from '../evidence/buffer.js';
@@ -268,7 +269,12 @@ export interface WriterIdentity {
   readonly fingerprint: string;
   /** The manifest hash, or `null`. */
   readonly manifest: string | null;
-  readonly mode: string;
+  readonly mode: GateMode;
+  /**
+   * The separate-OS-user check as this copy ran it (21A-10; §1.6). Without it the record reports what a start that
+   * ran no check would: `{ checked: false, failed: [] }` in watch, `{ checked: true, failed: [] }` in enforce.
+   */
+  readonly enforcement?: { readonly checked: boolean; readonly failed: readonly string[] };
 }
 
 /** @since v2.0 (Phase 19) */
@@ -1565,6 +1571,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     fingerprint: identity.fingerprint,
     manifest: identity.manifest,
     mode: identity.mode,
+    enforcement: identity.enforcement ?? { checked: identity.mode === 'enforce', failed: [] },
     mcpack: mcpackVersion(),
     node: process.version,
   });

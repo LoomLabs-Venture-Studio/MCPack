@@ -78,6 +78,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.above_cap` | `plan` (hold) | The plan asks for more calls, a larger measure or a later expiry than the role's cap for a tool that needs a plan. It is held for an approver. |
 | `plan.above_cap_limit` | `plan` (deny) | The plan would be held above its caps, but the person has used the role's allowance of above-cap requests for 24 hours (3 by default). |
 | `plan.deployment_limit` | `plan` (deny) | The deployment's open plans and pending holds are at their limit (10,000 by default). |
+| `plan.approvers_incompatible` | `plan` (deny) | The caps hold the plan for one set of approver roles and the risk engine holds it naming a role that isn't exactly that set, so one hold can't ask both. The engine's rule IDs are kept after this rule. |
 | `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are not kept. |
 | `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
@@ -121,6 +122,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.after_settled_done` | `completed` | A run's result arrived after an operator had settled that execution as done. Nothing changes. |
 | `hold.after_settled_not_done` | `completed` | An error, or no success, arrived after an operator had settled that execution as not done. Nothing changes. A success is `settlement.contradicted` instead. |
 | `hold.after_uncertain` | `uncertain` | A tool error arrived for an execution already uncertain (its handler timed out, or its copy died). The error is kept for the operator; nothing else changes. With `hold.uncertain` and `hold.tool_error`. |
+| `hold.approvers_incompatible` | `denied` | Two engines would hold the call for different approver roles; MCPack 2.0 asks one. The record names this rule first, then every engine's hits in firing order. |
 | `hold.caller_inactive` | `completed`, `dead_letter` (deny) | A run on approval was refused: the caller-status hook says the caller is no longer active. With `caller.inactive`. |
 | `hold.check_back` | `denied` | The agent called with `hold_id` to check on a held call. Nothing ran, also when the stored result was returned. |
 | `hold.completed` | `completed` | A run on approval returned a result that isn't an error. |
@@ -251,7 +253,7 @@ A rulebook's own conditions fire under their own IDs, which are your text. These
 | `rules.deny` | `completed`, `dead_letter` (deny) | A run on approval: the rules or the risk engine now deny the stored call. With `hold.rules_changed`. |
 | `rules.forbidden` | `denied`; `completed`, `dead_letter` (deny) | The tool's rule forbids it for the caller's role (`forbiddenFor`). On a run on approval: the role is now forbidden; with `hold.rules_changed`. |
 | `rules.no_entry` | `denied` | The rulebook has no entry for the tool, and the built-in engine refuses it. In enforce mode, startup refuses a rulebook that lacks an entry, so no record carries it yet. |
-| `rules.other_hold` | `completed`, `dead_letter` (deny) | A run on approval: the rules now hold the call for other rules or another approver role than the approved ones. With `hold.rules_changed`. |
+| `rules.other_hold` | `completed`, `dead_letter` (deny) | A run on approval: the rules now hold the call for other rules, from other engines or for another approver role than the approved ones (each engine is compared on its own; more than 16 rules in the holders' union, and a `v: 1` hold, which has nothing to compare, end here too). With `hold.rules_changed`. |
 
 ### `measure.*`: the measure
 

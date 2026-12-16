@@ -30,7 +30,7 @@ import type { ApprovalDecisionRequest } from '../src/approvals/rule-ar.js';
 import { createRunner, RUN_DEADLINE_MARGIN_MS, RUN_FAILED_TEXT } from '../src/approvals/run.js';
 import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/statement.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
-import { contentHashOf, createHoldStore, holdKeyOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
+import { contentHashOf, createHoldStore, holdKeyOf, holdRulesDigestOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest, StoredResult } from '../src/holds/hold-store.js';
 import { createPlanStore, planKeyOf, principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
@@ -753,7 +753,7 @@ describe('run on approval: the checks', () => {
     const same = await f.held('wire_funds', wire(101));
     const otherRules = await f.held('wire_funds', wire(102));
     const otherRole = await f.held('wire_funds', wire(103));
-    expect((await f.record(same)).holdRules).toEqual(['risk.a']);
+    expect((await f.record(same)).holdRulesDigest).toBe(holdRulesDigestOf({ rules: null, engine: ['risk.a'] }));
 
     state.mode = 'deny';
     expect(await f.decide(BOB, denied)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
@@ -777,7 +777,7 @@ describe('run on approval: the checks', () => {
     const handle = await f.planHandle();
     // Held for the flag alone: 6,000 is under the 10,000 threshold.
     const flagged = await f.held('issue_refund', REFUND(handle, { amount: 6_000, note: 'flag' }));
-    expect((await f.record(flagged)).holdRules).toEqual(['refund.flagged']);
+    expect((await f.record(flagged)).holdRulesDigest).toBe(holdRulesDigestOf({ rules: ['refund.flagged'] }));
     // Meanwhile 5,000 more on the same invoice ran: now the threshold fires too.
     expect(textOf(await f.call(ALICE, 'issue_refund', REFUND(handle, { amount: 5_000 })))).toBe('done issue_refund');
     expect(await f.decide(BOB, flagged)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
@@ -1229,7 +1229,7 @@ describe('run on approval: what the stored request and the rules say at run time
     const f = fixture({ rulebook: null, riskEngine: engine });
     const holdId = await f.held('wire_funds', { amount: 900 });
     const record = await f.record(holdId);
-    expect(record).toMatchObject({ planId: null, planExpiresAt: null, approverRole: 'finance', holdRules: ['risk.a'] });
+    expect(record).toMatchObject({ planId: null, planExpiresAt: null, approverRole: 'finance', holdRulesDigest: holdRulesDigestOf({ engine: ['risk.a'] }) });
     expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
     await f.settled();
     expect(f.calls.map((c) => [c.tool, c.ctx.trigger])).toEqual([['wire_funds', 'approval']]);
@@ -1693,5 +1693,148 @@ describe('21A-06: stage 7 scores in records (contracts draft 5.2)', () => {
     state.scores = Object.fromEntries([...names].reverse().map((n, i) => [n, i]));
     expect(textOf(await f.call(ALICE, 'note', { text: 'x' }))).toBe('done note');
     expect(Object.keys((await f.evidence()).find((e) => e.phase === 'authorized')!.scores!)).toEqual(names.slice(0, 16));
+  });
+});
+
+// ─── Two sources holding: FU-13 at the run, holder by holder (21A-16a; contracts draft 4) ───
+
+describe('FU-13 across holders (21A-16a)', () => {
+  const RULE_ID = 'hold.threshold';
+  /** A held refund (20,000, over the rulebook's 10,000 threshold) that the engine also holds for `finance`. */
+  const bothHold = async (rules: string[] = ['risk.a']) => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    state.rules = rules;
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    return { f, state, holdId };
+  };
+  const refusedWith = async (f: ReturnType<typeof fixture>, holdId: string, rule: string) => {
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
+    await f.settled();
+    expect(f.calls).toHaveLength(0);
+    expect((await f.evidence()).filter((e) => e.rulesFired.includes(rule))).not.toHaveLength(0);
+  };
+  /** Rewrite a stored hold as a pre-21A (`v: 1`) record: its IDs in place of the digest. */
+  const asV1 = async (f: ReturnType<typeof fixture>, holdId: string, ids: string[]) => {
+    const key = holdKeyOf(f.content, holdId);
+    const found = (await f.memory.get<CallHoldRecord>(key))!;
+    const { holdRulesDigest: _digest, ...rest } = found.value;
+    const done = await f.memory.commit({ expect: { [key]: found.version }, put: { [key]: { ...rest, v: 1, holdRules: ids } } });
+    expect(done.ok).toBe(true);
+  };
+
+  it('both hold for the same role: held once with the union of their rules, one approval runs it, once', async () => {
+    const { f, holdId } = await bothHold();
+    const record = await f.record(holdId);
+    expect(record).toMatchObject({ v: 2, approverRole: 'finance', holdRulesDigest: holdRulesDigestOf({ rules: [RULE_ID], engine: ['risk.a'] }) });
+    expect((await f.evidence()).find((e) => e.phase === 'held')!.rulesFired).toEqual([RULE_ID, 'risk.a']);
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect(f.calls.map((c) => c.tool)).toEqual(['issue_refund']);
+  });
+
+  it('after approval the second engine named another role: rules.other_hold, nothing runs', async () => {
+    const { f, state, holdId } = await bothHold();
+    state.role = 'lead';
+    await refusedWith(f, holdId, 'rules.other_hold');
+  });
+
+  it('after approval the second engine\'s rules changed: rules.other_hold', async () => {
+    const { f, state, holdId } = await bothHold(['risk.b']);
+    state.rules = ['risk.b', 'risk.c'];
+    await refusedWith(f, holdId, 'rules.other_hold');
+  });
+
+  it('colliding IDs: the rulebook holds on A, the engine\'s reasons change from B to A and B: the unions are equal, the holders are not: rules.other_hold', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    state.rules = ['risk.b'];
+    // Held for the flag alone (6,000 is under the threshold), and by the engine.
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle(), { amount: 6_000, note: 'flag' }));
+    expect((await f.evidence()).find((e) => e.phase === 'held')!.rulesFired).toEqual(['refund.flagged', 'risk.b']);
+    state.rules = ['refund.flagged', 'risk.b'];
+    await refusedWith(f, holdId, 'rules.other_hold');
+  });
+
+  it('an engine that allowed at admission and holds at the run, with or without hits: rules.other_hold', async () => {
+    for (const rules of [['risk.a'], []]) {
+      const { engine, state } = testEngine();
+      const f = fixture({ riskEngine: engine });
+      const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+      expect(await f.record(holdId)).toMatchObject({ holdRulesDigest: holdRulesDigestOf({ rules: [RULE_ID], engine: null }) });
+      state.mode = 'hold';
+      state.rules = rules;
+      await refusedWith(f, holdId, 'rules.other_hold');
+    }
+  });
+
+  it('an engine that held with no hits is a member of its own: [] at admission, the same at the run passes, a hit at the run ends it', async () => {
+    const { f, state, holdId } = await bothHold([]);
+    expect((await f.record(holdId)).holdRulesDigest).toBe(holdRulesDigestOf({ rules: [RULE_ID], engine: [] }));
+    state.rules = ['risk.a'];
+    await refusedWith(f, holdId, 'rules.other_hold');
+    const same = await bothHold([]);
+    expect(await same.f.decide(BOB, same.holdId)).toEqual({ ok: true, status: 'executing' });
+  });
+
+  it('16 matching hold.when conditions are held; the threshold crossed at the run makes 17 distinct IDs: rules.other_hold, where the engine\'s cap hid it', async () => {
+    const conditions = Array.from({ length: 16 }, (_, i) => ({ id: `c${String(i).padStart(2, '0')}`, arg: '/note', op: 'exists' as const }));
+    const rulebook: Rulebook = {
+      ...RULEBOOK,
+      tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools.issue_refund!, hold: { approvalThreshold: 10_000, when: conditions, approverRole: 'finance' } } },
+    };
+    const f = fixture({ rulebook });
+    const handle = await f.planHandle();
+    const holdId = await f.held('issue_refund', REFUND(handle, { amount: 6_000, note: 'x' }));
+    expect((await f.evidence()).find((e) => e.phase === 'held')!.rulesFired).toHaveLength(16);
+    // Meanwhile 5,000 more on the same invoice ran (no note, so no condition): the threshold now fires too.
+    expect(textOf(await f.call(ALICE, 'issue_refund', REFUND(handle, { amount: 5_000 })))).toBe('done issue_refund');
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
+    expect((await f.evidence()).filter((e) => e.rulesFired.includes('rules.other_hold'))).not.toHaveLength(0);
+    expect(f.calls.map((c) => c.args.amount)).toEqual([5_000]);
+  });
+
+  it('the configured engine removed from the configuration: rules.other_hold, nothing runs', async () => {
+    const { f, holdId } = await bothHold();
+    // The same store under a gate built without the engine.
+    const without = createGate({ ...f.options, riskEngine: undefined });
+    gates.push(without);
+    const statementDigest = (await f.record(holdId)).statementDigest;
+    expect(await without.approvals.decide(BOB, holdId, { decision: 'approve', statementDigest })).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
+    await f.settled();
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it('nothing holding at the run: it runs (the rules relaxed), as before', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    const handle = await f.planHandle(['wire_funds']);
+    const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+    state.mode = 'allow';
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([100]);
+  });
+
+  it('a v: 1 hold with nothing holding at the run is left to run as today; held again by an engine, it ends rules.other_hold (no digest to compare)', async () => {
+    for (const holds of [false, true]) {
+      const { engine, state } = testEngine();
+      const f = fixture({ riskEngine: engine });
+      state.mode = 'hold';
+      const handle = await f.planHandle(['wire_funds']);
+      const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+      await asV1(f, holdId, ['risk.a']);
+      state.mode = holds ? 'hold' : 'allow';
+      if (holds) {
+        await refusedWith(f, holdId, 'rules.other_hold');
+      } else {
+        expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+        await f.settled();
+        expect(f.calls).toHaveLength(1);
+      }
+    }
   });
 });

@@ -9,7 +9,8 @@ import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
-import { CHECK_IDS, enforceRefusal, runEnforceCheck } from '../src/enforce/check.js';
+import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
+import { enforceFailText, enforcePassLine, UNREADABLE_WORDING } from '../src/enforce/report.js';
 import type { EnforceCheckInput, EnforceCheckResult } from '../src/enforce/check.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
 import { SYSTEM_READS } from '../src/enforce/io.js';
@@ -170,11 +171,11 @@ describe('EN-14b: the statuses: worst wins; unreadable and declared never pass a
   });
 
   it('unreadable and declared don\'t refuse; fail refuses naming sudo', () => {
-    const refusal = (policy: Policy): string | undefined => enforceRefusal(runEnforceCheck({ enforce: SNAPSHOT }, seam(policy)));
+    const refusal = (policy: Policy): string | undefined => enforceFailText(runEnforceCheck({ enforce: SNAPSHOT }, seam(policy)));
     expect(refusal({ files: { [SUDOERS]: 'unreadable' } })).toBeUndefined();
     expect(refusal({ files: { [SUDOERS]: ['%mcpack-admins ALL=(ALL:ALL) ALL'] } })).toBeUndefined();
     expect(refusal({ files: { [SUDOERS]: [SECURE_PATH, GRANT] } })).toBeUndefined();
-    expect(refusal({ files: { [SUDOERS]: [GRANT] } })).toBe('MCPack: the separate-OS-user check failed: sudo.');
+    expect(refusal({ files: { [SUDOERS]: [GRANT] } })).toMatch(/the separate-OS-user check failed: sudo \(/);
   });
 
   it('every other check stays a stub: closed without the seam\'s shortcut, open with it', () => {
@@ -208,31 +209,44 @@ describe('EN-14c: T-J6\'s grant half and the startup through assemble (§1.4, §
     }
     return undefined;
   };
-  const refused = 'MCPack: the separate-OS-user check failed: sudo.';
+  const refused = /^MCPack: config\.enforce is given, but the separate-OS-user check failed: sudo \(.+\)\. /;
 
   it('a grant naming the gate\'s user for another command is refused, the check named', () => {
-    expect(startup({ files: { [SUDOERS]: [SECURE_PATH, 'mcpack-agent ALL=(mcpack-gate) NOPASSWD: /usr/bin/node'] } })).toBe(refused);
-    expect(startup({ files: { [DOAS]: ['permit nopass mcpack-agent as mcpack-gate cmd /usr/bin/node'] } })).toBe(refused);
+    expect(startup({ files: { [SUDOERS]: [SECURE_PATH, 'mcpack-agent ALL=(mcpack-gate) NOPASSWD: /usr/bin/node'] } })).toMatch(refused);
+    expect(startup({ files: { [DOAS]: ['permit nopass mcpack-agent as mcpack-gate cmd /usr/bin/node'] } })).toMatch(refused);
   });
 
   it('the launcher with arguments is refused', () => {
-    expect(startup({ files: { [SUDOERS]: [SECURE_PATH, 'mcpack-agent ALL=(mcpack-gate) NOPASSWD: <L>'] } })).toBe(refused);
-    expect(startup({ files: { [DOAS]: ['permit nopass mcpack-agent as mcpack-gate cmd <L>'] } })).toBe(refused);
+    expect(startup({ files: { [SUDOERS]: [SECURE_PATH, 'mcpack-agent ALL=(mcpack-gate) NOPASSWD: <L>'] } })).toMatch(refused);
+    expect(startup({ files: { [DOAS]: ['permit nopass mcpack-agent as mcpack-gate cmd <L>'] } })).toMatch(refused);
   });
 
   it('the launcher with the caller\'s environment is refused', () => {
-    expect(startup({ files: { [SUDOERS]: [SECURE_PATH, 'mcpack-agent ALL=(mcpack-gate) NOPASSWD:SETENV: <L> ""'] } })).toBe(refused);
-    expect(startup({ files: { [SUDOERS]: [GRANT] } })).toBe(refused);
-    expect(startup({ files: { [DOAS]: ['permit keepenv mcpack-agent as mcpack-gate cmd <L> args'] } })).toBe(refused);
+    expect(startup({ files: { [SUDOERS]: [SECURE_PATH, 'mcpack-agent ALL=(mcpack-gate) NOPASSWD:SETENV: <L> ""'] } })).toMatch(refused);
+    expect(startup({ files: { [SUDOERS]: [GRANT] } })).toMatch(refused);
+    expect(startup({ files: { [DOAS]: ['permit keepenv mcpack-agent as mcpack-gate cmd <L> args'] } })).toMatch(refused);
   });
 
   it('the reference policy starts; vectors 20 and 26 (unreadable) and 1 (declared) start too', () => {
     expect(startup({ files: { [SUDOERS]: [SECURE_PATH, GRANT] } })).toBeUndefined();
     expect(startup({ files: { [DOAS]: ['permit nopass mcpack-agent as mcpack-gate cmd <L> args'] } })).toBeUndefined();
-    // 21A-10 prints `sudo unreadable (config.enforce.declaration covers it)`; here the status, and startup goes on.
     expect(startup({ files: { [SUDOERS]: 'unreadable' } })).toBeUndefined();
     expect(startup({ files: { [NSS]: ['sudoers: files sss'] } })).toBeUndefined();
     expect(startup({ files: { [SUDOERS]: ['%mcpack-admins ALL=(ALL:ALL) ALL'] } })).toBeUndefined();
+  });
+});
+
+describe('EN-14c2: the unreadable startup wording, through 21A-10\'s renderer (vectors 20 and 26)', () => {
+  const WORDING = 'sudo unreadable (config.enforce.declaration covers it)';
+  it.each([
+    ['20: /etc/sudoers unreadable', { files: { [SUDOERS]: 'unreadable' as const } }],
+    ['26: sudoers: files sss', { files: { [NSS]: ['sudoers: files sss'] } }],
+  ])('vector %s', (_label, policy) => {
+    const results = runEnforceCheck({ enforce: SNAPSHOT }, seam(policy));
+    expect(sudoOf(results).status).toBe('unreadable');
+    expect(UNREADABLE_WORDING).toBe('unreadable (config.enforce.declaration covers it)');
+    expect(enforcePassLine(results.filter((r) => r.id === 'sudo'), 'none')).toBe(`MCPack: enforce mode: the separate-OS-user check passed: ${WORDING}. Tamper alarm: none.`);
+    expect(enforceFailText(results.filter((r) => r.id === 'sudo'))).toBeUndefined();
   });
 });
 

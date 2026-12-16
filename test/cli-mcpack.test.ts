@@ -474,7 +474,7 @@ describe('BIN-1: journal verify', () => {
     const { dir } = journalDir(smallJournal(4).bytes());
     expect(await cli(['journal', 'verify', dir])).toEqual({
       code: MCPACK_EXIT.ok,
-      stdout: 'journal: 18 records in 5 batches, seq 1–18, evidence 1–9; setting sha384 c1/p1 since seq 1\ndamage: none\n',
+      stdout: 'journal: 18 records in 5 batches, seq 1–18, evidence 1–9; setting sha384 c1/p1 since seq 1\nwriter: writer 1, generation 7, mode enforce, report not recorded\ndamage: none\n',
       stderr: '',
     });
   });
@@ -494,7 +494,35 @@ describe('BIN-1: journal verify', () => {
       settings: [{ fromSeq: 1, alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1', reason: 'first' }],
       tail: null,
       damage: null,
+      writers: [{ seq: 2, writer: 1, generation: 7, mode: 'enforce', enforcement: null }],
     });
+  });
+
+  it('21A-10: one writer: line per writer record, old and new, in text and in --json (contracts draft §1.8)', async () => {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint(), writerRecord(1)]);
+    b.add([writerRecord(2, T0, { mode: 'watch', enforcement: { checked: true, failed: ['ancestor_user', 'launcher', 'declaration'] } })]);
+    b.add([writerRecord(3, T0, { mode: 'enforce', enforcement: { checked: true, failed: [] } })]);
+    b.add([writerRecord(4, T0, { mode: 'watch', enforcement: { checked: false, failed: [] }, generation: null })]);
+    const { dir } = journalDir(b.bytes());
+    const text = await cli(['journal', 'verify', dir]);
+    expect(text.code).toBe(MCPACK_EXIT.ok);
+    expect(text.stdout.split('\n').filter((line) => line.startsWith('writer:'))).toEqual([
+      'writer: writer 1, generation 7, mode enforce, report not recorded',
+      'writer: writer 2, generation 7, mode watch, failed ancestor_user launcher declaration',
+      'writer: writer 3, generation 7, mode enforce, failed none',
+      'writer: writer 4, generation none, mode watch, check not run',
+    ]);
+    // The summary stays the first line and the verdict the one after the writers.
+    expect(text.stdout.split('\n')[0]).toMatch(/^journal: /);
+    expect(text.stdout).toMatch(/writer 4[^\n]*\ndamage: none\n$/);
+    const json = JSON.parse((await cli(['journal', 'verify', dir, '--json'])).stdout) as { writers: unknown[] };
+    expect(json.writers).toEqual([
+      { seq: 2, writer: 1, generation: 7, mode: 'enforce', enforcement: null },
+      { seq: 3, writer: 2, generation: 7, mode: 'watch', enforcement: { checked: true, failed: ['ancestor_user', 'launcher', 'declaration'] } },
+      { seq: 4, writer: 3, generation: 7, mode: 'enforce', enforcement: { checked: true, failed: [] } },
+      { seq: 5, writer: 4, generation: null, mode: 'watch', enforcement: { checked: false, failed: [] } },
+    ]);
   });
 
   it('BIN-1: a damaged journal exits 3 with the damage, every discarded batch with its IDs, the digest and both options', async () => {
@@ -505,6 +533,7 @@ describe('BIN-1: journal verify', () => {
     expect(run.stdout).toBe(
       [
         `journal: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1`,
+        'writer: writer 1, generation 7, mode enforce, report not recorded',
         `damage: journal, byte offset ${target.offset}: batch seq 11–14 from writer 1 fails its checksum, and valid batches follow it.`,
         'Accepting a truncation discards 1 acknowledged batch, seq 15–18 (writer 1):',
         '  1 call, 1 hold, 0 approvals, 1 quota change.',
@@ -543,7 +572,7 @@ describe('BIN-1: journal verify', () => {
     const run = await cli(['journal', 'verify', dir]);
     expect(run.code).toBe(MCPACK_EXIT.ok);
     expect(run.stdout).toBe(
-      'journal: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1\ndamage: none\n' +
+      'journal: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1\nwriter: writer 1, generation 7, mode enforce, report not recorded\ndamage: none\n' +
         `tail: the last 50 bytes, from byte offset ${last.offset}, are an incomplete batch after seq 10: a write in progress, ` +
         'or a torn tail the next start quarantines and records with a gap record.\n',
     );
@@ -553,7 +582,7 @@ describe('BIN-1: journal verify', () => {
 
   it('BIN-1: an empty journal, one with no valid batch, a hash switch and counts past a thousand', async () => {
     const empty = await cli(['journal', 'verify', journalDir(new Uint8Array(0)).dir, '--json']);
-    expect(JSON.parse(empty.stdout)).toEqual({ records: 0, batches: 0, seq: null, evidenceSeq: null, settings: [], tail: null, damage: null });
+    expect(JSON.parse(empty.stdout)).toEqual({ records: 0, batches: 0, seq: null, evidenceSeq: null, settings: [], tail: null, damage: null, writers: [] });
     expect((await cli(['journal', 'verify', journalDir(new Uint8Array(0)).dir])).stdout).toBe('journal: empty\ndamage: none\n');
     const converted = crlf(smallJournal(1, { writer: 10 }).bytes());
     const none = await cli(['journal', 'verify', journalDir(converted).dir]);
@@ -760,7 +789,7 @@ describe('21A-02: a journal of a newer format is refused by every command, with 
     const run = await cli(['journal', 'verify', dir]);
     expect(run.code).toBe(MCPACK_EXIT.invalid);
     expect(run.stderr).toBe(`${TEXT}\n`);
-    expect(run.stdout).toBe('journal: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1\n');
+    expect(run.stdout).toBe('journal: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1\nwriter: writer 1, generation 7, mode enforce, report not recorded\n');
     expect(run.stdout + run.stderr).not.toMatch(OFFERS);
     expect(readFileSync(path)).toEqual(before.bytes);
     expect(Buffer.from(before.bytes)).toEqual(Buffer.from(bytes));
@@ -1297,7 +1326,7 @@ describe('BIN-7: journal verify --checkpoints compares the journal with a checkp
     expect(await cli(['journal', 'verify', dir, '--checkpoints', file])).toEqual({
       code: MCPACK_EXIT.ok,
       stdout:
-        'journal: 18 records in 5 batches, seq 1–18, evidence 1–9; setting sha384 c1/p1 since seq 1\ndamage: none\n' +
+        'journal: 18 records in 5 batches, seq 1–18, evidence 1–9; setting sha384 c1/p1 since seq 1\nwriter: writer 1, generation 7, mode enforce, report not recorded\ndamage: none\n' +
         `checkpoints: 3 checkpoints in ${file}, seq 1–18; the journal matches every one\n`,
       stderr: '',
     });
@@ -1319,7 +1348,7 @@ describe('BIN-7: journal verify --checkpoints compares the journal with a checkp
     const run = await cli(['journal', 'verify', dir, '--checkpoints', file]);
     expect(run.code).toBe(MCPACK_EXIT.invalid);
     expect(run.stderr).toBe('');
-    expect(run.stdout.split('\n').slice(2)).toEqual([
+    expect(run.stdout.split('\n').slice(3)).toEqual([
       `checkpoints: 4 checkpoints in ${file}, seq 1–18`,
       `divergence: line 2, the checkpoint at seq 6: the record at seq 6 has the hash ${actual}, but the checkpoint names ${H('6f')}.`,
       '',

@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
-import { CHECK_IDS, enforceRefusal, runEnforceCheck } from '../src/enforce/check.js';
+import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
+import { enforceFailText } from '../src/enforce/report.js';
 import { CONFIG_MODE_REFUSAL, ENFORCE_LIMITS, modeOf, readEnforceConfig } from '../src/enforce/config.js';
 import { createMCPackProxy } from '../src/proxy.js';
 import { createMCPackServer } from '../src/build.js';
@@ -211,20 +212,21 @@ describe('EN-9c: the check\'s stub registry fails closed; only the internal seam
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
     expect(closed.filter((result) => result.id !== 'sudo').every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
     expect(closed.find((result) => result.id === 'sudo')).toEqual({ id: 'sudo', status: 'pass', detail: '' });
-    expect(enforceRefusal(closed)).toBe(`MCPack: the separate-OS-user check failed: ${STUBS.join(', ')}.`);
+    const named = STUBS.map((id) => `${id} (not built)`).join('; ');
+    expect(enforceFailText(closed)).toMatch(new RegExp(`^MCPack: config\\.enforce is given, but the separate-OS-user check failed: ${named.replace(/[()]/g, '\\$&')}\\. `));
     const open = runEnforceCheck({ enforce: undefined }, ENFORCE_IO);
     expect(open.every((result) => result.status === 'pass')).toBe(true);
-    expect(enforceRefusal(open)).toBeUndefined();
+    expect(enforceFailText(open)).toBeUndefined();
     // Anything but exactly true leaves the stubs closed.
     const notTrue = runEnforceCheck({ enforce: undefined }, { ...HEALTHY_IO, unbuiltChecksPass: 1 as unknown as boolean });
     expect(notTrue.filter((r) => r.id !== 'sudo').every((r) => r.status === 'fail')).toBe(true);
   });
 
-  it('a deployment with config.enforce and no seam fails startup with the interim text; with the seam it starts', () => {
+  it('a deployment with config.enforce and no seam fails startup with the report text; with the seam it starts', () => {
     const config = { allowAll: true, enforce: enforceFixture() };
-    expect(startupError(config, { enforceIo: HEALTHY_IO })).toBe(`MCPack: the separate-OS-user check failed: ${STUBS.join(', ')}.`);
+    expect(startupError(config, { enforceIo: HEALTHY_IO })).toBe(enforceFailText(runEnforceCheck({ enforce: undefined }, HEALTHY_IO)));
     // No seam at all: the stubs refuse whatever this machine's sudoers says.
-    expect(startupError(config)).toMatch(/the separate-OS-user check failed: root, privileges,/);
+    expect(startupError(config)).toMatch(/the separate-OS-user check failed: root \(not built\); privileges \(not built\)/);
     expect(startupError(config, { enforceIo: ENFORCE_IO })).toBeUndefined();
     expect(startupError(config, { enforceIo: {} })).toMatch(/the separate-OS-user check failed/);
   });
