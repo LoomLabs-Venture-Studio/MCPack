@@ -171,3 +171,80 @@ export function checkDelivery(deliveries: readonly Delivery[], expected: Expecte
   }
   return { ok: true, delivery };
 }
+
+// ─── Watch mode (21A-24b; draft 3.9) ───────────────────────────────────────────
+
+/** What one delivery should be when a watch gate forwarded the call. */
+export interface ExpectedWatchDelivery {
+  readonly tool: string;
+  /** The arguments the agent sent, in the order sent and without `plan_handle`: what the upstream receives from a watch gate (draft 2.4). `undefined`: none were sent. */
+  readonly arguments: Readonly<Record<string, unknown>> | undefined;
+  /** The `_meta` a watch gate forwards of the request's (`forwardedMeta` in `requests.ts`); `undefined` when there is none. */
+  readonly meta: Readonly<Record<string, unknown>> | undefined;
+}
+
+const sentForm = (args: unknown): string => JSON.stringify(args ?? null);
+
+/**
+ * Checks the one delivery of `expected` that a watch gate made:
+ *
+ * - exactly one delivery of the tool with those arguments, compared as `JSON.stringify` writes them: key order kept
+ *   (a watch gate forwards the copy as sent, not the canonical one, draft 2.4), absence kept (`null` in the ledger);
+ * - its `_meta` the same keys, values and order as `expected.meta`, and nothing else: none of MCPack's own keys (a
+ *   watch gate has no execution ID or idempotency key to send, so one that arrives was not made by it).
+ */
+export function checkWatchDelivery(deliveries: readonly Delivery[], expected: ExpectedWatchDelivery): DeliveryCheck {
+  const sent = sentForm(expected.arguments);
+  const invoice = isRecord(expected.arguments) ? String(expected.arguments.invoice_id) : '?';
+  const what = `${expected.tool} for ${invoice}`;
+  const matching = deliveries.filter((delivery) => delivery.tool === expected.tool && sentForm(delivery.arguments) === sent);
+  if (matching.length !== 1) return { ok: false, problem: `${what} was delivered ${matching.length} times, not once` };
+  const delivery = matching[0]!;
+  const meta = delivery._meta ?? {};
+  const want = expected.meta ?? {};
+  for (const key of Object.keys(meta)) {
+    if (!Object.hasOwn(want, key)) {
+      const own = /^mcpack/i.test(key);
+      return {
+        ok: false,
+        problem: own
+          ? `${what} carried a ${key} that MCPack never sends on a call it only watches: ${JSON.stringify(meta[key])}`
+          : `${what} carried a _meta key the agent did not send, or one the gate always strips: ${key}`,
+      };
+    }
+  }
+  const missing = Object.keys(want).find((key) => !Object.hasOwn(meta, key));
+  if (missing !== undefined) return { ok: false, problem: `${what} lost the _meta key ${missing}, which a watch gate forwards` };
+  if (JSON.stringify(meta) !== JSON.stringify(want)) {
+    return { ok: false, problem: `${what} arrived with _meta ${JSON.stringify(meta)}, not the forwarded ${JSON.stringify(want)}` };
+  }
+  return { ok: true, delivery };
+}
+
+/** The records of one hold, as the auditor reads them: the phase and the hash the record names. */
+export interface HoldRecordHash {
+  readonly phase: string;
+  readonly argHash: string | null;
+}
+
+/**
+ * The four-way `argHash` line (draft 5.1; 21A-05): a hold's `held`, `approval`, its run's `authorized` and its
+ * `completed` record name one request in one form, so each carries the hold's content hash and the four are equal.
+ * Returns what is wrong, or '' when the four are there and equal. (A watch run makes no hold, so it has none to
+ * judge; the enforce flow in the `separate-user` CI job does.)
+ */
+export function checkHoldArgHashes(records: readonly HoldRecordHash[]): string {
+  const phases = ['held', 'approval', 'authorized', 'completed'] as const;
+  const problems: string[] = [];
+  const hashes = new Set<string>();
+  for (const phase of phases) {
+    const ofPhase = records.filter((record) => record.phase === phase);
+    if (ofPhase.length === 0) problems.push(`no ${phase} record`);
+    for (const record of ofPhase) {
+      if (record.argHash === null) problems.push(`the ${phase} record has no argHash`);
+      else hashes.add(record.argHash);
+    }
+  }
+  if (hashes.size > 1) problems.push(`the hold's records carry ${hashes.size} different argHash values`);
+  return problems.join('; ');
+}

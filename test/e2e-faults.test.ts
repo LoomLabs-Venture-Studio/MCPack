@@ -68,4 +68,20 @@ describe("the example's self-tests (MCPACK_E2E_FAULT)", () => {
     const documented = [...walkthrough.matchAll(/^\| [^|]+ \| `MCPACK_E2E_FAULT=([a-z-]+) npm run example:e2e`/gm)].map((match) => match[1]!);
     expect([...documented].sort()).toEqual([...driverFaults()].sort());
   });
+
+  it("the example says what it runs in: its first output line is the watch line, before anything starts (draft 1.11)", () => {
+    const run = read('examples/e2e/run.ts');
+    const line = "watch mode: this run's agent and gate share a user, so the gate records and blocks nothing on risk (docs/enforce-mode.md)";
+    expect(run).toContain(`const WATCH_LINE = "${line}";`);
+    // `out(WATCH_LINE)` is the first output of the run, ahead of the header and the run directory.
+    const calls = [...run.matchAll(/^out\((.*)\);$/gm)].map((match) => match[1]!);
+    expect(calls[0]).toBe('WATCH_LINE');
+  });
+
+  it('the gate is ready on metrics().copy.mode, and awaits no approver listener (it rejects in watch)', () => {
+    const gate = read('examples/e2e/gate.ts');
+    expect(gate).toContain('handle.metrics().copy');
+    expect(gate).toContain("mode !== 'watch'");
+    expect(gate).not.toMatch(/whenActive|createApproverListener|developerApprover/);
+  });
 });
