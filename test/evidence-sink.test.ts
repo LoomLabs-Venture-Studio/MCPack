@@ -29,12 +29,13 @@ import {
 } from '../src/evidence/sink.js';
 import type { Checkpoint, EvidenceSink } from '../src/evidence/sink.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import { sameGenerationRefusal } from '../src/journal/file-store.js';
 import { dutyKey } from '../src/journal/duties.js';
 import { JournalFailedError } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { assemble, evidenceFingerprint, startAssembled } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { CommitBatch, CommitOptions, EvidenceRecord, HashSetting, Versioned } from '../src/state/store.js';
@@ -90,21 +91,24 @@ interface Deployment {
   readonly root: string;
   readonly journalDir: string;
   readonly calls: { count: number };
-  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo }): Promise<Assembled>;
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo; durableWaitTimeoutMs?: number; generation?: number }): Promise<Assembled>;
 }
 
 async function deployment(): Promise<Deployment> {
   const root = await tempDir('mcpack-sink-served-');
   const calls = { count: 0 };
   const keys = deploymentKeys();
-  const file = join(root, 'manifest.json');
-  writeFileSync(
-    file,
-    JSON.stringify({
-      mcpackManifest: 1, deployment: { id: 'sink-test', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
-      tools: tools(calls).map((tool) => manifestToolEntry(tool, 'local')),
-    }),
-  );
+  const manifestOf = (generation: number): NonNullable<MCPackConfig['manifest']> => {
+    const file = join(root, `manifest-${generation}.json`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        mcpackManifest: 1, deployment: { id: 'sink-test', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
+        tools: tools(calls).map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+    return { file, hash: loadManifest(file).hash };
+  };
   const d: Deployment = {
     root,
     journalDir: join(root, 'journal'),
@@ -114,8 +118,8 @@ async function deployment(): Promise<Deployment> {
         roles: { agent: { tools: '*' }, approver: { tools: '*' } },
         defaultRole: 'agent',
         keys,
-        manifest: { file, hash: loadManifest(file).hash },
-        journal: { dir: d.journalDir, fsyncProbe: 'off' },
+        manifest: manifestOf(over.generation ?? 1),
+        journal: { dir: d.journalDir, fsyncProbe: 'off', ...(over.durableWaitTimeoutMs === undefined ? {} : { durableWaitTimeoutMs: over.durableWaitTimeoutMs }) },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
       const assembled = assemble(config, {
@@ -198,6 +202,7 @@ function fakeSink(answer: (batch: readonly EvidenceRecord[], signal: AbortSignal
   const seen: number[][] = [];
   const sink: EvidenceSink & { seen: number[][] } = {
     name: 'fake',
+    destination: 'test:name-199',
     seen,
     write: async (batch, s) => {
       seen.push(batch.map((r) => r.evidenceSeq));
@@ -469,7 +474,7 @@ describe('fileEvidenceSink (§6.3)', () => {
     expect(fileSinkReopen(null)).toBeUndefined();
     expect(fileSinkReopen('file')).toBeUndefined();
     expect(Object.getOwnPropertySymbols(sink)).toEqual([]);
-    expect(Object.keys(sink).sort()).toEqual(['checkpoints', 'close', 'name', 'write']);
+    expect(Object.keys(sink).sort()).toEqual(['checkpoints', 'close', 'destination', 'name', 'write']);
   });
 
   it('cuts a torn last line (an unacknowledged write) when it opens', async () => {
@@ -1450,6 +1455,7 @@ describe('config.evidence (§6.1)', () => {
     const calls: string[] = [];
     const store = {
       location: 'remote' as const,
+      destination: 's3://store/chain',
       append: async function (this: unknown) {
         calls.push(this === store ? 'append on store' : 'append');
         return { ok: true as const };
@@ -1458,6 +1464,7 @@ describe('config.evidence (§6.1)', () => {
     };
     const sink = {
       name: 'mine',
+      destination: 's3://sink/records',
       checkpoints: store,
       write: async function (this: unknown, batch: readonly EvidenceRecord[]) {
         calls.push(this === sink ? 'write on sink' : 'write');
@@ -1477,7 +1484,9 @@ describe('config.evidence (§6.1)', () => {
     expect(read.checkpoints!.location).toBe('remote');
     await read.close();
     expect(calls).toEqual(['write on sink', 'append on store', 'close']);
-    expect(readEvidenceConfig({ sink: { name: 'x', write: async () => ({ ackedThroughSeq: 0 }), close: async () => undefined } }, true)!.sink!.checkpoints).toBeUndefined();
+    expect(read.destination).toBe('s3://sink/records');
+    expect(read.checkpoints!.destination).toBe('s3://store/chain');
+    expect(readEvidenceConfig({ sink: { name: 'x', destination: 'x:y', write: async () => ({ ackedThroughSeq: 0 }), close: async () => undefined } }, true)!.sink!.checkpoints).toBeUndefined();
 
     const shape = 'MCPack: config.evidence.sink must be an EvidenceSink { name, write, close, checkpoints? }';
     expect(() => readEvidenceConfig({ sink: 'file' }, true)).toThrow(`${shape}, but it is`);
@@ -1518,7 +1527,8 @@ describe('config.evidence (§6.1)', () => {
     // A torn tail: NUL bytes after the last batch, repaired (quarantined, with a gap record) at the next start.
     const { appendFileSync } = await import('node:fs');
     appendFileSync(join(d.journalDir, 'journal'), Buffer.alloc(64));
-    const second = await d.start();
+    // The default sink after the test's own: another configuration (21A-03), so generation 2.
+    const second = await d.start({ generation: 2 });
     expect(evidence(second).gapRecords).toBe(1);
     const gaps = (await journalEvidence(second)).filter((r) => r.phase === 'gap');
     expect(gaps).toHaveLength(1);
@@ -1692,5 +1702,134 @@ describe('readFileSinkRecords (20-CONTRACTS-DRAFT §5.4)', () => {
     for (const [value, described] of [['', 'the string ""'], [undefined, 'undefined'], [7, 'number 7']] as const) {
       expect((await rejection(readFileSinkRecords(value as never))).message).toBe(`MCPack: readFileSinkRecords needs dir, the file sink's directory, but it is ${described}.`);
     }
+  });
+});
+
+// ─── `destination` (21A-03; contracts draft §1.7, A-32) ─────────────────────────
+
+describe('21A-03: EvidenceSink.destination and CheckpointStore.destination (A-32)', () => {
+  const store = (destination: unknown) => ({ destination, location: 'remote' as const, append: async () => ({ ok: true as const }), latest: async () => null });
+  const sinkWith = (destination: unknown, checkpoints?: unknown) => ({
+    name: 'mine',
+    destination,
+    write: async () => ({ ackedThroughSeq: 0 }),
+    close: async () => undefined,
+    ...(checkpoints === undefined ? {} : { checkpoints }),
+  });
+  /** Bad destinations of one length or content: a lone high or low surrogate, a NUL, empty, one byte over 512. */
+  const bad: readonly (readonly [unknown, string])[] = [
+    [undefined, 'undefined'],
+    [7, 'number 7'],
+    ['', 'the string ""'],
+    ['a'.repeat(513), 'a string of 513 bytes'],
+    ['é'.repeat(256) + 'a', 'a string of 513 bytes'],
+    ['bucket\ud800', 'a string with a lone surrogate'],
+    ['bucket\udc00x', 'a string with a lone surrogate'],
+    ['bucket\u0000x', 'a string with a NUL'],
+  ];
+  const rule = 'must be a string of 1 to 512 UTF-8 bytes, without a lone surrogate or a NUL';
+
+  it('a sink without a valid destination refuses startup with its own message; 512 bytes pass', () => {
+    for (const [value] of bad) {
+      expect(() => readEvidenceConfig({ sink: sinkWith(value) }, true)).toThrow(`MCPack: config.evidence.sink.destination ${rule}, but it is`);
+    }
+    expect(readEvidenceConfig({ sink: sinkWith('a'.repeat(512)) }, true)!.sink!.destination).toBe('a'.repeat(512));
+    expect(readEvidenceConfig({ sink: sinkWith('é'.repeat(256)) }, true)!.sink!.destination).toBe('é'.repeat(256));
+    expect(readEvidenceConfig({ sink: sinkWith('s3://bucket/prefix') }, true)!.sink!.destination).toBe('s3://bucket/prefix');
+  });
+
+  it('a store without a valid destination refuses startup with its own message; 512 bytes pass', () => {
+    for (const [value] of bad) {
+      expect(() => readEvidenceConfig({ sink: sinkWith('s3://x', store(value)) }, true)).toThrow(
+        `MCPack: config.evidence.sink.checkpoints.destination ${rule}, but it is`,
+      );
+    }
+    const read = readEvidenceConfig({ sink: sinkWith('s3://x', store('b'.repeat(512))) }, true)!.sink!;
+    expect(read.checkpoints!.destination).toBe('b'.repeat(512));
+  });
+
+  it('is read once: a getter that answers differently the second time changes nothing', () => {
+    let reads = 0;
+    let storeReads = 0;
+    const checkpoints = store('unused');
+    Object.defineProperty(checkpoints, 'destination', { get: () => `store-${(storeReads += 1)}`, enumerable: true });
+    const sink = sinkWith('unused', checkpoints);
+    Object.defineProperty(sink, 'destination', { get: () => `dest-${(reads += 1)}`, enumerable: true });
+    const adapted = readEvidenceConfig({ sink }, true)!.sink!;
+    expect([adapted.destination, adapted.destination]).toEqual(['dest-1', 'dest-1']);
+    expect([adapted.checkpoints!.destination, adapted.checkpoints!.destination]).toEqual(['store-1', 'store-1']);
+    expect([reads, storeReads]).toEqual([1, 1]);
+    expect(Object.isFrozen(adapted)).toBe(true);
+    expect(Object.isFrozen(adapted.checkpoints)).toBe(true);
+  });
+
+  it('fileEvidenceSink names its directory and its checkpoints file, with file:', () => {
+    const sink = fileEvidenceSink({ dir: '/var/lib/mcpack/evidence' });
+    expect(sink.destination).toBe('file:/var/lib/mcpack/evidence');
+    expect(sink.checkpoints!.destination).toBe('file:/var/lib/mcpack/evidence/checkpoints.jsonl');
+    expect(readEvidenceConfig({ sink }, true)!.sink!.destination).toBe('file:/var/lib/mcpack/evidence');
+  });
+
+  it('fileEvidenceSink refuses a directory too long to name in 512 bytes', () => {
+    expect(() => fileEvidenceSink({ dir: '/' + 'd'.repeat(500) })).toThrow("MCPack: fileEvidenceSink's dir is too long");
+    expect(fileEvidenceSink({ dir: '/' + 'd'.repeat(480) }).checkpoints!.destination).toHaveLength('file:/'.length + 480 + '/checkpoints.jsonl'.length);
+  });
+});
+
+describe('21A-03: the evidence member of the fingerprint, as a served deployment builds it (draft §1.7)', () => {
+  const plainSink = (name: string, destination: string): EvidenceSink => ({
+    name,
+    destination,
+    write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }),
+    close: async () => undefined,
+  });
+
+  it('the default sink is the file sink under journal.dir, not declared; a declared fileEvidenceSink over it differs only by declared', async () => {
+    const d = await deployment();
+    const dir = join(d.journalDir, 'evidence');
+    const first = await d.start();
+    expect(evidenceFingerprint(first)).toEqual({
+      sink: { name: 'file', destination: `file:${dir}`, directory: dir },
+      checkpoints: { destination: `file:${join(dir, CHECKPOINTS_FILE)}`, declared: false, location: 'local' },
+      d9: { bufferLimitBytes: DEFAULT_BUFFER_LIMIT_BYTES, reserveFreeBytes: 67_108_864 },
+      durableWaitTimeoutMs: 2_000,
+    });
+    first.handle.destroy();
+    await first.journal!.close();
+    // The same files, declared: another fingerprint, so another copy of this generation refuses.
+    await expect(d.start({ evidence: { sink: fileEvidenceSink({ dir }) } })).rejects.toThrow(sameGenerationRefusal(1));
+  });
+
+  it('a declared sink is named by its own name and destination; a sink without a store has none; the limits and the wait are the effective ones', async () => {
+    const d = await deployment();
+    const sink = plainSink('mine', 's3://bucket/prefix');
+    const first = await d.start({ evidence: { sink }, io: { bufferLimitBytes: 20_000_000, reserveFreeBytes: 12_345 }, durableWaitTimeoutMs: 500 });
+    expect(evidenceFingerprint(first)).toEqual({
+      sink: { name: 'mine', destination: 's3://bucket/prefix', directory: null },
+      checkpoints: { destination: null, declared: true, location: null },
+      d9: { bufferLimitBytes: 20_000_000, reserveFreeBytes: 12_345 },
+      durableWaitTimeoutMs: 500,
+    });
+    first.handle.destroy();
+    await first.journal!.close();
+    const same = { evidence: { sink }, io: { bufferLimitBytes: 20_000_000, reserveFreeBytes: 12_345 }, durableWaitTimeoutMs: 500 };
+    // Each of these alone makes a copy of generation 1 a different configuration.
+    const refused = [
+      { ...same, evidence: { sink: plainSink('other', 's3://bucket/prefix') } },
+      { ...same, evidence: { sink: plainSink('mine', 's3://bucket/other') } },
+      { ...same, io: { ...same.io, bufferLimitBytes: 30_000_000 } },
+      { ...same, io: { ...same.io, reserveFreeBytes: 54_321 } },
+      { ...same, durableWaitTimeoutMs: 100 },
+    ];
+    for (const over of refused) await expect(d.start(over)).rejects.toThrow(sameGenerationRefusal(1));
+    // The same configuration starts again.
+    const again = await d.start(same);
+    expect(evidenceFingerprint(again)).toEqual(evidenceFingerprint(first));
+  });
+
+  it('without a journal there is no evidence member', async () => {
+    const assembled = assemble({ allowAll: true }, { ...createBuildBackend(tools({ count: 0 })), serverInfo: { name: 'x', version: '1.0.0' } });
+    cleanups.push(() => assembled.handle.destroy());
+    expect(evidenceFingerprint(assembled)).toBeNull();
   });
 });

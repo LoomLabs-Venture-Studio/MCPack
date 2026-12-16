@@ -126,7 +126,8 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
     await writeSome(d, old, 2);
     await old.close();
     expect(batchesOnDisk(d.journalPath).every((b) => b.format === 1)).toBe(true);
-    const a = await start(d);
+    // A Phase 20 copy's fingerprint is `fingerprint: 1` (21A-03): the 21A copy is another configuration, generation 2.
+    const a = await start(d, { generation: 2 });
     await writeSome(d, a, 2);
     await a.close();
     const formats = batchesOnDisk(d.journalPath).map((b) => b.format);
@@ -142,7 +143,7 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
     expect(error).toContain('discards no acknowledged batches:');
     expect(readFileSync(d.journalPath)).toEqual(before);
     // The 21A copy still reads the journal that has both formats.
-    const again = await start(d);
+    const again = await start(d, { generation: 2 });
     expect(await tip(again)).toMatchObject({ isError: false });
     expect((await inspectJournal(d.journalPath, createFileOps())).damage).toBeNull();
   });
@@ -153,7 +154,8 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
       const d = copyDeployment(root(), { compactionTimers: false });
       const old = await start(d, { dist: prior });
       await writeSome(d, old, 2);
-      const a = await start(d);
+      // A Phase 20 copy's fingerprint is `fingerprint: 1` (21A-03): the 21A copy is generation 2.
+      const a = await start(d, { generation: 2 });
       old.signal('SIGSTOP');
       for (let i = 0; i < 3; i += 1) expect(await tip(a)).toMatchObject({ isError: false });
       if (how === 'compacts') expect(await a.request('compact')).toMatchObject({ done: true });

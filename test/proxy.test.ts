@@ -25,6 +25,7 @@ import type { CallToolResult, JSONRPCMessage, Transport } from '@modelcontextpro
 import { createMCPackProxy } from '../src/index.js';
 import { connectClientBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY, INVALID_RESULT_REASON, isNoAnswer } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
+import { configFingerprint } from '../src/manifest/fingerprint.js';
 import { createProxyBackend, HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, readUpstreams, upstreamEnv } from '../src/proxy.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled } from '../src/serve.js';
@@ -38,6 +39,12 @@ import type { UpstreamStdioOptions } from '../src/transport/upstream-stdio.js';
 import type { MCPackConfig, MCPackProxyConfig, MCPackServer, UpstreamConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { createStdioPair } from './support/line-transport.js';
+
+// The real fingerprint, recorded: one test reads what the proxy hands it (21A-03).
+vi.mock('../src/manifest/fingerprint.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/manifest/fingerprint.js')>();
+  return { ...actual, configFingerprint: vi.fn(actual.configFingerprint) };
+});
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -1031,4 +1038,37 @@ describe('UpstreamStdioTransport', () => {
     await expect(transport.start()).rejects.toThrow('MCPack: the upstream transport is closed.');
     expect(transport.pid).toBeUndefined();
   });
+});
+
+describe('21A-03: the environment the upstream was started with reaches the fingerprint (draft §1.7)', () => {
+  const NAME = 'PX_FP_FORWARDED';
+
+  it('createProxyBackend answers the environment as upstreamEnv built it: PATH and the listed names that are set', async () => {
+    setEnv(NAME, 'value-one');
+    const up = upstream({ env: [NAME, 'PX_FP_UNSET'] });
+    delete process.env['PX_FP_UNSET'];
+    const proxied = await createProxyBackend(readUpstreams([up.config]));
+    cleanups.push(() => proxied.backend.close?.());
+    expect(proxied.forwardedEnv).toEqual(upstreamEnv([NAME, 'PX_FP_UNSET']));
+    expect(Object.keys(proxied.forwardedEnv)[0]).toBe('PATH');
+    expect(proxied.forwardedEnv[NAME]).toBe('value-one');
+    expect(Object.isFrozen(proxied.forwardedEnv)).toBe(true);
+  }, SPAWN_TIMEOUT);
+
+  it('a proxy with keys makes its fingerprint with that environment, and the same one without keys has none to give', async () => {
+    setEnv(NAME, 'value-two');
+    const up = upstream({ env: [NAME] });
+    const calls = vi.mocked(configFingerprint).mock.calls;
+    const before = calls.length;
+    const surface = await createMCPackProxy({ allowAll: true, keys: keys(), upstreams: [up.config] });
+    cleanups.push(() => surface.handle.destroy());
+    expect(calls.length).toBe(before + 1);
+    const options = calls[before]![2]!;
+    expect(options.forwardedEnv).toEqual(upstreamEnv([NAME]));
+    expect(options.forwardedEnv![NAME]).toBe('value-two');
+    // A keyless proxy (no journal either) still starts; its fingerprint is made without keys, holding only the label.
+    const keyless = await createMCPackProxy({ allowAll: true, upstreams: [upstream({ env: [NAME] }).config] });
+    cleanups.push(() => keyless.handle.destroy());
+    expect(calls.at(-1)![2]).toBeUndefined();
+  }, SPAWN_TIMEOUT);
 });

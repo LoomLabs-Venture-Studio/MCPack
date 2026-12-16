@@ -125,6 +125,7 @@ function deploymentKeys(): DeploymentKeysConfig {
 function testSink(): EvidenceSink & { up: boolean; seen: number[]; writes: number; hold?: ReturnType<typeof latch>; closeGate?: ReturnType<typeof latch>; closed: number } {
   const sink = {
     name: 'test-sink',
+    destination: 'test:destroy',
     up: true,
     seen: [] as number[],
     writes: 0,
@@ -503,6 +504,7 @@ function takingCheckpoints(): CheckpointStore & { appends: number[]; stall: bool
   let top: Checkpoint | null = null;
   const store = {
     location: 'remote' as const,
+    destination: 'test:destroy',
     appends: [] as number[],
     stall: false,
     latestCalls: 0,
@@ -789,7 +791,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(new Set(failed).size).toBe(failed.length);
     // The steps after them ran: the final drain sent everything, and the journal closed (its locks are free).
     expect(sorted(sink.seen)).toEqual(through(Math.max(...(await evidenceOnDisk(d.journalDir!)).map((r) => r.evidenceSeq))));
-    const again = await deployment({ root: d.root, keys: d.keys });
+    // The default sink after the test's own: another configuration (21A-03), so generation 2.
+    const again = await deployment({ root: d.root, keys: d.keys, generation: 2 });
     expect(textOf(await call(again, 'ping', { n: 2 }))).toBe('done');
   }, 60_000);
 
@@ -832,6 +835,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     const inWrite = new Promise<void>((resolve) => (entered = resolve));
     const sink: EvidenceSink = {
       name: 'order-sink',
+      destination: 'test:name-833',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -867,6 +871,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     let slow = false;
     const sink: EvidenceSink = {
       name: 'slow-close',
+      destination: 'test:name-868',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -900,6 +905,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     let slow = false;
     const sink: EvidenceSink = {
       name: 'hung-write',
+      destination: 'test:name-901',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -929,6 +935,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     const inWrite = new Promise<void>((resolve) => (entered = resolve));
     const sink: EvidenceSink = {
       name: 'late-write',
+      destination: 'test:name-930',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -999,6 +1006,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     cleanups.push(() => release());
     const sink: EvidenceSink = {
       name: 'hung-write',
+      destination: 'test:name-1000',
       write: async (batch) => {
         if (slow) {
           entered();

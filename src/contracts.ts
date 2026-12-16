@@ -505,6 +505,15 @@ export interface Checkpoint {
  * @since v2.0 (Phase 19)
  */
 export interface CheckpointStore {
+  /**
+   * Where this store keeps its checkpoints, as its adapter is configured: a bucket and prefix, a URL without
+   * credentials, a file. Two stores that keep different chains never give the same value. Never a credential.
+   * Required: 1 to 512 UTF-8 bytes, no lone surrogate and no NUL. Copies of one deployment generation must agree
+   * on it.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly destination: string;
   /** Where the store keeps checkpoints, as its adapter is configured. Only 'remote' counts as the off-machine tamper alarm (docs/contracts.md §9.5 rule 6), which is never a basis for enforce mode; the reference file sink is 'local'. */
   readonly location: 'local' | 'remote';
   /**
@@ -540,6 +549,14 @@ export interface CheckpointStore {
  */
 export interface EvidenceSink {
   readonly name: string;
+  /**
+   * Where this sink's records go, as its adapter is configured: a bucket and prefix, a URL without credentials, a
+   * directory. Two sinks that write to different places never give the same value. Never a credential. Required:
+   * 1 to 512 UTF-8 bytes, no lone surrogate and no NUL. Copies of one deployment generation must agree on it.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly destination: string;
   write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Present only when the sink keeps checkpoints. Without it there is no tamper evidence, and a switch isn't anchored outside. */
   readonly checkpoints?: CheckpointStore;

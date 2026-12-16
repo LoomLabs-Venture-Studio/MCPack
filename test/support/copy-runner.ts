@@ -108,8 +108,37 @@ export interface CopyOptions {
   readonly admission?: { readonly openPlans: number; readonly pendingHolds: number; readonly perMinute: number; readonly burst: number; readonly deploymentWide: number };
 }
 
+/**
+ * How one copy's configuration differs from the deployment's default (21A-03: copies of one generation must agree on
+ * these, contracts draft §1.7). Every member is optional and changes nothing when absent.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface CopyTweak {
+  /** Proxy-style route: the upstream is `up`, started with this environment (name to value, `PATH` first). */
+  readonly forwardedEnv?: Readonly<Record<string, string>>;
+  /**
+   * `config.evidence.sink`. `plain`: the reference `fileEvidenceSink` over `dir` (under the root; default the
+   * journal's own `evidence` folder, declared). Otherwise a sink of its own over the same kind of files, with this
+   * `name` and `destination` and a store with this `location` and `destination`.
+   */
+  readonly sink?: {
+    readonly plain?: boolean;
+    readonly dir?: string;
+    readonly name?: string;
+    readonly destination?: string;
+    readonly store?: { readonly location?: 'local' | 'remote'; readonly destination?: string };
+  };
+  /** `evidenceIo`: the buffer limit and the free-space reserve, in bytes. */
+  readonly evidenceIo?: { readonly bufferLimitBytes?: number; readonly reserveFreeBytes?: number };
+  /** `journal.durableWaitTimeoutMs`, over the deployment's. */
+  readonly durableWaitTimeoutMs?: number;
+}
+
 /** @since v2.0 (Phase 19) */
 export interface StartOptions {
+  /** Another configuration of this copy in the members the fingerprint covers (21A-03). */
+  readonly tweak?: CopyTweak;
   /** The manifest's configuration generation. Default 1. */
   readonly generation?: number;
   /** Another configuration under the same generation (the role mapping's version differs): `'b'`. Default `'a'`. */
@@ -151,6 +180,8 @@ import { createInterface } from 'node:readline';
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
 const variant = process.argv[4];
+const tweak = JSON.parse(process.argv[7] ?? '{}');
+const upstreamId = tweak.forwardedEnv === undefined ? 'local' : 'up';
 // The copy's system clock (19-14): the real one plus an offset, or pinned at a time; never a real clock change.
 let wallOffset = Number(process.argv[5] ?? '0');
 let wallAt = null;
@@ -162,6 +193,7 @@ const { loadManifest, manifestToolEntry } = await load('manifest/manifest.js');
 const { holdKeyOf, requestKeyOf } = await load('holds/hold-store.js');
 const { planKeyOf } = await load('plans/plan-store.js');
 const { nodeRawFs } = await load('journal/fileops.js');
+const { fileEvidenceSink } = await load('evidence/file-sink.js');
 
 // T-M7: 'holdFsync' holds this copy's next fsync of the journal file, which it makes only inside a flush while it
 // holds the write lock, and answers once that fsync waits; 'releaseFsync' lets it go on. The journal directory and
@@ -237,7 +269,7 @@ const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
   mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: 'facts' },
   hooks: { roleMapping: variant === 'a' ? '1' : '2' }, rulebook,
-  tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+  tools: tools.map((tool) => manifestToolEntry(tool, upstreamId)),
 }));
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
@@ -283,6 +315,22 @@ const developerApprover = cfg.tokenFile === undefined ? undefined : {
   principal: { issuer: 'dev', subject: 'fin-dev', tenant: 'local', userKey: 'dev|fin-dev', role: 'finance' },
   tokenFile: cfg.tokenFile,
 };
+// 21A-03: a sink of this copy's own (name, destination, store), or the reference file sink declared.
+let evidenceConfig;
+if (tweak.sink !== undefined) {
+  const s = tweak.sink;
+  const file = fileEvidenceSink({ dir: s.dir === undefined ? cfg.journalDir + '/evidence' : cfg.root + '/' + s.dir });
+  evidenceConfig = s.plain === true ? { sink: file } : {
+    sink: {
+      name: s.name ?? 'file', destination: s.destination ?? file.destination,
+      write: (batch, signal) => file.write(batch, signal), close: () => file.close(),
+      checkpoints: {
+        location: s.store?.location ?? 'local', destination: s.store?.destination ?? file.checkpoints.destination,
+        latest: (signal) => file.checkpoints.latest(signal), append: (cp, signal) => file.checkpoints.append(cp, signal),
+      },
+    },
+  };
+}
 let started;
 try {
   const assembled = assemble(
@@ -292,12 +340,17 @@ try {
       roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : undefined),
       keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
-      journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: cfg.durableWaitTimeoutMs },
+      journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: tweak.durableWaitTimeoutMs ?? cfg.durableWaitTimeoutMs },
+      ...(evidenceConfig === undefined ? {} : { evidence: evidenceConfig }),
       ...(holdEvents === undefined ? {} : { holdEvents }),
       ...(developerApprover === undefined ? {} : { developerApprover }),
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
+      ...(tweak.forwardedEnv === undefined ? {} : {
+        upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
+      }),
+      ...(tweak.evidenceIo === undefined ? {} : { evidenceIo: tweak.evidenceIo }),
       journalIo: { allowTmpfsForTests: true, flushStamps, wall, raw, compactionTimers: cfg.compactionTimers, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs) },
     },
   );
@@ -668,7 +721,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
     async start(start = {}) {
       const child = spawn(
         process.execPath,
-        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a', String(start.wallOffsetMs ?? 0), start.dist ?? ''],
+        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a', String(start.wallOffsetMs ?? 0), start.dist ?? '', JSON.stringify(start.tweak ?? {})],
         { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...start.env } },
       );
       return CopyProcess.attach(child);

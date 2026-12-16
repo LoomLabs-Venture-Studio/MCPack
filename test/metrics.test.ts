@@ -297,7 +297,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
     expect(low.handle.metrics().decisions).toEqual(low.gate.decisionMetrics());
     // The buffer at its limit with the sink down (startup's own evidence fills a 1-byte buffer): evidence.buffer_full.
     const fullLog: string[] = [];
-    const down: EvidenceSink = { name: 'down', write: async () => Promise.reject(new Error('down')), close: async () => undefined };
+    const down: EvidenceSink = { name: 'down', destination: 'test:name-300', write: async () => Promise.reject(new Error('down')), close: async () => undefined };
     const full = await journalDeployment({
       config: { evidence: { sink: down } },
       evidenceIo: { bufferLimitBytes: 1, reserveBytes: 0, log: (line) => void fullLog.push(line) },

@@ -48,7 +48,7 @@
  */
 import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { canonicalise } from '../canonical.js';
 import { describeValue } from '../roles.js';
 import type { EvidenceRecord } from '../state/store.js';
@@ -196,6 +196,20 @@ async function writeAll(handle: FileHandle, text: string): Promise<void> {
 /** Each reference file sink's reopen (below), by the sink object: nothing on the frozen public object, no public API. */
 const REOPEN = new WeakMap<object, () => Promise<void>>();
 
+/** Each reference file sink's resolved directory, by the sink object (the fingerprint names it, draft §1.7). */
+const DIRECTORIES = new WeakMap<object, string>();
+
+/**
+ * Internal: the resolved directory of `sink` when it is a reference file sink (made by {@link fileEvidenceSink} or
+ * {@link createFileEvidenceSink}), else undefined. Recorded when the sink was made, so startup reads it from the
+ * sink object (draft §1.5 step 1).
+ *
+ * @internal
+ */
+export function fileSinkDirectory(sink: unknown): string | undefined {
+  return typeof sink === 'object' && sink !== null ? DIRECTORIES.get(sink) : undefined;
+}
+
 /**
  * Internal: when `sink` is a reference file sink (made by
  * {@link fileEvidenceSink} or {@link createFileEvidenceSink}), its reopen;
@@ -231,6 +245,15 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   }
   if (typeof maxFileBytes !== 'number' || !Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1) {
     throw new Error(`MCPack: fileEvidenceSink's maxFileBytes must be a positive whole number of bytes, but it is ${describeValue(maxFileBytes)}.`);
+  }
+
+  // What the sink and its checkpoint store name as their destinations (A-32): `file:` and the resolved directory,
+  // and `file:` and the resolved path of `checkpoints.jsonl`. Each fits the 512 bytes `destination` allows.
+  const resolvedDir = resolve(dir);
+  const sinkDestination = `file:${resolvedDir}`;
+  const checkpointsDestination = `file:${join(resolvedDir, CHECKPOINTS_FILE)}`;
+  if (Buffer.byteLength(checkpointsDestination, 'utf8') > 512) {
+    throw new Error("MCPack: fileEvidenceSink's dir is too long: the destination it names, file: and the path of its checkpoints file, must fit in 512 bytes.");
   }
 
   /** The highest `evidenceSeq` held, as this instance last read or wrote it; 0 for none. */
@@ -524,6 +547,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const checkpoints: CheckpointStore = Object.freeze({
     location: 'local' as const,
+    destination: checkpointsDestination,
     // Rule 5: a malformed checkpoint is refused first, before any read, any wait in the queue or any file is made.
     append: async (cp: Checkpoint, signal: AbortSignal) => {
       const problem = checkpointProblem(cp);
@@ -535,11 +559,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const sink: EvidenceSink = Object.freeze({
     name: 'file',
+    destination: sinkDestination,
     write: (batch: readonly EvidenceRecord[], signal: AbortSignal) => serial(() => writeInTurn(batch, signal)),
     checkpoints,
     close: () => serial(closeCurrent),
   });
   // The reopen is a close in turn with the writes: the next write prepares again (the newest file, its torn tail, `held`).
   REOPEN.set(sink, () => serial(closeCurrent));
+  DIRECTORIES.set(sink, resolvedDir);
   return sink;
 }
