@@ -149,3 +149,6 @@ After completion, create `.planning/phases/21-response-hook-and-watch-only-mode/
 <cto_notes>
 - CTO, 2026-12-16 (from 21A-22's review): a client sending an unsafe-integer `progressToken` (`2 ** 60`) made its call hang inside the SDK, before MCPack's code. Before the gate: confirm it predates 21A (base `a58cc87`), that it holds no gate resource (no relay slot; over HTTP only what the edge's own timeouts bound; over stdio, other calls on the connection unaffected), and report it to the SDK if so. Accepted readings from 22: "one active token per stdio connection" means one live call per token on a connection (different tokens all relay), and "32 queued" is built as at most 32 sends outstanding, newer dropped (a serialised queue lost a handler's last report).
 </cto_notes>
+<cto_notes>
+- CTO, 2026-12-16 (from 21A-13c's review), for the gate's list: declared programs are built (`declared`, the operator's word); 2.1 candidates: judge absolute paths inside a declared upstream's options (`-I/x`, `--x=/y`) like its other arguments, and show the declared detail somewhere an operator reads (the signed line format shows only `upstream declared`).
+</cto_notes>
