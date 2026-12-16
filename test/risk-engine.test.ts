@@ -12,7 +12,7 @@ import { RESERVED_RULE_PREFIXES } from '../src/contracts.js';
 import type { Digest, KeyedDigest } from '../src/crypto/digest.js';
 import { DEFAULT_ENGINE_TIMEOUT_MS, ENGINE_OUTPUT_PROBLEMS, readEngineOutput, runEngine, runRuleEngine } from '../src/engine/risk-engine.js';
 import type { CallContext, Decision, PlanContext, RiskEngine, RunEngineOptions } from '../src/engine/risk-engine.js';
-import { RULE_ENGINE, createRuleEngine } from '../src/engine/rule-engine.js';
+import { RULE_ENGINE, createRuleEngine, engineHitsOf } from '../src/engine/rule-engine.js';
 import { evaluateCondition } from '../src/rulebook/target.js';
 import type { NormalisedCondition, Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook } from '../src/rulebook/validate.js';
@@ -353,6 +353,23 @@ describe('P1-6: the built-in rule engine runs directly', () => {
     return createRuleEngine(normaliseRulebook(book, { tools, roles: ROLES, mode: 'enforce', keys: true, warn: () => undefined }));
   })();
 
+  it('21A-06: the full hit list is kept beside the capped decision: 17 IDs where rulesFired has 16', async () => {
+    const d = wide.evaluateCall(call('many', { q: 'x' }));
+    expect(d.rulesFired).toHaveLength(16);
+    const hits = engineHitsOf(d)!;
+    expect(hits.holdIds).toHaveLength(17);
+    expect(hits.holdIds).toContain('hold.threshold');
+    expect([...hits.holdIds]).toEqual([...hits.holdIds].sort());
+    expect(hits.capped).toBe(true);
+    // The same through the direct run the pipeline uses.
+    expect(engineHitsOf(runRuleEngine(wide, call('many', { q: 'x' })))!.holdIds).toHaveLength(17);
+    // Under the cap: nothing dropped.
+    const few = engineHitsOf(engine.evaluateCall(call('delete_rows', { table: 'users', limit: 1001, where: 'x' })))!;
+    expect(few).toEqual({ holdIds: ['hold.threshold'], capped: false });
+    expect(engineHitsOf(engine.evaluateCall(call('free', {})))).toEqual({ holdIds: [], capped: false });
+    expect(engineHitsOf(ok({}))).toBeUndefined();
+  });
+
   it('gives exactly what runEngine makes of it, capped at 16 rules, every hit frozen', async () => {
     const cases: [RiskEngine & { evaluateCall(ctx: CallContext): Decision }, CallContext][] = [
       [engine, call('free', {})],
@@ -605,7 +622,9 @@ describe('config.riskEngine', () => {
   it('a pluggable engine is accepted at startup; a malformed one is refused', () => {
     const custom = stub(() => ok({}));
     const a = assemble({ allowAll: true, riskEngine: custom }, input());
-    expect(a.riskEngine).toBe(custom);
+    // 21A-06: a frozen copy read once, not the object as given.
+    expect(a.riskEngine).not.toBe(custom);
+    expect(a.riskEngine).toMatchObject({ name: 'stub', version: '0' });
     a.handle.destroy();
     const b = assemble({ allowAll: true }, input());
     expect(b.riskEngine).toBeUndefined();
@@ -615,5 +634,63 @@ describe('config.riskEngine', () => {
         'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
       );
     }
+  });
+
+  it('21A-06: the full hit list of a configured engine: 17 hits read, the decision keeps 16', async () => {
+    const seventeen = Array.from({ length: 17 }, (_, i) => ({ id: `r${String(i).padStart(2, '0')}`, severity: 'low' as const }));
+    const d = await runEngine(stub(() => ok({ outcome: 'hold', rulesFired: [...seventeen].reverse(), hold: { reason: 'r', approverRole: 'lead' } })), call('free', {}));
+    expect(d.rulesFired).toHaveLength(16);
+    const hits = engineHitsOf(d)!;
+    expect(hits.holdIds).toEqual(seventeen.map((h) => h.id));
+    expect(hits.capped).toBe(true);
+    // A critical hit past the cut is kept by the cap and is in the list; duplicates count once, dropping none.
+    const dup = await runEngine(stub(() => ok({ rulesFired: Array.from({ length: 17 }, () => ({ id: 'same' })) })), call('free', {}));
+    expect(engineHitsOf(dup)).toEqual({ holdIds: ['same'], capped: false });
+    // A failed engine names its failure rule.
+    const boom = await runEngine(stub(() => { throw new Error('x'); }), call('free', {}));
+    expect(engineHitsOf(boom)).toEqual({ holdIds: ['engine.error'], capped: false });
+  });
+
+  it('21A-06: the engine\'s name and version are read once, checked and frozen', async () => {
+    const reads = { name: 0, version: 0 };
+    const getter = {
+      get name() { reads.name += 1; return reads.name === 1 ? 'first' : 'x'.repeat(200); },
+      get version() { reads.version += 1; return reads.version === 1 ? '1.0' : 'later'; },
+      evaluateCall: () => ok({ outcome: 'hold', rulesFired: [{ id: 'h' }], hold: { reason: 'r', approverRole: 'lead' } }),
+    } as unknown as RiskEngine;
+    const a = assemble({ allowAll: true, riskEngine: getter }, input());
+    const frozen = a.riskEngine!;
+    expect(Object.isFrozen(frozen)).toBe(true);
+    expect([frozen.name, frozen.version, frozen.name, frozen.version]).toEqual(['first', '1.0', 'first', '1.0']);
+    expect(reads).toEqual({ name: 1, version: 1 });
+    const d = await runEngine(frozen, call('free', {}));
+    expect(d.engine).toEqual({ name: 'first', version: '1.0' });
+    expect(reads).toEqual({ name: 1, version: 1 });
+    await a.handle.destroy();
+  });
+
+  it('21A-06: name and version are 1 to 64 UTF-8 bytes without a lone surrogate', () => {
+    const accepted = (name: string, version: string) =>
+      assemble({ allowAll: true, riskEngine: stub(() => ok({}), { name, version }) }, input()).handle.destroy();
+    for (const [name, version] of [['x'.repeat(64), 'v'], ['n', 'v'.repeat(64)], ['é'.repeat(32), '😀'.repeat(16)]] as const) {
+      expect(() => accepted(name, version)).not.toThrow();
+    }
+    const refused = (name: string, version: string) => () => assemble({ allowAll: true, riskEngine: stub(() => ok({}), { name, version }) }, input());
+    expect(refused('x'.repeat(65), 'v')).toThrow('MCPack: config.riskEngine.name must be 1 to 64 UTF-8 bytes without a lone surrogate.');
+    expect(refused('é'.repeat(33), 'v')).toThrow('config.riskEngine.name');
+    expect(refused('', 'v')).toThrow('config.riskEngine.name');
+    expect(refused('n', '')).toThrow('config.riskEngine.version');
+    expect(refused('n', 'v'.repeat(65))).toThrow('config.riskEngine.version');
+    expect(refused('n', 'a\ud800b')).toThrow('config.riskEngine.version');
+  });
+
+  it('21A-06: the fingerprint uses the frozen identity', () => {
+    const a = assemble({ allowAll: true, riskEngine: stub(() => ok({}), { name: 'fp', version: '9' }) }, input());
+    expect(a.riskEngine).toMatchObject({ name: 'fp', version: '9' });
+    a.handle.destroy();
+    // The built-in rule engine is already frozen and keeps its own standing: it is not copied.
+    const b = assemble({ allowAll: true, riskEngine: engine }, input());
+    expect(b.riskEngine).toBe(engine);
+    b.handle.destroy();
   });
 });

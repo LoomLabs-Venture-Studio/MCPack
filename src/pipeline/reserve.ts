@@ -564,6 +564,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly args?: unknown;
       readonly holdId?: string;
       readonly approval?: ApprovalEvidence;
+      /** On a call's `authorized` record: stage 7's scores (contracts draft §5.2). */
+      readonly scores?: Readonly<Record<string, number>> | undefined;
       /** On a `completed` record: the tool's own result was an error (contracts draft §5.4). */
       readonly toolError?: boolean;
     },
@@ -579,6 +581,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       ...(input.args === undefined ? {} : { args: input.args }),
       outcome: input.outcome,
       rulesFired: input.rule === undefined ? [] : [input.rule, ...(input.also ?? [])],
+      ...(input.scores === undefined ? {} : { scores: input.scores }),
       planId: input.planId,
       holdId: input.holdId ?? null,
       policyHash: policy,
@@ -914,6 +917,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
         outcome: 'allow', planId: null, now, facts: factsOf(ring, call), ...args,
+        // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21B).
+        ...(phase === 'authorized' ? { scores: call.scores } : {}),
       });
     const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [record('authorized', call.now, argsOf(call))] })).durable;
     if (!committed.ok) {
@@ -1012,7 +1017,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // Once per call, whatever the attempt (P1-7); keyed by the plan it names.
     const authorizedOf = (): EvidenceRecord =>
       run === undefined
-        ? onceFor(call.memo, ring, `authorized\n${op.planId}`, () =>
+        ? onceFor(call.memo, ring, `authorized\n${op.planId}\n${JSON.stringify(call.scores ?? null)}`, () =>
             evidence(ring, {
               phase: 'authorized',
               decisionId: call.decisionId,
@@ -1025,6 +1030,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
               planId: op.planId,
               now: call.now,
               facts: factsOf(ring, call),
+              scores: call.scores,
               ...argsOf(call),
             }),
           )
@@ -1149,7 +1155,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         attempt: op.attempt + 1,
         keepUntil: call.now + UNCERTAIN_RETENTION_MS,
       };
-      const authorized = onceFor(call.memo, ring, `authorized-reconcile\n${op.planId}`, () =>
+      const authorized = onceFor(call.memo, ring, `authorized-reconcile\n${op.planId}\n${JSON.stringify(call.scores ?? null)}`, () =>
         evidence(ring, {
           phase: 'authorized',
           decisionId: call.decisionId,
@@ -1162,6 +1168,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           planId: op.planId,
           now: call.now,
           facts: factsOf(ring, call),
+          scores: call.scores,
           ...argsOf(call),
         }),
       );

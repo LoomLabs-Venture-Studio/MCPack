@@ -11,10 +11,12 @@
 import type { Readable, Writable } from 'node:stream';
 import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio';
 import type { ToolBackend } from './backend.js';
-import type { Principal } from './contracts.js';
+import type { CallContext, PlanContext, Principal } from './contracts.js';
+import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';
 import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
 import type { StrictSchema } from './canonical.js';
+import { hasLoneSurrogate } from './canonical.js';
 import type { Gate, WorkCount } from './gate.js';
 import { resolveGateMode, snapshotIdentityConfig } from './identity/config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './identity/config.js';
@@ -52,6 +54,7 @@ import {
 } from './manifest/manifest.js';
 import type { LoadedManifest, ManifestHook, ToolSource } from './manifest/manifest.js';
 import type { RiskEngine } from './engine/risk-engine.js';
+import { isBuiltInRuleEngine } from './engine/rule-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
@@ -1183,23 +1186,36 @@ function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, id
   return Object.freeze({ principal: createStaticPrincipal(config), role: config.role, tokenFile });
 }
 
-/** `config.riskEngine`: an object with string `name` and `version` and an `evaluateCall` function. */
+/**
+ * `config.riskEngine`: an object with string `name` and `version` (1 to 64 UTF-8 bytes, no lone surrogate) and an
+ * `evaluateCall` function, read once into a frozen copy (contracts draft 5.3, "Bounded at their source"). Decisions,
+ * records and the fingerprint use the copy, so a getter can't put a name no check saw into any of them. The built-in
+ * rule engine is already frozen and is returned as it is, so it keeps its own standing.
+ */
 function readRiskEngine(value: unknown): RiskEngine | undefined {
   if (value === undefined) return undefined;
   const engine = value as Partial<RiskEngine> | null;
-  if (
-    typeof engine !== 'object' ||
-    engine === null ||
-    typeof engine.name !== 'string' ||
-    typeof engine.version !== 'string' ||
-    typeof engine.evaluateCall !== 'function' ||
-    (engine.evaluatePlan !== undefined && typeof engine.evaluatePlan !== 'function')
-  ) {
-    throw new Error(
-      'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
-    );
+  const shape = (): never => {
+    throw new Error('MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.');
+  };
+  if (typeof engine !== 'object' || engine === null) return shape();
+  // Each field is read exactly once.
+  const { name, version, evaluateCall, evaluatePlan } = engine;
+  if (typeof name !== 'string' || typeof version !== 'string' || typeof evaluateCall !== 'function') return shape();
+  if (evaluatePlan !== undefined && typeof evaluatePlan !== 'function') return shape();
+  for (const [field, text] of [['name', name], ['version', version]] as const) {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes < 1 || bytes > PERSISTED_LIMITS.ruleIdBytes || hasLoneSurrogate(text)) {
+      throw new Error(`MCPack: config.riskEngine.${field} must be 1 to ${PERSISTED_LIMITS.ruleIdBytes} UTF-8 bytes without a lone surrogate.`);
+    }
   }
-  return engine as RiskEngine;
+  if (isBuiltInRuleEngine(engine as RiskEngine)) return engine as RiskEngine;
+  return Object.freeze({
+    name,
+    version,
+    evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
+    ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
+  });
 }
 
 /** `config.keys` as a provider: a `KeyProvider` as given, config fields through `configKeyProvider`. */

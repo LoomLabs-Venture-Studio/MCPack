@@ -59,6 +59,7 @@ import { isNoAnswer } from '../backend.js';
 import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '../canonical.js';
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
 import type { Principal } from '../contracts.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
@@ -214,6 +215,13 @@ export interface StagedCall {
    * Internal.
    */
   readonly ownOperations?: readonly string[] | undefined;
+  /**
+   * Stage 7's scores (contracts draft 5.2): the engines' merged by maximum per
+   * name, the first 16 names in sorted order; absent when none. Written on the
+   * call's `authorized` and `held` records, and on a `denied` record refused at
+   * stage 7 only. Never set on a run of a hold. Internal.
+   */
+  readonly scores?: Readonly<Record<string, number>> | undefined;
 }
 
 /**
@@ -761,14 +769,18 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               mode: 'enforce' as const,
               now,
             });
+            const scored: Readonly<Record<string, number>>[] = [];
             for (const engine of engines) {
               // P1-6: the built-in rule engine runs directly; a configured RiskEngine keeps every guard.
               const decision =
                 engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
               for (const hit of decision.rulesFired) fired.push(hit.id);
-              if (decision.outcome === 'deny') return refuse(7, fired, staged);
+              scored.push(decision.scores);
+              if (decision.outcome === 'deny') return refuse(7, fired, withScores(staged, scored));
               if (decision.outcome === 'hold') held ??= decision;
             }
+            // Hook point (21B): the response hook's scores join these on `completed`.
+            staged = withScores(staged, scored);
           }
           // Stage 8 runs after the turn: a hold reserves nothing.
           if (held !== undefined) break;
@@ -810,6 +822,31 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       return finish(reserved, staged, fired);
     }
   };
+}
+
+/**
+ * Stage 7's scores (contracts draft 5.2): every engine's merged by maximum per name, the first 16 names in sorted
+ * order; undefined when there are none.
+ */
+export function mergeScores(parts: readonly Readonly<Record<string, number>>[]): Readonly<Record<string, number>> | undefined {
+  const best = new Map<string, number>();
+  for (const part of parts) {
+    for (const name of Object.keys(part)) {
+      const value = part[name]!;
+      const seen = best.get(name);
+      if (seen === undefined || value > seen) best.set(name, value);
+    }
+  }
+  if (best.size === 0) return undefined;
+  const merged: Record<string, number> = Object.create(null);
+  for (const name of [...best.keys()].sort().slice(0, PERSISTED_LIMITS.scores)) merged[name] = best.get(name)!;
+  return Object.freeze(merged);
+}
+
+/** The call with stage 7's scores; unchanged when there are none. */
+function withScores(call: StagedCall, parts: readonly Readonly<Record<string, number>>[]): StagedCall {
+  const scores = mergeScores(parts);
+  return scores === undefined ? call : Object.freeze({ ...call, scores });
 }
 
 /**
