@@ -64,6 +64,7 @@ import { runApproveCli } from '../../src/approver/cli.js';
 import { MRTR_PROTOCOL_VERSION } from '../../src/holds/mrtr.js';
 import { createFileOps } from '../../src/journal/fileops.js';
 import { inspectJournal } from '../../src/journal/recover.js';
+import { completeLines } from '../support/complete-lines.js';
 
 // ─── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -261,9 +262,7 @@ interface RunLine {
 
 const runsOf = (d: Deployment): RunLine[] =>
   existsSync(d.runs)
-    ? readFileSync(d.runs, 'utf8')
-        .split('\n')
-        .filter((line) => line !== '')
+    ? completeLines(readFileSync(d.runs, 'utf8'))
         .map((line) => JSON.parse(line) as RunLine)
     : [];
 

@@ -30,6 +30,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { HEALTHY_IO_SOURCE } from './enforce.js';
+import { completeLines } from './complete-lines.js';
 
 /** The repository's built package. */
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -213,9 +214,7 @@ export function journalDeployment(root: string, opts: { readonly holdSweepMs?: n
     holdSweepMs: opts.holdSweepMs ?? 200,
     upstream() {
       if (!existsSync(deployment.effectsFile)) return [];
-      return readFileSync(deployment.effectsFile, 'utf8')
-        .split('\n')
-        .filter((line) => line !== '')
+      return completeLines(readFileSync(deployment.effectsFile, 'utf8'))
         .map((line) => JSON.parse(line) as UpstreamLine);
     },
     async start(start = {}) {

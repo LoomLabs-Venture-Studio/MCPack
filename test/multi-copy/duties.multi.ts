@@ -26,6 +26,7 @@ import type { DutyName } from '../../src/journal/duties.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
 import { copyDeployment } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess } from '../support/copy-runner.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
 const procs: CopyProcess[] = [];
@@ -75,9 +76,7 @@ async function approveAndRun(proc: CopyProcess, holdId: string, observer: CopyPr
 function deliveredTo(d: CopyDeployment, name: string): { eventId: string; seq: number; holdId: string; type: string }[] {
   const file = join(d.root, `events-${name}.jsonl`);
   if (!existsSync(file)) return [];
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .filter((l) => l !== '')
+  return completeLines(readFileSync(file, 'utf8'))
     .flatMap((l) => (JSON.parse(l) as { events: { eventId: string; seq: number; holdId: string; type: string }[] }).events);
 }
 
@@ -93,8 +92,8 @@ function sinkSeqs(d: CopyDeployment): number[] {
   const dir = join(d.journalDir, 'evidence');
   const seqs: number[] = [];
   for (const name of readdirSync(dir).filter((n) => n.startsWith('evidence-')).sort()) {
-    for (const line of readFileSync(join(dir, name), 'utf8').split('\n')) {
-      if (line !== '') seqs.push((JSON.parse(line) as { evidenceSeq: number }).evidenceSeq);
+    for (const line of completeLines(readFileSync(join(dir, name), 'utf8'))) {
+      seqs.push((JSON.parse(line) as { evidenceSeq: number }).evidenceSeq);
     }
   }
   return seqs;
@@ -185,7 +184,7 @@ describe('single duties across copies', () => {
       const file = join(d.journalDir, 'evidence', 'checkpoints.jsonl');
       expect(existsSync(file)).toBe(true);
       const reader = new CheckpointsFileReader();
-      const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l !== '');
+      const lines = completeLines(readFileSync(file, 'utf8'));
       for (const line of lines) expect(reader.line(line)).not.toHaveProperty('problem');
       expect(lines.length).toBeGreaterThan(1);
 
