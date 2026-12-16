@@ -206,18 +206,21 @@ describe('EN-9c: the check\'s stub registry fails closed; only the internal seam
     expect(CHECK_IDS).toEqual(['root', 'privileges', 'ancestor_user', 'owner', 'mode', 'launcher', 'upstream', 'sudo', 'wsl', 'developer_approver', 'declaration']);
     const closed = runEnforceCheck({ enforce: undefined });
     expect(closed.map((result) => result.id)).toEqual([...CHECK_IDS]);
-    expect(closed.every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
+    // 21A-12a built `owner` and `mode`: they judge the system, never `not built`.
+    const stubs = closed.filter((result) => result.id !== 'owner' && result.id !== 'mode');
+    expect(stubs.every((result) => result.status === 'fail' && result.detail === 'not built')).toBe(true);
+    expect(closed.filter((result) => result.detail === 'not built').map((result) => result.id)).not.toContain('owner');
     expect(enforceFailText(closed)).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(not built\); privileges \(not built\)/);
     const open = runEnforceCheck({ enforce: undefined }, ENFORCE_IO);
     expect(open.every((result) => result.status === 'pass')).toBe(true);
     expect(enforceFailText(open)).toBeUndefined();
     // Anything but exactly true leaves the stubs closed.
-    expect(runEnforceCheck({ enforce: undefined }, { unbuiltChecksPass: 1 as unknown as boolean }).every((r) => r.status === 'fail')).toBe(true);
+    expect(runEnforceCheck({ enforce: undefined }, { unbuiltChecksPass: 1 as unknown as boolean }).filter((r) => r.detail === 'not built')).toHaveLength(CHECK_IDS.length - 2);
   });
 
   it('a deployment with config.enforce and no seam fails startup with the report text; with the seam it starts', () => {
     const config = { allowAll: true, enforce: enforceFixture() };
-    expect(startupError(config)).toBe(enforceFailText(runEnforceCheck({ enforce: undefined })));
+    expect(startupError(config)).toBe(enforceFailText(runEnforceCheck({ enforce: readEnforceConfig(config.enforce), config })));
     expect(startupError(config, { enforceIo: ENFORCE_IO })).toBeUndefined();
     expect(startupError(config, { enforceIo: {} })).toMatch(/the separate-OS-user check failed/);
   });

@@ -188,6 +188,8 @@ const upstreamId = tweak.forwardedEnv === undefined ? 'local' : 'up';
 // reaches journalIo) unless its tweak says 'watch'; a prior build's copy (argument 6) keeps the old-shape configuration,
 // which has no config.enforce and no seam.
 const enforceOn = !process.argv[6] && tweak.mode !== 'watch';
+// 21A-12a: the path checks' healthy answer (test/support/enforce.ts's ENFORCE_IO): every path user 0's directory, 0700, empty.
+const HEALTHY_PATHS = { pathFacts: { platform: 'linux', wsl: false, uid: 0 }, lstat: () => ({ type: 'directory', uid: 0, mode: 0o40700 }), readdir: () => [] };
 const enforceConfig = {
   launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
   declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
@@ -358,7 +360,7 @@ try {
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
-      ...(enforceOn ? { enforceIo: { unbuiltChecksPass: true } } : {}),
+      ...(enforceOn ? { enforceIo: { unbuiltChecksPass: true, ...HEALTHY_PATHS } } : {}),
       ...(tweak.forwardedEnv === undefined ? {} : {
         upstream: { id: 'up', command: process.execPath, args: ['server.js'], env: Object.keys(tweak.forwardedEnv).filter((name) => name !== 'PATH'), forwardedEnv: tweak.forwardedEnv },
       }),

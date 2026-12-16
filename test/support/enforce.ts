@@ -9,7 +9,14 @@ import { assemble } from '../../src/serve.js';
 import type { EnforceConfig, MCPackConfig } from '../../src/types.js';
 
 /** The seam every enforcing test passes. */
-export const ENFORCE_IO: EnforceIo = Object.freeze({ unbuiltChecksPass: true });
+export const ENFORCE_IO: EnforceIo = Object.freeze({
+  unbuiltChecksPass: true,
+  // 21A-12a's healthy answer for `owner` and `mode`: on Linux outside WSL, as user 0, every path a directory of that
+  // user's with mode 0700 and nothing in it, so both sets pass. 21A-15 replaces it with its degrade helper.
+  pathFacts: Object.freeze({ platform: 'linux', wsl: false, uid: 0 }),
+  lstat: () => Object.freeze({ type: 'directory', uid: 0, mode: 0o40700 }),
+  readdir: () => Object.freeze([]),
+});
 
 /** A valid `config.enforce`: the launcher block with absolute fixtures and the five declaration statements `true`. */
 export function enforceFixture(): EnforceConfig {

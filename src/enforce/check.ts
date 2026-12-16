@@ -4,8 +4,11 @@
  *
  * @since v2.0 (Phase 21)
  */
+import { modeCheck } from './checks/mode.js';
+import { ownerCheck } from './checks/owner.js';
 import type { EnforceSnapshot } from './config.js';
 import type { EnforceIo } from './io.js';
+import type { PathSubject } from './walk.js';
 
 /** The check IDs, in §1.4's order: the order of evaluation and of `enforcement.failed`. */
 export const CHECK_IDS = [
@@ -38,7 +41,20 @@ export interface EnforceCheckResult {
 /** What a check reads: the configuration's own fields as startup normalised them. */
 export interface EnforceCheckInput {
   readonly enforce: EnforceSnapshot | undefined;
+  /** The configuration snapshot the sets of paths are built from (21A-12a, `owner` and `mode`); undefined: `config.enforce`'s only. */
+  readonly config?: object;
+  /** Whose the private set must be (21A-12a): the gate's own user when undefined; `--gate-user`'s from 21A-15. */
+  readonly subject?: PathSubject;
 }
+
+/** One check: its result for the configuration and the seam. It never throws. */
+type Check = (input: EnforceCheckInput, io: EnforceIo) => EnforceCheckResult;
+
+/** The checks built so far, by ID; an ID not here is still a stub. */
+const CHECKS: Partial<Record<EnforceCheckId, Check>> = {
+  owner: ownerCheck,
+  mode: modeCheck,
+};
 
 /** The registry's stub: fails closed, unless the seam says unbuilt checks pass (tests only). */
 function stub(id: EnforceCheckId, io: EnforceIo): EnforceCheckResult {
@@ -48,10 +64,10 @@ function stub(id: EnforceCheckId, io: EnforceIo): EnforceCheckResult {
 }
 
 /**
- * Run every check, in order. Synchronous while every check is a stub; the real ones may make it asynchronous.
+ * Run every check, in order. Synchronous: every read a check makes so far is.
  *
  * @since v2.0 (Phase 21)
  */
-export function runEnforceCheck(_input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
-  return Object.freeze(CHECK_IDS.map((id) => stub(id, io)));
+export function runEnforceCheck(input: EnforceCheckInput, io: EnforceIo = {}): readonly EnforceCheckResult[] {
+  return Object.freeze(CHECK_IDS.map((id) => CHECKS[id]?.(input, io) ?? stub(id, io)));
 }
