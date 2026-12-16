@@ -27,7 +27,7 @@ import type { GateMode } from './contracts.js';
  * stable from 2.0.0; minor releases may add fields, and `v` changes only on a
  * breaking change. It still reads after `destroy()`, with the last values.
  *
- * @since v2.0 (Phase 19); `clock.recordsLost` and each duty's `fenceRefusals` since Phase 20 (contracts draft §9, 20-10); `copy.mode` and `copy.enforcement` since Phase 21 (contracts draft §1.6, 21A-10)
+ * @since v2.0 (Phase 19); `clock.recordsLost` and each duty's `fenceRefusals` since Phase 20 (contracts draft §9, 20-10); `copy.mode` and `copy.enforcement` since Phase 21 (contracts draft §1.6, 21A-10); `decisions` and `plans` `wouldDeny` and `wouldHold` (draft §2.8, 21A-20)
  */
 export interface MCPackMetrics {
   readonly v: 1;
@@ -52,6 +52,9 @@ export interface MCPackMetrics {
     readonly held: number;
     readonly refusedD9: number;
     readonly refusedClock: number;
+    /** Watch mode: calls forwarded that enforce mode would have denied, and would have held. Count since this copy started; 0 in an enforce copy. */
+    readonly wouldDeny: number;
+    readonly wouldHold: number;
   };
   /** `refusals` is keyed by rule ID. */
   readonly plans: {
@@ -59,6 +62,9 @@ export interface MCPackMetrics {
     readonly held: number;
     readonly unusedBursts: number;
     readonly refusals: Readonly<Record<string, number>>;
+    /** Watch mode: plans approved that enforce mode would have denied, and would have held. Count since this copy started; 0 in an enforce copy. */
+    readonly wouldDeny: number;
+    readonly wouldHold: number;
   };
   readonly holds: {
     readonly sweeps: number;

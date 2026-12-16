@@ -264,6 +264,9 @@ export interface PlanMetrics {
   readonly unusedBursts: number;
   readonly plansApproved: number;
   readonly plansHeld: number;
+  /** Watch mode (21A-20): plans approved that enforce mode would have denied, and would have held; also counted in `plansApproved`. */
+  readonly plansWouldDeny: number;
+  readonly plansWouldHold: number;
   /**
    * Of `refusals.record_too_large`, the plans refused for the plan's own
    * record (a decision-time refusal, 20-RV-5); the others were refused for
@@ -600,6 +603,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   let unusedBursts = 0;
   let plansApproved = 0;
   let plansHeld = 0;
+  let plansWouldDeny = 0;
+  let plansWouldHold = 0;
   /** Plans refused `record_too_large` for the plan's own record (20-RV-5); the rest of the rule's refusals are its hold's. */
   let planRecordTooLarge = 0;
 
@@ -1144,6 +1149,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         return planResultToWire({ status: 'held', plan_handle: handle, hold_id: holdId!, message: PLAN_HELD_TEXT });
       }
       plansApproved += 1;
+      if (would?.outcome === 'deny') plansWouldDeny += 1;
+      else if (would?.outcome === 'hold') plansWouldHold += 1;
       return planResultToWire(approvedResult(request, handle, planned.expiresAt));
     }
     return deny(ring, base, 'plan.store_contention');
@@ -1153,7 +1160,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     check,
     declare,
     metrics: () =>
-      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, recordTooLargeAtDecision: planRecordTooLarge }),
+      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, plansWouldDeny, plansWouldHold, recordTooLargeAtDecision: planRecordTooLarge }),
   };
 }
 

@@ -1015,7 +1015,10 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
       decisions: () => gate.decisionMetrics(),
       plans: () => {
         const p = gate.planMetrics();
-        return { approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals } };
+        return {
+          approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals },
+          wouldDeny: p.plansWouldDeny, wouldHold: p.plansWouldHold,
+        };
       },
       holds: () => {
         const h = gate.holdMetrics();
