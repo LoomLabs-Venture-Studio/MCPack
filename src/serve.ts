@@ -2429,6 +2429,7 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
     contentKey: () => keys.content,
     now,
     deadLetterRoles: (tool) => deadLetterRolesOf(rulebook, tool),
+    ruleOf: (tool) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
     ...(fileStore === undefined
       ? {}
       : {
