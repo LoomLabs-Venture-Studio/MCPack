@@ -97,6 +97,8 @@ export interface CopyOptions {
   readonly compactionTimers?: boolean;
   /** The manifest's deployment ID (19-12: the per-deployment socket). Default `copies`. */
   readonly deploymentId?: string;
+  /** 21A-23: the manifest's `evidence.profile`. Default `'facts'`. */
+  readonly evidenceProfile?: 'facts' | 'raw';
   /**
    * `config.holdEvents` (19-12): in-process subscribers in tenant `local`,
    * each appending its deliveries to `events-<name>.jsonl` under the root,
@@ -290,7 +292,7 @@ const rulebook = {
 const manifestFile = cfg.root + '/manifest-' + generation + '-' + variant + '.json';
 const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
-  mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: 'facts' },
+  mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: cfg.evidenceProfile },
   hooks: { roleMapping: variant === 'a' ? '1' : '2' }, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, upstreamId)),
 }), { mode: 0o600 });
@@ -513,8 +515,9 @@ const ops = {
     listener = undefined;
     return true;
   },
-  callOp: async ({ tool, args, operationId }) => {
-    const result = await started.gate.callTool(caller, tool, args, signal, { operationId });
+  // 21A-23: callerMeta, the request's _meta as a client would send it.
+  callOp: async ({ tool, args, operationId, callerMeta }) => {
+    const result = await started.gate.callTool(caller, tool, args, signal, { operationId, ...(callerMeta === undefined ? {} : { callerMeta }) });
     return { isError: result.isError === true, text: text(result) };
   },
   // The reads that carry authority (ADR-001 §4.7 items 2, 10): approver list, dead-letter view, a check-back, search_tools.
@@ -764,6 +767,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
       fsyncProbe: options.fsyncProbe ?? 'off',
       compactionTimers: options.compactionTimers ?? true,
       deploymentId: options.deploymentId ?? 'copies',
+      evidenceProfile: options.evidenceProfile ?? 'facts',
       events: options.events,
       tokenFile,
       exitDelayMs: options.exitDelayMs ?? 0,

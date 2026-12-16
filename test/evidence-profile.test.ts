@@ -205,6 +205,25 @@ describe('EVD-7: what each profile writes', () => {
     expect(withEvidenceProfile(memory, 'raw')).toBe(memory);
   });
 
+  it('21A-23 (MT-6): the store applies meta\'s profile to every caller record: none under minimal, names and counts under facts, values and redacted only under raw', async () => {
+    const tag = { truncated: true as const, hash: `hmac-sha384:c1:${'b'.repeat(96)}` as KeyedDigest, bytes: 12 };
+    const meta = { received: ['a', 'b', 'c'], dropped: 1, wouldDrop: ['c'], hash: `hmac-sha384:c1:${'a'.repeat(96)}` as KeyedDigest, values: { a: 'x' }, redacted: { b: tag }, truncated: true as const };
+    const written = async (profile: EvidenceProfile): Promise<Record<string, unknown> | undefined> => {
+      const memory = createMemoryStateStore();
+      const record = buildCallerEvidence({
+        ts: 1, decisionId: 'dec_m', policyHash: UNCHAINED, principalKey: `hmac-sha384:p1:${'a'.repeat(96)}` as KeyedDigest, role: 'agent',
+        tool: 'note', argHash: null, outcome: 'allow', rulesFired: [], planId: null, holdId: null, phase: 'authorized', facts: null, meta,
+      });
+      expect(await withEvidenceProfile(memory, profile).commit(withRecords({ put: {} }, { evidence: [record] }))).toEqual({ ok: true });
+      let found: CallerEvidenceRecord | undefined;
+      for await (const [, entry] of memory.scan('evidence/')) found = entry.value as CallerEvidenceRecord;
+      return found!.meta as Record<string, unknown> | undefined;
+    };
+    expect(await written('minimal')).toBeUndefined();
+    expect(await written('facts')).toEqual({ received: meta.received, dropped: 1, wouldDrop: meta.wouldDrop, hash: meta.hash, truncated: true });
+    expect(await written('raw')).toEqual(meta);
+  });
+
   it('EVD-7: the profile is the manifest\'s evidence.profile; facts when the manifest leaves it out or there is no manifest', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mcpack-evd7-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));

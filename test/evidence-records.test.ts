@@ -67,7 +67,8 @@ import type { MCPackConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { padded, paddedTo, shapedStore, worstName, worstRecord, worstText } from './support/record-limits.js';
 import { seeded } from '../src/conformance/seeded.js';
-import { decidingFirst } from '../src/pipeline/stages.js';
+import { decidingFirst, judgeCallerMeta } from '../src/pipeline/stages.js';
+import { metaEvidenceOf } from '../src/meta/evidence.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { DECISION_ID, decisionIdOf, scanRefusal } from './support/ingress-answers.js';
 import { createStdioPair } from './support/line-transport.js';
@@ -1395,6 +1396,67 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     for (const bytes of [completed, uncertain, expired, approval, deadLetter]) expect(bytes).toBeLessThanOrEqual(LIMIT);
     // Held at 8 attempts, an `uncertain` record names the earlier attempts' rules: the rule list stays within the 16.
     expect(sizeOf(store, later('uncertain', { rulesFired: names16() }))).toBeLessThanOrEqual(LIMIT);
+  });
+
+  it('21A-23: vectors E, D, W and W-raw (draft 5.3) with `meta`, at the legal maxima: E and D fit whole; W fits after step 4 (cut meta and scores, 4 kept); W-raw after step 6', () => {
+    const bytes = new Uint8Array(randomBytes(32));
+    const active: LoadedKey = Object.freeze({ id: 'c'.repeat(32), key: bytes, checkValue: keyCheckValue(bytes) });
+    const ring: LoadedKeyRing = Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
+    // 1,024 bytes of facts, as escape-heavy as they go: 168 control characters (6 bytes of JSON each) and 3 ASCII.
+    const facts = { effect: `${worstText(168)}eee` };
+    expect(Buffer.byteLength(JSON.stringify(facts), 'utf8')).toBe(PERSISTED_LIMITS.factsBytes);
+    const planId = `plan_${'A'.repeat(22)}`;
+    const metaNames = (n: number, prefix: string): string[] => Array.from({ length: n }, (_, i) => `${prefix}${String(i).padStart(3, '0')}${'m'.repeat(60)}`);
+    const valued = (keys: readonly string[]) => Object.fromEntries(keys.map((k) => [k, 'v']));
+    const factsStore = shapedStore('facts', 'u'.repeat(64));
+    const rawStore = shapedStore('raw', 'u'.repeat(64));
+
+    // E: a direct enforce `authorized` under a plan: `quota.reserved`, 16 worst-escaped scores; `meta` of 31 names and a
+    // valid traceparent, which enforce forwards (a hash): 16 names shown, 31 dropped, truncated.
+    const traceparent = `00-${'1'.repeat(32)}-${'2'.repeat(16)}-01`;
+    const eMeta = metaEvidenceOf(judgeCallerMeta({ ...valued(metaNames(31, 'a')), traceparent }, undefined, 'enforce')!, ring, false).meta;
+    const E = { ...worstRecord({ phase: 'authorized', rules: 0, scores: 16 }), rulesFired: ['quota.reserved'], planId, facts, meta: eMeta } as unknown as CallerEvidenceRecord;
+    // D: a `denied` record's core under a plan: 4 worst-escaped rules, `meta` emptied (32 dropped, truncated), all four cut.
+    const D = {
+      ...worstRecord({ phase: 'denied', rules: 4 }), planId, facts, meta: { received: [], dropped: 32, hash: null, truncated: true }, cut: ['args', 'meta', 'rulesFired', 'scores'],
+    } as unknown as CallerEvidenceRecord;
+    // W: a watch `authorized`: 16 worst-escaped rules and scores, full `meta` (32 names forwarded that enforce would drop,
+    // 10 more past the 32 judged), the longest `wouldBe` and all four `cumulativeSkipped`. A watch record names no plan.
+    const wIn = { ...valued([...metaNames(16, 'a'), ...metaNames(16, 'b')]), ...valued(Array.from({ length: 10 }, (_, i) => `example.com/late${i}`)) };
+    const wJudged = judgeCallerMeta(wIn, undefined, 'watch')!;
+    const watchFields = { facts, wouldBe: { outcome: 'deny', stage: 'rolling_cap' }, cumulativeSkipped: ['approval_window', 'plan_admission', 'plan_usage', 'rolling_cap'] };
+    const wMeta = metaEvidenceOf(wJudged, ring, false).meta;
+    const W = { ...worstRecord({ phase: 'authorized', rules: 16, scores: 16 }), ...watchFields, meta: wMeta } as unknown as CallerEvidenceRecord;
+    const step3 = { ...W, meta: { received: [], dropped: wMeta.dropped, hash: wMeta.hash, truncated: true }, cut: ['meta'] } as unknown as CallerEvidenceRecord;
+    // W-raw: the same under `raw` with a 12,000-byte argument; its `values` and `redacted` are full, so its `cut` says meta.
+    const rawBuilt = metaEvidenceOf(wJudged, ring, true);
+    const Wraw = { ...worstRecord({ phase: 'authorized', rules: 16, scores: 16, args: { text: 'x'.repeat(12_000) } }), ...watchFields, meta: rawBuilt.meta, cut: ['meta'] } as unknown as CallerEvidenceRecord;
+    expect(rawBuilt.omitted).toBe(true);
+
+    const fittedW = fitRecord(factsStore, W, 'denied');
+    const fittedRaw = fitRecord(rawStore, Wraw, 'denied');
+    expect({
+      E: sizeOf(factsStore, E), D: sizeOf(factsStore, D),
+      W: sizeOf(factsStore, W), WAfterStep3: sizeOf(factsStore, step3), WFitted: fittedW.bytes,
+      Wraw: sizeOf(rawStore, Wraw), WrawFitted: fittedRaw.bytes,
+    }).toEqual({ E: 11_223, D: 4_960, W: 18_594, WAfterStep3: 16_452, WFitted: 11_505, Wraw: 31_349, WrawFitted: 9_849 });
+    expect(fitRecord(factsStore, E, 'enforce')).toMatchObject({ fits: true, record: E });
+    expect(fitRecord(factsStore, D, 'denied')).toMatchObject({ fits: true, record: D });
+    // W reaches step 4: step 3's record is over the limit, so the scores past the first 4 go too.
+    expect(sizeOf(factsStore, step3)).toBeGreaterThan(LIMIT);
+    expect(fittedW.fits).toBe(true);
+    expect(fittedW.record.cut).toEqual(['meta', 'scores']);
+    expect(Object.keys(fittedW.record.scores!)).toHaveLength(4);
+    expect(fittedW.record.meta).toEqual({ received: [], dropped: wMeta.dropped, hash: wMeta.hash, truncated: true });
+    expect(fittedW.record.rulesFired).toEqual(W.rulesFired);
+    expect(fittedW.record.wouldBe).toEqual(watchFields.wouldBe);
+    expect(fittedW.record.cumulativeSkipped).toEqual(watchFields.cumulativeSkipped);
+    // W-raw: arguments, meta's details and the scores go; the watch fields and the rules stay.
+    expect(fittedRaw.fits).toBe(true);
+    expect(fittedRaw.record.cut).toEqual(['args', 'meta', 'scores']);
+    expect(fittedRaw.record).not.toHaveProperty('args');
+    expect(fittedRaw.record.rulesFired).toEqual(Wraw.rulesFired);
+    expect(fittedRaw.record.wouldBe).toEqual(watchFields.wouldBe);
   });
 
   it('RC-13: 10,000 seeded legal records: no record fitting returns as fitting is over 16,384 as the store commits it; what it cut is named in `cut`; the writer takes every one', async () => {

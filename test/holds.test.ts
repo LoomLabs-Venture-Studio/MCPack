@@ -56,6 +56,7 @@ import { JournalFailedError } from '../src/journal/fileops.js';
 import { OPERATION_RETENTION_MS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
+import { judgeCallerMeta } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import { createSweepDuty, startAssembled } from '../src/serve.js';
@@ -2078,6 +2079,104 @@ const FIGURES = {
   R3: 8500,
   P_SPARE: 1230,
 };
+
+describe('21A-23: the held vectors with `meta`, at the legal maxima (draft 5.3)', () => {
+  const BOUND = PERSISTED_LIMITS.heldRequestBytes;
+  const WORST = worstText(PERSISTED_LIMITS.roleBytes);
+  const worst = { role: WORST, engine: { name: WORST, version: WORST }, rules: worstRules(16), scoreNames: worstRules(16) };
+  const ascii = { role: 'r'.repeat(64), engine: { name: 'e'.repeat(64), version: 'v'.repeat(64) }, rules: asciiRules(16), scoreNames: asciiRules(16).map((id) => `s${id.slice(1)}`) };
+  /** A held call under a plan carries its 27-character ID (`plan_` and 22 base64url characters, src/plans/plan-store.ts). */
+  const planOf = (tool: string) => Object.freeze({ id: `plan_${'A'.repeat(22)}`, tools: [tool], limits: {}, used: {}, targets: {}, expiresAt: Number.MAX_SAFE_INTEGER });
+  /** `n` distinct 64-byte ASCII `_meta` names (the key syntax is ASCII), as the gate judges them in enforce. */
+  const metaOf = (n: number) =>
+    judgeCallerMeta(Object.fromEntries(Array.from({ length: n }, (_, i) => [`a${String(i).padStart(3, '0')}${'m'.repeat(60)}`, 'v'])), undefined, 'enforce');
+
+  async function run(h: LimitsHarness, names: typeof worst, args: Record<string, unknown>, metaNames = 16) {
+    const call = { ...h.staged(args, { role: names.role, scores: scoresOf(names.scoreNames) }), plan: planOf(h.tool), meta: metaOf(metaNames) } as unknown as StagedCall;
+    const decision = h.decision(names.rules, names.engine, names.rules);
+    const predicted = h.predict(call, decision);
+    const result = await h.admit(call, decision);
+    const [held] = await h.phase('held');
+    return { result, held, predicted, status: statusOf(result) };
+  }
+
+  it('H1: ASCII names, a 128-byte tool, 16 meta names, under a plan: 6,226 bytes, nothing cut (the draft\'s 6,246 is 20 bytes over its own fields)', async () => {
+    const h = limitsHarness({ profile: 'facts', tool: 't'.repeat(128), roles: [ascii.role] });
+    const out = await run(h, ascii, { note: 'a' });
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toBeUndefined();
+    expect(out.held!.planId).toBe(`plan_${'A'.repeat(22)}`);
+    expect(out.held!.meta).toEqual({ received: metaOf(16)!.received, dropped: 16, hash: null });
+    expect(h.bytes(out.held!)).toBe(6_226);
+  });
+
+  it('H2: worst escaping everywhere, 16 meta names, under a plan: held after step 4 at the draft\'s 12,063 bytes, cut meta and scores, 4 kept', async () => {
+    const h = limitsHarness({ profile: 'facts', tool: worstText(128), roles: [WORST] });
+    const out = await run(h, worst, { note: 'a' });
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toEqual(['meta', 'scores']);
+    expect(out.held!.meta).toEqual({ received: [], dropped: 16, hash: null });
+    expect(Object.keys(out.held!.scores!)).toEqual(worst.scoreNames.slice().sort().slice(0, 4));
+    expect(out.held!.rulesFired).toEqual(worst.rules);
+    expect(h.bytes(out.held!)).toBe(12_063);
+  });
+
+  it('H3: raw arguments at the bound, ASCII names, tool x: 14,279 bytes, nothing cut (the draft\'s 14,299 is 20 over, as H1)', async () => {
+    const h = limitsHarness({ roles: [ascii.role] });
+    const out = await run(h, ascii, argsOfBytes('x', BOUND));
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toBeUndefined();
+    expect(h.bytes(out.held!)).toBe(14_279);
+  });
+
+  it('H5: raw at the bound, ASCII rule IDs, worst escaping elsewhere: held after step 4, cut meta and scores, 4 kept: 14,356 bytes (the draft\'s 14,376 is 20 over, as H1)', async () => {
+    const h = limitsHarness({ roles: [WORST] });
+    const out = await run(h, { ...worst, rules: ascii.rules }, argsOfBytes('x', BOUND));
+    expect(out.status).toBe('held');
+    expect(out.held!.cut).toEqual(['meta', 'scores']);
+    expect(Object.keys(out.held!.scores!)).toHaveLength(4);
+    expect(h.bytes(out.held!)).toBe(14_356);
+  });
+
+  it('H4: raw at the bound with worst escaping everywhere is refused record_too_large, and watch\'s stage 8 prediction says the same', async () => {
+    const h = limitsHarness({ roles: [WORST] });
+    const out = await run(h, worst, argsOfBytes('x', BOUND));
+    expect(out.status).toBeUndefined();
+    expect(out.predicted?.rule).toBe('record_too_large');
+    expect(plain(textOf(out.result))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await h.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+  });
+
+  // H4's line (draft 5.3): bytes of argument JSON with tool x, 1,024-byte facts and worst escaping, by the number of
+  // `_meta` names received: 16 or fewer, no `truncated`; 17 to 99, `truncated` kept (17 bytes); a byte less for each
+  // further digit of `meta.dropped`, which on a hold counts every received name.
+  it.each([
+    [16, 6_743],
+    [17, 6_726],
+    [99, 6_726],
+    [100, 6_725],
+    [1_000, 6_724],
+  ])('H4\'s line with %i meta names: %i bytes of arguments are held at exactly 16,384 bytes with every later record proven; one more is refused, and predicted refused', async (count, line) => {
+    const argsOf = (bytes: number) => ({ a: 'z'.repeat(bytes - 8) });
+    expect(Buffer.byteLength(canonicalise(argsOf(line)), 'utf8')).toBe(line);
+    const at = limitsHarness({ roles: [WORST] });
+    const fits = await run(at, worst, argsOf(line), count);
+    expect(fits.status).toBe('held');
+    expect(fits.predicted).toBeUndefined();
+    expect(at.bytes(fits.held!)).toBe(PERSISTED_LIMITS.recordBytes);
+    expect(fits.held!.cut).toEqual(['meta', 'scores']);
+    expect(fits.held!.meta).toEqual({ received: [], dropped: count, hash: null, ...(count > 16 ? { truncated: true } : {}) });
+    expect(fits.held!.planId).toBe(`plan_${'A'.repeat(22)}`);
+    // Admission proved the run's authorized record and the stored hold (steps 5 and 6) and wrote the hold.
+    expect(await at.written()).toEqual({ holds: 1, requests: 1, events: 1 });
+    const over = limitsHarness({ roles: [WORST] });
+    const refused = await run(over, worst, argsOf(line + 1), count);
+    expect(refused.status).toBeUndefined();
+    expect(refused.predicted?.rule).toBe('record_too_large');
+    expect(await over.written()).toEqual({ holds: 0, requests: 0, events: 0 });
+    expect((await over.phase('denied')).map((r) => r.rulesFired)).toEqual([['record_too_large']]);
+  });
+});
 
 describe('a call hold whose commit did not resolve (21A-08b; draft 2.7)', () => {
   const UNAVAILABLE = (text: string): string => text.replace(DEC, '');
