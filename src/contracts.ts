@@ -120,7 +120,9 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
  * bound every principal, MCPack's own and those from outside: one over a limit is refused, never cut down. A token's
  * or a resolver's gets 401 invalid_token, one given to createGate or handle.approvals is unusable, and a configured
  * static or developer-approver principal stops startup.
- * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (docs/contracts.md §2.3).
+ * Hold admission measures the `held` record as it will be written and the run's `authorized` record at its largest, each
+ * at its exact size (docs/contracts.md §2.3, §2.4 "Fitting a record"); a call where either wouldn't fit recordBytes is
+ * denied record_too_large, never held on an assumed worst case.
  * A call hold's principal is at most heldPrincipalBytes of JSON, else the call is denied hold.request_too_large (docs/contracts.md §2.3).
  */
 export const PERSISTED_LIMITS = {
