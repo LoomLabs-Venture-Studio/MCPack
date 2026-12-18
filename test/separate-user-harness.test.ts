@@ -14,8 +14,8 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -225,6 +225,136 @@ describe('the separate-user job', () => {
     expect(trees).toContain('find "$tree" -xdev ! -type l -perm /022');
     // A long listing is never piped into `head` (SIGPIPE under pipefail made "echo: write error: Broken pipe").
     expect(trees).not.toMatch(/\|\s*head\b/);
+  });
+
+  describe('the trees step against stand-ins for id, dpkg, apt-get and apt-cache (nothing real is installed or changed)', () => {
+    const INSTALLED = '5.38.2-3.2ubuntu0.7';
+    const CANDIDATE = '5.38.2-3.2ubuntu0.8';
+    const PKG = 'perl-modules-5.38';
+    const STUBS: Record<string, string> = {
+      id: 'echo 0',
+      chown: 'exit 0',
+      dpkg: `[ "$1" = -S ] || exit 2\nshift 2\nfor f in "$@"; do echo "${PKG}: $f"; done`,
+      'dpkg-query': `echo "${INSTALLED}"`,
+      'apt-cache': `echo "$3:"\necho "  Installed: ${INSTALLED}"\necho "  Candidate: \${STUB_CANDIDATE:-(none)}"`,
+      'dpkg-deb': 'cat "$2"',
+      'apt-get': [
+        'case "$1" in',
+        '  update) echo update >>"$STUB_LOG"; exit 0 ;;',
+        '  download) echo "download $2" >>"$STUB_LOG"',
+        '    case " $STUB_AVAILABLE " in *" ${2#*=} "*) cp "$STUB_LISTING_DIR/${2#*=}" "./${2%%=*}_${2#*=}.deb"; exit 0 ;; esac',
+        '    echo "E: Cannot find a source to download version ${2#*=} of ${2%%=*}:amd64" >&2; exit 100 ;;',
+        'esac',
+      ].join('\n'),
+    };
+
+    /** A tree with three entries the image made writable; `shipped` lists the paths each version's package ships. */
+    function trial(options: { available: string[]; candidate?: string; candidateOmits?: string; shippedMode?: string }) {
+      const base = realpathSync(mkdtempSync(join(tmpdir(), 'prr-')));
+      try {
+        const tree = join(base, 'tree');
+        mkdirSync(join(tree, 'sub'), { recursive: true });
+        writeFileSync(join(tree, 'a.pm'), 'a');
+        writeFileSync(join(tree, 'sub/b.pm'), 'b');
+        chmodSync(join(tree, 'a.pm'), 0o666);
+        chmodSync(join(tree, 'sub/b.pm'), 0o666);
+        chmodSync(join(tree, 'sub'), 0o777);
+        const bin = join(base, 'bin');
+        const listings = join(base, 'listings');
+        mkdirSync(bin);
+        mkdirSync(listings);
+        for (const [name, body] of Object.entries(STUBS)) {
+          writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`);
+          chmodSync(join(bin, name), 0o755);
+        }
+        const paths = [`${tree}/a.pm`, `${tree}/sub`, `${tree}/sub/b.pm`];
+        for (const version of [INSTALLED, CANDIDATE]) {
+          const lines = paths
+            .filter((path) => !(version === CANDIDATE && options.candidateOmits !== undefined && path.endsWith(`/${options.candidateOmits}`)))
+            .map((path) => `${path.endsWith('sub') ? 'drwxr-xr-x' : (options.shippedMode ?? '-rw-r--r--')} root/root 1 2024-01-01 00:00 .${path}`);
+          writeFileSync(join(listings, version), `${lines.join('\n')}\n`);
+        }
+        const summary = join(base, 'summary');
+        const log = join(base, 'apt.log');
+        writeFileSync(log, '');
+        const env = {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          CI: 'true',
+          GITHUB_STEP_SUMMARY: summary,
+          STUB_AVAILABLE: options.available.join(' '),
+          STUB_CANDIDATE: options.candidate ?? '',
+          STUB_LISTING_DIR: listings,
+          STUB_LOG: log,
+        };
+        if (options.candidate === undefined) delete (env as Record<string, string | undefined>).STUB_CANDIDATE;
+        const result = run(shell('prepare-runner.sh', 'trees', tree), env);
+        const mode = (path: string) => statSync(path).mode & 0o777;
+        return {
+          result,
+          output: `${result.stdout}${result.stderr}`,
+          summary: existsSync(summary) ? readFileSync(summary, 'utf8') : '',
+          downloads: readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('download ')),
+          updated: readFileSync(log, 'utf8').includes('update'),
+          tightened: (mode(join(tree, 'a.pm')) & 0o022) === 0 && (mode(join(tree, 'sub')) & 0o022) === 0 && (mode(join(tree, 'sub/b.pm')) & 0o022) === 0,
+          untouched: mode(join(tree, 'a.pm')) === 0o666 && mode(join(tree, 'sub')) === 0o777 && mode(join(tree, 'sub/b.pm')) === 0o666,
+        };
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    }
+
+    it('the exact version is available: updates the index first, reads the installed version, tightens, re-checks', () => {
+      const t = trial({ available: [INSTALLED], candidate: CANDIDATE });
+      expect(t.result.status, t.output).toBe(0);
+      expect(t.updated).toBe(true);
+      expect(t.downloads).toEqual([`download ${PKG}=${INSTALLED}`]);
+      expect(t.output).not.toContain('no longer in the archive');
+      expect(t.output).toContain('proved: every entry');
+      expect(t.output).toContain('re-checked: no group- or other-writable entry is left');
+      expect(t.tightened).toBe(true);
+    });
+
+    it('the exact version is gone and the candidate is clean: says so (log and summary), tightens', () => {
+      const t = trial({ available: [CANDIDATE], candidate: CANDIDATE });
+      expect(t.result.status, t.output).toBe(0);
+      expect(t.downloads).toEqual([`download ${PKG}=${INSTALLED}`, `download ${PKG}=${CANDIDATE}`]);
+      const line = `proved against ${CANDIDATE}, the installed ${INSTALLED} is no longer in the archive`;
+      expect(t.result.stdout).toContain(line);
+      expect(t.summary).toContain(line);
+      expect(t.tightened).toBe(true);
+      expect(t.output).toContain('re-checked: no group- or other-writable entry is left');
+    });
+
+    it('the candidate does not ship a hit path: fails listing the path, tightens nothing', () => {
+      const t = trial({ available: [CANDIDATE], candidate: CANDIDATE, candidateOmits: 'sub/b.pm' });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toMatch(/NOT-LISTED\s+perl-modules-5\.38\s+\S+\/tree\/sub\/b\.pm/);
+      expect(t.output).toContain(`read the candidate ${CANDIDATE}'s listing, the installed ${INSTALLED} is no longer in the archive`);
+      expect(t.output).toContain('nothing is tightened');
+      expect(t.untouched).toBe(true);
+    });
+
+    it('the candidate ships a hit path writable: fails, tightens nothing', () => {
+      const t = trial({ available: [CANDIDATE], candidate: CANDIDATE, shippedMode: '-rw-rw-rw-' });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toContain('SHIPPED-WRITABLE');
+      expect(t.untouched).toBe(true);
+    });
+
+    it('neither version can be fetched: fails, nothing tightened', () => {
+      const t = trial({ available: [], candidate: CANDIDATE });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toContain(`cannot fetch ${PKG}=${INSTALLED} to read what it ships (nor its candidate ${CANDIDATE}); nothing is tightened`);
+      expect(t.untouched).toBe(true);
+    });
+
+    it('no candidate at all: fails as before', () => {
+      const t = trial({ available: [] });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toContain(`cannot fetch ${PKG}=${INSTALLED} to read what it ships; nothing is tightened`);
+      expect(t.untouched).toBe(true);
+    });
   });
 
   it('the view-differs self-test expects exit 1 and finds its own FAIL line and detail', () => {

@@ -14,21 +14,28 @@
 #   trees     every file or directory (links aside) writable by group or others inside the code trees (the layout's
 #             own and Perl's library folders), CTO decision fix11: image artefacts are tightened, named, with evidence.
 #             (1) Proof: each hit's owning package is looked up (`dpkg -S`), the package itself is downloaded
-#             (`apt-get download`) and its listing read (`dpkg-deb -c`); every hit must be listed by every owner without
+#             (`apt-get download`: the installed version, after an `apt-get update`; if the archive no longer has it, the
+#             package's current candidate from `apt-cache policy`, said in the log and $GITHUB_STEP_SUMMARY) and its
+#             listing read (`dpkg-deb -c`); every hit must be listed by every owner without
 #             group or other write. A hit that no package owns, that its package does not list, or that its package ships
 #             writable fails the job with the paths (a finding for the board), and nothing is tightened. (2) Every tree
 #             holding hits gets `chmod -R go-w`, one TIGHTENED line per tree with the count and the first 25 paths (log
 #             and $GITHUB_STEP_SUMMARY). (3) `find` must then find nothing.
 #
-# Usage: prepare-runner.sh list|proof|tighten|trees
+# Usage: prepare-runner.sh list|proof|tighten|trees [<dir>...]   (directories: `trees` looks only in those; the guard still applies)
 set -euo pipefail
 
 mode_cmd="${1:-}"
+tree_args=("${@:2}")
 case "$mode_cmd" in list | proof | tighten | trees) ;; *)
-  echo "usage: prepare-runner.sh list|proof|tighten|trees" >&2
+  echo "usage: prepare-runner.sh list|proof|tighten|trees [<dir>...]" >&2
   exit 2
   ;;
 esac
+if [ "${#tree_args[@]}" -gt 0 ] && [ "$mode_cmd" != trees ]; then
+  echo "usage: prepare-runner.sh list|proof|tighten|trees [<dir>...]" >&2
+  exit 2
+fi
 if [ "$mode_cmd" = proof ] || [ "$mode_cmd" = tighten ] || [ "$mode_cmd" = trees ]; then
   if [ "${CI:-}" != "true" ] || [ "$(id -u)" -ne 0 ]; then
     echo "prepare-runner: $mode_cmd changes or judges the installed layout; it runs only on a CI runner as root (CI=true, user 0)." >&2
@@ -49,6 +56,11 @@ perl_libraries() {
 
 # The trees: the code the layout places, and Perl's library folders.
 code_trees() {
+  # `trees <dir>...` (the stand-in tests): only those directories. With none, the runner's own trees below.
+  if [ "${#tree_args[@]}" -gt 0 ]; then
+    printf '%s\n' "${tree_args[@]}"
+    return
+  fi
   printf '%s\n' /opt/mcpack-node /opt/mcpack-gate /opt/mcpack-perl
   perl_libraries
   # The folders the runbook names for Debian-family Perl, in case the interpreter's own answer differs.
@@ -192,6 +204,12 @@ case "$mode_cmd" in
       pkgs = substr($0, 1, at - 1); path = substr($0, at + 2); gsub(/, /, " ", pkgs); print path "\t" pkgs
     }' "$work/dpkg-s" | sort -u >"$work/owners"
     : >"$work/listing"
+    : >"$work/fallbacks"
+    # The index must be current before the proof reads it. A failed update is said and not fatal: the exact version may still come.
+    if ! apt-get update >"$work/apt-update.log" 2>&1; then
+      echo "prepare-runner: trees: apt-get update failed; going on with the index as it is" >&2
+      sed 's/^/prepare-runner:   apt: /' "$work/apt-update.log" >&2 || log_status=$?
+    fi
     packages="$(cut -f2 "$work/owners" | tr ' ' '\n' | sort -u)"
     bad=0
     for pkg in $packages; do
@@ -200,11 +218,23 @@ case "$mode_cmd" in
       mkdir -p "$dl"
       chmod 755 "$dl"
       chown _apt "$dl" 2>/dev/null || chown_status=$? # the download sandbox user may not exist; apt then says so and still downloads
-      if [ -z "$version" ] || ! (cd "$dl" && apt-get download "$pkg=$version" >"$dl/apt.log" 2>&1); then
-        echo "prepare-runner: trees: cannot fetch $pkg=${version:-?} to read what it ships; nothing is tightened" >&2
-        sed 's/^/prepare-runner:   apt: /' "$dl/apt.log" >&2 || log_status=$?
+      if [ -z "$version" ]; then
+        echo "prepare-runner: trees: cannot fetch $pkg=? to read what it ships; nothing is tightened" >&2
         bad=1
         continue
+      fi
+      if ! (cd "$dl" && apt-get download "$pkg=$version" >"$dl/apt.log" 2>&1); then
+        # The installed version may have left the archive (a newer build replaced it): read the current candidate's listing instead.
+        candidate="$(apt-cache policy "$pkg" 2>/dev/null | awk '$1 == "Candidate:" { print $2; exit }' || candidate_status=$?)"
+        { [ "$candidate" != "(none)" ] && [ "$candidate" != "$version" ]; } || candidate=""
+        if [ -z "$candidate" ] || ! (cd "$dl" && apt-get download "$pkg=$candidate" >"$dl/apt-candidate.log" 2>&1); then
+          echo "prepare-runner: trees: cannot fetch $pkg=$version to read what it ships${candidate:+ (nor its candidate $candidate)}; nothing is tightened" >&2
+          sed 's/^/prepare-runner:   apt: /' "$dl/apt.log" >&2 || log_status=$?
+          [ ! -s "$dl/apt-candidate.log" ] || sed 's/^/prepare-runner:   apt: /' "$dl/apt-candidate.log" >&2 || log_status=$?
+          bad=1
+          continue
+        fi
+        printf '%s\t%s\t%s\n' "$pkg" "$candidate" "$version" >>"$work/fallbacks"
       fi
       deb="$(find "$dl" -maxdepth 1 -name '*.deb' -print -quit)"
       # dpkg-deb -c: "perms owner/group size date time ./path[/] [-> target | link to target]"
@@ -231,11 +261,18 @@ case "$mode_cmd" in
     cut -f1 "$work/owners" | sort -u >"$work/owned"
     comm -23 "$work/all" "$work/owned" | sed 's/^/UNOWNED\t/' >>"$work/verdict"
     if [ -s "$work/verdict" ]; then
+      while IFS=$'\t' read -r fpkg fcand fver; do
+        echo "prepare-runner: trees: $fpkg: read the candidate $fcand's listing, the installed $fver is no longer in the archive" >&2
+      done <"$work/fallbacks"
       echo "prepare-runner: trees: FAILED: these entries are not the image's doing alone (a package ships them writable, a package does not list them, or no package owns them); nothing is tightened. Report to the board." >&2
       sed -n '1,25p' "$work/verdict" | sed 's/^/prepare-runner:   /' >&2
       summary "Runner preparation, code trees: FAILED. $(wc -l <"$work/verdict") entries are shipped group- or other-writable by their package, or are not listed by it, or have no owner (first 25 in the job log)."
       exit 1
     fi
+    while IFS=$'\t' read -r fpkg fcand fver; do
+      echo "prepare-runner: trees: $fpkg: proved against $fcand, the installed $fver is no longer in the archive"
+      summary "Runner preparation, code trees: $fpkg: proved against $fcand, the installed $fver is no longer in the archive."
+    done <"$work/fallbacks"
     echo "prepare-runner: trees: proved: every entry is owned by a package that ships its path without group or other write; the image made them writable"
 
     # Steps 2 and 3: tighten exactly those trees, then look again.
