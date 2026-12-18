@@ -22,15 +22,20 @@
 #             holding hits gets `chmod -R go-w`, one TIGHTENED line per tree with the count and the first 25 paths (log
 #             and $GITHUB_STEP_SUMMARY). (3) `find` must then find nothing.
 #
-# Usage: prepare-runner.sh list|proof|tighten|trees
+# Usage: prepare-runner.sh list|proof|tighten|trees [<dir>...]   (directories: `trees` looks only in those; the guard still applies)
 set -euo pipefail
 
 mode_cmd="${1:-}"
+tree_args=("${@:2}")
 case "$mode_cmd" in list | proof | tighten | trees) ;; *)
-  echo "usage: prepare-runner.sh list|proof|tighten|trees" >&2
+  echo "usage: prepare-runner.sh list|proof|tighten|trees [<dir>...]" >&2
   exit 2
   ;;
 esac
+if [ "${#tree_args[@]}" -gt 0 ] && [ "$mode_cmd" != trees ]; then
+  echo "usage: prepare-runner.sh list|proof|tighten|trees [<dir>...]" >&2
+  exit 2
+fi
 if [ "$mode_cmd" = proof ] || [ "$mode_cmd" = tighten ] || [ "$mode_cmd" = trees ]; then
   if [ "${CI:-}" != "true" ] || [ "$(id -u)" -ne 0 ]; then
     echo "prepare-runner: $mode_cmd changes or judges the installed layout; it runs only on a CI runner as root (CI=true, user 0)." >&2
@@ -51,9 +56,9 @@ perl_libraries() {
 
 # The trees: the code the layout places, and Perl's library folders.
 code_trees() {
-  # A seam for the stand-in tests (test/separate-user-harness.test.ts): the trees to look in, one per line. Unset on a runner.
-  if [ -n "${PREPARE_RUNNER_TREES:-}" ]; then
-    printf '%s\n' "$PREPARE_RUNNER_TREES"
+  # `trees <dir>...` (the stand-in tests): only those directories. With none, the runner's own trees below.
+  if [ "${#tree_args[@]}" -gt 0 ]; then
+    printf '%s\n' "${tree_args[@]}"
     return
   fi
   printf '%s\n' /opt/mcpack-node /opt/mcpack-gate /opt/mcpack-perl

@@ -282,14 +282,13 @@ describe('the separate-user job', () => {
           PATH: `${bin}:${process.env.PATH}`,
           CI: 'true',
           GITHUB_STEP_SUMMARY: summary,
-          PREPARE_RUNNER_TREES: tree,
           STUB_AVAILABLE: options.available.join(' '),
           STUB_CANDIDATE: options.candidate ?? '',
           STUB_LISTING_DIR: listings,
           STUB_LOG: log,
         };
         if (options.candidate === undefined) delete (env as Record<string, string | undefined>).STUB_CANDIDATE;
-        const result = run(shell('prepare-runner.sh', 'trees'), env);
+        const result = run(shell('prepare-runner.sh', 'trees', tree), env);
         const mode = (path: string) => statSync(path).mode & 0o777;
         return {
           result,
