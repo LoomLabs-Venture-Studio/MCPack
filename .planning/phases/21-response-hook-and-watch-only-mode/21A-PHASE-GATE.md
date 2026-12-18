@@ -86,16 +86,18 @@ Unconditional (plan 29's must_haves): `npx tsx test/harness/latency-v2.ts --gate
 
 PENDING, the board's call. Scope per plan 29: the whole diff against `main`; first an independent external review in an isolated clone, then a fresh-context pass on the separate-user check and the `_meta` rules. Each finding gets a decision by the CTO; a finding that would change a signed contract or decision stops for the board; at most three rounds. One reviewer route is unavailable for this phase (plan 29's note). Findings and decisions: PENDING.
 
-## 7. Close-out items in progress
+## 7. Close-out items (2026-12-18)
 
-- **29a** (hardening, `src/enforce/` and `src/meta/`, and the enforce and watch docs): the host-action name read on its last non-empty segment (CTO note on 21A-24a: `x/www_authenticate/` passes as signed); paths inside a declared upstream's options judged like its other arguments; the declared detail shown in `mcpack enforce check` (21A-13c's note).
-- **29b** (SDK findings and the progress-relay docs): the SDK client dropping a progress report that arrives in the same read as its request's result (fix11); the unsafe-integer `progressToken` hang inside the SDK (21A-22's note: confirm it predates 21A at `a58cc87`, holds no gate resource, and report it upstream); the upstream issue drafts are not filed.
+- **29a, merged** (`1c82a7d`, `f89b923`; `21A-29a-SUMMARY.md`): (1) a result `_meta` key is a host-action key on its last non-empty `/` segment, so `x/www_authenticate/` and `a/b/www-authenticate//` are removed; only this rule reads segments. (2) A declared upstream's absolute paths inside options before `--` (`--x=/y`, `-I/x`, clusters such as `-wI/x`) are judged as an absolute argument is. Known false positives, fail-closed: an option naming a writable directory (`--log-dir=/tmp` fails `mode`) or a path a service account owns (fails `upstream`); `--prefix=/api` is judged only when `/api` exists. (3) The declared detail in `mcpack enforce check`: **not built**, it would change signed text (§1.8's flags, the amendment's "the command is unchanged"); board question 8.
+- **29b, merged** (`c26a1bd`, `e56013f`; `21A-29b-SUMMARY.md`): (1) the SDK client deletes a call's progress handler when the result arrives and dispatches same-read notifications a microtask later, so they're dropped: 0 of 4 on SDK 2.4.0 and 2.5.0, 4 of 4 on 2.6.0; MCPack relays exactly what the client delivers (test `progress-burst.test.ts`); known-limit text in `docs/watch-mode.md` and the CHANGELOG. (2) An unsafe-integer `progressToken` fails the SDK's `z.number().int()` schema and the SDK drops the request unanswered, at `a58cc87` too; through MCPack it never hangs: stdio and the HTTP edge answer `-32600` at once (HTTP 400), no relay slot held (tests in `eras.test.ts`). Two SDK issue drafts are kept outside the repo, not filed (board question 9).
+- **fix13, in progress:** `test/holds.test.ts` (33 tests) fails from 2026-12-17 on every SDK version: its fixture fixes a date at 2026-12-16. Being made clock-relative, with a sweep of `test/` for other fixed dates and a check that hold admission's own clock use is sound. Until it lands every unit-test CI job would be red.
+- **SDK 2.6.0 (released 2026-12-17)**, the "latest 2.x" CI cell from the next push: typecheck, build, the rc18, rc19 and rc21a self-checks and `example:e2e` pass; `npm test` fails only the 33 date-dependent tests above. fix13 also checks 2.6.0's `-32602`, `outputSchema` and allowlist changes against MCPack's code.
 
 ## 8. Stricter than the signed draft, for the board's sign-off
 
 The page `docs/contracts.md` describes the code; the signed draft (`21A-CONTRACTS-DRAFT.md`) says less in these places. None contradicts it, none changes a signed format or a decision, and each is fail-closed: none turns a `fail` or `unreadable` into `pass`. The list is Appendix B.5 of `ADR-004-v1-HISTORY.md` (18 items) plus two additions from the CTO's notes.
 
-**Count: 20 items (18 from B.5, 2 added), of which item 18 is fixed in this plan (plan 29c, `9facc8b`), so 19 stand for sign-off.**
+**Count: 22 items (18 from B.5, 4 added), of which item 18 is fixed in this plan (plan 29c, `9facc8b`), so 21 stand for sign-off. Items 21 and 22 were started by the board on 2026-12-18 ("start step 2").**
 
 | # | What the code does | Draft section | Source |
 |---|---|---|---|
@@ -104,7 +106,7 @@ The page `docs/contracts.md` describes the code; the signed draft (`21A-CONTRACT
 | 3 | `ancestor_user` is `unreadable` when `/proc` hides an ancestor's IDs (`hidepid`) and walks at most 4,096 ancestors | 1.4 | B.5 item 3; `src/enforce/checks/ancestor-user.ts`, `account-io.ts` |
 | 4 | An enforce copy refuses any approver socket under the temporary directory, the no-journal default `<tmpdir>/mcpack-<uid>/approver.sock` included (the draft names only the fallback past 103 bytes: same reason, same text); a given `socketPath` directory is judged by the same walk | 1.9, A-14 (B-21A-16) | B.5 item 4; CTO note on 21A-12b; `src/approver/listener.ts`, `src/enforce/socket.ts` |
 | 5 | A proxy upstream's native form is identified by a strict header test (this machine's own ELF or Mach-O file and processor) and a refused list wider than the draft's (board decisions Q1, Q2, 2026-12-16) | 1.3 | B.5 item 5; 21A-13b; `src/enforce/binary.ts`, `refused-names.ts` |
-| 6 | `declaredPrograms` (the board's amendment) skips the refused list, the form test and Node's option allow-list and reports `declared`; its detail is printed nowhere in 2.0 and `mcpack enforce check` can't show it (29a is changing that) | Amendment (board, 2026-12-16) | 21A-13c; `src/enforce/checks/upstream.ts` |
+| 6 | `declaredPrograms` (the board's amendment) skips the refused list, the form test and Node's option allow-list and reports `declared`; its detail is printed nowhere in 2.0 and `mcpack enforce check` can't show it (29a found that showing it changes signed text; board question 8) | Amendment (board, 2026-12-16) | 21A-13c; `src/enforce/checks/upstream.ts` |
 | 7 | A secret file is refused when its bytes aren't UTF-8 or can't be read (`can't be read (<code>)`); an empty value is allowed; POSIX only | 1.3 (B-21A-19) | 21A-13a; `src/proxy.ts` |
 | 8 | `launcher` never compares `argv[0]`; the script's index is `1 + execArgv.length`; an environment difference is reported by its count, never a value | 1.2 | 21A-13a; `src/enforce/checks/launcher.ts` |
 | 9 | A watch copy gives `CallContext.remaining` (an enforce copy never does); a watch open-plan entry's `auto` means "enforce mode would have approved it"; a watch `authorized` record of a planned call carries `planId: null` | 2.5, 2.3 | CTO notes on 21A-17b and 21A-24b; `src/pipeline/stages.ts`, `src/plans/admission.ts`, `src/plans/plan-store.ts`, `src/pipeline/reserve.ts` |
@@ -120,11 +122,14 @@ The page `docs/contracts.md` describes the code; the signed draft (`21A-CONTRACT
 | 19 | **(added)** The `sudo` check reads `/etc/sudo.conf` under the policy root: a `Plugin` line naming a policy other than `/etc/sudoers` is `unreadable`; `Set developer_mode` true (on, yes, 1, any case) is `fail`; the reader follows real sudo 1.9.15p5's comment and keyword rules | 1.4 (open item 4; "decided" by the CTO on 21A-14's concern 1) | 21A-14-SUMMARY; `src/enforce/sudo/sudoconf.ts`, `judge.ts` |
 | 20 | **(added)** Detail texts the draft doesn't give: three for `ancestor_user`, one for `/run/WSL` (a WSL mark), and the container-runtime group list; documented in 27c | 1.4 | CTO notes on 21A-11; `docs/enforce-mode.md`; `src/enforce/paths.ts`, `checks/ancestor-user.ts` |
 
-Not in this list, because the code does what the draft says: the host-action rule reading only the last `/` segment (`x/www_authenticate/` passes, as §3.2's syntax allows; tightening to the last non-empty segment is the 29a item above and "only removes more", the board's call, section 9 item 7).
+| 21 | **(added, 29a)** A result `_meta` key is a host-action key on its last non-empty `/` segment (`x/www_authenticate/` is removed) | 3.7 | 21A-29a; `src/meta/result.ts` |
+| 22 | **(added, 29a)** A declared upstream's absolute paths inside options before `--` are judged as absolute arguments (the amendment said "an argument that carries a path inside an option isn't a path"); false positives listed in section 7 | Amendment (board, 2026-12-16), "What the operator vouches for" | 21A-29a; `src/enforce/checks/upstream.ts` (`optionPaths`) |
+
+Not in this list, because the code does what the draft says (the host-action rule was here until 29a tightened it: item 21), the board's call, section 9 item 7).
 
 ## 9. Board questions
 
-7 questions. Each answer is the board's. Where a CTO note gives a recommendation it is stated; where none exists, none is invented.
+9 questions. Each answer is the board's. Where a CTO note gives a recommendation it is stated; where none exists, none is invented.
 
 1. **Sign-off on section 8** (19 standing items). Options: accept all; or name items to loosen or document differently. CTO: accept (each is fail-closed; none changes a signed format or decision).
 2. **The `npm_` prefix in any case** (CTO note on 21A-13a). The launch-sensitive list is [DOCUMENTED; the list only grows], so growing it is the board's call. npm reads `NPM_CONFIG_*` in any letter case; the documented `npm_` prefix matches case-sensitively. Options: (a) match the prefix in any case; (b) keep case-sensitive. CTO: (a). Impact meanwhile is low: the reference launcher's `env -i` passes only `PATH` and `HOME`, `config.enforce.env` is compared exactly with `process.env`, and npm isn't in the launch chain.
@@ -133,6 +138,9 @@ Not in this list, because the code does what the draft says: the host-action rul
 5. **Watch records' `planId: null`** (CTO note on 21A-24b). A watch copy's `authorized` and `completed` records carry `planId: null` even for a call that presented a matching plan; the draft doesn't say what a watch record names. Candidate: record the plan the call would have used. The note also asks to confirm that 21A-23's vectors are enforce records so the field's size doesn't move them. Options: record the plan; keep `null` and document. No recommendation beyond "candidate".
 6. **`sameUserCheckReady`** (Q14; D-21-22). Flipped to `true` only on the board's explicit OK, in a commit that changes only the flag, `test/release-guard.test.ts:188-196` and the guard's refusal texts (`scripts/release-guard.mjs:48-56`). The evidence Q14 asks for: the `separate-user` CI job green (section 3), every ADR-001 startup-check test passing (T-J2, T-J4 (i) to (vii), T-J5, T-J6), one board run on WSL and one on macOS (section 4, PENDING), and the review (section 6, PENDING). Options: **flip** (releases are no longer blocked by this switch) or **hold** (the guard stays on until 21B). The plan lists no CTO recommendation; the evidence isn't complete yet.
 7. **The host-action name on its last non-empty segment** (CTO note on 21A-24a; 29a is building it). Only removes more; the board's call. CTO: tighten.
+
+8. **Where to show a declared program's detail** (29a item 3, not built). Options: (a) a new `mcpack enforce check` flag (changes §1.8 and the amendment's "unchanged"); (b) the detail in §1.6's startup line (changes a signed line); (c) `metrics().copy.enforcement` or the writer record (signed formats); (d) a separate new [DOCUMENTED] startup line after §1.6's; (e) defer to 2.1, as the CTO note on 21A-13c first had it. CTO: (e): the operator wrote the declaration in their own configuration, and every choice that shows it now changes a signed format.
+9. **File the SDK issue drafts** (29b). The dropped progress report is fixed in SDK 2.6.0, so that draft is moot; the unsafe-integer `progressToken` draft (the SDK drops a request whose token fails its schema, unanswered) still stands but never reaches MCPack's transports. CTO: file the second, drop the first. Filing is an outside action: the board's OK.
 
 **Standing stops** (plan 29 `board_checkpoint`, not questions): a judged-latency miss; a review finding that would change a signed contract or decision (none known yet); the merge of the phase PR into `main`.
 
@@ -155,7 +163,7 @@ Checked **2026-12-18** (the MRTR and tasks drafts, and the SDK release; the star
 - Server 2.6.0: invalid params on spec methods now answer `-32602` instead of `-32603`. MCPack's wire tests that match on the code, if any, need a check on 2.6.0. PENDING (run the SDK-latest CI job and the rc harnesses against 2.6.0).
 - Server 2.6.0: `McpServer` no longer validates a non-final result (`input_required`, a task handle) against `outputSchema`; client 2.6.0 `callTool` with `allowInputRequired` returns `input_required` for tools that declare an `outputSchema`. Relevant to the MRTR prompt (Phase 18) only if a tool has an `outputSchema`; PENDING a test on 2.6.0.
 - Server 2.6.0: host and origin allowlist matching is case-insensitive and a string allowlist is read as one hostname. Relevant to the HTTP edge only if MCPack passes such lists to the SDK; PENDING a check.
-- The release notes' page doesn't mention progress notifications or `progressToken`, so whether 2.6.0 fixes the dropped last progress report or the unsafe-integer token hang (section 7, 29b) is unknown: 29b tests against 2.6.0.
+- Measured by 29b (section 7): client 2.6.0 delivers progress written in the same read as the result (4 of 4; 2.4.0 and 2.5.0 deliver 0); the unsafe-integer `progressToken` is still refused by the schema and dropped unanswered by the SDK server.
 - MCPack's peer floor stays `^2.4.0`; no change to that is made here.
 
 ## 11. Phase 21B carry list
@@ -204,7 +212,7 @@ From the CTO notes, `STATE.md` and the summaries. None changes a public contract
 ## 14. Known issues and accepted limits
 
 - **The durable latency step on runner disks.** CI's step fails intermittently from runner flush stalls (section 5). Status: not called environment until the `a58cc87` comparison is run; the board has the durable-path work for a future phase.
-- **Progress reports are advisory.** The SDK client drops a progress notification that arrives in the same read as its request's result, so MCPack's proxy relay can lose an upstream's last report (fix11; the rc21a self-check allows one short of four); an unsafe-integer `progressToken` hangs a call inside the SDK before MCPack's code (21A-22). Both are 29b's: confirm, reproduce minimally, document as limits. Not filed upstream yet.
+- **Progress reports are advisory.** On SDK client 2.4.0 and 2.5.0 the client between MCPack and an upstream drops progress written in the same read as the result, so an upstream's last reports can be lost (fixed in 2.6.0; MCPack relays exactly what the client delivers, 29b). An unsafe-integer `progressToken` gets `-32600` at once from MCPack's stdio and HTTP transports; it hangs only an SDK server used directly in process.
 - **MRTR approvals are invisible to the model** (17-20 finding 2; STATE.md): after an MRTR approval the model never sees the hold, and MCPack's audit log is the record; an option is a short line in the result of a call that ran after approval.
 - **After the last copy stops, the sink can be a few records behind the journal** (fix12; documented).
 - **One machine.** Every copy of a deployment runs on one machine and shares `journal.dir` (D-19-44).
