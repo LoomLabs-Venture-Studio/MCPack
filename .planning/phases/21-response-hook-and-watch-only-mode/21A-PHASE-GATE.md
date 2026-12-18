@@ -55,6 +55,8 @@ Commands are the plan's must_haves, one row each. **Last pre-close-out run:** th
 
 Run **49905338726** on `20bd2ef`: https://github.com/LoomLabs-Venture-Studio/MCPack/actions/runs/49905338726. **16 of 16 jobs green** (`ci.yml` had 14 jobs at Phase 20; the `separate-user` job is new in 21A). `journal-multi` was green on a rerun after a Docker Hub sign-in error on the image pull (a runner and registry fault before any test ran).
 
+Run **50252601194** on `665a9b8` (after 29a, 29b, 29c, fix13 and fix14; the first run with SDK 2.6.0 as "latest 2.x"): https://github.com/LoomLabs-Venture-Studio/MCPack/actions/runs/50252601194. **16 of 16 jobs green.** The `separate-user` job's tree proof ran against the archive's `perl-modules-5.38` 5.38.2-3.2ubuntu0.9, the installed 5.38.2-3.2ubuntu0.7 having left the archive (fix14), and tightened 1,406 entries the package ships without group or other write. The run before it (`775cce8`, run 50245856468) failed only that step, when the exact version couldn't be fetched; nothing was tightened.
+
 CI on the final head: PENDING. Per the plan, every job on the PR must be green, `separate-user` included; the run URL goes here.
 
 ## 4. The board's live runs (plan 28)
