@@ -45,6 +45,7 @@ import { CLIENT_KINDS, EXPECTED_PROTOCOL, SDK1_HTTP_AVAILABLE, connectHttp, conn
 import type { ClientKind, ConnectedClient, HttpConnectOptions, SearchResponse, ToolResult } from './support/clients.js';
 import { AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import type { IssuerServer, TestIssuer } from './support/identity-kit.js';
+import { notJsonRpcAnswer } from './support/ingress-answers.js';
 import { createStdioPair } from './support/line-transport.js';
 
 // IE-5 counts index builds; the real builder still runs.
@@ -882,6 +883,97 @@ describe('MT-5: one token per stdio connection; independent HTTP requests each r
       const texts = await Promise.all(bodies);
       expect(texts).toHaveLength(2);
       for (const text of texts) expect(progressIn(text, 'dup')).toEqual([1, 2]);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+// ─── An unsafe-integer progressToken: refused at the edge, holding nothing (21A-29b) ──────────────────────────
+
+describe('MT-5: a progressToken that is not a safe integer is refused at the edge and holds no gate resource', () => {
+  // The SDK's wire schema takes a token only as a string or a safe integer (zod `.int()`), so a request whose token is
+  // 2 ** 53 or more is "not a message" to it: handed straight to an SDK server over an in-process transport it is dropped
+  // with no answer (a call that never returns). MCPack's own stdio and HTTP edges read every message with the same
+  // schema first and answer -32600 with the request's id, so the SDK is never handed it.
+  const UNSAFE = [2 ** 53, 2 ** 60];
+  const PROG = 'prog';
+  let ran = 0;
+  let stdioApp: MCPackServer;
+  let httpApp: MCPackServer;
+  let httpUrl: URL;
+
+  beforeAll(async () => {
+    const tools = [
+      {
+        name: PROG,
+        description: 'Reports progress',
+        inputSchema: { type: 'object' as const, properties: {} },
+        handler: (_args: Record<string, unknown>, ctx: { reportProgress?: (progress: number, total?: number) => void }) => {
+          ran += 1;
+          ctx.reportProgress?.(1, 2);
+          ctx.reportProgress?.(2, 2);
+          return 'done';
+        },
+      },
+    ];
+    stdioApp = await createMCPackServer({ name: 'eras-unsafe', version: '1.0.0', allowAll: true, tools });
+    httpApp = await createMCPackServer({ name: 'eras-unsafe', version: '1.0.0', allowAll: true, identity: httpIdentity(), tools });
+    destroys.push(() => stdioApp.handle.destroy(), () => httpApp.handle.destroy());
+    httpUrl = await listen(httpApp);
+  });
+
+  const request = (token: number) => ({ method: 'tools/call', params: { name: PROG, arguments: {}, _meta: { progressToken: token } } });
+
+  it('over stdio: each is answered -32600 at once, the tool never runs, and the connection and the relay are unaffected', async () => {
+    const before = ran;
+    const client = new Client({ name: 'eras-unsafe', version: '1' });
+    const pair = createStdioPair();
+    const served = await stdioApp.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    await client.connect(pair.client);
+    try {
+      // 17 > 16, the per-principal limit on calls relaying at once: a slot taken and never given back would show.
+      for (let i = 0; i < 17; i += 1) {
+        const failure = await client.request(request(UNSAFE[i % UNSAFE.length]!) as never).then(
+          () => undefined,
+          (error: unknown) => error as { code?: number; message: string },
+        );
+        expect(failure).toMatchObject({ code: -32600, message: expect.stringContaining('not a JSON-RPC 2.0 message') });
+      }
+      expect(ran).toBe(before);
+      const progress: unknown[] = [];
+      const result = await client.callTool({ name: PROG, arguments: {} }, { onprogress: (p) => progress.push(p) });
+      expect(result.isError).toBeFalsy();
+      expect(progress).toEqual([{ progress: 1, total: 2 }, { progress: 2, total: 2 }]);
+      expect(ran).toBe(before + 1);
+    } finally {
+      await client.close();
+      await served.close();
+    }
+  });
+
+  it('over HTTP: each is answered 400 -32600 with its id, as soon as the body is read (the edge timeouts never apply), and the relay is unaffected', async () => {
+    const before = ran;
+    const auth = { authorization: `Bearer ${mint('alice')}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    for (let i = 0; i < 17; i += 1) {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 40 + i, ...request(UNSAFE[i % UNSAFE.length]!) });
+      const t0 = performance.now();
+      const response = await fetch(httpUrl, { method: 'POST', headers: auth, body });
+      const text = await response.text();
+      const took = performance.now() - t0;
+      expect(response.status).toBe(400);
+      expect(text).toBe(notJsonRpcAnswer(String(40 + i)));
+      // Far under the edge's request timeout (30,000 ms default) and its headers timeout (15,000 ms): nothing waited.
+      expect(took).toBeLessThan(15_000);
+    }
+    expect(ran).toBe(before);
+    const client = new Client({ name: 'eras-unsafe', version: '1' });
+    await client.connect(new StreamableHTTPClientTransport(httpUrl, { requestInit: { headers: { Authorization: `Bearer ${mint('alice')}` } } }));
+    try {
+      const progress: unknown[] = [];
+      await client.callTool({ name: PROG, arguments: {} }, { onprogress: (p) => progress.push(p) });
+      expect(progress).toEqual([{ progress: 1, total: 2 }, { progress: 2, total: 2 }]);
+      expect(ran).toBe(before + 1);
     } finally {
       await client.close();
     }
