@@ -67,7 +67,10 @@ const FAMILY: readonly string[] = [
 ];
 /** MCP-reserved keys (rule 4; A-15): every SDK 2.4.0 name, and any `mcp` or `modelcontextprotocol` label. */
 const RESERVED: readonly string[] = [...SDK_RESERVED_META_KEYS, 'mcp/anything', 'MCP/x', 'api.mcp.example/x', 'modelcontextprotocol/x', 'mcp'];
-/** Host-action keys: the last `/`-separated segment, lowercased, is a host-action name; a bare one included. */
+/**
+ * Host-action keys: the last non-empty `/`-separated segment, lowercased, is a host-action name; a bare one included,
+ * and one followed by trailing slashes (21A-29a: stricter than draft §3.7's "last segment", which is empty there).
+ */
 const HOST_ACTION: readonly string[] = [
   'mcp/www_authenticate',
   'www_authenticate',
@@ -77,6 +80,13 @@ const HOST_ACTION: readonly string[] = [
   'x/WWW-Authenticate',
   'example.com/www_authenticate',
   'a/b/www-Authenticate',
+  'x/www_authenticate/',
+  'a/b/www-authenticate//',
+  'www_authenticate/',
+  'WWW-Authenticate///',
+  'example.com/www-authenticate/',
+  '/www_authenticate',
+  '//www_authenticate//',
 ];
 /** Every removed class, with its name for the test titles. */
 const REMOVED: ReadonlyArray<readonly [string, readonly string[]]> = [
@@ -94,6 +104,8 @@ const KEPT: readonly string[] = [
   'www_authenticate_hint',
   'x/www_authenticate.v2',
   'www_authenticate/x',
+  'www_authenticate/x/',
+  '/',
   'x/mcp',
   'mcpx/y',
   '0',
@@ -163,11 +175,12 @@ describe('MT-7 (unit): what of a result\'s _meta passes back', () => {
     expect(JSON.stringify(original).match(/-removed-/g)).toHaveLength(removed.length * 5);
   });
 
-  it('the host-action list is exactly the draft\'s ([DOCUMENTED]; it only grows), judged on the last segment, lowercased', () => {
+  it('the host-action list is exactly the draft\'s ([DOCUMENTED]; it only grows), judged on the last non-empty segment, lowercased', () => {
     expect(HOST_ACTION_META_NAMES).toEqual(['www_authenticate', 'www-authenticate']);
     expect(Object.isFrozen(HOST_ACTION_META_NAMES)).toBe(true);
     for (const key of HOST_ACTION) expect(isHostActionMetaKey(key), key).toBe(true);
-    for (const key of ['www_authenticate_hint', 'x/www_authenticate.v2', 'www_authenticate/x', 'authenticate', 'x/www', 'x/www_authenticate/']) {
+    const near = ['www_authenticate_hint', 'x/www_authenticate.v2', 'x/www_authenticate.v2/', 'www_authenticate/x', 'www_authenticate/x/', 'www_authenticate//x'];
+    for (const key of [...near, 'authenticate', 'x/www', 'x/www/', '/', '//', '']) {
       expect(isHostActionMetaKey(key), key).toBe(false);
     }
     // A bare host-action key in a part is removed like a prefixed one.
@@ -322,6 +335,9 @@ const REMOVED_WIRE: Readonly<Record<string, unknown>> = Object.freeze({
   'io.modelcontextprotocol/related-task': { taskId: 'meta-canary-removed-7' },
   'mcp\u2215www_authenticate': 'meta-canary-removed-8',
   'www\u2010authenticate': 'meta-canary-removed-9',
+  // Trailing slashes leave the last segment empty: the host-action rule reads the last non-empty one (21A-29a).
+  'x/www_authenticate/': 'meta-canary-removed-10',
+  'a/b/www-authenticate//': 'meta-canary-removed-11',
 });
 /** The keys that pass back. */
 const KEPT_WIRE: Readonly<Record<string, unknown>> = Object.freeze({ 'example.com/region': 'meta-canary-kept-1', 'example.com/trace': 'meta-canary-kept-2' });

@@ -21,7 +21,8 @@
  * are skipped, and the rest is applied as for the native form. Its `program` must lead, through its links, to the file
  * `command` leads to; the program joins the trusted set as a leaf and each `code` path as an `upstreamCode` entry
  * does. When no upstream fails and one was judged under a declaration, the check is `declared`: the operator's word,
- * not MCPack's.
+ * not MCPack's. For a declared upstream only (21A-29a), an absolute path written inside an option argument
+ * ({@link optionPaths}), before `--`, is judged as an absolute argument is.
  *
  * The code trees and operands this finds join the sets `owner` and `mode` judge (`src/enforce/paths.ts`): each
  * `upstreamCode` root and the directory of each file it names; the entry point and its directory (with every
@@ -94,6 +95,36 @@ const DECLARED_SHOWN = 128;
 function shortPath(path: string): string {
   const escaped = showPath(path);
   return escaped.length > DECLARED_SHOWN ? `${escaped.slice(0, DECLARED_SHOWN - 1)}…` : escaped;
+}
+
+/** Whether a character code is an ASCII letter or digit: what a short option, or a cluster of them, is made of. */
+function optionLetter(code: number): boolean {
+  return (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a) || (code >= 0x30 && code <= 0x39);
+}
+
+/**
+ * The absolute paths written inside one option argument (21A-29a; judged for a declared upstream only, before `--`,
+ * which ends the options). A small parse, not any program's own, and stricter than the draft's amendment of
+ * 2026-12-16 ("an argument that carries a path inside an option isn't a path"):
+ * - an argument that starts with `-` (other than `-` and `--`): the value after its first `=`, when it starts with `/`
+ *   (`--import=/x`, `-Mlib=/x`, `-Xpycache_prefix=/x`);
+ * - an argument that is `-`, then one or more ASCII letters or digits, then `/`: the value from that `/` (`-I/x`; a
+ *   cluster such as Perl's `-wI/x` too).
+ * A value that doesn't start with `/` (a relative path, a URL, `:/x`), a long option's value without `=`
+ * (`--name /x` is two arguments, and `/x` is judged as one) and an argument that isn't an option (`NAME=/x`) give
+ * none. A list (`/a:/b`) is one value, judged whole. Each path is returned once, in that order.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function optionPaths(arg: string): readonly string[] {
+  if (arg.length < 2 || arg.charCodeAt(0) !== 0x2d || arg === '--') return [];
+  const found: string[] = [];
+  let end = 1;
+  while (end < arg.length && optionLetter(arg.charCodeAt(end))) end += 1;
+  if (end > 1 && arg.charCodeAt(end) === 0x2f) found.push(arg.slice(end));
+  const equals = arg.indexOf('=');
+  if (equals !== -1 && arg.charCodeAt(equals + 1) === 0x2f && !found.includes(arg.slice(equals + 1))) found.push(arg.slice(equals + 1));
+  return found;
 }
 
 /** What the Node form's detail shows for an entry point that isn't there (`node`, `node --`: the REPL reads stdin). */
@@ -220,7 +251,7 @@ class LaunchJudge {
       );
     }
     const args = strings(member(upstream, 'args'));
-    if (!node) return this.arguments(id, cwd, args);
+    if (!node) return this.arguments(id, cwd, args, declared !== undefined);
 
     // The selected Node's own global folder, whether or not it is the gate's (§1.3).
     this.trusted.push({ path: posix.join(posix.resolve(program.physical, '..', '..'), 'lib', 'node'), kind: 'tree', optional: true });
@@ -256,12 +287,19 @@ class LaunchJudge {
   /**
    * The program's own arguments: each that resolves to an existing path is root's (a trusted leaf) or the gate user's
    * (a private leaf). A relative one is judged both as the kernel resolves it (`..` from where its links lead) and as
-   * `path.resolve` writes it, where they differ.
+   * `path.resolve` writes it, where they differ. With `options` (a declared upstream, 21A-29a), each absolute path
+   * written inside an option argument before `--` ({@link optionPaths}) is judged after its argument, as an absolute
+   * argument is.
    */
-  private arguments(id: string, cwd: string, args: readonly string[]): string | undefined {
+  private arguments(id: string, cwd: string, args: readonly string[], options = false): string | undefined {
     const uid = this.input.subject?.uid ?? this.facts!.uid;
+    let ended = false;
     for (const arg of args) {
       const forms = new Set(arg.startsWith('/') ? [arg, posix.resolve(arg)] : [`${cwd}/${arg}`, posix.resolve(cwd, arg)]);
+      if (options && !ended) {
+        for (const path of optionPaths(arg)) forms.add(path).add(posix.resolve(path));
+      }
+      if (arg === '--') ended = true;
       for (const path of forms) {
         let place: Place;
         try {

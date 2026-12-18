@@ -335,6 +335,18 @@ describe('rule 9: an extension key', () => {
     expect(Object.getPrototypeOf(result.forwarded)).toBeNull();
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
+
+  it('a host-action name in a request is an extension key: the host-action rule is for results only (draft §3.7; 21A-29a)', () => {
+    // 21A-29a's last-non-empty-segment reading changes what a result loses, never how a caller's key is judged.
+    const meta = { www_authenticate: 'a', 'x/WWW-Authenticate': 'b', 'x/www_authenticate/': 'c', 'a/b/www-authenticate//': 'd' };
+    const keys = Object.keys(meta).sort();
+    const watch = run(meta, 'watch');
+    expect([names(watch), watch.dropped, watch.wouldDrop]).toEqual([Object.keys(meta), 0, keys]);
+    expect(watch.enforced).toEqual({ forwarded: {}, dropped: 4 });
+    expect([names(run(meta, 'enforce')), run(meta, 'enforce').dropped]).toEqual([[], 4]);
+    const listed: MetaRuleView = { meta: Object.keys(meta).map((key) => ({ key, type: 'string' as const })) };
+    expect(names(run(meta, 'enforce', listed))).toEqual(Object.keys(meta));
+  });
 });
 
 describe('MT-3: rule 11, the size fit, and rule 10 again', () => {
