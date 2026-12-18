@@ -1703,12 +1703,13 @@ describe('the sweep duty in a served copy (19-FIX-duties N-3)', () => {
  * with 32-character key IDs (the longest) and a hand-built rulebook entry: the tool's name, the caller's role, the
  * engine's strings, the rule IDs and the scores are the test's, at the escaping bounds of the draft's section 5.3.
  * The call goes through the real `createHoldAdmission`, sealing and store; the records it writes are read back.
+ * Everything reads the harness's time `T`, the store's `notAfter` checks too, so no result depends on the calendar.
  */
 function limitsHarness(input: { readonly profile?: EvidenceProfile; readonly tool?: string; readonly alsoApprovedBy?: readonly string[]; readonly roles?: readonly string[]; readonly effectBytes?: number; readonly upstream?: string } = {}) {
   const T = Date.UTC(2026, 11, 16, 12);
   const tool = input.tool ?? 'x';
   const profile = input.profile ?? 'raw';
-  const store = shapedStore(profile, input.upstream ?? 'u'.repeat(64));
+  const store = shapedStore(profile, input.upstream ?? 'u'.repeat(64), createGateClock({ wall: () => T }));
   const content = ringOf(keyOf('c'.repeat(32)));
   const principalRing = ringOf(keyOf('p'.repeat(32)));
   const request = ringOf(keyOf('r'.repeat(32)));
@@ -1796,6 +1797,19 @@ const principalOfBytes = (bytes: number): Principal => {
 };
 
 describe('hold limits (A-29; 21A-07b)', () => {
+  it('the harness reads its own time, never the calendar: with the system clock a year past its holds\' expiry, a call is still held (21A-fix13)', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2027, 11, 16, 12), toFake: ['Date'] });
+    try {
+      const h = limitsHarness();
+      expect(Date.now()).toBeGreaterThan(h.T + DEFAULT_HOLD_TTL_MS);
+      expect(statusOf(await h.admit(h.staged({ note: 'a' }), h.decision(['r'])))).toBe('held');
+      expect(await h.written()).toEqual({ holds: 1, requests: 1, events: 1 });
+      expect(await h.phase('denied')).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('limit 1: 16 rule IDs held, 17 refused hold.too_many_rules, counted on the engine\'s full list before its cap; nothing sealed or stored', async () => {
     const h = limitsHarness();
     const args = { note: 'a' };
