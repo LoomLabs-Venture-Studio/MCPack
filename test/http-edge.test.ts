@@ -29,6 +29,7 @@ import {
 } from '../src/transport/ingress.js';
 import type { IngressScan } from '../src/transport/ingress.js';
 import { deepContains, expectNoCanary, newCanary } from './support/canary.js';
+import { SDK_SERVER_VERSION, sdkServerAtLeast } from './support/sdk-version.js';
 import {
   BATCH_ANSWER,
   DECISION_ID,
@@ -547,6 +548,36 @@ describe('IG-4: Host and Origin are checked first (TM-09, P-05)', () => {
     expect(
       (await send(h.port, { headers: { host: 'api.test.invalid', origin: 'https://api.test.invalid' }, body: CALL_BODY })).status,
     ).toBe(403);
+  });
+
+  it('IG-4: Host and Origin match whatever their case, on every SDK: the SDK reads them through the URL parser, which lowercases the hostname (21A-fix13)', async () => {
+    const h = await startEdge({ resourceUrl: 'https://gate.test.invalid/mcp' });
+    expect((await send(h.port, { headers: { host: 'GATE.Test.Invalid' }, body: CALL_BODY })).status).toBe(200);
+    expect(
+      (await send(h.port, { headers: { host: 'gate.test.invalid', origin: 'https://Gate.TEST.invalid' }, body: CALL_BODY })).status,
+    ).toBe(200);
+    expect((await send(h.port, { headers: { host: 'EVIL.Example' }, body: CALL_BODY })).status).toBe(403);
+    expect(
+      (await send(h.port, { headers: { host: 'gate.test.invalid', origin: 'https://Evil.EXAMPLE' }, body: CALL_BODY })).status,
+    ).toBe(403);
+    expectUntouchedExceptOk(h, 2);
+  });
+
+  it(`IG-4: an allowlist entry with capitals matches from SDK 2.6.0 on, and never before; no other host ever (server ${SDK_SERVER_VERSION}; 21A-fix13)`, async () => {
+    // SDK 2.6.0 compares the allowlists case-insensitively. 2.4 compared each entry as written with the parser's
+    // lowercase hostname, so an entry with a capital matched nothing and every request got 403 (fail closed).
+    const matches = sdkServerAtLeast(2, 6);
+    const hosts = await startEdge({ allowedHosts: ['API.Test.Invalid'] });
+    expect((await send(hosts.port, { headers: { host: 'api.test.invalid' }, body: CALL_BODY })).status).toBe(matches ? 200 : 403);
+    expect((await send(hosts.port, { headers: { host: 'API.TEST.INVALID' }, body: CALL_BODY })).status).toBe(matches ? 200 : 403);
+    expect((await send(hosts.port, { headers: { host: 'evil.example' }, body: CALL_BODY })).status).toBe(403);
+    expectUntouchedExceptOk(hosts, matches ? 2 : 0);
+    const origins = await startEdge({ allowedHosts: ['api.test.invalid'], allowedOrigins: ['App.Test.Invalid'] });
+    const fromApp = await send(origins.port, { headers: { host: 'api.test.invalid', origin: 'https://app.test.invalid' }, body: CALL_BODY });
+    expect(fromApp.status).toBe(matches ? 200 : 403);
+    const fromEvil = await send(origins.port, { headers: { host: 'api.test.invalid', origin: 'https://evil.example' }, body: CALL_BODY });
+    expect(fromEvil.status).toBe(403);
+    expectUntouchedExceptOk(origins, matches ? 1 : 0);
   });
 
   it('IG-4: the Host check comes before the path, method and metadata checks', async () => {

@@ -14,6 +14,7 @@ import { PERSISTED_LIMITS } from '../../src/contracts.js';
 import { withEvidenceProfile } from '../../src/evidence/profile.js';
 import type { EvidenceProfile } from '../../src/evidence/profile.js';
 import { createMemoryStateStore } from '../../src/state/memory-store.js';
+import type { GateClock } from '../../src/state/memory-store.js';
 import { buildCallerEvidence, committedBytesOf, withUpstreamEvidence } from '../../src/state/records.js';
 import type { CallerEvidenceInput } from '../../src/state/records.js';
 import type { CallerEvidenceRecord, KeyedDigest, StateStore } from '../../src/state/store.js';
@@ -79,9 +80,13 @@ export function worstRecord(options: WorstOptions = {}): CallerEvidenceRecord {
   return buildCallerEvidence(input);
 }
 
-/** A store whose commits stamp `upstream` and apply `profile`, as the gate's does, and take no more than the writer would. */
-export function shapedStore(profile: EvidenceProfile = 'raw', upstream = 'up'): StateStore {
-  return withEvidenceProfile(withUpstreamEvidence(createMemoryStateStore(), () => upstream), profile);
+/**
+ * A store whose commits stamp `upstream` and apply `profile`, as the gate's does, and take no more than the writer would.
+ * Its `notAfter` checks read `clock`, the system clock when none is given: a test whose calls are at a fixed time
+ * passes a clock at that time, or a batch's `notAfter` passes on the calendar and the commit is refused (21A-fix13).
+ */
+export function shapedStore(profile: EvidenceProfile = 'raw', upstream = 'up', clock?: GateClock): StateStore {
+  return withEvidenceProfile(withUpstreamEvidence(createMemoryStateStore(clock === undefined ? {} : { clock }), () => upstream), profile);
 }
 
 /** `record` with its `facts` padded by `n` ASCII bytes (one byte a character). */

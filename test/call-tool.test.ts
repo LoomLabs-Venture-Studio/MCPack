@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
+import type { CallToolResult, JSONRPCMessage } from '@modelcontextprotocol/server';
 import { MCPackEngine } from '../src/core.js';
 import { CALL_TOOL_SHAPE_ERROR, createGate, parseCallToolArguments } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
@@ -12,6 +13,7 @@ import type { Principal } from '../src/contracts.js';
 import type { RoleConfig } from '../src/types.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
+import { SDK_SERVER_VERSION, sdkServerAtLeast } from './support/sdk-version.js';
 
 // ADR-002 §1: call_tool is gated exactly like a direct call (R-11; threats
 // TM-21 and TM-51). Each comparison below is on whole results and whole
@@ -482,5 +484,90 @@ describe("call_tool's own argument shape", () => {
     });
     const nullPrototype = Object.assign(Object.create(null) as Record<string, unknown>, { k: 1 });
     expect(parseCallToolArguments({ name: '', arguments: nullPrototype })).toEqual({ name: '', arguments: nullPrototype });
+  });
+});
+
+// ─── Malformed tools/call and tools/list requests (21A-fix13) ──────────────────
+
+/**
+ * Sends `params` as one raw `method` request to a gate server for `principal`, after the handshake, and returns the
+ * JSON-RPC message the server answered it with. Raw, because an SDK client won't send malformed params.
+ */
+async function rawRequest(gate: Gate, principal: Principal, method: string, params: unknown): Promise<JSONRPCMessage> {
+  const [serverEnd, clientEnd] = InMemoryTransport.createLinkedPair();
+  const server = gate.newServer(principal);
+  await server.connect(serverEnd);
+  const answers = new Map<unknown, JSONRPCMessage>();
+  const waiting = new Map<unknown, () => void>();
+  clientEnd.onmessage = (message) => {
+    if (!('id' in message)) return;
+    answers.set(message.id, message);
+    waiting.get(message.id)?.();
+  };
+  await clientEnd.start();
+  const ask = async (message: { jsonrpc: '2.0'; id: number; method: string; params: unknown }): Promise<JSONRPCMessage> => {
+    const answered = new Promise<void>((resolve) => waiting.set(message.id, resolve));
+    await clientEnd.send(message as JSONRPCMessage);
+    await answered;
+    return answers.get(message.id)!;
+  };
+  try {
+    await ask({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'raw-client', version: '0.0.0' } },
+    });
+    await clientEnd.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    return await ask({ jsonrpc: '2.0', id: 2, method, params });
+  } finally {
+    await clientEnd.close();
+    await server.close();
+  }
+}
+
+/** The JSON-RPC error of a raw answer; fails the test when the answer is a result. */
+function errorOf(answer: JSONRPCMessage): { code: number; message: string } {
+  expect(answer).not.toHaveProperty('result');
+  expect(answer).toMatchObject({ jsonrpc: '2.0', id: 2 });
+  return (answer as unknown as { error: { code: number; message: string } }).error;
+}
+
+describe('malformed requests are answered by the SDK before the gate runs (SDK 2.6.0: -32602 on tools/list too)', () => {
+  it.each([
+    ['a numeric name', { name: 5, arguments: {} }],
+    ['no name', { arguments: {} }],
+    ['arguments that are a string', { name: 'create_customer', arguments: 'x' }],
+    ['arguments that are an array', { name: 'create_customer', arguments: [1] }],
+  ])(`tools/call with %s: -32602 "Invalid tools/call request", the SDK Server's own check on every SDK (server ${SDK_SERVER_VERSION}); nothing recorded or run`, async (_label, params) => {
+    const side = await makeSide();
+    const error = errorOf(await rawRequest(side.gate, BOB, 'tools/call', params));
+    expect(error.code).toBe(-32602);
+    expect(error.message).toMatch(/^Invalid tools\/call request: /);
+    expect(events(side.engine)).toEqual([]);
+    expect(side.payloads).toEqual([]);
+  });
+
+  it(`tools/list with a numeric cursor: -32602 "Invalid params for tools/list" from SDK 2.6.0, -32603 with the validator's text alone before (server ${SDK_SERVER_VERSION})`, async () => {
+    // SDK 2.6.0's release: invalid params on a spec method answer -32602, no longer -32603. MCPack matches neither
+    // code; its tools/list handler never runs either way, so nothing is listed or recorded.
+    const side = await makeSide();
+    const error = errorOf(await rawRequest(side.gate, BOB, 'tools/list', { cursor: 5 }));
+    if (sdkServerAtLeast(2, 6)) {
+      expect(error.code).toBe(-32602);
+      expect(error.message).toMatch(/^Invalid params for tools\/list: /);
+    } else {
+      expect(error.code).toBe(-32603);
+    }
+    expect(events(side.engine)).toEqual([]);
+  });
+
+  it('the same session with well-formed params runs the call and lists the surface: the raw driver itself is sound', async () => {
+    const side = await makeSide();
+    const called = await rawRequest(side.gate, BOB, 'tools/call', { name: 'create_customer', arguments: { k: 1 } });
+    expect(called).toMatchObject({ id: 2, result: { content: [{ type: 'text', text: 'ran create_customer: {"k":1}' }] } });
+    expect(side.payloads).toHaveLength(1);
+    const listed = (await rawRequest(side.gate, BOB, 'tools/list', {})) as unknown as { result: { tools: { name: string }[] } };
+    expect(listed.result.tools.map((tool) => tool.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
   });
 });
