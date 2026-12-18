@@ -1232,6 +1232,84 @@ describe('EN-13c-6: watch mode has no config.enforce, so nothing is declared the
   });
 });
 
+// ─── 21A-29a: absolute paths inside a declared upstream's options ──────────────
+
+describe('EN-29a-1: an absolute path inside a declared upstream\'s option is judged as an absolute argument is', () => {
+  const run = (args: readonly string[], fs: FakeFs): Outcome => judge(fs, { ...BILLING, args }, declaring(BILLING_DECLARED));
+  const passing = (): Outcome => ({ upstream: D.declared('billing', '/usr/bin/perl5.38.2'), owner: 'pass', mode: 'pass' });
+  /** Perl's machine with an agent's module folder. */
+  const machine = (): FakeFs => withPerl().dir('/home/agent/lib', AGENT).file('/home/agent/lib/Evil.pm', AGENT);
+  const agents = (): string => D.argument('billing', '/home/agent/lib', AGENT);
+
+  it('another user\'s path fails upstream, naming the path: -I/x, -Mlib=/x, --import=/x, --name=/x and clusters, before or after the script', () => {
+    const options = ['-I/home/agent/lib', '-Mlib=/home/agent/lib', '--import=/home/agent/lib', '--lib=/home/agent/lib', '-wI/home/agent/lib', '-wMlib=/home/agent/lib', '-BXpycache_prefix=/home/agent/lib'];
+    for (const option of options) {
+      expect(run([option, '/opt/billing/server.pl'], machine()).upstream, option).toBe(agents());
+      // There is no entry point for a declared program: every argument is an argument, the script's own included.
+      expect(run(['/opt/billing/server.pl', option], machine()).upstream, option).toBe(agents());
+    }
+  });
+
+  it('root\'s joins the trusted set as a leaf, the gate user\'s the private set; each set\'s rules then apply', () => {
+    const fs = (): FakeFs => withPerl().file('/etc/billing.conf').file('/srv/mcpack-gate/billing.json', GATE, 0o600);
+    const args = ['-I/etc/billing.conf', '/opt/billing/server.pl', '--config=/srv/mcpack-gate/billing.json'];
+    const launch = upstreamLaunch(inputOf([{ ...BILLING, args }], declaring(BILLING_DECLARED)), fs().io());
+    expect(launch.trusted).toContainEqual({ path: '/etc/billing.conf', kind: 'leaf' });
+    expect(launch.private).toEqual([{ path: '/srv/mcpack-gate/billing.json', kind: 'leaf' }]);
+    expect(run(args, fs())).toEqual(passing());
+    // Root's but group-writable fails mode; the gate user's but readable by others fails mode.
+    expect(run(args, fs().file('/etc/billing.conf', 0, 0o664)).mode).toMatch(/^\/etc\/billing\.conf /);
+    expect(run(args, fs().file('/srv/mcpack-gate/billing.json', GATE, 0o644)).mode).toMatch(/^\/srv\/mcpack-gate\/billing\.json /);
+  });
+
+  it('what isn\'t an existing path is skipped, as for an argument: a missing path (--prefix=/api), a path through a file', () => {
+    expect(run(['/opt/billing/server.pl', '--prefix=/api', '-I/opt/billing/server.pl/x', '--data=/srv/mcpack-gate/missing'], machine())).toEqual(passing());
+  });
+
+  it('a path that can\'t be examined fails closed, as for an argument', () => {
+    const fs = machine();
+    fs.lstatErrors.set('/home/agent', 'EACCES');
+    expect(run(['-I/home/agent/lib', '/opt/billing/server.pl'], fs).upstream).toBe(D.unexaminable('billing', '/home/agent', 'EACCES'));
+  });
+
+  it('a path with `..` is judged both as the kernel resolves it and as path.resolve writes it', () => {
+    const linked = machine().dir('/home/agent/sub', AGENT).link('/srv/mcpack-gate/lnk', '/home/agent/sub', GATE);
+    expect(run(['/opt/billing/server.pl', '--notes=/srv/mcpack-gate/lnk/../notes.txt'], linked).upstream).toBe(
+      D.argument('billing', '/srv/mcpack-gate/lnk/../notes.txt', AGENT),
+    );
+  });
+
+  it('`--` ends the options: what follows is judged only as a standalone argument; a separate `-I /x` was an argument already', () => {
+    expect(run(['/opt/billing/server.pl', '--', '-I/home/agent/lib', '--lib=/home/agent/lib'], machine())).toEqual(passing());
+    expect(run(['-I/home/agent/lib', '--', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
+    expect(run(['/opt/billing/server.pl', '--', '/home/agent/lib'], machine()).upstream).toBe(agents());
+    expect(run(['-I', '/home/agent/lib', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
+  });
+
+  it('not read as a path: a relative value, a URL, a value that doesn\'t start with /, a long option without =, a word with =, a list', () => {
+    const args = ['-Ilib', '--lib=lib', '--import=file:///home/agent/lib', '--lib=:/home/agent/lib', '--lib/home/agent/lib', 'LIB=/home/agent/lib', '-_/home/agent/lib', '-/home/agent/lib', '--lib=/nowhere:/home/agent/lib'];
+    expect(run([...args, '/opt/billing/server.pl'], machine())).toEqual(passing());
+  });
+
+  it('the first failure, in order: each argument\'s own reading, then the paths inside it, argument by argument', () => {
+    expect(run(['--notes=/home/agent/notes.txt', '-I/home/agent/lib'], machine()).upstream).toBe(D.argument('billing', '/home/agent/notes.txt', AGENT));
+    expect(run(['-I/home/agent/lib', '/home/agent/notes.txt'], machine()).upstream).toBe(agents());
+  });
+});
+
+describe('EN-29a-2: only a declared upstream\'s options are read for paths; the native and Node forms are unchanged', () => {
+  it('the native form: a path inside an option isn\'t judged; the same path as an argument is', () => {
+    const command = '/opt/tools/files-server';
+    const fs = (): FakeFs => healthy().program(command).dir('/home/agent/lib', AGENT);
+    expect(judge(fs(), { command, args: ['-I/home/agent/lib', '--data=/home/agent/lib'] }, withCode([command]))).toEqual(PASS);
+    expect(judge(fs(), { command, args: ['/home/agent/lib'] }, withCode([command])).upstream).toBe(D.argument('files', '/home/agent/lib', AGENT));
+  });
+
+  it('the Node form: the program\'s own options after its entry point aren\'t read for paths', () => {
+    expect(judge(healthy().dir('/home/agent/lib', AGENT), { args: ['/opt/mcpack-upstream/server.js', '--data=/home/agent/lib', '-I/home/agent/lib'] })).toEqual(PASS);
+  });
+});
+
 // ─── A proxy start ─────────────────────────────────────────────────────────────
 
 const FIXTURE = join(PROXY_FIXTURES, 'proxy-upstream.mjs');
