@@ -694,7 +694,7 @@ interface ToolRule {
 - keys that fail rule 2's syntax, so a lookalike of a removed key can't pass;
 - MCPack's family (rule 3);
 - MCP-reserved keys (rule 4): the upstream hop's own `io.modelcontextprotocol/serverInfo`, `related-task` and the rest; the SDK sets the outer hop's own;
-- **host-action keys:** a key whose last `/`-separated segment, lowercased, is `www_authenticate` or `www-authenticate`, a bare `www_authenticate` included. Some hosts start an authorization flow on `mcp/www_authenticate`. This list is [DOCUMENTED] and only grows.
+- **host-action keys:** a key whose last non-empty `/`-separated segment, lowercased, is `www_authenticate` or `www-authenticate`, a bare `www_authenticate` included; trailing slashes are skipped, so `x/www_authenticate/` and `a/b/www-authenticate//` are removed too. Some hosts start an authorization flow on `mcp/www_authenticate`. This list is [DOCUMENTED] and only grows.
 
 `structuredContent` is the tool's data and is untouched. A result with nothing to remove is returned as the same object, and a `_meta` left with no key stays `{}`. MCPack adds nothing to a result's `_meta` and records nothing about it. Whether a result is MCPack's own failure (§6.3, "What is no answer") is read before the filter, so a tool's text that looks like a gate failure is still the tool's answer. This is not a screen: a tool can still put any value in its text; removing a key only stops a host's action on it.
 

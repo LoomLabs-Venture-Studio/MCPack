@@ -5,7 +5,7 @@
  * - MCPack's family (rule 3);
  * - MCP-reserved keys (rule 4; A-15): the upstream hop's own `io.modelcontextprotocol/serverInfo`, `related-task` and
  *   the rest (the SDK sets the outer hop's own);
- * - host-action keys ({@link HOST_ACTION_META_NAMES}).
+ * - host-action keys ({@link HOST_ACTION_META_NAMES}), judged on the last non-empty `/`-separated segment (21A-29a).
  *
  * Where in the result: its own `_meta`, each content part's `_meta`, and each embedded resource's `_meta`
  * (`part.resource._meta`). `structuredContent` is the tool's data and is untouched. MCPack adds nothing to a result's
@@ -18,8 +18,8 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from './keys.js';
 
 /**
- * The host-action names (contracts draft §3.7) [DOCUMENTED]: a result `_meta` key whose last `/`-separated segment,
- * lowercased, is one of these is removed, a bare one included. Some hosts start an authorization flow on
+ * The host-action names (contracts draft §3.7) [DOCUMENTED]: a result `_meta` key whose last non-empty `/`-separated
+ * segment, lowercased, is one of these is removed, a bare one included. Some hosts start an authorization flow on
  * `mcp/www_authenticate` (which rule 4 also removes). The list only grows.
  *
  * @since v2.0 (Phase 21)
@@ -27,13 +27,18 @@ import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from './keys.js';
 export const HOST_ACTION_META_NAMES: readonly string[] = Object.freeze(['www_authenticate', 'www-authenticate']);
 
 /**
- * Whether a result `_meta` key is a host-action key: its last `/`-separated segment (the whole name when it has no
- * `/`), lowercased, is one of {@link HOST_ACTION_META_NAMES}.
+ * Whether a result `_meta` key is a host-action key: its last non-empty `/`-separated segment (the whole name when it
+ * has no `/`), lowercased, is one of {@link HOST_ACTION_META_NAMES}. Trailing slashes are skipped, so
+ * `x/www_authenticate/` is one (21A-29a, board-approved and stricter than the draft's "last segment", which is empty
+ * there: it only removes more). Only this rule reads segments; the caller's keys never meet it (§3.7 is for results).
  *
  * @since v2.0 (Phase 21)
  */
 export function isHostActionMetaKey(key: string): boolean {
-  return HOST_ACTION_META_NAMES.includes(key.slice(key.lastIndexOf('/') + 1).toLowerCase());
+  let end = key.length;
+  while (end > 0 && key.charCodeAt(end - 1) === 0x2f) end -= 1;
+  const segment = key.slice(key.lastIndexOf('/', end - 1) + 1, end);
+  return HOST_ACTION_META_NAMES.includes(segment.toLowerCase());
 }
 
 /**

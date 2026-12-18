@@ -88,7 +88,7 @@ A watch call naming a would-be held plan gets `plan.pending`, and one naming a w
 
 ## `_meta` in watch
 
-In watch the upstream receives the caller's `_meta` **as sent**, values included: every key MCPack doesn't always strip, in the order sent. **That includes credentials.** Don't put a secret in `_meta` expecting watch to strip it, and rehearse with separate accounts and credentials. A request's bare `www_authenticate` or `x/WWW-Authenticate` key is forwarded too: the host-action rule applies to *results* going back to the client, not to requests. In enforce mode only a valid `traceparent` and `tracestate` and the keys the tool's rule allow-lists pass.
+In watch the upstream receives the caller's `_meta` **as sent**, values included: every key MCPack doesn't always strip, in the order sent. **That includes credentials.** Don't put a secret in `_meta` expecting watch to strip it, and rehearse with separate accounts and credentials. A request's bare `www_authenticate`, `x/WWW-Authenticate` or `x/www_authenticate/` key is forwarded too: the host-action rule applies to *results* going back to the client, not to requests. In both modes a result's `_meta` loses a key whose last non-empty `/`-separated segment, lowercased, is `www_authenticate` or `www-authenticate`, so trailing slashes (`x/www_authenticate/`) don't keep one ([contracts](contracts.md#45-the-callers-_meta-public-stable), "What a result's `_meta` loses"). In enforce mode only a valid `traceparent` and `tracestate` and the keys the tool's rule allow-lists pass.
 
 Judged once per key, in order; the first rule that applies decides:
 
