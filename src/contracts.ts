@@ -234,6 +234,7 @@ export interface CallContext {
   readonly args: Readonly<Record<string, unknown>>;
   readonly canonicalArgs: string;
   readonly plan?: PlanView;
+  /** Optional in ADR-004 v1. 2.0 sets it in neither mode, so an engine must not depend on it. */
   readonly remaining?: { readonly plan?: Limits; readonly principal?: Limits };
   /** One entry per canonical target (per element for an `each` target): its keyed hash and this person's usage of it in the hold window. */
   readonly target?: readonly { readonly hash: KeyedDigest; readonly usedInWindow: number }[];

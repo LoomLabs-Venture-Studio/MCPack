@@ -75,7 +75,7 @@ A real record from `npm run example:e2e`, a 25,000-cent refund over the rulebook
   | Rolling caps for the tool and role | the measure plus the window's usage over the cap | the measure alone over the cap | `rolling_cap` |
   | A plan's limits | the plan's `used` plus this call | this call alone | `plan_usage` |
 
-  An engine in watch sees `usedInWindow` 0, each `target[].usedInWindow` 0, `plan.used` zeros, and `remaining.plan` from the plan's limits alone. So a watch trail under-reports what enforce would hold or deny once usage builds up. A refusal a cap would make on the tenth call of a day isn't predicted.
+  An engine in watch sees `usedInWindow` 0, each `target[].usedInWindow` 0 and `plan.used` zeros. It gets no `remaining`: 2.0 sets `CallContext.remaining` in neither mode ([contracts](contracts.md#910-watch-mode-wouldbe-and-cumulativeskipped-public-stable)). So a watch trail under-reports what enforce would hold or deny once usage builds up. A refusal a cap would make on the tenth call of a day isn't predicted.
 - **Plan admission.** Watch's admission limits (`plan.rate_limit`, `plan.open_limit` and the rest) bound what watch stores. They don't predict enforce's, and `cumulativeSkipped: ['plan_admission']` on every watch `plan` record says so.
 - **Hold admission's limits and the hold store.** Such a call is `wouldBe` hold.
 - **A strict-parse failure's later stages.** Stages 6 and 7 are skipped for it: no strictly validated arguments to give an engine.
