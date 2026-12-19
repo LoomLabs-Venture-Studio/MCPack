@@ -31,8 +31,8 @@
  * `upstreamCode` root and the directory of each file it names; the entry point and its directory (with every
  * `node_modules` and `package.json` above it); the selected Node's `<prefix>/lib/node`; the CommonJS global folders
  * under the upstream's `HOME`; the upstream's working directory, each existing argument and a missing one's nearest
- * existing directory, by owner (root's: trusted; the gate user's: private). So root-owned code isn't enough: it must
- * not be writable by group or others either.
+ * existing directory, by owner (root's: trusted; the gate user's: private, a nearest directory through the missing path
+ * below it, 21A-fix18). So root-owned code isn't enough: it must not be writable by group or others either.
  *
  * Not a proxy deployment (no `config.upstreams`), the check passes and adds nothing: `upstreamCode` names no code that
  * runs.
@@ -317,7 +317,10 @@ class LaunchJudge {
    *   directory, where resolving it stopped (a broken link is followed to where it points), and every directory and
    *   link on the way that isn't above that one (left through `..` or a link), each by owner as an existing path is:
    *   root's a trusted leaf, the gate user's a private leaf, another user's a failure (a link, whose directory is
-   *   judged, by its owner alone). So it can appear later only where the agent can't create it.
+   *   judged, by its owner alone). The nearest directory, when the gate user's, is judged as an existing path's
+   *   directories are (21A-fix18): not writable by group or others, through the first missing path below it, a private
+   *   leaf that may be missing; through a file, that file's directory stays a private leaf. So it can appear later only
+   *   where the agent can't create it.
    */
   private arguments(id: string, cwd: string, args: readonly string[], options = false): string | undefined {
     const uid = this.input.subject?.uid ?? this.facts!.uid;
@@ -355,12 +358,14 @@ class LaunchJudge {
     const dirs = new Map<string, number>();
     const links: number[] = [];
     let place: Place;
+    let throughFile = false;
     try {
       place = this.where(path, (at, stat) => (stat.type === 'symlink' ? links.push(stat.uid) : dirs.set(at, stat.uid)));
     } catch (error) {
       // A component that isn't a directory: nothing can be there until that file's directory changes.
       if ((error as Unexaminable).code !== 'ENOTDIR') throw error;
       place = { kind: 'missing', physical: (error as Unexaminable).path };
+      throughFile = true;
     }
     if (place.kind === 'found') return byOwner(path, place.stat.uid);
     const other = links.find((owner) => owner !== 0 && owner !== uid);
@@ -371,7 +376,12 @@ class LaunchJudge {
       const failure = inside(nearest, dir) ? undefined : byOwner(dir, owner);
       if (failure !== undefined) return failure;
     }
-    return byOwner(nearest, dirs.get(nearest)!);
+    const owner = dirs.get(nearest)!;
+    if (owner === 0 || owner !== uid || throughFile) return byOwner(nearest, owner);
+    // The gate user's: judged as an existing path's directories are (21A-fix18), through the first missing path below
+    // it, which the walk sees isn't there yet one level down; so that directory is a component, never a private leaf.
+    this.private.push({ path: place.physical, kind: 'leaf', mayBeMissing: true });
+    return undefined;
   }
 
   /**
