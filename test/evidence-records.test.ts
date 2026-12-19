@@ -1424,7 +1424,8 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
       ...worstRecord({ phase: 'denied', rules: 4 }), planId, facts, meta: { received: [], dropped: 32, hash: null, truncated: true }, cut: ['args', 'meta', 'rulesFired', 'scores'],
     } as unknown as CallerEvidenceRecord;
     // W: a watch `authorized`: 16 worst-escaped rules and scores, full `meta` (32 names forwarded that enforce would drop,
-    // 10 more past the 32 judged), the longest `wouldBe` and all four `cumulativeSkipped`. A watch record names no plan.
+    // 10 more past the 32 judged), the longest `wouldBe` and all four `cumulativeSkipped`. A would-be `rolling_cap` names
+    // no plan, as enforce's rolling-cap refusal names none; one decided later names the plan (W-plan, below).
     const wIn = { ...valued([...metaNames(16, 'a'), ...metaNames(16, 'b')]), ...valued(Array.from({ length: 10 }, (_, i) => `example.com/late${i}`)) };
     const wJudged = judgeCallerMeta(wIn, undefined, 'watch')!;
     const watchFields = { facts, wouldBe: { outcome: 'deny', stage: 'rolling_cap' }, cumulativeSkipped: ['approval_window', 'plan_admission', 'plan_usage', 'rolling_cap'] };
@@ -1454,6 +1455,15 @@ describe('21A-07a: records are fitted exactly to 16,384 bytes, and `cut` says wh
     expect(fittedW.record.rulesFired).toEqual(W.rulesFired);
     expect(fittedW.record.wouldBe).toEqual(watchFields.wouldBe);
     expect(fittedW.record.cumulativeSkipped).toEqual(watchFields.cumulativeSkipped);
+    // W-plan (board decision 5, 2026-12-19): a would-be from stage 7 on names the plan the call would have used. With a
+    // 27-character plan ID and the stage `engine` it is 20 bytes over W (25 for the ID, 5 fewer for the stage name), and
+    // fits the same way: step 3 is still over the limit, step 4 fits.
+    const wPlan = { ...W, planId, wouldBe: { outcome: 'deny', stage: 'engine' } } as unknown as CallerEvidenceRecord;
+    const fittedPlan = fitRecord(factsStore, wPlan, 'denied');
+    expect([sizeOf(factsStore, wPlan), sizeOf(factsStore, { ...step3, planId, wouldBe: wPlan.wouldBe } as unknown as CallerEvidenceRecord), fittedPlan.bytes]).toEqual([18_614, 16_472, 11_525]);
+    expect(fittedPlan.fits).toBe(true);
+    expect(fittedPlan.record.cut).toEqual(['meta', 'scores']);
+    expect(fittedPlan.record.planId).toBe(planId);
     // W-raw: arguments, meta's details and the scores go; the watch fields and the rules stay.
     expect(fittedRaw.fits).toBe(true);
     expect(fittedRaw.record.cut).toEqual(['args', 'meta', 'scores']);

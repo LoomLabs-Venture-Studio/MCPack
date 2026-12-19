@@ -447,6 +447,44 @@ describe('WT plans: calls with watch plans (§2.1 row 6, §2.3 "The disposition 
   });
 });
 
+describe('WT plans: a watch call\'s records name the plan it would have used (board decision 5, 2026-12-19)', () => {
+  /** The `authorized` and `completed` records, in decision order, as `[phase, planId]`. */
+  const named = async (f: ReturnType<typeof fixture>): Promise<[string, string | null][]> =>
+    (await f.scan<CallerEvidenceRecord>('evidence/'))
+      .map(([, v]) => v)
+      .filter((v) => v.phase === 'authorized' || v.phase === 'completed')
+      .map((v) => [v.phase, v.planId]);
+
+  it('a watch plan, and an enforce plan a watch copy sees: both records name it, as an enforce copy\'s records name the enforce plan', async () => {
+    const f = fixture();
+    const watchPlan = body(await f.declare({ goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    const enforcePlan = body(await f.declareIn(f.enforcePlans, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    const [watchId, enforceId] = (await f.planRecords()).map((r) => r.planId);
+    expect(watchId).toMatch(/^plan_[A-Za-z0-9_-]{22}$/);
+    expect(enforceId).toMatch(/^plan_[A-Za-z0-9_-]{22}$/);
+    const args = (plan_handle: string) => ({ table: 'users', rows: 1, plan_handle });
+    await f.watchCall('delete_rows', args(watchPlan));
+    await f.watchCall('delete_rows', args(enforcePlan));
+    await f.enforceCall('delete_rows', args(enforcePlan));
+    expect(f.dispatched).toEqual(['delete_rows', 'delete_rows', 'delete_rows']);
+    expect(await named(f)).toEqual([
+      ['authorized', watchId], ['completed', watchId],
+      ['authorized', enforceId], ['completed', enforceId],
+      ['authorized', enforceId], ['completed', enforceId],
+    ]);
+  });
+
+  it('no usable plan names none: a would-be held plan (plan.pending) and a target the plan doesn\'t name (plan.target_not_in_plan) write null on both records', async () => {
+    const f = fixture();
+    const held = body(await f.declare({ goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 500 } } })).plan_handle as string;
+    const narrow = body(await f.declare({ goal: 'g', tools: ['delete_rows'], targets: { delete_rows: ['users'] } })).plan_handle as string;
+    await f.watchCall('delete_rows', { table: 'users', rows: 1, plan_handle: held });
+    await f.watchCall('delete_rows', { table: 'orders', rows: 1, plan_handle: narrow });
+    expect((await f.authorized()).map((r) => r.rulesFired)).toEqual([['plan.pending'], ['plan.target_not_in_plan']]);
+    expect(await named(f)).toEqual([['authorized', null], ['completed', null], ['authorized', null], ['completed', null]]);
+  });
+});
+
 describe('WT plans: plan.watch_only in an enforce copy (G21A-6)', () => {
   it('a plan a watch copy approved is refused by an enforce copy with the expired hint; nothing is delivered; a fresh declaration works', async () => {
     const f = fixture();
