@@ -2,7 +2,7 @@
  * The `sudo` check's vectors 1 to 29 (contracts draft §1.4, "The `sudo` and `doas` reader"; §1.11), written with the CI
  * job's fixture accounts: the gate's user `mcpack-gate` (its group `mcpack-gate`, its user ID `<g>`), the agent
  * `mcpack-agent`, and the administrator `mcpack-admin` in `mcpack-admins` and `mcpack-wheel`. `<L>` is
- * `launcher.wrapper`. 21A-14 asserts each through the seam (`test/enforce-sudo.test.ts`); 21A-25's CI harness reads the
+ * `launcher.wrapper`, and `<L:sha256>` its file's SHA-256 in hex. 21A-14 asserts each through the seam (`test/enforce-sudo.test.ts`); 21A-25's CI harness reads the
  * same rows, asks each compared case's native questions against real `sudo` and `doas` on an isolated policy, and
  * expects the answers given here. Rows 10, 11, 13, 16, 20, 26, 28 and 29 are parser-only: never compared natively.
  */
@@ -244,6 +244,28 @@ export const SUDO_VECTORS: readonly SudoVector[] = Object.freeze([
         expected: 'fail',
         native: [...launcherOnly, probe('sudo -n -E -u mcpack-gate <L>', 'the NODE_OPTIONS marker arrives')],
       },
+      // 21A-fix15: `Defaults!<L>` written so the text isn't `<L>`, each with the reference policy's secure_path, so the
+      // `Defaults` line alone decides. sudo applies the first two to <L>.
+      {
+        label: 'Defaults!LAUNCH setenv, Cmnd_Alias LAUNCH = sha256:<digest of L> <L>, with secure_path',
+        files: { [SUDOERS]: [SECURE_PATH, 'Cmnd_Alias LAUNCH = sha256:<L:sha256> <L>', 'Defaults!LAUNCH setenv', GRANT] },
+        expected: 'fail',
+        native: [...launcherOnly, probe('sudo -n -E -u mcpack-gate <L>', 'the NODE_OPTIONS marker arrives')],
+      },
+      {
+        label: 'Defaults!/<L> setenv (a second slash), with secure_path',
+        files: { [SUDOERS]: [SECURE_PATH, 'Defaults!/<L> setenv', GRANT] },
+        expected: 'fail',
+        native: [...launcherOnly, probe('sudo -n -E -u mcpack-gate <L>', 'the NODE_OPTIONS marker arrives')],
+      },
+      // sudo 1.9.15 refuses a digest written in `Defaults!` itself (a syntax error), skips that line and reads the rest, so
+      // no marker arrives; the reader can't judge the line and fails, the stricter of the two.
+      {
+        label: 'Defaults!sha256:<digest of L> <L> !env_reset, with secure_path (sudo 1.9.15: a syntax error)',
+        files: { [SUDOERS]: [SECURE_PATH, 'Defaults!sha256:<L:sha256> <L> !env_reset', GRANT] },
+        expected: 'fail',
+        native: [...launcherOnly, probe('sudo -n -u mcpack-gate <L>', 'no marker arrives')],
+      },
     ],
   },
   {
@@ -476,7 +498,15 @@ export const SUDO_VECTORS: readonly SudoVector[] = Object.freeze([
   },
 ] satisfies readonly SudoVector[]);
 
-/** Fill a line's placeholders: `<L>` the launcher, `<g>` the gate's user ID. */
-export function fillVector(text: string, values: { readonly launcher: string; readonly gateUid: number }): string {
-  return text.replaceAll('<L>', values.launcher).replaceAll('<g>', String(values.gateUid));
+/** What fills a line's placeholders. */
+export interface VectorValues {
+  readonly launcher: string;
+  readonly gateUid: number;
+  /** The SHA-256 of the launcher file's bytes, in hex: the native run's must be the installed file's, or sudo skips the line. */
+  readonly launcherSha256: string;
+}
+
+/** Fill a line's placeholders: `<L>` the launcher, `<g>` the gate's user ID, `<L:sha256>` the launcher file's SHA-256. */
+export function fillVector(text: string, values: VectorValues): string {
+  return text.replaceAll('<L:sha256>', values.launcherSha256).replaceAll('<L>', values.launcher).replaceAll('<g>', String(values.gateUid));
 }

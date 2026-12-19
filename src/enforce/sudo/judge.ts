@@ -189,10 +189,21 @@ function plainCommand(command: Command): boolean {
 }
 
 /**
+ * Whether a path may name the launcher though its text isn't `launcher.wrapper` (21A-fix15): it has the launcher's file
+ * name. `sudo` matches a path by its file name, then by its directory resolved (`//`, `..`, `/./` and a linked directory
+ * all match), then by the file, a digest only narrowing that to a file with given content. Compared ignoring case, so
+ * `no` holds on a file system that ignores it too.
+ */
+function mayNameLauncher(command: Command, launcher: string | undefined): boolean {
+  return command.kind === 'path' && launcher !== undefined && posix.basename(command.value).toLowerCase() === posix.basename(launcher).toLowerCase();
+}
+
+/**
  * Whether a `Defaults` entry applies to a grant of the launcher to the gate's user: `sure`, `may`, or `no`. A loosening
  * applies unless `no`; `secure_path` counts only when `sure`. Hosts aren't modelled: only `ALL` surely matches. `sudo`
  * compares names case-sensitively by default, so `sure` needs the exact name, and `no` names that differ even ignoring
- * case (`case_insensitive_user` may be set).
+ * case (`case_insensitive_user` may be set). A command list surely applies with `ALL` or the launcher's exact path, no
+ * digest on either; a path with the launcher's file name may (another spelling of it, or a digest).
  */
 function scope(defaults: JudgedDefaults, grant: GrantContext, accounts: Accounts, launcher: string | undefined): Scope {
   const { entry, members, commands } = defaults;
@@ -228,7 +239,7 @@ function scope(defaults: JudgedDefaults, grant: GrantContext, accounts: Accounts
       if (commands.negated.length > 0) return 'may';
       // A digest makes it apply only to a file with that content: never sure.
       if (commands.positive.some((item) => !item.digest && (item.kind === 'all' || (item.kind === 'path' && item.value === launcher)))) return 'sure';
-      return commands.positive.every(plainCommand) ? 'no' : 'may';
+      return commands.positive.every((item) => plainCommand(item) && !mayNameLauncher(item, launcher)) ? 'no' : 'may';
     }
   }
 }

@@ -30,6 +30,7 @@ import {
   comparedCases,
   nativeQuery,
   parseQuestion,
+  probeSha256,
   stagePolicy,
   sudoConfNaming,
 } from './policy-vectors.js';
@@ -109,7 +110,7 @@ export function setProblems(vectors: readonly SudoVector[] = SUDO_VECTORS): read
 
 /** The documented argument lists, built for a few questions; problems when a builder differs. */
 export function builderProblems(): readonly string[] {
-  const values = { launcher: '/L', gateUid: 1990, doasFile: '/p/etc/doas.conf' };
+  const values = { launcher: '/L', gateUid: 1990, launcherSha256: '0'.repeat(64), doasFile: '/p/etc/doas.conf' };
   const markers = Object.entries(MARKERS);
   const cases: { question: string; runAs: string; argv: string[]; markers: boolean }[] = [
     { question: 'sudo -n -l -U mcpack-agent -u mcpack-gate <L>', runAs: 'root', argv: ['/usr/bin/sudo', '-n', '-l', '-U', 'mcpack-agent', '-u', 'mcpack-gate', '/L'], markers: false },
@@ -165,12 +166,12 @@ export function stagingProblems(): readonly string[] {
   try {
     for (const item of comparedCases()) {
       const root = join(base, `${item.vector.n}-${item.index}`);
-      stagePolicy(root, item.case, { launcher: PROBE_PATH, gateUid: 1990 });
+      stagePolicy(root, item.case, { launcher: PROBE_PATH, gateUid: 1990, launcherSha256: probeSha256() });
       const status = sudoOf(root);
       if (status !== item.case.expected) problems.push(`vector ${item.vector.n} (${item.case.label}): staged, the check says ${status}, not ${item.case.expected}`);
     }
     const root = join(base, 'sudo-conf');
-    stagePolicy(root, { label: 'reference', files: { '/etc/sudoers': ['Defaults secure_path="/usr/bin:/bin"', 'mcpack-agent ALL=(mcpack-gate) NOPASSWD: <L> ""'] }, expected: 'pass' }, { launcher: PROBE_PATH, gateUid: 1990 });
+    stagePolicy(root, { label: 'reference', files: { '/etc/sudoers': ['Defaults secure_path="/usr/bin:/bin"', 'mcpack-agent ALL=(mcpack-gate) NOPASSWD: <L> ""'] }, expected: 'pass' }, { launcher: PROBE_PATH, gateUid: 1990, launcherSha256: probeSha256() });
     const before = sudoOf(root);
     writeFileSync(join(root, 'etc/sudo.conf'), sudoConfNaming(join(base, 'grant-with-arguments')), { mode: 0o644 });
     const after = sudoOf(root);
