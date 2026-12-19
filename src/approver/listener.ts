@@ -83,6 +83,7 @@ import {
 import type { Principal } from '../contracts.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
 import { admitPrincipal } from '../identity/limits.js';
+import { refuseCapitalEntries } from '../transport/allowlist.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
 import { scanRawJson } from '../transport/raw-scan.js';
 import type { DutyHandle, DutyWork } from '../journal/duties.js';
@@ -279,6 +280,8 @@ function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSock
   }
   const allowedHosts = hostList(options.allowedHosts, 'createApproverListener options.allowedHosts');
   const allowedOrigins = hostList(options.allowedOrigins, 'createApproverListener options.allowedOrigins');
+  refuseCapitalEntries('allowedHosts', allowedHosts ?? [], 'createApproverListener options.allowedHosts');
+  refuseCapitalEntries('allowedOrigins', allowedOrigins ?? [], 'createApproverListener options.allowedOrigins');
   if (place.kind === 'socket' && (allowedHosts !== undefined || allowedOrigins !== undefined)) {
     throw new Error('MCPack: allowedHosts and allowedOrigins apply to the loopback TCP listener only.');
   }

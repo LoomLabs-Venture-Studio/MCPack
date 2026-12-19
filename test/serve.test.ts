@@ -588,6 +588,10 @@ describe('createHttpListener', () => {
     await expect(surface.createHttpListener({ allowedHosts: 'localhost' as never })).rejects.toThrow(
       'MCPack: allowedHosts must be an array of strings',
     );
+    await expect(surface.createHttpListener({ allowedHosts: ['Localhost'] })).rejects.toThrow('MCPack: allowedHosts[0] has a capital letter;');
+    await expect(surface.createHttpListener({ allowedOrigins: ['http://LOCALHOST'] })).rejects.toThrow(
+      'MCPack: allowedOrigins[0] has a capital letter;',
+    );
   });
 
   it('close() works on a listening listener and on one that never listened', async () => {

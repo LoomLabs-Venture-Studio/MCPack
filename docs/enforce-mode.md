@@ -245,7 +245,7 @@ Every other check fails closed. A file that may legitimately not exist and doesn
 | `upstream` | A proxy deployment without `upstreamCode`, or an upstream whose launch MCPack can't verify ([below](#a-proxy-upstreams-launch)) | `declared` when an upstream runs a [declared program](#declared-programs) and none failed |
 | `sudo` | A grant lets another user run anything but `launcher.wrapper` with no arguments and none of the caller's environment as the gate's user; a launcher grant has no applicable `secure_path`; a line can't be judged ([the reader](#the-sudo-and-doas-reader)) | `declared`: a run-as list `ALL` or root, or `doas` `as root` (an administrator's right). `unreadable`: a file that exists and can't be read (the gate usually can't read `/etc/sudoers`, mode 0440 root), or a `sudoers:` source other than `files` |
 | `wsl` | The machine is WSL (a kernel release or `/proc/version` naming `WSL` or `microsoft`, a `WSLInterop` entry in `binfmt_misc`, or `/run/WSL`) and `windowsSideTrusted` isn't `true`; `/proc` can't be read | `declared`: WSL with `windowsSideTrusted` |
-| `developer_approver` | `config.developerApprover` is set: it's a same-user convenience, so it means watch | |
+| `developer_approver` | `config.developerApprover` is set. The option is inert in 2.0: enforce refuses to start with it, and a watch copy makes no holds, so it approves nothing. It is kept for 2.1's same-user work | |
 | `declaration` | `config.enforce` isn't given, or a required statement isn't `true` | |
 
 `wsl` is `pass` on macOS. Native Windows is refused before any check runs. A gate reparented to PID 1 (or a subreaper) shows no starter, and one in a PID namespace sees only that namespace: the declaration covers both.
@@ -286,7 +286,7 @@ So `--require`, `--import`, `--loader`, `-e`, `-p`, the REPL, `--env-file`, `--t
 
 ### Launch-sensitive names
 
-A name that starts `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, or is one of `PATH`, `HOME`, `TMPDIR`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`. A `sudo` or `doas` grant never keeps one (`env_keep`, `setenv`, `keepenv`). `launcher.env` names only `PATH` and `HOME`, which it must set, and `upstreams[].env` only `HOME`. `secretFiles` names none. The list only grows.
+A name that starts `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, or is one of `PATH`, `HOME`, `TMPDIR`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`. `npm_` matches in any letter case (`NPM_CONFIG_PREFIX` and `Npm_config_x` are launch-sensitive too, because npm reads its variables that way); the other prefixes match as written. A `sudo` or `doas` grant never keeps one (`env_keep`, `setenv`, `keepenv`). `launcher.env` names only `PATH` and `HOME`, which it must set, and `upstreams[].env` only `HOME`. `secretFiles` names none. The list only grows.
 
 ## A proxy upstream's credentials
 
@@ -495,7 +495,7 @@ A service file (`launcher.serviceFile`) isn't part of these runs and stays **unv
 
 ## Approvals
 
-- **Verified approver tokens only.** Approvals come over the approver listener with a token verified for the approver audience ([approvals](approvals.md)). **`config.developerApprover` refuses an enforce start** (`developer_approver`): it's a same-user convenience, so it means watch mode.
+- **Verified approver tokens only.** Approvals come over the approver listener with a token verified for the approver audience ([approvals](approvals.md)). **`config.developerApprover` refuses an enforce start** (`developer_approver`): in 2.0 it approves nothing (a watch copy makes no holds, so it has nothing to approve), and it is kept for 2.1's same-user work.
 - **The channel is the journal's Unix socket,** `<journal.dir>/approver/approver.sock`, in the gate's private directory, which the agent can't list or bind in. A connector beside MCPack (`runApprovalConnector`) runs as the gate's user and checks, before each request, that the socket is its own user's, not a link, in a 0700 directory of its own.
 - **From another machine:** a TLS-terminating proxy run as the gate's user, with **the same socket** as its backend. **A real token never goes to a loopback port:** loopback TCP stays for tests and same-user development, since any local process can take a port first. Across a restart or a listener failover nothing else can take the socket.
 - **No temporary-directory fallback in enforce mode.** A socket path past 103 bytes falls back to `<tmpdir>/mcpack-<uid>/<deployment.id>.sock` in other modes, under a world-writable parent. An enforce copy refuses it: `MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.` A given `socketPath`'s directory is held to the private set's rules.

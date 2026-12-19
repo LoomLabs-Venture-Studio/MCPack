@@ -198,6 +198,10 @@ export interface MCPackConfig {
    * are recorded with `approverKind: 'static'`. Any process running as the
    * same OS user can read the token file.
    *
+   * Inert in 2.0: it approves nothing. With it set, enforce mode refuses to
+   * start (the `developer_approver` check fails), and a watch copy makes no
+   * holds, so it has nothing to approve. Kept for 2.1's same-user work.
+   *
    * @since v2.0 (Phase 18)
    */
   developerApprover?: DeveloperApproverConfig;
@@ -884,7 +888,8 @@ export interface StdioServeOptions {
  *
  * - `allowedHosts`, `allowedOrigins`: hostnames accepted in `Host` and
  *   `Origin` (default: the `identity.resources.mcp` hostname, plus the
- *   loopback names when it is a loopback host).
+ *   loopback names when it is a loopback host). Write every entry in lower
+ *   case: an entry with a capital letter is refused at startup.
  * - `maxBodyBytes`: per-request body limit (default 4 MiB).
  * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
  *
@@ -930,7 +935,8 @@ export interface MCPackHttpListener {
  *   or `localhost`; `port` 0 by default, any free port). Any other host is
  *   refused: put a TLS-terminating proxy in front of a loopback listener.
  * - `allowedHosts`, `allowedOrigins` (TCP only): hostnames accepted in `Host`
- *   and `Origin` (default: the loopback names).
+ *   and `Origin` (default: the loopback names). Write every entry in lower
+ *   case: an entry with a capital letter is refused at startup.
  * - `maxBodyBytes`: per-request body limit (default 64 KiB).
  * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
  *

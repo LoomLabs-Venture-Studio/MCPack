@@ -474,20 +474,19 @@ describe('the approver listener: a Unix socket in a 0700 directory by default, l
     );
   });
 
-  it(`Host case on TCP: a header matches whatever its case; an allowedHosts entry with capitals matches from SDK 2.6.0 on, never before; no other host ever (server ${SDK_SERVER_VERSION}; 21A-fix13)`, async () => {
+  it('Host case on TCP: a header matches whatever its case; an allowedHosts or allowedOrigins entry with a capital is refused at startup (21A-29e)', async () => {
     const d = await deployment({ listener: false });
     const lower = await d.surface.createApproverListener({ tcp: { host: 'localhost' }, allowedHosts: ['approvals.example.com'] });
     cleanups.push(() => lower.close());
     expect((await api(lower.address, 'GET', '/v0/holds', { token: token(BOB), headers: { host: 'Approvals.EXAMPLE.com' } })).status).toBe(200);
-    // SDK 2.6.0 compares the allowlist case-insensitively; 2.4 compared the entry as written with the lowercase hostname.
-    const capitals = await d.surface.createApproverListener({ tcp: { host: 'localhost' }, allowedHosts: ['Approvals.Example.com'] });
-    cleanups.push(() => capitals.close());
-    const reply = await api(capitals.address, 'GET', '/v0/holds', { token: token(BOB), headers: { host: 'approvals.example.com' } });
-    expect(reply.status).toBe(sdkServerAtLeast(2, 6) ? 200 : 403);
-    for (const listener of [lower, capitals]) {
-      const evil = await api(listener.address, 'GET', '/v0/holds', { token: token(BOB), headers: { host: 'Evil.Example.com' } });
-      expect([evil.status, evil.body]).toEqual([403, { error: 'forbidden' }]);
-    }
+    const evil = await api(lower.address, 'GET', '/v0/holds', { token: token(BOB), headers: { host: 'Evil.Example.com' } });
+    expect([evil.status, evil.body]).toEqual([403, { error: 'forbidden' }]);
+    await expect(d.surface.createApproverListener({ tcp: { host: 'localhost' }, allowedHosts: ['Approvals.Example.com'] })).rejects.toThrow(
+      'MCPack: createApproverListener options.allowedHosts[0] has a capital letter; host names must be in lower case, so write every allowedHosts entry in lower case.',
+    );
+    await expect(
+      d.surface.createApproverListener({ tcp: { host: 'localhost' }, allowedOrigins: ['https://ok.example.com', 'HTTPS://ok.example.com'] }),
+    ).rejects.toThrow('MCPack: createApproverListener options.allowedOrigins[1] has a capital letter;');
   });
 
   it('refuses unknown or unsafe options at startup', async () => {

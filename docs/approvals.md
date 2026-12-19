@@ -60,7 +60,7 @@ const listener = await server.createApproverListener();
   - The socket is set to `0600` and removed on `close()`.
   - A file already at the path is removed only if it is a socket nobody answers on (a leftover). Without a journal, a live socket or any other file refuses startup and is left alone, so two processes can't share one socket path. With a journal, the copies of a deployment share it (below).
 - **Loopback TCP only when asked for**: `createApproverListener({ tcp: { host: '127.0.0.1', port: 0 } })` (`127.x.x.x`, `::1` or `localhost`). `Host` and `Origin` are checked (default: the loopback names). Any local process can take a loopback port before you do (TM-62), so prefer the socket.
-- **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Direct TLS on the listener is not in this release.
+- **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Write every entry in lower case: an entry with a capital letter is refused at startup, so the same configuration means the same on every SDK. Direct TLS on the listener is not in this release.
 - **POSIX only** in this release. On Windows, `createApproverListener` refuses to start (named pipes are planned).
 - Options: `maxBodyBytes` (default 64 KiB), `requestTimeoutMs` (30,000), `headersTimeoutMs` (15,000).
 - `handle.destroy()` closes every approver listener the handle created, with or without a journal, at the start of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)); with a journal, another copy then takes the listener duty over. Calling `listener.close()` first is fine too.
@@ -181,6 +181,9 @@ Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves set
 ### `developerApprover`
 
 For local development only: a static approver whose bearer token is read from a file.
+
+!!! warning "Inert in 2.0"
+    In 2.0 the developer approver approves nothing. With `config.developerApprover` set, enforce mode refuses to start (the `developer_approver` check fails), and a watch copy makes no holds, so it has nothing to approve. The option is kept for 2.1's same-user work; the rest of this section describes it as designed.
 
 ```ts
 developerApprover: {

@@ -312,7 +312,12 @@ describe('EN: the launch-sensitive names and their exemptions (§1.2)', () => {
       expect(launchSensitive(name, 'launcherEnv'), name).toBe(name !== 'PATH' && name !== 'HOME');
       expect(launchSensitive(name, 'upstreamEnv'), name).toBe(name !== 'HOME');
     }
-    for (const name of ['UPSTREAM_TOKEN', 'path', 'Home', 'node_options', 'NPM_CONFIG_X', 'XNODE_', 'BASH_FUNCS']) {
+    for (const name of ['NPM_CONFIG_PREFIX', 'Npm_config_x', 'npm_x', 'NPM_', 'nPm_Config_Cache']) {
+      expect(launchSensitive(name), name).toBe(true);
+      expect(launchSensitive(name, 'upstreamEnv'), name).toBe(true);
+      expect(launchSensitive(name, 'secretFiles'), name).toBe(true);
+    }
+    for (const name of ['UPSTREAM_TOKEN', 'path', 'Home', 'node_options', 'NPMX', 'NPM', 'XNPM_CONFIG', 'XNODE_', 'BASH_FUNCS']) {
       for (const place of [undefined, 'launcherEnv', 'upstreamEnv', 'secretFiles'] as const) expect(launchSensitive(name, place), name).toBe(false);
     }
   });
