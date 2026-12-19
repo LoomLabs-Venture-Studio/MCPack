@@ -884,7 +884,8 @@ export interface StdioServeOptions {
  *
  * - `allowedHosts`, `allowedOrigins`: hostnames accepted in `Host` and
  *   `Origin` (default: the `identity.resources.mcp` hostname, plus the
- *   loopback names when it is a loopback host).
+ *   loopback names when it is a loopback host). Write every entry in lower
+ *   case: an entry with a capital letter is refused at startup.
  * - `maxBodyBytes`: per-request body limit (default 4 MiB).
  * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
  *
@@ -930,7 +931,8 @@ export interface MCPackHttpListener {
  *   or `localhost`; `port` 0 by default, any free port). Any other host is
  *   refused: put a TLS-terminating proxy in front of a loopback listener.
  * - `allowedHosts`, `allowedOrigins` (TCP only): hostnames accepted in `Host`
- *   and `Origin` (default: the loopback names).
+ *   and `Origin` (default: the loopback names). Write every entry in lower
+ *   case: an entry with a capital letter is refused at startup.
  * - `maxBodyBytes`: per-request body limit (default 64 KiB).
  * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
  *

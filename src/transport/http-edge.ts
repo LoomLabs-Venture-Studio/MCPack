@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { refuseCapitalEntries } from './allowlist.js';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import {
@@ -487,6 +488,8 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
   const defaultOrigins = loopback ? [resource.hostname, ...localhostAllowedOrigins()] : [resource.hostname];
   const allowedHosts = opts.allowedHosts === undefined ? defaultHosts : stringList('allowedHosts', opts.allowedHosts);
   const allowedOrigins = opts.allowedOrigins === undefined ? defaultOrigins : stringList('allowedOrigins', opts.allowedOrigins);
+  refuseCapitalEntries('allowedHosts', allowedHosts);
+  refuseCapitalEntries('allowedOrigins', allowedOrigins);
   if (opts.scan !== undefined) requireFunction('scan', opts.scan);
   if (opts.onScanRefused !== undefined) requireFunction('onScanRefused', opts.onScanRefused);
   const onScanRefused = opts.onScanRefused;
