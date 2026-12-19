@@ -29,7 +29,11 @@ export const LAUNCH_SENSITIVE_NAMES: readonly string[] = Object.freeze([
   'OPENSSL_MODULES',
 ]);
 
-/** The families: any name that starts with one of these. Names are compared as given (POSIX names are case-sensitive). */
+/**
+ * The families: any name that starts with one of these. Names are compared as given (POSIX names are case-sensitive),
+ * except `npm_`, which matches in any letter case: npm reads `NPM_CONFIG_*` in any case (21A-29e, board decision 2). The
+ * other prefixes name programs that read their variables case-sensitively (the Node.js runtime, the dynamic loaders, bash).
+ */
 export const LAUNCH_SENSITIVE_PREFIXES: readonly string[] = Object.freeze(['NODE_', 'LD_', 'DYLD_', 'npm_', 'BASH_FUNC_']);
 
 /**
@@ -43,6 +47,19 @@ export const LAUNCH_SENSITIVE_EXEMPTIONS = Object.freeze({
 } satisfies Record<string, readonly string[]>);
 
 /** A place that may name a variable: `config.enforce.launcher.env`, `upstreams[].env` or `upstreams[].secretFiles`. */
+/** The prefixes that match in any letter case. */
+const CASE_INSENSITIVE_PREFIXES: ReadonlySet<string> = new Set(['npm_']);
+
+/** `text` as compared against the family `prefix`: lower-cased for the prefixes that are read in any letter case. */
+export function foldForPrefix(prefix: string, text: string): string {
+  return CASE_INSENSITIVE_PREFIXES.has(prefix) ? text.toLowerCase() : text;
+}
+
+/** Whether `name` starts with the family `prefix`, in any letter case for the prefixes that are read that way. */
+export function startsWithLaunchPrefix(name: string, prefix: string): boolean {
+  return foldForPrefix(prefix, name).startsWith(prefix);
+}
+
 export type VariablePlace = keyof typeof LAUNCH_SENSITIVE_EXEMPTIONS;
 
 /**
@@ -52,7 +69,7 @@ export type VariablePlace = keyof typeof LAUNCH_SENSITIVE_EXEMPTIONS;
  * @since v2.0 (Phase 21)
  */
 export function launchSensitive(name: string, place?: VariablePlace): boolean {
-  const listed = LAUNCH_SENSITIVE_NAMES.includes(name) || LAUNCH_SENSITIVE_PREFIXES.some((prefix) => name.startsWith(prefix));
+  const listed = LAUNCH_SENSITIVE_NAMES.includes(name) || LAUNCH_SENSITIVE_PREFIXES.some((prefix) => startsWithLaunchPrefix(name, prefix));
   if (!listed || place === undefined) return listed;
   return !(LAUNCH_SENSITIVE_EXEMPTIONS[place] as readonly string[]).includes(name);
 }

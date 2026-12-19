@@ -8,7 +8,7 @@
  *
  * @since v2.0 (Phase 21)
  */
-import { LAUNCH_SENSITIVE_NAMES, LAUNCH_SENSITIVE_PREFIXES } from '../names.js';
+import { LAUNCH_SENSITIVE_NAMES, LAUNCH_SENSITIVE_PREFIXES, foldForPrefix, startsWithLaunchPrefix } from '../names.js';
 import type { Param } from './sudoers.js';
 
 /**
@@ -28,11 +28,11 @@ export { LAUNCH_SENSITIVE_NAMES, LAUNCH_SENSITIVE_PREFIXES };
 export function keepsLaunchSensitive(entry: string): boolean {
   const name = entry.split('=')[0] as string;
   const star = name.indexOf('*');
-  if (star === -1) return LAUNCH_SENSITIVE_NAMES.includes(name) || LAUNCH_SENSITIVE_PREFIXES.some((prefix) => name.startsWith(prefix));
+  if (star === -1) return LAUNCH_SENSITIVE_NAMES.includes(name) || LAUNCH_SENSITIVE_PREFIXES.some((prefix) => startsWithLaunchPrefix(name, prefix));
   const prefix = name.slice(0, star);
   return (
     LAUNCH_SENSITIVE_NAMES.some((sensitive) => sensitive.startsWith(prefix)) ||
-    LAUNCH_SENSITIVE_PREFIXES.some((sensitive) => sensitive.startsWith(prefix) || prefix.startsWith(sensitive))
+    LAUNCH_SENSITIVE_PREFIXES.some((sensitive) => sensitive.startsWith(foldForPrefix(sensitive, prefix)) || startsWithLaunchPrefix(prefix, sensitive))
   );
 }
 

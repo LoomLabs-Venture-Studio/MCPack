@@ -286,7 +286,7 @@ So `--require`, `--import`, `--loader`, `-e`, `-p`, the REPL, `--env-file`, `--t
 
 ### Launch-sensitive names
 
-A name that starts `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, or is one of `PATH`, `HOME`, `TMPDIR`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`. A `sudo` or `doas` grant never keeps one (`env_keep`, `setenv`, `keepenv`). `launcher.env` names only `PATH` and `HOME`, which it must set, and `upstreams[].env` only `HOME`. `secretFiles` names none. The list only grows.
+A name that starts `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, or is one of `PATH`, `HOME`, `TMPDIR`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`. `npm_` matches in any letter case (`NPM_CONFIG_PREFIX` and `Npm_config_x` are launch-sensitive too, because npm reads its variables that way); the other prefixes match as written. A `sudo` or `doas` grant never keeps one (`env_keep`, `setenv`, `keepenv`). `launcher.env` names only `PATH` and `HOME`, which it must set, and `upstreams[].env` only `HOME`. `secretFiles` names none. The list only grows.
 
 ## A proxy upstream's credentials
 
