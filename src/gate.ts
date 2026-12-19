@@ -14,10 +14,10 @@ import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, forwardingNothing, judgeCallerMeta, reservedArgumentOf } from './pipeline/stages.js';
 import { metaEvidenceOf } from './meta/evidence.js';
-import { isRelayableToken } from './meta/classify.js';
+import { relayableProgressToken } from './meta/classify.js';
 import type { MetaRuleView } from './meta/classify.js';
 import { createRelayHost } from './meta/relay.js';
-import type { ProgressChannel, ProgressRelay, ProgressToken } from './meta/relay.js';
+import type { ProgressChannel, ProgressRelay } from './meta/relay.js';
 import type { CallerMeta, PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { genericRefusal, isUnavailable, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
@@ -1293,17 +1293,19 @@ export function createGate(opts: GateOptions): Gate {
 
   // The progress relay's tables (draft 3.4), one set per copy.
   const relays = createRelayHost();
-  /** A relay slot for a live call whose `_meta` carries a relayable `progressToken`, else none (draft 3.2 rule 5). */
+  /**
+   * A relay slot for a live call whose `_meta` carries a `progressToken` the classification would relay (draft 3.2
+   * rules 1, 2a and 5: among the first 32 keys, canonical, relayable), else none: a token it drops takes no slot.
+   */
   const takeRelay = (
     caller: Principal,
     callerMeta: unknown,
     progress: ProgressChannel | undefined,
     signal: AbortSignal,
   ): ProgressRelay | undefined => {
-    if (progress === undefined || !isPlainObject(callerMeta) || !Object.hasOwn(callerMeta, 'progressToken')) return undefined;
-    const token = callerMeta['progressToken'];
-    if (!isRelayableToken(token)) return undefined;
-    return relays.take(caller.quotaKey, token as ProgressToken, progress, signal);
+    if (progress === undefined) return undefined;
+    const token = relayableProgressToken(callerMeta);
+    return token === undefined ? undefined : relays.take(caller.quotaKey, token, progress, signal);
   };
 
   /**

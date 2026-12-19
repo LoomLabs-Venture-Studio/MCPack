@@ -25,6 +25,7 @@ import type { Gate } from '../src/gate.js';
 import { classify } from '../src/meta/classify.js';
 import { RELAY_LIMITS, createRelayHost } from '../src/meta/relay.js';
 import type { ProgressChannel, ProgressNotification } from '../src/meta/relay.js';
+import { judgeCallerMeta } from '../src/pipeline/stages.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -581,6 +582,67 @@ describe('MT-5: the relay through the gate', () => {
     expect(sent).toEqual([]);
     expect(slots()).toEqual(Array.from({ length: 7 }, () => false));
     expect(droppedCounts()).toEqual(Array.from({ length: 7 }, () => 1));
+  });
+
+  it.each(MODES)('%s: a token past the 32nd key (rule 1) gets no slot and relays nothing; as the 32nd key it relays (21A-fix16)', async (mode) => {
+    const f = await fixture(mode);
+    const agent = await f.connect();
+    const extensions = (n: number): Record<string, string> =>
+      Object.fromEntries(Array.from({ length: n }, (_, i) => [`example.com/k${String(i).padStart(2, '0')}`, `v${i}`]));
+    f.behave('past', async (call) => void (call.token === undefined || (await call.notify(1))));
+    await agent.call('work', { id: 'past' }, { ...extensions(32), progressToken: 'tok-33' });
+    f.behave('last', async (call) => void (call.token === undefined || (await call.notify(1))));
+    await agent.call('work', { id: 'last' }, { ...extensions(31), progressToken: 'tok-32' });
+    await flush();
+    // What the record says (rule 1 dropped the 33rd key unseen, so it isn't received and is counted) is what the wire
+    // did: no slot, no progress, and the upstream asked for none.
+    expect(slots()).toEqual([false, true]);
+    expect(judged.mock.results.map((r) => (r.value as { received: readonly string[] }).received.includes('progressToken'))).toEqual([false, true]);
+    // Enforce drops the extensions (no allow-list), watch forwards them; the 33rd key is dropped in both.
+    expect(droppedCounts()).toEqual(mode === 'enforce' ? [33, 31] : [1, 0]);
+    expect(agent.progress()).toEqual([{ progressToken: 'tok-32', progress: 1 }]);
+    expect(f.upstreamTokens.get('past')).toBeUndefined();
+    expect(typeof f.upstreamTokens.get('last')).toBe('number');
+  });
+
+  it('a token rule 2a drops (a lone surrogate, given to the gate directly) gets no slot and relays nothing (21A-fix16)', async () => {
+    const f = await fixture('enforce');
+    const { channel, sent } = recordingChannel();
+    f.behave('lone', async (call) => void (call.token === undefined || (await call.notify(1))));
+    const result = await f.gate.callTool(ALICE, 'work', { id: 'lone' }, live(), { callerMeta: { progressToken: '\ud800' }, progress: channel });
+    expect(textOf(result)).toBe('lone done');
+    await flush();
+    expect(sent).toEqual([]);
+    expect(channel.active.size).toBe(0);
+    expect(slots()).toEqual([false]);
+    expect(droppedCounts()).toEqual([1]);
+    expect(f.upstreamTokens.get('lone')).toBeUndefined();
+  });
+
+  it('judgeCallerMeta keeps a relay only for a token it counts as relayed, and releases any other slot at once (21A-fix16)', () => {
+    const host = createRelayHost();
+    const { channel } = recordingChannel();
+    const past = { ...Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`example.com/k${i}`, 'v'])), progressToken: 't' };
+    const stray = host.take('p', 't', channel, live())!;
+    expect(channel.active.size).toBe(1);
+    const dropped = judgeCallerMeta(past, undefined, 'enforce', stray)!;
+    expect(dropped.relay).toBeUndefined();
+    expect(dropped.received).not.toContain('progressToken');
+    expect(dropped.dropped).toBe(33);
+    expect(channel.active.size).toBe(0);
+    // A token rule 2a drops, too.
+    const lone = host.take('p', '\ud800', channel, live())!;
+    expect(judgeCallerMeta({ progressToken: '\ud800' }, undefined, 'watch', lone)).toMatchObject({ dropped: 1 });
+    expect(judgeCallerMeta({ progressToken: '\ud800' }, undefined, 'watch', lone)!.relay).toBeUndefined();
+    expect(channel.active.size).toBe(0);
+    // A token it counts keeps its relay, and its slot until the gate closes it.
+    const kept = host.take('p', 't', channel, live())!;
+    const judgedKept = judgeCallerMeta({ progressToken: 't' }, undefined, 'enforce', kept)!;
+    expect(judgedKept.relay).toBe(kept);
+    expect(judgedKept.dropped).toBe(0);
+    expect(channel.active.size).toBe(1);
+    kept.close();
+    expect(channel.active.size).toBe(0);
   });
 
   it('a seventeenth call of one principal gets no slot and counts its token; a finished call frees one', async () => {
