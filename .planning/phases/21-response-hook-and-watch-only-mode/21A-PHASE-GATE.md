@@ -86,7 +86,14 @@ Unconditional (plan 29's must_haves): `npx tsx test/harness/latency-v2.ts --gate
 
 ## 6. Reviews (D-21-21)
 
-PENDING, the board's call. Scope per plan 29: the whole diff against `main`; first an independent external review in an isolated clone, then a fresh-context pass on the separate-user check and the `_meta` rules. Each finding gets a decision by the CTO; a finding that would change a signed contract or decision stops for the board; at most three rounds. One reviewer route is unavailable for this phase (plan 29's note). Findings and decisions: PENDING.
+Round 1 (2026-12-19), each in an isolated clone with no remote; reports and proving tests kept outside the repo.
+- **Gemini** (whole diff, `60c9ea9`): 6 findings beyond the board's same-day decisions (which 29d and 29e had already built): (1) a hash-pinned launcher in a command-scoped `Defaults` read as not applying; (2) a `progressToken` past the 32-key cap still relayed; (3) a plan commit refused for D9 or supersession took a token or lost its record; (4) the gate's own Node refused when named `nodejs` or `node22`; (5) the reconcile's commit mapping; (6) a watch hold's rules. All verified (its 17 proving tests failed on the reviewed head) and fixed: fix15 (1, 4), fix16 (2, 3, 5, 6).
+- **Fresh Claude** (separate-user check and `_meta` rules, `0789e55`): F1 = Gemini's (1), plus `runchroot`; F2 an upstream's inherited working directory judged by nothing; F3 a missing absolute argument skipped (and `:` lists). All fixed in fix15. No `_meta` leak found (caller keys, result keys, progress across callers, evidence profiles, relay bounds). Probe on SDK 2.6.0: a task-augmented `tools/call` is ignored and run normally in build, wrap and proxy; a held tool stays held and runs once after approval; `tasks/*` answer `-32601`; HTTP not probed.
+- **Real sudo** (1.9.15p5, in a container, fix15): a digest written in `Defaults!` itself is a syntax error (that line is skipped, so Gemini's three direct cases never applied); a digest in a `Cmnd_Alias` applies when it matches (the real fail-open); other spellings of the launcher's path (`//`, `..`, `/./`, a linked directory) also apply. Any command-scoped `Defaults` path whose file name is the launcher's is now judged as possibly applying; vector 12 gains three cases matching real sudo.
+- **Nits left:** relative option paths of a declared program (2.1); a misbehaving upstream answering with a task handle is recorded `completed` with an empty result (passes no gate stage); `doas` numeric targets read by name (fails closed as `unreadable`); a lexical `inside()` for an outside file sink (not reachable with an absolute, link-free `journal.dir`); a missing relative argument that leaves the working directory (`../../tmp/x`).
+- **Wording:** draft §2.2's "or every engine's hits" for watch `rulesFired` read loosely for holds; the code follows §2.2's "what enforce would record" and §4's hold rule, and `docs/contracts.md` now says so.
+
+Round 2 (re-check of the fixes by both reviewers): PENDING.
 
 ## 7. Close-out items (2026-12-18)
 
@@ -101,7 +108,7 @@ PENDING, the board's call. Scope per plan 29: the whole diff against `main`; fir
 
 The page `docs/contracts.md` describes the code; the signed draft (`21A-CONTRACTS-DRAFT.md`) says less in these places. None contradicts it, none changes a signed format or a decision, and each is fail-closed: none turns a `fail` or `unreadable` into `pass`. The list is Appendix B.5 of `ADR-004-v1-HISTORY.md` (18 items) plus two additions from the CTO's notes.
 
-**Count: 22 items (18 from B.5, 4 added), of which item 18 is fixed in this plan (plan 29c, `9facc8b`), so 21 stand for sign-off. Items 21 and 22 were started by the board on 2026-12-18 ("start step 2").**
+**Count: 25 items (18 from B.5, 7 added), of which item 18 is fixed in this plan (plan 29c, `9facc8b`), so 24 stand. Items 21 and 22 were started by the board on 2026-12-18 ("start step 2"); items 1 to 22 were accepted by the board on 2026-12-19; items 23 to 25 come from review round 1 and wait for the board's sign-off.**
 
 | # | What the code does | Draft section | Source |
 |---|---|---|---|
@@ -128,6 +135,10 @@ The page `docs/contracts.md` describes the code; the signed draft (`21A-CONTRACT
 
 | 21 | **(added, 29a)** A result `_meta` key is a host-action key on its last non-empty `/` segment (`x/www_authenticate/` is removed) | 3.7 | 21A-29a; `src/meta/result.ts` |
 | 22 | **(added, 29a)** A declared upstream's absolute paths inside options before `--` are judged as absolute arguments (the amendment said "an argument that carries a path inside an option isn't a path"); false positives listed in section 7 | Amendment (board, 2026-12-16), "What the operator vouches for" | 21A-29a; `src/enforce/checks/upstream.ts` (`optionPaths`) |
+
+| 23 | **(added, review round 1)** A command-scoped `Defaults` whose command path has the launcher's file name, in any spelling or behind a digest, is judged as possibly applying; a digest written in `Defaults!` itself is refused | 1.4 (`sudo`) | fix15 `e1739ef`; `src/enforce/sudo/judge.ts`, `sudoers.ts` |
+| 24 | **(added, review round 1)** An upstream's inherited working directory (`launcher.cwd`) is judged like a given `cwd` | 1.3 | fix15 `1a5ec0f`; `src/enforce/checks/upstream.ts` |
+| 25 | **(added, review round 1)** An absolute argument that doesn't exist yet is judged with the journal directory's may-not-exist-yet rule, and `:` lists are split (the draft judges existing paths only). False positives, fail-closed: `/tmp/out.json` (fails `mode`); two missing levels (`/srv/app/out/today.json`, `/api/v1`); a path through a file; a missing path inside a code tree | 1.3 | fix15 `b69ab45`; `src/enforce/checks/upstream.ts` |
 
 Not in this list, because the code does what the draft says (the host-action rule was here until 29a tightened it: item 21), the board's call, section 9 item 7).
 
