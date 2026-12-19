@@ -377,7 +377,7 @@ function args(cursor: Cursor): Command['args'] {
 
 /**
  * One `Cmnd`: `!`s, an optional digest list, then a path (with arguments), a directory, a regular expression,
- * `sudoedit`, `list`, `ALL` or an alias. `withArgs: false` for `Defaults!`, whose commands take none.
+ * `sudoedit`, `list`, `ALL` or an alias. `withArgs: false` for `Defaults!`, whose commands take no arguments and no digest.
  */
 function command(cursor: Cursor, withArgs: boolean): Command {
   let negated = negations(cursor);
@@ -399,6 +399,10 @@ function command(cursor: Cursor, withArgs: boolean): Command {
   // A digest only narrows what may run; `!`s may follow it (`Cmnd ::= Digest_List? '!'* command`).
   if (digests > 0 && negations(cursor)) negated = !negated;
   const digest = digests > 0;
+  // sudo 1.9.15 refuses a digest in `Defaults!`'s own list (21A-fix15): after one, its lexer reads the command as taking
+  // arguments, so the parameters become arguments and `visudo` reports a syntax error. So does this reader. A digest in a
+  // `Cmnd_Alias`, which `Defaults!` may name, is read.
+  if (digest && !withArgs) throw new SyntaxError_();
   const char = cursor.peek();
   if (char === '^') return { negated, kind: 'regex', value: regex(cursor), args: withArgs ? args(cursor) : 'any', digest };
   if (char === '/') {

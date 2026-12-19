@@ -500,7 +500,7 @@ describe('EN-13b-2: the refused list, which a mistaken listing doesn\'t override
       D.refused('files', '/opt/mcpack-upstream/bin/run'),
     );
     expect(judge(fs(), { command: '/opt/tools/py', args: [] }).upstream).toBe(D.refused('files', '/opt/tools/py'));
-    // As given: /usr/bin/python3 is refused before it is resolved.
+    // As given: /usr/bin/python3 is refused by its own name (it doesn't lead to the gate's Node).
     expect(judge(fs(), { command: '/usr/bin/python3', args: [] }).upstream).toBe(D.refused('files', '/usr/bin/python3'));
   });
 
@@ -510,6 +510,75 @@ describe('EN-13b-2: the refused list, which a mistaken listing doesn\'t override
     expect(result.upstream).toBe(D.refused('files', '/usr/bin/timeout'));
     expect(fs.lstats).not.toContain('/srv/mcpack-gate/private/run.py');
     expect(fs.headerReads).toEqual([]);
+  });
+});
+
+/**
+ * 21A-fix15 (review round 1, finding 4). On Debian and Ubuntu `/usr/bin/node` links to `/usr/bin/nodejs`, so the gate's
+ * `process.execPath` is `/usr/bin/nodejs`; a versioned install may be `node22`. A command that leads to the gate's own
+ * Node is the Node form, judged by its rules, whatever the name: the refused list is the native form's.
+ */
+describe('21A-fix15: the gate\'s own Node by another name (nodejs, node22) is the Node form', () => {
+  /** This machine's Node at `/usr/bin/<name>`, with `/usr/bin/node` a link to it (Debian's layout). */
+  const machine = (name = 'nodejs'): FakeFs => healthy().program(`/usr/bin/${name}`).link('/usr/bin/node', name);
+  const gateNode = (name = 'nodejs'): Partial<PathFacts> => ({ execPath: `/usr/bin/${name}` });
+
+  it('the review\'s two cases pass upstream, owner and mode: /usr/bin/node linked to nodejs, and node22', () => {
+    expect(judge(machine(), { command: '/usr/bin/node' }, REFERENCE, gateNode())).toEqual(PASS);
+    const node22 = healthy().program('/usr/bin/node22');
+    expect(judge(node22, { command: '/usr/bin/node22' }, REFERENCE, gateNode('node22'))).toEqual(PASS);
+  });
+
+  it('by the file\'s own name, or by a link of any name: the Node form, with no header read', () => {
+    for (const [fs, command] of [
+      [machine(), '/usr/bin/nodejs'],
+      [machine().link('/opt/tools/node22', '/usr/bin/nodejs'), '/opt/tools/node22'],
+      [machine().link('/opt/tools/python3', '/usr/bin/node'), '/opt/tools/python3'],
+    ] as const) {
+      expect(judge(fs, { command }, REFERENCE, gateNode()), command).toEqual(PASS);
+      expect(fs.headerReads, command).toEqual([]);
+    }
+    // The selected Node's own library folder is judged, as for `node`.
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, command: '/usr/bin/nodejs' }]), machine().io(gateNode())).trusted).toContainEqual({
+      path: '/usr/lib/node',
+      kind: 'tree',
+      optional: true,
+    });
+  });
+
+  it('the Node form\'s rules apply: the option allow-list, the entry point inside upstreamCode, the arguments', () => {
+    const run = (args: string[], fs = machine()): string => judge(fs, { command: '/usr/bin/nodejs', args }, REFERENCE, gateNode()).upstream;
+    expect(run(['-e', 'process.exit()'])).toBe(D.option('files', '-e'));
+    expect(run(['--import=/home/agent/x.mjs', '/opt/mcpack-upstream/server.js'])).toBe(D.option('files', '--import=/home/agent/x.mjs'));
+    expect(run(['/home/agent/server.js'])).toBe(D.entry('files', '/home/agent/server.js'));
+    expect(run([])).toBe(D.entry('files', NO_ENTRY_POINT));
+    expect(run(['/opt/mcpack-upstream/server.js', '/home/agent/notes.txt'])).toBe(D.argument('files', '/home/agent/notes.txt', AGENT));
+    expect(run(['--no-warnings', '/opt/mcpack-upstream/server.js'])).toBe('pass');
+  });
+
+  it('a different file named nodejs or node22 is still refused, as given and as resolved', () => {
+    for (const command of ['/opt/tools/nodejs', '/opt/node22/bin/node22']) {
+      const named = withCode(['/opt/mcpack-upstream', command]);
+      expect(judge(machine().program(command), { command }, named, gateNode()).upstream, command).toBe(D.refused('files', command));
+      expect(judge(healthy().program(command), { command }, named).upstream, command).toBe(D.refused('files', command));
+    }
+    const linked = machine().program('/opt/other/nodejs').link('/opt/tools/run', '/opt/other/nodejs');
+    expect(judge(linked, { command: '/opt/tools/run' }, withCode(['/opt/mcpack-upstream', '/opt/tools/run']), gateNode()).upstream).toBe(
+      D.refused('files', '/opt/tools/run'),
+    );
+    // The gate's Node is /usr/bin/node: /usr/bin/nodejs beside it is another file.
+    expect(judge(machine().program('/usr/bin/node'), { command: '/usr/bin/nodejs' }).upstream).toBe(D.refused('files', '/usr/bin/nodejs'));
+  });
+
+  it('a refused name that can\'t be resolved is refused by name, as before', () => {
+    const fs = healthy().program('/opt/locked/node22');
+    fs.lstatErrors.set('/opt/locked', 'EACCES');
+    expect(judge(fs, { command: '/opt/locked/node22' }, withCode(['/opt/mcpack-upstream', '/opt/locked/node22'])).upstream).toBe(D.refused('files', '/opt/locked/node22'));
+  });
+
+  it('a declared program is unchanged: the gate\'s Node by another name, declared, is the operator\'s word', () => {
+    const declared: EnforceConfig = { ...REFERENCE, declaredPrograms: [{ upstream: 'files', program: '/usr/bin/nodejs', code: ['/opt/mcpack-upstream'] }] };
+    expect(judge(machine(), { command: '/usr/bin/node' }, declared, gateNode()).upstream).toBe(D.declared('files', '/usr/bin/nodejs'));
   });
 });
 
@@ -589,13 +658,14 @@ describe('EN-13b-3: the Node form\'s options and entry point (§1.2\'s allow-lis
 // ─── The code trees ────────────────────────────────────────────────────────────
 
 describe('EN-13b-4: the upstream\'s code trees join the trusted set (§1.3; §1.4 "The trusted set")', () => {
-  it('the sets the reference adds: the root, the selected Node\'s lib/node, the entry point and its directory', () => {
+  it('the sets the reference adds: the root, the working directory, the selected Node\'s lib/node, the entry point and its directory', () => {
     const fs = healthy();
     const launch = upstreamLaunch(inputOf([UPSTREAM]), fs.io());
     expect(launch).toEqual({
       failure: undefined,
       trusted: [
         { path: '/opt/mcpack-upstream', kind: 'tree' },
+        { path: '/srv/mcpack-gate', kind: 'leaf' },
         { path: '/usr/lib/node', kind: 'tree', optional: true },
         { path: '/opt/mcpack-upstream/server.js', kind: 'leaf' },
         { path: '/opt/mcpack-upstream', kind: 'tree', nodeScope: true },
@@ -672,8 +742,59 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
     expect(judge(healthy().file('/srv/mcpack-gate/data.json', GATE, 0o644), after('/srv/mcpack-gate/data.json')).mode).toMatch(/^\/srv\/mcpack-gate\/data\.json /);
   });
 
-  it('what isn\'t an existing path is skipped: options, words, a missing file, a path through a file', () => {
-    expect(judge(healthy(), after('--port=8080', 'stdio', '/srv/mcpack-gate/missing.json', '/opt/mcpack-upstream/server.js/x', ''))).toEqual(PASS);
+  it('a relative argument that isn\'t an existing path is skipped: options, words', () => {
+    expect(judge(healthy(), after('--port=8080', 'stdio', 'nothing/here', ''))).toEqual(PASS);
+  });
+
+  // 21A-fix15 (review round 1, Claude's F3): a missing absolute argument was skipped, so the agent could create it
+  // after the check. It is judged now as the journal directory is before creation: a private leaf that may not exist yet.
+  describe('21A-fix15: a missing absolute argument is judged as a path that may not exist yet', () => {
+    it('the review\'s case: missing under a world-writable /tmp fails mode, as the existing file does', () => {
+      const tmp = (): FakeFs => healthy().dir('/tmp', 0, 0o1777);
+      expect(judge(tmp().file('/tmp/up.json', GATE, 0o600), after('--config', '/tmp/up.json')).mode).toBe('/tmp is writable by group or others');
+      expect(judge(tmp(), after('--config', '/tmp/up.json'))).toEqual({ upstream: 'pass', owner: 'pass', mode: '/tmp is writable by group or others' });
+    });
+
+    it('it joins the private set as may-be-missing; under root\'s directory, or the gate user\'s 0700 one, it passes', () => {
+      const args = after('/srv/mcpack-gate/missing.json', '/srv/mcpack-gate/private/out.json');
+      expect(upstreamLaunch(inputOf([{ ...UPSTREAM, ...args }]), healthy().io()).private).toEqual([
+        { path: '/srv/mcpack-gate/missing.json', kind: 'leaf', mayBeMissing: true },
+        { path: '/srv/mcpack-gate/private/out.json', kind: 'leaf', mayBeMissing: true },
+      ]);
+      expect(judge(healthy(), args)).toEqual(PASS);
+      // Directly under `/` too: `/` is root's (a URL path such as /api).
+      expect(judge(healthy(), after('/api'))).toEqual(PASS);
+    });
+
+    it('its parent decides: another user\'s fails owner; the gate user\'s readable by others fails mode', () => {
+      expect(judge(healthy(), after('/home/agent/later.json')).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+      expect(judge(healthy().dir('/srv/shared', GATE, 0o775), after('/srv/shared/later.json')).mode).toBe('/srv/shared is writable by group or others');
+    });
+
+    it('two missing components, a path through a file, a missing path inside a code tree: each fails', () => {
+      const unexaminable = (path: string, code: string): string => `${path} can't be examined (${code})`;
+      expect(judge(healthy(), after('/srv/mcpack-gate/out/today.json'))).toEqual({
+        upstream: 'pass',
+        owner: unexaminable('/srv/mcpack-gate/out', 'ENOENT'),
+        mode: unexaminable('/srv/mcpack-gate/out', 'ENOENT'),
+      });
+      expect(judge(healthy(), after('/api/v1')).owner).toBe(unexaminable('/api', 'ENOENT'));
+      // Through the agent's file: it could make it a directory. Through root's: refused all the same.
+      expect(judge(healthy(), after('/home/agent/notes.txt/x')).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+      expect(judge(healthy(), after('/opt/mcpack-upstream/server.js/x')).owner).toBe(unexaminable('/opt/mcpack-upstream/server.js', 'ENOTDIR'));
+      // What the upstream would create there would be the gate user's, inside root's code.
+      expect(judge(healthy(), after('/opt/mcpack-upstream/cache.json')).owner).toBe(unexaminable('/opt/mcpack-upstream/cache.json', 'in the trusted set'));
+    });
+
+    it('a list (`/a.jar:/b.jar`): each absolute part is judged as an absolute argument; the whole only when it exists', () => {
+      const files = (): FakeFs => healthy().file('/home/agent/x.jar', AGENT).file('/opt/mcpack-upstream/a.jar');
+      expect(judge(files(), after('/opt/mcpack-upstream/a.jar:/home/agent/x.jar')).upstream).toBe(D.argument('files', '/home/agent/x.jar', AGENT));
+      expect(judge(files(), after('/opt/mcpack-upstream/a.jar:/opt/mcpack-upstream/server.js'))).toEqual(PASS);
+      expect(judge(files().dir('/tmp', 0, 0o1777), after('/opt/mcpack-upstream/a.jar:/tmp/x.jar')).mode).toBe('/tmp is writable by group or others');
+      expect(judge(files(), after('/nowhere:/home/agent/later.jar')).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+      // A relative part isn't judged, nor is a relative list: a URL (`https://host/x`) isn't split.
+      expect(judge(files(), after('/opt/mcpack-upstream/a.jar:lib', 'https://example.com/api/v1', 'lib:/home/agent/x.jar'))).toEqual(PASS);
+    });
   });
 
   it('a relative argument is resolved against the working directory, both as the kernel and as path.resolve read it', () => {
@@ -727,6 +848,39 @@ describe('EN-13b-6: the environment and the working directory (§1.2, §1.3)', (
     // Another user's: owner fails it as a private path; the gate user's with group access: mode.
     expect(judge(healthy(), { cwd: '/home/agent' }).owner).toBe(`/home/agent belongs to user ${AGENT}, not user ${GATE}`);
     expect(judge(healthy().dir('/srv/shared', GATE, 0o755), { cwd: '/srv/shared' }).mode).toMatch(/^\/srv\/shared /);
+  });
+
+  // 21A-fix15 (review round 1, Claude's F2): with no upstream `cwd` the upstream runs in `launcher.cwd`, which nothing
+  // judged (`launcher` only checks the gate runs there). It is judged now by the same rule as a given `cwd`.
+  describe('21A-fix15: the inherited working directory (launcher.cwd) is judged as a given cwd is', () => {
+    const atCwd = (cwd: string): EnforceConfig => ({ ...REFERENCE, launcher: { ...REFERENCE.launcher, cwd } });
+    const agentTmp = (): FakeFs => healthy().dir('/tmp', 0, 0o1777).dir('/tmp/agent', AGENT, 0o777);
+
+    it('the review\'s case: an agent\'s directory fails owner, inherited as when given', () => {
+      expect(judge(agentTmp(), { cwd: '/tmp/agent' }, atCwd('/tmp/agent'), { cwd: '/tmp/agent' }).owner).toBe(`/tmp/agent belongs to user ${AGENT}, not user ${GATE}`);
+      expect(judge(agentTmp(), {}, atCwd('/tmp/agent'), { cwd: '/tmp/agent' }).owner).toBe(`/tmp/agent belongs to user ${AGENT}, not user ${GATE}`);
+    });
+
+    it('root\'s joins the trusted set, the gate user\'s the private set; each set\'s rules then apply', () => {
+      expect(upstreamLaunch(inputOf([UPSTREAM]), healthy().io()).trusted).toContainEqual({ path: '/srv/mcpack-gate', kind: 'leaf' });
+      expect(judge(healthy())).toEqual(PASS);
+      // Root's but group-writable: mode. Root's under a world-writable /tmp: mode, its component.
+      expect(judge(healthy().dir('/srv/mcpack-gate', 0, 0o775)).mode).toMatch(/^\/srv\/mcpack-gate /);
+      const fs = (): FakeFs => healthy().dir('/srv/mcpack-gate/private', GATE, 0o700);
+      const atPrivate = atCwd('/srv/mcpack-gate/private');
+      expect(upstreamLaunch(inputOf([UPSTREAM], atPrivate), fs().io({ cwd: '/srv/mcpack-gate/private' })).private).toEqual([
+        { path: '/srv/mcpack-gate/private', kind: 'leaf' },
+      ]);
+      expect(judge(fs(), {}, atPrivate, { cwd: '/srv/mcpack-gate/private' })).toEqual(PASS);
+      // The gate user's, readable by others: mode, as a given cwd.
+      expect(judge(healthy().dir('/srv/shared', GATE, 0o755), {}, atCwd('/srv/shared'), { cwd: '/srv/shared' }).mode).toMatch(/^\/srv\/shared /);
+    });
+
+    it('a given cwd is judged in its place: the inherited one isn\'t added beside it', () => {
+      const launch = upstreamLaunch(inputOf([{ ...UPSTREAM, cwd: '/opt/mcpack-upstream' }]), healthy().io());
+      expect(launch.trusted).toContainEqual({ path: '/opt/mcpack-upstream', kind: 'leaf' });
+      expect(launch.trusted).not.toContainEqual({ path: '/srv/mcpack-gate', kind: 'leaf' });
+    });
   });
 });
 
@@ -1002,13 +1156,14 @@ describe('EN-13c-1: a declared program passes as declared; the same upstream wit
     expect(judge(fs(), { command, args: ['--stdio'] }).upstream).toBe(D.notNamed('files', command));
   });
 
-  it('the paths it adds: the program as a leaf, each code path as a tree, a file entry\'s directory as a tree, the arguments by owner', () => {
+  it('the paths it adds: the working directory and the program as leaves, each code path as a tree, a file entry\'s directory as a tree, the arguments by owner', () => {
     const launch = upstreamLaunch(inputOf([BILLING], declaring(BILLING_DECLARED)), withPerl().io());
     expect(launch).toEqual({
       failure: undefined,
       declared: D.declared('billing', '/usr/bin/perl5.38.2'),
       trusted: [
         { path: '/opt/mcpack-upstream', kind: 'tree' },
+        { path: '/srv/mcpack-gate', kind: 'leaf' },
         { path: '/usr/bin/perl5.38.2', kind: 'leaf' },
         { path: '/opt/billing/server.pl', kind: 'tree' },
         { path: '/opt/billing', kind: 'tree' },
@@ -1262,8 +1417,11 @@ describe('EN-29a-1: an absolute path inside a declared upstream\'s option is jud
     expect(run(args, fs().file('/srv/mcpack-gate/billing.json', GATE, 0o644)).mode).toMatch(/^\/srv\/mcpack-gate\/billing\.json /);
   });
 
-  it('what isn\'t an existing path is skipped, as for an argument: a missing path (--prefix=/api), a path through a file', () => {
-    expect(run(['/opt/billing/server.pl', '--prefix=/api', '-I/opt/billing/server.pl/x', '--data=/srv/mcpack-gate/missing'], machine())).toEqual(passing());
+  it('a missing path is judged as for an argument (21A-fix15): it may not exist yet, so its parent decides', () => {
+    expect(run(['/opt/billing/server.pl', '--prefix=/api', '--data=/srv/mcpack-gate/missing'], machine())).toEqual(passing());
+    expect(run(['/opt/billing/server.pl', '--out=/tmp/later.json'], machine().dir('/tmp', 0, 0o1777)).mode).toBe('/tmp is writable by group or others');
+    expect(run(['/opt/billing/server.pl', '-I/home/agent/later'], machine()).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+    expect(run(['/opt/billing/server.pl', '-I/opt/billing/server.pl/x'], machine()).owner).toBe("/opt/billing/server.pl can't be examined (ENOTDIR)");
   });
 
   it('a path that can\'t be examined fails closed, as for an argument', () => {
@@ -1286,9 +1444,15 @@ describe('EN-29a-1: an absolute path inside a declared upstream\'s option is jud
     expect(run(['-I', '/home/agent/lib', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
   });
 
-  it('not read as a path: a relative value, a URL, a value that doesn\'t start with /, a long option without =, a word with =, a list', () => {
-    const args = ['-Ilib', '--lib=lib', '--import=file:///home/agent/lib', '--lib=:/home/agent/lib', '--lib/home/agent/lib', 'LIB=/home/agent/lib', '-_/home/agent/lib', '-/home/agent/lib', '--lib=/nowhere:/home/agent/lib'];
+  it('not read as a path: a relative value, a URL, a value that doesn\'t start with /, a long option without =, a word with =', () => {
+    const args = ['-Ilib', '--lib=lib', '--import=file:///home/agent/lib', '--lib=:/home/agent/lib', '--lib/home/agent/lib', 'LIB=/home/agent/lib', '-_/home/agent/lib', '-/home/agent/lib'];
     expect(run([...args, '/opt/billing/server.pl'], machine())).toEqual(passing());
+  });
+
+  it('a list value (`--lib=/a:/b`): each absolute part is judged, as for an argument (21A-fix15)', () => {
+    expect(run(['--lib=/nowhere:/home/agent/lib', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
+    expect(run(['-I/opt/billing:/home/agent/lib', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
+    expect(run(['--lib=/opt/billing:/opt/billing/lib', '/opt/billing/server.pl'], machine())).toEqual(passing());
   });
 
   it('the first failure, in order: each argument\'s own reading, then the paths inside it, argument by argument', () => {

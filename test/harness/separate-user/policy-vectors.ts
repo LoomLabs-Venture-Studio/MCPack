@@ -3,7 +3,8 @@
  * `doas` reader", §1.11; CTO note 1 on `sudo.conf`).
  *
  * For each compared case of {@link SUDO_VECTORS} (every vector but the parser-only rows 10, 11, 13, 16, 20, 26, 28 and
- * 29) it stages the case's policy, and nothing else, under its own policy root, then:
+ * 29) it stages the case's policy, and nothing else, under its own policy root (`<L:sha256>` filled with the installed
+ * probe's SHA-256, so a digest in the policy matches it), then:
  * - runs `mcpack enforce check --gate-user mcpack-gate --policy-root <root> --wrapper <L> --json` and takes the `sudo`
  *   entry, which must be the case's `expected`;
  * - asks each of the case's native questions of the real tool: `sudo -n -l -U <subject> -u|-g mcpack-gate <cmd> [x]`
@@ -24,11 +25,12 @@
  * Never run them on a workstation.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SUDO_VECTORS, fillVector } from '../../support/sudo-vectors.js';
-import type { NativeQuestion, SudoStatus, SudoVector, SudoVectorCase } from '../../support/sudo-vectors.js';
+import type { NativeQuestion, SudoStatus, SudoVector, SudoVectorCase, VectorValues } from '../../support/sudo-vectors.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '../../..');
@@ -78,11 +80,19 @@ export function parseQuestion(question: string): ParsedQuestion {
 }
 
 /** What fills the vectors' placeholders, and where the case's `doas.conf` is staged. */
-export interface QueryValues {
-  readonly launcher: string;
-  readonly gateUid: number;
+export interface QueryValues extends VectorValues {
   /** The staged `doas.conf` (`doas -C` reads it as the subject). */
   readonly doasFile: string;
+}
+
+/** A file's SHA-256 in hex: what `sudoers` writes after `sha256:`. */
+export function fileSha256(path: string): string {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+/** The probe's SHA-256: `<L:sha256>` (the runner installs these bytes at {@link PROBE_PATH}). */
+export function probeSha256(): string {
+  return fileSha256(join(HERE, 'probe.sh'));
 }
 
 /** A native query, built: whom it runs as, its argument list, and the environment it gets (a probe's markers). */
@@ -149,7 +159,7 @@ export function answerMatches(expected: string, answer: string): boolean {
 }
 
 /** A case's policy, staged under `root` exactly as the vector names it (a path not named is missing). Returns the files written. */
-export function stagePolicy(root: string, item: SudoVectorCase, values: Pick<QueryValues, 'launcher' | 'gateUid'>): readonly string[] {
+export function stagePolicy(root: string, item: SudoVectorCase, values: VectorValues): readonly string[] {
   if (item.directories !== undefined) throw new Error('policy-vectors: a compared case with a directory listing (parser-only rows have those)');
   const written: string[] = [];
   for (const [path, lines] of Object.entries(item.files)) {
@@ -295,7 +305,7 @@ function writeSummary(rows: readonly Row[], extra: readonly string[]): void {
 function nativeForms(): number {
   refuseOutsideCi('--native-forms');
   installProbe();
-  const values = { launcher: PROBE_PATH, gateUid: idOf('mcpack-gate') };
+  const values = { launcher: PROBE_PATH, gateUid: idOf('mcpack-gate'), launcherSha256: fileSha256(PROBE_PATH) };
   const base = workDir('forms');
   let failed = false;
   try {
@@ -324,7 +334,7 @@ function nativeForms(): number {
 function runAll(): number {
   refuseOutsideCi('--run');
   installProbe();
-  const values = { launcher: PROBE_PATH, gateUid: idOf('mcpack-gate') };
+  const values = { launcher: PROBE_PATH, gateUid: idOf('mcpack-gate'), launcherSha256: fileSha256(PROBE_PATH) };
   const base = workDir('vectors');
   const nss = existsSync('/etc/nsswitch.conf') ? (readFileSync('/etc/nsswitch.conf', 'utf8').split('\n').find((line) => /^\s*sudoers\s*:/.test(line)) ?? '(no sudoers line)') : '(no file)';
   out(`policy-vectors: this runner's /etc/nsswitch.conf sudoers line: ${nss}; sudo ${execFileSync(SUDO, ['-V'], { encoding: 'utf8' }).split('\n')[0]}; doas at ${DOAS}`);
@@ -400,7 +410,7 @@ function runAll(): number {
 
 /** `--dry-run`: what `--run` would stage and ask, with the fixture's gate ID; nothing runs and nothing changes. */
 function dryRun(): number {
-  const values = { launcher: PROBE_PATH, gateUid: 1990, doasFile: '<root>/etc/doas.conf' };
+  const values = { launcher: PROBE_PATH, gateUid: 1990, launcherSha256: probeSha256(), doasFile: '<root>/etc/doas.conf' };
   out(`policy-vectors (dry run): the probe is installed at ${PROBE_PATH}; each case's policy is staged under its own root`);
   for (const item of comparedCases()) {
     const files = Object.keys(item.case.files).join(', ');

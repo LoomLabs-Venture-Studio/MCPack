@@ -28,7 +28,9 @@ import { GRANT, SECURE_PATH, SUDO_VECTORS, fillVector } from './support/sudo-vec
 
 const L = '/usr/local/sbin/mcpack-gate-launcher';
 const GATE_UID = 1990;
-const fill = (text: string): string => fillVector(text, { launcher: L, gateUid: GATE_UID });
+/** The launcher file's digest in the fixtures: any 64 hex digits (the reader never reads the file). */
+const L_SHA256 = '0123456789abcdef'.repeat(4);
+const fill = (text: string): string => fillVector(text, { launcher: L, gateUid: GATE_UID, launcherSha256: L_SHA256 });
 const ENFORCE = { ...enforceFixture(), launcher: { ...enforceFixture().launcher, wrapper: L } };
 const SNAPSHOT = readEnforceConfig(ENFORCE)!;
 
@@ -109,6 +111,7 @@ describe('EN-14a: vectors 1 to 29 through the seam (draft §1.4)', () => {
     const text = JSON.stringify(SUDO_VECTORS);
     for (const name of ['mcpack-gate', 'mcpack-agent', 'mcpack-admin', '%mcpack-admins', ':mcpack-wheel', '#<g>', '<L>']) expect(text).toContain(name);
     expect(fill('(#<g>) <L>')).toBe(`(#${GATE_UID}) ${L}`);
+    expect(fill('sha256:<L:sha256> <L>')).toBe(`sha256:${L_SHA256} ${L}`);
     // Vector 3 is compared both without and with secure_path.
     const three = SUDO_VECTORS[2]!;
     expect(three.cases.map((one) => [one.expected, (one.files[SUDOERS] as readonly string[]).includes(SECURE_PATH)])).toEqual([
@@ -742,6 +745,82 @@ describe('EN-14i: Defaults, where they apply (sure, may, no)', () => {
     expect(withGrant('Defaults    secure_path = /sbin:/bin')).toBe('pass');
     expect(withGrant('Defaults secure_path="/a b", env_keep+="TZ"')).toBe('pass');
     expect(withGrant('Defaults secure_path="/a\\"b\\\\c\\x41"')).toBe('pass');
+  });
+});
+
+/**
+ * 21A-fix15 (review round 1, finding 1). sudo 1.9.15p5, run on a staged policy, applies `Defaults!LAUNCH <loosening>`
+ * when `Cmnd_Alias LAUNCH = sha256:<hex> <L>` and the digest is the file's, and `Defaults!<another spelling of L>`
+ * (`//`, `..`, `/./`, a linked directory): it compares the base name, then the directory resolved, then the file. It
+ * refuses a digest written in `Defaults!` itself (`visudo`: syntax error) and reads the rest of the file.
+ */
+describe('21A-fix15: a command-scoped Defaults that may name the launcher applies (a digest, another spelling)', () => {
+  const SHA = `sha256:${'0123456789abcdef'.repeat(4)}`;
+  const LOOSENINGS = ['!env_reset', 'env_keep += "NODE_OPTIONS"', '!secure_path', 'setenv', 'runchroot=*', 'runchroot=/srv', 'env_file=/etc/mcpack.env'];
+
+  it('the reviews\' lines fail (round 1: Gemini\'s four, and Claude\'s runchroot=*)', () => {
+    expect(statusOf(sudoers(SECURE_PATH, `Defaults!${SHA} <L> !env_reset`, GRANT))).toBe('fail');
+    expect(statusOf(sudoers(SECURE_PATH, `Defaults!${SHA} <L> env_keep += "NODE_OPTIONS"`, GRANT))).toBe('fail');
+    expect(statusOf(sudoers(SECURE_PATH, `Defaults!${SHA} <L> !secure_path`, GRANT))).toBe('fail');
+    expect(statusOf(sudoers(SECURE_PATH, `Cmnd_Alias LAUNCH = ${SHA} <L>`, 'Defaults!LAUNCH setenv', GRANT))).toBe('fail');
+    // The agent would pick its own root, holding a copy of the launcher (same digest) and its own Node.
+    expect(statusOf(sudoers(SECURE_PATH, `Defaults!sha256:${'a'.repeat(64)} <L> runchroot=*`, GRANT))).toBe('fail');
+    expect(statusOf(sudoers(SECURE_PATH, `Cmnd_Alias LAUNCH = sha256:${'a'.repeat(64)} <L>`, 'Defaults!LAUNCH runchroot=*', GRANT))).toBe('fail');
+  });
+
+  it('through a Cmnd_Alias whose launcher carries a digest: each loosening applies', () => {
+    for (const param of LOOSENINGS) {
+      expect(sudoers(SECURE_PATH, `Cmnd_Alias LAUNCH = ${SHA} <L>`, `Defaults!LAUNCH ${param}`, GRANT), param).toEqual(fail(LETS(SUDOERS, 4)));
+    }
+    for (const alias of [`Cmnd_Alias LAUNCH = ${SHA}, sha224:${'b'.repeat(56)} <L>`, `Cmnd_Alias LAUNCH = sha512:${'A'.repeat(86)}== <L>`, `Cmnd_Alias LAUNCH = /bin/true, ${SHA} <L>`]) {
+      expect(sudoers(SECURE_PATH, alias, 'Defaults!LAUNCH setenv', GRANT), alias).toEqual(fail(LETS(SUDOERS, 4)));
+    }
+    // An alias of the alias, and a negated alias negated again.
+    expect(sudoers(SECURE_PATH, `Cmnd_Alias INNER = ${SHA} <L>`, 'Cmnd_Alias LAUNCH = INNER', 'Defaults!LAUNCH setenv', GRANT)).toEqual(fail(LETS(SUDOERS, 5)));
+    expect(sudoers(SECURE_PATH, `Cmnd_Alias NOT = !${SHA} <L>`, 'Defaults!!NOT setenv', GRANT)).toEqual(fail(LETS(SUDOERS, 4)));
+    // secure_path counts only where it surely applies, and a digest is never sure.
+    expect(sudoers(`Cmnd_Alias LAUNCH = ${SHA} <L>`, 'Defaults!LAUNCH secure_path="/usr/bin"', GRANT)).toEqual(fail(LETS(SUDOERS, 3)));
+  });
+
+  it('written in Defaults! itself, a digest is a line sudo 1.9.15 refuses, and so does the reader: can\'t be judged', () => {
+    for (const line of [
+      ...LOOSENINGS.map((param) => `Defaults!${SHA} <L> ${param}`),
+      `Defaults! ${SHA} <L> !env_reset`,
+      `Defaults!${SHA} ALL !env_reset`,
+      `Defaults!${SHA} <L>, /bin/true !env_reset`,
+      `Defaults!/bin/true, ${SHA} <L> !env_reset`,
+      `Defaults!${SHA} /usr/bin/id lecture`,
+    ]) {
+      expect(sudoers(SECURE_PATH, line, GRANT), line).toEqual(fail(UNJUDGED(SUDOERS, 2)));
+    }
+    // A digest in a Cmnd_Alias or a grant is still read.
+    expect(sudoers(SECURE_PATH, `Cmnd_Alias LAUNCH = ${SHA} <L> ""`, 'mcpack-agent ALL=(mcpack-gate) LAUNCH')).toEqual(PASS);
+    expect(sudoers(SECURE_PATH, `mcpack-agent ALL=(mcpack-gate) ${SHA} <L> ""`)).toEqual(PASS);
+  });
+
+  it('another spelling of the launcher\'s path applies: sudo matches the base name, then the directory resolved', () => {
+    for (const path of [
+      '/<L>',
+      '/usr/local//sbin/mcpack-gate-launcher',
+      '/usr/local/sbin/../sbin/mcpack-gate-launcher',
+      '/usr/local/./sbin/mcpack-gate-launcher',
+      '/opt/sbin-link/mcpack-gate-launcher',
+      '/opt/MCPACK-GATE-LAUNCHER',
+    ]) {
+      for (const param of ['!env_reset', 'setenv']) expect(sudoers(SECURE_PATH, `Defaults!${path} ${param}`, GRANT), `${path} ${param}`).toEqual(fail(LETS(SUDOERS, 3)));
+    }
+    expect(sudoers(SECURE_PATH, 'Cmnd_Alias LAUNCH = /usr/local//sbin/mcpack-gate-launcher', 'Defaults!LAUNCH setenv', GRANT)).toEqual(fail(LETS(SUDOERS, 4)));
+    expect(sudoers(SECURE_PATH, 'Defaults!/bin/sh, /<L> !env_reset', GRANT)).toEqual(fail(LETS(SUDOERS, 3)));
+    // Another spelling may apply, so secure_path written on it isn't sure.
+    expect(sudoers('Defaults!/<L> secure_path="/usr/bin"', GRANT)).toEqual(fail(LETS(SUDOERS, 2)));
+  });
+
+  it('a path with another base name, digest or not, surely isn\'t the launcher: still no', () => {
+    expect(sudoers(SECURE_PATH, `Cmnd_Alias OTHER = ${SHA} /usr/bin/id`, 'Defaults!OTHER setenv', GRANT)).toEqual(PASS);
+    expect(sudoers(SECURE_PATH, 'Defaults!/opt/mcpack-gate-launcher2, /usr/local/sbin/mcpack-gate !env_reset', GRANT)).toEqual(PASS);
+    expect(sudoers(SECURE_PATH, 'Defaults!/opt/other-name !env_reset', GRANT)).toEqual(PASS);
+    // The exact path, no digest, still surely applies: its secure_path counts.
+    expect(sudoers('Defaults!<L> secure_path="/usr/bin"', GRANT)).toEqual(PASS);
   });
 });
 
