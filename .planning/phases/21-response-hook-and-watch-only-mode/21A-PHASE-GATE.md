@@ -93,7 +93,9 @@ Round 1 (2026-12-19), each in an isolated clone with no remote; reports and prov
 - **Nits left:** relative option paths of a declared program (2.1); a misbehaving upstream answering with a task handle is recorded `completed` with an empty result (passes no gate stage); `doas` numeric targets read by name (fails closed as `unreadable`); a lexical `inside()` for an outside file sink (not reachable with an absolute, link-free `journal.dir`); a missing relative argument that leaves the working directory (`../../tmp/x`).
 - **Wording:** draft §2.2's "or every engine's hits" for watch `rulesFired` read loosely for holds; the code follows §2.2's "what enforce would record" and §4's hold rule, and `docs/contracts.md` now says so.
 
-Round 2 (re-check of the fixes by both reviewers): PENDING.
+Round 2 (2026-12-19, the fix diff `0789e55..f07cd1a`): both reviewers found all round-1 findings fixed except F3 (missing argument paths): a gap (a `:` list whose first part is relative, a missing relative argument under an agent-writable directory) and false positives (`/api/v1`, a subdirectory the upstream creates, a missing file inside `upstreamCode`). fix17 replaced F3's rule: every `:` part is resolved, a missing part is judged by its nearest existing directory by owner, and directories passed through and left are judged too.
+
+Round 3 (final, 2026-12-19, `f07cd1a..c4c128c`): Gemini: all four round-2 items fixed, no new defect; common non-path arguments (`https://api.example.com/v1`, `http://localhost:8080/mcp`, database URLs, ARNs, timestamps) pass. Claude: all fixed; R3-1 (minor, fail-closed): a missing file under a gate-owned 0755 directory (systemd's default `StateDirectory=`) was refused on the first start only, protecting nothing; fixed in fix18 by judging that directory as an existing path's directories are (no group or other write), with the docs to match. The review cap (3 rounds) is reached; no further round.
 
 ## 7. Close-out items (2026-12-18)
 
