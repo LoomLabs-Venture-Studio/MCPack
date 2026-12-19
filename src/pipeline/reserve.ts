@@ -1302,11 +1302,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         };
       }
       if (committed.conflict === 'notAfter') return refused('plan.expired_at_commit');
-      const d9 = D9_RULES[committed.conflict];
-      if (d9 !== undefined) return refused(d9);
       // The plan moved between the check and the claim: check again.
       if (charge !== null && committed.conflict === `version:${charge.key}`) continue;
-      return refused('quota.operation_in_flight');
+      // The operation moved: another retry claimed it first.
+      if (committed.conflict.startsWith('version:')) return refused('quota.operation_in_flight');
+      // Anything else as a call's `authorized` commit answers it (draft 1.7 part 4, 2.7's table; 21A-fix16): a record past
+      // the limit, a newer generation, D9's causes, a failed journal, a durable wait that timed out, else the store's.
+      return refused(callCommitRule(committed.conflict));
     }
     return refused('quota.contention');
   };
