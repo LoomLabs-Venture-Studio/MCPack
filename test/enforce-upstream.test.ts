@@ -784,13 +784,29 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
       expect(judge(tmp(), after('../../tmp/x'))).toEqual(writable);
     });
 
-    it('root\'s nearest directory joins the trusted set, the gate user\'s the private set, never as may-be-missing', () => {
+    // 21A-fix18 (review round 3, R3-1): the gate user's nearest directory is judged through the missing path below it,
+    // a private leaf that may be missing one level down, so the walk judges that directory as a component.
+    it('root\'s nearest directory joins the trusted set; under the gate user\'s, the first missing path the private set', () => {
       const args = after('/etc/later.json', '/srv/mcpack-gate/private/out.json');
       const launch = upstreamLaunch(inputOf([{ ...UPSTREAM, ...args }]), healthy().dir('/etc').io());
       expect(launch.trusted).toContainEqual({ path: '/etc', kind: 'leaf' });
-      expect(launch.private).toEqual([{ path: '/srv/mcpack-gate/private', kind: 'leaf' }]);
+      expect(launch.private).toEqual([{ path: '/srv/mcpack-gate/private/out.json', kind: 'leaf', mayBeMissing: true }]);
       expect(launch.trusted.some((entry) => entry.path.endsWith('.json'))).toBe(false);
       expect(judge(healthy().dir('/etc'), args)).toEqual(PASS);
+    });
+
+    it('the gate user\'s nearest directory is judged as an existing path\'s directories are: no group or other write', () => {
+      // systemd's StateDirectory= (0755 by default); the upstream creates its database there on its first start.
+      const state = (perm: number): FakeFs => healthy().dir('/var/lib/mcp-up', GATE, perm);
+      const db = after('--db', '/var/lib/mcp-up/db.sqlite');
+      expect(judge(state(0o755).file('/var/lib/mcp-up/db.sqlite', GATE, 0o600), db)).toEqual(PASS);
+      expect(judge(state(0o755), db)).toEqual(PASS);
+      expect(judge(state(0o755), after('--db', '/var/lib/mcp-up/cache/db.sqlite'))).toEqual(PASS);
+      for (const perm of [0o775, 0o757, 0o777]) {
+        expect(judge(state(perm), db), perm.toString(8)).toEqual({ upstream: 'pass', owner: 'pass', mode: '/var/lib/mcp-up is writable by group or others' });
+      }
+      // Root's nearest directory is unchanged: a trusted leaf, not writable by group or others.
+      expect(judge(healthy().dir('/var/lib/mcp-up', 0, 0o775), db).mode).toBe('/var/lib/mcp-up is writable by group or others');
     });
 
     it('honest arguments pass: a route, a file in a directory the program creates, a file inside a code tree, words, a URL', () => {
@@ -799,15 +815,20 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
       expect(judge(gate(0o700), after('--db', '/var/lib/mcpack-gate/cache/index.sqlite'))).toEqual(PASS);
       expect(judge(healthy(), after('--config', '/opt/mcpack-upstream/local.json'))).toEqual(PASS);
       expect(judge(healthy(), after('Main', 'hello/world', 'https://example.com/v1', '/srv/mcpack-gate/out/today.json'))).toEqual(PASS);
-      // The gate user's nearest directory is judged as a private directory: readable by others, it fails mode.
-      expect(judge(gate(0o755), after('--db', '/var/lib/mcpack-gate/cache/index.sqlite')).mode).toBe(
-        '/var/lib/mcpack-gate has mode 0755; it must have no group or other access',
+      // The gate user's nearest directory is judged as a component (21A-fix18): readable by others passes, writable fails.
+      expect(judge(gate(0o755), after('--db', '/var/lib/mcpack-gate/cache/index.sqlite'))).toEqual(PASS);
+      expect(judge(gate(0o775), after('--db', '/var/lib/mcpack-gate/cache/index.sqlite')).mode).toBe(
+        '/var/lib/mcpack-gate is writable by group or others',
       );
     });
 
     it('a path through a file: the file\'s directory decides', () => {
       expect(judge(healthy(), after('/home/agent/notes.txt/x')).upstream).toBe(D.argument('files', '/home/agent/notes.txt/x', AGENT));
       expect(judge(healthy(), after('/opt/mcpack-upstream/server.js/x'))).toEqual(PASS);
+      // The gate user's directory of that file stays a private leaf (no group or other access), as in fix17.
+      const state = (perm: number): FakeFs => healthy().dir('/var/lib/mcp-up', GATE, perm).file('/var/lib/mcp-up/db.sqlite', GATE, 0o600);
+      expect(judge(state(0o700), after('/var/lib/mcp-up/db.sqlite/x'))).toEqual(PASS);
+      expect(judge(state(0o755), after('/var/lib/mcp-up/db.sqlite/x')).mode).toBe('/var/lib/mcp-up has mode 0755; it must have no group or other access');
     });
 
     it('through links: a broken link is followed; a link or a directory on the way is judged by owner', () => {
