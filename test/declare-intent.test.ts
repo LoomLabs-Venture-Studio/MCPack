@@ -29,7 +29,7 @@ import { createGateClock, createMemoryStateStore } from '../src/state/memory-sto
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CallerEvidenceRecord, CommitBatch, StateStore } from '../src/state/store.js';
 import type { PipelineHooks } from '../src/pipeline/stages.js';
-import { isFencedBatch } from '../src/evidence/buffer.js';
+import { isFencedBatch, isOrdinaryBatch } from '../src/evidence/buffer.js';
 import { JournalFailedError } from '../src/journal/fileops.js';
 import { UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { quotaFixture } from './support/counting-upstream.js';
@@ -1083,7 +1083,14 @@ describe('declare_intent and the journal (21A-08b)', () => {
         ...memory,
         get: memory.get.bind(memory),
         scan: memory.scan.bind(memory),
-        commit: async (batch, opts) => (planBatch(batch) ? { ok: false as const, conflict: conflict as never } : memory.commit(batch, opts)),
+        commit: async (batch, opts) => {
+          if (planBatch(batch)) return { ok: false as const, conflict: conflict as never };
+          // The journal's answer to the refusal's own batch (21A-fix16; draft 1.7, 2.7): once superseded, every fenced
+          // batch is refused `superseded`; under D9 the buffer refuses every ordinary batch and lets a refusal through.
+          if (conflict === 'superseded' && isFencedBatch(batch)) return { ok: false as const, conflict: 'superseded' as const };
+          if (conflict.startsWith('evidence_unavailable:') && isOrdinaryBatch(batch)) return { ok: false as const, conflict: conflict as never };
+          return memory.commit(batch, opts);
+        },
       }),
     });
     expect(norm(textOf(await f.declare(AGENT, SIMPLE)))).toBe(PLAN_DENIED);
@@ -1091,6 +1098,8 @@ describe('declare_intent and the journal (21A-08b)', () => {
     expect(await records(f.store, 'plan/')).toEqual([]);
     const denied = (await records<CallerEvidenceRecord>(f.store, 'evidence/')).filter((r) => r.phase === 'denied' || r.phase === 'plan');
     expect(denied.map((r) => r.rulesFired)).toEqual([[rule]]);
+    // D9's causes and a newer generation take no creation-rate token, as at row 0 (draft 2.3 row 0, 2.7): only the record.
+    if (conflict.startsWith('evidence_unavailable:') || conflict === 'superseded') expect(await admissionKeys(f.store)).toEqual([]);
   });
 
   it("a refusal that takes a creation-rate token, fenced as superseded, still answers its fixed text and is still counted", async () => {
