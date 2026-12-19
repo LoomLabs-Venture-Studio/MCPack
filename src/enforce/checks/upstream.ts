@@ -14,9 +14,9 @@
  *   with this machine's own ELF or Mach-O header, `src/enforce/binary.ts`). Anything else is an unsupported loader;
  * - the Node form's options are §1.2's allow-list, and its entry point, resolved as Node resolves it, is a regular file
  *   `upstreamCode` names or that lies inside a listed directory;
- * - each of the program's own arguments (after the entry point; every argument of the native form) that resolves to an
- *   existing path is root's or the gate user's, never another user's; an absolute one that doesn't exist joins the
- *   private set as a path that may not exist yet (21A-fix15), and a list's absolute parts are judged each.
+ * - each of the program's own arguments (after the entry point; every argument of the native form), whole and each part
+ *   of it split on `:`, that resolves to an existing path is root's or the gate user's, never another user's; one that
+ *   doesn't exist is judged by its nearest existing directory by the same rule (21A-fix17).
  * The first failure, in that order, is the check's detail.
  *
  * A declared program (`config.enforce.declaredPrograms`, board decision of 2026-12-16) overrides the program rules for
@@ -30,8 +30,9 @@
  * The code trees and operands this finds join the sets `owner` and `mode` judge (`src/enforce/paths.ts`): each
  * `upstreamCode` root and the directory of each file it names; the entry point and its directory (with every
  * `node_modules` and `package.json` above it); the selected Node's `<prefix>/lib/node`; the CommonJS global folders
- * under the upstream's `HOME`; the upstream's working directory and each existing argument, by owner (root's: trusted;
- * the gate user's: private). So root-owned code isn't enough: it must not be writable by group or others either.
+ * under the upstream's `HOME`; the upstream's working directory, each existing argument and a missing one's nearest
+ * existing directory, by owner (root's: trusted; the gate user's: private). So root-owned code isn't enough: it must
+ * not be writable by group or others either.
  *
  * Not a proxy deployment (no `config.upstreams`), the check passes and adds nothing: `upstreamCode` names no code that
  * runs.
@@ -305,57 +306,72 @@ class LaunchJudge {
   }
 
   /**
-   * The program's own arguments: each that resolves to an existing path is root's (a trusted leaf) or the gate user's
-   * (a private leaf). A relative one is judged both as the kernel resolves it (`..` from where its links lead) and as
-   * `path.resolve` writes it, where they differ. With `options` (a declared upstream, 21A-29a), each absolute path
-   * written inside an option argument before `--` ({@link optionPaths}) is judged after its argument, as an absolute
-   * argument is.
-   *
-   * An absolute one that doesn't exist (21A-fix15) joins the private set as a leaf that may not exist yet, as the
-   * journal directory before creation: its parent, a component, must be root's or the gate user's and not writable by
-   * group or others, and a second missing component, or a file passed through, fails. So it can appear later only
-   * where the agent can't create it. A list (`/a.jar:/b.jar`) is judged by its absolute parts, each as an absolute
-   * argument; the whole only when it exists.
+   * The program's own arguments (21A-fix17). Each is split on `:` and judged whole and part by part (one without `:`
+   * is its own only part), so a list (`.:/a.jar`) is judged whatever its first part. Each is resolved: an absolute one
+   * as is, a relative one against the working directory, then through its links; a relative one both as the kernel
+   * resolves it (`..` from where its links lead) and as `path.resolve` writes it, where they differ. With `options` (a
+   * declared upstream, 21A-29a), each absolute path written inside an option argument before `--` ({@link optionPaths})
+   * is judged after its argument in the same way. Each such path:
+   * - that exists is root's (a trusted leaf) or the gate user's (a private leaf), never another user's;
+   * - that doesn't exist, or passes through a file, is judged by where it could be created: its nearest existing
+   *   directory, where resolving it stopped (a broken link is followed to where it points), and every directory and
+   *   link on the way that isn't above that one (left through `..` or a link), each by owner as an existing path is:
+   *   root's a trusted leaf, the gate user's a private leaf, another user's a failure (a link, whose directory is
+   *   judged, by its owner alone). So it can appear later only where the agent can't create it.
    */
   private arguments(id: string, cwd: string, args: readonly string[], options = false): string | undefined {
     const uid = this.input.subject?.uid ?? this.facts!.uid;
     let ended = false;
     for (const arg of args) {
-      // Each path in order, and whether it is judged when missing (written absolute) or skipped (relative, a list whole).
-      const forms = new Map<string, boolean>();
-      const add = (missing: boolean, ...paths: string[]): void => {
-        for (const path of paths) forms.set(path, missing || forms.get(path) === true);
-      };
-      const absolute = (value: string): void => {
+      const forms = new Set<string>();
+      const add = (value: string): void => {
         const parts = value.split(':');
-        if (parts.length > 1) add(false, value, posix.resolve(value));
-        for (const part of parts) if (part.startsWith('/')) add(true, part, posix.resolve(part));
+        for (const part of parts.length > 1 ? [value, ...parts] : parts) {
+          if (part.startsWith('/')) forms.add(part).add(posix.resolve(part));
+          else forms.add(`${cwd}/${part}`).add(posix.resolve(cwd, part));
+        }
       };
-      if (arg.startsWith('/')) absolute(arg);
-      else add(false, `${cwd}/${arg}`, posix.resolve(cwd, arg));
+      add(arg);
       if (options && !ended) {
-        for (const path of optionPaths(arg)) absolute(path);
+        for (const path of optionPaths(arg)) add(path);
       }
       if (arg === '--') ended = true;
-      for (const [path, missing] of forms) {
-        let place: Place;
-        try {
-          place = this.where(path);
-        } catch (error) {
-          // A component that isn't a directory: no such path, as for `ENOENT`.
-          if ((error as Unexaminable).code !== 'ENOTDIR') throw error;
-          place = { kind: 'missing', physical: path };
-        }
-        if (place.kind === 'missing') {
-          if (missing) this.private.push({ path, kind: 'leaf', mayBeMissing: true });
-          continue;
-        }
-        if (place.stat.uid === 0) this.trusted.push({ path, kind: 'leaf' });
-        else if (place.stat.uid === uid) this.private.push({ path, kind: 'leaf' });
-        else return UPSTREAM_DETAIL.argument(id, showPath(path), place.stat.uid);
+      for (const path of forms) {
+        const failure = this.argumentPath(id, path, uid);
+        if (failure !== undefined) return failure;
       }
     }
     return undefined;
+  }
+
+  /** One path an argument names, judged as {@link arguments} says: its failure, or undefined. */
+  private argumentPath(id: string, path: string, uid: number | undefined): string | undefined {
+    const byOwner = (at: string, owner: number): string | undefined => {
+      if (owner === 0) this.trusted.push({ path: at, kind: 'leaf' });
+      else if (owner === uid) this.private.push({ path: at, kind: 'leaf' });
+      else return UPSTREAM_DETAIL.argument(id, showPath(path), owner);
+      return undefined;
+    };
+    const dirs = new Map<string, number>();
+    const links: number[] = [];
+    let place: Place;
+    try {
+      place = this.where(path, (at, stat) => (stat.type === 'symlink' ? links.push(stat.uid) : dirs.set(at, stat.uid)));
+    } catch (error) {
+      // A component that isn't a directory: nothing can be there until that file's directory changes.
+      if ((error as Unexaminable).code !== 'ENOTDIR') throw error;
+      place = { kind: 'missing', physical: (error as Unexaminable).path };
+    }
+    if (place.kind === 'found') return byOwner(path, place.stat.uid);
+    const other = links.find((owner) => owner !== 0 && owner !== uid);
+    if (other !== undefined) return UPSTREAM_DETAIL.argument(id, showPath(path), other);
+    // The nearest existing directory was passed on the way, last; the walk judges each directory above it with it.
+    const nearest = posix.dirname(place.physical);
+    for (const [dir, owner] of dirs) {
+      const failure = inside(nearest, dir) ? undefined : byOwner(dir, owner);
+      if (failure !== undefined) return failure;
+    }
+    return byOwner(nearest, dirs.get(nearest)!);
   }
 
   /**
@@ -394,8 +410,11 @@ class LaunchJudge {
     return this.roots;
   }
 
-  /** Where `path` leads (`src/enforce/walk.ts`'s resolver); one that can't be examined throws {@link Unexaminable}. */
-  private where(path: string): Place {
+  /**
+   * Where `path` leads (`src/enforce/walk.ts`'s resolver); one that can't be examined throws {@link Unexaminable}.
+   * `passed` hears each directory and link on the way, in order.
+   */
+  private where(path: string, passed: (at: string, stat: PathStat) => void = () => {}): Place {
     this.facts ??= this.gate();
     const resolved = resolvePath(path, 'follow', {
       lstat: this.lstat,
@@ -403,6 +422,8 @@ class LaunchJudge {
       fail: (at, code) => {
         throw new Unexaminable(at, code);
       },
+      component: passed,
+      link: passed,
     });
     return resolved.kind === 'missing' ? { kind: 'missing', physical: resolved.physical } : resolved;
   }
