@@ -12,7 +12,11 @@
  *   hold events stay deduplicated by `eventId`.
  *
  * Real processes (`dist/`), real duty timings (1 s heartbeat, 15 s liveness,
- * 5 s retry): the SIGSTOP test gets 120 s.
+ * 5 s retry): the SIGSTOP test gets 120 s. The copy is stopped only while a
+ * lock helper holds the journal's write lock (`stopOutsideWriteLock`,
+ * 21A-fix6): the duties' holder writes on its own (a checkpoint's anchor up
+ * to 5 s after an acknowledgement), and stopped inside one of those flushes
+ * it would keep the lock, so no other copy could take a duty over.
  */
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,8 +28,9 @@ import { CheckpointsFileReader } from '../../src/evidence/checkpoint.js';
 import { DUTY_LIVENESS_MS, DUTY_NAMES, DUTY_RETRY_MS } from '../../src/journal/duties.js';
 import type { DutyName } from '../../src/journal/duties.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
-import { copyDeployment } from '../support/copy-runner.js';
+import { copyDeployment, stopOutsideWriteLock } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess } from '../support/copy-runner.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
 const procs: CopyProcess[] = [];
@@ -75,9 +80,7 @@ async function approveAndRun(proc: CopyProcess, holdId: string, observer: CopyPr
 function deliveredTo(d: CopyDeployment, name: string): { eventId: string; seq: number; holdId: string; type: string }[] {
   const file = join(d.root, `events-${name}.jsonl`);
   if (!existsSync(file)) return [];
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .filter((l) => l !== '')
+  return completeLines(readFileSync(file, 'utf8'))
     .flatMap((l) => (JSON.parse(l) as { events: { eventId: string; seq: number; holdId: string; type: string }[] }).events);
 }
 
@@ -93,8 +96,8 @@ function sinkSeqs(d: CopyDeployment): number[] {
   const dir = join(d.journalDir, 'evidence');
   const seqs: number[] = [];
   for (const name of readdirSync(dir).filter((n) => n.startsWith('evidence-')).sort()) {
-    for (const line of readFileSync(join(dir, name), 'utf8').split('\n')) {
-      if (line !== '') seqs.push((JSON.parse(line) as { evidenceSeq: number }).evidenceSeq);
+    for (const line of completeLines(readFileSync(join(dir, name), 'utf8'))) {
+      seqs.push((JSON.parse(line) as { evidenceSeq: number }).evidenceSeq);
     }
   }
   return seqs;
@@ -105,7 +108,7 @@ describe('single duties across copies', () => {
     'T-M6 and DU-1: the holder killed, then the next one SIGSTOPped: another copy takes every duty within the liveness timeout plus one retry, the stopped one gives them up after SIGCONT, epochs only rise, and holds, sink records, checkpoints and events stay single',
     async () => {
       const d = copyDeployment(root(), {
-        developerApprover: true,
+        approverToken: true,
         deploymentId: 'tm6',
         events: { subscribers: [{ name: 'fin', roles: ['finance'] }] },
       });
@@ -138,8 +141,8 @@ describe('single duties across copies', () => {
       await b.request('runsIdle');
       await new Promise((resolve) => setTimeout(resolve, 2_000));
 
-      // 2. SIGSTOP: B keeps its locks; C takes every duty over once B's heartbeat is older than the liveness timeout.
-      b.signal('SIGSTOP');
+      // 2. SIGSTOP: B keeps its duty locks; C takes every duty over once B's heartbeat is older than the liveness timeout.
+      await stopOutsideWriteLock(b, d);
       const afterStop = await until(c, heldAll, DUTY_LIVENESS_MS + DUTY_RETRY_MS + 10_000);
       expect(afterStop).toBeLessThan(DUTY_LIVENESS_MS + DUTY_RETRY_MS + 3_000);
       const epochsC = await duties(c);
@@ -185,7 +188,7 @@ describe('single duties across copies', () => {
       const file = join(d.journalDir, 'evidence', 'checkpoints.jsonl');
       expect(existsSync(file)).toBe(true);
       const reader = new CheckpointsFileReader();
-      const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l !== '');
+      const lines = completeLines(readFileSync(file, 'utf8'));
       for (const line of lines) expect(reader.line(line)).not.toHaveProperty('problem');
       expect(lines.length).toBeGreaterThan(1);
 

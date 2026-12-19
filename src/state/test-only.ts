@@ -28,7 +28,7 @@ export function createTestMemoryStateStore(options: { readonly clock?: GateClock
 }
 
 /**
- * Refuse the in-memory store in enforce mode with a rulebook or a risk
+ * Refuse the in-memory store, in every mode (21A-09a; draft §2.9), with a rulebook or a risk
  * engine: either can gate calls (a risk engine alone can hold them), and one
  * copy's quotas and holds would not be shared with other copies, nor survive
  * a restart. A missing store means the default, which is the memory store
@@ -40,12 +40,11 @@ export function createTestMemoryStateStore(options: { readonly clock?: GateClock
  * @since v2.0 (Phase 18); the risk engine since D-18-52 (18-21)
  */
 export function assertStoreAllowed(input: {
-  readonly mode: 'enforce' | 'watch';
   readonly rulebook: unknown;
   readonly riskEngine?: unknown;
   readonly store: StateStore | undefined;
 }): void {
-  if (input.mode !== 'enforce' || (input.rulebook === undefined && input.riskEngine === undefined)) return;
+  if (input.rulebook === undefined && input.riskEngine === undefined) return;
   const { store } = input;
   if (store !== undefined && TEST_STORES.has(store)) return;
   if (store === undefined || store.durability === 'memory' || store.sharing === 'process') {

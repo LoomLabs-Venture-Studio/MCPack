@@ -219,7 +219,7 @@ export function memoryCheckpointStores(variant: StoreVariant = {}): StoreHarness
       });
     };
 
-    return Object.freeze({ location, latest, append });
+    return Object.freeze({ location, destination: `memory:${place.storage}`, latest, append });
   };
 
   return {

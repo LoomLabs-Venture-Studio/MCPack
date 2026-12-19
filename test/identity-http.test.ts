@@ -28,10 +28,13 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
+import { createBuildBackend } from '../src/backend.js';
 import { createMCPackServer } from '../src/index.js';
+import { servingSurface, startAssembled } from '../src/serve.js';
 import type { MCPackApproverListener, MCPackHttpListener } from '../src/types.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, actChain, startIssuerServer } from './support/identity-kit.js';
 import type { IssuerServer, MintOptions, TestIssuer } from './support/identity-kit.js';
+import { assembleEnforcing } from './support/enforce.js';
 
 // ─── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -48,6 +51,7 @@ let listener: MCPackHttpListener;
 let url: URL;
 /** The approver endpoint, on a Unix socket in a temp directory (draft §7's refusals reach it too). */
 let approver: MCPackApproverListener;
+let approverHandle: { destroy(): Promise<void> } | undefined;
 let socketDir: string;
 const clients: Client[] = [];
 
@@ -118,12 +122,41 @@ beforeAll(async () => {
   await new Promise<void>((resolve) => listener.server.listen(0, '127.0.0.1', () => resolve()));
   url = new URL(`http://127.0.0.1:${(listener.server.address() as AddressInfo).port}/mcp`);
   socketDir = await mkdtemp(join(tmpdir(), 'mcpack-idh-'));
-  approver = await server.createApproverListener({ socketPath: join(socketDir, 'approver.sock') });
+  // 21A-20: a watch copy's approver listener never listens, so the approver endpoint is an enforcing copy's (through the
+  // seam), with the same issuers, verifier and audiences.
+  const enforcing = servingSurface(
+    await startAssembled(
+      assembleEnforcing(
+        {
+          roles: { caller: { tools: ['whoami'] } },
+          roleMapping: [
+            { when: { issuer: a.issuer }, role: 'caller' },
+            { when: { issuer: b.issuer }, role: 'caller' },
+          ],
+          identity: {
+            issuers: [
+              { issuer: a.issuer, namespace: 'a', tenant: 'single', person: { claim: 'oid' } },
+              { issuer: b.issuer, namespace: 'b', tenant: { claim: 'tid' }, person: { claim: 'oid' } },
+            ],
+            resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+            verifier,
+          },
+        },
+        {
+          ...createBuildBackend([{ name: 'whoami', inputSchema: { type: 'object', properties: {} }, handler: () => 'ok' }]),
+          serverInfo: { name: 'identity-http-approver', version: '1.0.0' },
+        },
+      ),
+    ),
+  );
+  approverHandle = enforcing.handle;
+  approver = await enforcing.createApproverListener({ socketPath: join(socketDir, 'approver.sock') });
 });
 
 afterAll(async () => {
   for (const client of clients) await client.close().catch(() => undefined);
   await approver?.close();
+  await approverHandle?.destroy();
   if (socketDir !== undefined) await rm(socketDir, { recursive: true, force: true });
   await listener?.close();
   await issuers?.close();

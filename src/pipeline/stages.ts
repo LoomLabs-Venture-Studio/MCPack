@@ -40,8 +40,8 @@
  * {@link PipelineHooks.journal} once before stage 8 or stage 9. While the
  * journal can't take a decision (the evidence buffer at its limit, the disk
  * nearly full, the journal failed), the call gets the generic refusal at the
- * stage it reached, and nothing is held, reserved or dispatched; D9's
- * internal watch branch dispatches it unrecorded instead.
+ * stage it reached, and nothing is held, reserved or dispatched (in every
+ * mode, S2).
  *
  * In one process, one person's calls of tools with a rulebook entry take
  * turns from stage 6 through stage 9's reservation commit (D-18-46; see
@@ -58,12 +58,17 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { isNoAnswer } from '../backend.js';
 import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '../canonical.js';
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
-import type { Principal } from '../contracts.js';
+import type { GateMode, Principal, RuleHit, WouldBeStage } from '../contracts.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import type { EngineRun } from '../holds/hold-store.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import { createRuleEngine } from '../engine/rule-engine.js';
+import { createRuleEngine, engineHitsOf } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
+import { classify } from '../meta/classify.js';
+import type { MetaClassification, MetaRuleView } from '../meta/classify.js';
+import type { ProgressRelay } from '../meta/relay.js';
 import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { clockUnavailable, genericRefusal, planHint, planRequired } from './refusals.js';
@@ -90,6 +95,8 @@ export interface PlanQuery {
   readonly now: number;
   /** The call's memo (P1-3): the handle's keyed digest is computed once per call. Internal. */
   readonly memo?: CallMemo | undefined;
+  /** A watch copy's check (21A-17b): the plan's stored usage is taken as zero, so this call alone can trip its limits. Internal. */
+  readonly alone?: true | undefined;
 }
 
 /**
@@ -190,7 +197,7 @@ export interface StagedCall {
   readonly now: number;
   /** The caller's `plan_handle` when stage 6 accepted it; internal, never echoed. */
   readonly planHandle?: string | undefined;
-  /** The operation ID: the one MCPack set on the request, else the decision ID. */
+  /** The operation ID: the one MCPack's own code set for the call (never anything the caller sent), else the decision ID. */
   readonly operationId: string;
   /** The usage stage 7 saw, when quotas are configured (hold facts, 18-10). */
   readonly usage?: UsageView | undefined;
@@ -214,6 +221,124 @@ export interface StagedCall {
    * Internal.
    */
   readonly ownOperations?: readonly string[] | undefined;
+  /**
+   * Stage 7's scores (contracts draft 5.2): the engines' merged by maximum per
+   * name, the first 16 names in sorted order; absent when none. Written on the
+   * call's `authorized` and `held` records, and on a `denied` record refused at
+   * stage 7 only. Never set on a run of a hold. Internal.
+   */
+  readonly scores?: Readonly<Record<string, number>> | undefined;
+  /**
+   * A watch call (21A-17a; contracts draft 2.1, 2.2, 2.4): what is forwarded and what enforce would have done.
+   * Present on every call a watch copy forwards; it makes the call take the unreserved path and its `authorized`
+   * record a fitted watch record. Internal.
+   */
+  readonly watch?: WatchCall | undefined;
+  /**
+   * The caller's `_meta` as the gate judged it (21A-21b; contracts draft 3.1, 3.2); absent when the request had none.
+   * No stage reads it: no `_meta` key changes a decision, and it is in neither hash, the hold's dedupe key nor the
+   * reconcile. Dispatch forwards `meta.forwarded`; a hold seals none of it, and a run of a hold has none (draft 3.6).
+   * Internal.
+   */
+  readonly meta?: CallerMeta | undefined;
+}
+
+/**
+ * The caller's `_meta` for one call, as the gate judged it (21A-21b; contracts draft 3.1, 3.2): once, where the tool
+ * resolved (for `call_tool`, the inner tool), in the gate's mode, by that tool's `meta` rule. Internal.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface CallerMeta extends MetaClassification {
+  /** Every key the gate saw (after the SDK lifted its envelope keys), past the 32 judged included (draft 3.1). */
+  readonly keys: number;
+  /**
+   * The call's progress relay (21A-22; draft 3.4), when its token got a slot. Only a live call's dispatch reads it; a
+   * refusal's or a hold's meta ({@link forwardingNothing}) has none, and the gate closes it when the call settles.
+   */
+  readonly relay?: ProgressRelay | undefined;
+}
+
+/**
+ * Judges a request's `_meta` for one call (contracts draft 3.1, 3.2): undefined when it had none, an empty one, or
+ * one that isn't a plain object (which is none). A `relay` is the call's progress relay, its slot already taken: its
+ * token is relayed and not counted as dropped; without one a token is counted as dropped (draft 3.2 rule 5). The call
+ * keeps the relay only when the classification counted its token as relayed (21A-fix16): a token rule 1 or rule 2a
+ * drops is counted and relays nothing, and its slot is released here.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function judgeCallerMeta(
+  received: unknown,
+  rule: MetaRuleView | undefined,
+  mode: GateMode,
+  relay?: ProgressRelay,
+): CallerMeta | undefined {
+  const judged = classify(received, rule, mode, relay !== undefined);
+  if (relay !== undefined && !judged.relayed) relay.close();
+  // `classify` answers none for anything but a plain object; an empty one is none too.
+  if (judged.received.length === 0 && judged.dropped === 0) return undefined;
+  return Object.freeze({
+    forwarded: Object.freeze(judged.forwarded),
+    received: Object.freeze(judged.received),
+    dropped: judged.dropped,
+    wouldDrop: Object.freeze(judged.wouldDrop),
+    ...(judged.enforced === undefined
+      ? {}
+      : { enforced: Object.freeze({ forwarded: Object.freeze(judged.enforced.forwarded), dropped: judged.enforced.dropped }) }),
+    keys: Object.keys(received as object).length,
+    ...(relay === undefined || !judged.relayed ? {} : { relay }),
+  });
+}
+
+const NOTHING_FORWARDED: Readonly<Record<string, unknown>> = Object.freeze(Object.create(null) as Record<string, unknown>);
+const NO_NAMES: readonly string[] = Object.freeze([]);
+
+/**
+ * The caller's `_meta` on a decision that forwards nothing, a hold or a refusal (contracts draft 3.5, 3.6): every key
+ * the gate saw is dropped and counted, and nothing would have been dropped in watch's place.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function forwardingNothing(meta: CallerMeta): CallerMeta {
+  return Object.freeze({ forwarded: NOTHING_FORWARDED, received: meta.received, dropped: meta.keys, wouldDrop: NO_NAMES, keys: meta.keys });
+}
+
+/**
+ * The caller's `_meta` as enforce mode would have judged it (21A-23; contracts draft 5.3, "Watch's `'record'`
+ * prediction"): in watch, enforce's forwarded keys and count and no `wouldDrop`; in enforce, the judgement itself.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function enforceView(meta: CallerMeta): CallerMeta {
+  if (meta.enforced === undefined) return meta;
+  return Object.freeze({ forwarded: meta.enforced.forwarded, received: meta.received, dropped: meta.enforced.dropped, wouldDrop: NO_NAMES, keys: meta.keys });
+}
+
+/** The call as a decision that forwards nothing sees it (a hold, a refusal): every received `_meta` key dropped. */
+function nothingForwarded(call: StagedCall): StagedCall {
+  return call.meta === undefined ? call : Object.freeze({ ...call, meta: forwardingNothing(call.meta) });
+}
+
+/**
+ * What a watch copy forwards and records for a call (21A-17a; contracts draft 2.1 to 2.4). Internal.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface WatchCall {
+  /**
+   * The arguments as sent: the copy the always-on checks made, reserved arguments removed, keys in the order sent.
+   * Undefined when the request omitted `arguments`: a wrap or proxy backend then sends none (a build handler gets `{}`).
+   */
+  readonly forward: Record<string, unknown> | undefined;
+  /** What enforce would have refused or held, at the first stage that would have; absent when it would have allowed. */
+  readonly wouldBe?: { readonly outcome: 'deny' | 'hold'; readonly stage: WouldBeStage } | undefined;
+  /** What enforce would have recorded as `rulesFired`: the deciding stage's rules, deciding rule first; none when it would have allowed. */
+  readonly rulesFired: readonly string[];
+  /** An engine's own cap dropped hits, so `rulesFired` is not all of them (`cut`). */
+  readonly rulesCapped?: true | undefined;
+  /** The cumulative checks (contracts draft 2.5) this call evaluated alone: sorted; absent when none applied. */
+  readonly cumulativeSkipped?: readonly string[] | undefined;
 }
 
 /**
@@ -310,7 +435,7 @@ export interface PipelineHooks {
    * Stage 8 (18-10: `createHoldAdmission`, which answers `HeldResult`).
    * Default without the hook: the generic refusal, so a hold fails closed.
    */
-  admitHold?(call: StagedCall, decision: Decision): CallToolResult | Promise<CallToolResult>;
+  admitHold?(call: StagedCall, decision: Decision, runs?: readonly EngineRun[]): CallToolResult | Promise<CallToolResult>;
   /**
    * Direct-call reconcile (ADR-003 §5.9), after stage 5, only for a request
    * carrying an operation ID: the recorded outcome, a claim to complete an
@@ -319,6 +444,12 @@ export interface PipelineHooks {
   reconcile?(call: StagedCall): Promise<Exclude<ReserveOutcome, boolean | { readonly kind: 'retry' }> | undefined>;
   /** Usage and targets for stages 5 to 7 (18-09). Default: none. */
   usage?(call: StagedCall): Promise<UsageRead>;
+  /**
+   * A watch copy's usage (21A-17b; contracts draft 2.5): the keyed target hashes and the caps' room judged on this call
+   * alone, every stored usage taken as zero; nothing is read from a usage window, rolling cap or operation record.
+   * Default: none.
+   */
+  usageAlone?(call: StagedCall): Promise<UsageRead>;
   /** Stage 9. Default: nothing to reserve. */
   reserve?(call: StagedCall, snapshot?: unknown): ReserveOutcome | Promise<ReserveOutcome>;
   /**
@@ -327,15 +458,29 @@ export interface PipelineHooks {
    * once, by a call that got past stage 7, before stage 8's admission or
    * stage 9's reservation; a call refused earlier is never asked (its
    * refusal record uses the journal's reserve). Undefined: go on. Otherwise
-   * `rule` names the cause, and:
-   * - `watch: false` (enforce mode): the generic refusal under `rule`;
-   *   nothing is reserved, held or dispatched;
-   * - `watch: true` (D9's internal watch branch, D-19-25): the call is
-   *   dispatched with nothing reserved and nothing recorded.
+   * `rule` names the cause: the generic refusal under `rule`; nothing is
+   * reserved, held or dispatched (in every mode).
    *
    * Default: never (no journal).
    */
-  journal?(): { readonly rule: string; readonly watch: boolean } | undefined;
+  journal?(): { readonly rule: string } | undefined;
+  /**
+   * A watch copy's stage 8 (21A-17b; contracts draft 2.1 row 8): the first of stage 8's checks that need no stored state
+   * to refuse a call enforce would hold, as its rule and the rules recorded beside it; undefined when none refuses.
+   * Nothing is sealed, stored or counted. Default: none.
+   */
+  predictHold?(call: StagedCall, decision: Decision, runs?: readonly EngineRun[]): { readonly rule: string; readonly also: readonly string[] } | undefined;
+  /**
+   * A watch copy's `'record'` prediction (21A-17b; contracts draft 5.3): whether the `authorized` record enforce would
+   * write for this call, built from enforce's own fields and fitted by steps 1 to 5, fits the record limit.
+   * Default: it fits.
+   */
+  predictRecord?(call: StagedCall): boolean;
+  /**
+   * A watch copy's stage 9 (21A-17a): the unreserved path for any tool. Its `authorized` record is durable before the
+   * call runs, and a `completed` record follows; nothing is reserved. Default: nothing to record, dispatch only.
+   */
+  authorize?(call: StagedCall): ReserveOutcome | Promise<ReserveOutcome>;
 }
 
 // ─── The per-person reservation queue (D-18-46) ─────────────────────────────────
@@ -432,6 +577,8 @@ export interface PipelineConfig {
   isVisible(tool: string, role: string | undefined): boolean;
   readonly rulebook?: NormalisedRulebook | undefined;
   readonly policyHash?: Digest | undefined;
+  /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
+  readonly mode?: GateMode | undefined;
   readonly riskEngine?: RiskEngine | undefined;
   readonly plans?: PlanLookup | undefined;
   readonly hooks?: PipelineHooks | undefined;
@@ -486,10 +633,13 @@ export interface PipelineInput {
    */
   readonly now?: number | undefined;
   /**
-   * The operation ID MCPack set on the request (an internal `_meta` key the
-   * caller can't set, RA-11); a retry carrying it reconciles (ADR-003 §5.9).
+   * The operation ID MCPack's own code set for the call (the gate's internal
+   * `operationId` option, 21A-21b; nothing the caller sends can set it); a
+   * retry carrying it reconciles (ADR-003 §5.9).
    */
   readonly operationId?: string | undefined;
+  /** The caller's `_meta` as the gate judged it (21A-21b): carried on the call as staged, read by no stage. */
+  readonly meta?: CallerMeta | undefined;
   /** The request's abort signal, passed to dispatch. */
   readonly signal: AbortSignal;
 }
@@ -511,6 +661,10 @@ export interface PipelineOutcome {
    * its argument hash and facts.
    */
   readonly call?: StagedCall | undefined;
+  /** Internal (21A-07a): a stage 7 refusal where an engine's own cap dropped hits, so the record's `rulesFired` is not all of them (`cut`). */
+  readonly rulesCapped?: true;
+  /** Internal (21A-20): a watch call forwarded that enforce would have denied or held, for `metrics().decisions.wouldDeny` and `wouldHold`. */
+  readonly wouldBe?: 'deny' | 'hold';
 }
 
 /**
@@ -542,6 +696,14 @@ function ownValue(args: unknown, key: string): unknown {
   return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
 }
 
+/** What a watch call's stages decided: enforce's outcome, the stage and the rules it would have recorded (21A-17a). */
+interface WouldBeVerdict {
+  readonly outcome: 'deny' | 'hold';
+  readonly stage: WouldBeStage;
+  readonly rules: readonly string[];
+  readonly capped?: boolean;
+}
+
 /**
  * Build the pipeline. The rule-only engine is built once from the rulebook.
  *
@@ -552,6 +714,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
   const plans = config.plans ?? NO_PLANS;
   const hooks = config.hooks ?? {};
   const policy = config.policyHash ?? NO_RULEBOOK_POLICY_HASH;
+  const mode = config.mode ?? 'enforce';
   const ruleEngine = rulebook === undefined ? undefined : createRuleEngine(rulebook);
   const engines: readonly RiskEngine[] = [ruleEngine, riskEngine].filter((e): e is RiskEngine => e !== undefined);
   const engineOptions = config.engineOptions ?? {};
@@ -566,15 +729,18 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
 
   return async (input: PipelineInput): Promise<PipelineOutcome> => {
     const { decisionId, principal, role, tool } = input;
+    // The caller's `_meta` rides on the call as staged (21A-21b), for its dispatch and its records; no stage reads it.
+    const carried = input.meta === undefined ? {} : { meta: input.meta };
     // The gate clock when configured, never the caller's wall time (R1-A-14).
     const now = config.now !== undefined ? config.now() : input.now;
     if (now === undefined) throw new TypeError('MCPack: the decision pipeline has no clock: set config.now (the gate clock).');
-    const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[], call?: StagedCall): PipelineOutcome => ({
+    const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[], call?: StagedCall, rulesCapped = false): PipelineOutcome => ({
       stage,
       outcome: 'deny',
       rulesFired,
       result: genericRefusal(decisionId),
-      ...(call === undefined ? {} : { call }),
+      ...(call === undefined ? {} : { call: nothingForwarded(call) }),
+      ...(rulesCapped ? { rulesCapped: true as const } : {}),
     });
 
     /** Stage 9's end: refuse, return a recorded outcome, or dispatch (under the reservation's timeout). */
@@ -623,24 +789,211 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     }
 
     // Stage 5: arguments.
-    const raw = input.args === undefined ? {} : input.args;
+    const omitted = input.args === undefined;
+    const raw = omitted ? {} : input.args;
     if (!isRecord(raw) || !isPlainPrototype(raw)) return refuse(5, ['args.not_object']);
     const handle = ownValue(raw, 'plan_handle');
     const schema = schemas.get(tool) ?? {};
-    // P1-5: a tool without a rulebook entry that no engine reads and no operation records needs
-    // nothing but stage 9's commit of its `authorized` record (board Q2 (a); 19-05) and its
-    // dispatch: one copy of the arguments as sent goes to the tool, with no canonical round trip.
-    // Without evidence (D-19-04) there is no record to commit: dispatch only.
-    if (rule === undefined && engines.length === 0 && input.operationId === undefined) {
-      const sent = parseSent(schema, raw, true);
-      if (!sent.ok) return refuse(5, [`args.${sent.reason}`]);
-      const staged: StagedCall = Object.freeze({
-        decisionId, principal, role, tool, args: sent.args, canonicalArgs: canonicalise(sent.args), argsAsSent: true,
-        measure: 1, plan: undefined, now, operationId: decisionId,
+    // P1-5: a tool without a rulebook entry that no engine reads and no operation records needs nothing but stage
+    // 9's commit of its `authorized` record (board Q2 (a); 19-05) and its dispatch: one copy of the arguments as sent
+    // goes to the tool, with no canonical round trip. A watch copy's calls all go on as sent (21A-17a, B-21A-24), and
+    // the always-on checks refuse in both modes, before anything else is read.
+    const direct = rule === undefined && engines.length === 0 && input.operationId === undefined;
+    const sent = direct || mode === 'watch' ? parseSent(schema, raw, true) : undefined;
+    if (sent !== undefined && !sent.ok) return refuse(5, [`args.${sent.reason}`]);
+
+    /**
+     * A watch copy's stages 5 to 9 (21A-17a; contracts draft 2.1, 2.4). The always-on argument checks refuse, as in
+     * enforce, before anything else is read. Past them nothing is refused on risk: each stage enforce would refuse at
+     * is evaluated in enforce's order, the first to refuse decides `wouldBe` and no later stage runs, and the call is
+     * forwarded as sent (D9 aside) through the unreserved path: no reservation, no turn, no operation ID, no reconcile.
+     * Quotas, stage 8's predictions and the `'record'` prediction are 21A-17b's, plans' dispositions 21A-19's.
+     */
+    const watched = async (): Promise<PipelineOutcome> => {
+      // The copy the always-on checks made, which is what goes on (checked below, as in enforce).
+      const copy = (sent as { readonly args: Record<string, unknown> }).args;
+      // MCPack's operation ID is no part of watch: no key, no reconcile (draft 2.1, row 9).
+      const operationId = decisionId;
+
+      // What is decided below: the call as staged, and what enforce would have done with it.
+      let staged: StagedCall;
+      let would: WouldBeVerdict | undefined;
+      // The cumulative checks this call evaluated on its own (draft 2.5): watch charges and reads no usage.
+      const skipped = new Set<string>();
+      // The one way out of the evaluation: a stage that would refuse sets `would` and leaves.
+      evaluate: {
+        // Nothing reads the arguments but the tool (P1-5): the copy as sent is the call.
+        if (rule === undefined && engines.length === 0) {
+          staged = { decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), measure: 1, plan: undefined, now, operationId, ...carried };
+          break evaluate;
+        }
+        // Stage 5: the strict parse, the target and the measure. A failure is the verdict `'arguments'`; stages 6 and 7 are skipped.
+        let failed: string | undefined;
+        let measure = 1;
+        let canonicalArgs = canonicalise(copy);
+        let frozen: Readonly<Record<string, unknown>> | undefined;
+        if (rule !== undefined) {
+          const parsed = parseStrict(schema, stripReserved(raw));
+          if (!parsed.ok) failed = `args.${parsed.reason}`;
+          else {
+            const variant = rule.target === undefined ? { ok: true as const, args: parsed.args } : forwardTarget(rule.target, parsed.args);
+            if (!variant.ok) failed = 'target.variant';
+            else {
+              const read = readMeasure(rule, variant.args);
+              if (read === undefined) failed = resolvePointer(variant.args, rule.measure!.arg) === MISSING ? 'measure.missing' : 'measure.invalid';
+              else {
+                measure = read;
+                canonicalArgs = canonicalise(variant.args);
+                frozen = Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
+                const found = rule.target === undefined ? undefined : targetOfCall(rule.target, frozen);
+                if (found !== undefined && !found.ok) failed = `target.${found.reason}`;
+              }
+            }
+          }
+        }
+        // What a failed parse records is the canonical form of the copy forwarded (draft 2.4).
+        const args = frozen ?? Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
+        const memo = new CallMemo();
+        // The caller's `_meta` rides along from here (21A-23): stage 8's and the record's predictions build the records
+        // enforce would write, `meta` included (contracts draft 5.3).
+        staged = Object.freeze({ decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo, ...carried });
+        if (failed !== undefined) {
+          would = { outcome: 'deny', stage: 'arguments', rules: [failed] };
+          break evaluate;
+        }
+
+        // Stage 6: the clock alarm for a plan-gated tool (read without counting a refusal), then the plan checks.
+        if (rule?.needsPlan === true && config.clockRefuses?.() === true) {
+          would = { outcome: 'deny', stage: 'clock', rules: ['clock.unavailable'] };
+          break evaluate;
+        }
+        let plan: PlanView | undefined;
+        const planHandle = typeof handle === 'string' ? handle : undefined;
+        if (rule?.needsPlan === true) {
+          const check: PlanCheck =
+            handle === undefined
+              ? { ok: false, hint: 'invalid', rule: 'plan.required' }
+              : planHandle !== undefined
+                ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo, alone: true })
+                : { ok: false, hint: 'invalid', rule: 'plan.handle_not_string' };
+          // The plan's limits were judged on this call alone: a limit tripped by it, or a pass, is that evaluation.
+          if (check.ok || check.rule === 'plan.over_limits' || check.rule === 'plan.over_cap_limit') skipped.add('plan_usage');
+          if (!check.ok) {
+            would = { outcome: 'deny', stage: 'plan', rules: [check.rule] };
+            break evaluate;
+          }
+          plan = check.plan;
+        }
+        // The keyed target hashes the engines see, every stored usage taken as zero (draft 2.5): no window is read.
+        const read = hooks.usageAlone === undefined ? undefined : await hooks.usageAlone(staged);
+        if (read !== undefined && !read.ok) {
+          would = { outcome: 'deny', stage: 'arguments', rules: [read.rule] };
+          break evaluate;
+        }
+        // Check 6: the rolling caps, on this call's measure alone.
+        if (rollingCapsFor(rulebook, tool, role).length > 0) skipped.add('rolling_cap');
+        if (read !== undefined && !read.capsHaveRoom) {
+          would = { outcome: 'deny', stage: 'rolling_cap', rules: ['quota.rolling_cap'] };
+          break evaluate;
+        }
+        staged = Object.freeze({
+          ...staged,
+          plan,
+          ...(plan === undefined ? {} : { planHandle }),
+          ...(read === undefined ? {} : { usage: read.view }),
+        });
+
+        // Stage 7: the rule engine, then the configured engine, told `mode: 'watch'`. A deny stops the loop, a hold doesn't;
+        // the strictest outcome wins (deny over hold), and the engine that gave it is the stage. The context has enforce's
+        // shape: no `remaining`, which 2.0 sets in neither mode (board decision 3, 2026-12-19).
+        if (engines.length === 0) break evaluate;
+        const ctx: CallContext = Object.freeze({
+          decisionId,
+          principal,
+          role,
+          tool: Object.freeze({ name: tool, sensitive: rule?.target?.sensitive === true, needsPlan: rule?.needsPlan === true }),
+          args,
+          canonicalArgs,
+          ...(plan === undefined ? {} : { plan }),
+          ...(read?.view.target === undefined ? {} : { target: read.view.target }),
+          usedInWindow: read?.view.usedInWindow ?? 0,
+          policyHash: policy,
+          mode,
+          now,
+        });
+        const fired: string[] = [];
+        const scored: Readonly<Record<string, number>>[] = [];
+        const runs: EngineRun[] = [];
+        let heldBy: Decision | undefined;
+        let capped = false;
+        for (const engine of engines) {
+          const member = engine === ruleEngine ? 'rules' : 'engine';
+          const decision = engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
+          const before = fired.length;
+          runs.push({ member, decision });
+          for (const hit of decision.rulesFired) fired.push(hit.id);
+          scored.push(decision.scores);
+          capped ||= engineHitsOf(decision)?.capped === true;
+          // The approval threshold was judged on this call's measure alone, unless a deny rule ended the rule engine first.
+          if (engine === ruleEngine && decision.outcome !== 'deny' && (rule?.hold?.approvalThreshold ?? 0) > 0) skipped.add('approval_window');
+          if (decision.outcome === 'deny') {
+            would = { outcome: 'deny', stage: member, rules: decidingFirst(fired, before, decision.rulesFired), capped };
+            break;
+          }
+          if (decision.outcome === 'hold') heldBy ??= decision;
+          if (decision.outcome === 'hold' && would === undefined) would = { outcome: 'hold', stage: member, rules: fired, capped };
+        }
+        // A hold's rules are enforce's `held` record's (21A-fix16): the holders' IDs, in firing order without repeats,
+        // whatever ran after the first holder; only a holder's own list can have been cut.
+        if (would?.outcome === 'hold') {
+          const holders = runs.filter((run) => run.decision.outcome === 'hold');
+          would = { ...would, rules: holdRulesOf(holders), capped: holders.some((run) => engineHitsOf(run.decision)?.capped === true) };
+        }
+        staged = withScores(staged, scored);
+        // Stage 8 isn't run: nothing is held. Its checks that need no stored state predict a refusal (draft 2.1 row 8).
+        if (would?.outcome === 'hold' && heldBy !== undefined) {
+          const refused = hooks.predictHold?.(staged, heldBy, runs);
+          if (refused !== undefined) would = { outcome: 'deny', stage: 'hold', rules: [refused.rule, ...refused.also] };
+        }
+      }
+      // The record: only for a call no earlier stage would refuse or hold, on the record enforce would write (draft 5.3).
+      if (would === undefined && hooks.predictRecord?.(staged) === false) {
+        would = { outcome: 'deny', stage: 'record', rules: ['record_too_large'] };
+      }
+
+      // The one forward: D9, then the unreserved commit and the dispatch; what enforce would have done goes on the record.
+      const call: StagedCall = Object.freeze({
+        ...staged,
+        ...carried,
+        watch: Object.freeze({
+          forward: omitted ? undefined : copy,
+          rulesFired: would?.rules ?? [],
+          ...(would === undefined ? {} : { wouldBe: Object.freeze({ outcome: would.outcome, stage: would.stage }) }),
+          ...(would?.capped === true ? { rulesCapped: true as const } : {}),
+          ...(skipped.size === 0 ? {} : { cumulativeSkipped: Object.freeze([...skipped].sort()) }),
+        }),
       });
-      // D9 (19-09): a call the journal can't record isn't reserved; the watch branch dispatches it unrecorded.
+      // D9 (19-09): a call the journal can't record isn't dispatched, in watch as in enforce (draft 2.7).
       const blocked = hooks.journal?.();
-      if (blocked !== undefined) return blocked.watch ? finish(true, staged, []) : refuse(9, [blocked.rule], staged);
+      if (blocked !== undefined) return refuse(9, [blocked.rule], call);
+      const authorized = hooks.authorize === undefined || !recordsEvidence ? true : await hooks.authorize(call);
+      // Nothing is reserved, so nothing to retry against.
+      const outcome = await finish(typeof authorized === 'object' && authorized.kind === 'retry' ? false : authorized, call, would?.rules ?? []);
+      return would !== undefined && outcome.outcome === 'allow' ? { ...outcome, wouldBe: would.outcome } : outcome;
+    };
+
+    if (mode === 'watch') return watched();
+
+    // Without evidence (D-19-04) there is no record to commit: dispatch only.
+    if (direct) {
+      const copy = (sent as { readonly args: Record<string, unknown> }).args;
+      const staged: StagedCall = Object.freeze({
+        decisionId, principal, role, tool, args: copy, canonicalArgs: canonicalise(copy), argsAsSent: true,
+        measure: 1, plan: undefined, now, operationId: decisionId, ...carried,
+      });
+      // D9 (19-09): a call the journal can't record isn't reserved or dispatched.
+      const blocked = hooks.journal?.();
+      if (blocked !== undefined) return refuse(9, [blocked.rule], staged);
       const reserved = hooks.reserve === undefined || !recordsEvidence ? true : await hooks.reserve(staged);
       // Nothing to reserve, so nothing to retry against.
       return finish(typeof reserved === 'object' && reserved.kind === 'retry' ? false : reserved, staged, []);
@@ -672,7 +1025,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     // The call's memo: each keyed digest is computed once for every stage and attempt (P1-3).
     const memo = new CallMemo();
     const base: StagedCall = Object.freeze({
-      decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo,
+      decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo, ...carried,
     });
 
     // D-18-51: while the clock alarm is active, a call that needs a plan is refused before
@@ -696,9 +1049,11 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     let staged: StagedCall = base;
     let fired: string[] = [];
     let held: Decision | undefined;
+    // Stage 7's answers, one per engine that ran: every holder counts (contracts draft 4), not the first only.
+    let runs: EngineRun[] = [];
     let attempt = 0;
     // D9 (19-09): the journal's answer when it can't record the call.
-    let blocked: { readonly rule: string; readonly watch: boolean } | undefined;
+    let blocked: { readonly rule: string } | undefined;
     for (;;) {
       if (person !== undefined) {
         const turn = queue.enter(person);
@@ -742,6 +1097,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
 
           // Stage 7: argument-dependent hard rules (the rule engine), then the configured engine.
           fired = [];
+          runs = [];
           if (engines.length > 0) {
             const ctx: CallContext = Object.freeze({
               decisionId,
@@ -758,17 +1114,27 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               ...(read?.view.target === undefined ? {} : { target: read.view.target }),
               usedInWindow: read?.view.usedInWindow ?? 0,
               policyHash: policy,
-              mode: 'enforce' as const,
+              mode,
               now,
             });
+            const scored: Readonly<Record<string, number>>[] = [];
+            let capped = false;
             for (const engine of engines) {
               // P1-6: the built-in rule engine runs directly; a configured RiskEngine keeps every guard.
               const decision =
                 engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
+              const before = fired.length;
+              runs.push({ member: engine === ruleEngine ? 'rules' : 'engine', decision });
               for (const hit of decision.rulesFired) fired.push(hit.id);
-              if (decision.outcome === 'deny') return refuse(7, fired, staged);
+              scored.push(decision.scores);
+              capped ||= engineHitsOf(decision)?.capped === true;
+              if (decision.outcome === 'deny') {
+                return refuse(7, decidingFirst(fired, before, decision.rulesFired), withScores(staged, scored), capped);
+              }
               if (decision.outcome === 'hold') held ??= decision;
             }
+            // Hook point (21B): the response hook's scores join these on `completed`.
+            staged = withScores(staged, scored);
           }
           // Stage 8 runs after the turn: a hold reserves nothing.
           if (held !== undefined) break;
@@ -790,11 +1156,12 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       // Stage 8: hold admission, unless the journal can't record the hold (D9, 19-09).
       if (held !== undefined) {
         const d9 = hooks.journal?.();
-        if (d9 !== undefined) return d9.watch ? finish(true, staged, fired) : refuse(8, [d9.rule], staged);
-        const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
+        if (d9 !== undefined) return refuse(8, [d9.rule], staged);
+        // A hold forwards nothing and seals no `_meta` (draft 3.6): every received key is counted as dropped.
+        const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(nothingForwarded(staged), held, runs);
         return { stage: 8, outcome: 'hold', rulesFired: fired, result };
       }
-      if (blocked !== undefined) return blocked.watch ? finish(true, staged, fired) : refuse(9, [blocked.rule], staged);
+      if (blocked !== undefined) return refuse(9, [blocked.rule], staged);
       // Contention on the same counters past every attempt (writers in other processes): nothing was reserved.
       if (reserved === undefined) return refuse(9, ['quota.contention'], staged);
       // D-19-09: the reservation was only queued; dispatch waits for the disk, outside the turn.
@@ -810,6 +1177,59 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       return finish(reserved, staged, fired);
     }
   };
+}
+
+/**
+ * Stage 7's scores (contracts draft 5.2): every engine's merged by maximum per name, the first 16 names in sorted
+ * order; undefined when there are none.
+ */
+export function mergeScores(parts: readonly Readonly<Record<string, number>>[]): Readonly<Record<string, number>> | undefined {
+  const best = new Map<string, number>();
+  for (const part of parts) {
+    for (const name of Object.keys(part)) {
+      const value = part[name]!;
+      const seen = best.get(name);
+      if (seen === undefined || value > seen) best.set(name, value);
+    }
+  }
+  if (best.size === 0) return undefined;
+  const merged: Record<string, number> = Object.create(null);
+  for (const name of [...best.keys()].sort().slice(0, PERSISTED_LIMITS.scores)) merged[name] = best.get(name)!;
+  return Object.freeze(merged);
+}
+
+/**
+ * A stage 7 refusal's rules in the order a record keeps them (contracts draft 5.3): the rule that decided first (the
+ * denying engine's first critical hit, else its first hit), then the other critical hits in firing order, then the
+ * rest. `fired` is every engine's hits in firing order and `from` where the denying engine's begin; v1 §3.3 rule 6
+ * already puts one engine's critical hits first.
+ */
+export function decidingFirst(fired: readonly string[], from: number, hits: readonly RuleHit[]): readonly string[] {
+  const deciding = hits.find((hit) => hit.severity === 'critical') ?? hits[0];
+  if (deciding === undefined) return fired;
+  const at = from + hits.indexOf(deciding);
+  const critical = new Set<number>();
+  hits.forEach((hit, index) => {
+    if (hit.severity === 'critical' && from + index !== at) critical.add(from + index);
+  });
+  return [fired[at]!, ...fired.filter((_, index) => critical.has(index)), ...fired.filter((_, index) => index !== at && !critical.has(index))];
+}
+
+/**
+ * A hold's rules (contracts draft 4, "Its rules"): the union of the holding engines' rule IDs, in firing order without
+ * repeats. Enforce's `held` record lists exactly these, and a watch hold's record predicts them (draft 2.1, 2.2): an
+ * engine that didn't hold adds nothing.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function holdRulesOf(holders: readonly EngineRun[]): string[] {
+  return [...new Set(holders.flatMap((run) => run.decision.rulesFired.map((hit) => hit.id)))];
+}
+
+/** The call with stage 7's scores; unchanged when there are none. */
+function withScores(call: StagedCall, parts: readonly Readonly<Record<string, number>>[]): StagedCall {
+  const scores = mergeScores(parts);
+  return scores === undefined ? call : Object.freeze({ ...call, scores });
 }
 
 /**

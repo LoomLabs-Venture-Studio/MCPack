@@ -10,6 +10,7 @@ import {
   RESERVED_RULE_IDS,
   RESERVED_RULE_PREFIXES,
   RESERVED_TOOLS,
+  META_LIMITS,
 } from '../src/contracts.js';
 import { RESERVED_ARGUMENTS } from '../src/canonical.js';
 import * as digest from '../src/crypto/digest.js';
@@ -60,6 +61,7 @@ const MOVED = [
   'ClockEvidence',
   'EvidenceBase',
   'ToolRef',
+  'WouldBeStage',
   'CallerEvidenceRecord',
   'GateEvidenceRecord',
   'EvidenceRecord',
@@ -83,6 +85,10 @@ const SLICE = [
   'PERSISTED_LIMITS',
   'RESERVED_RULE_PREFIXES',
   'RESERVED_RULE_IDS',
+  // 21A-21a (§15.5)
+  'META_LIMITS',
+  // 21A-23 (§9.1): a caller record's `meta`
+  'MetaEvidence',
   ...MOVED,
 ];
 
@@ -255,6 +261,11 @@ describe('contract constants', () => {
     expect(RESERVED_RULE_PREFIXES.filter((prefix) => prefix.includes('.'))).toEqual([]);
   });
 
+  it('META_LIMITS is the signed `_meta` limits (draft §3.2), frozen by `as const`, and not a package export', () => {
+    expect({ ...META_LIMITS }).toEqual({ keys: 32, nameBytes: 64, forwardedBytes: 8192, progressTokenBytes: 256 });
+    expect(Object.hasOwn(root, 'META_LIMITS')).toBe(false);
+  });
+
   it('PERSISTED_LIMITS holds the identity limits', () => {
     expect(PERSISTED_LIMITS.delegationHops).toBe(8);
     expect(PERSISTED_LIMITS.subjectBytes).toBe(256);
@@ -274,7 +285,7 @@ describe('signed values (contracts draft §7, §8.1)', () => {
     expect(text).not.toContain('budgetKey');
   });
 
-  it('PERSISTED_LIMITS is v0\'s 19 limits and the eight signed identity limits (§7), exactly', () => {
+  it('PERSISTED_LIMITS is v0\'s 19 limits, the eight signed identity limits (§7) and Phase 21\'s heldPrincipalBytes and metaEvidenceBytes, exactly', () => {
     expect({ ...PERSISTED_LIMITS }).toEqual({
       toolNameBytes: 128,
       goalChars: 500,
@@ -303,6 +314,8 @@ describe('signed values (contracts draft §7, §8.1)', () => {
       principalKeyBytes: 2048,
       principalClaims: 64,
       claimNameBytes: 256,
+      heldPrincipalBytes: 2048,
+      metaEvidenceBytes: 4096,
     });
   });
 });
@@ -695,7 +708,7 @@ describe('the contract map names what the package root exports (20-RV-5, #11)', 
 
   it('reads the map: its rows, and the declarations it keeps in src/contracts.ts', () => {
     expect(rows.length).toBeGreaterThan(10);
-    expect([...notExported].sort()).toEqual(['CALLER_PHASES', 'EvidenceBase', 'GATE_PHASES', 'HASH_ALGS', 'PERSISTED_LIMITS', 'RESERVED_TOOLS', 'ToolRef']);
+    expect([...notExported].sort()).toEqual(['CALLER_PHASES', 'EvidenceBase', 'GATE_PHASES', 'HASH_ALGS', 'META_LIMITS', 'PERSISTED_LIMITS', 'RESERVED_TOOLS', 'ToolRef']);
   });
 
   it('every declaration of src/contracts.ts is exported from the package root, except those the map keeps there', () => {

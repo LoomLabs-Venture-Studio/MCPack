@@ -21,7 +21,7 @@ import { verifyJournal } from '../src/evidence/verify.js';
 import { prepareRecord, type EvidenceBody, type UnchainedRecord } from '../src/journal/chain.js';
 import { batchChecksum as crc } from '../src/journal/checksum.js';
 import { createFileOps, JournalFailedError, nodeRawFs, type FileOps } from '../src/journal/fileops.js';
-import { encodeBatch, encodeRecord, HEADER_BYTES, MAX_PAYLOAD_BYTES, type JournalRecord, type StateRecord } from '../src/journal/format.js';
+import { encodeBatch, encodeRecord, FORMAT_VERSION, HEADER_BYTES, MAX_PAYLOAD_BYTES, type JournalRecord, type StateRecord } from '../src/journal/format.js';
 import {
   cutJournalTail,
   damagedJournalMessage,
@@ -29,6 +29,8 @@ import {
   discardListDigest,
   inspectJournal,
   JournalDamagedError,
+  JournalNewerFormatError,
+  newerFormatMessage,
   QUOTA_KEY_PREFIXES,
   recover,
   TORN_TAIL_MAX_BYTES,
@@ -44,6 +46,8 @@ import {
   eventRecord,
   firstCheckpoint,
   flipByte,
+  formatOf,
+  formatOneJournal,
   framesOf,
   JournalBuilder,
   keyedTag,
@@ -56,6 +60,7 @@ import {
   stateRecord,
   T0,
   withHeader,
+  withNewerBatch,
   writerRecord,
   type BuiltBatch,
 } from './support/journal-builder.js';
@@ -386,7 +391,7 @@ describe('T-C3: whole-file damage', () => {
     const range = `batch seq ${last.firstSeq}–${last.lastSeq} from writer 1`;
     const cases: [Uint8Array, string][] = [
       [withHeader(last.bytes, { flags: 2 }), `${range} has unknown flags 0x0002`],
-      [withHeader(last.bytes, { format: 2 }), `${range} has format 2, which this version doesn't read`],
+      [withHeader(last.bytes, { format: 0 }), `${range} has format 0, which this version doesn't read`],
     ];
     for (const [bytes, text] of cases) {
       const err = await rejection<JournalDamagedError>(recover(journalWith(spliceBatch(full, last, bytes)).path, ops));
@@ -406,6 +411,127 @@ describe('T-C3: whole-file damage', () => {
     bad.writeUInt32LE(crc(payload), 36);
     const framing = await rejection<JournalDamagedError>(recover(journalWith(spliceBatch(full, last, withHeader(bad, {}))).path, ops));
     expect(framing.damage).toMatchObject({ kind: 'framing', description: `${range} has invalid framing` });
+  });
+});
+
+// ── 21A-02: formats 1 and 2, and a newer format ─────────────────────────────
+
+const NEWER_TEXT = (format: number): string =>
+  `MCPack: the journal was written by a newer version of MCPack (format ${format}); this version reads formats 1 and 2. Upgrade this copy or stop it.`;
+
+describe('21A-02: journal format 2 (§4, A-26)', () => {
+  it('a Phase 20 journal (every batch format 1) is read, appended to in format 2, and verifies over both', async () => {
+    const b = smallJournal(3);
+    const phase20 = formatOneJournal(b.batches);
+    expect(b.batches.map((x) => formatOf(x.bytes))).toEqual([2, 2, 2, 2]);
+    expect([...b.batches].map((x) => formatOf(phase20.subarray(x.offset, x.offset + x.length)))).toEqual([1, 1, 1, 1]);
+    const { path } = journalWith(phase20);
+    const seen: number[] = [];
+    const result = await recover(path, ops, { onBatch: (batch) => void seen.push(batch.header.firstSeq) });
+    expect(result.status).toBe('clean');
+    expect(seen).toHaveLength(4);
+    // The next batch is written by today's writer: format 2, chained after format 1.
+    const next = b.add([stateRecord(`usage/${keyedTag('sha384', 'c1', 'aa')}`, { used: 1 })]);
+    expect(formatOf(next.bytes)).toBe(FORMAT_VERSION);
+    appendFileSync(path, next.bytes);
+    const report = await verifyJournal(path, { fileOps: ops });
+    expect(report).toMatchObject({ damage: null, tornTail: null, batches: 5, message: null });
+    const on = readFileSync(path);
+    expect([0, 1, 2, 3, 4].map((i) => (b.batches[i] as BuiltBatch).offset).map((at) => on.readUInt16LE(at + 4))).toEqual([1, 1, 1, 1, 2]);
+  });
+});
+
+describe('21A-02: a newer format is never damage and never a truncation (§4; CTO rounds 4 and 5)', () => {
+  it('format 3 after format-2 batches refuses startup with the newer-version text; the file, its mtime and the directory are untouched; no truncation is offered', async () => {
+    const { bytes } = withNewerBatch(smallJournal(3), 3);
+    const { dir, path } = journalWith(bytes);
+    const before = { bytes: readFileSync(path), mtime: statSync(path).mtimeMs, entries: readdirSync(dir).sort(), quarantined: quarantined(dir) };
+    const error = await rejection<JournalNewerFormatError>(recover(path, ops));
+    expect(error).toBeInstanceOf(JournalNewerFormatError);
+    expect(error).not.toBeInstanceOf(JournalDamagedError);
+    expect(error.message).toBe(NEWER_TEXT(3));
+    expect(error.message).toBe(newerFormatMessage(3));
+    expect(error).toMatchObject({ code: 'MCPACK_JOURNAL_NEWER_FORMAT', format: 3 });
+    for (const word of ['truncation', 'accept-truncation', 'Discard-list', 'digest', 'restore']) expect(error.message).not.toContain(word);
+    expect(readFileSync(path)).toEqual(before.bytes);
+    expect(statSync(path).mtimeMs).toBe(before.mtime);
+    expect(readdirSync(dir).sort()).toEqual(before.entries);
+    expect(quarantined(dir)).toEqual(before.quarantined);
+  });
+
+  it('format 3 as the first batch refuses the same way; so does a higher number, named in the text', async () => {
+    for (const format of [3, 4, 9]) {
+      const b = new JournalBuilder();
+      b.add([firstCheckpoint(), writerRecord(1)]);
+      const first = b.batches[0] as BuiltBatch;
+      const { path } = journalWith(withHeader(first.bytes, { format }));
+      const error = await rejection<JournalNewerFormatError>(recover(path, ops));
+      expect(error.message).toBe(NEWER_TEXT(format));
+      expect(error).toMatchObject({ format, offset: 0 });
+    }
+  });
+
+  it('inspectJournal reports it without a discard list, digest or damaged-journal text; what verified before it is counted', async () => {
+    const { bytes, newer } = withNewerBatch(smallJournal(3), 3);
+    const { path } = journalWith(bytes);
+    const report = await inspectJournal(path, ops);
+    expect(report).toMatchObject({
+      batches: 4,
+      headSeq: newer.firstSeq - 1,
+      tornTail: null,
+      discard: null,
+      discardDigest: null,
+      message: NEWER_TEXT(3),
+      damage: { kind: 'newer_format', offset: newer.offset, batch: null, afterSeq: newer.firstSeq - 1, description: NEWER_TEXT(3) },
+    });
+    expect(JSON.stringify(report.message)).not.toContain('Option');
+  });
+
+  it('discardListAfter and the truncation commands never see it as a cut: the batch is no discard-list entry', async () => {
+    const { bytes, newer } = withNewerBatch(smallJournal(3), 3);
+    const { path } = journalWith(bytes);
+    // The discard list can't decode the batch, so it lists nothing: the tools must refuse before they ask (tool.ts).
+    const list = await discardListAfter(path, newer.firstSeq - 1, ops);
+    expect(list.list.batches).toEqual([]);
+    expect(list.truncateAt).toBe(newer.offset);
+  });
+
+  it('a newer-format batch behind damage, or behind a torn batch, is still the newer-format refusal: startup refuses, the file untouched', async () => {
+    for (const mode of ['damage', 'torn'] as const) {
+      const b = smallJournal(3);
+      const target = b.batches[2] as BuiltBatch;
+      const { bytes: withNewer, newer } = withNewerBatch(b, 3);
+      const head = withNewer.subarray(0, target.offset);
+      const damaged = mode === 'damage' ? flipByte(withNewer, target.offset + HEADER_BYTES + 9) : Buffer.concat([head, withNewer.subarray(target.offset, target.offset + 30), withNewer.subarray(newer.offset)]);
+      const { path } = journalWith(damaged);
+      const before = readFileSync(path);
+      const error = await rejection<JournalNewerFormatError>(recover(path, ops));
+      expect(error).toBeInstanceOf(JournalNewerFormatError);
+      expect(error.message).toBe(NEWER_TEXT(3));
+      const report = await inspectJournal(path, ops);
+      expect(report).toMatchObject({ discard: null, discardDigest: null, message: NEWER_TEXT(3), damage: { kind: 'newer_format' } });
+      expect(readFileSync(path)).toEqual(before);
+    }
+    // A newer header whose checksum is broken proves nothing: it stays damage.
+    const b = smallJournal(3);
+    const { bytes } = withNewerBatch(b, 3);
+    const broken = flipByte(bytes, b.batches.at(-1)!.offset + 41);
+    const err = await rejection<JournalDamagedError>(recover(journalWith(flipByte(broken, (b.batches[2] as BuiltBatch).offset + HEADER_BYTES + 9)).path, ops));
+    expect(err).toBeInstanceOf(JournalDamagedError);
+  });
+
+  it('a header that fails its checksum is still a torn tail, whatever format it names; format 0 is still damage', async () => {
+    const b = smallJournal(3);
+    const last = b.batches[3] as BuiltBatch;
+    // A torn header carrying format 3 in a cut-short tail: the header checksum can't vouch for the number.
+    const torn = Buffer.concat([b.bytes().subarray(0, last.offset), flipByte(withHeader(last.bytes, { format: 3 }), 41).subarray(0, 60)]);
+    const { dir, path } = journalWith(torn);
+    const result = await recover(path, ops, { now });
+    expect(result.status).toBe('repaired');
+    expect(quarantined(dir)).toHaveLength(1);
+    const zero = journalWith(spliceBatch(b.bytes(), last, withHeader(last.bytes, { format: 0 })));
+    const damaged = await rejection<JournalDamagedError>(recover(zero.path, ops));
+    expect(damaged).toBeInstanceOf(JournalDamagedError);
   });
 });
 
@@ -689,6 +815,21 @@ describe('evidence shape at startup: a record missing a §3.1 field is damage', 
       expect(quarantined(dir)).toEqual([]);
       expect(await verifyJournal(path)).toMatchObject({ damage: err.damage, message: err.message, tornTail: null, headSeq: bad.firstSeq - 1 });
     }
+  });
+});
+
+describe("a gap record with the watch branch's cause (21A-08a)", () => {
+  it("an `unrecorded` gap refuses startup like any unknown cause, and verify names it; the file is untouched", async () => {
+    const b = smallJournal(2);
+    const gap = { v: 0, ts: T0, phase: 'gap', decisionId: 'gap_unrecorded', policyHash: POLICY_HASH, cause: 'unrecorded', gapCount: 3 };
+    const bad = b.forge(gap);
+    const bytes = b.bytes();
+    const { path } = journalWith(bytes);
+    const err = await rejection<JournalDamagedError>(recover(path, ops, { now }));
+    expect(err).toBeInstanceOf(JournalDamagedError);
+    expect(err.damage.description).toBe(`batch seq ${bad.firstSeq} from writer 1 has an invalid record at seq ${bad.firstSeq} (its gap record has a missing or unknown cause)`);
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect(await verifyJournal(path)).toMatchObject({ damage: err.damage });
   });
 });
 

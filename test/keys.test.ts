@@ -24,7 +24,8 @@ import { runMcpackCli } from '../src/journal/tool.js';
 import { initKeyFile, INITIAL_KEY_IDS, KEY_FILE_MODE, KEYS_INIT_POSIX_ONLY, type KeyFileIo } from '../src/keys/init.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -444,7 +445,7 @@ describe('KI: mcpack keys init (20-CONTRACTS-DRAFT §5.3)', () => {
       }),
     );
     const started = await startAssembled(
-      assemble(
+      assembleEnforcing(
         {
           roles: { agent: { tools: '*' }, approver: { tools: '*' } },
           defaultRole: 'agent',

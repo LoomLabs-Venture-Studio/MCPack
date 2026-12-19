@@ -42,12 +42,12 @@ import { writeFileSync } from 'node:fs';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { createMCPackServer } from '../src/build.js';
-import { OPERATION_META_KEY } from '../src/gate.js';
 import { NATIVE_WINDOWS_REFUSAL } from '../src/journal/dir.js';
 import { LOCK_SELF_CHECK_REFUSAL } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry, UNSEALED_RULEBOOK } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, JOURNAL_NEEDS_KEYS, JOURNAL_NEEDS_MANIFEST, JOURNAL_REQUIRED, PRESENCE_BUSY, startAssembled } from '../src/serve.js';
+import { JOURNAL_NEEDS_KEYS, JOURNAL_NEEDS_MANIFEST, JOURNAL_REQUIRED, PRESENCE_BUSY, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
@@ -600,6 +600,16 @@ describe('opening', () => {
     expect(writers[0]!.mcpack).toMatch(/^\d+\.\d+\.\d+/);
   });
 
+  it('21A-10: the writer record carries the report it is given, and the one a start with no check would give when it is given none', async () => {
+    const report = { checked: true, failed: ['ancestor_user', 'launcher'] };
+    const given = await opened({ identity: { ...IDENTITY, mode: 'watch', enforcement: report } });
+    expect((await recordsOn(given.dir)).find((r): r is WriterRecord => r.kind === 'writer')).toMatchObject({ mode: 'watch', enforcement: report });
+    const enforcing = await opened();
+    expect((await recordsOn(enforcing.dir)).find((r): r is WriterRecord => r.kind === 'writer')).toMatchObject({ mode: 'enforce', enforcement: { checked: true, failed: [] } });
+    const watching = await opened({ identity: { ...IDENTITY, mode: 'watch' } });
+    expect((await recordsOn(watching.dir)).find((r): r is WriterRecord => r.kind === 'writer')).toMatchObject({ mode: 'watch', enforcement: { checked: false, failed: [] } });
+  });
+
   it('T-M10: a lower generation, or the same generation with another fingerprint, is refused before it writes anything', async () => {
     const { store, dir, locks } = await opened({ identity: { ...IDENTITY, generation: 7 } });
     await store.close();
@@ -873,7 +883,7 @@ async function deployment(): Promise<Deployment> {
         journal: { dir: d.journalDir, fsyncProbe: 'off', ...over.journal },
         ...over.config,
       };
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         ...createBuildBackend(paymentTools(calls)),
         serverInfo: { name: 'fs-test', version: '1.0.0' },
         journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.io },
@@ -1079,7 +1089,8 @@ describe('the turn and the durable wait', () => {
     const handle = await declarePlan(setup);
     setup.handle.destroy();
     await setup.journal!.close();
-    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw } });
+    // A copy with another durable wait is another configuration (21A-03): generation 2.
+    const started = await d.start({ generation: 2, journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw } });
     const stall = latch();
     let stalled = true;
     fault.before('fsync', () => (stalled ? stall.wait : undefined));
@@ -1181,11 +1192,12 @@ describe('reconcile and assembly edges', () => {
     const handle = await declarePlan(setup);
     setup.handle.destroy();
     await setup.journal!.close();
-    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(1, { rulebook: retryable }) } });
+    // Another durable wait is another configuration (21A-03): generation 2.
+    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(2, { rulebook: retryable }) } });
     const store = started.journal!.store()!;
     const retry = () =>
       started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: 'retry', plan_handle: handle }, signal(), {
-        meta: { [OPERATION_META_KEY]: 'op-retry-1' },
+        operationId: 'op-retry-1',
       });
     const statuses = async (): Promise<string[]> => {
       const out: string[] = [];
@@ -1230,10 +1242,10 @@ describe('reconcile and assembly edges', () => {
       serverInfo: { name: 'fs-test', version: '1.0.0' },
       journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const },
     };
-    expect(() => assemble(config, { ...input, store: createMemoryStateStore() })).toThrow(
+    expect(() => assembleEnforcing(config, { ...input, store: createMemoryStateStore() })).toThrow(
       'MCPack: internal: an injected store and config.journal exclude each other.',
     );
-    const assembled = assemble(config, input);
+    const assembled = assembleEnforcing(config, input);
     cleanups.push(() => assembled.handle.destroy());
     // The store throws ("the journal isn't open yet"); the call fails closed, undispatched.
     const early = await assembled.gate.callTool(assembled.stdioPrincipal, 'list_payments', {}, signal());

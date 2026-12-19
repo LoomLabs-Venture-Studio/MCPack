@@ -65,13 +65,15 @@ import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, createSweepDuty, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
+import { createSweepDuty, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { buildHoldEvent, withRecords } from '../src/state/records.js';
 import type { CommitBatch, EvidenceRecord, HashSetting, StateStore, Versioned } from '../src/state/store.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceConfig, JournalConfig, MCPackConfig } from '../src/types.js';
 import { testRing } from './support/counting-upstream.js';
+import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -2082,6 +2084,7 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
     let hang: ((v: { ackedThroughSeq: number }) => void) | undefined;
     const sink: EvidenceSink = {
       name: 'test',
+      destination: 'test:name-2083',
       write: async (batch, signal) => {
         writes.push(batch.map((r) => r.evidenceSeq));
         if (hang !== undefined || signal.aborted) return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))));
@@ -2090,7 +2093,7 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
       close: async () => undefined,
     };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
-    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 2 ** 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
+    await buffer.start({ freeBytes: async () => 2 ** 40, ackedEvidenceSeq: 0 });
     const duty = { held: false, lockHeld: false, fence: (): Readonly<Record<string, number>> | null => (duty.held ? { 'mcpack/duty/drain': 7 } : null) };
     const opened: number[] = [];
     const drain = createEvidenceDrain({
@@ -2168,9 +2171,9 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
       },
       catchUp: async () => undefined,
     };
-    const sink: EvidenceSink = { name: 'test', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
+    const sink: EvidenceSink = { name: 'test', destination: 'test:name-2171', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
-    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 2 ** 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
+    await buffer.start({ freeBytes: async () => 2 ** 40, ackedEvidenceSeq: 0 });
     // The fence names version 5; the record was restated under 6 (another copy's compaction). A report renews it.
     const reports: Readonly<Record<string, number>>[] = [];
     let version = 5;
@@ -2444,6 +2447,7 @@ describe('checkpoints go with the drain duty (19-13 carry)', () => {
     let fail = false;
     const store = (location: 'local' | 'remote') => ({
       location,
+      destination: 'test:duties-store',
       latest: async () => null,
       append: async (cp: { seq: number }) => {
         if (fail) throw new Error('disk');
@@ -2510,7 +2514,7 @@ describe('checkpoints go with the drain duty (19-13 carry)', () => {
     // The record was restated (another copy's compaction): version 6 now.
     const journal = { get: async () => ({ version: 6, value: { v: 0, epoch: 1, writer: 2, at: 1 } }) };
     const appended: number[] = [];
-    const remote = { location: 'remote' as const, latest: async () => null, append: async (cp: { seq: number }) => (appended.push(cp.seq), { ok: true as const }) };
+    const remote = { location: 'remote' as const, destination: 'test:duties-remote', latest: async () => null, append: async (cp: { seq: number }) => (appended.push(cp.seq), { ok: true as const }) };
     const fenced = fencedCheckpoints(remote, { drainDuty: duty, store: journal } as unknown as Parameters<typeof fencedCheckpoints>[1]);
     const signal = new AbortController().signal;
     await expect(fenced.append({ seq: 1 } as never, signal)).rejects.toThrow('the drain duty has moved to another copy');
@@ -2571,6 +2575,40 @@ interface ServedCopies {
   start(generation?: number, io?: JournalIo, evidenceIo?: EvidenceIo): Promise<Assembled>;
 }
 
+/**
+ * A `ping` that has to run. The tests that use it set `journal.durableWaitTimeoutMs` to its 100 ms minimum to keep a
+ * bound short, and a stall of a loaded runner longer than that in the call's own commit refuses it
+ * (`journal.durable_timeout`, correctly: the call isn't run). So the call is made again, for a bounded wait, until it
+ * runs; a call refused for any lasting reason still fails here.
+ */
+async function pingUntilItRuns(copy: Assembled, signal: AbortSignal): Promise<void> {
+  await vi.waitFor(async () => expect(textOf(await copy.gate.callTool(copy.stdioPrincipal, 'ping', {}, signal))).toBe('pong'), { timeout: 10_000, interval: 20 });
+}
+
+/** A copy's log lines, each with the time it was logged on the steady clock (the clock a duty's stop bounds its wait on). */
+interface TimedLog {
+  readonly lines: string[];
+  readonly log: (line: string) => void;
+  /** When the first line that passes `test` was logged; undefined when none was. */
+  at(test: (line: string) => boolean): number | undefined;
+}
+
+function timedLog(): TimedLog {
+  const lines: string[] = [];
+  const times: number[] = [];
+  return {
+    lines,
+    log: (line) => {
+      lines.push(line);
+      times.push(performance.now());
+    },
+    at: (test) => {
+      const index = lines.findIndex(test);
+      return index < 0 ? undefined : times[index];
+    },
+  };
+}
+
 /** Served build-mode copies on one journal, in process: one lock table; duties driven by the test (no timers). */
 async function servedCopies(
   options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink; readonly evidence?: Partial<EvidenceConfig>; readonly journal?: Partial<JournalConfig> } = {},
@@ -2607,14 +2645,13 @@ async function servedCopies(
       );
       const config: MCPackConfig = {
         roles: { agent: { tools: '*' }, approver: { tools: '*' } },
-        defaultRole: 'agent',
+        // The stdio caller is the agent; the approver API takes verified approvers only (a separate approver, B-21A-4).
+        identity: stdioWithApproverApi('agent'),
         keys,
         manifest: { file, hash: loadManifest(file).hash },
         journal: { dir: journalDir, fsyncProbe: 'off', ...options.journal },
-        developerApprover: {
-          principal: { issuer: 'dev', subject: 'dev', tenant: 'local', userKey: 'dev', role: 'approver' },
-          tokenFile: join(root, 'token'),
-        },
+        // B-21A-4: a deployment that enforces has no developer approver; a separate, verified one decides.
+        roleMapping: separateApproverMapping('approver'),
         ...(options.sink === undefined && options.evidence === undefined ? {} : { evidence: { ...(options.sink === undefined ? {} : { sink: options.sink }), ...options.evidence } }),
         ...(options.holdEvents === true
           ? {
@@ -2633,9 +2670,8 @@ async function servedCopies(
             }
           : {}),
       };
-      if (!existsSync(join(root, 'token'))) writeFileSync(join(root, 'token'), `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
       const built = createBuildBackend(tools());
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         ...built,
         serverInfo: { name: 'du-test', version: '1.0.0' },
         holdSweepMs: 10,
@@ -2678,7 +2714,7 @@ describe('served copies with duties', () => {
     const held = JSON.parse(textOf(await a.gate.callTool(a.stdioPrincipal, 'gated', { big: true }, signal))) as { hold_id: string };
     // B, which wrote nothing, sees A's hold through the check-back and the approver list.
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'gated', { hold_id: held.hold_id }, signal))).toContain('HELD');
-    const dev = b.developer!.principal;
+    const dev = separateApprover('local');
     expect((await b.handle.approvals.list(dev)).holds.map((h) => h.holdId)).toEqual([held.hold_id]);
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'search_tools', { query: 'gated' }, signal))).toContain('gated');
     // Generation 2 starts: A's next reads catch up, see it, and are refused; A gives up its duties.
@@ -2739,6 +2775,7 @@ describe('served copies with duties', () => {
     // A sink that never acknowledges (a write waits until it is aborted): no position is stored until the test says so.
     const sink: EvidenceSink = {
       name: 'never',
+      destination: 'test:name-2740',
       write: (_batch, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')))),
       close: async () => undefined,
     };
@@ -2785,7 +2822,7 @@ describe('served copies with duties', () => {
   });
 
   it('carry 27: duties split across two served copies; one compacts; the other\'s drain, sweep and hold-event delivery report their refused commits and go on at once, with no beat or retry (timers off); one warning per duty', async () => {
-    const sink: EvidenceSink = { name: 'plain', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
+    const sink: EvidenceSink = { name: 'plain', destination: 'test:name-2788', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
     const s = await servedCopies({ holdEvents: true, sink });
     const a = await s.start();
     const logs: string[] = [];
@@ -2830,6 +2867,7 @@ describe('served copies with duties', () => {
     const sinkGate = { blocked: false, waiting: [] as (() => void)[] };
     const sink: EvidenceSink = {
       name: 'gated',
+      destination: 'test:name-2831',
       write: async (batch, signal) => {
         if (sinkGate.blocked) {
           await new Promise<void>((resolve, reject) => {
@@ -2912,6 +2950,7 @@ describe('served copies with duties', () => {
     let hung = 0;
     const sink: EvidenceSink = {
       name: 'hangs-once',
+      destination: 'test:name-2913',
       write: async (batch) => {
         if (hangNext) {
           hangNext = false;
@@ -2925,14 +2964,14 @@ describe('served copies with duties', () => {
     };
     cleanups.push(() => hangs.forEach((release) => release()));
     const s = await servedCopies({ sink, evidence: { sinkTimeoutMs: 100 }, journal: { durableWaitTimeoutMs: 100 } });
-    const logs: string[] = [];
+    const logs = timedLog();
     const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
-    const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    const a = await s.start(1, quick, { log: logs.log, drainBackoffMs: { min: 5, max: 20 } });
     const b = await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } });
     const signal = new AbortController().signal;
     expect(a.handle.metrics().duties!.drain.held).toBe(true);
     hangNext = true;
-    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    await pingUntilItRuns(a, signal);
     await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
     // A does not beat: B takes the duty over once its heartbeat has stood still.
     await vi.waitFor(
@@ -2943,14 +2982,16 @@ describe('served copies with duties', () => {
       },
       { timeout: 10_000, interval: 30 },
     );
-    // A learns it lost the duty; its stop waits for the write for the bound (sink timeout 100 ms + journal wait 100 ms), no longer.
-    const t0 = performance.now();
+    // A learns it lost the duty at this retry, or before it: its drain sends again once the hung write times out, and
+    // B's epoch refuses the position's commit (carry 27), which a slow runner can see before the test's tick. Its stop
+    // waits for the write for the bound (sink timeout 100 ms + journal wait 100 ms) from the loss, no longer.
     const lost = a.journal!.duties()!.tick();
     const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
     expect(outcome).toBe('released');
-    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
-    expect(logs.filter((line) => line.includes('lost the drain duty'))).toHaveLength(1);
-    expect(logs.filter((line) => line === "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
+    expect(logs.lines.filter((line) => line.includes('lost the drain duty'))).toHaveLength(1);
+    const unsettled = "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+    expect(logs.lines.filter((line) => line === unsettled)).toHaveLength(1);
+    expect(logs.at((line) => line === unsettled)! - logs.at((line) => line.includes('lost the drain duty'))!).toBeGreaterThanOrEqual(150);
     // B gives the duty up cleanly; A, whose slot is free, claims it again, with the write still hung.
     await b.journal!.duties()!.resign();
     await vi.waitFor(
@@ -2972,6 +3013,7 @@ describe('served copies with duties', () => {
     let top: Checkpoint | null = null;
     const checkpoints: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-2973',
       latest: async () => top,
       append: async (cp) => {
         if (hangNext) {
@@ -2985,19 +3027,20 @@ describe('served copies with duties', () => {
     };
     const sink: EvidenceSink = {
       name: 'plain-with-checkpoints',
+      destination: 'test:name-2986',
       write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }),
       close: async () => void (closed += 1),
       checkpoints,
     };
     cleanups.push(() => hangs.forEach((release) => release()));
     const s = await servedCopies({ sink, evidence: { sinkTimeoutMs: 100, checkpointIntervalMs: 600_000 }, journal: { durableWaitTimeoutMs: 100 } });
-    const logs: string[] = [];
+    const logs = timedLog();
     const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
-    const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    const a = await s.start(1, quick, { log: logs.log, drainBackoffMs: { min: 5, max: 20 } });
     const b = how === 'lost' ? await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } }) : a;
     const signal = new AbortController().signal;
     hangNext = true;
-    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    await pingUntilItRuns(a, signal);
     await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
     if (how === 'lost') {
       await vi.waitFor(
@@ -3009,12 +3052,18 @@ describe('served copies with duties', () => {
         { timeout: 10_000, interval: 30 },
       );
     }
+    // The bound runs from the resignation, or from the loss: A learns it at this retry, or before it, when its drain
+    // sends what came after the batch whose ack started the hung append and B's epoch refuses that position's commit
+    // (carry 27), which a slow runner can see before the test's tick.
     const t0 = performance.now();
     const lost = how === 'lost' ? a.journal!.duties()!.tick() : a.journal!.duties()!.resign();
     const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
     expect(outcome).toBe('released');
-    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
-    expect(logs.filter((line) => line === "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
+    const unsettled = "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+    expect(logs.lines.filter((line) => line === unsettled)).toHaveLength(1);
+    const from = how === 'lost' ? logs.at((line) => line.includes('lost the drain duty')) : t0;
+    expect(from).toBeDefined();
+    expect(logs.at((line) => line === unsettled)! - from!).toBeGreaterThanOrEqual(150);
     // Step 7 never closes the sink under the append that is still running; the bound cancels the close.
     await a.handle.destroy({ timeoutMs: 0 });
     expect(closed).toBe(0);

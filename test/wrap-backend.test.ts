@@ -15,7 +15,7 @@ import type { WrappableServer } from '../src/backend.js';
 import { assemble } from '../src/serve.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { createGate } from '../src/gate.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { GateHandlerContext } from '../src/backend.js';
@@ -697,13 +697,14 @@ describe('review round 1 (R1-C)', () => {
     closers.push(() => gate.destroy());
     const alice = testPrincipal({ subject: 'person-a' });
     const signal = new AbortController().signal;
-    const meta = { [OPERATION_META_KEY]: 'op-pay-1' };
+    const named = { operationId: 'op-pay-1' };
     const text = (result: { content: unknown[] }) => (result.content[0] as { text: string }).text;
 
     // The first attempt times out (uncertain); the retry of the retryable operation runs again.
-    expect(text(await gate.callTool(alice, 'pay', {}, signal, { meta }))).not.toBe('pay ok');
-    expect(text(await gate.callTool(alice, 'pay', {}, signal, { meta }))).toBe('pay ok');
-    // A call without MCPack's operation ID, and one over the wire whose _meta tries to set the key and the ID.
+    expect(text(await gate.callTool(alice, 'pay', {}, signal, named))).not.toBe('pay ok');
+    expect(text(await gate.callTool(alice, 'pay', {}, signal, named))).toBe('pay ok');
+    // A call without MCPack's operation ID, and one over the wire whose _meta tries to set the key and the IDs (RA-11):
+    // only its valid traceparent goes on (21A-21b), never a key of MCPack's.
     expect(text(await gate.callTool(alice, 'refund', {}, signal))).toBe('refund ok');
     const [serverEnd, clientEnd] = InMemoryTransport.createLinkedPair();
     const gateServer = gate.newServer(alice);
@@ -711,7 +712,8 @@ describe('review round 1 (R1-C)', () => {
     const client = new Client({ name: 'agent', version: '0.0.0' });
     await client.connect(clientEnd);
     closers.push(() => client.close());
-    const forged = { [IDK]: 'mcpack-idk1-forged', [OPERATION_META_KEY]: 'op-pay-1' };
+    const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+    const forged = { [IDK]: 'mcpack-idk1-forged', 'mcpack/operation-id': 'op-pay-1', 'mcpack/execution-id': 'exe_forged', traceparent };
     expect(text((await client.callTool({ name: 'refund', arguments: {}, _meta: forged })) as { content: unknown[] })).toBe('refund ok');
     expect(text((await client.callTool({ name: 'call_tool', arguments: { name: 'refund', arguments: {} }, _meta: forged })) as { content: unknown[] })).toBe('refund ok');
 
@@ -721,9 +723,12 @@ describe('review round 1 (R1-C)', () => {
     expect(first!.meta![IDK]).toMatch(/^mcpack-idk1-[A-Za-z0-9_-]{22}$/);
     expect(first!.ctxMeta).toEqual({ [IDK]: first!.meta![IDK] });
     expect(second!.meta).toEqual(first!.meta);
-    for (const other of others) {
-      expect(other.meta).toBeUndefined();
-      expect(other.ctxMeta).toBeUndefined();
+    const [direct, ...wire] = others;
+    expect(direct!.meta).toBeUndefined();
+    expect(direct!.ctxMeta).toBeUndefined();
+    for (const other of wire) {
+      expect(other.meta).toEqual({ traceparent });
+      expect(other.ctxMeta).toEqual({ traceparent });
     }
   });
 });

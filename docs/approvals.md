@@ -20,6 +20,17 @@ MCPack doesn't ship an approval screen. It ships the pieces a screen is built on
 
 Nothing the agent sends can pick the plan, start the run or approve the hold.
 
+## Holds from several rules
+
+More than one rule can hold one call (the rulebook's thresholds and conditions, the rule engine and a configured risk engine). The hold asks **one approver role**:
+
+- When the engines that hold a call name different approver roles, the call isn't held: it is refused with `hold.approvers_incompatible` (a plan, with `plan.approvers_incompatible`). The `denied` record names that rule first and then every engine's hits, so the operator can see which rules disagreed. Change a rule so they agree.
+- More than 16 distinct rules in one hold is refused with `hold.too_many_rules`.
+- On approval the gate re-checks the call against exactly what was approved. If the rules now hold it for other rules (from another engine, or for another approver role), the run is refused with `rules.other_hold`, and the approver decides again on a new call.
+- **A hold made by an earlier development build** can't be compared, so it is ended at the first start of a build that has these rules (`hold.legacy`; a plan, `plan.legacy`), and the agent asks again.
+
+**When MCPack can't tell whether a hold or plan was recorded.** A call that would be held, or a `declare_intent`, whose commit didn't resolve (a durable-wait timeout, a journal failure) answers `UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run. (decision <id>)`. It gives no advice to retry, because the batch may still land as an ordinary hold or plan: look for the hold in the approver API before repeating a call. It writes no record of its own.
+
 ## The approver API
 
 ### Starting the listener
@@ -49,7 +60,7 @@ const listener = await server.createApproverListener();
   - The socket is set to `0600` and removed on `close()`.
   - A file already at the path is removed only if it is a socket nobody answers on (a leftover). Without a journal, a live socket or any other file refuses startup and is left alone, so two processes can't share one socket path. With a journal, the copies of a deployment share it (below).
 - **Loopback TCP only when asked for**: `createApproverListener({ tcp: { host: '127.0.0.1', port: 0 } })` (`127.x.x.x`, `::1` or `localhost`). `Host` and `Origin` are checked (default: the loopback names). Any local process can take a loopback port before you do (TM-62), so prefer the socket.
-- **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Direct TLS on the listener is not in this release.
+- **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Write every entry in lower case: an entry with a capital letter is refused at startup, so the same configuration means the same on every SDK. Direct TLS on the listener is not in this release.
 - **POSIX only** in this release. On Windows, `createApproverListener` refuses to start (named pipes are planned).
 - Options: `maxBodyBytes` (default 64 KiB), `requestTimeoutMs` (30,000), `headersTimeoutMs` (15,000).
 - `handle.destroy()` closes every approver listener the handle created, with or without a journal, at the start of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)); with a journal, another copy then takes the listener duty over. Calling `listener.close()` first is fine too.
@@ -59,6 +70,7 @@ const listener = await server.createApproverListener();
 A deployment with a journal may run as several copies on one machine: Claude Desktop, for example, starts two processes for one stdio server, and some clients start a short-lived probe process first. Every copy can call `createApproverListener()`; one of them listens.
 
 - **The listener is a single duty.** `createApproverListener()` resolves at once in every copy. The copy holding the listener duty binds the socket, and its `listener.active` is `true`; the others stand by (`active` is `false`) and try again every 5 seconds. `handle.metrics().approverListener.active` reports the same.
+- **A watch copy never listens.** Without `config.enforce` the deployment runs in watch mode, and `createApproverListener()` resolves a listener that binds nothing: `active` stays `false`, no socket or directory is made, and the operator log gets one line, `MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.` `whenActive()` rejects at once with `MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.` (so the `.catch` in the example below is also what a script that serves a deployment in either mode needs). `handle.approvals.decide` and `act` answer `watch_mode` there, and an approver API served over its queue answers HTTP 409 `{"ok":false,"reason":"watch_mode"}`; lists and views answer as in enforce.
 - **Waiting for it: `listener.whenActive(signal?)`** resolves once `listener.active` is `true`, with nothing to poll.
   - In the copy that listens it resolves at once, as it does without a journal, where the listener is active until closed. A standby copy's resolves when it takes the duty over and has bound the socket, which may never happen: give it a `signal` (for example `AbortSignal.timeout(60_000)`).
   - It rejects with the signal's `reason` when `signal` aborts first. When `listener.close()` (or `handle.destroy()`) comes first, it rejects with `Error('MCPack: the approver listener closed before this copy listened.')`, and so do calls made after.
@@ -104,7 +116,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | 403 | `self_approval`, `override_required`; a refused `Host` or `Origin` |
 | 404 | `not_found`: unknown, or not this approver's; an unknown path |
 | 405, 413, 415 | Wrong method; body too large (`attestation_too_large` and `record_too_large` are 413 too); not `application/json` |
-| 409 | `already_decided`, `stale_statement`, `stale_execution`, `attempt_limit` |
+| 409 | `already_decided`, `stale_statement`, `stale_execution`, `attempt_limit`; `watch_mode` (a watch copy approves nothing: its approver listener never listens, so this reaches only an API you serve over its queue) |
 | 410 | `expired`, `request_deleted` |
 | 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable` (the server's clock went backwards), or a store failure (`unavailable`): retry later; the hold stays pending |
 
@@ -169,6 +181,9 @@ Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves set
 ### `developerApprover`
 
 For local development only: a static approver whose bearer token is read from a file.
+
+!!! warning "Inert in 2.0"
+    In 2.0 the developer approver approves nothing. With `config.developerApprover` set, enforce mode refuses to start (the `developer_approver` check fails), and a watch copy makes no holds, so it has nothing to approve. The option is kept for 2.1's same-user work; the rest of this section describes it as designed.
 
 ```ts
 developerApprover: {

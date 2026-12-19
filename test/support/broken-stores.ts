@@ -108,6 +108,7 @@ export const fiveCaseStores = (): StoreHarness => {
     const store = await inner.open(place);
     return Object.freeze({
       location: store.location,
+      destination: store.destination,
       latest: (signal: AbortSignal) => store.latest(signal),
       append: (cp: Checkpoint, signal: AbortSignal) =>
         refused(cp) ? Promise.reject(new Error('MCPack test store: refused a checkpoint that is not valid.')) : store.append(cp, signal),
@@ -135,6 +136,7 @@ export const lateCommittingStores = (delayMs: number): StoreHarness => {
     const store = await inner.open(place);
     return Object.freeze({
       location: store.location,
+      destination: store.destination,
       latest: (signal: AbortSignal) => store.latest(signal),
       append: (cp: Checkpoint, signal: AbortSignal) =>
         store.append(cp, signal).catch(async (error: unknown) => {
@@ -174,6 +176,7 @@ function refusing(inner: StoreHarness, refuse: (error: unknown, cp: Checkpoint |
     const store = await open(place);
     return Object.freeze({
       location: store.location,
+      destination: store.destination,
       latest: (signal: AbortSignal) => store.latest(signal).catch((error: unknown) => refuse(error, undefined, place)),
       append: (cp: Checkpoint, signal: AbortSignal) => store.append(cp, signal).catch((error: unknown) => refuse(error, cp, place)),
     });
@@ -236,6 +239,7 @@ export function objectStores(verdict: Verdict = appendVerdict): StoreHarness {
     };
     return Object.freeze({
       location: 'remote' as const,
+      destination: 'test:broken-store',
       latest: async (signal: AbortSignal): Promise<Checkpoint | null> => {
         begin(signal);
         const held = chain();
@@ -297,6 +301,7 @@ export const wrongCredentialsWritingStores = (): StoreHarness => {
       const refused = inner.wrongCredentials(place) as CheckpointStore;
       return Object.freeze({
         location: refused.location,
+        destination: refused.destination,
         latest: (signal: AbortSignal) => refused.latest(signal),
         append: async (cp: Checkpoint, signal: AbortSignal) => {
           await (inner.open(place) as CheckpointStore).append(cp, signal);

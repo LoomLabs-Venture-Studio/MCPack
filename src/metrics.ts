@@ -19,25 +19,42 @@
  * @since v2.0 (Phase 19)
  */
 
+import type { GateMode } from './contracts.js';
+
 /**
  * One frozen snapshot of this copy (19-FORMAT-DRAFT §8). Sections are `null`
  * when the feature isn't configured. Field names, units and meanings are
  * stable from 2.0.0; minor releases may add fields, and `v` changes only on a
  * breaking change. It still reads after `destroy()`, with the last values.
  *
- * @since v2.0 (Phase 19); `clock.recordsLost` and each duty's `fenceRefusals` since Phase 20 (contracts draft §9, 20-10)
+ * @since v2.0 (Phase 19); `clock.recordsLost` and each duty's `fenceRefusals` since Phase 20 (contracts draft §9, 20-10); `copy.mode` and `copy.enforcement` since Phase 21 (contracts draft §1.6, 21A-10); `decisions` and `plans` `wouldDeny` and `wouldHold` (draft §2.8, 21A-20)
  */
 export interface MCPackMetrics {
   readonly v: 1;
   /** The gate's time when the snapshot was taken. */
   readonly at: number;
-  readonly copy: { readonly writer: number | null; readonly generation: number | null; readonly startedAt: number };
+  readonly copy: {
+    readonly writer: number | null;
+    readonly generation: number | null;
+    readonly startedAt: number;
+    /** 'enforce' when config.enforce is given, else 'watch'. */
+    readonly mode: GateMode;
+    readonly enforcement: {
+      /** Whether the separate-OS-user check ran: false for a deployment with neither config.enforce nor a rulebook, manifest or risk engine. */
+      readonly checked: boolean;
+      /** Every check that failed, by ID, in the order the check runs them (`CHECK_IDS`); empty in enforce mode. An open set: readers ignore IDs they don't know. */
+      readonly failed: readonly string[];
+    };
+  };
   readonly decisions: {
     readonly allowed: number;
     readonly denied: number;
     readonly held: number;
     readonly refusedD9: number;
     readonly refusedClock: number;
+    /** Watch mode: calls forwarded that enforce mode would have denied, and would have held. Count since this copy started; 0 in an enforce copy. */
+    readonly wouldDeny: number;
+    readonly wouldHold: number;
   };
   /** `refusals` is keyed by rule ID. */
   readonly plans: {
@@ -45,6 +62,9 @@ export interface MCPackMetrics {
     readonly held: number;
     readonly unusedBursts: number;
     readonly refusals: Readonly<Record<string, number>>;
+    /** Watch mode: plans approved that enforce mode would have denied, and would have held. Count since this copy started; 0 in an enforce copy. */
+    readonly wouldDeny: number;
+    readonly wouldHold: number;
   };
   readonly holds: {
     readonly sweeps: number;
@@ -110,7 +130,6 @@ export interface MCPackMetrics {
     readonly checkpointFailures: number;
     readonly lastCheckpointSeq: number | null;
     readonly gapRecords: number;
-    readonly unrecorded: number;
   };
   /** `nearCap`: records whose size passed 80% of the record limit (ADR-001 §4.6). */
   readonly records: {

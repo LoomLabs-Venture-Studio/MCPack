@@ -36,7 +36,8 @@ import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, buildGateEvidence, EVIDENCE_PREFIX, withRecords } from '../src/state/records.js';
@@ -121,6 +122,15 @@ describe('usageEventOf: what each evidence record is', () => {
     expect(event).toEqual({ type: 'call', tool: 'refund_payment', role: 'support-agent', ts: 1_765_270_000_123 });
     // Privacy: no pseudonym, argument hash, facts or IDs on the event.
     expect(Object.keys(event!).sort()).toEqual(['role', 'tool', 'ts', 'type']);
+  });
+
+  it('21A-05: toolError changes nothing: an allowed completed record is a call whatever it says, a late tool error included, and the event carries no flag; a deny one is still no call', () => {
+    for (const rule of ['quota.completed', 'quota.completed_late', 'hold.failed']) {
+      const event = usageEventOf(caller({ rulesFired: [rule], toolError: true }));
+      expect(event).toEqual({ type: 'call', tool: 'refund_payment', role: 'support-agent', ts: 1_765_270_000_123 });
+      expect(usageEventOf(caller({ rulesFired: [rule] }))).toEqual(event);
+    }
+    expect(usageEventOf(caller({ outcome: 'deny', rulesFired: ['quota.failed'], toolError: true }))).toBeUndefined();
   });
 
   it('a completed record with outcome deny is no call (a failed side-effect-free call, a run refused at run time, an operator release)', () => {
@@ -609,7 +619,7 @@ async function deployment(): Promise<Deployment> {
   return {
     journalDir,
     async start() {
-      const assembled = assemble(
+      const assembled = assembleEnforcing(
         { roles: JOURNAL_ROLES, defaultRole: 'agent', keys, manifest, journal: { dir: journalDir, fsyncProbe: 'off' } },
         {
           ...createBuildBackend(journalTools()),

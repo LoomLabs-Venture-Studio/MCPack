@@ -441,7 +441,7 @@ async function runA(): Promise<void> {
     ['A21', /run\s+deploy_service #2 \(run by MCPack on approval\) \{"env":"prod"/, 'the log: prod ran on approval'],
     ['A22', new RegExp(`hold\\s+hold\\.created\\s+${escapeRe(holdId)} \\(call hold\\) status pending, approver role release-manager`), 'the log: hold created'],
     ['A23', new RegExp(`hold\\s+hold\\.decided\\s+${escapeRe(holdId)} \\(call hold\\) status executing`), 'the log: hold approved (decided, executing)'],
-    ['A24', /evidence\s+approval\s+deploy_service .*approval: approve by role release-manager \(static\), selfApproval false/, 'the log: approval evidence, developer approver (static), not self-approval'],
+    ['A24', /evidence\s+approval\s+deploy_service .*approval: approve by role release-manager \(verified\), selfApproval false/, 'the log: approval evidence, separate approver (verified), not self-approval'],
     ['A25', /plan\s+plan_\S+ \(approved\), goal send the release email: used send_email 1 call\(s\), 2 recipients/, 'the log: the gate counted 2 recipients (measure /to length)'],
     ['A26', /totals\s+deploy_service ran 2 time\(s\) \(staging 1, prod 1\), 1 of them on approval; send_email ran 1 time\(s\), 2 recipient\(s\) in all/, 'the log: totals, prod ran exactly once'],
   ];

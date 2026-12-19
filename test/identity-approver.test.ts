@@ -26,7 +26,6 @@ import { createIdentityRuntime } from '../src/identity/resolver.js';
 import type { IdentityRuntime } from '../src/identity/resolver.js';
 import type { IdentityResolver, Principal } from '../src/contracts.js';
 
-const ENFORCE = { mode: 'enforce' } as const;
 const INVALID = 'The access token is invalid.';
 const STATIC: StaticPrincipalConfig = {
   issuer: 'static',
@@ -84,9 +83,8 @@ async function setup(
       verifier,
       ...overrides.identity,
     },
-    ENFORCE,
   );
-  return { a, b, identity, runtime: createIdentityRuntime(identity, ENFORCE), clock };
+  return { a, b, identity, runtime: createIdentityRuntime(identity), clock };
 }
 
 const bearer = (token: string): string => `Bearer ${token}`;
@@ -158,7 +156,7 @@ describe('IA-2 and IA-3: each endpoint accepts only its own audience (AP-6, RT-1
 
 describe('IA-4: the static principal at the hook', () => {
   it('IA-4: with only a static principal configured, the approver endpoint refuses', async () => {
-    const runtime = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }, ENFORCE), ENFORCE);
+    const runtime = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }));
     await expectRefused(runtime.authenticate('approver', undefined));
     await expectRefused(runtime.authenticate('approver', 'Bearer anything'));
     expect(await runtime.resolve({ transport: 'stdio', endpoint: 'approver' })).toBeNull();
@@ -166,31 +164,27 @@ describe('IA-4: the static principal at the hook', () => {
   });
 
   it('IA-4: on stdio the mcp endpoint gets the static principal, from identity.static or opts.staticConfig', async () => {
-    const fromIdentity = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }, ENFORCE), ENFORCE);
+    const fromIdentity = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }));
     const principal = await fromIdentity.resolve({ transport: 'stdio', endpoint: 'mcp' });
     expect(principal).toBe(fromIdentity.staticPrincipal);
     expect(principal).toMatchObject({ kind: 'static', subject: 'stdio', tenant: 'local' });
     expect(fromIdentity.staticRole).toBe('reader');
 
-    const fromOpts = createIdentityRuntime(snapshotIdentityConfig(undefined, ENFORCE), {
-      mode: 'enforce',
-      staticConfig: { ...STATIC, role: 'writer' },
+    const fromOpts = createIdentityRuntime(snapshotIdentityConfig(undefined), { staticConfig: { ...STATIC, role: 'writer' },
     });
     expect(fromOpts.staticRole).toBe('writer');
     expect((await fromOpts.resolve({ transport: 'stdio', endpoint: 'mcp' }))!.kind).toBe('static');
   });
 
   it('IA-4: opts.staticConfig wins over identity.static', () => {
-    const runtime = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }, ENFORCE), {
-      mode: 'enforce',
-      staticConfig: { ...STATIC, subject: 'from-opts', role: 'writer' },
+    const runtime = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }), { staticConfig: { ...STATIC, subject: 'from-opts', role: 'writer' },
     });
     expect(runtime.staticPrincipal!.subject).toBe('from-opts');
     expect(runtime.staticRole).toBe('writer');
   });
 
   it('IA-4: without a static principal, nothing resolves without a token', async () => {
-    const runtime = createIdentityRuntime(snapshotIdentityConfig(undefined, ENFORCE), ENFORCE);
+    const runtime = createIdentityRuntime(snapshotIdentityConfig(undefined));
     expect(runtime.staticPrincipal).toBeUndefined();
     expect(runtime.staticRole).toBeUndefined();
     expect(await runtime.resolve({ transport: 'stdio', endpoint: 'mcp' })).toBeNull();
@@ -198,9 +192,7 @@ describe('IA-4: the static principal at the hook', () => {
 
   it('IA-4: a malformed static configuration is refused when the runtime is created', () => {
     expect(() =>
-      createIdentityRuntime(snapshotIdentityConfig(undefined, ENFORCE), {
-        mode: 'enforce',
-        staticConfig: { ...STATIC, tenant: 'not a tenant' },
+      createIdentityRuntime(snapshotIdentityConfig(undefined), { staticConfig: { ...STATIC, tenant: 'not a tenant' },
       }),
     ).toThrow(/^MCPack: .*tenant/);
   });
@@ -289,8 +281,7 @@ describe('authenticate: every refusal is the same OAuthError(InvalidToken), neve
       },
     };
     const runtime = createIdentityRuntime(
-      snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP }, verifier }, ENFORCE),
-      ENFORCE,
+      snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP }, verifier }),
     );
     const error = await expectRefused(runtime.authenticate('mcp', 'Bearer abc'));
     expect(error.message).not.toContain('database');
@@ -321,9 +312,7 @@ describe('authenticate: every refusal is the same OAuthError(InvalidToken), neve
           resources: { mcp: AUDIENCE_MCP },
           verifier: identity.verifier!,
         },
-        ENFORCE,
       ),
-      ENFORCE,
     );
     await expectRefused(onlyA.authenticate('mcp', bearer(b.mint())));
     expect((await onlyA.authenticate('mcp', bearer(a.mint()))).issuer).toBe(a.issuer);
@@ -332,11 +321,10 @@ describe('authenticate: every refusal is the same OAuthError(InvalidToken), neve
   it('an endpoint with no configured audience, or no verifier, is refused', async () => {
     const { a, identity } = await setup();
     const mcpOnly = createIdentityRuntime(
-      snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP }, verifier: identity.verifier! }, ENFORCE),
-      ENFORCE,
+      snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP }, verifier: identity.verifier! }),
     );
     await expectRefused(mcpOnly.authenticate('approver', bearer(a.mint({}, { aud: AUDIENCE_APPROVER }))));
-    const noVerifier = createIdentityRuntime(snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP } }, ENFORCE), ENFORCE);
+    const noVerifier = createIdentityRuntime(snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP } }));
     await expectRefused(noVerifier.authenticate('mcp', bearer(a.mint())));
   });
 
@@ -432,15 +420,14 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
 
   it('resolve answers null, never a rejection, when a custom resolver throws', async () => {
     const runtime = createIdentityRuntime(
-      snapshotIdentityConfig({ resolver: () => Promise.reject(new Error('resolver bug')) }, ENFORCE),
-      ENFORCE,
+      snapshotIdentityConfig({ resolver: () => Promise.reject(new Error('resolver bug')) }),
     );
     await expect(runtime.resolve({ transport: 'stdio', endpoint: 'mcp' })).resolves.toBeNull();
   });
 
   it('a custom resolver is never asked about an unknown endpoint or transport', async () => {
     const resolver = vi.fn<IdentityResolver>(() => null);
-    const runtime = createIdentityRuntime(snapshotIdentityConfig({ resolver }, ENFORCE), ENFORCE);
+    const runtime = createIdentityRuntime(snapshotIdentityConfig({ resolver }));
     const ask = (input: unknown) => runtime.resolve(input as Parameters<IdentityResolver>[0]);
     expect(await ask({ transport: 'stdio', endpoint: 'admin' })).toBeNull();
     expect(await ask({ transport: 'ws', endpoint: 'mcp' })).toBeNull();
@@ -457,7 +444,7 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
       quotaKey: 'b',
       userKey: 'u',
     });
-    const runtime = createIdentityRuntime(snapshotIdentityConfig({ resolver: () => fixed }, ENFORCE), ENFORCE);
+    const runtime = createIdentityRuntime(snapshotIdentityConfig({ resolver: () => fixed }));
     expect(await runtime.resolve({ transport: 'stdio', endpoint: 'mcp' })).toEqual(fixed);
     expect(await runtime.resolve({ transport: 'stdio', endpoint: 'approver' })).toBeNull();
   });
@@ -469,11 +456,10 @@ describe('R-21: no identity from anything but a verified token on HTTP', () => {
   it('R-21: resolve over HTTP without a token is null, even with a static principal and allowStaticOverHttp', async () => {
     const resolver = vi.fn<IdentityResolver>(() => null);
     const runtime = createIdentityRuntime(
-      snapshotIdentityConfig({ static: STATIC, allowStaticOverHttp: true }, ENFORCE),
-      ENFORCE,
+      snapshotIdentityConfig({ static: STATIC, allowStaticOverHttp: true }),
     );
     expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp' })).toBeNull();
-    const custom = createIdentityRuntime(snapshotIdentityConfig({ resolver }, ENFORCE), ENFORCE);
+    const custom = createIdentityRuntime(snapshotIdentityConfig({ resolver }));
     expect(await custom.resolve({ transport: 'http', endpoint: 'mcp' })).toBeNull();
     expect(resolver).not.toHaveBeenCalled();
   });
@@ -489,7 +475,7 @@ describe('R-21: no identity from anything but a verified token on HTTP', () => {
     ['an unknown endpoint', { transport: 'stdio', endpoint: 'admin' }],
     ['a non-object input', 'stdio'],
   ])('R-21: resolve with %s is null', async (_label, input) => {
-    const runtime = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }, ENFORCE), ENFORCE);
+    const runtime = createIdentityRuntime(snapshotIdentityConfig({ static: STATIC }));
     expect(await runtime.resolve(input as unknown as Parameters<IdentityResolver>[0])).toBeNull();
   });
 
@@ -509,16 +495,13 @@ describe('the identity runtime', () => {
     expect(runtime.resourceMetadataUrl('approver')).toBe(
       'https://gate.test.invalid/.well-known/oauth-protected-resource/approver',
     );
-    const mcpOnly = createIdentityRuntime(snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP } }, ENFORCE), ENFORCE);
+    const mcpOnly = createIdentityRuntime(snapshotIdentityConfig({ resources: { mcp: AUDIENCE_MCP } }));
     expect(mcpOnly.resourceMetadataUrl('approver')).toBeUndefined();
     expect(mcpOnly.resourceMetadataUrl('admin' as 'mcp')).toBeUndefined();
   });
 
-  it('is frozen, and refuses watch mode', () => {
-    const runtime = createIdentityRuntime(snapshotIdentityConfig(undefined, ENFORCE), ENFORCE);
+  it('is frozen', () => {
+    const runtime = createIdentityRuntime(snapshotIdentityConfig(undefined));
     expect(Object.isFrozen(runtime)).toBe(true);
-    expect(() => createIdentityRuntime(snapshotIdentityConfig(undefined, ENFORCE), { mode: 'watch' as 'enforce' })).toThrow(
-      /watch-only mode is not available yet/,
-    );
   });
 });

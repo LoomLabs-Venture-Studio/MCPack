@@ -281,6 +281,20 @@ export function evidenceTags(record: Readonly<Record<string, unknown>>): FoundTa
     tags.push({ field: 'approval.statementDigest', value: approval['statementDigest'], purpose: 'digest' });
     tags.push({ field: 'approval.actionDigest', value: approval['actionDigest'], purpose: 'digest' });
   }
+  // A caller record's `meta` (21A-23; Phase 21 contracts draft 3.5): its hash of the forwarded keys, and each
+  // `redacted` value's TruncatedFact, under the content key; nothing from `values`, which holds caller scalars only.
+  // Every `redacted` entry is a gate tag: one that isn't a keyed hash is a writer bug, refused at commit.
+  const meta = record['meta'];
+  if (isPlainObject(meta)) {
+    if (meta['hash'] !== undefined && meta['hash'] !== null) tags.push({ field: 'meta.hash', value: meta['hash'], purpose: 'content' });
+    const redacted = meta['redacted'];
+    if (isPlainObject(redacted)) {
+      for (const name of Object.keys(redacted).sort()) {
+        const tag = redacted[name];
+        tags.push({ field: 'meta.redacted', value: isPlainObject(tag) ? tag['hash'] : tag, purpose: 'content' });
+      }
+    }
+  }
   return tags;
 }
 

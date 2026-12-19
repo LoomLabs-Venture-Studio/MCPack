@@ -231,6 +231,7 @@ function memorySink(): EvidenceSink & { readonly held: EvidenceRecord[]; readonl
   const batches: number[][] = [];
   return {
     name: 'memory',
+    destination: 'test:name-232',
     held,
     batches,
     async write(batch) {
@@ -524,6 +525,7 @@ describe('checkEvidenceSink: B1 does not charge the fault hook\'s up() to the dr
       const sink = await h.open(place);
       return {
         name: sink.name,
+        destination: sink.destination,
         write: (batch, signal) => {
           // S1 and S2 abort their writes on purpose: only B1's are the drain's.
           if (signal.aborted && place.storage.startsWith('b1-')) aborted.push(batch[0]!.evidenceSeq);
@@ -624,7 +626,7 @@ describe('checkEvidenceSink: hooks and sinks that misbehave', () => {
         if (batch.some((r) => r.evidenceSeq === 2)) throw new Error('x');
         return sink.write(batch, signal);
       };
-      return { name: 'flaky', write, close: () => sink.close() };
+      return { name: 'flaky', destination: 'test:name-620', write, close: () => sink.close() };
     };
     const report = await checkEvidenceSink(flaky, { readBack: h.readBack, fault: h.fault, sinkTimeoutMs: 100 });
     expect(result(report, 'I1').message).toBe('the first write rejected; the same batch sent again rejected');
@@ -727,7 +729,7 @@ describe('checkEvidenceSink: what an adapter can get wrong beyond a check', () =
           throw error;
         }
       };
-      return { name: 'stuck', write, close: () => sink.close() };
+      return { name: 'stuck', destination: sink.destination, write, close: () => sink.close() };
     };
     const report = await checkEvidenceSink(open, hooks(h, { sinkTimeoutMs: 100 }));
     expect(failing(report)).toEqual(['S3', 'B1']);

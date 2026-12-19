@@ -26,7 +26,8 @@ const { handle, serveStdio } = await createMCPackProxy({
     transport: 'stdio',       // required; the only transport in this release
     command: 'node',          // run without a shell: looked up on PATH, or a path
     args: ['tracker-server.js'],
-    env: ['TRACKER_TOKEN'],   // the NAMES of variables to copy from MCPack's environment
+    env: ['TRACKER_REGION'],  // the NAMES of variables to copy from MCPack's environment
+    secretFiles: { TRACKER_TOKEN: '/srv/mcpack-gate/private/tracker-token' },  // a credential: name -> a file MCPack reads
     cwd: 'services/tracker',  // optional; default MCPack's own
   }],
 });
@@ -46,6 +47,21 @@ await serveStdio();
 | `args` | Optional. Strings, passed exactly as written: nothing is expanded or interpreted. |
 | `env` | Optional. Names of variables to copy from MCPack's own environment (below). |
 | `cwd` | Optional. The upstream's working directory; default MCPack's own. |
+| `secretFiles` | Optional. Up to 16 variable names, each mapped to the absolute path of a file that holds the value (below). |
+
+## An upstream's credentials: `secretFiles`
+
+A credential belongs in a file, not in MCPack's environment. `secretFiles: { TRACKER_TOKEN: '/srv/mcpack-gate/private/tracker-token' }` makes the gate read that file once, after the startup check and before the upstream starts, in both modes, and give the value to the upstream's environment as `TRACKER_TOKEN`: not to MCPack's own environment, not to an argument.
+
+The file is read as the key file is: opened without following a link, a regular file this user owns, with no group or other access; at most 4,096 bytes of UTF-8 without a NUL; one trailing `\n` or `\r\n` is removed and any other line break is refused. An empty file is an empty value. POSIX only. A file that fails stops startup with
+
+```
+MCPack: upstream "tracker": secret file for TRACKER_TOKEN (/srv/mcpack-gate/private/tracker-token) is readable or writable by group or others (mode 644); see docs/proxy.md.
+```
+
+The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, `isn't UTF-8` and `can't be read (<code>)`. A name on the launch-sensitive list (`PATH`, `HOME`, `NODE_*`, `LD_*` and the rest, in [enforce mode](enforce-mode.md#launch-sensitive-names)) is refused before any file is read: `MCPack: upstream "tracker": secretFiles can't set NODE_OPTIONS, a launch-sensitive variable; see docs/enforce-mode.md.` A name may not be in both `secretFiles` and `env`. Rotating a credential is a new configuration generation: the configuration's fingerprint includes each file's keyed digest.
+
+**What MCPack trusts about an upstream.** Starting the upstream and asking it to `initialize` and list its tools happen before MCPack can judge what it serves, and with its credentials. In enforce mode MCPack assumes they have no side effect on anything outside the upstream, and can't check that. The gate's own user is the boundary: upstreams of different trust belong behind different gates. How an enforce-mode gate judges what the upstream runs is in [enforce mode](enforce-mode.md#a-proxy-upstreams-launch).
 
 ## The environment: name variables, never values
 
@@ -60,7 +76,7 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 - **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
 - **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
 - **Startup.** MCPack runs the 2025-era `initialize` handshake (no protocol probe first, so servers that exit on an unexpected first request still start), then reads the tool list page by page and freezes it. Tools the upstream adds later are refused, and `notifications/tools/list_changed` is ignored, as in wrap mode. An upstream that serves only protocol 2026-07-28 is refused at the handshake. An upstream that never answers `initialize` holds startup for up to 60 s (the SDK's request timeout).
-- **Calls.** The upstream receives the gate's copy of the arguments (the validated canonical form for a tool with a rulebook entry) and nothing of the caller: no token, no caller `_meta`. Runs MCPack starts itself carry only MCPack's own `_meta` keys, `mcpack/idempotency-key` and `mcpack/execution-id`.
+- **Calls.** The upstream receives the gate's copy of the arguments (the validated canonical form for a tool with a rulebook entry in enforce mode; the arguments as sent in [watch mode](watch-mode.md#what-a-watch-call-forwards)) and never the caller's token. Its `_meta` is the caller's by rule: in enforce mode only a valid `traceparent` and `tracestate` and the keys the tool's rulebook entry allow-lists, in watch mode the caller's keys as sent ([the rules](watch-mode.md#_meta-in-watch)); MCPack's own keys are always stripped from the caller's. Runs MCPack starts itself carry only `mcpack/idempotency-key` and `mcpack/execution-id`.
 - **A handler timeout.** When a call passes its tool's `handlerTimeoutMs`, MCPack cancels the request upstream (`notifications/cancelled`) and ignores any answer that comes after the cancellation, as in wrap mode. The call's outcome stays unknown: it is recorded as uncertain, and a run on approval becomes a dead letter with error class `handler_timeout`, for an operator to settle. A caller's cancellation is passed on the same way: a call cancelled before the upstream answered is recorded as uncertain too (`quota.uncertain_error`), never as completed.
 - **Messages** are newline-delimited JSON-RPC of at most 10 MiB each. A longer one stops the upstream. A line that isn't JSON-RPC is skipped.
 - **Stopping.** A refusal after the upstream started stops it before `createMCPackProxy` rejects. `handle.destroy()` stops it too, as the last step of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)): its stdin is closed, then `SIGTERM` after 2 s, then `SIGKILL` after 2 s more, so the shutdown can take up to `timeoutMs` + 4 s. Only the upstream's own process is signalled: an upstream started through a wrapper that forks (a shell script, some launchers) can leave its child running. Start the server's real program directly.
@@ -97,7 +113,7 @@ Checked before anything is started:
 | None, or more than one | `MCPack: config.upstreams must hold exactly one upstream, but it is empty; several upstreams arrive in v2.x.` (or `holds N`) |
 | `transport: 'http'` | `MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.` |
 | Another transport | `MCPack: config.upstreams[0].transport must be 'stdio', but it is …` |
-| An unknown entry key | `MCPack: config.upstreams[0] has the unknown key "…"; it accepts "id", "transport", "command", "args", "env", "cwd".` |
+| An unknown entry key | `MCPack: config.upstreams[0] has the unknown key "…"; it accepts "id", "transport", "command", "args", "env", "cwd", "secretFiles".` |
 | A bad `id` | `MCPack: config.upstreams[0].id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".` |
 | An empty `command` | `MCPack: config.upstreams[0].command must be a non-empty string without NUL characters.` |
 | A bad `args` entry | `MCPack: config.upstreams[0].args[…] must be a string without NUL characters.` |

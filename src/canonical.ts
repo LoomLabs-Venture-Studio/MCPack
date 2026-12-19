@@ -83,9 +83,6 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor',
  */
 export const RESERVED_ARGUMENTS: readonly string[] = Object.freeze(['plan_handle', 'hold_id']);
 
-/** Caller `_meta` keys under this prefix are MCPack's own and never pass through (RA-11). */
-const MCPACK_META_PREFIX = 'mcpack/';
-
 const JSON_KINDS: ReadonlySet<string> = new Set(['null', 'boolean', 'string', 'integer', 'number', 'array', 'object']);
 
 class Refusal {
@@ -448,21 +445,6 @@ export function stripReserved(args: Readonly<Record<string, unknown>>): Record<s
   const out = Object.create(null) as Record<string, unknown>;
   for (const key of Object.keys(args)) {
     if (!RESERVED_ARGUMENTS.includes(key)) out[key] = args[key];
-  }
-  return out;
-}
-
-/**
- * A null-prototype copy of a caller's `_meta` without any key under `mcpack/`
- * (RA-11, D-18-17). `undefined` stays `undefined`.
- *
- * @since v2.0 (Phase 18)
- */
-export function stripMcpackMeta(meta: Readonly<Record<string, unknown>> | undefined): Record<string, unknown> | undefined {
-  if (meta === undefined) return undefined;
-  const out = Object.create(null) as Record<string, unknown>;
-  for (const key of Object.keys(meta)) {
-    if (!key.startsWith(MCPACK_META_PREFIX)) out[key] = meta[key];
   }
   return out;
 }

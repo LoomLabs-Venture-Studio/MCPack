@@ -41,6 +41,7 @@ import { inspectJournal } from '../../src/journal/recover.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
 import { copyDeployment } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess } from '../support/copy-runner.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
 const procs: CopyProcess[] = [];
@@ -200,9 +201,7 @@ describe('decisions under a flood (FL-3)', () => {
         const file = join(d.root, 'events-fin.jsonl');
         if (!existsSync(file)) return new Set();
         return new Set(
-          readFileSync(file, 'utf8')
-            .split('\n')
-            .filter((l) => l !== '')
+          completeLines(readFileSync(file, 'utf8'))
             .flatMap((l) => (JSON.parse(l) as { events: { eventId: string }[] }).events.map((e) => e.eventId)),
         );
       };

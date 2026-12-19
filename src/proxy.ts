@@ -1,10 +1,17 @@
-import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce, snapshotConfig } from './backend.js';
+import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce } from './backend.js';
 import type { ClientBackend } from './backend.js';
+import { hasLoneSurrogate } from './canonical.js';
+import { escapeForDisplay } from './display.js';
+import { launchSensitive } from './enforce/names.js';
+import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
+import type { SecretFileInput } from './manifest/fingerprint.js';
 import { describeValue } from './roles.js';
-import { PROXY_CONFIG_KEYS, assemble, assertConfigKeys, servingSurface, startAssembled } from './serve.js';
+import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
+import type { AssembleInternals } from './serve.js';
+import { decodeUtf8Strict } from './transport/ingress.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from './transport/upstream-stdio.js';
-import type { MCPackConfig, MCPackProxyConfig, MCPackServer } from './types.js';
+import type { MCPackProxyConfig, MCPackServer } from './types.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -32,13 +39,39 @@ export const HTTP_UPSTREAM_REFUSED = 'MCPack: HTTP upstreams arrive in a later r
 const PROXY_CLIENT_INFO = { name: 'mcpack-proxy', version: '0.0.0' } as const;
 
 /** The keys an upstream entry accepts. */
-const UPSTREAM_KEYS: readonly string[] = ['id', 'transport', 'command', 'args', 'env', 'cwd'];
+const UPSTREAM_KEYS: readonly string[] = ['id', 'transport', 'command', 'args', 'env', 'cwd', 'secretFiles'];
 
 /** An upstream ID: a lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. */
 const UPSTREAM_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 
 /** A variable name the upstream may be given (D-18-30). */
 const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+
+/** Shaped like a variable name in any case: a `secretFiles` key judged against the launch-sensitive list first. */
+const ANY_CASE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * At most this many `secretFiles` per upstream (draft §1.3).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const SECRET_FILES_MAX = 16;
+
+/**
+ * The largest secret file, in bytes, before its one trailing line break is removed (draft §1.3).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const SECRET_FILE_MAX_BYTES = 4_096;
+
+/** The longest `secretFiles` path, in UTF-8 bytes (the bound of every path in draft §1.2). */
+const SECRET_PATH_MAX_BYTES = 4_096;
+
+/**
+ * Line breaks a secret's value may not hold once its one trailing `\n` or `\r\n` is removed: `\n`, `\r`, and the other
+ * mandatory breaks of Unicode (vertical tab, form feed, NEL, the line and paragraph separators).
+ */
+const LINE_BREAK = /[\n\r\v\f\u0085\u2028\u2029]/;
 
 const NUL = '\u0000';
 
@@ -56,6 +89,21 @@ export interface ProxyUpstream {
   /** Variable names to copy from MCPack's environment, each once. */
   readonly env: readonly string[];
   readonly cwd?: string;
+  /**
+   * The variables whose values MCPack reads from files (21A-13a; draft §1.3), in the order given: each name and the
+   * absolute path of its file. Never the value.
+   */
+  readonly secretFiles: readonly SecretFileEntry[];
+}
+
+/**
+ * One `secretFiles` entry: the variable's name and its file's absolute path.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface SecretFileEntry {
+  readonly name: string;
+  readonly path: string;
 }
 
 /** A value's kind for a refusal, never the value itself: arguments and names may carry secrets. */
@@ -92,6 +140,53 @@ function stringList(value: unknown, label: string, what: string, valid: (item: s
 }
 
 /**
+ * `upstreams[0].secretFiles` (21A-13a; draft §1.3), every name judged before any file is read: an object of at most
+ * {@link SECRET_FILES_MAX} names; a name on the launch-sensitive list (`PATH` and `HOME` among them) is refused first,
+ * with the draft's text, in every mode; then a name must match `env`'s rule and not be in `env` too; each path absolute,
+ * at most 4,096 bytes, without NUL or a lone surrogate. A refusal never repeats a key that isn't a variable name, nor a
+ * value that isn't an absolute path: either may be a credential written in the wrong place. POSIX only, as the key
+ * file is: on Windows a file's mode and owner don't say who can read it.
+ */
+function readSecretFileNames(value: unknown, id: string, env: readonly string[], label: string): readonly SecretFileEntry[] {
+  if (value === undefined) return Object.freeze([]);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`MCPack: ${label} must be an object of variable names to absolute paths, but it is ${kindOf(value)}.`);
+  }
+  const names = ownKeysOnce(value, label);
+  if (names.length > SECRET_FILES_MAX) {
+    throw new Error(`MCPack: ${label} must name at most ${SECRET_FILES_MAX} variables, but it names ${names.length}.`);
+  }
+  const upstream = `upstream ${JSON.stringify(id)}`;
+  const entries: SecretFileEntry[] = [];
+  for (const name of names) {
+    if (ANY_CASE_NAME.test(name) && launchSensitive(name, 'secretFiles')) {
+      throw new Error(`MCPack: ${upstream}: secretFiles can't set ${name}, a launch-sensitive variable; see docs/enforce-mode.md.`);
+    }
+    if (!ENV_NAME.test(name)) {
+      throw new Error(
+        `MCPack: ${label} has a key that is not a variable name: names match [A-Z_][A-Z0-9_]*. Name the variable; MCPack reads its value from the file.`,
+      );
+    }
+    if (env.includes(name)) throw new Error(`MCPack: ${upstream}: secretFiles and env both name ${name}; give the variable one source.`);
+    const path = readOnce(value, name, `${label}.${name}`);
+    if (
+      typeof path !== 'string' ||
+      !path.startsWith('/') ||
+      path.includes(NUL) ||
+      hasLoneSurrogate(path) ||
+      Buffer.byteLength(path, 'utf8') > SECRET_PATH_MAX_BYTES
+    ) {
+      throw new Error(`MCPack: ${label}.${name} must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.`);
+    }
+    entries.push(Object.freeze({ name, path }));
+  }
+  if (entries.length > 0 && process.platform === 'win32') {
+    throw new Error(`MCPack: ${upstream}: secretFiles is POSIX only; on Windows a file's mode and owner don't say who can read it.`);
+  }
+  return Object.freeze(entries);
+}
+
+/**
  * Validate `config.upstreams` (D-18-09, D-18-30) and return a frozen copy of
  * its one entry. Each key is read once. Refused, with `MCPack: …`:
  * - a missing or non-array `upstreams`;
@@ -105,7 +200,9 @@ function stringList(value: unknown, label: string, what: string, valid: (item: s
  * - an empty `command`, or one with a NUL character;
  * - `args` that are not strings without NUL characters;
  * - `env` names that don't match `[A-Z_][A-Z0-9_]*` (duplicates are kept once);
- * - an empty `cwd`, or one with a NUL character.
+ * - an empty `cwd`, or one with a NUL character;
+ * - `secretFiles` (21A-13a) that aren't an object of at most 16 variable
+ *   names, none launch-sensitive or also in `env`, to absolute paths.
  *
  * No refusal repeats a command, an argument, an `env` entry or a directory:
  * they may carry secrets (an `env` entry written as `NAME=value`).
@@ -164,13 +261,81 @@ export function readUpstreams(value: unknown): ProxyUpstream {
   if (cwd !== undefined && (typeof cwd !== 'string' || cwd === '' || cwd.includes(NUL))) {
     throw new Error(`MCPack: ${label}.cwd must be a non-empty string without NUL characters when given.`);
   }
+  const secretFiles = readSecretFileNames(copy.secretFiles, id, env, `${label}.secretFiles`);
   return Object.freeze({
     id,
     command,
     args: Object.freeze(args),
     env: Object.freeze([...new Set(env)]),
     ...(cwd === undefined ? {} : { cwd: cwd as string }),
+    secretFiles,
   });
+}
+
+/**
+ * A secret file as the gate read it (21A-13a): its name and path, its bytes (for the fingerprint's keyed digest only,
+ * zeroed once that is made) and the value the upstream receives.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface SecretFileRead extends SecretFileInput {
+  readonly value: string;
+}
+
+/**
+ * The value a secret file's bytes give, or why there is none: no NUL, strict UTF-8 (a byte-order mark is kept, as any
+ * other character), one trailing `\n` or `\r\n` removed, no other line break.
+ */
+function secretValue(bytes: Uint8Array): { readonly value: string } | { readonly reason: string } {
+  if (bytes.includes(0)) return { reason: 'holds a NUL or a line break' };
+  const text = decodeUtf8Strict(bytes);
+  if (text === undefined) return { reason: "isn't UTF-8" };
+  const value = text.endsWith('\r\n') ? text.slice(0, -2) : text.endsWith('\n') ? text.slice(0, -1) : text;
+  return LINE_BREAK.test(value) ? { reason: 'holds a NUL or a line break' } : { value };
+}
+
+/**
+ * Read an upstream's secret files (21A-13a; draft §1.3, §1.5 step 3): each once, in the order given, with the key
+ * file's checks (`readCheckedFile`: `lstat`, an `O_NOFOLLOW` open, the descriptor's `fstat`: a regular file this user
+ * owns with no group or other access), at most {@link SECRET_FILE_MAX_BYTES} bytes. The gate calls it after the
+ * separate-OS-user check and before the upstream starts, in both modes. A failure refuses startup with
+ * `MCPack: upstream "<id>": secret file for <NAME> (<path>) <reason>; see docs/proxy.md.`, the reason fixed text (the
+ * key file's, `is over 4,096 bytes`, `holds a NUL or a line break`, `isn't UTF-8`, or `can't be read (<code>)`), never
+ * the file's content; the bytes of the files read before it are zeroed.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function readSecretFiles(upstream: ProxyUpstream): SecretFileRead[] {
+  const reads: SecretFileRead[] = [];
+  try {
+    for (const { name, path } of upstream.secretFiles) {
+      const refuse = (reason: string): Error =>
+        new Error(`MCPack: upstream ${JSON.stringify(upstream.id)}: secret file for ${name} (${escapeForDisplay(path)}) ${reason}; see docs/proxy.md.`);
+      let read: ReturnType<typeof readCheckedFile>;
+      try {
+        read = readCheckedFile(path, { maxBytes: SECRET_FILE_MAX_BYTES });
+      } catch (error: unknown) {
+        const code = (error as { code?: unknown } | null)?.code;
+        throw refuse(`can't be read (${typeof code === 'string' ? code : 'error'})`);
+      }
+      if (!('bytes' in read)) throw refuse(checkedFileReason(read));
+      const bytes = read.bytes;
+      if (bytes.length > SECRET_FILE_MAX_BYTES) {
+        bytes.fill(0);
+        throw refuse('is over 4,096 bytes');
+      }
+      const secret = secretValue(bytes);
+      if ('reason' in secret) {
+        bytes.fill(0);
+        throw refuse(secret.reason);
+      }
+      reads.push(Object.freeze({ name, path, bytes, value: secret.value }));
+    }
+  } catch (error: unknown) {
+    for (const read of reads) read.bytes.fill(0);
+    throw error;
+  }
+  return reads;
 }
 
 /**
@@ -212,6 +377,11 @@ function connectFailure(id: string, error: unknown): Error {
  */
 export interface ProxyBackend extends ClientBackend {
   readonly upstream: { readonly id: string };
+  /**
+   * @internal The environment the child was started with, as {@link upstreamEnv} built it (`PATH` first, name to
+   * value). It reaches only the fingerprint's route, which is hashed keyed (draft §1.7), and is dropped after.
+   */
+  readonly forwardedEnv: Readonly<Record<string, string>>;
   /** @internal The child's transport, for tests (its `pid`). */
   readonly transport: UpstreamStdioTransport;
 }
@@ -220,8 +390,9 @@ export interface ProxyBackend extends ClientBackend {
  * The proxy-mode backend: start `upstream` with MCPack's own stdio transport
  * and its D-18-30 environment, connect an SDK `Client` to it (the plain 2025
  * `initialize`, the client's default), and share wrap mode's client half
- * ({@link connectClientBackend}): the paged tools snapshot, only MCPack's
- * own `_meta`, no timeout of MCPack's own and checked results.
+ * ({@link connectClientBackend}): the paged tools snapshot, the caller's
+ * `_meta` keys the gate let through with MCPack's own last, no timeout of
+ * MCPack's own and checked results.
  *
  * Refused, with the child stopped (`close` resolves once it has exited):
  * - `@modelcontextprotocol/client` missing ({@link PROXY_PEER_MISSING}),
@@ -244,13 +415,23 @@ export async function createProxyBackend(
     readonly importClient?: () => Promise<unknown>;
     /** Tests: the transport's message limit and grace periods. */
     readonly transport?: Pick<UpstreamStdioOptions, 'maxMessageBytes' | 'closeGraceMs' | 'termGraceMs'>;
+    /**
+     * The values of the upstream's secret files ({@link readSecretFiles}; 21A-13a): added to the child's environment
+     * after `upstreamEnv`'s names, so none replaces `PATH` (no secret can name it), and kept by nothing once the child
+     * has spawned. Never in `forwardedEnv`: the fingerprint holds each file's keyed digest instead.
+     */
+    readonly secrets?: readonly { readonly name: string; readonly value: string }[];
   } = {},
 ): Promise<ProxyBackend> {
   const ClientClass = await loadClientClass(opts.importClient, PROXY_PEER_MISSING);
+  const forwardedEnv = upstreamEnv(upstream.env);
+  // The child's whole environment: what upstreamEnv built, then the secrets (draft §1.3, G21A-R2-1).
+  const childEnv: Record<string, string> = { ...forwardedEnv };
+  for (const secret of opts.secrets ?? []) childEnv[secret.name] = secret.value;
   const transport = new UpstreamStdioTransport({
     command: upstream.command,
     args: upstream.args,
-    env: upstreamEnv(upstream.env),
+    env: childEnv,
     ...(upstream.cwd === undefined ? {} : { cwd: upstream.cwd }),
     ...opts.transport,
   });
@@ -266,6 +447,9 @@ export async function createProxyBackend(
     // The client is closed; stop the child too, whatever state the client left it in.
     await transport.close();
     throw error;
+  } finally {
+    // The child has its environment (spawn copied it): the transport keeps none of the secret values (§1.3).
+    for (const secret of opts.secrets ?? []) delete childEnv[secret.name];
   }
   const close = async (): Promise<void> => {
     try {
@@ -280,6 +464,7 @@ export async function createProxyBackend(
     toolDefinitions: built.toolDefinitions,
     serverInfo: built.serverInfo,
     upstream: Object.freeze({ id: upstream.id }),
+    forwardedEnv: Object.freeze({ ...forwardedEnv }),
     transport,
   });
 }
@@ -308,7 +493,9 @@ export async function createProxyBackend(
  *    upstream), any number of upstreams but one ("several upstreams arrive
  *    in v2.x"), an HTTP upstream, or a bad entry is refused with `MCPack: …`.
  * 2. The upstream is started without a shell, with `PATH` plus only the
- *    variables named in its `env` (D-18-30), its stderr inherited. MCPack
+ *    variables named in its `env` (D-18-30) and those its `secretFiles`
+ *    give, read by MCPack after the separate-OS-user check (21A-13a), its
+ *    stderr inherited. MCPack
  *    connects to it with the SDK `Client`, reads its tools page by page and
  *    freezes them, as wrap mode does with a wrapped server.
  * 3. The configuration is validated against those tools exactly as in build
@@ -321,10 +508,14 @@ export async function createProxyBackend(
  * `SIGTERM` after 2 s, then `SIGKILL` after 2 s more.
  *
  * Calls reach the upstream with the gate's copy of the arguments (the
- * canonical form for a tool with a rulebook entry) and nothing of the
- * caller: no token, no `_meta` but MCPack's own idempotency key and
- * execution ID. Evidence records about the upstream's tools carry its `id`
- * as `upstream`. An upstream that exits after startup is not restarted:
+ * canonical form for a tool with a rulebook entry in enforce mode) and no
+ * token of the caller. Of the request's `_meta`, the upstream receives only
+ * the keys the gate lets through (docs/contracts.md §4.5: in enforce mode a
+ * valid `traceparent` and `tracestate` and the tool's `meta` allow-list; in
+ * watch mode every key it doesn't always strip), then MCPack's own
+ * idempotency key and execution ID; a run on approval carries only MCPack's
+ * two. Evidence records about the upstream's tools carry its `id` as
+ * `upstream`. An upstream that exits after startup is not restarted:
  * every call then fails as `Tool "<name>" failed: …`.
  *
  * @param config - The shared settings plus `upstreams: [{ id, transport: 'stdio', command, args?, env?, cwd? }]`
@@ -332,22 +523,51 @@ export async function createProxyBackend(
  * @since v2.0 (Phase 18)
  */
 export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPackServer> {
-  const snapshot = snapshotConfig(config);
-  assertConfigKeys(snapshot, PROXY_CONFIG_KEYS);
-  const upstream = readUpstreams(snapshot.upstreams);
-  const proxied = await createProxyBackend(upstream);
+  return startProxy(config);
+}
+
+/**
+ * Proxy mode with MCPack's own seams (`internal`: test stores and I/O, and the check's seam). The public entry point
+ * is {@link createMCPackProxy}, which gives none. Not exported from the package.
+ *
+ * The startup order (draft §1.5): the configuration's deep snapshot and its unknown-key check; the upstream entry's
+ * shape; the separate-OS-user check; and only then the upstream starts. A refusal at any step before the start starts
+ * nothing; one after it stops the upstream.
+ *
+ * @internal
+ * @since v2.0 (Phase 21)
+ */
+export async function startProxy(config: MCPackProxyConfig, internal: AssembleInternals = {}): Promise<MCPackServer> {
+  const snapshot = snapshotForStartup(config, PROXY_CONFIG_KEYS);
+  const upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams);
+  // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
+  checkAtStartup(snapshot, internal);
+  // §1.5 step 3: the secret files, read by the gate itself, once, after the check and before the upstream starts.
+  const secrets = readSecretFiles(upstream);
   try {
-    const assembled = assemble(snapshot as MCPackConfig, {
-      backend: proxied.backend,
-      toolDefinitions: proxied.toolDefinitions,
-      serverInfo: proxied.serverInfo,
-      configKeys: PROXY_CONFIG_KEYS,
-      // The validated entry: its ID names evidence and the manifest's pins; its route is in the fingerprint (19-06).
-      upstream,
-    });
-    return servingSurface(await startAssembled(assembled));
-  } catch (error: unknown) {
-    await proxied.backend.close?.();
-    throw error;
+    const proxied = await createProxyBackend(upstream, { secrets });
+    try {
+      const assembled = assemble(snapshot, {
+        ...internal,
+        backend: proxied.backend,
+        toolDefinitions: proxied.toolDefinitions,
+        serverInfo: proxied.serverInfo,
+        configKeys: PROXY_CONFIG_KEYS,
+        // The validated entry: its ID names evidence and the manifest's pins; its route is in the fingerprint (19-06),
+        // with the environment the upstream got and each secret file's bytes, digested keyed (21A-03, 21A-13a).
+        upstream: {
+          ...upstream,
+          forwardedEnv: proxied.forwardedEnv,
+          secrets: secrets.map(({ name, path, bytes }) => Object.freeze({ name, path, bytes })),
+        },
+      });
+      return servingSurface(await startAssembled(assembled));
+    } catch (error: unknown) {
+      await proxied.backend.close?.();
+      throw error;
+    }
+  } finally {
+    // Kept until the keys loaded and the fingerprint was made (§1.3, §1.5 step 4), then dropped, whatever happened.
+    for (const secret of secrets) secret.bytes.fill(0);
   }
 }

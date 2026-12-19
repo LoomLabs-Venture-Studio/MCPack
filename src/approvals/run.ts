@@ -33,11 +33,15 @@
  *    rule (`forbiddenFor`), then the rule engine and the configured
  *    `RiskEngine`, on the stored request with the stored principal and role.
  *    An `allow` passes. **FU-13, strict on purpose:** a `hold` passes only
- *    when it is exactly the hold the approver answered, its fired rules, as a
- *    set, and its approver role identical to those recorded when the hold was
- *    created (`Hold.holdRules`, `Hold.approverRole`). A hold for one rule more
- *    or one rule fewer, or for another role, is a reason no person has seen,
- *    and refuses the run even though a person approved it; so does a deny.
+ *    when it is exactly the hold the approver answered: every engine that
+ *    ran says, on its own, the same thing it said when the hold was created
+ *    (`Hold.holdRulesDigest`: `null` for an engine that didn't hold, the IDs
+ *    of its full list for one that did), every holder names the recorded
+ *    approver role, and the holders' union is at most 16 rules (21A-16a; a
+ *    `v: 1` hold has no digest and never passes). A hold for one rule more or
+ *    one rule fewer, from another engine, or for another role, is a reason no
+ *    person has seen, and refuses the run even though a person approved it;
+ *    so does a deny. Nothing holding at the run passes.
  *    An engine error or timeout refuses the decision instead
  *    (`engine_unavailable`), and the hold stays pending.
  *
@@ -84,16 +88,16 @@ import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
-import type { Principal } from '../contracts.js';
+import type { GateMode, Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { open } from '../crypto/seal.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { matchesContentHash, readStoredPrincipal, requestKeyOf } from '../holds/hold-store.js';
-import type { BatchParts, CallHoldRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
+import { matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
+import type { BatchParts, CallHoldRecord, EngineRun, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
-import { operationKeyOf } from '../pipeline/reserve.js';
+import { D9_RULES, operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
 import { CallMemo, dispatchReserved } from '../pipeline/stages.js';
 import type { PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, StagedCall } from '../pipeline/stages.js';
@@ -137,6 +141,8 @@ export interface RunnerOptions {
   readonly plans: PlanLookup;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
+  /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
+  readonly mode?: GateMode | undefined;
   readonly riskEngine?: RiskEngine | undefined;
   readonly engineOptions?: RunEngineOptions | undefined;
   /** Whether the role sees the tool (the gate's stage-2 check). */
@@ -235,6 +241,9 @@ function planRefusal(check: Extract<PlanCheck, { ok: false }> | undefined): Hold
 /** A promise outcome nobody waits for. */
 const ignore = (): undefined => undefined;
 
+/** The rules a reservation is refused under when the journal can't take it: D9's causes, and a newer generation. */
+const JOURNAL_RULES: ReadonlySet<string> = new Set([...Object.values(D9_RULES), 'journal.superseded']);
+
 /** Whether a decision is `runEngine`'s fail-closed answer to an engine error or timeout. */
 function engineFailed(decision: Decision): boolean {
   const only = decision.rulesFired.length === 1 ? decision.rulesFired[0]!.id : undefined;
@@ -284,6 +293,7 @@ export async function openStoredRequest(
  */
 export function createRunner(opts: RunnerOptions): Runner {
   const { holds, quotas, plans, rulebook, policyHash, queue } = opts;
+  const mode = opts.mode ?? 'enforce';
   const ruleEngine = rulebook === undefined ? undefined : createRuleEngine(rulebook);
   const engines: readonly RiskEngine[] = [ruleEngine, opts.riskEngine].filter((e): e is RiskEngine => e !== undefined);
   const engineOptions = opts.engineOptions ?? {};
@@ -372,25 +382,19 @@ export function createRunner(opts: RunnerOptions): Runner {
         ...(read.view.target === undefined ? {} : { target: read.view.target }),
         usedInWindow: read.view.usedInWindow ?? 0,
         policyHash,
-        mode: 'enforce' as const,
+        mode,
         now,
       });
-      let held: Decision | undefined;
+      const runs: EngineRun[] = [];
       for (const engine of engines) {
         const decision =
           engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
         if (engineFailed(decision)) return { kind: 'refuse', reason: 'engine_unavailable', rule: 'approval.engine_unavailable' };
         if (decision.outcome === 'deny') return final('rules_changed', 'rules.deny');
-        if (decision.outcome === 'hold') held ??= decision;
+        runs.push({ member: engine === ruleEngine ? 'rules' : 'engine', decision });
       }
-      if (held !== undefined) {
-        // FU-13: only the very hold the approver answered passes.
-        const fired = new Set(held.rulesFired.map((hit) => hit.id));
-        const recorded = new Set(record.holdRules);
-        const sameRules = fired.size === recorded.size && [...fired].every((id) => recorded.has(id));
-        const role2 = held.hold?.approverRole ?? rule?.hold?.approverRole;
-        if (!sameRules || role2 !== record.approverRole) return final('rules_changed', 'rules.other_hold');
-      }
+      // FU-13, across holders: only the very hold the approver answered passes; nothing holding passes as today.
+      if (!sameHold(record, runs, rule)) return final('rules_changed', 'rules.other_hold');
     }
 
     // The start batch: the hold moves to executing with a new execution, under one compare-and-set
@@ -432,12 +436,17 @@ export function createRunner(opts: RunnerOptions): Runner {
       notAfter: input.notAfter ?? record.expiresAt,
       holdId,
       approval: input.approval,
+      contentHash: record.contentHash,
     });
     if (typeof outcome !== 'object' || outcome.kind === 'retry') return { kind: 'retry' };
     if (outcome.kind === 'refused') {
       // Past an expiry at the lock: check again from check 1, which names it.
       if (outcome.rule === 'plan.expired_at_commit') return { kind: 'retry' };
       if (outcome.rule === 'record_too_large') return { kind: 'refuse', reason: 'record_too_large', rule: 'record_too_large' };
+      // The journal couldn't take the reservation (a D9 cause, a newer generation, a durable wait that timed out, a failed
+      // journal; draft 2.7's table): nothing runs and nothing is thrown. A start batch that lands late leaves an executing
+      // hold with nothing running, which the sweep marks `uncertain` at its deadline.
+      if (JOURNAL_RULES.has(outcome.rule)) return { kind: 'refuse', reason: 'journal_unavailable', rule: outcome.rule };
       throw new Error('MCPack: the approval could not be recorded: the state store refused it.');
     }
     return {

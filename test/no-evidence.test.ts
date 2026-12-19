@@ -17,6 +17,8 @@
  * - ND-6: handle.metrics() of a role-only deployment (§8).
  * - ND-7: a role-only deployment's store doesn't grow with its calls; the
  *   clock alarm warns and writes nothing.
+ * - ND-8 (21A-24a): a call dispatched with no settler has its result's
+ *   `_meta` filtered too (contracts draft 3.7, MT-7).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/client';
@@ -27,7 +29,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
-import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { createGate } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { createMCPackServer, mcpack } from '../src/index.js';
 import { createQuotas } from '../src/pipeline/reserve.js';
@@ -35,7 +37,8 @@ import { createPipeline, NO_RULEBOOK_POLICY_HASH } from '../src/pipeline/stages.
 import type { StagedCall } from '../src/pipeline/stages.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { NormalisedRulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import * as records from '../src/state/records.js';
@@ -159,8 +162,8 @@ const plain = (text: string): string => text.replace(/\b(dec|pln|plan)_[A-Za-z0-
  */
 async function script(s: Side): Promise<unknown[]> {
   const answers: unknown[] = [];
-  const call = async (principal: Principal | null, name: string, args: unknown, meta?: Record<string, unknown>): Promise<void> => {
-    const result = await s.gate.callTool(principal, name, args, signal(), meta === undefined ? undefined : { meta });
+  const call = async (principal: Principal | null, name: string, args: unknown, operationId?: string): Promise<void> => {
+    const result = await s.gate.callTool(principal, name, args, signal(), operationId === undefined ? undefined : { operationId });
     answers.push([plain(textOf(result)), result.isError === true]);
   };
   // Calls: direct, through call_tool, a tool error, a handler that throws (both completed calls, 19-11).
@@ -183,8 +186,8 @@ async function script(s: Side): Promise<unknown[]> {
   answers.push((JSON.parse(textOf(declared)) as { status: string }).status);
   await call(ALICE, 'declare_intent', { goal: 1 });
   // An operation MCPack names: a call, its operation kept; the retry is answered from it, no second call.
-  await call(BOB, 'create_customer', {}, { [OPERATION_META_KEY]: 'op-1' });
-  await call(BOB, 'create_customer', {}, { [OPERATION_META_KEY]: 'op-1' });
+  await call(BOB, 'create_customer', {}, 'op-1');
+  await call(BOB, 'create_customer', {}, 'op-1');
   // An approver and an operator on a hold that can't exist here: refused.
   answers.push(await s.gate.approvals.decide(BOB, UNKNOWN_HOLD, { decision: 'approve', statementDigest: 'sha384:00' }));
   answers.push(await s.gate.approvals.act(BOB, UNKNOWN_HOLD, { action: 'settle_done', executionId: 'x', statementDigest: 'sha384:00' }));
@@ -350,7 +353,7 @@ describe('ND-1, ND-6: role-only deployments built by createMCPackServer and mcpa
     const metrics = surface.handle.metrics();
     expect(metrics.journal).toBeNull();
     expect(metrics.evidence).toBeNull();
-    expect(metrics.decisions).toEqual({ allowed: 2, denied: 1, held: 0, refusedD9: 0, refusedClock: 0 });
+    expect(metrics.decisions).toEqual({ allowed: 2, denied: 1, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 });
     expect(metrics.records).toEqual({ sizeP99Bytes: 0, nearCap: 0, truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 });
   });
 });
@@ -367,12 +370,12 @@ describe('ND-3: a journal (or an injected store in its place), a rulebook or a r
 
   it('ND-3: recordsEvidence is false only without all four; the store of an injected-store deployment gets the records as before', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const roleOnly = assemble({ allowAll: true }, input());
+    const roleOnly = assembleEnforcing({ allowAll: true }, input());
     cleanups.push(() => roleOnly.handle.destroy());
     expect(roleOnly.recordsEvidence).toBe(false);
 
     const store = createTestMemoryStateStore();
-    const injected = await startAssembled(assemble({ allowAll: true }, input(store)));
+    const injected = await startAssembled(assembleEnforcing({ allowAll: true }, input(store)));
     cleanups.push(() => injected.handle.destroy());
     expect(injected.recordsEvidence).toBe(true);
     expect(textOf(await injected.gate.callTool(injected.stdioPrincipal, 'echo', {}, signal()))).toBe('ok');
@@ -382,7 +385,7 @@ describe('ND-3: a journal (or an injected store in its place), a rulebook or a r
     ]);
     expect(injected.handle.getAnalytics().calls.map((e) => e.tool)).toEqual(['echo']);
 
-    const withEngine = assemble({ allowAll: true, riskEngine: allow }, input(createTestMemoryStateStore()));
+    const withEngine = assembleEnforcing({ allowAll: true, riskEngine: allow }, input(createTestMemoryStateStore()));
     cleanups.push(() => withEngine.handle.destroy());
     expect(withEngine.recordsEvidence).toBe(true);
   });
@@ -553,5 +556,71 @@ describe('ND-7: a role-only store holds no evidence, however many calls; the clo
     await new Promise((resolve) => setImmediate(resolve));
     expect(built() - builtBefore).toBe(0);
     expect(await keysOf(store)).toEqual([]);
+  });
+});
+
+// ─── ND-8: a result's _meta without evidence (21A-24a) ───────────────────────
+
+describe('ND-8 (21A-24a): without evidence a result\'s _meta is filtered too (contracts draft 3.7, MT-7)', () => {
+  /** The tool's answer: removed keys of each class beside kept ones, in the result's, a part's and a resource's `_meta`. */
+  const answer = (): CallToolResult => ({
+    content: [
+      { type: 'text', text: 'listed', _meta: { 'mcp/www_authenticate': 'Bearer realm="x"', 'example.com/k': 'part' } },
+      { type: 'resource', resource: { uri: 'file:///list.txt', text: 'list', _meta: { 'mcpack/execution-id': 'exe_forged', www_authenticate: 'y', keep: 1 } } },
+    ],
+    structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+    _meta: { 'io.modelcontextprotocol/related-task': { taskId: 't' }, 'x/WWW-Authenticate': 'z', 'example.com/region': 'eu' },
+  });
+  const FILTERED: CallToolResult = {
+    content: [
+      { type: 'text', text: 'listed', _meta: { 'example.com/k': 'part' } },
+      { type: 'resource', resource: { uri: 'file:///list.txt', text: 'list', _meta: { keep: 1 } } },
+    ],
+    structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+    _meta: { 'example.com/region': 'eu' },
+  };
+
+  it.each(['enforce', 'watch'] as const)('ND-8 (%s): a role-only gate dispatches with no settler and the result is filtered, directly and through call_tool; nothing is built or stored', async (mode) => {
+    const ran: string[] = [];
+    const { backend, toolDefinitions } = createBuildBackend([
+      { name: 'list_payments', inputSchema: { type: 'object' }, handler: () => (ran.push('list_payments'), answer()) },
+    ]);
+    const roles = snapshotRoleConfig({ reader: { tools: ['list_payments'] } }, ['list_payments'], { mode, allowAll: false });
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    const store = createMemoryStateStore();
+    const gate = createGate({
+      engine, roles, roleOf: () => 'reader', backend, toolNames: new Set(['list_payments']), mode,
+      serverInfo: { name: 'nd8', version: '0' }, store, contentKey: () => CONTENT, principalKey: () => PRINCIPAL_RING, recordsEvidence: false,
+    });
+    cleanups.push(() => {
+      gate.destroy();
+      engine.destroy();
+    });
+    const builtBefore = built();
+    expect(await gate.callTool(ALICE, 'list_payments', {}, signal())).toEqual(FILTERED);
+    expect(await gate.callTool(ALICE, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(FILTERED);
+    expect(ran).toEqual(['list_payments', 'list_payments']);
+    expect(built() - builtBefore).toBe(0);
+    expect(await keysOf(store)).toEqual([]);
+    // Counted as completed calls from the dispatch, as without evidence (19-11).
+    expect(engine.getAnalytics().calls).toHaveLength(2);
+  });
+
+  it('ND-8: a role-only deployment through createMCPackServer, over stdio: the client gets the result filtered', async () => {
+    const surface = await createMCPackServer({
+      name: 'nd8', version: '1.0.0', allowAll: true,
+      tools: [{ name: 'list_payments', inputSchema: { type: 'object' }, handler: () => answer() }],
+    });
+    cleanups.push(() => surface.handle.destroy());
+    const pair = createStdioPair();
+    const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'nd8', version: '1.0.0' });
+    await client.connect(pair.client);
+    cleanups.push(async () => {
+      await client.close();
+      await served.close();
+    });
+    expect(await client.callTool({ name: 'list_payments', arguments: {} })).toEqual(FILTERED);
+    expect(surface.handle.metrics().evidence).toBeNull();
   });
 });

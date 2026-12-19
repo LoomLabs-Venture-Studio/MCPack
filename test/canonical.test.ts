@@ -11,13 +11,12 @@ import {
   fieldPath,
   findLoneSurrogate,
   parseStrict,
-  stripMcpackMeta,
   stripReserved,
 } from '../src/canonical.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
 
@@ -302,7 +301,7 @@ const ISSUER = { issuer: 'https://issuer.example', namespace: 'ns', tenant: 'sin
 
 /** The startup refusal of `config`; it never carries a lone surrogate, so never the value. */
 function startupRefusal(config: MCPackConfig, tools: readonly BuildToolDefinition[] = TOOLS): string {
-  const { message } = refusalOf(() => assemble(config, startupInput(tools)));
+  const { message } = refusalOf(() => assembleEnforcing(config, startupInput(tools)));
   expect(message).not.toMatch(/\p{Cs}/u);
   return message;
 }
@@ -325,7 +324,7 @@ describe('startup: a lone surrogate in configuration is refused by the field hol
     expect(startupRefusal({ roles, keys: startupKeys, rulebook: keyed })).toBe(
       'MCPack: config.rulebook.tools has a key with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.',
     );
-    assemble({ roles, keys: startupKeys, rulebook: effect(`echo ${EMOJI}`) }, startupInput(TOOLS)).handle.destroy();
+    assembleEnforcing({ roles, keys: startupKeys, rulebook: effect(`echo ${EMOJI}`) }, startupInput(TOOLS)).handle.destroy();
   });
 
   it('the manifest file: a string or a key, at load and at startup; text that doesn\'t parse to it keeps the file-level refusal', () => {
@@ -394,7 +393,7 @@ describe('startup: a lone surrogate in configuration is refused by the field hol
       `MCPack: tool "echo" has a key with a lone (unpaired) UTF-16 surrogate at inputSchema.properties${suffix}`,
     );
     // The same tools as pinned: it starts.
-    assemble(pinned, startupInput(TOOLS)).handle.destroy();
+    assembleEnforcing(pinned, startupInput(TOOLS)).handle.destroy();
   });
 
   it('identity: a trusted issuer\'s claims, person claim, tenant claim and resolver version', () => {
@@ -445,14 +444,6 @@ describe('stripping', () => {
     expect(Object.getPrototypeOf(out)).toBeNull();
     expect({ ...out }).toEqual({ amount: 5, nested: { plan_handle: 'kept' } });
     expect(args.plan_handle).toBe('pln_x');
-  });
-
-  it('RA-11 (strip): every caller _meta key under mcpack/ is removed', () => {
-    const meta = { 'mcpack/idempotency-key': 'k', 'mcpack/execution-id': 'e', 'mcpack/anything': 1, progressToken: 7, 'other/mcpack/x': 2 };
-    const out = stripMcpackMeta(meta);
-    expect(Object.getPrototypeOf(out)).toBeNull();
-    expect({ ...out }).toEqual({ progressToken: 7, 'other/mcpack/x': 2 });
-    expect(stripMcpackMeta(undefined)).toBeUndefined();
   });
 });
 

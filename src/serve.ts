@@ -10,13 +10,16 @@
  */
 import type { Readable, Writable } from 'node:stream';
 import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio';
+import { snapshotConfig } from './backend.js';
 import type { ToolBackend } from './backend.js';
-import type { Principal } from './contracts.js';
+import type { CallContext, GateMode, PlanContext, Principal } from './contracts.js';
+import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';
 import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
 import type { StrictSchema } from './canonical.js';
+import { hasLoneSurrogate } from './canonical.js';
 import type { Gate, WorkCount } from './gate.js';
-import { resolveGateMode, snapshotIdentityConfig } from './identity/config.js';
+import { snapshotIdentityConfig } from './identity/config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './identity/config.js';
 import { createIdentityRuntime } from './identity/resolver.js';
 import type { IdentityRuntime } from './identity/resolver.js';
@@ -30,6 +33,14 @@ import {
 import { describeValue, snapshotRoleConfig } from './roles.js';
 import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
+import { CONFIG_MODE_REFUSAL, checkDeclaredUpstreams, modeOf, readEnforceConfig } from './enforce/config.js';
+import { runEnforceCheck } from './enforce/check.js';
+import { judgeSocketDirectoryOf, rememberEnforceSeam } from './enforce/socket.js';
+import { enforceFailText, enforcePassLine, enforcementOf, watchLine } from './enforce/report.js';
+import type { EnforcementReport, TamperAlarm } from './enforce/report.js';
+import type { EnforceCheckResult } from './enforce/check.js';
+import type { EnforceSnapshot } from './enforce/config.js';
+import type { EnforceIo } from './enforce/io.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
@@ -40,6 +51,7 @@ import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { configFingerprint } from './manifest/fingerprint.js';
+import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput } from './manifest/fingerprint.js';
 import {
   RULEBOOK_BESIDE_MANIFEST,
   UNSEALED_RISK_ENGINE,
@@ -51,6 +63,7 @@ import {
 } from './manifest/manifest.js';
 import type { LoadedManifest, ManifestHook, ToolSource } from './manifest/manifest.js';
 import type { RiskEngine } from './engine/risk-engine.js';
+import { isBuiltInRuleEngine } from './engine/rule-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
@@ -58,7 +71,9 @@ import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { deadLetterRetentionMs } from './holds/hold-store.js';
-import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
+import { holdFitBytes } from './holds/admit.js';
+import type { LegacyReport } from './holds/legacy.js';
+import { APPROVER_SOCKET_UNDER_TMPDIR, currentEnvironment, journalApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty, startWatchApproverListener, WATCH_LISTENER_LINE } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
 import type { Duties, DutyHandle, DutyWork, HeartbeatIo } from './journal/duties.js';
@@ -90,11 +105,11 @@ import { buildClockEvidence, withRecords, withUpstreamEvidence } from './state/r
 import { DEFAULT_EVIDENCE_PROFILE, withEvidenceProfile } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 // Evidence sinks and D9 (19-09).
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
-import { fileEvidenceSink, fileSinkReopen } from './evidence/file-sink.js';
-import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
+import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen, fileSinkStartupCheck } from './evidence/file-sink.js';
+import { EvidenceBuffer, RESERVE_FREE_BYTES, guardApprovals, isFencedBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
@@ -149,7 +164,12 @@ export interface Assembled {
   roleOf(principal: Principal): string | undefined;
   readonly handle: MCPackHandle;
   readonly config: Readonly<MCPackConfig>;
-  readonly mode: 'enforce';
+  /** `'enforce'` when `config.enforce` was given, else `'watch'` (S1). */
+  readonly mode: GateMode;
+  /** The separate-OS-user check as this start ran it (21A-10; §1.6): the metric's and the writer record's `enforcement`. */
+  readonly enforcement: EnforcementReport;
+  /** The check's results, for the startup line; undefined when the check didn't apply. */
+  readonly enforcementResults: readonly EnforceCheckResult[] | undefined;
   readonly identity: IdentitySnapshot;
   readonly stdioPrincipal: Principal | undefined;
   readonly stdio: { readonly maxMessageBytes: number | undefined; readonly implicitSession: boolean };
@@ -270,8 +290,6 @@ export interface EvidenceIo {
   /** The reserves (§6.1: 1 MiB and 64 MiB, not configurable). */
   readonly reserveBytes?: number;
   readonly reserveFreeBytes?: number;
-  /** D9's watch branch (D-19-25): calls continue unrecorded. Public only in Phase 21; never a config value. */
-  readonly watch?: boolean;
   /** The operator log; default `console.error`. */
   readonly log?: (line: string) => void;
   /** The drain's timings and its SK-1 crash point. */
@@ -361,12 +379,19 @@ const LOCAL_STATIC_CONFIG: StaticPrincipalConfig = Object.freeze({
   role: 'local',
 });
 
+/**
+ * The mode admission rules are judged in (draft §2.9, A-7): the same in both modes, so one configuration starts in
+ * either and watch can't weaken what enforce admits. A rulebook is complete (every tool has an entry), and needs keys,
+ * as `normaliseRulebook` judges it under `'enforce'`; the role rules are the same already.
+ */
+const ADMISSION_MODE = 'enforce' satisfies GateMode;
+
 /** Every top-level key `MCPackConfig` declares. */
 const CONFIG_KEYS = [
   'roles',
   'allowAll',
   'defaultRole',
-  'mode',
+  'enforce',
   'identity',
   'roleMapping',
   'stdio',
@@ -425,7 +450,101 @@ export const PROXY_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEY
  * @since v2.0 (Phase 18)
  */
 export function assertConfigKeys(config: object, keys: readonly string[]): void {
+  // `config.mode` is gone (A-25): named, whatever its value, it gets its own text, not the unknown-key one.
+  if (typeof config === 'object' && config !== null && Object.hasOwn(config, 'mode')) throw new Error(CONFIG_MODE_REFUSAL);
   readOptions(config, keys, 'config');
+}
+
+/** What {@link snapshotForStartup} and {@link checkAtStartup} settled about one snapshot. */
+interface StartupRecord {
+  /** `config.enforce` as read once and normalised, or undefined. */
+  readonly enforce: EnforceSnapshot | undefined;
+  /** The check's results once it ran (it runs once per snapshot), or undefined when it didn't apply. */
+  results?: readonly EnforceCheckResult[];
+  checked: boolean;
+}
+
+const STARTUPS = new WeakMap<object, StartupRecord>();
+
+/**
+ * Step 1 of the startup order (draft §1.5): the configuration's snapshot, deep and made once (`enforce/snapshot.ts`),
+ * then its unknown-key check, then `config.enforce` read once into its normalised frozen copy, which replaces the
+ * raw value in the snapshot, its `declaredPrograms` checked against `config.upstreams`. A snapshot given again is returned as it is, so an entry point that did this before it
+ * started anything and `assemble` agree on one set of values. Throws `MCPack: …`; nothing has started.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function snapshotForStartup(config: unknown, keys: readonly string[]): MCPackConfig {
+  const snapshot = snapshotConfig(config);
+  if (STARTUPS.has(snapshot)) return snapshot as MCPackConfig;
+  assertConfigKeys(snapshot, keys);
+  // The mode is a configuration choice (S1; draft §0.3): `config.enforce` given is enforce, else watch.
+  const enforce = readEnforceConfig(snapshot.enforce);
+  // Declared programs name proxy upstreams (board decision of 2026-12-16): checked here, in every mode of use.
+  checkDeclaredUpstreams(enforce, snapshot.upstreams);
+  if (enforce !== undefined) snapshot.enforce = enforce;
+  STARTUPS.set(snapshot, { enforce, checked: false });
+  return snapshot as MCPackConfig;
+}
+
+/**
+ * Whether the separate-OS-user check applies (draft §1.1): a pure function of the snapshot, so it is known before any
+ * backend starts. `config.enforce` given, or a rulebook, a manifest or a risk engine named. Otherwise the deployment
+ * runs no check (N11 (a); `checked: false`).
+ */
+export function startupCheckApplies(snapshot: MCPackConfig): boolean {
+  return (
+    snapshot.enforce !== undefined ||
+    snapshot.rulebook !== undefined ||
+    snapshot.manifest !== undefined ||
+    snapshot.riskEngine !== undefined
+  );
+}
+
+/** The tamper alarm's word (§1.6): the sink's checkpoint store, which startup verified or refused; a local one never counts. */
+function tamperAlarmOf(sink: EvidenceSink | undefined): TamperAlarm {
+  const location = sink?.checkpoints?.location;
+  return location === 'remote' ? 'remote' : location === 'local' ? 'local (not off-machine)' : 'none';
+}
+
+/**
+ * Step 5 of the startup order (draft §1.5, §1.6): the one startup line, to stderr (never stdout: stdio's stdout is the
+ * protocol) through the operator log. Enforce: the check passed; watch: what the check as enforce mode would run it
+ * found, when it ran (a gated deployment). A deployment the check didn't run for logs no mode line, and there is no
+ * hourly line.
+ */
+function reportStartup(assembled: Assembled, sink: EvidenceSink | undefined): void {
+  const results = assembled.enforcementResults;
+  if (results === undefined) return;
+  const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
+  const alarm = tamperAlarmOf(sink);
+  log(assembled.mode === 'enforce' ? enforcePassLine(results, alarm) : watchLine(results, alarm));
+}
+
+/**
+ * Step 2 (draft §1.5): the separate-OS-user check, before anything starts or any credential is read. In enforce mode
+ * a failed check refuses startup here; in watch mode its results are the report (21A-10's) and nothing else. It runs
+ * once per snapshot and judges only the snapshot. Until each check's own plan lands its entry fails closed, so only
+ * the internal test seam gets past it.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function checkAtStartup(snapshot: MCPackConfig, internal: AssembleInternals = {}): void {
+  const record = STARTUPS.get(snapshot);
+  if (record === undefined) throw new Error('MCPack: internal: the check needs a configuration snapshot.');
+  if (record.checked) return;
+  if (startupCheckApplies(snapshot)) {
+    const results = runEnforceCheck(
+      { enforce: record.enforce, developerApprover: snapshot.developerApprover, config: snapshot },
+      internal.enforceIo,
+    );
+    record.results = results;
+    if (modeOf(snapshot) === 'enforce') {
+      const refusal = enforceFailText(results);
+      if (refusal !== undefined) throw new Error(refusal);
+    }
+  }
+  record.checked = true;
 }
 
 const STDIO_CONFIG_KEYS: readonly string[] = ['maxMessageBytes', 'implicitSession'];
@@ -490,22 +609,83 @@ export function assertUniqueToolNames(names: readonly string[]): void {
 }
 
 /**
+ * What only MCPack's own tests give `assemble` (and the internal entry points `startBuild`, `startWrap` and
+ * `startProxy`, which pass it on): seams and test stores. No public option, environment variable or flag reaches it.
+ *
+ * @internal
+ * @since v2.0 (Phase 21)
+ */
+export interface AssembleInternals {
+  /**
+   * The state store (tests), in the journal's place: its deployment keeps evidence (D-19-04). Default the journal
+   * (`config.journal`), else the in-memory store of a roles-only deployment, which keeps none.
+   */
+  readonly store?: StateStore;
+  /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
+  readonly rulebook?: unknown;
+  /** Internal (tests): the journal's I/O seams (D-19-35). */
+  readonly journalIo?: JournalIo;
+  /** Internal (tests): the evidence side's seams (19-09). */
+  readonly evidenceIo?: EvidenceIo;
+  /**
+   * Internal (tests; 21A-09a, draft §1.10): the enforce check's seam. Only MCPack's own tests build this input:
+   * no public option, environment variable or flag reaches it.
+   */
+  readonly enforceIo?: EnforceIo;
+  /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
+  readonly holdSweepMs?: number;
+}
+
+/** `assemble`'s second argument: the backend and what it served, plus {@link AssembleInternals}. */
+export interface AssembleInput extends AssembleInternals {
+  readonly backend: ToolBackend;
+  readonly toolDefinitions: readonly ToolDefinition[];
+  readonly serverInfo: { readonly name: string; readonly version: string };
+  /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
+  readonly configKeys?: readonly string[];
+  /**
+   * Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it, and the
+   * manifest pins them under its ID; its route (command, arguments, variable names) is in the fingerprint (19-06).
+   */
+  readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>> & {
+      /**
+       * Proxy mode (21A-03; draft §1.7): the environment the upstream was started with, as `upstreamEnv` built it
+       * (`PATH` first, name to value). Held only until the fingerprint is made, then dropped; never stored.
+       */
+      readonly forwardedEnv?: Readonly<Record<string, string>>;
+      /**
+       * Proxy mode (21A-13a; draft §1.3): each secret file the gate read, its bytes for the route's keyed digest only.
+       * Held until the fingerprint is made, then dropped; the caller zeroes the bytes once startup settles.
+       */
+      readonly secrets?: readonly SecretFileInput[];
+    };
+  /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
+  readonly toolUpstream?: string;
+}
+
+/**
  * Validate the configuration and build everything once (D-17-05), in this
  * order, each step refusing with `MCPack: …`:
  *
- * 0. the top-level keys: anything outside `input.configKeys` (default
- *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
- *    back to a default silently (W6-L1);
- * 1. the gate mode (`'watch'` is refused, D-17-20); then `config.manifest`
+ * 0. the configuration snapshot (21A-09b; draft §1.5 step 1): every nested data value MCPack reads is copied once,
+ *    deep, and everything below reads only that copy ({@link snapshotForStartup}); then the top-level keys:
+ *    anything outside `input.configKeys` (default {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never
+ *    falls back to a default silently (W6-L1);
+ *    `config.mode` is refused with its own text (A-25);
+ * 1. `config.enforce` (21A-09a; draft §0.3, §1.2): read once in either mode, and the separate-OS-user check
+ *    ({@link checkAtStartup}; it runs when `config.enforce`, a rulebook, a manifest or a risk engine is named, and in
+ *    enforce mode its failure refuses startup; the mode is derived: given is enforce, else watch). The entry points
+ *    do steps 0 and 1 before they start a backend, so here they return at once;
+ *    then `config.manifest`
  *    (19-06; 19-FORMAT-DRAFT §5.4 steps 1 and 2): the file is read and
  *    validated and its hash must be `config.manifest.hash`, and
  *    `config.rulebook` beside it is refused; then `config.journal` (19-07,
- *    §6.1): native Windows is refused (board Q7 (a)), and enforce mode with a
+ *    §6.1): native Windows is refused (board Q7 (a)), and a deployment (in either mode) with a
  *    rulebook (`config.rulebook`, the manifest's, or `input.rulebook`) or a
  *    risk engine needs `journal.dir` unless a store is injected (board Q1
  *    (b)); an injected store is guarded as before (the in-memory store only
  *    from the test factory; D-18-07, D-18-36); then sealing (board Q3 (b)):
- *    outside tests, enforce mode refuses an inline `config.rulebook`, and a
+ *    outside tests, an inline `config.rulebook` is refused, and a
  *    risk engine without a manifest; then a journal needs the manifest and
  *    `config.keys`;
  * 2. server name and version, a non-empty tool list with unique names, no
@@ -544,48 +724,25 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  *
  * @since v2.0 (Phase 17)
  */
-export function assemble(
-  config: MCPackConfig,
-  input: {
-    readonly backend: ToolBackend;
-    readonly toolDefinitions: readonly ToolDefinition[];
-    readonly serverInfo: { readonly name: string; readonly version: string };
-    /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
-    readonly configKeys?: readonly string[];
-    /**
-     * The state store (tests), in the journal's place: its deployment keeps evidence (D-19-04). Default the journal
-     * (`config.journal`), else the in-memory store of a roles-only deployment, which keeps none.
-     */
-    readonly store?: StateStore;
-    /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
-    readonly rulebook?: unknown;
-    /**
-     * Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it, and the
-     * manifest pins them under its ID; its route (command, arguments, variable names) is in the fingerprint (19-06).
-     */
-    readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>>;
-    /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
-    readonly toolUpstream?: string;
-    /** Internal (tests): the journal's I/O seams (D-19-35). */
-    readonly journalIo?: JournalIo;
-    /** Internal (tests): the evidence side's seams, D9's watch branch among them (19-09). */
-    readonly evidenceIo?: EvidenceIo;
-    /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
-    readonly holdSweepMs?: number;
-  },
-): Assembled {
-  readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
-  const mode = resolveGateMode(config.mode);
+export function assemble(config: MCPackConfig, input: AssembleInput): Assembled {
+  // Steps 1 and 2 of the startup order (draft §1.5): the deep snapshot, its unknown-key check and the check. The entry
+  // points did them before they started a backend, so these two calls return at once; a caller that didn't (MCPack's
+  // own tests) gets them here. From here on everything reads the snapshot, never the caller's object.
+  config = snapshotForStartup(config, input.configKeys ?? BUILD_CONFIG_KEYS);
+  checkAtStartup(config, input);
+  const mode = modeOf(config);
+  const enforcementResults = STARTUPS.get(config)?.results;
+  const enforcement = enforcementOf(enforcementResults);
   // The manifest (19-06; §5.4 steps 1–2): validated and checked against its pinned hash first.
   const manifestConfig = readManifestConfig(config.manifest);
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
-  const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig);
+  const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig, { enforce: mode === 'enforce' });
   const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
   // The journal (19-07; board Q1 (b), Q7 (a)): required in enforce mode with a rulebook or a risk engine,
   // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
   // injected store, then sealing, then what a journal needs.
   const journalConfig = readJournalConfig(config.journal);
-  const gated = mode === 'enforce' && (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
+  const gated = (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
   if (input.store !== undefined && journalConfig !== undefined) {
     throw new Error('MCPack: internal: an injected store and config.journal exclude each other.');
   }
@@ -612,15 +769,14 @@ export function assemble(
           ...(evidenceIo.reserveBytes === undefined ? {} : { reserveBytes: evidenceIo.reserveBytes }),
           ...(evidenceIo.reserveFreeBytes === undefined ? {} : { reserveFreeBytes: evidenceIo.reserveFreeBytes }),
           ...(evidenceIo.log === undefined ? {} : { log: evidenceIo.log }),
-          watch: evidenceIo.watch === true,
         });
   const wall = input.journalIo?.wall;
   const journalClock = journalConfig === undefined ? undefined : createGateClock(wall === undefined ? {} : { wall });
   const journalSlot: JournalSlot = {};
   const journalStore =
     journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);
-  assertStoreAllowed({ mode, rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
-  assertSealed({ mode, rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
+  assertStoreAllowed({ rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
+  assertSealed({ rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
   if (journalConfig !== undefined) {
     if (sealed === undefined) throw new Error(JOURNAL_NEEDS_MANIFEST);
     if (config.keys === undefined) throw new Error(JOURNAL_NEEDS_KEYS);
@@ -637,17 +793,20 @@ export function assemble(
   assertNoReservedArguments(input.toolDefinitions);
 
   // One role snapshot, given to both the engine and the gate.
-  const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
+  const roles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true });
   const rulebook =
     rulebookSource === undefined
       ? undefined
       : normaliseRulebook(rulebookSource, {
           tools: input.toolDefinitions,
           roles,
-          mode,
+          mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
+  // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
+  // refuses startup, so admission's own check of it is only a guard.
+  if (gated) assertHoldsFit(names, Object.keys(roles ?? {}), rulebook, config.riskEngine !== undefined);
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
   const toolSource: ToolSource = Object.freeze({
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
@@ -667,13 +826,13 @@ export function assemble(
   if (config.defaultRole !== undefined && config.identity !== undefined) {
     throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');
   }
-  const identity = snapshotIdentityConfig(config.identity, { mode });
+  const identity = snapshotIdentityConfig(config.identity);
   const staticConfig = identity.static ?? staticConfigFromDefaultRole(config.defaultRole);
   if (staticConfig !== undefined) validateStaticConfig(staticConfig, roles);
   const allowlistedClaims = new Set<string>();
   for (const issuer of identity.issuers.values()) for (const claim of issuer.claims) allowlistedClaims.add(claim);
   const roleMapping = createRoleMapping(config.roleMapping, { roles, allowlistedClaims });
-  const runtime = createIdentityRuntime(identity, { mode, staticConfig });
+  const runtime = createIdentityRuntime(identity, { staticConfig });
   const stdio = readStdioConfig(config.stdio);
   const riskEngine = readRiskEngine(config.riskEngine);
   const keyProvider = resolveKeyProvider(config.keys);
@@ -732,9 +891,10 @@ export function assemble(
   // shuts down, finishes them first.
   const shutdown: ShutdownState = { listeners: new Set(), dispatched: createWorkCount() };
   const backend: ToolBackend = Object.freeze({
-    call: (name: string, args: Record<string, unknown>, ctx: Parameters<ToolBackend['call']>[2]) => {
+    // Every argument goes on as given, the caller's forwarded `_meta` keys included (21A-21b).
+    call: (...call: Parameters<ToolBackend['call']>) => {
       shutdown.dispatched.enter();
-      return input.backend.call(name, args, ctx).finally(shutdown.dispatched.leave);
+      return input.backend.call(...call).finally(shutdown.dispatched.leave);
     },
     ...(input.backend.close === undefined ? {} : { close: () => input.backend.close!() }),
   });
@@ -758,6 +918,7 @@ export function assemble(
     rulebook,
     // Every served gate decides under a hex policy hash, null's without a rulebook or a risk engine (D-19-05).
     policyHash: rulebookHash ?? policyHash(null),
+    mode,
     riskEngine,
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
@@ -779,16 +940,20 @@ export function assemble(
     // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
     ...(buffer === undefined
       ? {}
-      : { hooks: { journal: () => (journalSlot.draining === undefined ? buffer.verdict() : { rule: SUPERSEDED_RULE, watch: false }) } }),
+      : { hooks: { journal: () => (journalSlot.draining === undefined ? buffer.verdict() : { rule: SUPERSEDED_RULE }) } }),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
+  if (input.upstream?.forwardedEnv !== undefined) FORWARDED_ENVS.set(gate, input.upstream.forwardedEnv);
+  if (input.upstream?.secrets !== undefined) SECRET_FILES.set(gate, input.upstream.secrets);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
   SHUTDOWNS.set(gate, shutdown);
   // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision, and
   // while this copy drains (19-08: it decides no approval once a higher generation started). A closing copy
   // (20-11a; §5.1 step 1) answers the same, before anything else is looked at: the gate's queue checks first, and
   // over the journal's guards, so does the outermost one.
-  const approvals = buffer === undefined ? gate.approvals : guardClosing(guardDraining(guardApprovals(gate.approvals, buffer), journalSlot), gate);
+  const guarded = buffer === undefined ? gate.approvals : guardClosing(guardDraining(guardApprovals(gate.approvals, buffer), journalSlot), gate);
+  // 21A-20 (draft 2.6, A-14): a watch copy approves nothing; the outermost guard answers before anything is read or written.
+  const approvals = mode === 'watch' ? guardWatch(guarded) : guarded;
 
   const journal: JournalSetup | undefined =
     journalConfig === undefined || journalClock === undefined || evidenceConfig === undefined || buffer === undefined
@@ -805,6 +970,7 @@ export function assemble(
           // 20-11a: the journal closes as the last step of the copy's shutdown; this one waits for nothing first.
           close: () => destroy({ timeoutMs: 0 }),
         });
+  rememberEnforceSeam(gate, input);
   if (journal !== undefined) {
     JOURNAL_SLOTS.set(gate, journalSlot);
     EVIDENCE_IO.set(gate, evidenceIo);
@@ -840,12 +1006,21 @@ export function assemble(
   const metrics = createMetricsRegistry(
     () => gate.now(),
     {
-      copy: () => ({ writer: journalSlot.store?.writerNumber ?? null, generation, startedAt: copy.startedAt }),
+      copy: () => ({
+        writer: journalSlot.store?.writerNumber ?? null,
+        generation,
+        startedAt: copy.startedAt,
+        mode,
+        enforcement: { checked: enforcement.checked, failed: enforcement.failed },
+      }),
       // The gate counts every D9 refusal itself, the evidence buffer's included (carry 12).
       decisions: () => gate.decisionMetrics(),
       plans: () => {
         const p = gate.planMetrics();
-        return { approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals } };
+        return {
+          approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals },
+          wouldDeny: p.plansWouldDeny, wouldHold: p.plansWouldHold,
+        };
       },
       holds: () => {
         const h = gate.holdMetrics();
@@ -883,6 +1058,8 @@ export function assemble(
     handle,
     config: Object.freeze({ ...config }),
     mode,
+    enforcement,
+    enforcementResults,
     identity,
     stdioPrincipal,
     stdio,
@@ -922,6 +1099,23 @@ function guardClosing(queue: ApprovalQueue, gate: Gate): ApprovalQueue {
 }
 
 /**
+ * The approval queue of a watch copy (21A-20; contracts draft 2.6, A-14, B-21A-13): `decide` and `act` answer
+ * `watch_mode` before anything is read or written (the approver API's 409), for a call hold and a plan hold alike. A
+ * hold an earlier enforce generation left is listed, and expires at its deadline; reads are unchanged.
+ */
+function guardWatch(queue: ApprovalQueue): ApprovalQueue {
+  const refusal = Object.freeze({ ok: false as const, reason: 'watch_mode' as const });
+  return Object.freeze({
+    list: (approver, filter) => queue.list(approver, filter),
+    get: (approver, holdId) => queue.get(approver, holdId),
+    decide: () => Promise.resolve(refusal),
+    deadLetters: (operator, filter) => queue.deadLetters(operator, filter),
+    deadLetter: (operator, holdId) => queue.deadLetter(operator, holdId),
+    act: () => Promise.resolve(refusal),
+  } satisfies ApprovalQueue);
+}
+
+/**
  * The approval queue of a copy with a journal (19-08): `decide` and `act`
  * answer `journal_unavailable` while it drains (ADR-001 §4.7 item 10: it
  * stops deciding approvals), before anything is read or written. Reads
@@ -944,26 +1138,25 @@ function guardDraining(queue: ApprovalQueue, slot: JournalSlot): ApprovalQueue {
 }
 
 /**
- * Sealing (board Q3 (b); 19-FORMAT-DRAFT §5.3): in enforce mode, outside
+ * Sealing (board Q3 (b); 19-FORMAT-DRAFT §5.3): in every mode (§2.9), outside
  * tests, an inline `config.rulebook` is refused (the rulebook goes in the
  * manifest), and so is a risk engine without a manifest.
  *
  * Runs right after the journal requirement and {@link assertStoreAllowed}:
- * in enforce mode with a rulebook or a risk engine, an injected store is
+ * with a rulebook or a risk engine, an injected store is
  * either the test store or neither memory nor process-shared, and without an
  * injected store there is a journal (19-07). So a memory or process-shared
  * store here is the test store, where inline rulebooks stay allowed (Phase
  * 18's tests); `store` undefined is the journal or a roles-only deployment.
  */
 function assertSealed(input: {
-  readonly mode: 'enforce';
   readonly rulebook: unknown;
   readonly riskEngine: unknown;
   readonly manifest: LoadedManifest | undefined;
   readonly store: StateStore | undefined;
 }): void {
   const { store } = input;
-  if (input.mode !== 'enforce' || (store !== undefined && (store.durability === 'memory' || store.sharing === 'process'))) return;
+  if (store !== undefined && (store.durability === 'memory' || store.sharing === 'process')) return;
   if (input.rulebook !== undefined) throw new Error(UNSEALED_RULEBOOK);
   if (input.riskEngine !== undefined && input.manifest === undefined) throw new Error(UNSEALED_RISK_ENGINE);
 }
@@ -1175,23 +1368,61 @@ function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, id
   return Object.freeze({ principal: createStaticPrincipal(config), role: config.role, tokenFile });
 }
 
-/** `config.riskEngine`: an object with string `name` and `version` and an `evaluateCall` function. */
+/**
+ * Contracts draft 5.3, "Hold limits" 4 (vector HS): every tool whose rule can hold (a `hold` in its rule; every tool when a
+ * risk engine is configured) must have a largest stored hold, with the longest configured role as caller's and approver's
+ * and the rule's alternates, within the journal's record limit. Else startup is refused, so the hold admission checks at
+ * its largest is only a guard.
+ */
+function assertHoldsFit(
+  names: readonly string[],
+  roles: readonly string[],
+  rulebook: NormalisedRulebook | undefined,
+  riskEngine: boolean,
+): void {
+  for (const tool of names) {
+    const rule = rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
+    if (rule?.hold === undefined && !riskEngine) continue;
+    const bytes = holdFitBytes(tool, roles, rule?.hold?.alsoApprovedBy ?? []);
+    if (bytes > PERSISTED_LIMITS.recordBytes) {
+      throw new Error(
+        `MCPack: config.rulebook.tools[${JSON.stringify(tool)}]: a hold of this tool might not fit the journal's record limit ` +
+          `(${bytes} bytes at its largest); shorten its role names or list fewer alsoApprovedBy roles.`,
+      );
+    }
+  }
+}
+
+/**
+ * `config.riskEngine`: an object with string `name` and `version` (1 to 64 UTF-8 bytes, no lone surrogate) and an
+ * `evaluateCall` function, read once into a frozen copy (contracts draft 5.3, "Bounded at their source"). Decisions,
+ * records and the fingerprint use the copy, so a getter can't put a name no check saw into any of them. The built-in
+ * rule engine is already frozen and is returned as it is, so it keeps its own standing.
+ */
 function readRiskEngine(value: unknown): RiskEngine | undefined {
   if (value === undefined) return undefined;
   const engine = value as Partial<RiskEngine> | null;
-  if (
-    typeof engine !== 'object' ||
-    engine === null ||
-    typeof engine.name !== 'string' ||
-    typeof engine.version !== 'string' ||
-    typeof engine.evaluateCall !== 'function' ||
-    (engine.evaluatePlan !== undefined && typeof engine.evaluatePlan !== 'function')
-  ) {
-    throw new Error(
-      'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
-    );
+  const shape = (): never => {
+    throw new Error('MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.');
+  };
+  if (typeof engine !== 'object' || engine === null) return shape();
+  // Each field is read exactly once.
+  const { name, version, evaluateCall, evaluatePlan } = engine;
+  if (typeof name !== 'string' || typeof version !== 'string' || typeof evaluateCall !== 'function') return shape();
+  if (evaluatePlan !== undefined && typeof evaluatePlan !== 'function') return shape();
+  for (const [field, text] of [['name', name], ['version', version]] as const) {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes < 1 || bytes > PERSISTED_LIMITS.ruleIdBytes || hasLoneSurrogate(text)) {
+      throw new Error(`MCPack: config.riskEngine.${field} must be 1 to ${PERSISTED_LIMITS.ruleIdBytes} UTF-8 bytes without a lone surrogate.`);
+    }
   }
-  return engine as RiskEngine;
+  if (isBuiltInRuleEngine(engine as RiskEngine)) return engine as RiskEngine;
+  return Object.freeze({
+    name,
+    version,
+    evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
+    ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
+  });
 }
 
 /** `config.keys` as a provider: a `KeyProvider` as given, config fields through `configKeyProvider`. */
@@ -1208,6 +1439,43 @@ type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: L
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
+
+/**
+ * The environment a proxy upstream was started with (21A-03; draft §1.7), kept from assembly only until the
+ * fingerprint is made (the route holds it keyed, never as a value), then dropped.
+ */
+const FORWARDED_ENVS = new WeakMap<Gate, Readonly<Record<string, string>>>();
+
+/** A proxy upstream's secret files (21A-13a; draft §1.3), kept like {@link FORWARDED_ENVS} and dropped with it. */
+const SECRET_FILES = new WeakMap<Gate, readonly SecretFileInput[]>();
+
+/**
+ * The evidence member of the fingerprint (draft §1.7, A-27, A-32): the sink's name and `destination` (and, for
+ * MCPack's own file sink, its directory), the checkpoint store's `destination`, whether `config.evidence.sink` was
+ * given and the store's `location`, the effective D9 limits and the effective durable wait. Null without a journal.
+ * A default sink is the reference file sink under `<journal.dir>/evidence`, built as {@link openJournal} builds it.
+ *
+ * @internal
+ */
+export function evidenceFingerprint(assembled: Pick<Assembled, 'gate' | 'journal'>): EvidenceFingerprint | null {
+  const journal = assembled.journal;
+  if (journal === undefined) return null;
+  const declared = journal.evidence.config.sink;
+  const sink = declared ?? fileEvidenceSink({ dir: join(journal.config.dir, 'evidence') });
+  return Object.freeze({
+    sink: Object.freeze({ name: sink.name, destination: sink.destination, directory: fileSinkDirectory(sink) ?? null }),
+    checkpoints: Object.freeze({
+      destination: sink.checkpoints?.destination ?? null,
+      declared: declared !== undefined,
+      location: sink.checkpoints?.location ?? null,
+    }),
+    d9: Object.freeze({
+      bufferLimitBytes: journal.evidence.buffer.limitBytes,
+      reserveFreeBytes: EVIDENCE_IO.get(assembled.gate)?.reserveFreeBytes ?? RESERVE_FREE_BYTES,
+    }),
+    durableWaitTimeoutMs: journal.config.durableWaitTimeoutMs,
+  });
+}
 
 /** The hold-event duty of one assembly: the gate's store, the duty once started, and whether the handle was destroyed. */
 interface HoldEventSlot {
@@ -1625,6 +1893,17 @@ export interface JournalSlot {
 /** Each assembled gate's journal slot. */
 const JOURNAL_SLOTS = new WeakMap<Gate, JournalSlot>();
 
+export { APPROVER_SOCKET_UNDER_TMPDIR };
+
+/** `socketPath` as the caller gave it to `createApproverListener`, when it is a string; any other shape is the listener's to refuse. */
+function givenSocketPath(opts: unknown): string | undefined {
+  const value = typeof opts === 'object' && opts !== null && Object.hasOwn(opts, 'socketPath') ? (opts as { socketPath?: unknown }).socketPath : undefined;
+  return typeof value === 'string' && value !== '' && isAbsolute(value) ? value : undefined;
+}
+
+/** Each assembled gate's enforce-check seam, for the approver socket's directory (21A-12b; tests). */
+const ENFORCE_IOS = new WeakMap<Gate, EnforceIo | undefined>();
+
 /** Each assembled gate's evidence seams (19-09; tests). */
 const EVIDENCE_IO = new WeakMap<Gate, EvidenceIo>();
 
@@ -1654,8 +1933,9 @@ export function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: Ev
     open: async () => real().open(),
     get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
     commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => {
-      // A draining copy (19-08) starts nothing new: what lets a call run or holds it is refused, as under D9.
-      if (slot.draining !== undefined && isOrdinaryBatch(batch)) return Object.freeze({ ok: false as const, conflict: EVIDENCE_UNAVAILABLE });
+      // A draining copy (19-08) starts nothing new: what lets a call run or holds it, and every approver decision,
+      // dead-letter action and token-taking plan refusal that writes state, is refused `superseded` (21A-04's fence).
+      if (slot.draining !== undefined && isFencedBatch(batch)) return Object.freeze({ ok: false as const, conflict: 'superseded' as const });
       return buffer.commit(real(), batch, opts);
     },
     scan: async function* (prefix: string, opts?: Parameters<StateStore['scan']>[1]) {
@@ -1718,6 +1998,21 @@ export function unrecordedSwitchWarning(report: SwitchReport): string {
   return (
     `MCPack: warning: the hash or key switch closed ${n} running ${n === 1 ? 'hold' : 'holds'} without an evidence record ` +
     `(the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
+  );
+}
+
+/**
+ * The startup warning when a switch ended holds or plans written before 21A without their `hold.legacy` or
+ * `plan.legacy` record (21A-16b; {@link SwitchReport.legacyUnrecorded}): the same causes as
+ * {@link unrecordedSwitchWarning}. They are ended all the same **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function legacyUnrecordedSwitchWarning(report: SwitchReport): string {
+  const n = report.legacyUnrecorded ?? 0;
+  return (
+    `MCPack: warning: the hash or key switch ended ${n} ${n === 1 ? 'hold or plan' : 'holds and plans'} written before this version ` +
+    `without an evidence record (the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
   );
 }
 
@@ -1793,6 +2088,10 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   // The sink (19-09: configured, else the reference file sink), built now: its checkpoint store is read before the journal opens.
   const sink = journal.evidence.config.sink ?? fileEvidenceSink({ dir: join(config.dir, 'evidence') });
   slot.sink = sink;
+  // 21A-12b (draft §1.4, A-33): a reference file sink the deployment gave is checked, in both modes, before its checkpoint
+  // store is read and before the drain starts: its directory, then the files it would read or append to first. (The
+  // default sink is under the journal directory, which `owner` and `mode` judge in enforce mode.)
+  if (journal.evidence.config.sink !== undefined) await fileSinkStartupCheck(sink)?.();
   const checkpointTimer = EVIDENCE_IO.get(assembled.gate)?.checkpointTimer;
   const readAnchor = async () =>
     sink.checkpoints === undefined
@@ -1812,7 +2111,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       locks,
       clock: journal.clock,
       setting,
-      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode },
+      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode, enforcement: assembled.enforcement },
       policyHash: assembled.policyHash ?? policyHash(null),
       durableWaitTimeoutMs: config.durableWaitTimeoutMs,
       ...(startupCheck === undefined ? {} : { startupCheck }),
@@ -1864,6 +2163,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     const say = log ?? ((line: string) => console.error(line));
     // 20-FIX-1: evidence that couldn't be written is visible to an operator.
     if ((slot.switchReport.unrecorded ?? 0) > 0) say(unrecordedSwitchWarning(slot.switchReport));
+    if ((slot.switchReport.legacyUnrecorded ?? 0) > 0) say(legacyUnrecordedSwitchWarning(slot.switchReport));
     if (anchor === undefined) say(unanchoredSwitchWarning(slot.switchReport));
   }
   const opened = store;
@@ -1898,6 +2198,31 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   slot.confirmation = anchor?.unwrittenConfirmation ?? null;
   // A repaired torn tail's gap record (19-09: metrics().evidence.gapRecords).
   slot.startupGap = report.tornTailBytes > 0;
+}
+
+// ─── Holds and plans written before 21A (21A-16b) ────────────────────────────────
+
+/**
+ * The operator line when the first 21A start ended holds or plans written before 21A (21A-16b; contracts draft 4)
+ * **[DOCUMENTED]**: counts only, never what a hold or plan contains.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function legacyPassLine(report: LegacyReport): string {
+  const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+  const ended = [
+    report.holds > 0 ? count(report.holds, 'call hold', 'call holds') : '',
+    report.planHolds > 0 ? count(report.planHolds, 'plan hold', 'plan holds') : '',
+    report.plans > 0 ? count(report.plans, 'plan', 'plans') : '',
+  ].filter(Boolean);
+  return `MCPack: ended ${ended.join(', ')} written before this version (hold.legacy, plan.legacy): none can be approved or used now; the agent asks again.`;
+}
+
+/** The pass (Gate.legacyPass) with its operator line; a refusal fails startup (the copy never serves a hold it couldn't end). */
+async function endLegacy(assembled: Assembled): Promise<void> {
+  const report = await assembled.gate.legacyPass();
+  if (report.holds + report.planHolds + report.plans === 0) return;
+  (EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line)))(legacyPassLine(report));
 }
 
 // ─── A clock reset (19-14) ──────────────────────────────────────────────────────
@@ -2125,13 +2450,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   // One read of the position, for the buffer and the drain alike (the timing audit): read twice, another copy's
   // drain could acknowledge in between, and the drain would measure from past what the buffer thinks acknowledged.
   const position = readPosition(await store.get(SINK_POSITION_KEY));
-  await buffer.start({
-    store,
-    freeBytes,
-    gateNow: () => assembled.gate.now(),
-    policyHash: assembled.policyHash ?? policyHash(null),
-    ackedEvidenceSeq: position.evidenceSeq,
-  });
+  await buffer.start({ freeBytes, ackedEvidenceSeq: position.evidenceSeq });
   if (slot.startupGap === true) buffer.countStartupGap();
   buffer.onCommitted = () => drain.notify();
   slot.drain = drain;
@@ -2164,6 +2483,7 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
     contentKey: () => keys.content,
     now,
     deadLetterRoles: (tool) => deadLetterRolesOf(rulebook, tool),
+    ruleOf: (tool) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
     ...(fileStore === undefined
       ? {}
       : {
@@ -2211,7 +2531,12 @@ export async function startAssembled(
     console.warn(NO_JOURNAL_NOTICE);
   }
   // A journal needs keys (assemble refuses one without), so a keyless deployment has nothing more to start.
-  if (assembled.keyProvider === undefined) return assembled;
+  if (assembled.keyProvider === undefined) {
+    FORWARDED_ENVS.delete(assembled.gate);
+    SECRET_FILES.delete(assembled.gate);
+    reportStartup(assembled, undefined);
+    return assembled;
+  }
   let keys: DeploymentKeys;
   try {
     keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
@@ -2222,7 +2547,16 @@ export async function startAssembled(
     throw error;
   }
   // The fingerprint with the key IDs and check values (19-06), before any duty starts.
-  const fingerprint = configFingerprint(assembled, keys);
+  const forwardedEnv = FORWARDED_ENVS.get(assembled.gate);
+  const secretFiles = SECRET_FILES.get(assembled.gate);
+  const fingerprintOptions: FingerprintOptions = {
+    evidence: evidenceFingerprint(assembled),
+    ...(forwardedEnv === undefined ? {} : { forwardedEnv }),
+    ...(secretFiles === undefined ? {} : { secretFiles }),
+  };
+  const fingerprint = configFingerprint(assembled, keys, fingerprintOptions);
+  FORWARDED_ENVS.delete(assembled.gate);
+  SECRET_FILES.delete(assembled.gate);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
     slot.ring = keys.content;
@@ -2238,6 +2572,8 @@ export async function startAssembled(
       await openJournal(assembled, journal, journalSlot, keys, fingerprint);
       // 19-14 (FU-07): an operator's clock reset request, processed before anything reads the time or serves.
       await applyClockReset(assembled, journal, journalSlot);
+      // 21A-16b (contracts draft 4, A-26): what an older version wrote is ended, with its records, before anything is served.
+      await endLegacy(assembled);
     } catch (error: unknown) {
       await assembled.handle.destroy({ timeoutMs: 0 });
       throw error;
@@ -2264,6 +2600,7 @@ export async function startAssembled(
       throw error;
     }
   }
+  reportStartup(assembled, journalSlot?.sink);
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
   const holdEventDelivery =
@@ -2399,6 +2736,7 @@ export function fencedCheckpoints(
   };
   return Object.freeze({
     location: store.location,
+    destination: store.destination,
     latest: (signal: AbortSignal) => store.latest(signal),
     append: (cp: Parameters<CheckpointStore['append']>[0], signal: AbortSignal) => {
       const duty = slot.drainDuty;
@@ -2704,7 +3042,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
 
   const serveStdio = async (opts?: StdioServeOptions): Promise<{ close(): Promise<void> }> => {
     const streams = readOptions(opts, STDIO_SERVE_KEYS, 'serveStdio options');
-    assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', mode, allowStaticOverHttp: identity.allowStaticOverHttp });
+    assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', allowStaticOverHttp: identity.allowStaticOverHttp });
     const principal = assembled.stdioPrincipal;
     if (principal === undefined) {
       throw new Error(
@@ -2759,7 +3097,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     const resource = identity.resources.mcp;
     if (identity.verifier === undefined || resource === undefined) {
       if (runtime.staticPrincipal !== undefined) {
-        assertStaticAllowed({ transport: 'http', endpoint: 'mcp', mode, allowStaticOverHttp: identity.allowStaticOverHttp });
+        assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: identity.allowStaticOverHttp });
       }
       throw new Error('MCPack: HTTP serving needs identity.verifier and identity.resources.mcp.');
     }
@@ -2800,6 +3138,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     });
   };
 
+  // 21A-20: the watch copy's one operator line, the first time a listener is asked for.
+  let watchLineLogged = false;
   const createApproverListener = async (opts?: ApproverListenerOptions): Promise<MCPackApproverListener> => {
     if (process.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
     const developer = assembled.developer;
@@ -2818,10 +3158,41 @@ export function servingSurface(assembled: Assembled): ServingSurface {
         : () => Promise.reject(new Error('MCPack: no approver token verifier.')),
       developer: developer === undefined ? undefined : { principal: developer.principal, tokenFile: developer.tokenFile },
       options: opts,
+      // CTO 2026-12-16: an enforce copy refuses a default socket under the temporary directory (the journal's own when it
+      // is over 103 bytes, or the one without a journal); the listener says so once the options are read.
+      refuseDefaultSocket:
+        mode === 'enforce' && (assembled.journal === undefined || journalSocketPath(assembled.journal.config.dir) === undefined)
+          ? APPROVER_SOCKET_UNDER_TMPDIR
+          : undefined,
     };
     // 20-11a (draft §5.1 step 1): a closing copy starts no listener; one that started meanwhile is closed.
     if (gate.isClosing()) throw new Error(LISTENER_AFTER_DESTROY);
     const slot = JOURNAL_SLOTS.get(gate);
+    // 21A-20 (draft 2.6, A-14, B-21A-13): a watch copy takes no listener duty and binds nothing; one script serves a
+    // deployment in either mode. The options are checked as enforce's are, and the operator hears of it once.
+    if (mode === 'watch') {
+      const listener = startWatchApproverListener(
+        {
+          ...input,
+          ...(assembled.journal === undefined
+            ? {}
+            : { defaultSocketPath: journalApproverSocketPath(assembled.journal.config.dir, assembled.manifest!.manifest.deployment.id, currentEnvironment()) }),
+        },
+        currentEnvironment(),
+      );
+      if (!watchLineLogged) {
+        watchLineLogged = true;
+        (EVIDENCE_IO.get(gate)?.log ?? ((line: string) => console.error(line)))(WATCH_LISTENER_LINE);
+      }
+      assembled.metrics.register('approverListener', () => ({ active: false }));
+      return listener;
+    }
+    // 21A-12b (draft §1.9, A-14): an enforce copy listens only where `owner` and `mode` accept the socket's directory.
+    if (mode === 'enforce') {
+      const given = givenSocketPath(opts);
+      const refusal = given === undefined ? undefined : judgeSocketDirectoryOf(gate, dirname(given));
+      if (refusal !== undefined) throw new Error(refusal);
+    }
     const listener =
       assembled.journal === undefined || slot?.duties === undefined
         ? await startApproverListener(input)

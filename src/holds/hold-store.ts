@@ -50,12 +50,16 @@
  *
  * @since v2.0 (Phase 18)
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
-import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
-import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
+import type { Decision } from '../engine/risk-engine.js';
+import { engineHitsOf, RULE_ENGINE } from '../engine/rule-engine.js';
+import { parseDigest } from '../journal/format.js';
+import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
 import { admitPrincipal } from '../identity/limits.js';
@@ -222,10 +226,93 @@ export function callerKeysFor(ring: LoadedKeyRing, principal: Principal, stored:
  * dead letter carried across a content-key switch keeps its old hash in its
  * own record only; evidence about it after the switch names no argument hash.
  *
+ * `alg` is the active hash setting's algorithm: the hash is named
+ * `hmac-<alg>:<key ID>:`, so one made under another method counts as made
+ * under another key (21A-05; contracts draft §5.1).
+ *
  * @since v2.0 (Phase 19)
  */
-export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest): KeyedDigest | null {
-  return hash.startsWith(`hmac-sha384:${ring.active.id}:`) ? hash : null;
+export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest, alg: HashAlg): KeyedDigest | null {
+  return hash.startsWith(`hmac-${alg}:${ring.active.id}:`) ? hash : null;
+}
+
+// ─── Two sources holding (21A-16a; contracts draft 4) ───────────────────────────
+
+/** Which source held: the built-in rule engine (`rules`) or `config.riskEngine` (`engine`). */
+export type EngineMember = 'rules' | 'engine';
+
+/** One engine's answer at stage 7 (or at a run's re-check), with the source it came from. */
+export interface EngineRun {
+  readonly member: EngineMember;
+  readonly decision: Decision;
+}
+
+/** The `member` of a decision that arrived without its run (a direct admission): the built-in engine names itself. */
+export const memberOf = (decision: Decision): EngineMember => (decision.engine.name === RULE_ENGINE.name ? 'rules' : 'engine');
+
+/** The runs of the engines that decided `hold`, in firing order. */
+export const holdersOf = (runs: readonly EngineRun[]): readonly EngineRun[] => runs.filter((run) => run.decision.outcome === 'hold');
+
+/**
+ * The distinct IDs of every hit an engine returned, sorted: its full list before any cap (`engineHitsOf`), else the
+ * listed ones.
+ */
+export function fullRuleIds(decision: Decision): readonly string[] {
+  return engineHitsOf(decision)?.holdIds ?? [...new Set(decision.rulesFired.map((hit) => hit.id))].sort();
+}
+
+/** The distinct IDs of every holder's full list: what the hold limit of 16 counts. */
+export const holdUnionSize = (holders: readonly EngineRun[]): number => new Set(holders.flatMap((run) => fullRuleIds(run.decision))).size;
+
+/** A holder's approver role: its own `hold.approverRole`, else the tool rule's; undefined when neither names one. */
+export const holderRole = (run: EngineRun, rule: { readonly hold?: { readonly approverRole: string } } | undefined): string | undefined =>
+  run.decision.hold?.approverRole ?? rule?.hold?.approverRole;
+
+/**
+ * One member per engine that ran: `null` when it ran and didn't hold, else the sorted distinct IDs of its full list
+ * (`[]` for a hold with no hits). An engine that didn't run has no member, so a removed or added engine differs.
+ */
+export function holdMembersOf(runs: readonly EngineRun[]): Readonly<Record<string, readonly string[] | null>> {
+  const members: Record<string, readonly string[] | null> = {};
+  for (const run of runs) members[run.member] = run.decision.outcome === 'hold' ? fullRuleIds(run.decision) : null;
+  return members;
+}
+
+/** The digest of {@link holdMembersOf}, in hash method `alg` (the active one when a hold is made, the stored one's at a run). */
+export function holdRulesDigestOf(members: Readonly<Record<string, readonly string[] | null>>, alg: HashAlg = DEFAULT_HASH_ALG): Digest {
+  return `${alg}:${createHash(alg).update(canonicalise(members), 'utf8').digest('hex')}`;
+}
+
+/**
+ * FU-13 across holders (contracts draft 4, "At the re-check"): whether what the engines say now is exactly the hold the
+ * approver answered. Nothing holding passes (the rules relaxed). Otherwise every holder names one role and it is the
+ * stored one, the union of the holders' full lists is at most 16, and the digest of every engine's fresh member, made in
+ * the method the stored digest names, equals the stored one. A `v: 1` hold has no digest and never passes.
+ */
+export function sameHold(
+  record: Pick<CallHoldRecord, 'approverRole' | 'holdRulesDigest'>,
+  runs: readonly EngineRun[],
+  rule: { readonly hold?: { readonly approverRole: string } } | undefined,
+): boolean {
+  const holders = holdersOf(runs);
+  if (holders.length === 0) return true;
+  const roles = new Set(holders.map((run) => holderRole(run, rule)));
+  if (roles.size !== 1 || !roles.has(record.approverRole)) return false;
+  if (holdUnionSize(holders) > PERSISTED_LIMITS.rulesFired) return false;
+  const alg = parseDigest(record.holdRulesDigest)?.alg;
+  return alg !== undefined && holdRulesDigestOf(holdMembersOf(runs), alg) === record.holdRulesDigest;
+}
+
+/**
+ * The alternates that may also decide a hold: its `alsoApprovedBy` when it is the rule's own role that holds (a `v: 2`
+ * hold stores it already filtered), never beside an engine-chosen role. A `v: 1` hold can't say how many engines held
+ * it, so its alternates apply only under the rule's own role (contracts draft 4, N6).
+ */
+export function alternatesOf(
+  record: Pick<CallHoldRecord, 'v' | 'approverRole' | 'alsoApprovedBy'>,
+  rule: { readonly hold?: { readonly approverRole: string } } | undefined,
+): readonly string[] {
+  return record.v === 2 || rule?.hold?.approverRole === record.approverRole ? record.alsoApprovedBy : [];
 }
 
 /** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
@@ -286,7 +373,11 @@ export type HoldRefusal =
  * @since v2.0 (Phase 18)
  */
 export interface CallHoldRecord {
-  readonly v: 1;
+  /**
+   * 2 from 21A: `holdRulesDigest` in place of `holdRules`, and `alsoApprovedBy` already filtered to a hold whose role is
+   * the rule's own (contracts draft 4). A `v: 1` record, from before, still reads.
+   */
+  readonly v: 1 | 2;
   readonly kind: 'call';
   readonly status: HoldStatus;
   /** The keyed digest of the caller's `quotaKey` ({@link principalDigest}); never the raw key (R1-C-4). */
@@ -303,7 +394,13 @@ export interface CallHoldRecord {
   readonly approverRole: string;
   readonly alsoApprovedBy: readonly string[];
   readonly callerKeys: CallerKeys;
-  readonly holdRules: readonly string[];
+  /** `v: 1` only: the rule IDs of the first holder. */
+  readonly holdRules?: readonly string[];
+  /**
+   * `v: 2` only: the digest, in the hash method it names, of what each engine that ran at stage 7 said
+   * ({@link holdMembersOf}), so FU-13 compares every holder on its own at the run ({@link sameHold}).
+   */
+  readonly holdRulesDigest?: Digest;
   readonly tenant?: string;
   readonly createdAt: number;
   readonly expiresAt: number;
@@ -558,8 +655,12 @@ export interface HoldStore {
     readonly status: 'completed' | 'failed';
     readonly decisionId: string;
   }): Promise<boolean>;
-  /** The batch parts that move a pending hold to `expired`. */
-  expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string): ExpireParts;
+  /**
+   * The batch parts that move a pending (or, for the legacy pass, approved) hold to `expired`. The `expired` record
+   * names `hold.expired` (the sweep's and a late decision's), or `hold.legacy` with `legacy` (the first 21A start's
+   * pass, {@link ../holds/legacy.js}).
+   */
+  expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string, legacy?: boolean): ExpireParts;
   /**
    * The batch parts that end a pending plan hold as `expired` (review round
    * 1): the record final with its tombstone end, its sealed request deleted,
@@ -567,7 +668,7 @@ export interface HoldStore {
    * approver role (D-18-42). It keeps counting toward the person's pending
    * holds until its original end (D-18-49).
    */
-  planExpireParts(holdId: string, hold: ReadPlanHold, now: number, decisionId: string): BatchParts;
+  planExpireParts(holdId: string, hold: ReadPlanHold, now: number, decisionId: string, legacy?: boolean): BatchParts;
   /** A plan hold's final-state times ({@link planHoldFinalTimes}) under this store's margins. */
   planFinalTimes(record: Pick<PlanHoldRecord, 'expiresAt'>, finishedAt: number): { readonly finishedAt: number; readonly tombstoneUntil: number };
   /**
@@ -826,6 +927,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     now: number,
     rule: string,
     also: readonly string[] = [],
+    toolError = false,
   ): CallerEvidenceRecord =>
     buildCallerEvidence({
       ts: now,
@@ -835,7 +937,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       principalKey: record.principalKey,
       role: record.callerRole ?? null,
       ...toolRefOf(opts.contentKey(), record.tool),
-      argHash: fittingArgHash(opts.contentKey(), record.contentHash),
+      argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
       rulesFired: [rule, ...also],
       planId: record.planId,
@@ -843,6 +945,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       policyHash: record.policyHash,
       // The hold's own facts; the evidence profile decides whether they are written (19-05).
       facts: record.facts,
+      // The tool's own error answer (contracts draft §5.4); only ever `true`, and only on `completed`.
+      ...(toolError && phase === 'completed' ? { toolError: true as const } : {}),
     });
 
   /**
@@ -890,6 +994,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     if (execution === undefined) return undefined;
     const latest = at === record.executions.length - 1;
     const errorRule = input.errorClass === undefined ? [] : [`hold.${input.errorClass}`];
+    // By origin (§5.4): the tool answered with an error, never a failure MCPack made itself (`noAnswer`).
+    const toolError = input.noAnswer !== true && input.result?.isError === true;
     const earlier = latest ? [] : ['hold.earlier_execution'];
     const settledFirst = execution.outcome === 'settled_done' || execution.outcome === 'settled_not_done';
     const afterUncertain = execution.outcome === 'uncertain' && outcome === 'uncertain';
@@ -909,7 +1015,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       contradicted = execution.outcome === 'settled_not_done' && outcome === 'completed';
       if (!contradicted) {
         // Evidence only: one completed record; the execution, the hold and the operation stay as settled.
-        const evidence = evidenceFor(holdId, record, 'completed', evidenceId, now, `hold.${outcome}`, [...errorRule, `hold.after_${execution.outcome}`, ...earlier]);
+        const evidence = evidenceFor(holdId, record, 'completed', evidenceId, now, `hold.${outcome}`, [...errorRule, `hold.after_${execution.outcome}`, ...earlier], toolError);
         if (await written(evidence)) return undefined;
         return { expect: { [key]: version }, put: {}, evidence: [evidence], events: [] };
       }
@@ -980,12 +1086,21 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       expect: { [key]: version },
       put,
       evidence: [
-        evidenceFor(holdId, record, phase, evidenceId, now, `hold.${outcome}`, [
-          ...errorRule,
-          // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
-          ...(contradicted ? ['settlement.contradicted'] : []),
-          ...earlier,
-        ]),
+        evidenceFor(
+          holdId,
+          record,
+          phase,
+          evidenceId,
+          now,
+          `hold.${outcome}`,
+          [
+            ...errorRule,
+            // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
+            ...(contradicted ? ['settlement.contradicted'] : []),
+            ...earlier,
+          ],
+          toolError,
+        ),
       ],
       events,
     };
@@ -993,7 +1108,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
 
   const planFinalTimes: HoldStore['planFinalTimes'] = (record, finishedAt) => planHoldFinalTimes(record, finishedAt, retention, margin);
 
-  const planExpireParts: HoldStore['planExpireParts'] = (holdId, hold, now, decisionId) => {
+  const planExpireParts: HoldStore['planExpireParts'] = (holdId, hold, now, decisionId, legacy = false) => {
     const { key, version, record } = hold;
     const next: PlanHoldRecord = { ...record, status: 'expired', ...planFinalTimes(record, now) };
     return {
@@ -1007,9 +1122,9 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           principalKey: record.principalKey,
           role: record.callerRole ?? null,
           tool: record.tool,
-          argHash: fittingArgHash(opts.contentKey(), record.contentHash),
+          argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
           outcome: 'deny',
-          rulesFired: ['hold.expired'],
+          rulesFired: [legacy ? 'plan.legacy' : 'hold.expired'],
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,
@@ -1025,13 +1140,13 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     };
   };
 
-  const expireParts: HoldStore['expireParts'] = (holdId, hold, now, decisionId) => {
+  const expireParts: HoldStore['expireParts'] = (holdId, hold, now, decisionId, legacy = false) => {
     const { key, version, record } = hold;
     const next: CallHoldRecord = { ...record, status: 'expired', ...finalTimes(record, now, retention, margin) };
     return {
       expect: { [key]: version },
       put: { [key]: next, [requestKeyOf(key)]: null },
-      evidence: evidenceFor(holdId, record, 'expired', decisionId, now, 'hold.expired'),
+      evidence: evidenceFor(holdId, record, 'expired', decisionId, now, legacy ? 'hold.legacy' : 'hold.expired'),
       event: buildHoldEvent({
         eventId: eventId(),
         type: 'hold.expired',

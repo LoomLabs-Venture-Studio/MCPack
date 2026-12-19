@@ -38,7 +38,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf } from '../approvals/statement.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
-import type { Principal } from '../contracts.js';
+import type { GateMode, Principal } from '../contracts.js';
 import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { SealedBlob } from '../crypto/seal.js';
@@ -54,7 +54,7 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, evidenceKey, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
@@ -63,9 +63,15 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
+  mergeAdmission,
+  pruneCarried,
   pruneDeployment,
   pruneUser,
   takeToken,
+  USER_ADMISSION_PREFIX,
+  WATCH_DEPLOYMENT_ADMISSION_KEY,
+  WATCH_USER_ADMISSION_PREFIX,
+  withMergedBalance,
 } from './admission.js';
 import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
 import {
@@ -76,7 +82,11 @@ import {
   PLAN_HELD_TEXT,
   planResultToWire,
 } from './declare.js';
-import { clockUnavailable } from '../pipeline/refusals.js';
+import { clockUnavailable, unavailable } from '../pipeline/refusals.js';
+import { commitUnresolved, neverWrittenRule, rejectionConflict } from '../evidence/buffer.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { carriedIds } from '../journal/compaction.js';
+import { retiredRing } from '../keys/provider.js';
 
 /** Plan handle prefix (ADR-003 §1). */
 export const PLAN_HANDLE_PREFIX = 'pln_';
@@ -112,7 +122,8 @@ const MAX_USED_TRACKED = 100_000;
  * @since v2.0 (Phase 18)
  */
 export interface PlanRecord {
-  readonly v: 1;
+  /** 2 from 21A: judged with the engine's hold counted beside the caps' (a `v: 1` plan may have dropped it). */
+  readonly v: 1 | 2;
   readonly id: string;
   readonly principalKey: KeyedDigest;
   readonly userKey: KeyedDigest;
@@ -129,6 +140,12 @@ export interface PlanRecord {
   readonly expiresAt: number;
   readonly goal: string;
   readonly holdKey?: string;
+  /**
+   * Written by a watch copy only (21A-19; contracts draft 2.3): what enforce mode would have done with the request,
+   * `'deny'` or `'hold'`, or null for a plan it would have approved. A watch copy's stage 6 reads it; an enforce copy
+   * refuses the plan (`plan.watch_only`).
+   */
+  readonly watch?: { readonly wouldBe: 'deny' | 'hold' | null };
 }
 
 /**
@@ -151,7 +168,8 @@ export interface RequestedLimits {
  * @since v2.0 (Phase 18)
  */
 export interface PlanHoldRecord {
-  readonly v: 1;
+  /** 2 from 21A, as {@link PlanRecord}. */
+  readonly v: 1 | 2;
   readonly kind: 'plan';
   readonly status: 'pending' | 'approved' | 'denied' | 'expired';
   readonly planKey: string;
@@ -246,6 +264,9 @@ export interface PlanMetrics {
   readonly unusedBursts: number;
   readonly plansApproved: number;
   readonly plansHeld: number;
+  /** Watch mode (21A-20): plans approved that enforce mode would have denied, and would have held; also counted in `plansApproved`. */
+  readonly plansWouldDeny: number;
+  readonly plansWouldHold: number;
   /**
    * Of `refusals.record_too_large`, the plans refused for the plan's own
    * record (a decision-time refusal, 20-RV-5); the others were refused for
@@ -273,6 +294,8 @@ export interface PlanStoreOptions {
   readonly evidenceProfile?: EvidenceProfile | undefined;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
+  /** `PlanContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
+  readonly mode?: GateMode | undefined;
   readonly riskEngine?: RiskEngine | undefined;
   /** How the configured engine runs: the configured role names its hold may name (20-05a). Default none given. */
   readonly engineOptions?: RunEngineOptions | undefined;
@@ -289,6 +312,12 @@ export interface PlanStoreOptions {
    * with `CLOCK_UNAVAILABLE`. Default: never.
    */
   clockRefuses?(): boolean;
+  /**
+   * The journal's question (draft 2.3 row 0, 2.7), asked before anything is read, as a call asks it: the rule under
+   * which the journal can't take a decision now (D9's cause, or a newer generation), or undefined. The gate passes
+   * `PipelineHooks.journal`. Default: never.
+   */
+  journalRefuses?(): { readonly rule: string } | undefined;
   /**
    * Plan holds (18-11): the approver API's resource, which statements name
    * (default {@link DEFAULT_APPROVER_RESOURCE}), and the sealing of a plan
@@ -322,13 +351,21 @@ function mint(prefix: string): string {
   return `${prefix}${randomBytes(24).toString('base64url')}`;
 }
 
+/** Every tool of a plan with nothing used. */
+function zeroUsed(record: PlanRecord): Readonly<Record<string, Required<Limits>>> {
+  const used: Record<string, Required<Limits>> = {};
+  for (const tool of record.tools) used[tool] = Object.freeze({ calls: 0, measure: 0 });
+  return Object.freeze(used);
+}
+
 /** The view of a stored plan an engine and the reservation see. */
-function viewOf(record: PlanRecord): PlanView {
+function viewOf(record: PlanRecord, alone = false): PlanView {
   return Object.freeze({
     id: record.id,
     tools: record.tools,
     limits: record.limits,
-    used: record.used,
+    // A watch copy charges nothing (21A-17b): the stored usage is taken as zero.
+    used: alone ? zeroUsed(record) : record.used,
     targets: record.targets,
     expiresAt: record.expiresAt,
   });
@@ -362,8 +399,33 @@ export function holdKeyOf(ring: LoadedKeyRing, holdId: string): string {
  *
  * @since v2.0 (Phase 18)
  */
-export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string {
-  return admissionKeyOfPerson(personDigest(ring, userKey));
+export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string, prefix: string = USER_ADMISSION_PREFIX): string {
+  return admissionKeyOfPerson(personDigest(ring, userKey), prefix);
+}
+
+/**
+ * A person's admission counters the switch carried under retired content keys
+ * (19-15; board Q5 (a)): read only, never written. `prefix` is the record's
+ * family, `admission/user/` or watch's `admission/watch/user/` (21A-18).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function carriedAdmission(
+  store: Pick<StateStore, 'get'>,
+  ring: LoadedKeyRing,
+  userKey: string,
+  prefix: string = USER_ADMISSION_PREFIX,
+): Promise<UserAdmission[]> {
+  if (ring.retired.length === 0) return [];
+  const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+  const out: UserAdmission[] = [];
+  for (const retired of ring.retired) {
+    const key = userAdmissionKeyOf(retiredRing(ring, retired.id)!, userKey, prefix);
+    if (!carried.has(key)) continue;
+    const found = await store.get<UserAdmission>(key, { fresh: true });
+    if (found !== undefined) out.push(found.value);
+  }
+  return out;
 }
 
 /**
@@ -373,8 +435,8 @@ export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string
  *
  * @since v2.0 (Phase 18)
  */
-export function admissionKeyOfPerson(person: KeyedDigest): string {
-  return `admission/user/${person}`;
+export function admissionKeyOfPerson(person: KeyedDigest, prefix: string = USER_ADMISSION_PREFIX): string {
+  return `${prefix}${person}`;
 }
 
 /**
@@ -401,16 +463,19 @@ export async function expirePlansAtReset(store: StateStore, range: { readonly ma
     if (plan.status !== 'closed' && inRange(plan.expiresAt)) writes.push([key, entry.version, { ...plan, expiresAt: to }]);
   }
   const plans = writes.length;
-  for await (const [key, entry] of store.scan('admission/user/')) {
-    const user = entry.value as Partial<UserAdmission>;
-    const open = Array.isArray(user.open) ? user.open : [];
-    const holds = Array.isArray(user.holds) ? user.holds : [];
-    if (!open.some((o) => inRange(o.expiresAt)) && !holds.some(inRange)) continue;
-    writes.push([
-      key,
-      entry.version,
-      { ...user, open: open.map((o) => (inRange(o.expiresAt) ? { ...o, expiresAt: to } : o)), holds: holds.map((at) => (inRange(at) ? to : at)) },
-    ]);
+  // A watch copy's records too (21A-19): its open-plan entries are bounded by the same instants.
+  for (const prefix of [USER_ADMISSION_PREFIX, WATCH_USER_ADMISSION_PREFIX]) {
+    for await (const [key, entry] of store.scan(prefix)) {
+      const user = entry.value as Partial<UserAdmission>;
+      const open = Array.isArray(user.open) ? user.open : [];
+      const holds = Array.isArray(user.holds) ? user.holds : [];
+      if (!open.some((o) => inRange(o.expiresAt)) && !holds.some(inRange)) continue;
+      writes.push([
+        key,
+        entry.version,
+        { ...user, open: open.map((o) => (inRange(o.expiresAt) ? { ...o, expiresAt: to } : o)), holds: holds.map((at) => (inRange(at) ? to : at)) },
+      ]);
+    }
   }
   let changed = 0;
   for (const [index, [key, version, value]] of writes.entries()) {
@@ -492,6 +557,8 @@ type Draft =
       readonly approvers: readonly string[];
       readonly held: boolean;
       readonly rulesFired: readonly string[];
+      /** Watch only: a sensitive tool was named without targets (enforce refuses at once). */
+      readonly sensitiveMissing: boolean;
     };
 
 /**
@@ -504,6 +571,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   // A role-only deployment's store takes no evidence (D-19-04): build none.
   const recording = takesEvidence(store);
   const policy = opts.policyHash;
+  const mode = opts.mode ?? 'enforce';
+  // A watch copy's plans are judged and counted under its own admission keys (21A-19; A-16): they bound what watch stores
+  // and never take enforce's capacity.
+  const watching = mode === 'watch';
+  const userPrefix = watching ? WATCH_USER_ADMISSION_PREFIX : USER_ADMISSION_PREFIX;
+  const deploymentKey = watching ? WATCH_DEPLOYMENT_ADMISSION_KEY : DEPLOYMENT_KEY;
   const burst = opts.unusedBurst ?? DEFAULT_UNUSED_BURST;
   let ownPrincipalRing: LoadedKeyRing | undefined;
   const principalRing = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
@@ -530,6 +603,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   let unusedBursts = 0;
   let plansApproved = 0;
   let plansHeld = 0;
+  let plansWouldDeny = 0;
+  let plansWouldHold = 0;
   /** Plans refused `record_too_large` for the plan's own record (20-RV-5); the rest of the rule's refusals are its hold's. */
   let planRecordTooLarge = 0;
 
@@ -549,9 +624,17 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (record === undefined || !samePrincipal(principalRing(), query.principal, record.principalKey) || record.status === 'closed') {
       return { ok: false, hint: 'invalid', rule: record === undefined ? 'plan.unknown' : 'plan.other_principal_or_closed' };
     }
-    if (record.status === 'pending') return { ok: false, hint: 'pending', rule: 'plan.pending' };
+    // A watch copy reads the disposition it stored (21A-19; contracts draft 2.3): a plan enforce would have denied is a plan
+    // enforce would not have, and one it would have held is still waiting for an approver.
+    if (watching && record.watch?.wouldBe === 'deny') return { ok: false, hint: 'invalid', rule: 'plan.unknown' };
+    if (record.status === 'pending' || (watching && record.watch?.wouldBe === 'hold')) return { ok: false, hint: 'pending', rule: 'plan.pending' };
     if (query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };
     if (record.policyHash !== query.policyHash) return { ok: false, hint: 'expired', rule: 'plan.policy_changed' };
+    // Plans outlive generations and bind only to the policy hash, which the mode doesn't change: an enforce copy never
+    // accepts a plan a watch copy approved, which no person did (21A-19, G21A-6). The agent declares again.
+    if (!watching && record.watch !== undefined) return { ok: false, hint: 'expired', rule: 'plan.watch_only' };
+    // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26): refused as an expired one.
+    if (record.v === 1) return { ok: false, hint: 'expired', rule: 'plan.legacy' };
     if (!record.tools.includes(query.tool)) return { ok: false, hint: 'not_in_plan', rule: 'plan.tool_not_in_plan' };
     const named = Object.hasOwn(record.targets, query.tool) ? record.targets[query.tool] : undefined;
     const rule = ruleOf(query.tool);
@@ -562,7 +645,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       }
     }
     const limit = record.limits[query.tool]!;
-    const used = record.used[query.tool]!;
+    const used = query.alone === true ? { calls: 0, measure: 0 } : record.used[query.tool]!;
     const overCalls = used.calls + 1 > limit.calls;
     const overMeasure = used.measure + query.measure > limit.measure;
     if (overCalls || overMeasure) {
@@ -574,13 +657,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       return { ok: false, hint: 'over_limits', rule: 'plan.over_limits' };
     }
     markUsed(key);
-    return { ok: true, plan: viewOf(record) };
+    return { ok: true, plan: viewOf(record, query.alone === true) };
   };
 
   // ─── declare_intent ──────────────────────────────────────────────────────────
 
   /** The plan a request asks for, or the rule that denies it. */
   const draft = (request: PlanRequest, role: string | undefined, now: number): Draft => {
+    // In watch the loop runs over every tool: a sensitive tool without targets is a would-be denial, not a way out, so a
+    // later tool's refusing check still decides (contracts draft 2.3 row 3).
+    let sensitiveMissing = false;
     const limits: Record<string, Required<Limits>> = {};
     const requested: Record<string, RequestedLimits> = {};
     const targets: Record<string, readonly string[]> = {};
@@ -624,7 +710,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         }
         targets[tool] = Object.freeze(keys);
       } else if (rule?.target?.sensitive === true) {
-        return { ok: false, rule: 'plan.sensitive_without_targets' };
+        if (!watching) return { ok: false, rule: 'plan.sensitive_without_targets' };
+        sensitiveMissing = true;
       }
 
       // Caps: only a tool that needs a plan has any.
@@ -655,7 +742,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     }
     // A plan naming no tool that needs one gates nothing: its expiry is not
     // judged against a cap, so its answer is the same whatever the caps (D-18-41).
-    return { ok: true, limits, requested, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired };
+    return { ok: true, limits, requested, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired, sensitiveMissing };
   };
 
 
@@ -673,6 +760,11 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       readonly planId?: string;
       readonly holdId?: string;
       readonly phase?: string;
+      /**
+       * Watch only, the record of an approved declaration (draft 2.2, 2.3): what enforce would have done with it, if it
+       * would not have approved it. Its presence also marks the record `cumulativeSkipped: ['plan_admission']`.
+       */
+      readonly watchPlan?: { readonly wouldBe: CallerEvidenceRecord['wouldBe'] };
     },
   ): CallerEvidenceRecord =>
     buildCallerEvidence({
@@ -690,6 +782,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       holdId: input.holdId ?? null,
       policyHash: policy,
       facts: null,
+      ...(input.watchPlan?.wouldBe === undefined ? {} : { wouldBe: input.watchPlan.wouldBe }),
+      // A watch plan is admitted by watch's own records, which don't predict enforce's (draft 2.3 row 7).
+      ...(input.watchPlan === undefined ? {} : { cumulativeSkipped: ['plan_admission'] as const }),
     });
 
   /**
@@ -703,18 +798,23 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     ring: LoadedKeyRing,
     base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null },
     rule: string,
+    also: readonly string[] = [],
   ): Promise<CallToolResult> => {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
     const limits = limitsFor(rulebook, base.role);
-    const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
-    const full = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
-    // A record its arguments (the raw profile) would push past the record limit is written without them, so the refusal
-    // still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
-    const record = full !== undefined && !fitsRecord(full) ? withoutArgs(full) : full;
+    const userKey = userAdmissionKeyOf(ring, base.principal.userKey, userPrefix);
+    const full = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule, ...also] }) : undefined;
+    // A record its arguments (the raw profile) would push past the record limit is written without them, and says so
+    // (`cut: ['args']`), so the refusal still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
+    const record = full === undefined ? undefined : fitRecord(store, full, 'plan').record;
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
-        const next = takeToken(found?.value ?? EMPTY_USER, limits, base.now);
+        const own = found?.value ?? EMPTY_USER;
+        // After a content-key switch the merged bucket is what is spent (21A-18): the carried counters' tokens count too.
+        const older = pruneCarried(await carriedAdmission(store, ring, base.principal.userKey, userPrefix), base.now, burst);
+        const charged = takeToken(older.length === 0 ? own : mergeAdmission(own, older, limits, base.now), limits, base.now);
+        const next = charged === undefined ? undefined : withMergedBalance(own, charged);
         const batch: CommitBatch = next === undefined ? { put: {} } : { expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } };
         const committed = await store.commit(withRecords(batch, { evidence: record === undefined ? [] : [record] }));
         if (committed.ok || !committed.conflict.startsWith('version:')) break;
@@ -725,8 +825,25 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     return planDenied(base.decisionId);
   };
 
+  /**
+   * Refuse for D9's causes or a newer generation (draft 2.3 row 0, 2.7), before anything is read or at the commit: no
+   * creation-rate token is taken, the refusal is counted under its rule, and only its record is written, so its batch
+   * writes no state and isn't fenced (draft 1.7 part 3). Best effort, as `deny`.
+   */
+  const denyUnwritten = async (
+    base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null },
+    rule: string,
+  ): Promise<CallToolResult> => {
+    refusals[rule] = (refusals[rule] ?? 0) + 1;
+    if (recording) await commitDenied(store, fitRecord(store, evidence({ ...base, outcome: 'deny', rulesFired: [rule] }), 'plan').record);
+    return planDenied(base.decisionId);
+  };
+
   const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
     const now = clock();
+    // D9 and a newer generation, before anything is read (draft 2.3 row 0).
+    const blocked = opts.journalRefuses?.();
+    if (blocked !== undefined) return denyUnwritten({ decisionId, principal, role, now, argHash: null, canonical: null }, blocked.rule);
     // D-18-51: no plan is made while the clock alarm is active; nothing is read or taken, and only the
     // refusal's record is written (board Q2 (a); 19-05).
     if (opts.clockRefuses?.() === true) {
@@ -748,9 +865,13 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (!planned.ok) return deny(ring, base, planned.rule);
     let held = planned.held;
     const fired = [...planned.rulesFired];
+    // Watch only: what enforce would have done, in enforce's order: the first refusing stage decides and no later stage
+    // runs, a deny beats a hold, and an engine deny overrides the caps' hold (draft 2.3 rows 4 to 6).
+    let would: { readonly outcome: 'deny' | 'hold'; readonly stage: 'plan_targets' | 'plan_caps' | 'plan_engine'; readonly rules: readonly string[] } | undefined;
+    if (watching && planned.sensitiveMissing) would = { outcome: 'deny', stage: 'plan_targets', rules: ['plan.sensitive_without_targets'] };
 
     // The configured engine may deny or hold a plan; it never widens one.
-    if (opts.riskEngine !== undefined) {
+    if (opts.riskEngine !== undefined && would === undefined) {
       const caps: Record<string, Required<Limits>> = {};
       for (const tool of request.tools) {
         const cap = rulebook === undefined ? undefined : planCapFor(rulebook, role, tool);
@@ -763,20 +884,39 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         request,
         caps: Object.freeze(caps),
         policyHash: policy,
-        mode: 'enforce' as const,
+        mode,
         now,
       });
       const decision = await runEngine(opts.riskEngine, ctx, opts.engineOptions);
       for (const hit of decision.rulesFired) fired.push(hit.id);
-      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
-      if (decision.outcome === 'hold' && !held) {
-        held = true;
-        const approver =
-          decision.hold?.approverRole ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
-        if (approver === undefined) return deny(ring, base, 'plan.no_approver');
-        (planned.approvers as string[]).push(approver);
+      // The engine's rule IDs are kept after the refusing rule, in both modes (B-21A-18).
+      let hits = decision.rulesFired.map((hit) => hit.id);
+      let refusal: string | undefined;
+      if (decision.outcome === 'deny') {
+        refusal = 'plan.engine_deny';
+      } else if (decision.outcome === 'hold') {
+        const named = decision.hold?.approverRole;
+        if (held) {
+          // The caps hold it too (21A, A-21): one hold, so one approver set. The engine's role must be exactly the
+          // caps' roles; an engine that names none defers to them. The engine's rule IDs stay on the refusal's record.
+          if (named !== undefined && !(planned.approvers.length === 1 && planned.approvers[0] === named)) refusal = 'plan.approvers_incompatible';
+        } else {
+          held = true;
+          const approver = named ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
+          if (approver === undefined) {
+            refusal = 'plan.no_approver';
+            hits = [];
+          } else (planned.approvers as string[]).push(approver);
+        }
+      }
+      if (refusal !== undefined) {
+        if (!watching) return deny(ring, base, refusal, hits);
+        would = { outcome: 'deny', stage: 'plan_engine', rules: [refusal, ...hits] };
       }
     }
+    if (watching && would === undefined && held) would = { outcome: 'hold', stage: planned.held ? 'plan_caps' : 'plan_engine', rules: fired };
+    // No plan hold is made in watch and no approver is asked: the plan is approved with what enforce would have done.
+    if (watching) held = false;
 
     const handle = mint(PLAN_HANDLE_PREFIX);
     const planKey = planKeyOf(ring, handle);
@@ -786,7 +926,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const used: Record<string, Required<Limits>> = {};
     for (const tool of request.tools) used[tool] = Object.freeze({ calls: 0, measure: 0 });
     const plan: PlanRecord = {
-      v: 1,
+      v: 2,
       id: planId,
       principalKey: principalDigest(principalRing(), principal),
       userKey: personDigest(ring, principal.userKey),
@@ -802,6 +942,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       expiresAt: planned.expiresAt,
       goal: request.goal,
       ...(holdKey === undefined ? {} : { holdKey }),
+      ...(watching ? { watch: { wouldBe: would?.outcome ?? null } } : {}),
     };
     // Draft §7 (20-RV-5): the plan's own records, measured as the writer measures them, with their keys, and refused
     // here, never by the writer. A plan within every request limit can still be over `recordBytes`: its plan record (ten
@@ -809,7 +950,14 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // its evidence record or an unused burst's, which carry the request as sent (whitespace a target's `trim` drops
     // included). Both are measured, as either may be written with the plan.
     const admitted = recording
-      ? evidence({ ...base, outcome: held ? 'hold' : 'allow', rulesFired: fired, planId, ...(holdId === undefined ? {} : { holdId }) })
+      ? evidence({
+          ...base,
+          outcome: held ? 'hold' : 'allow',
+          rulesFired: watching ? (would?.rules ?? fired) : fired,
+          planId,
+          ...(holdId === undefined ? {} : { holdId }),
+          ...(watching ? { watchPlan: { wouldBe: would === undefined ? undefined : { outcome: would.outcome, stage: would.stage } } } : {}),
+        })
       : undefined;
     // An unused burst's record (20-RV-12) is an alert written beside the plan's own, in the same batch and under the same
     // decision ID, only when a burst applies, which the state at commit decides, not the request. So it is never measured
@@ -817,10 +965,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // refusal's record is (`deny`). The `raw` profile's arguments stay on the records that decide the plan (`admitted`,
     // measured above), and a plan within its own limits is never refused for an alert.
     const burstRecord = (): CallerEvidenceRecord => {
-      const full = evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' });
-      return fitsRecord(full) ? full : withoutArgs(full);
+      return fitRecord(store, evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }), 'plan').record;
     };
-    if (recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes || (admitted !== undefined && !fitsRecord(admitted))) {
+    if (recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes || (admitted !== undefined && committedBytesOf(store, admitted) > PERSISTED_LIMITS.recordBytes)) {
       planRecordTooLarge += 1;
       return deny(ring, base, 'record_too_large');
     }
@@ -859,7 +1006,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       }
       const callerKeys = callerKeysOf(ring, principal);
       const record = (countsUntil: number): PlanHoldRecord => ({
-        v: 1,
+        v: 2,
         kind: 'plan',
         status: 'pending',
         planKey,
@@ -894,12 +1041,15 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       holdParts = { sealed, record };
     }
 
-    const userKey = userAdmissionKeyOf(ring, principal.userKey);
+    const userKey = userAdmissionKeyOf(ring, principal.userKey, userPrefix);
     const limits = limitsFor(rulebook, role);
     for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
       const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
-      const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
+      const deployRec = await store.get<DeploymentAdmission>(deploymentKey, { fresh: true });
       let user = pruneUser(userRec?.value ?? EMPTY_USER, now, wasUsed, burst);
+      // The person's counters carried under a retired content key count too, pruned at `now` first, and the merged
+      // bucket is what is spent (21A-18); only the active key's record is written.
+      const older = pruneCarried(await carriedAdmission(store, ring, principal.userKey, userPrefix), now, burst);
       const extra: EvidenceRecord[] = [];
       const unusedBurst = isUnusedBurst(user, burst);
       if (unusedBurst) {
@@ -907,23 +1057,33 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         if (recording) extra.push(burstRecord());
         user = { ...user, unused: [] };
       }
-      const result = admit(user, pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now), limits, {
+      const deployment = pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now);
+      const what = {
         key: planKey,
         expiresAt: planned.expiresAt,
         held,
         // Only a plan above its caps counts toward the above-cap limit, never an engine hold within them (R1-B-10).
         aboveCap: planned.held,
         now,
-      });
-      const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
+        // A watch plan weighs 1 and holds nothing (`held` is false); it is auto only when enforce would have approved it,
+        // so a plan enforce would have held or denied is never counted as an unused auto-approved one (21A-19).
+        ...(watching ? { auto: would === undefined } : {}),
+      };
+      const merged = older.length === 0 ? user : mergeAdmission(user, older, limits, now);
+      const judged = older.length === 0 ? undefined : admit(merged, deployment, limits, what);
+      const own = admit(user, deployment, limits, what);
+      // The merged record is what is judged; the active record's own lists are what is written, with the merged bucket.
+      const result = judged !== undefined && !judged.ok ? judged : judged === undefined || !own.ok ? own : { ...own, user: withMergedBalance(own.user, judged.user) };
+      const expect = { [userKey]: userRec?.version ?? 0, [deploymentKey]: deployRec?.version ?? 0 };
       if (!result.ok) {
         refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
         // Nothing created; the refusal takes a creation-rate token while one is
         // left (R1-B-15), and its evidence, naming the limit, is written every
         // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
         // and the person's record then keeps its reset.
-        const charged = takeToken(user, limits, now);
-        const records = recording ? [...extra, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] })] : [];
+        const taken = takeToken(merged, limits, now);
+        const charged = taken === undefined ? undefined : withMergedBalance(user, taken);
+        const records = recording ? [...extra, fitRecord(store, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] }), 'plan').record] : [];
         const kept = charged ?? (unusedBurst ? user : undefined);
         const batch: CommitBatch =
           kept === undefined ? { put: {} } : { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: kept } };
@@ -945,7 +1105,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         if (!held) planRecordTooLarge += 1;
         return deny(ring, base, 'record_too_large');
       }
-      const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
+      const put: Record<string, unknown> = { [userKey]: result.user, [deploymentKey]: result.deployment, [planKey]: plan };
       const batchExpect: Record<string, number> = { ...expect, [planKey]: 0 };
       const events: HoldEvent[] = [];
       if (holdKey !== undefined && holdId !== undefined && holdParts !== undefined) {
@@ -972,10 +1132,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       }
       const committed = await store
         .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }))
-        .catch(() => ({ ok: false as const, conflict: 'error' }));
+        .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
       if (!committed.ok) {
         if (unusedBurst) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
+        // A batch that may still land (a timed-out durable wait, a failed journal): neither a refusal nor a plan, and no
+        // record or token of ours (draft 2.7, round 4). If it lands it is an ordinary plan or plan hold.
+        if (commitUnresolved(committed.conflict)) return unavailable(decisionId);
+        // Never written (D9's causes, a newer generation): refused under the cause's rule, taking no token (21A-fix16).
+        const never = neverWrittenRule(committed.conflict);
+        if (never !== undefined) return denyUnwritten(base, never);
         // The writer's own refusal of a record (a measure here that fell short) is the rule's, as a hold's is.
         if (committed.conflict === 'record_too_large') {
           if (!held) planRecordTooLarge += 1;
@@ -989,6 +1155,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         return planResultToWire({ status: 'held', plan_handle: handle, hold_id: holdId!, message: PLAN_HELD_TEXT });
       }
       plansApproved += 1;
+      if (would?.outcome === 'deny') plansWouldDeny += 1;
+      else if (would?.outcome === 'hold') plansWouldHold += 1;
       return planResultToWire(approvedResult(request, handle, planned.expiresAt));
     }
     return deny(ring, base, 'plan.store_contention');
@@ -998,23 +1166,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     check,
     declare,
     metrics: () =>
-      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, recordTooLargeAtDecision: planRecordTooLarge }),
+      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, plansWouldDeny, plansWouldHold, recordTooLargeAtDecision: planRecordTooLarge }),
   };
 }
 
 /** The largest keyed digest the records can hold (sha512, a 32-character key ID), as hold admission's estimates use. */
 const MAX_KEYED: KeyedDigest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
-
-/** Whether an evidence record is within `recordBytes`, measured as the writer measures it, its key included. */
-function fitsRecord(record: CallerEvidenceRecord): boolean {
-  return recordBytesOf(evidenceKey(record), record) <= PERSISTED_LIMITS.recordBytes;
-}
-
-/** The record without its arguments (the raw profile's `args`). */
-function withoutArgs(record: CallerEvidenceRecord): CallerEvidenceRecord {
-  const { args: _args, ...rest } = record;
-  return Object.freeze(rest) as CallerEvidenceRecord;
-}
 
 /**
  * The largest record a plan can become (20-RV-5): `approved` (the longest

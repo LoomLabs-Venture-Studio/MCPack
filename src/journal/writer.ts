@@ -113,6 +113,11 @@ export interface WriterEntry {
   readonly durable: boolean;
   /** An approver decision, a dead-letter action or the sweep's expiry: written ahead of admissions (RT-15). */
   readonly decides: boolean;
+  /**
+   * The generation fence stops it (`isFencedBatch`, judged when it was queued): once the copy is superseded under
+   * the lock, it fails `superseded` and nothing of it is written (21A-04). Absent: not fenced.
+   */
+  readonly fenced?: boolean;
   readonly notAfter: number | undefined;
   /** An upper bound on its payload bytes. */
   readonly bytes: number;
@@ -168,6 +173,11 @@ export interface JournalWriterOptions {
    * `gap`). Throwing enters the failed state, keeping the lock.
    */
   readonly beforeWrite?: () => Promise<readonly PreparedRecord[]>;
+  /**
+   * Whether the copy has learnt of a newer configuration generation (21A-04), asked under the lock right after
+   * {@link beforeWrite}'s catch-up: every queued entry that is {@link WriterEntry.fenced} then fails `superseded`.
+   */
+  readonly superseded?: () => boolean;
   /** The records {@link beforeWrite} asked for were written. */
   readonly onPrepended?: (records: readonly JournalRecord[], at: WrittenAt) => void;
   /**
@@ -585,7 +595,14 @@ export class JournalWriter {
     const time = this.#o.clock.now();
     const live: WriterEntry[] = [];
     const gone = new Set<string>();
+    // 21A-04: after the catch-up under the lock, no fenced batch of a superseded copy is written.
+    const fence = this.#o.superseded?.() === true;
     for (const entry of take) {
+      if (fence && entry.fenced === true) {
+        for (const key of entry.keys) gone.add(key);
+        entry.fail({ kind: 'conflict', conflict: 'superseded' });
+        continue;
+      }
       if (entry.notAfter !== undefined && time >= entry.notAfter) {
         for (const key of entry.keys) gone.add(key);
         entry.fail({ kind: 'conflict', conflict: 'notAfter' });

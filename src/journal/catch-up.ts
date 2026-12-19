@@ -41,7 +41,7 @@ import { JournalChain } from './chain.js';
 import type { ChainOptions } from './chain.js';
 import type { FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, HEADER_BYTES } from './format.js';
-import { JournalDamagedError, recover } from './recover.js';
+import { JournalDamagedError, JournalNewerFormatError, recover } from './recover.js';
 import type { GapInput, RecoveredBatch } from './recover.js';
 
 /**
@@ -117,12 +117,14 @@ export interface CatchUpResult {
 /**
  * Catch-up refused the journal: the copy enters the failed state. `code` is
  * `JOURNAL_DAMAGED` (damage other than a torn tail; `damage` has recovery's
- * report) or `JOURNAL_SHRANK` (the file lost bytes this copy had applied).
+ * report), `JOURNAL_SHRANK` (the file lost bytes this copy had applied) or
+ * `JOURNAL_NEWER_FORMAT` (a newer MCPack wrote a batch this version can't
+ * read: not damage, and nothing to truncate).
  *
  * @since v2.0 (Phase 19)
  */
 export class CatchUpError extends Error {
-  readonly code: 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK';
+  readonly code: 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK' | 'JOURNAL_NEWER_FORMAT';
   constructor(code: CatchUpError['code'], message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = 'CatchUpError';
@@ -163,6 +165,7 @@ function asCatchUpError(error: unknown): unknown {
   if (error instanceof JournalDamagedError) {
     return new CatchUpError('JOURNAL_DAMAGED', `MCPack: catch-up found the journal damaged: ${error.damage.description}.`, { cause: error });
   }
+  if (error instanceof JournalNewerFormatError) return new CatchUpError('JOURNAL_NEWER_FORMAT', error.message, { cause: error });
   return error;
 }
 
@@ -278,6 +281,9 @@ async function readComplete(
   while (at + HEADER_BYTES <= size) {
     if ((await fileOps.readAt(fd, head, at)) < HEADER_BYTES) break;
     const decoded = decodeHeader(head);
+    // Known limit (21A, §4): a header this version can't decode, a newer format's included, stops this unlocked read
+    // silently, so it serves what it had until the next locked catch-up (before this copy's next write) fails the copy.
+    // Refusing here too is Phase 22's, before the 2.0 release.
     if (!decoded.ok) break;
     const header = decoded.header;
     const payload = new Uint8Array(header.payloadBytes);

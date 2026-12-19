@@ -14,7 +14,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { createGate } from '../src/gate.js';
 import type { GateHandlerContext } from '../src/backend.js';
 import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT, newDecisionId } from '../src/pipeline/refusals.js';
 import { createQuotas, groupWindowCharges, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS, windowChargesOf } from '../src/pipeline/reserve.js';
@@ -221,7 +221,7 @@ describe('reservations', () => {
     expect(effects).toHaveLength(10);
   });
 
-  it('QU-4: through the default gate, MCPack\'s mcpack/operation-id reconciles a retry; without it every call is new', async () => {
+  it('QU-4: through the default gate, an operation ID MCPack names (its own option) reconciles a retry; without it every call is new, whatever the caller\'s _meta says', async () => {
     const names = ['delete_rows'];
     const effects: string[] = [];
     const { backend, toolDefinitions } = createBuildBackend([
@@ -250,14 +250,15 @@ describe('reservations', () => {
     const signal = new AbortController().signal;
     const handle = (JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 3 } } }, signal))) as { plan_handle: string }).plan_handle;
     const args = { table: 'logs', limit: 1, plan_handle: handle };
-    const meta = { [OPERATION_META_KEY]: 'op-gate' };
-    const first = await gate.callTool(ALICE, 'delete_rows', args, signal, { meta });
-    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { meta }))).toBe(textOf(first));
-    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'delete_rows', arguments: args }, signal, { meta }))).toBe(textOf(first));
+    const named = { operationId: 'op-gate' };
+    const first = await gate.callTool(ALICE, 'delete_rows', args, signal, named);
+    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, named))).toBe(textOf(first));
+    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'delete_rows', arguments: args }, signal, named))).toBe(textOf(first));
     expect(effects).toHaveLength(1);
     // Without the key each call is a new operation, reserved against the plan: 2 more fit, the next is over.
     expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal))).toBe('deleted 2');
-    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { meta: { other: 1 } }))).toBe('deleted 3');
+    // The caller's `_meta` names no operation, even one holding MCPack's old key (21A-21b).
+    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { callerMeta: { 'mcpack/operation-id': 'op-gate' } }))).toBe('deleted 3');
     expect(plain(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal)))).toBe(OVER);
   });
 
@@ -624,8 +625,54 @@ describe('reservation edges', () => {
     await paused.reached;
     await f.memory.close();
     paused.go();
-    expect((await pending).rulesFired).toEqual(['quota.operation_in_flight']);
+    // The store's refusal is named as a call's commit names it (21A-fix16), not as a claim another retry took.
+    expect((await pending).rulesFired).toEqual(['quota.store_refused']);
     expect(f.upstream.received).toHaveLength(1);
+  });
+
+  it.each([
+    ['superseded', 'journal.superseded'],
+    ['record_too_large', 'record_too_large'],
+    ['evidence_unavailable:buffer', 'evidence.buffer_full'],
+    ['evidence_unavailable:disk', 'journal.disk_low'],
+    ['evidence_unavailable:failed', 'journal.failed'],
+    ['durable_timeout', 'journal.durable_timeout'],
+    ['journal_failed', 'journal.failed'],
+    ['error', 'quota.store_refused'],
+    // The operation's own version: another retry claimed it first.
+    ['version of the operation', 'quota.operation_in_flight'],
+  ])('a reconcile whose claim answers %s is refused under %s, as every committer maps it (21A-fix16; draft 1.7 part 4, 2.7)', async (conflict, rule) => {
+    const memory = createMemoryStateStore();
+    let refuse = false;
+    const store: StateStore = {
+      ...memory,
+      get: memory.get.bind(memory),
+      scan: memory.scan.bind(memory),
+      commit: async (batch, opts) => {
+        if (!refuse) return memory.commit(batch, opts);
+        // The claim expects the operation record first.
+        return { ok: false, conflict: conflict.startsWith('version') ? `version:${Object.keys(batch.expect ?? {})[0]}` : (conflict as never) };
+      },
+    };
+    const schemas: Record<string, StrictSchema> = { pay: { type: 'object', properties: { amount: { type: 'integer' } }, required: ['amount'] } };
+    const tools = [{ name: 'pay', inputSchema: schemas['pay'] as never }];
+    const roles = snapshotRoleConfig({ agent: { tools: ['pay'] } }, ['pay'], { mode: 'enforce', allowAll: false });
+    const rulebook = normaliseRulebook(
+      { version: 1, tools: { pay: { needsPlan: false, effect: 'pay', sideEffects: 'retryable', measure: { arg: '/amount', unit: 'cents' } } }, planApproverRole: 'agent', planCaps: {} } as Rulebook,
+      { tools, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const ring = testRing();
+    const quotas = createQuotas({ store, rulebook, policyHash: policyHash(rulebook), contentKey: () => ring });
+    const call = {
+      decisionId: 'dec_first', principal: ALICE, role: 'agent', tool: 'pay', args: { amount: 10 }, canonicalArgs: '{"amount":10}',
+      measure: 10, plan: undefined, now: 1_000, operationId: 'op-claim-conflict',
+    };
+    const first = await quotas.hooks.reserve(call);
+    if (typeof first !== 'object' || first.kind !== 'reserved') throw new Error('expected a reservation');
+    // The first attempt timed out: the operation is uncertain, and a retryable tool's retry reconciles.
+    await first.settle({ kind: 'timeout' });
+    refuse = true;
+    expect(await quotas.hooks.reconcile({ ...call, decisionId: 'dec_retry', now: 2_000 })).toEqual({ kind: 'refused', rule });
   });
 
   it('a result that has no JSON form is answered but not kept', async () => {
@@ -883,6 +930,34 @@ describe('review round 1 (R1-B): operation-ID retries and late results', () => {
     expect([f.upstream.received.length, g.upstream.received.length]).toEqual([1, 1]);
   });
 
+  it('21A-16b: a retry whose plan is a v: 1 one the first start missed is refused plan.legacy (the reconcile\'s own plan check), and runs nothing again', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'] });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-legacy' });
+    for await (const [key, entry] of f.memory.scan('plan/')) {
+      await f.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as PlanRecord), v: 1 } } });
+    }
+    const legacy = await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-legacy' });
+    expect(legacy).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['plan.legacy'] });
+    expect(plain(textOf(legacy))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(f.upstream.received).toHaveLength(1);
+  });
+
+  it('21A-19: a retry whose plan carries watch (a plan a watch copy approved) is refused plan.watch_only (the reconcile\'s own plan check), and runs nothing again', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'] });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-watch' });
+    for await (const [key, entry] of f.memory.scan('plan/')) {
+      await f.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as PlanRecord), watch: { wouldBe: null } } } });
+    }
+    const refused = await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-watch' });
+    expect(refused).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['plan.watch_only'] });
+    expect(plain(textOf(refused))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(f.upstream.received).toHaveLength(1);
+  });
+
   it('R1-B-3: a late result that arrives while the timeout is still being recorded settles the operation as completed', async () => {
     const f = fixture();
     const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
@@ -946,12 +1021,12 @@ describe('review round 1 (R1-B): operation-ID retries and late results', () => {
       schemas: new Map(names.map((n) => [n, schema as StrictSchema])), rulebook: rb, policyHash: policyHash(rb),
     });
     const signal = new AbortController().signal;
-    const meta = { [OPERATION_META_KEY]: 'op-pay-1' };
-    expect(plain(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta })))).toBe(QUOTA_TEXTS.uncertain);
-    expect(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
-    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'refund', arguments: { to: 'shop' } }, signal, { meta: { [OPERATION_META_KEY]: 'op-refund' } }))).toBe('refund ok');
+    const meta = { operationId: 'op-pay-1' };
+    expect(plain(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, meta)))).toBe(QUOTA_TEXTS.uncertain);
+    expect(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, meta))).toBe('pay ok');
+    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'refund', arguments: { to: 'shop' } }, signal, { operationId: 'op-refund' }))).toBe('refund ok');
     expect(textOf(await gate.callTool(ALICE, 'refund', { to: 'shop' }, signal))).toBe('refund ok');
-    expect(textOf(await gate.callTool(BOB, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
+    expect(textOf(await gate.callTool(BOB, 'pay', { to: 'shop' }, signal, meta))).toBe('pay ok');
     const [first, second, named, unnamed, other] = seen;
     expect(first!.key).toMatch(/^mcpack-idk1-[A-Za-z0-9_-]{22}$/);
     expect(second!.key).toBe(first!.key);
@@ -1739,5 +1814,58 @@ describe('19-15: operation records named by their decision ID are deleted when t
     // MCPack-named (an operation ID set): kept for its retention, with its result.
     expect((await f.call(ALICE, 'notify_team', { message: 'c' }, { operationId: 'op-named' })).outcome).toBe('allow');
     expect(await statuses()).toEqual(['completed', 'released']);
+  });
+});
+
+// ─── 21A-05: toolError by origin on the reserved paths (contracts draft §5.4) ───
+
+describe('21A-05: toolError on the reserved settlement and a direct call\'s late completion', () => {
+  const completedOf = async (f: QuotaFixture, tool: string): Promise<CallerEvidenceRecord[]> =>
+    (await evidenceOf(f)).filter((e) => e.tool === tool && e.phase === 'completed');
+
+  it('a tool\'s own error answer sets it: allow for a tool with side effects, deny (quota.failed) for sideEffects none', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'job', tools: ['slow_job'] });
+    f.upstream.failNext(1);
+    await f.call(ALICE, 'slow_job', { job: 'x', plan_handle: handle });
+    f.upstream.failNext(1);
+    await f.call(ALICE, 'read_report', { id: 'a' });
+    expect(await completedOf(f, 'slow_job')).toEqual([expect.objectContaining({ outcome: 'allow', rulesFired: ['quota.completed'], toolError: true })]);
+    expect(await completedOf(f, 'read_report')).toEqual([expect.objectContaining({ outcome: 'deny', rulesFired: ['quota.failed'], toolError: true })]);
+  });
+
+  it('a success, a throw MCPack saw no answer for, and a timeout never set it; an uncertain record never carries it', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'job', tools: ['slow_job'] });
+    await f.call(ALICE, 'slow_job', { job: 'ok', plan_handle: handle });
+    f.upstream.throwNext(1);
+    await f.call(ALICE, 'slow_job', { job: 'threw', plan_handle: handle });
+    f.upstream.throwNext(1);
+    await f.call(ALICE, 'read_report', { id: 'b' });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'read_report', { id: 'c' });
+    const all = await evidenceOf(f);
+    expect(all.filter((e) => 'toolError' in e)).toEqual([]);
+    expect(all.some((e) => e.phase === 'uncertain')).toBe(true);
+    expect(all.filter((e) => e.phase === 'completed').map((e) => e.rulesFired[0]).sort()).toEqual(['quota.completed', 'quota.failed_error', 'quota.failed_timeout']);
+  });
+
+  it('a late result that is an error sets it on quota.completed_late', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    const running = f.call(ALICE, 'slow_job', { job: 'race', plan_handle: handle }, { operationId: 'op-race' });
+    while (f.upstream.received.length === 0) await Promise.resolve();
+    const paused = f.store.pauseNextCommit();
+    await paused.reached;
+    f.upstream.failNext(1);
+    f.upstream.release();
+    await quiesce();
+    paused.go();
+    await running;
+    await quiesce();
+    expect((await completedOf(f, 'slow_job')).filter((e) => e.rulesFired.includes('quota.completed_late'))).toEqual([
+      expect.objectContaining({ outcome: 'allow', toolError: true }),
+    ]);
   });
 });

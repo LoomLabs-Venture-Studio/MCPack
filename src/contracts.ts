@@ -120,7 +120,10 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
  * bound every principal, MCPack's own and those from outside: one over a limit is refused, never cut down. A token's
  * or a resolver's gets 401 invalid_token, one given to createGate or handle.approvals is unusable, and a configured
  * static or developer-approver principal stops startup.
- * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (docs/contracts.md §2.3).
+ * Hold admission measures the `held` record as it will be written and the run's `authorized` record at its largest, each
+ * at its exact size (docs/contracts.md §2.3, §2.4 "Fitting a record"); a call where either wouldn't fit recordBytes is
+ * denied record_too_large, never held on an assumed worst case.
+ * A call hold's principal is at most heldPrincipalBytes of JSON, else the call is denied hold.request_too_large (docs/contracts.md §2.3).
  */
 export const PERSISTED_LIMITS = {
   toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, resultRefBytes: 256, factsBytes: 1024, attempts: 8, planTargets: 10, targetBytes: 128, overrideReasonChars: 500, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64,
@@ -132,6 +135,8 @@ export const PERSISTED_LIMITS = {
   principalKeyBytes: 2048,       // UTF-8 bytes of quotaKey, and of userKey
   principalClaims: 64,           // keys in claims
   claimNameBytes: 256,           // UTF-8 bytes per claims key
+  heldPrincipalBytes: 2048,      // UTF-8 bytes of JSON.stringify(principal) on a call hold; a larger principal is refused hold.request_too_large (@since v2.0, Phase 21)
+  metaEvidenceBytes: 4096,       // UTF-8 bytes of JSON.stringify(meta) on a caller record, 3,911 at its caps; the writer refuses a larger one as a writer bug (@since v2.0, Phase 21)
 } as const;
 
 // ── Hashes (R-19: every persisted hash names its method) ──────────────────────
@@ -229,6 +234,7 @@ export interface CallContext {
   readonly args: Readonly<Record<string, unknown>>;
   readonly canonicalArgs: string;
   readonly plan?: PlanView;
+  /** Optional in ADR-004 v1. 2.0 sets it in neither mode, so an engine must not depend on it. */
   readonly remaining?: { readonly plan?: Limits; readonly principal?: Limits };
   /** One entry per canonical target (per element for an `each` target): its keyed hash and this person's usage of it in the hold window. */
   readonly target?: readonly { readonly hash: KeyedDigest; readonly usedInWindow: number }[];
@@ -405,6 +411,40 @@ export type ToolRef =
   | { readonly tool: KeyedDigest; readonly toolBytes: number }
   | { readonly tool: null; readonly toolBytes?: never; readonly phase: 'denied' };
 
+/**
+ * Where enforce mode would have refused or held a call or plan (docs/contracts.md §9.10). An open union: readers
+ * ignore a value they don't know.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type WouldBeStage =
+  | 'arguments' | 'clock' | 'plan' | 'rolling_cap' | 'rules' | 'engine' | 'hold' | 'record'   // calls
+  | 'plan_targets' | 'plan_caps' | 'plan_engine'                                               // declare_intent
+  | (string & {});
+
+/**
+ * What a caller record says about the request's `_meta` (docs/contracts.md §4.5), as the evidence profile allows:
+ * absent under 'minimal', and when the request had no `_meta` or an empty one.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface MetaEvidence {
+  /** The names received among the first 32 that pass docs/contracts.md §4.5's key syntax, sorted, at most 16. Emptied, never removed, to fit the record (`cut`). */
+  readonly received: readonly string[];
+  /** Received keys the gate didn't forward: past the count, invalid, stripped, not allowed, over the size, a progress token it couldn't relay, or on a decision that forwards nothing (a hold, a refusal). A relayed progress token isn't counted. */
+  readonly dropped: number;
+  /** Watch mode: names the gate forwarded that enforce mode would have dropped, sorted, at most 16. */
+  readonly wouldDrop?: readonly string[];
+  /** Keyed hash (content key, label `mcpack-meta-v1`) of the canonical JSON of the caller keys the gate forwarded; null when it forwarded none. */
+  readonly hash: KeyedDigest | null;
+  /** 'raw' profile only: the forwarded keys whose values are scalars, by name, as forwarded; never a credential-like name's. At most 768 bytes of JSON, in name order; the rest omitted, marked by `cut` (docs/contracts.md §4.5). */
+  readonly values?: Readonly<Record<string, string | number | boolean | null>>;
+  /** 'raw' profile only: the forwarded keys whose value is an object or an array, whose name looks like a credential, or whose scalar entry would pass 256 bytes: the gate's own TruncatedFact of the value's canonical JSON. At most 768 bytes of JSON, in name order; the rest omitted, marked by `cut` (docs/contracts.md §4.5). */
+  readonly redacted?: Readonly<Record<string, TruncatedFact>>;
+  /** True when more than 16 names were received, or would be dropped. Never removed to fit the record: it stays when `received` is emptied (docs/contracts.md §2.4). A cut to fit the record is the record's `cut` (docs/contracts.md §9.1). */
+  readonly truncated?: true;
+}
+
 /** A decision about someone's request. */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
@@ -413,7 +453,7 @@ export type CallerEvidenceRecord = EvidenceBase & {
   /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role. On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
   readonly role: string | null;
   readonly delegation?: readonly string[];
-  /** Keyed hash of the canonical arguments under the content key. Null when there are none, or they never parsed. */
+  /** Keyed hash under the content key. A direct or watch call's records: the hash of the canonical arguments. A held call's records, its run's `authorized` included: the hold's content hash (the tool's name and the canonical arguments), or null once the active content key isn't the one that made it. A plan's: its request hash. Null when there are none, or they never parsed. */
   readonly argHash: KeyedDigest | null;
   /** The arguments, only under the `'raw'` evidence profile. */
   readonly args?: unknown;
@@ -430,6 +470,39 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly facts: Facts | null;
   /** On `approval` and `dead_letter` records, and on the `authorized` record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged. */
   readonly approval?: ApprovalEvidence;
+  /** [PROVISIONAL] (docs/contracts.md §0.4), expected to be settled when 21B freezes the record: on a `completed` record only, `true` when the tool's own result was an error (`isError`). Never set for a failure MCPack made itself, never `false`, never on `uncertain`. */
+  readonly toolError?: true;
+  /**
+   * The request's `_meta` as the gate judged it (docs/contracts.md §4.5): on `authorized`, `held` and `denied` records
+   * of a parsed request.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly meta?: MetaEvidence;
+  /**
+   * The fields this record lost to a byte limit, sorted: the record's (docs/contracts.md §2.4) or `meta`'s own
+   * (docs/contracts.md §4.5). 'args', 'meta' (any of its names or values), 'rulesFired' (past the first 4 to fit the
+   * record, or past 16), 'scores' (some or all). Absent when nothing was cut. An open set: readers ignore a value they
+   * don't know.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly cut?: readonly ('args' | 'meta' | 'rulesFired' | 'scores' | (string & {}))[];
+  /**
+   * Watch mode only (docs/contracts.md §9.10): what enforce mode would have done with this call or plan, when it
+   * would have denied or held it. Absent when enforce mode would have allowed it.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly wouldBe?: { readonly outcome: 'deny' | 'hold'; readonly stage: WouldBeStage };
+  /**
+   * Watch mode only (docs/contracts.md §9.10): enforce mode's cumulative checks that this decision evaluated for this
+   * call or plan alone, because watch mode charges no quota and simulates no admission. Sorted; absent when none
+   * applied. An open set of values: readers ignore one they don't know.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly cumulativeSkipped?: readonly ('approval_window' | 'plan_usage' | 'rolling_cap' | 'plan_admission' | (string & {}))[];
 } & ToolRef;
 
 /** A gate record: about the gate, with no caller, tool, arguments, outcome or rules. */
@@ -442,15 +515,13 @@ export type GateEvidenceRecord = EvidenceBase &
         readonly nextHash: HashSetting;
       }
     | {
-        /** A torn tail repaired, an operator-accepted truncation, or decisions D9's watch branch couldn't record. */
+        /** A torn tail repaired or an operator-accepted truncation. */
         readonly phase: 'gap';
-        readonly cause: 'torn_tail' | 'accepted_truncation' | 'unrecorded';
+        readonly cause: 'torn_tail' | 'accepted_truncation';
         readonly lastGoodSeq?: number;
         readonly discardedBytes?: number;
         readonly discarded?: { readonly fromSeq: number; readonly throughSeq: number };
         readonly quarantineFile?: string;
-        /** `'unrecorded'`: a lower bound on unrecorded decisions (D9). */
-        readonly gapCount?: number;
       }
     | {
         /** Compaction's kept file was deleted at the raw-data deadline while the checkpoint store was unreachable. */
@@ -505,6 +576,15 @@ export interface Checkpoint {
  * @since v2.0 (Phase 19)
  */
 export interface CheckpointStore {
+  /**
+   * Where this store keeps its checkpoints, as its adapter is configured: a bucket and prefix, a URL without
+   * credentials, a file. Two stores that keep different chains never give the same value. Never a credential.
+   * Required: 1 to 512 UTF-8 bytes, no lone surrogate and no NUL. Copies of one deployment generation must agree
+   * on it.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly destination: string;
   /** Where the store keeps checkpoints, as its adapter is configured. Only 'remote' counts as the off-machine tamper alarm (docs/contracts.md §9.5 rule 6), which is never a basis for enforce mode; the reference file sink is 'local'. */
   readonly location: 'local' | 'remote';
   /**
@@ -540,8 +620,33 @@ export interface CheckpointStore {
  */
 export interface EvidenceSink {
   readonly name: string;
+  /**
+   * Where this sink's records go, as its adapter is configured: a bucket and prefix, a URL without credentials, a
+   * directory. Two sinks that write to different places never give the same value. Never a credential. Required:
+   * 1 to 512 UTF-8 bytes, no lone surrogate and no NUL. Copies of one deployment generation must agree on it.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly destination: string;
   write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Present only when the sink keeps checkpoints. Without it there is no tamper evidence, and a switch isn't anchored outside. */
   readonly checkpoints?: CheckpointStore;
   close(): Promise<void>;
 }
+
+// ── Caller `_meta` (Phase 21, 21A-21a; docs/contracts.md §15.5) ───────────────
+
+/**
+ * Limits on the caller `_meta` the gate judges (docs/contracts.md §4.5). Not exported from the package; its values are
+ * part of the contract: at most `keys` keys are judged, in order, and the rest dropped; a key name is 1 to `nameBytes`
+ * bytes; the caller keys the gate forwards are at most `forwardedBytes` of canonical JSON; a progress token is at most
+ * `progressTokenBytes` UTF-8 bytes.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const META_LIMITS = {
+  keys: 32,
+  nameBytes: 64,
+  forwardedBytes: 8 * 1024,
+  progressTokenBytes: 256,
+} as const;

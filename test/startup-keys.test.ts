@@ -12,7 +12,8 @@ import { MCPackEngine } from '../src/core.js';
 import { createBuildBackend } from '../src/backend.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS } from '../src/keys/provider.js';
 import type { DeploymentKeysConfig, KeyProvider, KeyPurpose, KeyRing } from '../src/keys/provider.js';
-import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, startAssembled } from '../src/serve.js';
+import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, snapshotForStartup, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig, MCPackServer, MCPackServerConfig } from '../src/types.js';
 import { mcpack } from '../src/wrap.js';
@@ -116,7 +117,7 @@ describe('KP-8: config.keys', () => {
   });
 
   it('KP-8: without keys, startup loads nothing and the assembly carries no keys', async () => {
-    const assembled = assemble(buildConfig() as MCPackConfig, {
+    const assembled = assembleEnforcing(buildConfig() as MCPackConfig, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
     });
@@ -126,7 +127,7 @@ describe('KP-8: config.keys', () => {
   });
 
   it('KP-8: the started assembly holds the loaded keys, frozen', async () => {
-    const assembled = assemble(buildConfig({ keys: configKeys() }) as MCPackConfig, {
+    const assembled = assembleEnforcing(buildConfig({ keys: configKeys() }) as MCPackConfig, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
     });
@@ -179,7 +180,7 @@ describe('KP-5 end to end: a failing or slow key provider rejects startup', () =
   });
 
   it('KP-5: startAssembled honours a custom timeout', async () => {
-    const assembled = assemble(buildConfig({ keys: hanging }) as MCPackConfig, {
+    const assembled = assembleEnforcing(buildConfig({ keys: hanging }) as MCPackConfig, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
     });
@@ -196,7 +197,7 @@ describe('KP-5 end to end: a failing or slow key provider rejects startup', () =
       rulebook: { version: 1, tools: { echo: { needsPlan: false } }, planApproverRole: 'lead', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 60 } } },
       keys: throwing,
     } as unknown as MCPackConfig;
-    const assembled = assemble(config, {
+    const assembled = assembleEnforcing(config, {
       ...createBuildBackend(TOOLS as never),
       serverInfo: { name: 'keys-server', version: '1.0.0' },
       store: createTestMemoryStateStore(),
@@ -255,5 +256,29 @@ describe('KP-9: keys are loaded exactly once per process', () => {
       expect(result.isError).not.toBe(true);
     }
     expect(provider.loads).toHaveLength(5);
+  });
+});
+
+describe('21A-09b: the keys given as fields are part of the snapshot', () => {
+  it('key bytes the caller changes after the snapshot (while a backend starts) are not the bytes that load', async () => {
+    const keys = configKeys();
+    const original = new Uint8Array(keys.request.active.key as Uint8Array);
+    const snapshot = snapshotForStartup(buildConfig({ keys }) as MCPackConfig, BUILD_CONFIG_KEYS);
+    // The wrapped server, or an upstream, runs here in the real order; the caller's bytes change under MCPack.
+    (keys.request.active.key as Uint8Array).fill(0);
+    keys.request.active.id = 'swapped';
+    const assembled = assemble(snapshot, { ...createBuildBackend(TOOLS as never), serverInfo: { name: 'keys-server', version: '1.0.0' } });
+    cleanups.push(() => assembled.handle.destroy());
+    const started = await startAssembled(assembled);
+    expect(started.keys?.request.active.id).toBe('req-1');
+    expect([...started.keys!.request.active.key]).toEqual([...original]);
+  });
+
+  it('assemble given an unprepared configuration takes the same snapshot itself', async () => {
+    const keys = configKeys();
+    const assembled = assemble(buildConfig({ keys }) as MCPackConfig, { ...createBuildBackend(TOOLS as never), serverInfo: { name: 'keys-server', version: '1.0.0' } });
+    cleanups.push(() => assembled.handle.destroy());
+    keys.request.active.id = 'swapped-after-assemble';
+    expect((await startAssembled(assembled)).keys?.request.active.id).toBe('req-1');
   });
 });

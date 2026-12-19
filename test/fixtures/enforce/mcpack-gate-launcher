@@ -1,0 +1,7 @@
+#!/bin/sh
+# Run as mcpack-gate, with no arguments, by sudo or doas, or by a system service manager. Root-owned; so is everything it runs.
+[ "$#" -eq 0 ] || exit 64
+exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/srv/mcpack-gate /bin/sh -c '
+umask 077
+cd /srv/mcpack-gate || exit 1
+exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /usr/bin/node /opt/mcpack-gate/gate.mjs'

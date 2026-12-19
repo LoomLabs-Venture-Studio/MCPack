@@ -31,7 +31,9 @@ import type { DeploymentKeysConfig, KeyProvider } from '../src/keys/provider.js'
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { createMCPackProxy } from '../src/proxy.js';
-import { assemble, clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import { clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { EVIDENCE_PREFIX } from '../src/state/records.js';
 import type { CallerEvidenceRecord, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -125,6 +127,7 @@ function deploymentKeys(): DeploymentKeysConfig {
 function testSink(): EvidenceSink & { up: boolean; seen: number[]; writes: number; hold?: ReturnType<typeof latch>; closeGate?: ReturnType<typeof latch>; closed: number } {
   const sink = {
     name: 'test-sink',
+    destination: 'test:destroy',
     up: true,
     seen: [] as number[],
     writes: 0,
@@ -151,8 +154,6 @@ function testSink(): EvidenceSink & { up: boolean; seen: number[]; writes: numbe
   };
   return sink;
 }
-
-const DEVELOPER: Principal = { kind: 'static', issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), quotaKey: 'dev' } as Principal;
 
 interface Deployment {
   readonly started: Assembled;
@@ -198,11 +199,11 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
   const keys = options.keys ?? deploymentKeys();
   const t = tools();
   const logs: string[] = [];
-  const tokenFile = join(root, 'token');
-  if (options.root === undefined) writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
-  const developer = { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' };
+  // B-21A-4: enforce mode has no developer approver. A separate, verified approver decides in-process, and the
+  // approver API is served to verified approvers (its own audience), as a deployment's real approvers are.
+  const approverConfig = { identity: stdioWithApproverApi('agent'), roleMapping: separateApproverMapping('approver') };
   const serverInfo = { name: 'destroy-test', version: '1.0.0' };
-  const log = options.console === true ? {} : { log: (line: string) => void logs.push(line) };
+  const log = options.console === true ? {} : { log: (line: string) => void (line.startsWith('MCPack: enforce mode:') || logs.push(line)) };
   const rulebook = rulebookFor(options);
   let config: MCPackConfig;
   let store: StateStore | undefined;
@@ -213,10 +214,9 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     store = createTestMemoryStateStore();
     config = {
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
-      defaultRole: 'agent',
+      ...approverConfig,
       keys,
       rulebook,
-      developerApprover: { principal: developer, tokenFile },
     };
   } else {
     const file = join(root, options.generation === undefined ? 'manifest.json' : `manifest-g${options.generation}.json`);
@@ -229,15 +229,14 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     );
     config = {
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
-      defaultRole: 'agent',
+      ...approverConfig,
       keys,
       manifest: { file, hash: loadManifest(file).hash },
       journal: { dir: journalDir!, fsyncProbe: 'off', ...options.journalConfig },
-      developerApprover: { principal: developer, tokenFile },
       ...(options.evidence === undefined ? {} : { evidence: options.evidence }),
     };
   }
-  const assembled = assemble(config, {
+  const assembled = assembleEnforcing(config, {
     ...createBuildBackend(t.definitions),
     serverInfo,
     ...(store === undefined ? {} : { store }),
@@ -247,7 +246,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
   // Bounded, whatever a test left waiting.
   cleanups.push(() => assembled.handle.destroy({ timeoutMs: 0 }));
   const started = options.assembleOnly === true ? assembled : await startAssembled(assembled);
-  return { started, tools: t, logs, root, keys, journalDir, approver: started.developer?.principal ?? DEVELOPER, store };
+  return { started, tools: t, logs, root, keys, journalDir, approver: separateApprover(), store };
 }
 
 const signal = (): AbortSignal => new AbortController().signal;
@@ -347,7 +346,7 @@ describe('§5.1 the call: one promise, never a rejection, the invalid-option lin
     const proxy = new Proxy({}, { ownKeys: () => { throw new Error('no keys'); } });
     expect(() => (done = e.started.handle.destroy(proxy as never))).not.toThrow();
     await expect(done).resolves.toBeUndefined();
-    expect(errors.mock.calls.map(([line]) => line)).toEqual([INVALID_LINE, INVALID_LINE]);
+    expect(errors.mock.calls.map(([line]) => line).filter((line) => !String(line).startsWith('MCPack: enforce mode:'))).toEqual([INVALID_LINE, INVALID_LINE]);
   });
 
   it('the valid edges log nothing: none, {}, 0, 600,000, and an undefined timeoutMs', async () => {
@@ -503,6 +502,7 @@ function takingCheckpoints(): CheckpointStore & { appends: number[]; stall: bool
   let top: Checkpoint | null = null;
   const store = {
     location: 'remote' as const,
+    destination: 'test:destroy',
     appends: [] as number[],
     stall: false,
     latestCalls: 0,
@@ -789,7 +789,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(new Set(failed).size).toBe(failed.length);
     // The steps after them ran: the final drain sent everything, and the journal closed (its locks are free).
     expect(sorted(sink.seen)).toEqual(through(Math.max(...(await evidenceOnDisk(d.journalDir!)).map((r) => r.evidenceSeq))));
-    const again = await deployment({ root: d.root, keys: d.keys });
+    // The default sink after the test's own: another configuration (21A-03), so generation 2.
+    const again = await deployment({ root: d.root, keys: d.keys, generation: 2 });
     expect(textOf(await call(again, 'ping', { n: 2 }))).toBe('done');
   }, 60_000);
 
@@ -832,6 +833,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     const inWrite = new Promise<void>((resolve) => (entered = resolve));
     const sink: EvidenceSink = {
       name: 'order-sink',
+      destination: 'test:name-833',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -867,6 +869,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     let slow = false;
     const sink: EvidenceSink = {
       name: 'slow-close',
+      destination: 'test:name-868',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -900,6 +903,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     let slow = false;
     const sink: EvidenceSink = {
       name: 'hung-write',
+      destination: 'test:name-901',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -929,6 +933,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     const inWrite = new Promise<void>((resolve) => (entered = resolve));
     const sink: EvidenceSink = {
       name: 'late-write',
+      destination: 'test:name-930',
       write: async (batch) => {
         if (slow) {
           entered();
@@ -999,6 +1004,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     cleanups.push(() => release());
     const sink: EvidenceSink = {
       name: 'hung-write',
+      destination: 'test:name-1000',
       write: async (batch) => {
         if (slow) {
           entered();

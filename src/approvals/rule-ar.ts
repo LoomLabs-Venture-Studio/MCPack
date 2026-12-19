@@ -17,7 +17,11 @@
  *    nothing (red team RT-24).
  * 3. **The hold's approver role.** The approver's role (`RoleMapping`, no
  *    inheritance) is the hold's `approverRole` or one of its
- *    `alsoApprovedBy`; for a plan hold, one of its required roles (D-18-42).
+ *    `alsoApprovedBy`, which a hold keeps only when its role is the rule's own
+ *    (an engine-chosen role approves alone; a `v: 1` hold's alternates count
+ *    only under the rule's own role: `alternatesOf`); for a plan hold, one of
+ *    its required roles (D-18-42). Rule 4 below is untouched by a hold with
+ *    two sources: they ask one role, so no second path to a self-approval.
  *    Rules 1 to 3 all read as `not_found`: to anyone who may not decide it,
  *    the hold doesn't exist.
  * 4. **No self-approval** (approvals only; a person may deny their own call).
@@ -86,7 +90,13 @@ export type ApprovalRefusal =
    * disk nearly full, or the journal failed); nothing was read or written, the hold stays pending. Retry later. The
    * approver API answers HTTP 503 `{"error":"journal_unavailable"}`.
    */
-  | 'journal_unavailable';
+  | 'journal_unavailable'
+  /**
+   * A watch copy approves nothing (21A-20; contracts draft 2.6, A-14): this deployment runs in watch mode, so
+   * `decide` and `act` answer this before reading or writing. The approver API answers HTTP 409
+   * `{"ok":false,"reason":"watch_mode"}`.
+   */
+  | 'watch_mode';
 
 /**
  * An approver's decision on a hold (ADR-004 `ApprovalDecisionRequest`).

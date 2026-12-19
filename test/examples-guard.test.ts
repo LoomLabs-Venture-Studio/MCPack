@@ -221,6 +221,7 @@ describe('examples/ uses the public API only (D-20-08)', () => {
   it('finds the examples', () => {
     const files = exampleFiles();
     expect(files).toContain('examples/approval-webhook-connector.ts');
+    expect(files).toContain('examples/e2e/requests.ts');
     expect(files.length).toBeGreaterThan(0);
   });
 

@@ -17,7 +17,9 @@
  *
  * The copies run shortened duty timings (heartbeat 100 ms, liveness 1.5 s,
  * retry 500 ms unless a test says otherwise). Children run the built package
- * (`dist/`): `npm run build` first.
+ * (`dist/`): `npm run build` first. A copy is paused only while a lock helper
+ * holds the journal's write lock (`stopOutsideWriteLock`, 21A-fix6), so it
+ * never keeps that lock while paused.
  */
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -34,7 +36,8 @@ import { createFileOps } from '../../src/journal/fileops.js';
 import { inspectJournal } from '../../src/journal/recover.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
-import { CopyProcess, DIST } from '../support/copy-runner.js';
+import { CopyProcess, DIST, stopOutsideWriteLock } from '../support/copy-runner.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
@@ -75,12 +78,13 @@ const { fileEvidenceSink } = await load('evidence/file-sink.js');
 
 const tools = [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: async () => 'pong' }];
 const rulebook = { version: 1, tools: { ping: { needsPlan: false } }, planApproverRole: 'approver', planCaps: {} };
-const manifestFile = cfg.root + '/manifest.json';
+const generation = opt.generation ?? 1;
+const manifestFile = cfg.root + '/manifest-' + generation + '.json';
 const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
-  mcpackManifest: 1, deployment: { id: 'review', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
+  mcpackManifest: 1, deployment: { id: 'review', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
-}));
+}), { mode: 0o600 });
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 // The sinks: 'file' is the reference file sink, configured; 'slow' keeps checkpoints whose first append (startup's
@@ -93,10 +97,12 @@ if (opt.sink === 'file') {
   let first = true;
   sink = {
     name: 'slow',
+    destination: file.destination,
     write: (batch, signal) => file.write(batch, signal),
     close: () => file.close(),
     checkpoints: {
       location: 'local',
+      destination: file.checkpoints.destination,
       latest: (signal) => file.checkpoints.latest(signal),
       append: async (cp, signal) => {
         if (first) {
@@ -109,7 +115,7 @@ if (opt.sink === 'file') {
     },
   };
 } else {
-  sink = { name: 'plain', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1].evidenceSeq }), close: async () => undefined };
+  sink = { name: 'plain', destination: 'memory:plain', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1].evidenceSeq }), close: async () => undefined };
 }
 let started;
 try {
@@ -168,6 +174,8 @@ interface CopyChoice {
   readonly enableAtSeq?: number;
   readonly marker?: string;
   readonly appendDelayMs?: number;
+  /** The manifest's generation (21A-03: copies of one generation agree on their sink). Default 1. */
+  readonly generation?: number;
 }
 
 interface Deployment {
@@ -206,7 +214,7 @@ function sinkRecords(dir: string): EvidenceRecord[] {
   return readdirSync(dir)
     .filter((name) => name.startsWith('evidence-'))
     .sort()
-    .flatMap((name) => readFileSync(join(dir, name), 'utf8').split('\n').filter((line) => line !== ''))
+    .flatMap((name) => completeLines(readFileSync(join(dir, name), 'utf8')))
     .map((line) => JSON.parse(line) as EvidenceRecord);
 }
 
@@ -236,7 +244,7 @@ describe('the review findings across real copies: evidence, checkpoints, the app
     const before = await drained(a);
     await a.request('ping');
     await sleep(200);
-    a.signal('SIGSTOP');
+    await stopOutsideWriteLock(a, d);
     // B takes the drain duty over (A's heartbeat is still); A keeps its lock. Without the fix B sends at once.
     await vi.waitFor(async () => expect((await metrics(b)).duties.drain.held).toBe(true), { timeout: 20_000, interval: 50 });
     await sleep(1_000);
@@ -267,14 +275,17 @@ describe('the review findings across real copies: evidence, checkpoints, the app
     await sleep(1_600);
     // Checkpoints enabled now (CK-3): A's startup appends the journal's first checkpoint, slowly, under the drain lock.
     const marker = join(d.root, 'extending');
-    const starting = d.start({ sink: 'slow', enableAtSeq: head, marker, appendDelayMs: 6_000 });
+    // Enabling checkpoints changes the sink, so the fingerprint: generation 2 (21A-03), for A and for B beside it.
+    const starting = d.start({ sink: 'slow', generation: 2, enableAtSeq: head, marker, appendDelayMs: 6_000 });
     // Awaited below; a test that fails first kills A, and its start is then no unhandled rejection.
     starting.catch(() => undefined);
     await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 20_000, interval: 20 });
     const beat = heartbeatFile(d.journalDir, 'drain');
     const first = statSync(beat).mtimeMs;
-    // B starts while A extends: it finds the drain duty's lock busy.
-    const b = await d.start({ sink: 'plain' });
+    // B starts while A extends: it finds the drain duty's lock busy. Its sink is A's (one generation shares one
+    // sink and one checkpoint chain), but its own extend isn't slow.
+    const headNow = (await inspectJournal(join(d.journalDir, 'journal'), createFileOps())).headSeq;
+    const b = await d.start({ sink: 'slow', generation: 2, enableAtSeq: headNow, marker: join(d.root, 'extending-b'), appendDelayMs: 0 });
     expect(statSync(beat).mtimeMs).toBeGreaterThan(first);
     const a = await starting;
     // A few of B's retries after A's extend ended.

@@ -321,7 +321,7 @@ const WINDOW_PREFIXES: readonly string[] = Object.freeze(['rolling/', 'usage/', 
  * The tags in the state records MCPack's switches care about (ADR-004
  * decision 9; red team RT-16; board Q5), for the chain
  * (`ChainOptions.stateTags`): a hold record's `contentHash` (content key) and
- * `statementDigest` (the method), and the keyed digest that names a usage
+ * `statementDigest` and `holdRulesDigest` (the method), and the keyed digest that names a usage
  * window, rolling cap or admission counter in its key (wherever it is after
  * the prefix: `admission/user/<digest>`). The carried ID is the
  * state key. Pseudonyms (principal key) are verified under any loaded
@@ -336,6 +336,8 @@ export function switchStateTags(key: string, value: unknown): StateTags | null {
     const tags: FoundTag[] = [];
     if (typeof value['contentHash'] === 'string') tags.push({ field: 'contentHash', value: value['contentHash'], purpose: 'content' });
     if (typeof value['statementDigest'] === 'string') tags.push({ field: 'statementDigest', value: value['statementDigest'], purpose: 'digest' });
+    // A `v: 2` call hold's digest of what each engine said (21A-16a): read by the method it names, as the statement's.
+    if (typeof value['holdRulesDigest'] === 'string') tags.push({ field: 'holdRulesDigest', value: value['holdRulesDigest'], purpose: 'digest' });
     return tags.length === 0 ? null : { tags, carriedId: key };
   }
   const prefix = WINDOW_PREFIXES.find((p) => key.startsWith(p));
@@ -481,7 +483,14 @@ export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snaps
         // Its executions' operation records (keepUntil null: the sweep deletes them with the tombstone, 19-15 fix).
         for (const opKey of hold.executions) drop.add(opKey);
       }
-    } else if (WINDOW_PREFIXES.some((p) => key.startsWith(p)) && !stateFits(key, value, setting) && windowSpent(value, at)) {
+    } else if (
+      WINDOW_PREFIXES.some((p) => key.startsWith(p)) &&
+      !stateFits(key, value, setting) &&
+      (windowSpent(value, at) || (key.startsWith('admission/') && !carried.has(key)))
+    ) {
+      // A window with nothing left, or (21A-18) an admission record under a retired key the carried list doesn't name:
+      // nothing reads it (`carriedAdmission` reads only what is listed), and restating it under its old tag would not seal.
+      // A pre-21A snapshot has none (that restatement was refused), so rebuilding one drops nothing.
       drop.add(key);
     } else if (key.startsWith('op/') && isObject(value) && typeof value['keepUntil'] === 'number' && value['keepUntil'] <= at) {
       // An operation record past its retention, which the sweep deletes too (19-15 fix; ADR-001 §4.6). Records
@@ -891,6 +900,7 @@ export async function checkBeforeJournal(
       }
     },
   });
+  if (report.damage?.kind === 'newer_format') throw new Error(report.message!);
   if (report.damage !== null || report.headSeq !== replaced || report.head !== r.prev) return refuse(`its ${KEPT_FILE} file doesn't verify up to the snapshot's link`);
   if (report.evidenceSeq !== r.evidenceSeq - 1 || report.evidenceHead !== r.evidencePrev) return refuse(`its ${KEPT_FILE} file's evidence chain doesn't reach the snapshot's link`);
   const keptFrom: number | null = snapshotAt; // set in onBatch, which the compiler doesn't follow

@@ -23,7 +23,7 @@ import type { CallContext, Decision, Outcome, PlanContext, RiskEngine, RuleHit, 
 import { PERSISTED_LIMITS, RESERVED_RULE_IDS, RESERVED_RULE_PREFIXES } from '../contracts.js';
 import { escapeForDisplay } from '../display.js';
 import { isPrototypeMemberName } from '../roles.js';
-import { isBuiltInRuleEngine } from './rule-engine.js';
+import { isBuiltInRuleEngine, noteEngineHits } from './rule-engine.js';
 
 export type { Outcome, Severity, RuleHit, Limits, Decision, PlanView, CallContext, PlanRequest, PlanContext, RiskEngine } from '../contracts.js';
 
@@ -279,7 +279,7 @@ function sanitise(raw: unknown, ctx: CallContext | PlanContext, engine: RiskEngi
       ...(given?.approverRole !== undefined ? { approverRole: given.approverRole } : {}),
     });
   }
-  return Object.freeze({
+  const decision: Decision = Object.freeze({
     outcome,
     decisionId: ctx.decisionId,
     policyHash: ctx.policyHash,
@@ -288,11 +288,14 @@ function sanitise(raw: unknown, ctx: CallContext | PlanContext, engine: RiskEngi
     rulesFired: Object.freeze(capped),
     ...(hold ? { hold } : {}),
   });
+  // Every hit as read, before the cap (contracts draft section 4).
+  noteEngineHits(decision, rules.map((r) => r.id), capped.map((r) => r.id));
+  return decision;
 }
 
 function failed(ctx: CallContext | PlanContext, engine: RiskEngine, id: string, options: RunEngineOptions): Decision {
   const outcome = options.failClosed ?? 'deny';
-  return Object.freeze({
+  const decision: Decision = Object.freeze({
     outcome,
     decisionId: ctx.decisionId,
     policyHash: ctx.policyHash,
@@ -303,6 +306,8 @@ function failed(ctx: CallContext | PlanContext, engine: RiskEngine, id: string, 
       ? { hold: Object.freeze({ reason: 'engine_unavailable', ...(options.approverRole ? { approverRole: options.approverRole } : {}) }) }
       : {}),
   });
+  noteEngineHits(decision, [id], [id]);
+  return decision;
 }
 
 /**

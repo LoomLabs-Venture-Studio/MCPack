@@ -19,8 +19,9 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalise, checkDelivery, parseLedger, readLedger, RUN_META_KEYS } from '../examples/e2e/ledger.js';
-import type { Delivery } from '../examples/e2e/ledger.js';
+import { canonicalise, checkDelivery, checkHoldArgHashes, checkWatchDelivery, parseLedger, readLedger, RUN_META_KEYS } from '../examples/e2e/ledger.js';
+import type { Delivery, ExpectedWatchDelivery } from '../examples/e2e/ledger.js';
+import { LARGE_REFUND, LOOKUP as LOOKUP_ARGS, agentMeta, agentOwnKeys, forwardedMeta, isAlwaysStripped } from '../examples/e2e/requests.js';
 
 const RUN_META = { 'mcpack/execution-id': 'exe_AAAAAAAAAAAAAAAAAAAAAA', 'mcpack/idempotency-key': 'mcpack-idk2-BBBBBBBBBBBBBBBBBBBBBB' };
 
@@ -216,5 +217,114 @@ describe('checkDelivery', () => {
 
   it('the expected arguments must name an invoice', () => {
     expect(() => checkDelivery([], { tool: 'issue_refund', arguments: { amount: 1 }, ranOnApproval: false })).toThrow(/invoice_id/);
+  });
+});
+
+// ─── Watch mode (21A-24b; draft 3.9) ───────────────────────────────────────────
+
+describe('checkWatchDelivery: what a watch gate forwards', () => {
+  /** What a watch gate forwards of the agent's third request: its keys but MCPack's own, in the order sent. */
+  const META = forwardedMeta({ ...agentMeta(3), ...agentOwnKeys(3) });
+  const WATCHED: ExpectedWatchDelivery = { tool: 'issue_refund', arguments: LARGE_REFUND, meta: META };
+  const watchLedger = (): Record<string, unknown>[] => [
+    { n: 1, tool: 'lookup_invoice', arguments: LOOKUP_ARGS, _meta: forwardedMeta(agentMeta(1)) },
+    // Sent order (invoice_id, amount), not canonical order.
+    { n: 2, tool: 'issue_refund', arguments: { invoice_id: 'inv_1002', amount: 25000 }, _meta: { ...META } },
+  ];
+  const watch = (entries: readonly Record<string, unknown>[], expected: ExpectedWatchDelivery = WATCHED) => checkWatchDelivery(parseLedger(lines(entries)), expected);
+
+  it('the agent\'s mcpack/ keys are not among the forwarded ones; the others are, in the order sent', () => {
+    expect(Object.keys(META!)).toEqual(['e2e-agent/note', 'traceparent', 'tracestate', 'baggage']);
+    expect(isAlwaysStripped('mcpack/execution-id')).toBe(true);
+    expect(isAlwaysStripped('io.modelcontextprotocol/related-task')).toBe(true);
+    expect(isAlwaysStripped('MCPack/x')).toBe(true);
+    expect(isAlwaysStripped('mcpack-idempotency-key')).toBe(true);
+    expect(isAlwaysStripped('e2e-agent/note')).toBe(false);
+    expect(isAlwaysStripped('traceparent')).toBe(false);
+    expect(forwardedMeta({ progressToken: 1, 'mcp/x': 1 })).toBeUndefined();
+  });
+
+  it('a good watch ledger passes: arguments in the order sent, the forwarded _meta, one delivery', () => {
+    expect(watch(watchLedger())).toMatchObject({ ok: true });
+    expect(watch(watchLedger(), { tool: 'lookup_invoice', arguments: LOOKUP_ARGS, meta: forwardedMeta(agentMeta(1)) })).toMatchObject({ ok: true });
+  });
+
+  it('a call with no arguments is delivered with none (null in the ledger)', () => {
+    const entries = [{ n: 1, tool: 'lookup_invoice', arguments: null }];
+    expect(watch(entries, { tool: 'lookup_invoice', arguments: undefined, meta: undefined })).toMatchObject({ ok: true });
+    expect(watch(entries, { tool: 'lookup_invoice', arguments: {}, meta: undefined })).toMatchObject({ ok: false });
+  });
+
+  it('canonical order fails: a watch gate forwards the copy as sent, not the canonical one', () => {
+    const entries = watchLedger();
+    entries[1] = { ...entries[1]!, arguments: { amount: 25000, invoice_id: 'inv_1002' } };
+    expect(watch(entries)).toEqual({ ok: false, problem: 'issue_refund for inv_1002 was delivered 0 times, not once' });
+  });
+
+  it('a duplicated or a missing delivery fails', () => {
+    const doubled = watchLedger();
+    doubled.push({ ...doubled[1]!, n: 3 });
+    expect(watch(doubled)).toEqual({ ok: false, problem: 'issue_refund for inv_1002 was delivered 2 times, not once' });
+    expect(watch(watchLedger().slice(0, 1))).toEqual({ ok: false, problem: 'issue_refund for inv_1002 was delivered 0 times, not once' });
+  });
+
+  it("a key of MCPack's that a watch gate never sends fails, with its own text", () => {
+    const entries = watchLedger();
+    entries[1] = { ...entries[1]!, _meta: { ...META, 'mcpack/idempotency-key': 'mcpack-idk2-BBBBBBBBBBBBBBBBBBBBBB' } };
+    expect(watch(entries)).toEqual({
+      ok: false,
+      problem: 'issue_refund for inv_1002 carried a mcpack/idempotency-key that MCPack never sends on a call it only watches: "mcpack-idk2-BBBBBBBBBBBBBBBBBBBBBB"',
+    });
+    // The agent's own value passed on is no better.
+    entries[1] = { ...entries[1]!, _meta: { ...META, 'mcpack/execution-id': 'exe_chosen_by_the_agent_3' } };
+    expect(watch(entries)).toMatchObject({ ok: false, problem: expect.stringContaining('mcpack/execution-id') });
+  });
+
+  it('a lost, extra, changed or reordered _meta key fails', () => {
+    const lost = watchLedger();
+    const { baggage: _baggage, ...withoutBaggage } = META!;
+    lost[1] = { ...lost[1]!, _meta: withoutBaggage };
+    expect(watch(lost)).toEqual({ ok: false, problem: 'issue_refund for inv_1002 lost the _meta key baggage, which a watch gate forwards' });
+    const extra = watchLedger();
+    extra[1] = { ...extra[1]!, _meta: { ...META, 'x.example/y': 1 } };
+    expect(watch(extra)).toMatchObject({ ok: false, problem: expect.stringContaining('x.example/y') });
+    const changed = watchLedger();
+    changed[1] = { ...changed[1]!, _meta: { ...META, traceparent: '00-00000000000000000000000000000009-000000000000abc9-01' } };
+    expect(watch(changed)).toMatchObject({ ok: false, problem: expect.stringContaining('not the forwarded') });
+    const reordered = watchLedger();
+    reordered[1] = { ...reordered[1]!, _meta: Object.fromEntries(Object.entries(META!).reverse()) };
+    expect(watch(reordered)).toMatchObject({ ok: false });
+    const none = watchLedger();
+    delete none[1]!._meta;
+    expect(watch(none)).toMatchObject({ ok: false, problem: expect.stringContaining('lost the _meta key') });
+  });
+});
+
+describe('checkHoldArgHashes: the four-way argHash line (21A-05)', () => {
+  const HASH = 'hmac-sha384:c1:aaaa';
+  const records = (): { phase: string; argHash: string | null }[] => [
+    { phase: 'held', argHash: HASH },
+    { phase: 'approval', argHash: HASH },
+    { phase: 'authorized', argHash: HASH },
+    { phase: 'completed', argHash: HASH },
+    { phase: 'approval', argHash: HASH },
+  ];
+
+  it('passes when held, approval, authorized and completed carry one hash', () => {
+    expect(checkHoldArgHashes(records())).toBe('');
+  });
+
+  it('one corrupted hash fails, naming how many different hashes there are', () => {
+    const entries = records();
+    entries[2] = { phase: 'authorized', argHash: 'hmac-sha384:c1:bbbb' };
+    expect(checkHoldArgHashes(entries)).toBe("the hold's records carry 2 different argHash values");
+  });
+
+  it('a missing phase or a null hash fails', () => {
+    expect(checkHoldArgHashes(records().filter((record) => record.phase !== 'completed'))).toBe('no completed record');
+    const entries = records();
+    entries[0] = { phase: 'held', argHash: null };
+    expect(checkHoldArgHashes(entries)).toBe('the held record has no argHash');
+    expect(checkHoldArgHashes([])).toBe('no held record; no approval record; no authorized record; no completed record');
   });
 });

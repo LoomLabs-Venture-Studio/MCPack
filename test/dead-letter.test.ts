@@ -44,12 +44,16 @@ import {
   resultKeyOf,
 } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest } from '../src/holds/hold-store.js';
+import { CARRIED_KEY } from '../src/journal/chain.js';
 import { createIdentityRuntime } from '../src/identity/resolver.js';
 import { snapshotIdentityConfig } from '../src/identity/config.js';
 import { configKeyProvider, keyCheckValue, loadDeploymentKeys } from '../src/keys/index.js';
 import type { LoadedKey, LoadedKeyRing } from '../src/keys/provider.js';
 import { planKeyOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
+import { isFencedBatch } from '../src/evidence/buffer.js';
+import { JournalFailedError } from '../src/journal/fileops.js';
+import { ANSWERS, runRoute } from '../src/approver/routes.js';
 import { createQuotas } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
 import { bucketWidth, sumWindow } from '../src/pipeline/rolling.js';
@@ -529,9 +533,8 @@ describe('the dead-letter view', () => {
           resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
           verifier,
         },
-        { mode: 'enforce' },
       );
-      const runtime = createIdentityRuntime(identity, { mode: 'enforce' });
+      const runtime = createIdentityRuntime(identity);
       const callerToken = a.mint({}, { aud: AUDIENCE_MCP });
       const caller = await runtime.authenticate('mcp', `Bearer ${callerToken}`);
       const f = fixture();
@@ -970,7 +973,8 @@ describe('re-dispatching a dead letter', () => {
   });
 
   it('RD-14: a hold re-dispatched until it has 8 executions, with facts at their cap and a full delegation chain, stays under the record limit; a ninth is attempt_limit; every execution can still be settled, and the request goes when the latest is final', async () => {
-    const hops = Array.from({ length: 8 }, (_, i) => ({ issuer: ISS, subject: `${'h'.repeat(250)}-${i}` }));
+    // Eight hops, the longest a hold's principal (2,048 bytes of JSON) leaves room for (21A-07b).
+    const hops = Array.from({ length: 8 }, (_, i) => ({ issuer: ISS, subject: `${'h'.repeat(60)}-${i}` }));
     const caller = person('person-a', { delegation: hops });
     const f = fixture();
     const { holdId } = await f.deadLetter({ principal: caller });
@@ -1807,5 +1811,174 @@ describe('dead letters: an operator from outside goes through the identity check
     expect((await f.gate.approvals.deadLetters(plain)).items).toHaveLength(1);
     expect(await f.view(plain, holdId)).toBeDefined();
     expect(await f.act(plain, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
+});
+
+// ─── 21A-05: one argHash form, toolError by origin, the execution ID bound (contracts draft §5.1, §5.3, §5.4) ───
+
+describe('21A-05: a dead letter\'s records', () => {
+  it('§5.1: a re-dispatch\'s dead_letter and authorized records carry the hold\'s content hash, as its held and completed records do', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const content = (await f.record(holdId)).contentHash;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+    await f.settled();
+    const mine = (await f.evidence()).filter((e) => e.holdId === holdId);
+    const hashes = (phase: string): (string | null)[] => mine.filter((e) => e.phase === phase).map((e) => e.argHash);
+    expect(hashes('authorized')).toEqual([content, content]);
+    expect(hashes('held')).toEqual([content]);
+    expect(hashes('dead_letter')).toEqual([content]);
+    expect(hashes('uncertain')).toEqual([content, content]);
+  });
+
+  it('§5.1: across a content-key switch the records name no hash (it was made under the earlier key), and link by holdId', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter({ answer: 'late answer' });
+    const record = await f.record(holdId);
+    const key = new Uint8Array(randomBytes(32));
+    const next: LoadedKey = Object.freeze({ id: 'next', key, checkValue: keyCheckValue(key) });
+    const switched: LoadedKeyRing = Object.freeze({
+      active: next,
+      retired: Object.freeze([f.content.active]),
+      byId: (id: string) => (id === next.id ? next : f.content.byId(id)),
+    });
+    const holdKey = holdKeyOf(f.content, holdId);
+    await f.memory.commit({ put: { [CARRIED_KEY]: { v: 0, items: { [holdKey]: { alg: 'sha384', contentKeyId: f.content.active.id, principalKeyId: 'p1' } } } } });
+    const executionId = record.executions[0]!.id;
+    const settle = async (contentKey: LoadedKeyRing) => {
+      const holds = createHoldStore({ store: f.memory, contentKey: () => contentKey, requestKey: () => f.keys.request, now: () => f.now() });
+      const parts = await holds.executionParts({
+        holdId, executionId, outcome: 'completed', result: { content: [{ type: 'text', text: 'late answer' }] }, decisionId: 'dec_late', late: true, now: f.now(),
+      });
+      return parts!.evidence.map((e) => (e as CallerEvidenceRecord).argHash);
+    };
+    expect(await settle(switched)).toEqual([null]);
+    expect(await settle(f.content)).toEqual([record.contentHash]);
+  });
+
+  it('§5.4: after an operator settled it, a late tool error sets toolError on the completed record, a late success does not; after uncertain, a tool error is an uncertain record without it', async () => {
+    const f = fixture();
+    const failed = await f.deadLetter({ answer: toolError('declined late') });
+    expect(await f.act(OVERRIDER, failed.holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    f.release();
+    await f.settled();
+    const fine = await f.deadLetter({ args: { invoice_id: 'inv-5', amount: 20_000 }, answer: 'late answer' });
+    expect(await f.act(OPERATOR, fine.holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    f.release();
+    await f.settled();
+    const completed = (id: string) => f.evidence('completed').then((all) => all.filter((e) => e.holdId === id));
+    expect(await completed(failed.holdId)).toEqual([expect.objectContaining({ rulesFired: ['hold.uncertain', 'hold.tool_error', 'hold.after_settled_not_done'], toolError: true })]);
+    expect(await completed(fine.holdId)).toEqual([expect.objectContaining({ rulesFired: ['hold.completed', 'hold.after_settled_done'] })]);
+    expect((await completed(fine.holdId))[0]).not.toHaveProperty('toolError');
+
+    const g = fixture();
+    const late = await g.deadLetter({ answer: toolError('declined after uncertain') });
+    g.release();
+    await g.settled();
+    const uncertain = (await g.evidence('uncertain')).filter((e) => e.holdId === late.holdId && e.rulesFired.includes('hold.after_uncertain'));
+    expect(uncertain).toHaveLength(1);
+    expect(uncertain[0]).not.toHaveProperty('toolError');
+  });
+
+  it('§5.3: an action\'s executionId is 1 to 64 bytes of [A-Za-z0-9_-], else a TypeError before anything is read or recorded', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const before = (await f.evidence()).length;
+    for (const executionId of ['', 'a'.repeat(65), 'exe.one', 'exe one', 'exe\u00e9', 'exe/one']) {
+      await expect(f.act(OPERATOR, holdId, { action: 'redispatch', executionId })).rejects.toThrow(TypeError);
+    }
+    expect((await f.evidence()).length).toBe(before);
+    // At the bound and with every allowed character: a well-formed action naming no execution of the hold.
+    for (const executionId of ['a', 'a'.repeat(64), 'Az09_-']) {
+      expect(await f.act(OPERATOR, holdId, { action: 'redispatch', executionId })).toEqual({ ok: false, reason: 'stale_execution' });
+    }
+    // A minted ID passes.
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+  });
+});
+
+// ─── 21A-08b: D9 and the generation fence at a dead-letter action and a re-dispatch ───
+
+describe('an operator action the journal can not take answers journal_unavailable (21A-08b)', () => {
+  const CAUSES = ['evidence_unavailable:buffer', 'evidence_unavailable:disk', 'evidence_unavailable:failed', 'journal_failed', 'durable_timeout', 'superseded'] as const;
+  const armed = { on: false };
+  const landed: CommitBatch[] = [];
+  afterEach(() => {
+    armed.on = false;
+    landed.length = 0;
+  });
+  /** Answers `cause` to every batch the fence covers once armed; a timed-out batch is kept, as the journal keeps it. */
+  const failing = (cause: (typeof CAUSES)[number]) => (memory: MemoryStateStore): StateStore =>
+    around(memory, async (batch) => {
+      if (!armed.on || !isFencedBatch(batch)) return undefined;
+      if (cause === 'journal_failed') throw new JournalFailedError({ op: 'append', code: 'EIO' } as never);
+      if (cause === 'durable_timeout') landed.push(batch);
+      return { ok: false, conflict: cause };
+    });
+  const UNAVAILABLE = { ok: false, reason: 'journal_unavailable' } as const;
+  const route = async (f: ReturnType<typeof fixture>, holdId: string, action: Json) => {
+    const record = await f.record(holdId);
+    return runRoute(f.gate.approvals, OPERATOR, { name: 'action', holdId }, { executionId: record.executions.at(-1)!.id, statementDigest: record.statementDigest, ...action });
+  };
+
+  it.each(CAUSES)('%s: a settlement answers journal_unavailable (and 503 with the fixed body); the hold stays uncertain', async (cause) => {
+    const f = fixture({ wrap: failing(cause) });
+    const { holdId } = await f.deadLetter();
+    const before = await f.record(holdId);
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual(UNAVAILABLE);
+    const answer = await route(f, holdId, { action: 'settle_done' });
+    expect(answer).toBe(ANSWERS.journalUnavailable);
+    expect([answer.status, answer.body]).toEqual([503, '{"error":"journal_unavailable"}']);
+    expect(await f.record(holdId)).toEqual(before);
+  });
+
+  it.each(CAUSES)('%s: a re-dispatch answers journal_unavailable (and 503); nothing runs', async (cause) => {
+    const f = fixture({ wrap: failing(cause) });
+    const { holdId } = await f.deadLetter();
+    const before = await f.record(holdId);
+    const runs = f.calls.length;
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual(UNAVAILABLE);
+    const answer = await route(f, holdId, { action: 'redispatch' });
+    expect([answer.status, answer.body]).toEqual([503, '{"error":"journal_unavailable"}']);
+    await f.settled();
+    expect(f.calls).toHaveLength(runs);
+    expect(await f.record(holdId)).toEqual(before);
+  });
+
+  it('a settlement that finds no operation to settle answers the same (the hold alone is committed)', async () => {
+    const f = fixture({ wrap: failing('superseded') });
+    const { holdId } = await f.deadLetter();
+    const op = (await f.record(holdId)).executions[0]!.opKey;
+    await f.memory.commit({ expect: { [op]: (await f.memory.get(op))!.version }, put: { [op]: null } });
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual(UNAVAILABLE);
+    armed.on = false;
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
+
+  it('a refusal that only writes evidence is still written by a superseded copy', async () => {
+    const f = fixture({ wrap: failing('superseded') });
+    const { holdId } = await f.deadLetter();
+    armed.on = true;
+    expect(await f.act(BOB, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.evidence('dead_letter')).length).toBeGreaterThan(0);
+  });
+
+  it('a re-dispatch start batch that lands late leaves an executing hold with nothing running; the sweep marks it uncertain at its deadline', async () => {
+    const f = fixture({ wrap: failing('durable_timeout') });
+    const { holdId } = await f.deadLetter();
+    const runs = f.calls.length;
+    armed.on = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual(UNAVAILABLE);
+    armed.on = false;
+    expect(await f.memory.commit(landed[0]!)).toMatchObject({ ok: true });
+    expect((await f.record(holdId)).status).toBe('executing');
+    expect(f.calls).toHaveLength(runs);
+    f.advance(2_000 + RUN_DEADLINE_MARGIN_MS + 60_000);
+    await f.sweep();
+    expect((await f.record(holdId)).status).toBe('uncertain');
+    expect(f.calls).toHaveLength(runs);
   });
 });
