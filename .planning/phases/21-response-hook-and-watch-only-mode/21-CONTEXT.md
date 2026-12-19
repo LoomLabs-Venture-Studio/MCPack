@@ -398,3 +398,19 @@ The board moved HTTP upstreams (proxy mode connecting to a remote MCP server's U
 ## Board decision: the README roadmap keeps cluster mode (2026-12-16)
 
 21A-27c's board checkpoint forbids the operator docs to promise a cluster mode; the README's Roadmap line "**After 2.0:** copies of one deployment on several machines (a cluster mode)" predates it. The board chose to keep it as written ("a keep"): a roadmap direction, not a promise in the operator docs. The other README lines 27c rewrote don't promise it.
+
+## Board decisions at close-out: the gate file's ten questions (2026-12-19)
+
+The board answered `21A-PHASE-GATE.md` §9 in the terminal on 2026-12-19, each with the CTO's recommendation:
+1. **Stricter than the signed draft:** all 21 standing items accepted (§8, items 21 and 22 included: the host-action name on its last non-empty segment, and paths inside a declared upstream's options with their fail-closed false positives such as `--log-dir=/tmp`).
+2. **The `npm_` prefix:** matched in any letter case (the launch-sensitive list grows; [DOCUMENTED; the list only grows]).
+3. **`CallContext.remaining`:** dropped from watch too (subtraction): neither mode sets it in 2.0, and `docs/contracts.md` says so.
+4. **The developer approver:** kept and documented as inert in 2.0 (enforce refuses it at startup; watch makes no holds). Removing it would change the 11-check startup line and the manifest fingerprint at close-out; revisit with 2.1's same-user work.
+5. **Watch records' plan:** a watch copy's `authorized` and `completed` records name the plan the call presented and would have used, not `null`; enforce records unchanged.
+6. **`sameUserCheckReady`:** flipped in its own commit after the board's WSL and macOS runs pass, before the merge into `main`.
+7. **(Folded into 1.)**
+8. **The declared program's detail:** deferred to 2.1 (every place to show it is a signed format).
+9. **The SDK issues:** file the unsafe-integer `progressToken` issue only (the dropped progress report is fixed in SDK 2.6.0); the board sees the text before it's posted.
+10. **Allowlist entries with capital letters:** refused at startup (`MCPack: …`, host names in lower case), the same on every SDK.
+
+**Reviews (D-21-21):** a Gemini review of the whole diff against `main` in an isolated clone, then a fresh-context Claude pass on the separate-user check and the `_meta` rules; at most 3 rounds; only real-deployment findings block; close by subtraction.

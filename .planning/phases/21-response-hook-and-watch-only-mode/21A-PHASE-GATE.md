@@ -146,6 +146,8 @@ Not in this list, because the code does what the draft says (the host-action rul
 
 10. **Allowlist entries with capital letters** (fix13). The same configuration refuses on SDK 2.4 and admits on 2.6, so behaviour depends on the installed SDK. Options: (a) refuse such an entry at startup (`MCPack: …`, write host names in lower case), the same on every SDK; (b) lowercase entries before passing them; (c) leave it to the SDK and document it. CTO: (a): it fails at startup like every other config mistake and needs no claim about how either SDK compares the request's header.
 
+**Answered by the board, 2026-12-19** (`21-CONTEXT.md`, "Board decisions at close-out"): 1 accept all 21; 2 any case; 3 dropped from watch; 4 keep, documented inert; 5 record the plan; 6 flip after the board's WSL and macOS runs; 7 folded into 1; 8 deferred to 2.1; 9 file the `progressToken` issue only, text shown first; 10 refuse at startup. Reviews: Gemini, then a fresh Claude pass.
+
 **Standing stops** (plan 29 `board_checkpoint`, not questions): a judged-latency miss; a review finding that would change a signed contract or decision (none known yet); the merge of the phase PR into `main`.
 
 Answered already (2026-12-16, `21-CONTEXT.md`): Q1 (the refused list's additions, adopted in full), Q2 (the strict native header test), Q3 (the reference layout's home is root's, option (a)), declared programs (the per-upstream override), HTTP upstreams in 21B, the README roadmap keeps cluster mode.
