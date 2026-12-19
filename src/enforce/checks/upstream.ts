@@ -15,7 +15,8 @@
  * - the Node form's options are §1.2's allow-list, and its entry point, resolved as Node resolves it, is a regular file
  *   `upstreamCode` names or that lies inside a listed directory;
  * - each of the program's own arguments (after the entry point; every argument of the native form) that resolves to an
- *   existing path is root's or the gate user's, never another user's.
+ *   existing path is root's or the gate user's, never another user's; an absolute one that doesn't exist joins the
+ *   private set as a path that may not exist yet (21A-fix15), and a list's absolute parts are judged each.
  * The first failure, in that order, is the check's detail.
  *
  * A declared program (`config.enforce.declaredPrograms`, board decision of 2026-12-16) overrides the program rules for
@@ -309,26 +310,46 @@ class LaunchJudge {
    * `path.resolve` writes it, where they differ. With `options` (a declared upstream, 21A-29a), each absolute path
    * written inside an option argument before `--` ({@link optionPaths}) is judged after its argument, as an absolute
    * argument is.
+   *
+   * An absolute one that doesn't exist (21A-fix15) joins the private set as a leaf that may not exist yet, as the
+   * journal directory before creation: its parent, a component, must be root's or the gate user's and not writable by
+   * group or others, and a second missing component, or a file passed through, fails. So it can appear later only
+   * where the agent can't create it. A list (`/a.jar:/b.jar`) is judged by its absolute parts, each as an absolute
+   * argument; the whole only when it exists.
    */
   private arguments(id: string, cwd: string, args: readonly string[], options = false): string | undefined {
     const uid = this.input.subject?.uid ?? this.facts!.uid;
     let ended = false;
     for (const arg of args) {
-      const forms = new Set(arg.startsWith('/') ? [arg, posix.resolve(arg)] : [`${cwd}/${arg}`, posix.resolve(cwd, arg)]);
+      // Each path in order, and whether it is judged when missing (written absolute) or skipped (relative, a list whole).
+      const forms = new Map<string, boolean>();
+      const add = (missing: boolean, ...paths: string[]): void => {
+        for (const path of paths) forms.set(path, missing || forms.get(path) === true);
+      };
+      const absolute = (value: string): void => {
+        const parts = value.split(':');
+        if (parts.length > 1) add(false, value, posix.resolve(value));
+        for (const part of parts) if (part.startsWith('/')) add(true, part, posix.resolve(part));
+      };
+      if (arg.startsWith('/')) absolute(arg);
+      else add(false, `${cwd}/${arg}`, posix.resolve(cwd, arg));
       if (options && !ended) {
-        for (const path of optionPaths(arg)) forms.add(path).add(posix.resolve(path));
+        for (const path of optionPaths(arg)) absolute(path);
       }
       if (arg === '--') ended = true;
-      for (const path of forms) {
+      for (const [path, missing] of forms) {
         let place: Place;
         try {
           place = this.where(path);
         } catch (error) {
           // A component that isn't a directory: no such path, as for `ENOENT`.
-          if ((error as Unexaminable).code === 'ENOTDIR') continue;
-          throw error;
+          if ((error as Unexaminable).code !== 'ENOTDIR') throw error;
+          place = { kind: 'missing', physical: path };
         }
-        if (place.kind === 'missing') continue;
+        if (place.kind === 'missing') {
+          if (missing) this.private.push({ path, kind: 'leaf', mayBeMissing: true });
+          continue;
+        }
         if (place.stat.uid === 0) this.trusted.push({ path, kind: 'leaf' });
         else if (place.stat.uid === uid) this.private.push({ path, kind: 'leaf' });
         else return UPSTREAM_DETAIL.argument(id, showPath(path), place.stat.uid);

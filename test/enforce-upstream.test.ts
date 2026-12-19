@@ -742,8 +742,59 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
     expect(judge(healthy().file('/srv/mcpack-gate/data.json', GATE, 0o644), after('/srv/mcpack-gate/data.json')).mode).toMatch(/^\/srv\/mcpack-gate\/data\.json /);
   });
 
-  it('what isn\'t an existing path is skipped: options, words, a missing file, a path through a file', () => {
-    expect(judge(healthy(), after('--port=8080', 'stdio', '/srv/mcpack-gate/missing.json', '/opt/mcpack-upstream/server.js/x', ''))).toEqual(PASS);
+  it('a relative argument that isn\'t an existing path is skipped: options, words', () => {
+    expect(judge(healthy(), after('--port=8080', 'stdio', 'nothing/here', ''))).toEqual(PASS);
+  });
+
+  // 21A-fix15 (review round 1, Claude's F3): a missing absolute argument was skipped, so the agent could create it
+  // after the check. It is judged now as the journal directory is before creation: a private leaf that may not exist yet.
+  describe('21A-fix15: a missing absolute argument is judged as a path that may not exist yet', () => {
+    it('the review\'s case: missing under a world-writable /tmp fails mode, as the existing file does', () => {
+      const tmp = (): FakeFs => healthy().dir('/tmp', 0, 0o1777);
+      expect(judge(tmp().file('/tmp/up.json', GATE, 0o600), after('--config', '/tmp/up.json')).mode).toBe('/tmp is writable by group or others');
+      expect(judge(tmp(), after('--config', '/tmp/up.json'))).toEqual({ upstream: 'pass', owner: 'pass', mode: '/tmp is writable by group or others' });
+    });
+
+    it('it joins the private set as may-be-missing; under root\'s directory, or the gate user\'s 0700 one, it passes', () => {
+      const args = after('/srv/mcpack-gate/missing.json', '/srv/mcpack-gate/private/out.json');
+      expect(upstreamLaunch(inputOf([{ ...UPSTREAM, ...args }]), healthy().io()).private).toEqual([
+        { path: '/srv/mcpack-gate/missing.json', kind: 'leaf', mayBeMissing: true },
+        { path: '/srv/mcpack-gate/private/out.json', kind: 'leaf', mayBeMissing: true },
+      ]);
+      expect(judge(healthy(), args)).toEqual(PASS);
+      // Directly under `/` too: `/` is root's (a URL path such as /api).
+      expect(judge(healthy(), after('/api'))).toEqual(PASS);
+    });
+
+    it('its parent decides: another user\'s fails owner; the gate user\'s readable by others fails mode', () => {
+      expect(judge(healthy(), after('/home/agent/later.json')).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+      expect(judge(healthy().dir('/srv/shared', GATE, 0o775), after('/srv/shared/later.json')).mode).toBe('/srv/shared is writable by group or others');
+    });
+
+    it('two missing components, a path through a file, a missing path inside a code tree: each fails', () => {
+      const unexaminable = (path: string, code: string): string => `${path} can't be examined (${code})`;
+      expect(judge(healthy(), after('/srv/mcpack-gate/out/today.json'))).toEqual({
+        upstream: 'pass',
+        owner: unexaminable('/srv/mcpack-gate/out', 'ENOENT'),
+        mode: unexaminable('/srv/mcpack-gate/out', 'ENOENT'),
+      });
+      expect(judge(healthy(), after('/api/v1')).owner).toBe(unexaminable('/api', 'ENOENT'));
+      // Through the agent's file: it could make it a directory. Through root's: refused all the same.
+      expect(judge(healthy(), after('/home/agent/notes.txt/x')).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+      expect(judge(healthy(), after('/opt/mcpack-upstream/server.js/x')).owner).toBe(unexaminable('/opt/mcpack-upstream/server.js', 'ENOTDIR'));
+      // What the upstream would create there would be the gate user's, inside root's code.
+      expect(judge(healthy(), after('/opt/mcpack-upstream/cache.json')).owner).toBe(unexaminable('/opt/mcpack-upstream/cache.json', 'in the trusted set'));
+    });
+
+    it('a list (`/a.jar:/b.jar`): each absolute part is judged as an absolute argument; the whole only when it exists', () => {
+      const files = (): FakeFs => healthy().file('/home/agent/x.jar', AGENT).file('/opt/mcpack-upstream/a.jar');
+      expect(judge(files(), after('/opt/mcpack-upstream/a.jar:/home/agent/x.jar')).upstream).toBe(D.argument('files', '/home/agent/x.jar', AGENT));
+      expect(judge(files(), after('/opt/mcpack-upstream/a.jar:/opt/mcpack-upstream/server.js'))).toEqual(PASS);
+      expect(judge(files().dir('/tmp', 0, 0o1777), after('/opt/mcpack-upstream/a.jar:/tmp/x.jar')).mode).toBe('/tmp is writable by group or others');
+      expect(judge(files(), after('/nowhere:/home/agent/later.jar')).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+      // A relative part isn't judged, nor is a relative list: a URL (`https://host/x`) isn't split.
+      expect(judge(files(), after('/opt/mcpack-upstream/a.jar:lib', 'https://example.com/api/v1', 'lib:/home/agent/x.jar'))).toEqual(PASS);
+    });
   });
 
   it('a relative argument is resolved against the working directory, both as the kernel and as path.resolve read it', () => {
@@ -1366,8 +1417,11 @@ describe('EN-29a-1: an absolute path inside a declared upstream\'s option is jud
     expect(run(args, fs().file('/srv/mcpack-gate/billing.json', GATE, 0o644)).mode).toMatch(/^\/srv\/mcpack-gate\/billing\.json /);
   });
 
-  it('what isn\'t an existing path is skipped, as for an argument: a missing path (--prefix=/api), a path through a file', () => {
-    expect(run(['/opt/billing/server.pl', '--prefix=/api', '-I/opt/billing/server.pl/x', '--data=/srv/mcpack-gate/missing'], machine())).toEqual(passing());
+  it('a missing path is judged as for an argument (21A-fix15): it may not exist yet, so its parent decides', () => {
+    expect(run(['/opt/billing/server.pl', '--prefix=/api', '--data=/srv/mcpack-gate/missing'], machine())).toEqual(passing());
+    expect(run(['/opt/billing/server.pl', '--out=/tmp/later.json'], machine().dir('/tmp', 0, 0o1777)).mode).toBe('/tmp is writable by group or others');
+    expect(run(['/opt/billing/server.pl', '-I/home/agent/later'], machine()).owner).toBe(`/home/agent belongs to user ${AGENT}`);
+    expect(run(['/opt/billing/server.pl', '-I/opt/billing/server.pl/x'], machine()).owner).toBe("/opt/billing/server.pl can't be examined (ENOTDIR)");
   });
 
   it('a path that can\'t be examined fails closed, as for an argument', () => {
@@ -1390,9 +1444,15 @@ describe('EN-29a-1: an absolute path inside a declared upstream\'s option is jud
     expect(run(['-I', '/home/agent/lib', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
   });
 
-  it('not read as a path: a relative value, a URL, a value that doesn\'t start with /, a long option without =, a word with =, a list', () => {
-    const args = ['-Ilib', '--lib=lib', '--import=file:///home/agent/lib', '--lib=:/home/agent/lib', '--lib/home/agent/lib', 'LIB=/home/agent/lib', '-_/home/agent/lib', '-/home/agent/lib', '--lib=/nowhere:/home/agent/lib'];
+  it('not read as a path: a relative value, a URL, a value that doesn\'t start with /, a long option without =, a word with =', () => {
+    const args = ['-Ilib', '--lib=lib', '--import=file:///home/agent/lib', '--lib=:/home/agent/lib', '--lib/home/agent/lib', 'LIB=/home/agent/lib', '-_/home/agent/lib', '-/home/agent/lib'];
     expect(run([...args, '/opt/billing/server.pl'], machine())).toEqual(passing());
+  });
+
+  it('a list value (`--lib=/a:/b`): each absolute part is judged, as for an argument (21A-fix15)', () => {
+    expect(run(['--lib=/nowhere:/home/agent/lib', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
+    expect(run(['-I/opt/billing:/home/agent/lib', '/opt/billing/server.pl'], machine()).upstream).toBe(agents());
+    expect(run(['--lib=/opt/billing:/opt/billing/lib', '/opt/billing/server.pl'], machine())).toEqual(passing());
   });
 
   it('the first failure, in order: each argument\'s own reading, then the paths inside it, argument by argument', () => {
