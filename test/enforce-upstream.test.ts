@@ -500,7 +500,7 @@ describe('EN-13b-2: the refused list, which a mistaken listing doesn\'t override
       D.refused('files', '/opt/mcpack-upstream/bin/run'),
     );
     expect(judge(fs(), { command: '/opt/tools/py', args: [] }).upstream).toBe(D.refused('files', '/opt/tools/py'));
-    // As given: /usr/bin/python3 is refused before it is resolved.
+    // As given: /usr/bin/python3 is refused by its own name (it doesn't lead to the gate's Node).
     expect(judge(fs(), { command: '/usr/bin/python3', args: [] }).upstream).toBe(D.refused('files', '/usr/bin/python3'));
   });
 
@@ -510,6 +510,75 @@ describe('EN-13b-2: the refused list, which a mistaken listing doesn\'t override
     expect(result.upstream).toBe(D.refused('files', '/usr/bin/timeout'));
     expect(fs.lstats).not.toContain('/srv/mcpack-gate/private/run.py');
     expect(fs.headerReads).toEqual([]);
+  });
+});
+
+/**
+ * 21A-fix15 (review round 1, finding 4). On Debian and Ubuntu `/usr/bin/node` links to `/usr/bin/nodejs`, so the gate's
+ * `process.execPath` is `/usr/bin/nodejs`; a versioned install may be `node22`. A command that leads to the gate's own
+ * Node is the Node form, judged by its rules, whatever the name: the refused list is the native form's.
+ */
+describe('21A-fix15: the gate\'s own Node by another name (nodejs, node22) is the Node form', () => {
+  /** This machine's Node at `/usr/bin/<name>`, with `/usr/bin/node` a link to it (Debian's layout). */
+  const machine = (name = 'nodejs'): FakeFs => healthy().program(`/usr/bin/${name}`).link('/usr/bin/node', name);
+  const gateNode = (name = 'nodejs'): Partial<PathFacts> => ({ execPath: `/usr/bin/${name}` });
+
+  it('the review\'s two cases pass upstream, owner and mode: /usr/bin/node linked to nodejs, and node22', () => {
+    expect(judge(machine(), { command: '/usr/bin/node' }, REFERENCE, gateNode())).toEqual(PASS);
+    const node22 = healthy().program('/usr/bin/node22');
+    expect(judge(node22, { command: '/usr/bin/node22' }, REFERENCE, gateNode('node22'))).toEqual(PASS);
+  });
+
+  it('by the file\'s own name, or by a link of any name: the Node form, with no header read', () => {
+    for (const [fs, command] of [
+      [machine(), '/usr/bin/nodejs'],
+      [machine().link('/opt/tools/node22', '/usr/bin/nodejs'), '/opt/tools/node22'],
+      [machine().link('/opt/tools/python3', '/usr/bin/node'), '/opt/tools/python3'],
+    ] as const) {
+      expect(judge(fs, { command }, REFERENCE, gateNode()), command).toEqual(PASS);
+      expect(fs.headerReads, command).toEqual([]);
+    }
+    // The selected Node's own library folder is judged, as for `node`.
+    expect(upstreamLaunch(inputOf([{ ...UPSTREAM, command: '/usr/bin/nodejs' }]), machine().io(gateNode())).trusted).toContainEqual({
+      path: '/usr/lib/node',
+      kind: 'tree',
+      optional: true,
+    });
+  });
+
+  it('the Node form\'s rules apply: the option allow-list, the entry point inside upstreamCode, the arguments', () => {
+    const run = (args: string[], fs = machine()): string => judge(fs, { command: '/usr/bin/nodejs', args }, REFERENCE, gateNode()).upstream;
+    expect(run(['-e', 'process.exit()'])).toBe(D.option('files', '-e'));
+    expect(run(['--import=/home/agent/x.mjs', '/opt/mcpack-upstream/server.js'])).toBe(D.option('files', '--import=/home/agent/x.mjs'));
+    expect(run(['/home/agent/server.js'])).toBe(D.entry('files', '/home/agent/server.js'));
+    expect(run([])).toBe(D.entry('files', NO_ENTRY_POINT));
+    expect(run(['/opt/mcpack-upstream/server.js', '/home/agent/notes.txt'])).toBe(D.argument('files', '/home/agent/notes.txt', AGENT));
+    expect(run(['--no-warnings', '/opt/mcpack-upstream/server.js'])).toBe('pass');
+  });
+
+  it('a different file named nodejs or node22 is still refused, as given and as resolved', () => {
+    for (const command of ['/opt/tools/nodejs', '/opt/node22/bin/node22']) {
+      const named = withCode(['/opt/mcpack-upstream', command]);
+      expect(judge(machine().program(command), { command }, named, gateNode()).upstream, command).toBe(D.refused('files', command));
+      expect(judge(healthy().program(command), { command }, named).upstream, command).toBe(D.refused('files', command));
+    }
+    const linked = machine().program('/opt/other/nodejs').link('/opt/tools/run', '/opt/other/nodejs');
+    expect(judge(linked, { command: '/opt/tools/run' }, withCode(['/opt/mcpack-upstream', '/opt/tools/run']), gateNode()).upstream).toBe(
+      D.refused('files', '/opt/tools/run'),
+    );
+    // The gate's Node is /usr/bin/node: /usr/bin/nodejs beside it is another file.
+    expect(judge(machine().program('/usr/bin/node'), { command: '/usr/bin/nodejs' }).upstream).toBe(D.refused('files', '/usr/bin/nodejs'));
+  });
+
+  it('a refused name that can\'t be resolved is refused by name, as before', () => {
+    const fs = healthy().program('/opt/locked/node22');
+    fs.lstatErrors.set('/opt/locked', 'EACCES');
+    expect(judge(fs, { command: '/opt/locked/node22' }, withCode(['/opt/mcpack-upstream', '/opt/locked/node22'])).upstream).toBe(D.refused('files', '/opt/locked/node22'));
+  });
+
+  it('a declared program is unchanged: the gate\'s Node by another name, declared, is the operator\'s word', () => {
+    const declared: EnforceConfig = { ...REFERENCE, declaredPrograms: [{ upstream: 'files', program: '/usr/bin/nodejs', code: ['/opt/mcpack-upstream'] }] };
+    expect(judge(machine(), { command: '/usr/bin/node' }, declared, gateNode()).upstream).toBe(D.declared('files', '/usr/bin/nodejs'));
   });
 });
 

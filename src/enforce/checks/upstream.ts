@@ -3,7 +3,8 @@
  * a proxy deployment each upstream is judged before it starts, so before any secret file is read (§1.5 steps 2 and 3):
  * - `config.enforce.upstreamCode` is given (in watch mode `config.enforce` isn't, so the check fails and reports it);
  * - `command` is an absolute path, and its name, as given and as resolved, isn't on the refused list
- *   (`src/enforce/refused-names.ts`);
+ *   (`src/enforce/refused-names.ts`), unless it leads to the gate's own Node (21A-fix15: `nodejs` on Debian and Ubuntu,
+ *   a versioned `node22`), which is the Node form whatever its name;
  * - `upstreams[].env` names no launch-sensitive variable but `HOME` (§1.2);
  * - the working directory is the upstream's `cwd` when given (absolute), else `launcher.cwd`, which `launcher` checked
  *   is the gate's; every operand is resolved against it, then through its links;
@@ -211,7 +212,10 @@ class LaunchJudge {
     const shown = showPath(command);
     if (!command.startsWith('/')) return UPSTREAM_DETAIL.relative(id, shown);
     // A declared program skips the refused list (both name checks), the form's identification and the option allow-list.
-    if (declared === undefined && refusedProgram(posix.basename(command))) return UPSTREAM_DETAIL.refused(id, shown);
+    // The list is the native form's: a command that leads to the gate's own Node is the Node form, judged by its rules,
+    // whatever its file's name, so neither name check refuses it (21A-fix15).
+    const refused = (name: string): boolean => declared === undefined && refusedProgram(name) && !this.gateNode(command);
+    if (refused(posix.basename(command))) return UPSTREAM_DETAIL.refused(id, shown);
     const env = strings(member(upstream, 'env'));
     const sensitive = env.find((name) => launchSensitive(name, 'upstreamEnv'));
     if (sensitive !== undefined) return UPSTREAM_DETAIL.env(id, escapeForDisplay(sensitive));
@@ -220,7 +224,7 @@ class LaunchJudge {
     const program = this.where(command);
     if (program.kind === 'missing') throw new Unexaminable(program.physical, 'ENOENT');
     if (program.stat.type !== 'file') throw new Unexaminable(program.physical, program.stat.type);
-    if (declared === undefined && refusedProgram(posix.basename(program.physical))) return UPSTREAM_DETAIL.refused(id, shown);
+    if (refused(posix.basename(program.physical))) return UPSTREAM_DETAIL.refused(id, shown);
 
     const roots = this.codeRoots();
     let node = false;
@@ -268,6 +272,19 @@ class LaunchJudge {
     }
     this.trusted.push({ path: entryPath, kind: 'leaf' }, { path: posix.dirname(entry.physical), kind: 'tree', nodeScope: true });
     return this.arguments(id, cwd, args.slice(scan.index + 1));
+  }
+
+  /**
+   * Whether `command` leads, through its links, to the file `process.execPath` leads to: the gate's own Node. A path that
+   * can't be examined isn't shown to be it; resolving it again fails in its own place.
+   */
+  private gateNode(command: string): boolean {
+    try {
+      const program = this.where(command);
+      return program.kind === 'found' && program.physical === this.where(this.facts!.execPath).physical;
+    } catch {
+      return false;
+    }
   }
 
   /** The upstream's `cwd` (absolute; root's joins the trusted set, any other the private set), else `launcher.cwd`. */

@@ -324,7 +324,7 @@ A native program must be this machine's own executable, not merely start with an
 
 ### The refused list
 
-A native program's name, as given and as resolved, is compared without regard to case, and a mistaken listing in `upstreamCode` doesn't override it. A name ending `*` matches every name that starts with what precedes it (`python*`: `python`, `python3`, `python3.12`). A name ending `+` matches every name that starts with it and has at least one more character: `node+` refuses `nodejs`, `node20` and `node-v22`, never `node` itself, which is the Node form (a renamed Node would skip its option allow-list).
+A native program's name, as given and as resolved, is compared without regard to case, and a mistaken listing in `upstreamCode` doesn't override it. A name ending `*` matches every name that starts with what precedes it (`python*`: `python`, `python3`, `python3.12`). A name ending `+` matches every name that starts with it and has at least one more character: `node+` refuses `nodejs`, `node20` and `node-v22`, never `node` itself, which is the Node form (a renamed Node would skip its option allow-list). The list doesn't apply to the gate's own Node: a `command` that leads to the file `process.execPath` leads to is the Node form whatever its name (`nodejs` on Debian and Ubuntu, a versioned `node22`), judged by that form's rules; another file with such a name is refused.
 
 | Category | Refused |
 |---|---|

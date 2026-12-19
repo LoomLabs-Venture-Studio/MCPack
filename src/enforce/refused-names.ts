@@ -11,7 +11,8 @@
  *   (`python*`: `python`, `python3`, `python3.12`);
  * - an entry ending `+` matches every name that starts with what precedes it and has at least one more character, the
  *   bare prefix excluded (`node+`: `nodejs`, `node20`, `node-v22`, never `node`: `node` is the Node form's name and
- *   isn't refused, but a renamed Node would skip that form's option allow-list).
+ *   isn't refused, but a renamed Node would skip that form's option allow-list). The gate's own Node, whatever its
+ *   name, is the Node form and never compared with this list (`src/enforce/checks/upstream.ts`).
  *
  * @since v2.0 (Phase 21)
  */
