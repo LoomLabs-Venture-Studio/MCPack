@@ -901,7 +901,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         });
 
         // Stage 7: the rule engine, then the configured engine, told `mode: 'watch'`. A deny stops the loop, a hold doesn't;
-        // the strictest outcome wins (deny over hold), and the engine that gave it is the stage.
+        // the strictest outcome wins (deny over hold), and the engine that gave it is the stage. The context has enforce's
+        // shape: no `remaining`, which 2.0 sets in neither mode (board decision 3, 2026-12-19).
         if (engines.length === 0) break evaluate;
         const ctx: CallContext = Object.freeze({
           decisionId,
@@ -911,10 +912,6 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           args,
           canonicalArgs,
           ...(plan === undefined ? {} : { plan }),
-          // What is left of the plan's limits, from the limits alone: nothing of it is used (draft 2.5).
-          ...(plan === undefined || plan.limits[tool] === undefined
-            ? {}
-            : { remaining: Object.freeze({ plan: Object.freeze({ calls: plan.limits[tool]!.calls, measure: plan.limits[tool]!.measure }) }) }),
           ...(read?.view.target === undefined ? {} : { target: read.view.target }),
           usedInWindow: read?.view.usedInWindow ?? 0,
           policyHash: policy,

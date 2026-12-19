@@ -989,10 +989,14 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // failure has no facts to give.
     const watch = call.watch;
     const wouldRules = watch?.rulesFired ?? [];
+    // The plan the call presented and would have used, as an enforce copy's records name it (board decision 5,
+    // 2026-12-19): the one stage 6 found usable, set on the call once the plan check and the rolling caps passed. A
+    // tool without a rulebook entry never has one, so an enforce call on this path still names none.
+    const planId = call.plan?.id ?? null;
     const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean }): EvidenceRecord =>
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
-        outcome: 'allow', planId: null, now, facts: watch?.wouldBe?.stage === 'arguments' ? null : factsOf(ring, call), ...args,
+        outcome: 'allow', planId, now, facts: watch?.wouldBe?.stage === 'arguments' ? null : factsOf(ring, call), ...args,
         // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21B).
         ...(phase === 'authorized'
           ? {

@@ -300,7 +300,7 @@ describe('WT-quotas: nothing is charged, reserved or read', () => {
 });
 
 describe('WT-quotas: what an engine sees in watch', () => {
-  it('usedInWindow 0, each target usedInWindow 0, plan.used zeros and remaining from the limits alone', async () => {
+  it('usedInWindow 0, each target usedInWindow 0, plan.used zeros, and no remaining', async () => {
     const engine = recording();
     const f = fixture(engine);
     // Charge real usage under enforce first, so a zero can only come from not reading it.
@@ -324,6 +324,18 @@ describe('WT-quotas: what an engine sees in watch', () => {
     expect(engine.seen[0]!.target![0]!.hash).toBe(targeted!.target![0]!.hash);
     expect(both!.plan!.used).toEqual({ both: { calls: 0, measure: 0 } });
     expect(both!.plan!.limits).toEqual({ both: { calls: 2, measure: 50 } });
-    expect(both!.remaining).toEqual({ plan: { calls: 2, measure: 50 } });
+    expect(Object.hasOwn(both!, 'remaining')).toBe(false);
+  });
+
+  it('2.0 sets CallContext.remaining in neither mode (board decision 3, 2026-12-19): under a plan with limits, neither engine gets it', async () => {
+    const engine = recording();
+    const f = fixture(engine);
+    const handle = await f.declare('planned');
+    await f.watch('planned', { n: 5, plan_handle: handle });
+    await f.enforce('planned', { n: 5, plan_handle: handle });
+    expect(engine.seen.map((ctx) => [ctx.mode, ctx.plan?.limits, Object.hasOwn(ctx, 'remaining')])).toEqual([
+      ['watch', { planned: { calls: 2, measure: 50 } }, false],
+      ['enforce', { planned: { calls: 2, measure: 50 } }, false],
+    ]);
   });
 });
