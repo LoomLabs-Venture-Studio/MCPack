@@ -182,6 +182,9 @@ Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves set
 
 For local development only: a static approver whose bearer token is read from a file.
 
+!!! warning "Inert in 2.0"
+    In 2.0 the developer approver approves nothing. With `config.developerApprover` set, enforce mode refuses to start (the `developer_approver` check fails), and a watch copy makes no holds, so it has nothing to approve. The option is kept for 2.1's same-user work; the rest of this section describes it as designed.
+
 ```ts
 developerApprover: {
   principal: { issuer: 'static', subject: 'dev-approver', tenant: 'local', userKey: '["static","dev-approver"]', role: 'finance' },

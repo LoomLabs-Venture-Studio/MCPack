@@ -198,6 +198,10 @@ export interface MCPackConfig {
    * are recorded with `approverKind: 'static'`. Any process running as the
    * same OS user can read the token file.
    *
+   * Inert in 2.0: it approves nothing. With it set, enforce mode refuses to
+   * start (the `developer_approver` check fails), and a watch copy makes no
+   * holds, so it has nothing to approve. Kept for 2.1's same-user work.
+   *
    * @since v2.0 (Phase 18)
    */
   developerApprover?: DeveloperApproverConfig;
