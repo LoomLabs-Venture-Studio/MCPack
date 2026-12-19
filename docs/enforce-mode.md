@@ -315,6 +315,7 @@ In enforce mode MCPack must be able to verify what an upstream runs. The `upstre
 - Everything it loads is root's: the entry point's directory is walked in full, every `node_modules` and `package.json` from there up to `/`, the selected Node's own `<prefix>/lib/node` folder, and, when the upstream gets a `HOME`, the CommonJS folders under it.
 - Each of the program's own arguments that resolves to an existing path must be root's or the gate user's, never another user's. MCPack can't tell whether a program runs a path it is given: a program that loads code named by its arguments must be given that code inside `upstreamCode`.
 - `upstreams[].env` may name no launch-sensitive variable but `HOME`.
+- The upstream's working directory, its `cwd` when given, else `launcher.cwd` where it runs then, must be root's and not writable by group or others, or the gate user's with no group or other access. The reference's `/srv/mcpack-gate` (root:root 0755) passes.
 
 Anything else is an unsupported loader in enforce mode: an interpreter whose option grammar and library search MCPack doesn't model (Python, a shell, `npx`, `uvx`, a container runtime), or a native program `upstreamCode` doesn't name itself. It runs in watch mode, which reports the failure. For an interpreter such as Perl or Python, see [declared programs](#declared-programs).
 

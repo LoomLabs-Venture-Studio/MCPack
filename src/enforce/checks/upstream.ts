@@ -7,7 +7,8 @@
  *   a versioned `node22`), which is the Node form whatever its name;
  * - `upstreams[].env` names no launch-sensitive variable but `HOME` (§1.2);
  * - the working directory is the upstream's `cwd` when given (absolute), else `launcher.cwd`, which `launcher` checked
- *   is the gate's; every operand is resolved against it, then through its links;
+ *   is the gate's; every operand is resolved against it, then through its links. Given or inherited, it joins the sets
+ *   by owner (below);
  * - the program is positively identified: the Node form (`command` resolves to `process.execPath`, or to a native file
  *   named `node` that `upstreamCode` names itself) or the native form (a file `upstreamCode` names itself that starts
  *   with this machine's own ELF or Mach-O header, `src/enforce/binary.ts`). Anything else is an unsupported loader;
@@ -28,8 +29,8 @@
  * The code trees and operands this finds join the sets `owner` and `mode` judge (`src/enforce/paths.ts`): each
  * `upstreamCode` root and the directory of each file it names; the entry point and its directory (with every
  * `node_modules` and `package.json` above it); the selected Node's `<prefix>/lib/node`; the CommonJS global folders
- * under the upstream's `HOME`; the upstream's `cwd` and each existing argument, by owner (root's: trusted; the gate
- * user's: private). So root-owned code isn't enough: it must not be writable by group or others either.
+ * under the upstream's `HOME`; the upstream's working directory and each existing argument, by owner (root's: trusted;
+ * the gate user's: private). So root-owned code isn't enough: it must not be writable by group or others either.
  *
  * Not a proxy deployment (no `config.upstreams`), the check passes and adds nothing: `upstreamCode` names no code that
  * runs.
@@ -287,17 +288,18 @@ class LaunchJudge {
     }
   }
 
-  /** The upstream's `cwd` (absolute; root's joins the trusted set, any other the private set), else `launcher.cwd`. */
+  /**
+   * The upstream's `cwd` (absolute), else `launcher.cwd`, where it runs then. Either way root's joins the trusted set and
+   * any other the private set (21A-fix15: the inherited one was judged by nothing).
+   */
   private workingDirectory(given: unknown): string {
     const path = given === undefined ? this.enforce.launcher.cwd : typeof given === 'string' ? given : '';
     if (!path.startsWith('/')) throw new Unexaminable(path, 'not an absolute path');
     const place = this.where(path);
     if (place.kind === 'missing') throw new Unexaminable(place.physical, 'ENOENT');
     if (place.stat.type !== 'directory') throw new Unexaminable(place.physical, place.stat.type);
-    if (given !== undefined) {
-      if (place.stat.uid === 0) this.trusted.push({ path, kind: 'leaf' });
-      else this.private.push({ path, kind: 'leaf' });
-    }
+    if (place.stat.uid === 0) this.trusted.push({ path, kind: 'leaf' });
+    else this.private.push({ path, kind: 'leaf' });
     return place.physical;
   }
 

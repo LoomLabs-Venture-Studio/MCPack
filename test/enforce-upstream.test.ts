@@ -658,13 +658,14 @@ describe('EN-13b-3: the Node form\'s options and entry point (§1.2\'s allow-lis
 // ─── The code trees ────────────────────────────────────────────────────────────
 
 describe('EN-13b-4: the upstream\'s code trees join the trusted set (§1.3; §1.4 "The trusted set")', () => {
-  it('the sets the reference adds: the root, the selected Node\'s lib/node, the entry point and its directory', () => {
+  it('the sets the reference adds: the root, the working directory, the selected Node\'s lib/node, the entry point and its directory', () => {
     const fs = healthy();
     const launch = upstreamLaunch(inputOf([UPSTREAM]), fs.io());
     expect(launch).toEqual({
       failure: undefined,
       trusted: [
         { path: '/opt/mcpack-upstream', kind: 'tree' },
+        { path: '/srv/mcpack-gate', kind: 'leaf' },
         { path: '/usr/lib/node', kind: 'tree', optional: true },
         { path: '/opt/mcpack-upstream/server.js', kind: 'leaf' },
         { path: '/opt/mcpack-upstream', kind: 'tree', nodeScope: true },
@@ -796,6 +797,39 @@ describe('EN-13b-6: the environment and the working directory (§1.2, §1.3)', (
     // Another user's: owner fails it as a private path; the gate user's with group access: mode.
     expect(judge(healthy(), { cwd: '/home/agent' }).owner).toBe(`/home/agent belongs to user ${AGENT}, not user ${GATE}`);
     expect(judge(healthy().dir('/srv/shared', GATE, 0o755), { cwd: '/srv/shared' }).mode).toMatch(/^\/srv\/shared /);
+  });
+
+  // 21A-fix15 (review round 1, Claude's F2): with no upstream `cwd` the upstream runs in `launcher.cwd`, which nothing
+  // judged (`launcher` only checks the gate runs there). It is judged now by the same rule as a given `cwd`.
+  describe('21A-fix15: the inherited working directory (launcher.cwd) is judged as a given cwd is', () => {
+    const atCwd = (cwd: string): EnforceConfig => ({ ...REFERENCE, launcher: { ...REFERENCE.launcher, cwd } });
+    const agentTmp = (): FakeFs => healthy().dir('/tmp', 0, 0o1777).dir('/tmp/agent', AGENT, 0o777);
+
+    it('the review\'s case: an agent\'s directory fails owner, inherited as when given', () => {
+      expect(judge(agentTmp(), { cwd: '/tmp/agent' }, atCwd('/tmp/agent'), { cwd: '/tmp/agent' }).owner).toBe(`/tmp/agent belongs to user ${AGENT}, not user ${GATE}`);
+      expect(judge(agentTmp(), {}, atCwd('/tmp/agent'), { cwd: '/tmp/agent' }).owner).toBe(`/tmp/agent belongs to user ${AGENT}, not user ${GATE}`);
+    });
+
+    it('root\'s joins the trusted set, the gate user\'s the private set; each set\'s rules then apply', () => {
+      expect(upstreamLaunch(inputOf([UPSTREAM]), healthy().io()).trusted).toContainEqual({ path: '/srv/mcpack-gate', kind: 'leaf' });
+      expect(judge(healthy())).toEqual(PASS);
+      // Root's but group-writable: mode. Root's under a world-writable /tmp: mode, its component.
+      expect(judge(healthy().dir('/srv/mcpack-gate', 0, 0o775)).mode).toMatch(/^\/srv\/mcpack-gate /);
+      const fs = (): FakeFs => healthy().dir('/srv/mcpack-gate/private', GATE, 0o700);
+      const atPrivate = atCwd('/srv/mcpack-gate/private');
+      expect(upstreamLaunch(inputOf([UPSTREAM], atPrivate), fs().io({ cwd: '/srv/mcpack-gate/private' })).private).toEqual([
+        { path: '/srv/mcpack-gate/private', kind: 'leaf' },
+      ]);
+      expect(judge(fs(), {}, atPrivate, { cwd: '/srv/mcpack-gate/private' })).toEqual(PASS);
+      // The gate user's, readable by others: mode, as a given cwd.
+      expect(judge(healthy().dir('/srv/shared', GATE, 0o755), {}, atCwd('/srv/shared'), { cwd: '/srv/shared' }).mode).toMatch(/^\/srv\/shared /);
+    });
+
+    it('a given cwd is judged in its place: the inherited one isn\'t added beside it', () => {
+      const launch = upstreamLaunch(inputOf([{ ...UPSTREAM, cwd: '/opt/mcpack-upstream' }]), healthy().io());
+      expect(launch.trusted).toContainEqual({ path: '/opt/mcpack-upstream', kind: 'leaf' });
+      expect(launch.trusted).not.toContainEqual({ path: '/srv/mcpack-gate', kind: 'leaf' });
+    });
   });
 });
 
@@ -1071,13 +1105,14 @@ describe('EN-13c-1: a declared program passes as declared; the same upstream wit
     expect(judge(fs(), { command, args: ['--stdio'] }).upstream).toBe(D.notNamed('files', command));
   });
 
-  it('the paths it adds: the program as a leaf, each code path as a tree, a file entry\'s directory as a tree, the arguments by owner', () => {
+  it('the paths it adds: the working directory and the program as leaves, each code path as a tree, a file entry\'s directory as a tree, the arguments by owner', () => {
     const launch = upstreamLaunch(inputOf([BILLING], declaring(BILLING_DECLARED)), withPerl().io());
     expect(launch).toEqual({
       failure: undefined,
       declared: D.declared('billing', '/usr/bin/perl5.38.2'),
       trusted: [
         { path: '/opt/mcpack-upstream', kind: 'tree' },
+        { path: '/srv/mcpack-gate', kind: 'leaf' },
         { path: '/usr/bin/perl5.38.2', kind: 'leaf' },
         { path: '/opt/billing/server.pl', kind: 'tree' },
         { path: '/opt/billing', kind: 'tree' },
