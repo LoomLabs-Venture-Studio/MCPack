@@ -89,7 +89,7 @@ import type { EvidenceProfile } from '../evidence/profile.js';
 import { genericRefusal, unavailable } from '../pipeline/refusals.js';
 import { commitUnresolved, neverWrittenRule, rejectionConflict } from '../evidence/buffer.js';
 import type { StagedCall } from '../pipeline/stages.js';
-import { forwardingNothing } from '../pipeline/stages.js';
+import { forwardingNothing, holdRulesOf } from '../pipeline/stages.js';
 import { metaEvidenceOf } from '../meta/evidence.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
 import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, toolRefOf, withRecords } from '../state/records.js';
@@ -470,8 +470,8 @@ function createHoldChecks(holds: HoldStore, opts: HoldAdmissionOptions) {
     const found = holdersOf(ran);
     const holders: readonly EngineRun[] = found.length > 0 ? found : [{ member: memberOf(decision), decision }];
     // The union of every holder's rule IDs, in firing order without repeats: what the approver answered (contracts
-    // draft 4; a second holder's reasons are part of it).
-    const holdRules = [...new Set(holders.flatMap((run) => run.decision.rulesFired.map((hit) => hit.id)))];
+    // draft 4; a second holder's reasons are part of it), and what a watch copy predicts.
+    const holdRules = holdRulesOf(holders);
     // Step 1 (A-29): the holders' rules, counted on their full lists before any cap (contracts draft 4, "Counted before
     // any cap"): a rulebook entry's sixteen conditions plus a crossed threshold are seventeen, which the engine's own
     // cut to 16 would hide, and two engines can fire 16 each. The refusal's record names the rule first, then the hits

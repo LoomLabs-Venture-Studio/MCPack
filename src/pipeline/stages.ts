@@ -943,8 +943,12 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           if (decision.outcome === 'hold') heldBy ??= decision;
           if (decision.outcome === 'hold' && would === undefined) would = { outcome: 'hold', stage: member, rules: fired, capped };
         }
-        // A hold's rules are every engine's hits, whatever ran after the holder.
-        if (would?.outcome === 'hold') would = { ...would, rules: fired, capped };
+        // A hold's rules are enforce's `held` record's (21A-fix16): the holders' IDs, in firing order without repeats,
+        // whatever ran after the first holder; only a holder's own list can have been cut.
+        if (would?.outcome === 'hold') {
+          const holders = runs.filter((run) => run.decision.outcome === 'hold');
+          would = { ...would, rules: holdRulesOf(holders), capped: holders.some((run) => engineHitsOf(run.decision)?.capped === true) };
+        }
         staged = withScores(staged, scored);
         // Stage 8 isn't run: nothing is held. Its checks that need no stored state predict a refusal (draft 2.1 row 8).
         if (would?.outcome === 'hold' && heldBy !== undefined) {
@@ -1209,6 +1213,17 @@ export function decidingFirst(fired: readonly string[], from: number, hits: read
     if (hit.severity === 'critical' && from + index !== at) critical.add(from + index);
   });
   return [fired[at]!, ...fired.filter((_, index) => critical.has(index)), ...fired.filter((_, index) => index !== at && !critical.has(index))];
+}
+
+/**
+ * A hold's rules (contracts draft 4, "Its rules"): the union of the holding engines' rule IDs, in firing order without
+ * repeats. Enforce's `held` record lists exactly these, and a watch hold's record predicts them (draft 2.1, 2.2): an
+ * engine that didn't hold adds nothing.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function holdRulesOf(holders: readonly EngineRun[]): string[] {
+  return [...new Set(holders.flatMap((run) => run.decision.rulesFired.map((hit) => hit.id)))];
 }
 
 /** The call with stage 7's scores; unchanged when there are none. */
