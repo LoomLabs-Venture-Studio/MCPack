@@ -20,7 +20,7 @@ import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../
 import type { GateMode } from '../src/contracts.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
-import { createHoldPrediction } from '../src/holds/admit.js';
+import { createHoldAdmission, createHoldPrediction } from '../src/holds/admit.js';
 import { createHoldStore } from '../src/holds/hold-store.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
@@ -240,6 +240,55 @@ describe('WT-verdicts: what enforce would refuse on risk is recorded and forward
     await holds.call('delete_rows', { table: 'users', limit: 1, ...LIVE });
     expect(authorized(await holds.evidence(), 0)).toMatchObject({ wouldBe: { outcome: 'hold', stage: 'rules' }, rulesFired: ['rows.no_where', 'test.hold'] });
     expect([both.dispatched.length, holds.dispatched.length]).toEqual([1, 1]);
+  });
+
+  it('a watch hold\'s rules are enforce\'s held record\'s (draft 4): the holders\' IDs in firing order without repeats, never an allowing engine\'s hits (21A-fix16)', async () => {
+    const answering = (outcome: Decision['outcome'], ids: readonly string[]): RiskEngine => ({
+      name: 'second', version: '1',
+      evaluateCall: (ctx) => ({
+        outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'second', version: '1' }, scores: {}, rulesFired: ids.map((id) => ({ id })),
+      }),
+    });
+    const args = { table: 'users', limit: 1, ...LIVE };
+    /** The `held` record enforce writes for the call, through the real stage 8 over a hold store. */
+    const enforceHeld = async (engine: RiskEngine): Promise<CallerEvidenceRecord> => {
+      const now = Date.UTC(2026, 11, 16, 9);
+      const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => now }) });
+      const request = testRing();
+      const holdStore = createHoldStore({ store: memory, contentKey: () => RING, requestKey: () => request, now: () => now });
+      const quotas = createQuotas({ store: memory, contentKey: () => RING, rulebook: RB, policyHash: HASH, now: () => now });
+      // A plan that outlives the hold, so the hold is stored.
+      const plans: PlanLookup = { check: () => ({ ok: true, plan: { ...PLAN_VIEW, expiresAt: now + 3_600_000 } }) };
+      const run = createPipeline({
+        mode: 'enforce', schemas: SCHEMAS, isVisible: () => true, rulebook: RB, policyHash: HASH, riskEngine: engine, plans, now: () => now,
+        hooks: { ...quotas.hooks, admitHold: createHoldAdmission(holdStore, { rulebook: RB, policyHash: HASH, evidenceProfile: 'facts', roles: [] }) },
+        dispatch: async (): Promise<CallToolResult> => ({ content: [] }),
+      });
+      const outcome = await run({ decisionId: `dec_${'0'.repeat(22)}`, principal: PRINCIPAL, role: 'owner', tool: 'delete_rows', args, signal: new AbortController().signal });
+      expect(outcome).toMatchObject({ stage: 8, outcome: 'hold' });
+      for await (const [, entry] of memory.scan('evidence/')) if ((entry.value as CallerEvidenceRecord).phase === 'held') return entry.value as CallerEvidenceRecord;
+      throw new Error('no held record');
+    };
+    // [the configured engine, the held record's rules]; the rule engine holds on `rows.no_where` (no `where`).
+    const cases: readonly (readonly [RiskEngine, readonly string[]])[] = [
+      // An allowing engine's hits are no reason the call is held, nor are seventeen of them (cut to 16 by its cap).
+      [answering('allow', ['info.only']), ['rows.no_where']],
+      [answering('allow', Array.from({ length: 17 }, (_, i) => `info.${i}`)), ['rows.no_where']],
+      // A rule ID two holders fire is listed once, where it first fired.
+      [answering('hold', ['rows.no_where', 'test.hold']), ['rows.no_where', 'test.hold']],
+    ];
+    for (const [engine, rules] of cases) {
+      const held = await enforceHeld(engine);
+      expect(held.rulesFired).toEqual(rules);
+      const b = build({ engine, holds: {} });
+      expect((await b.call('delete_rows', args)).outcome).toBe('allow');
+      const record = authorized(await b.evidence(), 0);
+      expect(record).toMatchObject({ wouldBe: { outcome: 'hold', stage: 'rules' } });
+      expect(record.rulesFired).toEqual(held.rulesFired);
+      // Only the holders' lists are what enforce keeps, and none of them was cut.
+      expect(record.cut).toBeUndefined();
+      expect(held.cut).toBeUndefined();
+    }
   });
 
   it('the first stage that would refuse decides, and no later stage is evaluated: a rule that denies runs no engine; a plan failure runs no engine', async () => {

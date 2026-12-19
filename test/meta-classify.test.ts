@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { canonicalise } from '../src/canonical.js';
 import { META_LIMITS } from '../src/contracts.js';
 import type { GateMode } from '../src/contracts.js';
-import { classify } from '../src/meta/classify.js';
+import { classify, relayableProgressToken } from '../src/meta/classify.js';
 import type { MetaClassification, MetaRuleView } from '../src/meta/classify.js';
 import {
   isAlwaysStrippedMetaKey,
@@ -256,6 +256,33 @@ describe('MT-1: rule 5, progressToken', () => {
     expect(names(result)).toEqual(['traceparent']);
     expect(result.dropped).toBe(1);
     expect(result.received).toEqual(['mcpack/x', 'progressToken', 'traceparent']);
+  });
+
+  it('relayed says whether the token was counted as relayed, and relayableProgressToken asks the same before a slot is taken (21A-fix16)', () => {
+    const keys = (n: number): Record<string, string> => Object.fromEntries(Array.from({ length: n }, (_, i) => [`example.com/k${i}`, 'v']));
+    // [the `_meta`, the token the gate may take a slot for]
+    const cases: readonly (readonly [unknown, string | number | undefined])[] = [
+      [{ progressToken: 't' }, 't'],
+      [{ progressToken: 7 }, 7],
+      [{ ...keys(31), progressToken: 'last' }, 'last'],
+      // Rule 1: the 33rd key is dropped unseen; rule 2a: a lone surrogate; rule 5: a value the relay can't take.
+      [{ ...keys(32), progressToken: 'past' }, undefined],
+      [{ progressToken: '\ud800' }, undefined],
+      [{ progressToken: 1.5 }, undefined],
+      [{ progressToken: '' }, undefined],
+      [{ traceparent: TRACEPARENT }, undefined],
+      [Object.assign(Object.create(null) as Record<string, unknown>, { progressToken: 'np' }), 'np'],
+      [undefined, undefined],
+      [['progressToken'], undefined],
+      [new Map([['progressToken', 't']]), undefined],
+    ];
+    for (const [meta, expected] of cases) {
+      expect(relayableProgressToken(meta), JSON.stringify(meta)).toBe(expected);
+      for (const mode of ['enforce', 'watch'] as const) {
+        expect(classify(meta, undefined, mode, true).relayed, `${mode} ${JSON.stringify(meta)}`).toBe(expected !== undefined);
+        expect(classify(meta, undefined, mode, false).relayed).toBe(false);
+      }
+    }
   });
 });
 

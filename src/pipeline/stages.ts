@@ -262,7 +262,9 @@ export interface CallerMeta extends MetaClassification {
 /**
  * Judges a request's `_meta` for one call (contracts draft 3.1, 3.2): undefined when it had none, an empty one, or
  * one that isn't a plain object (which is none). A `relay` is the call's progress relay, its slot already taken: its
- * token is relayed and not counted as dropped; without one a token is counted as dropped (draft 3.2 rule 5).
+ * token is relayed and not counted as dropped; without one a token is counted as dropped (draft 3.2 rule 5). The call
+ * keeps the relay only when the classification counted its token as relayed (21A-fix16): a token rule 1 or rule 2a
+ * drops is counted and relays nothing, and its slot is released here.
  *
  * @since v2.0 (Phase 21)
  */
@@ -273,6 +275,7 @@ export function judgeCallerMeta(
   relay?: ProgressRelay,
 ): CallerMeta | undefined {
   const judged = classify(received, rule, mode, relay !== undefined);
+  if (relay !== undefined && !judged.relayed) relay.close();
   // `classify` answers none for anything but a plain object; an empty one is none too.
   if (judged.received.length === 0 && judged.dropped === 0) return undefined;
   return Object.freeze({
@@ -284,7 +287,7 @@ export function judgeCallerMeta(
       ? {}
       : { enforced: Object.freeze({ forwarded: Object.freeze(judged.enforced.forwarded), dropped: judged.enforced.dropped }) }),
     keys: Object.keys(received as object).length,
-    ...(relay === undefined ? {} : { relay }),
+    ...(relay === undefined || !judged.relayed ? {} : { relay }),
   });
 }
 
@@ -940,8 +943,12 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           if (decision.outcome === 'hold') heldBy ??= decision;
           if (decision.outcome === 'hold' && would === undefined) would = { outcome: 'hold', stage: member, rules: fired, capped };
         }
-        // A hold's rules are every engine's hits, whatever ran after the holder.
-        if (would?.outcome === 'hold') would = { ...would, rules: fired, capped };
+        // A hold's rules are enforce's `held` record's (21A-fix16): the holders' IDs, in firing order without repeats,
+        // whatever ran after the first holder; only a holder's own list can have been cut.
+        if (would?.outcome === 'hold') {
+          const holders = runs.filter((run) => run.decision.outcome === 'hold');
+          would = { ...would, rules: holdRulesOf(holders), capped: holders.some((run) => engineHitsOf(run.decision)?.capped === true) };
+        }
         staged = withScores(staged, scored);
         // Stage 8 isn't run: nothing is held. Its checks that need no stored state predict a refusal (draft 2.1 row 8).
         if (would?.outcome === 'hold' && heldBy !== undefined) {
@@ -1206,6 +1213,17 @@ export function decidingFirst(fired: readonly string[], from: number, hits: read
     if (hit.severity === 'critical' && from + index !== at) critical.add(from + index);
   });
   return [fired[at]!, ...fired.filter((_, index) => critical.has(index)), ...fired.filter((_, index) => index !== at && !critical.has(index))];
+}
+
+/**
+ * A hold's rules (contracts draft 4, "Its rules"): the union of the holding engines' rule IDs, in firing order without
+ * repeats. Enforce's `held` record lists exactly these, and a watch hold's record predicts them (draft 2.1, 2.2): an
+ * engine that didn't hold adds nothing.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function holdRulesOf(holders: readonly EngineRun[]): string[] {
+  return [...new Set(holders.flatMap((run) => run.decision.rulesFired.map((hit) => hit.id)))];
 }
 
 /** The call with stage 7's scores; unchanged when there are none. */

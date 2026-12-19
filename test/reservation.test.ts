@@ -625,8 +625,54 @@ describe('reservation edges', () => {
     await paused.reached;
     await f.memory.close();
     paused.go();
-    expect((await pending).rulesFired).toEqual(['quota.operation_in_flight']);
+    // The store's refusal is named as a call's commit names it (21A-fix16), not as a claim another retry took.
+    expect((await pending).rulesFired).toEqual(['quota.store_refused']);
     expect(f.upstream.received).toHaveLength(1);
+  });
+
+  it.each([
+    ['superseded', 'journal.superseded'],
+    ['record_too_large', 'record_too_large'],
+    ['evidence_unavailable:buffer', 'evidence.buffer_full'],
+    ['evidence_unavailable:disk', 'journal.disk_low'],
+    ['evidence_unavailable:failed', 'journal.failed'],
+    ['durable_timeout', 'journal.durable_timeout'],
+    ['journal_failed', 'journal.failed'],
+    ['error', 'quota.store_refused'],
+    // The operation's own version: another retry claimed it first.
+    ['version of the operation', 'quota.operation_in_flight'],
+  ])('a reconcile whose claim answers %s is refused under %s, as every committer maps it (21A-fix16; draft 1.7 part 4, 2.7)', async (conflict, rule) => {
+    const memory = createMemoryStateStore();
+    let refuse = false;
+    const store: StateStore = {
+      ...memory,
+      get: memory.get.bind(memory),
+      scan: memory.scan.bind(memory),
+      commit: async (batch, opts) => {
+        if (!refuse) return memory.commit(batch, opts);
+        // The claim expects the operation record first.
+        return { ok: false, conflict: conflict.startsWith('version') ? `version:${Object.keys(batch.expect ?? {})[0]}` : (conflict as never) };
+      },
+    };
+    const schemas: Record<string, StrictSchema> = { pay: { type: 'object', properties: { amount: { type: 'integer' } }, required: ['amount'] } };
+    const tools = [{ name: 'pay', inputSchema: schemas['pay'] as never }];
+    const roles = snapshotRoleConfig({ agent: { tools: ['pay'] } }, ['pay'], { mode: 'enforce', allowAll: false });
+    const rulebook = normaliseRulebook(
+      { version: 1, tools: { pay: { needsPlan: false, effect: 'pay', sideEffects: 'retryable', measure: { arg: '/amount', unit: 'cents' } } }, planApproverRole: 'agent', planCaps: {} } as Rulebook,
+      { tools, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const ring = testRing();
+    const quotas = createQuotas({ store, rulebook, policyHash: policyHash(rulebook), contentKey: () => ring });
+    const call = {
+      decisionId: 'dec_first', principal: ALICE, role: 'agent', tool: 'pay', args: { amount: 10 }, canonicalArgs: '{"amount":10}',
+      measure: 10, plan: undefined, now: 1_000, operationId: 'op-claim-conflict',
+    };
+    const first = await quotas.hooks.reserve(call);
+    if (typeof first !== 'object' || first.kind !== 'reserved') throw new Error('expected a reservation');
+    // The first attempt timed out: the operation is uncertain, and a retryable tool's retry reconciles.
+    await first.settle({ kind: 'timeout' });
+    refuse = true;
+    expect(await quotas.hooks.reconcile({ ...call, decisionId: 'dec_retry', now: 2_000 })).toEqual({ kind: 'refused', rule });
   });
 
   it('a result that has no JSON form is answered but not kept', async () => {

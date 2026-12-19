@@ -13,6 +13,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { StrictSchema } from '../src/canonical.js';
 import type { GateMode, Principal } from '../src/contracts.js';
 import type { CallContext, Decision, PlanContext, RiskEngine } from '../src/engine/risk-engine.js';
+import { isFencedBatch, isOrdinaryBatch } from '../src/evidence/buffer.js';
 import { newDecisionId, PLAN_HINT_TEXTS } from '../src/pipeline/refusals.js';
 import { createQuotas } from '../src/pipeline/reserve.js';
 import { createPipeline } from '../src/pipeline/stages.js';
@@ -547,13 +548,22 @@ describe('WT plans: rows 0, 1 and 8 as in enforce (§2.3, §2.7)', () => {
     const f = fixture({
       wrap: (memory) => ({
         ...memory, get: memory.get.bind(memory), scan: memory.scan.bind(memory),
-        commit: async (batch, opts) => (planBatch(batch) ? { ok: false as const, conflict: conflict as never } : memory.commit(batch, opts)),
+        commit: async (batch, opts) => {
+          if (planBatch(batch)) return { ok: false as const, conflict: conflict as never };
+          // The journal's answer to the refusal's own batch (21A-fix16; draft 1.7, 2.7): once superseded, every fenced
+          // batch is refused `superseded`; under D9 the buffer refuses every ordinary batch and lets a refusal through.
+          if (conflict === 'superseded' && isFencedBatch(batch)) return { ok: false as const, conflict: 'superseded' as const };
+          if (conflict.startsWith('evidence_unavailable:') && isOrdinaryBatch(batch)) return { ok: false as const, conflict: conflict as never };
+          return memory.commit(batch, opts);
+        },
       }),
     });
     expect(denied(await f.declare(SIMPLE))).toBe(true);
     expect(f.watchPlans.metrics().refusals).toEqual({ [rule]: 1 });
     expect(await f.scan('plan/')).toEqual([]);
     expect((await f.planRecords()).map((r) => r.rulesFired)).toEqual([[rule]]);
+    // D9's causes and a newer generation take no creation-rate token, as at row 0: only the record.
+    if (conflict !== 'something_else') expect(await admissionKeys(f)).toEqual([]);
   });
 
   it('row 8: a commit that timed out answers UNAVAILABLE in watch too: no record, no token, no handle', async () => {

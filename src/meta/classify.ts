@@ -41,6 +41,15 @@ export interface MetaClassification {
   readonly enforced?: { readonly forwarded: Readonly<Record<string, unknown>>; readonly dropped: number };
 }
 
+/** What `classify` answers: its classification, and whether it counted the progress token as relayed. */
+export interface MetaJudgement extends MetaClassification {
+  /**
+   * Whether the progress token is relayed (rule 5): among the first 32 keys (rule 1), a value MCPack can put in canonical
+   * JSON (rule 2a), relayable, and given a slot. Only then may the call keep a relay, so the record and the wire agree.
+   */
+  readonly relayed: boolean;
+}
+
 const EMPTY: readonly string[] = Object.freeze([]);
 
 /** Whether a value can be a relayed progress token: a string of 1–256 UTF-8 bytes, or a safe integer (rule 5). */
@@ -49,6 +58,28 @@ export function isRelayableToken(value: unknown): boolean {
   if (typeof value !== 'string' || value.length === 0) return false;
   if (value.length > META_LIMITS.progressTokenBytes) return false;
   return Buffer.byteLength(value, 'utf8') <= META_LIMITS.progressTokenBytes;
+}
+
+/** `received` as a plain object (proto `Object.prototype` or null, not an array), or undefined: anything else is no `_meta`. */
+function plainMeta(received: unknown): Record<string, unknown> | undefined {
+  if (typeof received !== 'object' || received === null || Array.isArray(received)) return undefined;
+  const proto: unknown = Object.getPrototypeOf(received);
+  return proto === Object.prototype || proto === null ? (received as Record<string, unknown>) : undefined;
+}
+
+/**
+ * The caller's progress token when {@link classify} would relay it given a slot (rules 1, 2a and 5), else undefined:
+ * the gate asks this before it takes a slot, so a token the classification drops never takes one.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function relayableProgressToken(received: unknown): string | number | undefined {
+  const source = plainMeta(received);
+  // Rule 1: only the first 32 keys, in order, are judged.
+  if (source === undefined || !Object.keys(source).slice(0, META_LIMITS.keys).includes(META_PROGRESS_TOKEN)) return undefined;
+  const value = source[META_PROGRESS_TOKEN];
+  // Rule 2a, then rule 5's value (rules 2 to 4 never apply to the name itself).
+  return canonicalValue(value) !== undefined && isRelayableToken(value) ? (value as string | number) : undefined;
 }
 
 interface Candidate {
@@ -128,15 +159,13 @@ export function classify(
   rule: MetaRuleView | undefined,
   mode: GateMode,
   progressSlot: boolean,
-): MetaClassification {
-  const none: MetaClassification = { forwarded: Object.create(null) as Record<string, unknown>, received: EMPTY, dropped: 0, wouldDrop: EMPTY };
-  if (typeof received !== 'object' || received === null || Array.isArray(received)) return none;
-  const proto: unknown = Object.getPrototypeOf(received);
-  if (proto !== Object.prototype && proto !== null) return none;
+): MetaJudgement {
+  const none: MetaJudgement = { forwarded: Object.create(null) as Record<string, unknown>, received: EMPTY, dropped: 0, wouldDrop: EMPTY, relayed: false };
+  const source = plainMeta(received);
+  if (source === undefined) return none;
 
-  const names = Object.keys(received);
+  const names = Object.keys(source);
   if (names.length === 0) return none;
-  const source = received as Record<string, unknown>;
   const seen: string[] = [];
   const entries: { name: string; value: unknown; text: string }[] = [];
   let relayedToken = 0;
@@ -173,6 +202,7 @@ export function classify(
       dropped: names.length - chosen.length - relayedToken,
       wouldDrop,
       enforced: { forwarded: enforcedForwarded, dropped: names.length - enforced.length - relayedToken },
+      relayed: relayedToken === 1,
     };
   }
   return {
@@ -180,5 +210,6 @@ export function classify(
     received: seen.sort(),
     dropped: names.length - chosen.length - relayedToken,
     wouldDrop,
+    relayed: relayedToken === 1,
   };
 }
