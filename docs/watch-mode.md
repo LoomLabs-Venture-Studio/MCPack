@@ -132,8 +132,6 @@ A live call, direct or through `call_tool`, whose request carries a `progressTok
 
 Per notification, `progress` and `total` are finite and at least 0, and `progress` increases. Per call: 10 a second (a burst of 10), 1,000 in all, 32 sends outstanding. Per principal in a copy: 16 calls relaying at once and 50 notifications a second. One active token per stdio connection. A call over a limit isn't relayed, and its token is counted as dropped. A held call, a check-back, a refusal, a run on approval and a re-dispatch relay nothing, and nothing is relayed after the call settles. A shared upstream sees every inner token on its connection: put upstreams of different trust behind different gates.
 
-**Known limit: progress written in the same read as the result.** In wrap and proxy mode the SDK client MCPack talks to the upstream can drop a progress notification that reaches it in the same read as its request's result (an upstream that writes its last reports and the result in one flush). SDK 2.4.0 and 2.5.0 drop all of them, 2.6.0 none; MCPack relays exactly what the client delivers and adds no loss of its own. The call's result is unaffected. Don't depend on the last report arriving.
-
 ## What "byte-identical to a gate-off run" covers
 
 For a request a watch copy forwards, the upstream receives what it would have received from the same client with the gate off, compared as the example's counting upstream records it:

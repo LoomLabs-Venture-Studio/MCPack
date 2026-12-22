@@ -243,12 +243,12 @@ MCPack and its SDK peers go in as root, at the versions the repository's lockfil
 
 ```bash
 NPM_CACHE="$(sudo mktemp -d)"
-sudo "$NODE" "$NODE_DIR/lib/node_modules/npm/bin/npm-cli.js" install --prefix "$GATE_DIR" --cache "$NPM_CACHE" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL" @modelcontextprotocol/server@2.4.0 @modelcontextprotocol/client@2.4.0
+sudo "$NODE" "$NODE_DIR/lib/node_modules/npm/bin/npm-cli.js" install --prefix "$GATE_DIR" --cache "$NPM_CACHE" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL" @modelcontextprotocol/server@2.6.0 @modelcontextprotocol/client@2.6.0
 sudo rm -rf "$NPM_CACHE"
 sudo cp "$MCPACK_REPO/test/harness/enforce-live/gate.mjs" "$MCPACK_REPO/examples/e2e/counting-upstream.mjs" "$GATE_DIR/"
 ```
 
-Success: npm prints `added 15 packages` (or close to it). Then the deployment file, which the gate reads. It holds the launcher's facts as `config.enforce.launcher` states them, the private directory, and whether you vouch for WSL's Windows side:
+Success: npm prints `added 16 packages` (or close to it). Then the deployment file, which the gate reads. It holds the launcher's facts as `config.enforce.launcher` states them, the private directory, and whether you vouch for WSL's Windows side:
 
 ```bash
 sudo tee "$GATE_DIR/deployment.json" > /dev/null <<EOF

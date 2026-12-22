@@ -1,9 +1,7 @@
 /**
- * Finding 1 of plan 21A-29b: an SDK client can drop a progress notification that arrives in the same read as its
- * request's result (SDK 2.4.0 and 2.5.0 drop all of them; the fix is in 2.6.0, where the progress handler is removed
- * one microtask later). The test asks only whether MCPack adds loss of its own: what reaches the agent through a
- * proxy is exactly what an SDK client delivers over the same transport from the same upstream. It does not assume
- * the SDK is fixed or broken, so it holds on the floor and on the latest 2.x.
+ * Finding 1 of plan 21A-29b: progress that arrives in the same read as its request's result. An SDK client before
+ * 2.6.0 dropped it; 2.6.0, the floor MCPack declares, delivers it, so every report must reach the SDK client and,
+ * through a proxy, the agent.
  */
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,6 +14,7 @@ const UPSTREAM = fileURLToPath(new URL('./support/burst-upstream.mjs', import.me
 /** Every test starts a child process: generous, for slow CI runners. */
 const TEST_TIMEOUT = 30_000;
 const COUNT = 4;
+const ALL = Array.from({ length: COUNT }, (_, i) => i + 1);
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -58,16 +57,13 @@ async function deliveredToAgent(mode: 'together' | 'spaced', direct: boolean): P
 }
 
 describe('21A-29b: progress written in the same read as the result', () => {
-  it.each([true, false])('through the proxy (direct: %s) everything the SDK client delivers reaches the agent, in order, and nothing more', async (direct) => {
-    const delivered = await deliveredBySdk('together');
-    const reached = await deliveredToAgent('together', direct);
-    expect(reached).toEqual(delivered);
-    // Whatever the SDK delivers is a prefix of what was sent: 0 on 2.4.0 and 2.5.0, all of them on 2.6.0.
-    expect(reached).toEqual(Array.from({ length: COUNT }, (_, i) => i + 1).slice(0, reached.length));
+  it.each([true, false])('through the proxy (direct: %s) every report the upstream wrote reaches the agent, in order', async (direct) => {
+    expect(await deliveredBySdk('together')).toEqual(ALL);
+    expect(await deliveredToAgent('together', direct)).toEqual(ALL);
   }, TEST_TIMEOUT);
 
   it.each([true, false])('control: with a turn between the writes, all of them reach the agent (direct: %s)', async (direct) => {
-    expect(await deliveredBySdk('spaced')).toEqual([1, 2, 3, 4]);
-    expect(await deliveredToAgent('spaced', direct)).toEqual([1, 2, 3, 4]);
+    expect(await deliveredBySdk('spaced')).toEqual(ALL);
+    expect(await deliveredToAgent('spaced', direct)).toEqual(ALL);
   }, TEST_TIMEOUT);
 });

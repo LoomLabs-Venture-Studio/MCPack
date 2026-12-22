@@ -81,7 +81,7 @@ sudo chown -R root:root /opt/mcpack-node
 Install MCPack and its SDK peers as root, then make sure nothing is group- or other-writable. Until 2.0 is published, build a package from a checkout of this repository (`npm ci && npm run build && npm pack`) and install that file in place of `@llvs/mcpack`:
 
 ```sh
-sudo /opt/mcpack-node/bin/node /opt/mcpack-node/lib/node_modules/npm/bin/npm-cli.js install --prefix /opt/mcpack-gate --omit=dev ./llvs-mcpack-1.1.1.tgz @modelcontextprotocol/server@^2.4.0 @modelcontextprotocol/client@^2.4.0
+sudo /opt/mcpack-node/bin/node /opt/mcpack-node/lib/node_modules/npm/bin/npm-cli.js install --prefix /opt/mcpack-gate --omit=dev ./llvs-mcpack-1.1.1.tgz @modelcontextprotocol/server@^2.6.0 @modelcontextprotocol/client@^2.6.0
 sudo chown -R root:root /opt/mcpack-gate
 sudo chmod -R go-w /opt/mcpack-gate
 ```

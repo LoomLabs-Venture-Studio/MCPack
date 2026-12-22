@@ -14,7 +14,7 @@ OIDC/JWKS bearer-token verifier for [`@llvs/mcpack`](https://github.com/LoomLabs
 npm install @llvs/mcpack @llvs/mcpack-oidc @modelcontextprotocol/server
 ```
 
-`@modelcontextprotocol/server` (`^2.4.0`) is a peer dependency. MCPack and this package must share one copy of it, so that a refusal is the same `OAuthError` class MCPack's HTTP edge checks for. Node.js 22.13 or later is required.
+`@modelcontextprotocol/server` (`^2.6.0`) is a peer dependency. MCPack and this package must share one copy of it, so that a refusal is the same `OAuthError` class MCPack's HTTP edge checks for. Node.js 22.13 or later is required.
 
 ## Usage
 

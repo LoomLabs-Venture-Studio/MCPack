@@ -29,7 +29,6 @@ import {
 } from '../src/transport/ingress.js';
 import type { IngressScan } from '../src/transport/ingress.js';
 import { deepContains, expectNoCanary, newCanary } from './support/canary.js';
-import { SDK_SERVER_VERSION, sdkServerAtLeast } from './support/sdk-version.js';
 import {
   BATCH_ANSWER,
   DECISION_ID,
@@ -571,7 +570,7 @@ describe('IG-4: Host and Origin are checked first (TM-09, P-05)', () => {
     await expect(startEdge({ allowedHosts: ['api.test.invalid'], allowedOrigins: ['App.Test.Invalid'] })).rejects.toThrow(
       refused('allowedOrigins', 0),
     );
-    // The scheme counts: the whole entry is compared as written on SDK 2.4.
+    // The scheme counts: an entry with a capital anywhere is refused.
     await expect(startEdge({ allowedHosts: ['api.test.invalid'], allowedOrigins: ['HTTPS://app.test.invalid'] })).rejects.toThrow(
       refused('allowedOrigins', 0),
     );

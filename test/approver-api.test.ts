@@ -53,7 +53,6 @@ import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer, TestIssuer } from '
 import type { IssuerServer } from './support/identity-kit.js';
 import { textOf } from './support/counting-upstream.js';
 import { unreadablePrincipals } from './support/gate-harness.js';
-import { SDK_SERVER_VERSION, sdkServerAtLeast } from './support/sdk-version.js';
 
 // ─── The deployment ────────────────────────────────────────────────────────────
 
