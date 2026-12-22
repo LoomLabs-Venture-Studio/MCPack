@@ -1449,7 +1449,7 @@ It applies to a **missing argument path**: one of an upstream's arguments (whole
 
 ## Amendment 2 (board, 2026-12-22): argument text that may hold a secret isn't shown
 
-The board decided on 2026-12-22 that a startup error doesn't print argument text that might hold a password. It changes the amendment above and three §1.6 texts, which stay unedited; where they differ, this one applies. Texts only: no verdict, status, check ID, order or set changes. Applying it to texts 3 to 5 is the lead's reading of that decision (the same argument text reaches them).
+The board decided on 2026-12-22 that a startup error doesn't print argument text that might hold a password. It changes the amendment above and three §1.6 texts, which stay unedited; where they differ, this one applies. Texts only: no verdict, status, check ID, order or set changes. Applying it to texts 3 to 7 is the lead's reading of that decision (the same argument text reaches them).
 
 An argument is **plain** when, as configured in `upstreams[].args`, it starts with `/` and holds neither `:` nor `=`. The rule is about shape: a secret inside a plain path (`/srv/<token>/x`) is still shown.
 
@@ -1458,7 +1458,11 @@ An argument is **plain** when, as configured in `upstreams[].args`, it starts wi
 2. **`mode` and `owner`, the added part:** a plain argument keeps it; any other gives
    `; upstream "<id>" args[<n>] would be created there: use a folder owned by the gate's user that no one else can write to`
 3. **`upstream "<id>": its argument <path> belongs to user <uid>`:** when the path doesn't exist and the argument isn't plain, `<path>` is `args[<n>]`. A path that exists is shown as before.
-4. **`upstream "<id>": <path> can't be examined (<code>)`:** when the path came from an argument that isn't plain (the entry point excepted), `<path>` is `args[<n>]`. Without this, a token longer than a file name may be (`--token=<long value>`, `ENAMETOOLONG`) is printed whole.
-5. **`Node option <option> isn't on the allow-list`** (`upstream` and `launcher`): `<option>` is the option's name, never its value: `--name=…` for a value after `=`, `--name …` for a value in the next element, `-x…` for a short option with more characters after its letter; a name alone is shown as it is. Escaped and cut as before.
+4. **`upstream "<id>": <path> can't be examined (<code>)`:** when the path came from an argument that isn't plain (the entry point excepted: text 7), `<path>` is `args[<n>]`. Without this, a token longer than a file name may be (`--token=<long value>`, `ENAMETOOLONG`) is printed whole.
+5. **`Node option <option> isn't on the allow-list`** (`upstream` and `launcher`): `<option>` is the option's name, never its value: `--name=…` for a value after `=`, `--name …` for a value in the next element, `-x…` for a short option with more characters after its letter; a name alone is shown as it is. A name is `--` and the ASCII letters, digits, `-` and `_` after it; whatever follows, other than `=`, is `…` (`--token:x` and `--token x` in one element give `--token…`). Escaped and cut as before.
+6. **`owner`'s `<path> can't be examined (in the trusted set)`:** when the path is a missing argument's and the argument isn't plain, the text is `upstream "<id>": args[<n>] can't be examined (in the trusted set)`. A plain argument keeps §1.6's text.
+7. **The Node form's entry point,** when it doesn't exist or can't be examined and, as configured, holds `:` or `=` (a stray `NAME=value` read as the script): `<path>` in `can't be examined (<code>)` is `args[<n>]`. Any other entry point is shown as before, relative ones included.
 
-`<dir>` and `<component>` exist on disk and are shown as before. So are the command, the entry point, a declared program and environment names, which are the deployment's code and configuration names, not arguments passed to it.
+`<dir>` and `<component>` exist on disk and are shown as before. So are the command, an entry point other than text 7's, a declared program and environment names, which are the deployment's code and configuration names, not arguments passed to it.
+
+**Still shown, and documented:** a secret in a plain path; a path that exists, or appears or vanishes between the check's two reads; an entry point without `:` or `=`. `docs/enforce-mode.md` says to keep secrets out of arguments.
