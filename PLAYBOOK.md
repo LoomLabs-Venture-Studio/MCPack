@@ -54,7 +54,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Every CI job green on the phase branch, the `separate-user` job included (`20bd2ef`, 2026-12-16)
 - [ ] **Final 21A code** (board decisions of 2026-12-21 to 22; acceptance criteria in `21-CONTEXT.md`, "Board decisions before the final 21A code"):
   - [ ] Item 25's error names the argument and the fix, in `upstream`, `mode` and `owner` (security code; the board confirms the exact text first; no verdict changes)
-  - [ ] SDK server and client peers to `^2.6.0` (package files, lockfiles, CI's floor cell, progress test, docs)
+  - [ ] SDK server and client peers stay `^2.4.0` (board, 2026-12-22, reversing `^2.6.0`; development on 2.6.0; CI's floor cell, progress test, docs)
+  - [ ] Startup errors hide argument text that might hold a password (21A contracts draft, Amendment 2)
   - [ ] Enforce mode on WSL labelled "experimental, not verified on a real machine" (docs only; the `wsl` check stays)
 - [ ] Board's macOS run (plan 28, `docs/enforce-live-run.md`), in a temporary macOS VM and recorded as one; capture checked against `docs/enforce-mode.md`. The WSL run is no longer required (board, 2026-12-22)
 - [ ] Close-out items the board started on 2026-12-18: the host-action `_meta` name matched on its last non-empty segment; absolute paths inside a declared upstream's options judged; the declared detail shown where an operator reads (never changing the signed startup line); the SDK findings (dropped last progress report, unsafe-integer `progressToken` hang) reproduced and drafted for the SDK; the stale `PERSISTED_LIMITS` comment; the gate file drafted with the board's question list

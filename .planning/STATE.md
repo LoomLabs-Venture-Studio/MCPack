@@ -81,7 +81,7 @@ Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-
 
 - 2.1 carry (board, 2026-12-16): budgets at more than one level at once (agent, person, accountable entity such as a department), and a Workload Authorization Grant example with an external authorization server. MCPack still issues no identity (D6).
 
-- 2.1 carry, **first item** (board, 2026-12-16): held calls answered as MCP tasks (`io.modelcontextprotocol/tasks`), off by default; research in `.planning/MCP-TASKS-SPIKE.md`, decision in `MCP-TASKS-FOR-HOLDS.md`.
+- 2.1 carry, **first item** (board, 2026-12-16): held calls answered as MCP tasks (`io.modelcontextprotocol/tasks`), off by default; research in `.planning/MCP-TASKS-SPIKE.md`, decision in `MCP-TASKS-FOR-HOLDS.md`. **It needs SDK 2.6 or later** (its `ext/tasks` runtime, marked experimental), while MCPack's minimum stays `^2.4.0` (board, 2026-12-22): the runtime is loaded only when the feature is on, and an older SDK is refused at startup with a message naming the version needed.
 
 - 2.1 carry (21A round 4, board 2026-12-15): exact answers after a hold or plan write times out. 21A answers `UNAVAILABLE` (outcome unknown; no retry advice, since a late hold can be approved and run before a retry) with no record; a retry after the original was approved makes a fresh hold, a dedupe hit can read a queued hold that never lands, and a plan that lands late is orphaned until it expires (§2.7).
 

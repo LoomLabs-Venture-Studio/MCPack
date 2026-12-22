@@ -187,7 +187,7 @@ Checked **2026-12-18** (the MRTR and tasks drafts, and the SDK release; the star
 - Server 2.6.0: `McpServer` no longer validates a non-final result (`input_required`, a task handle) against `outputSchema`; client 2.6.0 `callTool` with `allowInputRequired` returns `input_required` for tools that declare an `outputSchema`. Relevant to the MRTR prompt (Phase 18) only if a tool has an `outputSchema`; PENDING a test on 2.6.0.
 - Server 2.6.0: host and origin allowlist matching is case-insensitive and a string allowlist is read as one hostname. Relevant to the HTTP edge only if MCPack passes such lists to the SDK; PENDING a check.
 - Measured by 29b (section 7): client 2.6.0 delivers progress written in the same read as the result (4 of 4; 2.4.0 and 2.5.0 deliver 0); the unsafe-integer `progressToken` is still refused by the schema and dropped unanswered by the SDK server.
-- MCPack's peer floor stayed `^2.4.0` when this was checked; the board raised it to `^2.6.0` on 2026-12-22 (to be built).
+- MCPack's peer floor stayed `^2.4.0` when this was checked; the board raised it to `^2.6.0` on 2026-12-22, then kept `^2.4.0` later that day (`21-CONTEXT.md`, decision 5).
 
 ## 11. Phase 21B carry list
 

@@ -423,7 +423,7 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 2. **Gate file section 8, items 23 and 24:** accepted.
 3. **Item 25 (an argument path that doesn't exist yet):** the rule is accepted as built, with no exceptions in 2.0. Its error must be clearer: name the argument and the fix (a folder owned by the gate's user). Texts only; no verdict changes. A per-argument override (`declaredArguments`) was considered and withdrawn: the upstream is spawned as the gate's own OS user (`src/transport/upstream-stdio.ts`), so a link an agent makes in an exempted path could expose the key file or overwrite the journal even if no code runs.
 4. **Phase 21B gains a requirement:** the tool server can run as its own OS user, without access to the gate's keys or journal. It goes with HTTP upstreams, first in 21B (`ROADMAP.md`, Phase 21B).
-5. **SDK minimum:** the `@modelcontextprotocol/server` and `@modelcontextprotocol/client` peers go from `^2.4.0` to `^2.6.0`.
+5. **SDK minimum:** the `@modelcontextprotocol/server` and `@modelcontextprotocol/client` peers go from `^2.4.0` to `^2.6.0`. **Reversed by the board on 2026-12-22: both stay `^2.4.0` for 2.0** (2.0 uses nothing that needs 2.6, and about 80% of the SDK server's downloads that week were older versions). MCP tasks come in 2.1 as an optional feature that needs SDK 2.6 or later; with it on and an older SDK installed, startup is refused with a clear message.
 6. **The macOS live run** is done in a temporary macOS virtual machine on the board's Mac, and the gate record says it was a VM.
 
 ### Acceptance criteria
@@ -439,13 +439,14 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 - [ ] A failure with any other cause keeps its signed text byte for byte, one about the same directory reached another way included.
 - [ ] No verdict changes: the existing cases in `test/enforce-upstream.test.ts` and `test/enforce-paths.test.ts` keep their status and check ID; only the detail text of missing-argument cases moves.
 - [ ] Paths are display-escaped and cut as today. The text shows the path judged, never the rest of the argument or another argument (an argument can hold a credential).
+- [ ] Added 2026-12-22 (the draft's Amendment 2): argument text that might hold a password isn't shown. Only a plain absolute path (no `:`, no `=`) is; otherwise the text says `args[<n>]`. It also covers a missing argument's `belongs to user` text, `can't be examined`, and a refused Node option's value. Tests put a marker secret in each shape and require that no detail contains it.
 - [ ] New tests, each failing on the old text: `/tmp/out.json`; a path under another user's directory; a path under the gate user's directory that others can write; one part of a `:` list; a path inside a declared program's option.
 - [ ] `docs/enforce-mode.md`'s detail table and `docs/contracts.md` match the code.
 
-**Decision 5 (SDK minimum):**
-- [ ] The peer and dev ranges of `server` and `client` are `^2.6.0` in `package.json`, and those of `server` in `packages/mcpack-oidc/package.json` (it must share MCPack's copy); lockfiles regenerated with nothing unrelated moved; still no runtime dependencies. `@modelcontextprotocol/node` stays `^2.1.2` (2.1.2 accepts server `^2.4.0`, so it works with 2.6.0).
-- [ ] CI's SDK floor cell runs server 2.6.0, client 2.6.0 and node 2.1.2; the "latest 2.x" cell stays; SDK 1.x client jobs are untouched.
-- [ ] `test/progress-burst.test.ts` requires every same-read progress report to arrive (4 of 4), and the known limit goes from `docs/watch-mode.md` and the CHANGELOG. Tests or helpers that branch on 2.4 or 2.5 lose the dead branch.
+**Decision 5 (SDK minimum, as reversed on 2026-12-22):**
+- [ ] The peer ranges of `server` and `client` are `^2.4.0` in `package.json`, and that of `server` in `packages/mcpack-oidc/package.json`. Development stays on 2.6.0 (dev ranges `^2.6.0`, the lockfile unchanged but for the peer ranges); still no runtime dependencies. `@modelcontextprotocol/node` stays `^2.1.2`.
+- [ ] CI's SDK floor cell runs server 2.4.0, client 2.4.0 and node 2.1.2; the "latest 2.x" cell stays; SDK 1.x client jobs are untouched.
+- [ ] `test/progress-burst.test.ts` requires 4 of 4 same-read progress reports on SDK client 2.6 or later, and below that exactly what the SDK client delivers. The known limit is back in `docs/watch-mode.md` and the CHANGELOG, and recommends 2.6.0 or later.
 - [ ] The startup refusal of capital letters in `allowedHosts` and `allowedOrigins` stays (decision 10 of 2026-12-19).
-- [ ] README, `docs/docs.md`, `docs/enforce-mode.md`, `docs/enforce-live-run.md` (its pinned install), `packages/mcpack-oidc/README.md`, CLAUDE.md and the CHANGELOG's upgrade notes name `^2.6.0`. Historical records under `.planning/` keep the version they were run on.
-- [ ] The full suite, the rc18, rc19 and rc21a self-checks and `npm run example:e2e` pass on 2.6.0. This lands before the macOS live run and the judged latency runs, so both measure what ships; the `a58cc87` comparison runs on its own lockfile (SDK 2.4.0), and the gate record says so.
+- [ ] README, `docs/docs.md`, `docs/enforce-mode.md`, `docs/enforce-live-run.md` (its pinned install), `packages/mcpack-oidc/README.md`, CLAUDE.md and the CHANGELOG's upgrade notes name `^2.4.0` as the requirement; install commands may recommend 2.6.0. Historical records under `.planning/` keep the version they were run on.
+- [ ] The full suite, the rc18, rc19 and rc21a self-checks and `npm run example:e2e` pass on 2.6.0, and the suite on the 2.4.0 floor in CI. This lands before the macOS live run and the judged latency runs, so both measure what ships; the `a58cc87` comparison runs on its own lockfile (SDK 2.4.0), and the gate record says so.

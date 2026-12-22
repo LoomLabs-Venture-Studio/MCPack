@@ -1446,3 +1446,19 @@ It applies to a **missing argument path**: one of an upstream's arguments (whole
    It follows `<component> is writable by group or others`, `<path> has an ACL entry allowing another user or group`, `<component> belongs to user <uid>` and `<path> belongs to user <uid>, not <expected owner>`. Example: `/tmp is writable by group or others; upstream "files" args[2] (/tmp/out.json) would be created there: use a folder owned by the gate's user that no one else can write to`.
 
 **These keep §1.6's text alone,** because the path wouldn't be created in the directory named, or the fix above wouldn't cure it: an existing argument path; a directory passed on the way and left again (through `..` or a link); a path that passes through a file; a broken link another user owns; `can't be examined`, `the ACLs of <path> can't be listed`, `is on Windows storage` and `has mode <octal>`. So does a failure first found for any other reason (the working directory, a code tree, the journal), one about the same directory included: each check still reports its first finding in the walk's order.
+
+## Amendment 2 (board, 2026-12-22): argument text that may hold a secret isn't shown
+
+The board decided on 2026-12-22 that a startup error doesn't print argument text that might hold a password. It changes the amendment above and three §1.6 texts, which stay unedited; where they differ, this one applies. Texts only: no verdict, status, check ID, order or set changes. Applying it to texts 3 to 5 is the lead's reading of that decision (the same argument text reaches them).
+
+An argument is **plain** when, as configured in `upstreams[].args`, it starts with `/` and holds neither `:` nor `=`. The rule is about shape: a secret inside a plain path (`/srv/<token>/x`) is still shown.
+
+1. **`upstream`, a missing argument path in another user's directory:** a plain argument keeps the text above; any other gives
+   `upstream "<id>": args[<n>] would be created in <dir>, which belongs to user <uid>: use a folder owned by the gate's user that no one else can write to`
+2. **`mode` and `owner`, the added part:** a plain argument keeps it; any other gives
+   `; upstream "<id>" args[<n>] would be created there: use a folder owned by the gate's user that no one else can write to`
+3. **`upstream "<id>": its argument <path> belongs to user <uid>`:** when the path doesn't exist and the argument isn't plain, `<path>` is `args[<n>]`. A path that exists is shown as before.
+4. **`upstream "<id>": <path> can't be examined (<code>)`:** when the path came from an argument that isn't plain (the entry point excepted), `<path>` is `args[<n>]`. Without this, a token longer than a file name may be (`--token=<long value>`, `ENAMETOOLONG`) is printed whole.
+5. **`Node option <option> isn't on the allow-list`** (`upstream` and `launcher`): `<option>` is the option's name, never its value: `--name=…` for a value after `=`, `--name …` for a value in the next element, `-x…` for a short option with more characters after its letter; a name alone is shown as it is. Escaped and cut as before.
+
+`<dir>` and `<component>` exist on disk and are shown as before. So are the command, the entry point, a declared program and environment names, which are the deployment's code and configuration names, not arguments passed to it.
