@@ -59,18 +59,21 @@ const VALUES: ReadonlyMap<string, (value: string) => boolean> = new Map<string, 
   ['--title', (value) => value !== ''],
 ]);
 
+/** A long option's name: `--` and the ASCII letters, digits, `-` and `_` after it. */
+const LONG_NAME = /^--[A-Za-z0-9_-]*/;
+
 /**
  * How an option the list refuses is shown: its name, never its value, which may be a secret (the draft's Amendment 2 of
- * 2026-12-22, text 5): `--name=…`, `--name …` when the value is the next element (`next`), `-x…` for a short option with
- * more characters after its letter; a name alone, or an empty value, as written. Cut after 64 characters.
+ * 2026-12-22, text 5): `--name=…`, `--name …` when the value is the next element (`next`), `--name…` when anything else
+ * follows the name (`--name:v`), `-x…` for a short option with more characters after its letter; a name alone, or an
+ * empty value, as written. Cut after 64 characters.
  */
 function shown(element: string, next?: string): string {
-  const equals = element.indexOf('=');
-  let text = next === undefined ? element : `${element} ${next === '' ? '' : '…'}`;
-  if (!element.startsWith('--')) {
-    const letter = [...element].slice(0, 2).join('');
-    if (letter !== element) text = `${letter}…`;
-  } else if (equals !== -1 && equals < element.length - 1) text = `${element.slice(0, equals + 1)}…`;
+  const name = LONG_NAME.exec(element)?.[0] ?? [...element].slice(0, 2).join('');
+  const rest = element.slice(name.length);
+  let text = element;
+  if (rest !== '' && element !== `${name}=`) text = name.startsWith('--') && rest.startsWith('=') ? `${name}=…` : `${name}…`;
+  else if (next !== undefined) text = `${element} ${next === '' ? '' : '…'}`;
   return text.length > 64 ? `${text.slice(0, 64)}…` : text;
 }
 

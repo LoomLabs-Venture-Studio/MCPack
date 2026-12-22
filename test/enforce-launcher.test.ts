@@ -239,8 +239,8 @@ describe('EN: Node\'s option allow-list (§1.2 `command`)', () => {
     const title = `x${'b'.repeat(70)}`;
     expect(scanNodeOptions(['/n', '--title=', title], 1)).toEqual({ kind: 'refused', option: '--title=' });
     expect(scanNodeOptions(['/n', '--stack-size', title], 1)).toEqual({ kind: 'refused', option: '--stack-size …' });
-    const { input, io } = withOptions(['--insp\u202eect=1']);
-    expect(launcherCheck(input, io).detail).toBe("Node option --insp\\u{202e}ect=… isn't on the allow-list");
+    const { input, io } = withOptions(['-\u202eect=1']);
+    expect(launcherCheck(input, io).detail).toBe("Node option -\\u{202e}… isn't on the allow-list");
   });
 
   it('21A-fix20: a refused option\'s value is never shown, in any spelling; the name is, and an allowed option before it isn\'t named', () => {
@@ -255,6 +255,13 @@ describe('EN: Node\'s option allow-list (§1.2 `command`)', () => {
       [['--stack-size', `SECRET${'x'.repeat(300)}`], '--stack-size …'],
       [['--no-warnings=SECRET'], '--no-warnings=…'],
       [['--=SECRET'], '--=…'],
+      // The name ends at the first character that isn't an ASCII letter, a digit, `-` or `_`.
+      [['--token:SECRET'], '--token…'],
+      [['--token SECRET'], '--token…'],
+      [['--token:a=SECRET'], '--token…'],
+      [['--api_key2/SECRET'], '--api_key2…'],
+      [['--tok\u00e9n=SECRET'], '--tok…'],
+      [['--title:SECRET', 'SECRET'], '--title…'],
       [['-pSECRET'], '-p…'],
       [['-p=SECRET'], '-p…'],
       [['-p', 'SECRET'], '-p'],

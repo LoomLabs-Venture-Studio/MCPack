@@ -10,7 +10,7 @@
 import type { EnforceCheckInput, EnforceCheckResult } from '../check.js';
 import { pathVerdicts } from '../paths.js';
 import type { PathCheckIo } from '../paths.js';
-import { argumentSuffix, sharedDetail, showPath } from '../walk.js';
+import { argumentName, argumentSuffix, sharedDetail, showPath } from '../walk.js';
 import type { OwnerFinding } from '../walk.js';
 
 /** `owner`'s `<detail>` (§1.6; the amendment of 2026-12-22 for a missing upstream argument). */
@@ -26,6 +26,8 @@ export function ownerDetail(finding: OwnerFinding): string {
       return `${showPath(finding.path)} in the code tree leads outside it`;
     case 'windows':
       return `${showPath(finding.path)} is on Windows storage`;
+    case 'argument-in-trusted':
+      return `upstream "${finding.missingArgument.upstream}": ${argumentName(finding.missingArgument.index)} can't be examined (in the trusted set)`;
     default:
       return sharedDetail(finding);
   }

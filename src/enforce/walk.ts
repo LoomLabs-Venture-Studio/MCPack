@@ -163,6 +163,8 @@ export type OwnerFinding =
   | ({ readonly kind: 'component'; readonly path: string; readonly uid: number } & ForArgument)
   | { readonly kind: 'outside'; readonly path: string }
   | { readonly kind: 'windows'; readonly path: string }
+  /** A missing upstream argument whose path isn't shown lies in a code tree (the draft's Amendment 2, text 6). */
+  | { readonly kind: 'argument-in-trusted'; readonly missingArgument: MissingArgument }
   | SharedFinding;
 
 /** Why `mode` fails (its `<detail>`, draft §1.6). */
@@ -470,6 +472,8 @@ interface PrivatePlace {
   readonly physical: string;
   readonly tree: boolean;
   readonly stat?: PathStat;
+  /** The missing upstream argument it is judged for. */
+  readonly missingArgument?: MissingArgument;
 }
 
 const PRIVATE_TYPES: ReadonlySet<PathType> = new Set(['file', 'directory', 'socket']);
@@ -706,7 +710,7 @@ class PathJudge {
       if (entry.mayBeMissing !== true || resolved.deep) this.failBoth({ kind: 'unexaminable', path: resolved.physical, code: 'ENOENT' });
       // Not created yet: its parent, a component, was judged on the way; what MCPack creates is 0700, this user's.
       this.counted.add(resolved.physical);
-      this.privates.push({ physical: resolved.physical, tree: entry.kind === 'tree' });
+      this.privates.push({ physical: resolved.physical, tree: entry.kind === 'tree', ...this.found });
       return;
     }
     this.counted.add(resolved.physical);
@@ -782,7 +786,9 @@ class PathJudge {
         this.roots.some((root) => inside(place.physical, root) || (place.tree && inside(root, place.physical)));
       if (!clash) continue;
       // One the gate user owns is named as the code tree's rule would judge it (root's); a missing one by the clash.
-      if (place.stat === undefined) this.failOwner({ kind: 'unexaminable', path: place.physical, code: 'in the trusted set' });
+      const missing = place.missingArgument;
+      if (missing !== undefined && missing.path === undefined) this.failOwner({ kind: 'argument-in-trusted', missingArgument: missing });
+      else if (place.stat === undefined) this.failOwner({ kind: 'unexaminable', path: place.physical, code: 'in the trusted set' });
       else this.failOwner({ kind: 'owner', path: place.physical, uid: place.stat.uid, expected: 'root' });
     }
   }

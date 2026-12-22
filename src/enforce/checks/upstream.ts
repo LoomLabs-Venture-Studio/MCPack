@@ -278,10 +278,18 @@ class LaunchJudge {
     if (scan.kind === 'refused') return UPSTREAM_DETAIL.option(id, escapeForDisplay(scan.option));
     if (scan.kind === 'none') return UPSTREAM_DETAIL.entry(id, NO_ENTRY_POINT);
     // As Node resolves its entry point: against its working directory (`path.resolve`), then through every link.
-    const entryPath = posix.resolve(cwd, args[scan.index] as string);
-    const entry = this.where(entryPath);
-    if (entry.kind === 'missing') throw new Unexaminable(entry.physical, 'ENOENT');
-    if (entry.stat.type !== 'file') throw new Unexaminable(entry.physical, entry.stat.type);
+    const configured = args[scan.index] as string;
+    const entryPath = posix.resolve(cwd, configured);
+    // A stray `NAME=value` or `name:value` read as the script may hold a secret: only its place is shown (Amendment 2, text 7).
+    const unexaminable = (at: string, code: string): Unexaminable => new Unexaminable(/[:=]/.test(configured) ? argumentName(scan.index) : at, code);
+    let entry: Place;
+    try {
+      entry = this.where(entryPath);
+    } catch (error) {
+      throw error instanceof Unexaminable ? unexaminable(error.path, error.code) : error;
+    }
+    if (entry.kind === 'missing') throw unexaminable(entry.physical, 'ENOENT');
+    if (entry.stat.type !== 'file') throw unexaminable(entry.physical, entry.stat.type);
     if (!roots.files.has(entry.physical) && !roots.dirs.some((dir) => inside(entry.physical, dir))) {
       return UPSTREAM_DETAIL.entry(id, showPath(entry.physical));
     }

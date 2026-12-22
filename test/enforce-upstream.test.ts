@@ -1078,11 +1078,10 @@ describe('21A-fix20: argument text that may hold a secret is in no detail (the d
     expect(said('files')).toBe(
       'upstream "files": args[1] would be created in /home/agent, which belongs to user 1991: use a folder owned by the gate\'s user that no one else can write to',
     );
-    // Shown as before: a plain argument, a path that exists, the entry point.
+    // Shown as before: a plain argument, a path that exists.
     expect(withArgs(tmp(), '/tmp/plain/x').mode).toBe(`${TMP}${createdThere('files', 1, '/tmp/plain/x')}`);
     expect(withArgs(healthy().file('/home/agent/a=b', AGENT), '/home/agent/a=b').upstream).toBe(D.argument('files', '/home/agent/a=b', AGENT));
     expect(withArgs(healthy(), 'x:/home/agent/notes.txt').upstream).toBe(D.argument('files', '/home/agent/notes.txt', AGENT));
-    expect(judge(healthy(), { args: ['a=b.js'] }).upstream).toBe(D.unexaminable('files', '/srv/mcpack-gate/a=b.js', 'ENOENT'));
   });
 
   it('mode and owner: the added part gives the argument\'s place alone, root\'s nearest directory or the gate user\'s', () => {
@@ -1139,12 +1138,47 @@ describe('21A-fix20: argument text that may hold a secret is in no detail (the d
     expect(hidden(withArgs(denied, '/srv/SECRET/a:b')).upstream).toBe('upstream "files": args[1] can\'t be examined (EACCES)');
   });
 
+  it('owner: a missing argument inside a code tree, under the gate user\'s folder, gives the argument\'s place alone', () => {
+    const fs = (): FakeFs => healthy().dir('/opt/mcpack-upstream/data', GATE);
+    for (const arg of ['token=SECRET', 'a:SECRET', 'SECRET:b']) {
+      expect(hidden(withArgs(fs(), `/opt/mcpack-upstream/data/${arg}`)), arg).toEqual({
+        upstream: 'pass',
+        owner: 'upstream "files": args[1] can\'t be examined (in the trusted set)',
+        mode: 'pass',
+      });
+    }
+    expect(hidden(declared(withPerl().dir('/opt/billing/data', GATE), '--db=/opt/billing/data/SECRET')).owner).toBe(
+      'upstream "billing": args[1] can\'t be examined (in the trusted set)',
+    );
+    // A plain argument keeps §1.6's text.
+    expect(withArgs(fs(), '/opt/mcpack-upstream/data/db').owner).toBe("/opt/mcpack-upstream/data/db can't be examined (in the trusted set)");
+  });
+
+  it('a stray `name:value` or `NAME=value` that Node reads as the script: args[<n>]; any other entry point is shown', () => {
+    const run = (fs: FakeFs, ...args: string[]): string => hidden(judge(fs, { args })).upstream;
+    const said = (index: number, code: string): string => `upstream "files": args[${index}] can't be examined (${code})`;
+    expect(run(healthy(), '--no-warnings', 'token:SECRET')).toBe(said(1, 'ENOENT'));
+    expect(run(healthy(), 'API_KEY=SECRET', SERVER)).toBe(said(0, 'ENOENT'));
+    expect(run(healthy(), '--', '--token=SECRET')).toBe(said(1, 'ENOENT'));
+    expect(run(healthy(), '/home/agent/notes.txt/a=SECRET')).toBe(said(0, 'ENOTDIR'));
+    expect(run(healthy().dir('/srv/mcpack-gate/a=SECRET'), 'a=SECRET')).toBe(said(0, 'directory'));
+    const denied = healthy();
+    denied.lstatErrors.set('/srv/mcpack-gate/token:SECRET', 'ENAMETOOLONG');
+    expect(run(denied, 'token:SECRET')).toBe(said(0, 'ENAMETOOLONG'));
+    // Neither `:` nor `=`: as before, relative or not; so is one that exists outside upstreamCode.
+    expect(run(healthy(), 'lib/gone.js')).toBe(D.unexaminable('files', '/srv/mcpack-gate/lib', 'ENOENT'));
+    expect(run(healthy(), 'gone.js')).toBe(D.unexaminable('files', '/srv/mcpack-gate/gone.js', 'ENOENT'));
+    expect(run(healthy().file('/srv/mcpack-gate/a=b.js'), 'a=b.js')).toBe(D.entry('files', '/srv/mcpack-gate/a=b.js'));
+  });
+
   it('a refused Node option: its name, never its value', () => {
     const cases: Array<[string[], string]> = [
       [['--api-key=SECRET'], '--api-key=…'],
       [['--title', '-SECRET'], '--title'],
       [['--stack-size', 'SECRET'], '--stack-size …'],
       [['-pSECRET'], '-p…'],
+      [['--token:SECRET'], '--token…'],
+      [['--token SECRET'], '--token…'],
       [['--no-warnings', '--title=SECRET', '-ISECRET'], '-I…'],
     ];
     for (const [refused, named] of cases) {

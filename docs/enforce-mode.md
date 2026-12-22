@@ -279,9 +279,13 @@ For example: `/tmp is writable by group or others; upstream "files" args[2] (/tm
 - `args[<n>] (<path>)` in the texts above is `args[<n>]` alone: `/tmp is writable by group or others; upstream "files" args[2] would be created there: …`.
 - `upstream`'s `its argument <path> belongs to user <uid>` gives `args[<n>]` for `<path>` when the path doesn't exist, and `<path> can't be examined (<code>)` gives it whenever the path came from such an argument.
 
-A refused Node option, in `launcher` and `upstream`, is shown by its name, never its value: `--name=…`, `--name …` when the value is the next element, `-x…` for a short option with more characters after its letter.
+A refused Node option, in `launcher` and `upstream`, is shown by its name, never its value: `--name=…`, `--name …` when the value is the next element, `-x…` for a short option with more characters after its letter. The name is `--` and the ASCII letters, digits, `-` and `_` after it; anything else that follows is `…` (`--token:x` gives `--token…`).
 
-**What is still shown:** a secret inside a plain path (`/srv/<token>/x`), a path that exists, whatever argument named it, an option's name as written (`--name:value` is all name), and the command and the entry point. One more: a missing path under a folder of the gate's user inside a code tree is named by `owner` as `<path> can't be examined (in the trusted set)`. So don't put a secret in an argument at all: put it in a file and name it in [`secretFiles`](#a-proxy-upstreams-credentials), which gives it to the upstream as an environment variable.
+`owner`'s `<path> can't be examined (in the trusted set)`, for a missing path under a folder of the gate's user inside a code tree, is `upstream "<id>": args[<n>] can't be examined (in the trusted set)` for such an argument.
+
+A Node upstream's entry point that holds `:` or `=` (a stray `NAME=value` that Node reads as the script) is `args[<n>]` in `<path> can't be examined (<code>)`.
+
+**What is still shown:** a secret inside a plain path (`/srv/<token>/x`), a path that exists, whatever argument named it, or that appears or vanishes while the check runs, a refused option's name (a secret run together with it, `--tokenabc123`, is part of the name), the command, and any other entry point. So don't put a secret in an argument at all: put it in a file and name it in [`secretFiles`](#a-proxy-upstreams-credentials), which gives it to the upstream as an environment variable.
 
 ### Groups `privileges` refuses
 
