@@ -123,51 +123,51 @@ const ALLOWED: ReadonlyArray<readonly string[]> = [
   ['--title', 'mcpack gate'],
 ];
 
-/** Options the list refuses, and how each is named in the detail (as written). */
+/** Options the list refuses, and how each is named in the detail: its name, never its value (the draft's Amendment 2, text 5). */
 const REFUSED: ReadonlyArray<readonly [readonly string[], string]> = [
   [['--require', '/opt/x.cjs'], '--require'],
-  [['--require=/opt/x.cjs'], '--require=/opt/x.cjs'],
+  [['--require=/opt/x.cjs'], '--require=…'],
   [['-r', '/opt/x.cjs'], '-r'],
-  [['--import=/opt/x.mjs'], '--import=/opt/x.mjs'],
+  [['--import=/opt/x.mjs'], '--import=…'],
   [['--import', '/opt/x.mjs'], '--import'],
-  [['--loader=/opt/x.mjs'], '--loader=/opt/x.mjs'],
+  [['--loader=/opt/x.mjs'], '--loader=…'],
   [['--experimental-loader', '/opt/x.mjs'], '--experimental-loader'],
-  [['--env-file=/srv/x.env'], '--env-file=/srv/x.env'],
-  [['--env-file-if-exists=/srv/x.env'], '--env-file-if-exists=/srv/x.env'],
+  [['--env-file=/srv/x.env'], '--env-file=…'],
+  [['--env-file-if-exists=/srv/x.env'], '--env-file-if-exists=…'],
   [['-e', 'require("x")'], '-e'],
-  [['--eval=1'], '--eval=1'],
+  [['--eval=1'], '--eval=…'],
   [['-p', '1'], '-p'],
   [['--print', '1'], '--print'],
   [['-i'], '-i'],
   [['--interactive'], '--interactive'],
-  [['-pe', '1'], '-pe'],
+  [['-pe', '1'], '-p…'],
   [['-'], '-'],
   [['--test'], '--test'],
   [['--run', 'build'], '--run'],
-  [['--openssl-config=/x.cnf'], '--openssl-config=/x.cnf'],
+  [['--openssl-config=/x.cnf'], '--openssl-config=…'],
   [['--snapshot-blob', '/x.blob'], '--snapshot-blob'],
   [['--experimental-sea-config', '/x.json'], '--experimental-sea-config'],
   [['--inspect'], '--inspect'],
-  [['--inspect-brk=0'], '--inspect-brk=0'],
+  [['--inspect-brk=0'], '--inspect-brk=…'],
   [['--watch'], '--watch'],
-  [['--conditions=dev'], '--conditions=dev'],
+  [['--conditions=dev'], '--conditions=…'],
   [['--experimental-vm-modules'], '--experimental-vm-modules'],
   // Spellings Node would take but the list doesn't name: fail closed.
-  [['--max_old_space_size=100'], '--max_old_space_size=100'],
+  [['--max_old_space_size=100'], '--max_old_space_size=…'],
   [['--no-enable-source-maps'], '--no-enable-source-maps'],
-  [['--enable-source-maps=true'], '--enable-source-maps=true'],
-  [['--no-warnings=1'], '--no-warnings=1'],
+  [['--enable-source-maps=true'], '--enable-source-maps=…'],
+  [['--no-warnings=1'], '--no-warnings=…'],
   // A listed option with a value the list doesn't take, or none.
-  [['--stack-size=abc'], '--stack-size=abc'],
-  [['--stack-size', '9e9'], '--stack-size 9e9'],
+  [['--stack-size=abc'], '--stack-size=…'],
+  [['--stack-size', '9e9'], '--stack-size …'],
   [['--max-old-space-size='], '--max-old-space-size='],
-  [['--max-old-space-size=1234567890123'], '--max-old-space-size=1234567890123'],
-  [['--unhandled-rejections=ignore'], '--unhandled-rejections=ignore'],
+  [['--max-old-space-size=1234567890123'], '--max-old-space-size=…'],
+  [['--unhandled-rejections=ignore'], '--unhandled-rejections=…'],
   [['--disable-warning='], '--disable-warning='],
-  [['--disable-warning=1abc'], '--disable-warning=1abc'],
+  [['--disable-warning=1abc'], '--disable-warning=…'],
   [['--title='], '--title='],
   [['--title', '-e'], '--title'],
-  [['--=x'], '--=x'],
+  [['--=x'], '--=…'],
 ];
 
 describe('EN: Node\'s option allow-list (§1.2 `command`)', () => {
@@ -233,13 +233,40 @@ describe('EN: Node\'s option allow-list (§1.2 `command`)', () => {
   });
 
   it('an option shown in a detail is cut after 64 characters and escaped', () => {
-    const long = `--require=/${'a'.repeat(100)}`;
+    const long = `--${'a'.repeat(100)}`;
     expect(scanNodeOptions(['/n', long, '/s.js'], 1)).toEqual({ kind: 'refused', option: `${long.slice(0, 64)}…` });
+    expect(scanNodeOptions(['/n', `${long}=/x`, '/s.js'], 1)).toEqual({ kind: 'refused', option: `${long.slice(0, 64)}…` });
     const title = `x${'b'.repeat(70)}`;
     expect(scanNodeOptions(['/n', '--title=', title], 1)).toEqual({ kind: 'refused', option: '--title=' });
-    expect(scanNodeOptions(['/n', '--stack-size', title], 1)).toEqual({ kind: 'refused', option: `--stack-size ${title}`.slice(0, 64) + '…' });
-    const { input, io } = withOptions(['--inspect=\u202e1']);
-    expect(launcherCheck(input, io).detail).toBe("Node option --inspect=\\u{202e}1 isn't on the allow-list");
+    expect(scanNodeOptions(['/n', '--stack-size', title], 1)).toEqual({ kind: 'refused', option: '--stack-size …' });
+    const { input, io } = withOptions(['--insp\u202eect=1']);
+    expect(launcherCheck(input, io).detail).toBe("Node option --insp\\u{202e}ect=… isn't on the allow-list");
+  });
+
+  it('21A-fix20: a refused option\'s value is never shown, in any spelling; the name is, and an allowed option before it isn\'t named', () => {
+    const cases: ReadonlyArray<readonly [readonly string[], string]> = [
+      [['--api-key=SECRET'], '--api-key=…'],
+      [['--api-key=a=SECRET'], '--api-key=…'],
+      [['--api-key', 'SECRET'], '--api-key'],
+      [['--title', '-SECRET'], '--title'],
+      [['--title=SECRET', '--api-key=SECRET'], '--api-key=…'],
+      [['--stack-size=SECRET'], '--stack-size=…'],
+      [['--stack-size', 'SECRET'], '--stack-size …'],
+      [['--stack-size', `SECRET${'x'.repeat(300)}`], '--stack-size …'],
+      [['--no-warnings=SECRET'], '--no-warnings=…'],
+      [['--=SECRET'], '--=…'],
+      [['-pSECRET'], '-p…'],
+      [['-p=SECRET'], '-p…'],
+      [['-p', 'SECRET'], '-p'],
+      [['-=SECRET'], '-=…'],
+      // A character outside the BMP counts as one letter, never half of it.
+      [['-\u{1f511}SECRET'], '-\u{1f511}…'],
+    ];
+    for (const [options, named] of cases) {
+      const { input, io } = withOptions(options);
+      expect(launcherCheck(input, io), options.join(' ')).toEqual(fail(`Node option ${named} isn't on the allow-list`));
+      expect(enforceFailText(runEnforceCheck(input, { ...HEALTHY_IO, ...io }))).not.toContain('SECRET');
+    }
   });
 
   it('a value option with no value, or an empty one, is refused (a config element is never empty, so the scanner alone)', () => {

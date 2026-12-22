@@ -987,6 +987,22 @@ describe('21A-fix19: a finding names the missing argument its entry is judged fo
     expect(link.owner).toEqual({ kind: 'component', path: '/data', uid: OTHER, missingArgument });
   });
 
+  it('21A-fix20: an argument that isn\'t a plain path has none to show: the details add its place alone', () => {
+    const place = { missingArgument: { upstream: 'files', index: 2 } } as const;
+    const bare = '; upstream "files" args[2] would be created there: use a folder owned by the gate\'s user that no one else can write to';
+    const root = judge(new FakeFs().dir('/data', OTHER, 0o777), { trusted: [{ path: '/data', kind: 'leaf', ...place }] });
+    expect(ownerDetail(root.owner!)).toBe(`/data belongs to user 1002, not root${bare}`);
+    expect(modeDetail(root.mode!)).toBe(`/data is writable by group or others${bare}`);
+    const gate = judge(new FakeFs().dir('/data', OTHER, 0o777), { private: [{ path: '/data/a=SECRET', kind: 'leaf', mayBeMissing: true, ...place }] });
+    expect(ownerDetail(gate.owner!)).toBe(`/data belongs to user 1002${bare}`);
+    expect(modeDetail(gate.mode!)).toBe(`/data is writable by group or others${bare}`);
+    const listed = new FakeFs().dir('/data');
+    listed.acls.set('/data', write);
+    expect(modeDetail(judge(listed, { trusted: [{ path: '/data', kind: 'leaf', ...place }] }, DARWIN).mode!)).toBe(
+      `/data has an ACL entry allowing another user or group${bare}`,
+    );
+  });
+
   it('only while its entry is judged: the entry before keeps the finding, and the entry after isn\'t named', () => {
     const open = (): FakeFs => new FakeFs().dir('/data', 0, 0o777).file('/data/other');
     expect(judge(open(), { trusted: [{ path: '/data/other', kind: 'leaf' }, nearest] }).mode).toEqual({ kind: 'writable', path: '/data' });

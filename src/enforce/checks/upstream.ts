@@ -49,7 +49,7 @@ import { launchSensitive } from '../names.js';
 import { scanNodeOptions } from '../node-options.js';
 import type { PathCheckInput, PathCheckIo, PathFacts } from '../paths.js';
 import { refusedProgram } from '../refused-names.js';
-import { inside, MISSING_ARGUMENT_FIX, resolvePath, showPath, systemLstat, systemReadlink } from '../walk.js';
+import { argumentName, inside, MISSING_ARGUMENT_FIX, resolvePath, showPath, systemLstat, systemReadlink } from '../walk.js';
 import type { MissingArgument, PathStat, PrivatePath, TrustedPath } from '../walk.js';
 
 /** The seam members this check reads beyond the walk's (`src/enforce/io.ts` declares them for the gate). */
@@ -84,9 +84,10 @@ export const UPSTREAM_DETAIL = Object.freeze({
   option: (id: string, option: string) => `upstream "${id}": Node option ${option} isn't on the allow-list`,
   entry: (id: string, path: string) => `upstream "${id}": its entry point ${path} isn't inside config.enforce.upstreamCode`,
   argument: (id: string, path: string, uid: number) => `upstream "${id}": its argument ${path} belongs to user ${uid}`,
-  // A missing argument whose nearest existing directory is another user's (the draft's amendment of 2026-12-22, text 1).
-  missingArgument: (id: string, index: number, path: string, dir: string, uid: number) =>
-    `upstream "${id}": args[${index}] (${path}) would be created in ${dir}, which belongs to user ${uid}: ${MISSING_ARGUMENT_FIX}`,
+  // A missing argument whose nearest existing directory is another user's (the draft's amendments of 2026-12-22, text 1).
+  // `path`, unescaped, only when it may be shown.
+  missingArgument: (id: string, index: number, path: string | undefined, dir: string, uid: number) =>
+    `upstream "${id}": ${argumentName(index, path)} would be created in ${dir}, which belongs to user ${uid}: ${MISSING_ARGUMENT_FIX}`,
   env: (id: string, name: string) => `upstream "${id}": env names ${name}, a launch-sensitive variable`,
   unexaminable: (id: string, path: string, code: string) => `upstream "${id}": ${path} can't be examined (${code})`,
   // Declared programs (board decision of 2026-12-16; the draft's amendment of that date).
@@ -132,6 +133,14 @@ export function optionPaths(arg: string): readonly string[] {
   const equals = arg.indexOf('=');
   if (equals !== -1 && arg.charCodeAt(equals + 1) === 0x2f && !found.includes(arg.slice(equals + 1))) found.push(arg.slice(equals + 1));
   return found;
+}
+
+/**
+ * Whether an argument, as configured, is a plain absolute path: the only one whose text a detail shows when nothing is
+ * there (the draft's Amendment 2 of 2026-12-22). Any other (a `:` list, an option, `NAME=value`, a word) may hold a secret.
+ */
+function plainArgument(arg: string): boolean {
+  return arg.startsWith('/') && !/[:=]/.test(arg);
 }
 
 /** What the Node form's detail shows for an entry point that isn't there (`node`, `node --`: the REPL reads stdin). */
@@ -326,6 +335,9 @@ class LaunchJudge {
    *   leaf that may be missing; through a file, that file's directory stays a private leaf. So it can appear later only
    *   where the agent can't create it. A failure found for the nearest directory names the argument (21A-fix19): this
    *   check's own, and through the set entry's `missingArgument` the walk's.
+   *
+   * A failure here, and the argument a walk's failure names, shows a path that exists or a plain argument's
+   * ({@link plainArgument}); any other argument is only its place, `args[<n>]` (21A-fix20).
    */
   private arguments(id: string, cwd: string, args: readonly string[], first: number, options = false): string | undefined {
     const uid = this.input.subject?.uid ?? this.facts!.uid;
@@ -346,19 +358,20 @@ class LaunchJudge {
       }
       if (arg === '--') ended = true;
       for (const path of forms) {
-        const failure = this.argumentPath(id, index, path, uid);
+        const failure = this.argumentPath(id, index, path, plainArgument(arg), uid);
         if (failure !== undefined) return failure;
       }
     }
     return undefined;
   }
 
-  /** One path an argument names, judged as {@link arguments} says: its failure, or undefined. */
-  private argumentPath(id: string, index: number, path: string, uid: number | undefined): string | undefined {
-    const byOwner = (at: string, owner: number): string | undefined => {
+  /** One path an argument names, judged as {@link arguments} says (`plain`: its text may be shown): its failure, or undefined. */
+  private argumentPath(id: string, index: number, path: string, plain: boolean, uid: number | undefined): string | undefined {
+    const missing = plain ? path : argumentName(index);
+    const byOwner = (at: string, owner: number, named = missing): string | undefined => {
       if (owner === 0) this.trusted.push({ path: at, kind: 'leaf' });
       else if (owner === uid) this.private.push({ path: at, kind: 'leaf' });
-      else return UPSTREAM_DETAIL.argument(id, showPath(path), owner);
+      else return UPSTREAM_DETAIL.argument(id, showPath(named), owner);
       return undefined;
     };
     const dirs = new Map<string, number>();
@@ -369,13 +382,15 @@ class LaunchJudge {
       place = this.where(path, (at, stat) => (stat.type === 'symlink' ? links.push(stat.uid) : dirs.set(at, stat.uid)));
     } catch (error) {
       // A component that isn't a directory: nothing can be there until that file's directory changes.
-      if ((error as Unexaminable).code !== 'ENOTDIR') throw error;
+      if ((error as Unexaminable).code !== 'ENOTDIR') {
+        throw plain || !(error instanceof Unexaminable) ? error : new Unexaminable(argumentName(index), error.code);
+      }
       place = { kind: 'missing', physical: (error as Unexaminable).path };
       throughFile = true;
     }
-    if (place.kind === 'found') return byOwner(path, place.stat.uid);
+    if (place.kind === 'found') return byOwner(path, place.stat.uid, path);
     const other = links.find((owner) => owner !== 0 && owner !== uid);
-    if (other !== undefined) return UPSTREAM_DETAIL.argument(id, showPath(path), other);
+    if (other !== undefined) return UPSTREAM_DETAIL.argument(id, showPath(missing), other);
     // The nearest existing directory was passed on the way, last; the walk judges each directory above it with it.
     const nearest = posix.dirname(place.physical);
     for (const [dir, owner] of dirs) {
@@ -384,8 +399,8 @@ class LaunchJudge {
     }
     const owner = dirs.get(nearest)!;
     if (throughFile) return byOwner(nearest, owner);
-    if (owner !== 0 && owner !== uid) return UPSTREAM_DETAIL.missingArgument(id, index, showPath(path), showPath(nearest), owner);
-    const missingArgument: MissingArgument = { upstream: id, index, path };
+    if (owner !== 0 && owner !== uid) return UPSTREAM_DETAIL.missingArgument(id, index, plain ? path : undefined, showPath(nearest), owner);
+    const missingArgument: MissingArgument = { upstream: id, index, ...(plain ? { path } : {}) };
     if (owner === 0) {
       this.trusted.push({ path: nearest, kind: 'leaf', missingArgument });
       return undefined;

@@ -84,8 +84,8 @@ export interface MissingArgument {
   readonly upstream: string;
   /** The argument's place in `upstreams[].args` as configured, from 0. */
   readonly index: number;
-  /** The path judged: the whole argument, one part of a `:` list or a path inside an option; never the rest of it. */
-  readonly path: string;
+  /** The path judged, when the argument is a plain absolute path; absent otherwise: its text may hold a secret (21A-fix20). */
+  readonly path?: string;
 }
 
 /**
@@ -211,14 +211,19 @@ export function sharedDetail(finding: SharedFinding): string {
 /** The fix every detail about a missing upstream argument ends with (the draft's amendment of 2026-12-22). */
 export const MISSING_ARGUMENT_FIX = "use a folder owned by the gate's user that no one else can write to";
 
+/** An upstream's argument as a detail names it: its place, and its path when that may be shown (21A-fix20). */
+export function argumentName(index: number, path?: string): string {
+  return path === undefined ? `args[${index}]` : `args[${index}] (${showPath(path)})`;
+}
+
 /**
  * What `owner`'s and `mode`'s details add after §1.6's text when the finding was made for a missing upstream argument
- * (the draft's amendment of 2026-12-22, text 2); nothing for any other finding.
+ * (the draft's amendments of 2026-12-22, text 2); nothing for any other finding.
  */
 export function argumentSuffix({ missingArgument: missing }: ForArgument): string {
   return missing === undefined
     ? ''
-    : `; upstream "${missing.upstream}" args[${missing.index}] (${showPath(missing.path)}) would be created there: ${MISSING_ARGUMENT_FIX}`;
+    : `; upstream "${missing.upstream}" ${argumentName(missing.index, missing.path)} would be created there: ${MISSING_ARGUMENT_FIX}`;
 }
 
 /** A mode as the details print it: `0644`, `01777`. */

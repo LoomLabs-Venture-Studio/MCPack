@@ -59,15 +59,25 @@ const VALUES: ReadonlyMap<string, (value: string) => boolean> = new Map<string, 
   ['--title', (value) => value !== ''],
 ]);
 
-/** How an option the list refuses is shown: as written, cut after 64 characters (a `--title` may hold 4,096 bytes). */
-function shown(text: string): string {
+/**
+ * How an option the list refuses is shown: its name, never its value, which may be a secret (the draft's Amendment 2 of
+ * 2026-12-22, text 5): `--name=…`, `--name …` when the value is the next element (`next`), `-x…` for a short option with
+ * more characters after its letter; a name alone, or an empty value, as written. Cut after 64 characters.
+ */
+function shown(element: string, next?: string): string {
+  const equals = element.indexOf('=');
+  let text = next === undefined ? element : `${element} ${next === '' ? '' : '…'}`;
+  if (!element.startsWith('--')) {
+    const letter = [...element].slice(0, 2).join('');
+    if (letter !== element) text = `${letter}…`;
+  } else if (equals !== -1 && equals < element.length - 1) text = `${element.slice(0, equals + 1)}…`;
   return text.length > 64 ? `${text.slice(0, 64)}…` : text;
 }
 
 /**
  * What {@link scanNodeOptions} found: the index of the script (the first element that isn't one of Node's options, or
  * the one after `--`); `none` when the options run to the end (Node would start its REPL); or the first option not on
- * the allow-list, as written (`--require=/x.cjs`, `-e`, `--title -e`), for the check's detail.
+ * the allow-list, by its name (`--require=…`, `-e`, `--stack-size …`), for the check's detail ({@link shown}).
  *
  * @since v2.0 (Phase 21)
  */
@@ -101,7 +111,7 @@ export function scanNodeOptions(args: readonly string[], from = 0): NodeOptionsS
     if (valid === undefined) return { kind: 'refused', option: shown(element) };
     const value = args[index + 1];
     if (value === undefined || value.startsWith('-') || !valid(value)) {
-      return { kind: 'refused', option: shown(value === undefined || value.startsWith('-') ? element : `${element} ${value}`) };
+      return { kind: 'refused', option: value === undefined || value.startsWith('-') ? shown(element) : shown(element, value) };
     }
     index++;
   }
