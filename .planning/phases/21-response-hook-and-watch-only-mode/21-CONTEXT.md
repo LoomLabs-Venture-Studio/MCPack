@@ -434,7 +434,7 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 - [ ] No change under `src/enforce/`: the `wsl` check, its statuses and `windowsSideTrusted` are untouched, and their tests pass unedited.
 
 **Decision 3 (item 25's error text; security code):**
-- [ ] The exact texts are appended to `21A-CONTRACTS-DRAFT.md` as an amendment, and the board confirms them before the code merges; §1.6's signed text isn't edited.
+- [x] The exact texts are appended to `21A-CONTRACTS-DRAFT.md` as an amendment (board, 2026-12-22), confirmed by the board that day; §1.6's signed text isn't edited. The amendment lists the rare cases that keep the signed text alone; where it and the criteria below differ, the amendment applies.
 - [ ] When a missing argument path causes the failure, the detail names the upstream's ID, the argument (its place in `args` and the path judged), the directory that fails and why, and the fix. This holds for all three checks that can report it: `upstream` (the directory is another user's), `mode` (`/tmp/out.json`: today the text names only `/tmp`, not the argument) and `owner`.
 - [ ] A failure with any other cause keeps its signed text byte for byte, one about the same directory reached another way included.
 - [ ] No verdict changes: the existing cases in `test/enforce-upstream.test.ts` and `test/enforce-paths.test.ts` keep their status and check ID; only the detail text of missing-argument cases moves.

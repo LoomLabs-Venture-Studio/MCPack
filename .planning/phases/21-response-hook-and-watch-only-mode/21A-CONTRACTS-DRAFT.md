@@ -1432,3 +1432,17 @@ The board's decision of 2026-12-16 (`21-CONTEXT.md`, "Board decision: declared p
 - MCPack doesn't learn a runtime's search path or its loader variables (`PERL5LIB`, `PYTHONPATH`, `RUBYLIB` and the like). The operator lists the folders in `code` (`perl -V`, `python3 -c 'import sys; print(sys.path)'`), and the protection is only as good as that list.
 - An argument that carries a path inside an option (`-I/home/agent/lib`, `-Mlib=/home/agent`, `--import=/home/agent/x.mjs`) isn't a path, so the argument rule doesn't judge it; nor is a declared Node's option list judged, nor the interpreter a declared `#!` script names. Declare the runtime itself, give it its script as an argument, and list what it loads in `code`.
 - A runtime-aware Python form stays a 2.1 candidate.
+
+## Amendment (board, 2026-12-22): the error for an argument path that doesn't exist yet
+
+Decision 3 of 2026-12-21 to 22 (`21-CONTEXT.md`, "Board decisions before the final 21A code"; gate file section 8, item 25) keeps the rule as built and makes its error clearer. The board confirmed the two texts below on 2026-12-22. **§1.6's signed table stays as it was**; this amendment applies where the two differ. Texts only: no verdict, status, check ID, order or set changes.
+
+It applies to a **missing argument path**: one of an upstream's arguments (whole, one part of a `:` list, or a path inside a declared upstream's option) that doesn't exist and is judged by its **nearest existing directory**. `<n>` is the argument's place in `upstreams[].args`, from 0 (for the Node form too, whose options and entry point count); `<path>` is the path judged, display-escaped, never the rest of the argument or another argument.
+
+1. **`upstream`**, when the nearest existing directory `<dir>` belongs to neither root nor the gate's user [DOCUMENTED]:
+   `upstream "<id>": args[<n>] (<path>) would be created in <dir>, which belongs to user <uid>: use a folder owned by the gate's user that no one else can write to`
+2. **`mode` and `owner`**, when judging the nearest existing directory, or a directory or link above it, for this argument finds the failure [DOCUMENTED]: §1.6's text, byte for byte, then
+   `; upstream "<id>" args[<n>] (<path>) would be created there: use a folder owned by the gate's user that no one else can write to`
+   It follows `<component> is writable by group or others`, `<path> has an ACL entry allowing another user or group`, `<component> belongs to user <uid>` and `<path> belongs to user <uid>, not <expected owner>`. Example: `/tmp is writable by group or others; upstream "files" args[2] (/tmp/out.json) would be created there: use a folder owned by the gate's user that no one else can write to`.
+
+**These keep §1.6's text alone,** because the path wouldn't be created in the directory named, or the fix above wouldn't cure it: an existing argument path; a directory passed on the way and left again (through `..` or a link); a path that passes through a file; a broken link another user owns; `can't be examined`, `the ACLs of <path> can't be listed`, `is on Windows storage` and `has mode <octal>`. So does a failure first found for any other reason (the working directory, a code tree, the journal), one about the same directory included: each check still reports its first finding in the walk's order.
