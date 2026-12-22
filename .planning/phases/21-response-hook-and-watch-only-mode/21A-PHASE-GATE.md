@@ -19,7 +19,7 @@
 | # | Criterion | Status |
 |---|---|---|
 | SC1 | Watch-only mode runs the end-to-end example with a full evidence trail and zero calls blocked on risk; role-denied calls still denied; forwarded calls match a gate-off run byte for byte (within the documented `_meta` and key-limit scope) | Built (21A-17a, 17b, 19, 20, 24b: WT-bytes, WT-seeded; the example runs in watch). Proof: the commands in section 2 on the final head, PENDING |
-| SC2 | The startup check works with a separate OS user, otherwise watch; one mode per deployment and generation; the docs name the approval channel and the `sudo` condition (T-J2, T-J4 to T-J6; FU-14, FU-15) | Built (21A-09a to 21A-15, 25, 27c). Proof: the `separate-user` CI job (section 3) and the board's WSL and macOS runs (section 4, PENDING) |
+| SC2 | The startup check works with a separate OS user, otherwise watch; one mode per deployment and generation; the docs name the approval channel and the `sudo` condition (T-J2, T-J4 to T-J6; FU-14, FU-15) | Built (21A-09a to 21A-15, 25, 27c). Proof: the `separate-user` CI job (section 3) and the board's macOS run (section 4, PENDING; the WSL run was dropped by the board, 2026-12-22) |
 | SC3 | Caller `_meta` follows Q7: progress relayed, tracing keys forwarded, extension keys allow-listed per tool in enforce and passed through in watch, reserved keys stripped, results cleaned | Built (21A-21a, 21b, 22, 23, 24a). Live-client proof is the board's live test after the phases (`docs/live-test.md`), not this gate |
 
 ## 2. Gate results
@@ -65,10 +65,10 @@ The runbooks and capture script are merged (`b76554f`: `docs/enforce-live-run.md
 
 | Machine | Result |
 |---|---|
-| WSL (Ubuntu 24.04) | PENDING (the board's run) |
-| macOS | PENDING (the board's run) |
+| WSL (Ubuntu 24.04) | NOT RUN, and no longer required (board, 2026-12-22): enforce mode on WSL is labelled "experimental, not verified on a real machine" |
+| macOS | PENDING (the board's run, in a temporary macOS virtual machine on the board's Mac, not on the Mac itself; board, 2026-12-22) |
 
-The four **unverified** marks in `docs/enforce-mode.md` stay until the captures settle them. The findings of the runs are applied to `docs/enforce-mode.md` (plan check M22) after the captures arrive.
+The four **unverified** marks in `docs/enforce-mode.md` stay until the captures settle them; WSL's stays in 2.0. The findings of the runs are applied to `docs/enforce-mode.md` (plan check M22) after the captures arrive.
 
 ## 5. Judged latency (N9)
 
@@ -110,7 +110,7 @@ Round 3 (final, 2026-12-19, `f07cd1a..c4c128c`): Gemini: all four round-2 items 
 
 The page `docs/contracts.md` describes the code; the signed draft (`21A-CONTRACTS-DRAFT.md`) says less in these places. None contradicts it, none changes a signed format or a decision, and each is fail-closed: none turns a `fail` or `unreadable` into `pass`. The list is Appendix B.5 of `ADR-004-v1-HISTORY.md` (18 items) plus two additions from the CTO's notes.
 
-**Count: 25 items (18 from B.5, 7 added), of which item 18 is fixed in this plan (plan 29c, `9facc8b`), so 24 stand. Items 21 and 22 were started by the board on 2026-12-18 ("start step 2"); items 1 to 22 were accepted by the board on 2026-12-19; items 23 to 25 come from review round 1 and wait for the board's sign-off.**
+**Count: 25 items (18 from B.5, 7 added), of which item 18 is fixed in this plan (plan 29c, `9facc8b`), so 24 stand. Items 21 and 22 were started by the board on 2026-12-18 ("start step 2"); items 1 to 22 were accepted by the board on 2026-12-19; items 23 to 25 come from review round 1 and were accepted by the board on 2026-12-21 to 22, item 25 with no exceptions in 2.0 and a clearer error text still to be built (`21-CONTEXT.md`, "Board decisions before the final 21A code").**
 
 | # | What the code does | Draft section | Source |
 |---|---|---|---|
@@ -163,6 +163,8 @@ Not in this list, because the code does what the draft says (the host-action rul
 
 **Answered by the board, 2026-12-19** (`21-CONTEXT.md`, "Board decisions at close-out"): 1 accept all 21; 2 any case; 3 dropped from watch; 4 keep, documented inert; 5 record the plan; 6 flip after the board's WSL and macOS runs; 7 folded into 1; 8 deferred to 2.1; 9 file the `progressToken` issue only, text shown first; 10 refuse at startup. Reviews: Gemini, then a fresh Claude pass.
 
+**Decided by the board, 2026-12-21 to 22** (`21-CONTEXT.md`, "Board decisions before the final 21A code", with acceptance criteria): (1) the WSL live run isn't required for question 6 or a release, and enforce mode on WSL is labelled experimental; (2) section 8 items 23 and 24 accepted; (3) item 25 accepted, its error to name the argument and the fix; (4) 21B: the tool server can run as its own OS user; (5) the SDK server and client peers go to `^2.6.0`; (6) the macOS run is done in a VM and recorded as one. So question 6 now waits for the macOS run alone, then the board's OK.
+
 **Standing stops** (plan 29 `board_checkpoint`, not questions): a judged-latency miss; a review finding that would change a signed contract or decision (none known yet); the merge of the phase PR into `main`.
 
 Answered already (2026-12-16, `21-CONTEXT.md`): Q1 (the refused list's additions, adopted in full), Q2 (the strict native header test), Q3 (the reference layout's home is root's, option (a)), declared programs (the per-upstream override), HTTP upstreams in 21B, the README roadmap keeps cluster mode.
@@ -185,13 +187,13 @@ Checked **2026-12-18** (the MRTR and tasks drafts, and the SDK release; the star
 - Server 2.6.0: `McpServer` no longer validates a non-final result (`input_required`, a task handle) against `outputSchema`; client 2.6.0 `callTool` with `allowInputRequired` returns `input_required` for tools that declare an `outputSchema`. Relevant to the MRTR prompt (Phase 18) only if a tool has an `outputSchema`; PENDING a test on 2.6.0.
 - Server 2.6.0: host and origin allowlist matching is case-insensitive and a string allowlist is read as one hostname. Relevant to the HTTP edge only if MCPack passes such lists to the SDK; PENDING a check.
 - Measured by 29b (section 7): client 2.6.0 delivers progress written in the same read as the result (4 of 4; 2.4.0 and 2.5.0 deliver 0); the unsafe-integer `progressToken` is still refused by the schema and dropped unanswered by the SDK server.
-- MCPack's peer floor stays `^2.4.0`; no change to that is made here.
+- MCPack's peer floor stayed `^2.4.0` when this was checked; the board raised it to `^2.6.0` on 2026-12-22 (to be built).
 
 ## 11. Phase 21B carry list
 
 Order set by the board (2026-12-16): HTTP upstreams first.
 
-1. **HTTP upstreams, the lead item of 21B's contracts draft** (board, 2026-12-16; `ROADMAP.md` 21B, success criterion 4): proxy mode to a remote MCP server at a fixed URL over HTTPS only, no redirects; the URL in root's config; the credential in the gate's private files, sent only to that URL and never logged or seen by the agent; the `upstream` check for a URL upstream; at-most-once against a server MCPack can't make deduplicate; `mcpack manifest pins` from a URL; a local HTTPS test server for the example and CI.
+1. **HTTP upstreams, the lead item of 21B's contracts draft** (board, 2026-12-16; `ROADMAP.md` 21B, success criterion 4): proxy mode to a remote MCP server at a fixed URL over HTTPS only, no redirects; the URL in root's config; the credential in the gate's private files, sent only to that URL and never logged or seen by the agent; the `upstream` check for a URL upstream; at-most-once against a server MCPack can't make deduplicate; `mcpack manifest pins` from a URL; a local HTTPS test server for the example and CI. With it (board, 2026-12-22): **the tool server can run as its own OS user**, without access to the gate's keys or journal (today a stdio upstream runs as the gate's user).
 2. **The response hook and sessions:** `RiskEngine.evaluateResponse` and `ResponseContext` (v1 section 0.4, provisional), the projection and the 1 s inline bound, pending markers and loss flags (combined draft items 21, 22, 28, 30), the session's idle time (item 16), retired content keys (item 24), and `CallContext.session`. Hook points are marked in stage 7, the `completed` record builder and `toBackend` (21A-06, 21A-24a).
 3. **Cross-tool rules:** the `FlowDetector`, the default extractor `mcpack-tokens@1` (item 14), `dataClasses` on tool rules and the rulebook's session and `flow` rules; the cross-agent data-flow tests (board Q9, Q10); fallback to 2.1 if the draft doesn't converge (board's call then).
 4. **The four guarantees' property tests** (item 10; board Q11): scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks; 10,000 seeded cases each, with a failing negative control.

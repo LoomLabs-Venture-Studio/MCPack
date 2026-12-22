@@ -414,3 +414,38 @@ The board answered `21A-PHASE-GATE.md` §9 in the terminal on 2026-12-19, each w
 10. **Allowlist entries with capital letters:** refused at startup (`MCPack: …`, host names in lower case), the same on every SDK.
 
 **Reviews (D-21-21):** a Gemini review of the whole diff against `main` in an isolated clone, then a fresh-context Claude pass on the separate-user check and the `_meta` rules; at most 3 rounds; only real-deployment findings block; close by subtraction.
+
+## Board decisions before the final 21A code (2026-12-21 to 22)
+
+Six decisions, given in the terminal. Where one differs from an earlier decision, this one applies.
+
+1. **WSL's live run is no longer required** for `sameUserCheckReady` or for a release (changes decision 6 of 2026-12-19, and Q14's "one run on WSL"). Enforce mode on WSL is labelled **"experimental, not verified on a real machine"**. The `wsl` check and `windowsSideTrusted` stay as they are. The macOS run is still required (decision 6 below).
+2. **Gate file section 8, items 23 and 24:** accepted.
+3. **Item 25 (an argument path that doesn't exist yet):** the rule is accepted as built, with no exceptions in 2.0. Its error must be clearer: name the argument and the fix (a folder owned by the gate's user). Texts only; no verdict changes. A per-argument override (`declaredArguments`) was considered and withdrawn: the upstream is spawned as the gate's own OS user (`src/transport/upstream-stdio.ts`), so a link an agent makes in an exempted path could expose the key file or overwrite the journal even if no code runs.
+4. **Phase 21B gains a requirement:** the tool server can run as its own OS user, without access to the gate's keys or journal. It goes with HTTP upstreams, first in 21B (`ROADMAP.md`, Phase 21B).
+5. **SDK minimum:** the `@modelcontextprotocol/server` and `@modelcontextprotocol/client` peers go from `^2.4.0` to `^2.6.0`.
+6. **The macOS live run** is done in a temporary macOS virtual machine on the board's Mac, and the gate record says it was a VM.
+
+### Acceptance criteria
+
+**Decision 1 (WSL label; docs only):**
+- [ ] `docs/enforce-mode.md` (the platforms section, the `windowsSideTrusted` and `wsl` rows' section, and the results table's WSL row) says enforce mode on WSL is "experimental, not verified on a real machine"; the WSL row says the run isn't required for 2.0, never that it passed.
+- [ ] `docs/enforce-live-run.md` marks the WSL leg optional and keeps its steps. README (with its copy `docs/docs.md`, `cmp` clean) and `docs/journal.md` carry the label wherever they send Windows users to WSL for enforce mode; the CHANGELOG lists the limit.
+- [ ] No change under `src/enforce/`: the `wsl` check, its statuses and `windowsSideTrusted` are untouched, and their tests pass unedited.
+
+**Decision 3 (item 25's error text; security code):**
+- [ ] The exact texts are appended to `21A-CONTRACTS-DRAFT.md` as an amendment, and the board confirms them before the code merges; §1.6's signed text isn't edited.
+- [ ] When a missing argument path causes the failure, the detail names the upstream's ID, the argument (its place in `args` and the path judged), the directory that fails and why, and the fix. This holds for all three checks that can report it: `upstream` (the directory is another user's), `mode` (`/tmp/out.json`: today the text names only `/tmp`, not the argument) and `owner`.
+- [ ] A failure with any other cause keeps its signed text byte for byte, one about the same directory reached another way included.
+- [ ] No verdict changes: the existing cases in `test/enforce-upstream.test.ts` and `test/enforce-paths.test.ts` keep their status and check ID; only the detail text of missing-argument cases moves.
+- [ ] Paths are display-escaped and cut as today. The text shows the path judged, never the rest of the argument or another argument (an argument can hold a credential).
+- [ ] New tests, each failing on the old text: `/tmp/out.json`; a path under another user's directory; a path under the gate user's directory that others can write; one part of a `:` list; a path inside a declared program's option.
+- [ ] `docs/enforce-mode.md`'s detail table and `docs/contracts.md` match the code.
+
+**Decision 5 (SDK minimum):**
+- [ ] The peer and dev ranges of `server` and `client` are `^2.6.0` in `package.json`, and those of `server` in `packages/mcpack-oidc/package.json` (it must share MCPack's copy); lockfiles regenerated with nothing unrelated moved; still no runtime dependencies. `@modelcontextprotocol/node` stays `^2.1.2` (2.1.2 accepts server `^2.4.0`, so it works with 2.6.0).
+- [ ] CI's SDK floor cell runs server 2.6.0, client 2.6.0 and node 2.1.2; the "latest 2.x" cell stays; SDK 1.x client jobs are untouched.
+- [ ] `test/progress-burst.test.ts` requires every same-read progress report to arrive (4 of 4), and the known limit goes from `docs/watch-mode.md` and the CHANGELOG. Tests or helpers that branch on 2.4 or 2.5 lose the dead branch.
+- [ ] The startup refusal of capital letters in `allowedHosts` and `allowedOrigins` stays (decision 10 of 2026-12-19).
+- [ ] README, `docs/docs.md`, `docs/enforce-mode.md`, `docs/enforce-live-run.md` (its pinned install), `packages/mcpack-oidc/README.md`, CLAUDE.md and the CHANGELOG's upgrade notes name `^2.6.0`. Historical records under `.planning/` keep the version they were run on.
+- [ ] The full suite, the rc18, rc19 and rc21a self-checks and `npm run example:e2e` pass on 2.6.0. This lands before the macOS live run and the judged latency runs, so both measure what ships; the `a58cc87` comparison runs on its own lockfile (SDK 2.4.0), and the gate record says so.
