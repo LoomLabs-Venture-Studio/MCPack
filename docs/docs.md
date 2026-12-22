@@ -118,9 +118,9 @@ Read more:
 - [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one stdio upstream, the environment it gets, and its limits.
 - The [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) "Upgrade notes (2.0.0 in progress)": every new config key and export, the known limits, and what changes when you upgrade from 1.x.
 
-**Requirements and limits of the journal.** A local filesystem (network filesystems, tmpfs and ramfs are refused), Linux or macOS (on Windows, run the server inside WSL), the system clocks of all copies within 5 seconds of each other, and every copy of a deployment on one machine: a hosted server runs one copy. Each gated call waits for one disk flush, shared with the calls beside it, so the added latency depends on the disk: the gate measures `fsync` at startup and warns when 1 ms plus twice its p99 passes 25 ms.
+**Requirements and limits of the journal.** A local filesystem (network filesystems, tmpfs and ramfs are refused), Linux or macOS (on Windows, run the server inside WSL; [enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md#platforms) on WSL is experimental, not verified on a real machine), the system clocks of all copies within 5 seconds of each other, and every copy of a deployment on one machine: a hosted server runs one copy. Each gated call waits for one disk flush, shared with the calls beside it, so the added latency depends on the disk: the gate measures `fsync` at startup and warns when 1 ms plus twice its p99 passes 25 ms.
 
-**Not in 2.0:** native Windows (run the server inside WSL) and copies of one deployment on several machines.
+**Not in 2.0:** native Windows (run the server inside WSL; enforce mode on WSL is experimental, not verified on a real machine) and copies of one deployment on several machines.
 
 ## What's New in v1.1 (Search & Observability)
 

@@ -1,12 +1,12 @@
 # A real-machine run of enforce mode (v2.0)
 
-This page is the runbook for the board's two real runs of [enforce mode](enforce-mode.md): one on WSL, one on macOS. Each run builds the reference layout on the machine, starts a gate through the documented grant and launcher, and must end with **a copy serving in enforce mode**: the startup line says the separate-OS-user check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script writes everything the review needs into one file with no secret in it.
+This page is the runbook for real runs of [enforce mode](enforce-mode.md) on two machines: macOS, which 2.0 requires, and WSL, which is **optional**. Enforce mode on WSL is **experimental, not verified on a real machine**. Each run builds the reference layout on the machine, starts a gate through the documented grant and launcher, and must end with **a copy serving in enforce mode**: the startup line says the separate-OS-user check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script writes everything the review needs into one file with no secret in it.
 
 > **Status.** v2.0 is in progress and not on npm yet. This is a test of the check on real machines, not a deployment guide: the accounts, files and grant it makes are for the test, and a [cleanup](#cleanup) section removes every one of them. Nothing is sent anywhere. The commands follow the repository's `separate-user` CI job. The parts that need no account and no root (the build, the package install, the keys, the manifest hash, the gate's start in watch mode, the launcher text, `mcpack enforce check` on a staged policy, the capture script on fixtures) were run on Linux as an ordinary user; everything that creates an account, edits `sudoers` or writes under `/opt`, `/srv`, `/etc` or `/private/var` has not run on a real machine, which is what these runs are for. The steps marked **unverified** are the ones with a known gap.
 
 ## Read this first
 
-- **Where to start.** The WSL machine: [The WSL run](#the-wsl-run). The Mac: [The macOS run](#the-macos-run). Each ends by sending you to the [common steps](#common-steps-both-machines), then the [capture](#step-14-capture-what-happened), the [record](#record-the-result) and the [cleanup](#cleanup).
+- **Where to start.** The Mac: [The macOS run](#the-macos-run). The WSL machine, if you choose to run it: [The WSL run](#the-wsl-run). Each ends by sending you to the [common steps](#common-steps-both-machines), then the [capture](#step-14-capture-what-happened), the [record](#record-the-result) and the [cleanup](#cleanup).
 - **Keep one terminal open for a whole run.** The variables and the three functions you paste first live in that terminal. If you close it, paste the leg's variables block and the functions block again. On macOS, type `bash` first: the commands are written for bash 3.2 or newer, and macOS's default shell is zsh.
 - **What it needs.** An administrator account (it uses `sudo`), network access, `git`, `curl`, and any Node 22.13 or newer with npm to build MCPack (your own Node; the gate gets its own, root-owned).
 - **No personal values.** Every value below is real and meant to be pasted as it is. The only choice is the branch, `MCPACK_BRANCH`, which is the phase branch until it merges (then `main`).
@@ -17,6 +17,8 @@ This page is the runbook for the board's two real runs of [enforce mode](enforce
 What the capture never does: read a key file, a token or a secret file; dump an environment (it reads the gate's environment variable **names** only); copy a line of a shape it doesn't know. It scans the finished text for key-shaped strings and, if it finds one, writes nothing.
 
 ## The WSL run
+
+**Optional:** 2.0 doesn't require this run. Until someone does it, enforce mode on WSL is **experimental, not verified on a real machine**.
 
 This machine is Ubuntu on WSL 2. Both sets of paths stay on the distribution's own Linux file system. This run also answers an open question ([the WSL paragraph](enforce-mode.md#platforms)): whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password. Until it is answered, WSL needs `windowsSideTrusted`, and so does this run.
 
@@ -408,7 +410,7 @@ The file is `capture.txt` in the directory it names. It holds the verdict; versi
 
 ## Record the result
 
-Send the capture file back with the one word for each leg: **"WSL pass"**, **"macOS pass"**, or the failing check's output. The result is recorded in [the enforce page's table](enforce-mode.md#trying-it-on-your-machine) (date, commit, result), and the marks that say **unverified** stay in the page until its row says pass. Nothing in this runbook sets a release flag: `sameUserCheckReady` stays `false` until the board accepts the runs.
+Send the capture file back with the one word for each leg you ran: **"macOS pass"**, **"WSL pass"** (optional leg), or the failing check's output. The result is recorded in [the enforce page's table](enforce-mode.md#trying-it-on-your-machine) (date, commit, result), and the marks that say **unverified** stay in the page until its row says pass. Nothing in this runbook sets a release flag: `sameUserCheckReady` stays `false` until the board accepts the runs.
 
 ## Cleanup
 

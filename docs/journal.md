@@ -94,11 +94,11 @@ Startup refuses a journal directory on (Linux, detected from `statfs`):
 
 overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either.
 
-**Native Windows** is refused: run the server inside WSL. A deployment with a rulebook or a risk engine refuses to start on native Windows even without `journal.dir`, with the same pointer.
+**Native Windows** is refused: run the server inside WSL ([enforce mode](enforce-mode.md#platforms) on WSL is experimental, not verified on a real machine). A deployment with a rulebook or a risk engine refuses to start on native Windows even without `journal.dir`, with the same pointer.
 
 ### Windows through WSL
 
-The journal, its locks and the approver socket are POSIX-only in 2.0, so on Windows the server runs inside WSL (WSL 2), and a Windows client starts it through `wsl.exe`. For a stdio server in Claude Desktop or Cursor, the entry runs a shell inside the distribution, changes to the server's directory and starts it:
+The journal, its locks and the approver socket are POSIX-only in 2.0, so on Windows the server runs inside WSL (WSL 2), and a Windows client starts it through `wsl.exe`. [Enforce mode](enforce-mode.md#platforms) on WSL is **experimental, not verified on a real machine**. For a stdio server in Claude Desktop or Cursor, the entry runs a shell inside the distribution, changes to the server's directory and starts it:
 
 ```json
 {

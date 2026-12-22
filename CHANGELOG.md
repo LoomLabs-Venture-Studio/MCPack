@@ -491,6 +491,10 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **`docs/enforce-mode.md`, `docs/watch-mode.md` and a docs test (21A-27c).** The operator pages, a check that every docs link and anchor resolves (`test/docs-links.test.ts`), and a check that the pages name every check, group, option, name and refused program the code holds. `docs/contracts.md` states Phase 21A as built (21A-27b; `test/contracts-doc.test.ts`). `docs/live-test.md` is the runbook for testing the `_meta` design with real clients (`npx tsx test/harness/rc21a-self-check.ts`).
 - **A `separate-user` CI job** runs the gate as its own OS user, started by an agent on another account through one grant, on a throwaway `ubuntu-24.04` runner: the reference layout, `sudo` and `doas` vectors compared with the real tools, the plan, hold, approval and one run on approval over HTTPS through a TLS proxy that runs as the gate's user, a same-user client refused naming `ancestor_user`, and a declared Perl upstream. A systemd service and a macOS account run are spikes and never gate CI. `sameUserCheckReady` stays `false` until the board reads the job.
 
+#### Known limits
+
+- **Enforce mode on WSL is experimental, not verified on a real machine.** The `wsl` check and `windowsSideTrusted` work as described in [`docs/enforce-mode.md`](./docs/enforce-mode.md#platforms), but no real run on WSL has been done, and 2.0 doesn't require one.
+
 ## [1.1.1] - 2026-12-06
 
 Hygiene and security patch. The runtime changes are the role-resolution fixes under Security and the `getAnalytics()` and `search_tools` `limit` fixes under Fixed. Read the upgrade note before updating: some configurations that started under 1.1.0 now fail at setup. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no runtime dependencies were added or changed; dev dependencies were updated (see Dependencies/CI). `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.

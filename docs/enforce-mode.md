@@ -30,7 +30,7 @@ The check reads what the machine says: user IDs, groups, file owners and modes, 
 | `startedOnlyThroughLauncher` | The gate is started only through `launcher`. |
 | `toolsCannotActAsGateUser` | No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user. A proxy upstream and a build-mode handler run as that user, so a filesystem or shell tool served through the gate could otherwise reach the journal and the key file within the rulebook's rules. |
 | `approvalsFromElsewhere` | Approvals come from another device, or an account no agent uses. |
-| `windowsSideTrusted` | WSL only, and required there: every Windows account that can start processes in this distribution is trusted. |
+| `windowsSideTrusted` | WSL only, and required there: every Windows account that can start processes in this distribution is trusted. Enforce mode on WSL is **experimental, not verified on a real machine**. |
 
 Limits you should know before you rely on it:
 
@@ -248,7 +248,7 @@ Every other check fails closed. A file that may legitimately not exist and doesn
 | `developer_approver` | `config.developerApprover` is set. The option is inert in 2.0: enforce refuses to start with it, and a watch copy makes no holds, so it approves nothing. It is kept for 2.1's same-user work | |
 | `declaration` | `config.enforce` isn't given, or a required statement isn't `true` | |
 
-`wsl` is `pass` on macOS. Native Windows is refused before any check runs. A gate reparented to PID 1 (or a subreaper) shows no starter, and one in a PID namespace sees only that namespace: the declaration covers both.
+Enforce mode on WSL is **experimental, not verified on a real machine** ([Platforms](#platforms)). `wsl` is `pass` on macOS. Native Windows is refused before any check runs. A gate reparented to PID 1 (or a subreaper) shows no starter, and one in a PID namespace sees only that namespace: the declaration covers both.
 
 ### What each failure says
 
@@ -472,9 +472,9 @@ Defaults env_keep += "MAIL"
 
 **macOS** needs a root-owned Node and a layout outside Homebrew's prefix (Homebrew's belongs to the administrator who installed it, who can write it, so Node fails `owner`). Install Node for the gate from the official release archive, unpacked by root into a root-owned directory (`sudo tar -xzf node-v22.23.3-darwin-arm64.tar.gz -C /opt/mcpack-gate/node --strip-components 1`, then `chown -R root:wheel` and `chmod -R go-w`), so `command[0]` is `/opt/mcpack-gate/node/bin/node`. Put the code there too, the launcher in a root-owned directory such as `/opt/mcpack-gate/bin` (not `/usr/local`, where Homebrew lives), and the private files under a root-owned parent (`/var/mcpack-gate`: `/var` is a root-owned link to `/private/var`, which the path check allows). Fix the stock `sudoers` line above, then run `mcpack enforce check` as the gate's user. **macOS is unverified:** MCPack's authors have not run these steps on a Mac, and the CI job's macOS run only tries account creation as a spike.
 
-**WSL** (Windows through WSL 2): keep both sets of paths on the distribution's own Linux file system, not under `/mnt/c` (a `drvfs` or `9p` mount reports owners and modes Linux doesn't enforce, and `owner` fails there). The check marks WSL by its kernel release, `/proc/version`, a `WSLInterop` entry or `/run/WSL`, and `wsl` is `declared` only with `windowsSideTrusted`: you vouch that every Windows account that can start processes in the distribution is trusted. **Unverified:** whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password (`wsl.exe -u <user>`). Until it is verified, WSL needs `windowsSideTrusted`, and this page makes no claim for WSL beyond that.
+**WSL** (Windows through WSL 2): enforce mode on WSL is **experimental, not verified on a real machine**. Keep both sets of paths on the distribution's own Linux file system, not under `/mnt/c` (a `drvfs` or `9p` mount reports owners and modes Linux doesn't enforce, and `owner` fails there). The check marks WSL by its kernel release, `/proc/version`, a `WSLInterop` entry or `/run/WSL`, and `wsl` is `declared` only with `windowsSideTrusted`: you vouch that every Windows account that can start processes in the distribution is trusted. **Unverified:** whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password (`wsl.exe -u <user>`). Until it is verified, WSL needs `windowsSideTrusted`, and this page makes no claim for WSL beyond that.
 
-**Native Windows** isn't supported; the journal is POSIX only. Run the server inside WSL.
+**Native Windows** isn't supported; the journal is POSIX only. Run the server inside WSL, where enforce mode is **experimental, not verified on a real machine**.
 
 ### A service manager
 
@@ -492,13 +492,13 @@ On macOS the equivalent is a root-owned property list in `/Library/LaunchDaemons
 
 ## Trying it on your machine
 
-[A real-machine run of enforce mode](enforce-live-run.md) is the runbook for building this page's reference layout on a real WSL machine and a real Mac, starting a gate through the grant and the launcher, and ending with a copy serving in enforce mode: the startup line says the check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script collects the evidence into one file with no secret in it, and a cleanup section removes every test account, file and grant. It is run by hand by the board (CI can't create macOS accounts or WSL's own account rules).
+[A real-machine run of enforce mode](enforce-live-run.md) is the runbook for building this page's reference layout on a real WSL machine (optional) and a real Mac, starting a gate through the grant and the launcher, and ending with a copy serving in enforce mode: the startup line says the check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script collects the evidence into one file with no secret in it, and a cleanup section removes every test account, file and grant. It is run by hand by the board (CI can't create macOS accounts or WSL's own account rules).
 
-The marks that say **unverified** on this page (WSL's Windows-side start, macOS, a service file) stay until the matching row below says `pass`. A row is filled in from the capture file the run writes.
+The marks that say **unverified** on this page (WSL's Windows-side start, macOS, a service file) stay until the matching row below says `pass`. A row is filled in from the capture file the run writes. The WSL run isn't required for 2.0: enforce mode on WSL is **experimental, not verified on a real machine**.
 
 | Machine | What the run settles | Result | Date | MCPack commit | Capture |
 |---|---|---|---|---|---|
-| WSL 2 (Ubuntu) | Whether a Windows-side process can start a process as a chosen Linux user without a password (`wsl.exe -u`); the reference layout and launcher under real `sudo`; enforce mode with `windowsSideTrusted` | not run | | | |
+| WSL 2 (Ubuntu) | Whether a Windows-side process can start a process as a chosen Linux user without a password (`wsl.exe -u`); the reference layout and launcher under real `sudo`; enforce mode with `windowsSideTrusted`. Not required for 2.0; experimental, not verified on a real machine | not run | | | |
 | macOS (Apple Silicon) | The layout under `/private/var`, accounts made with `dscl`, the stock `sudoers` edit that removes `HOME` from `env_keep`, the root-owned Node archive; enforce mode with `wsl` `pass` | not run | | | |
 
 A service file (`launcher.serviceFile`) isn't part of these runs and stays **unverified**.
@@ -544,7 +544,7 @@ The same facts are in `handle.metrics().copy`: `mode` (`'enforce'` with `config.
 
 ## Not in this release
 
-- Native Windows. Use WSL.
+- Native Windows. Use WSL, where enforce mode is experimental, not verified on a real machine.
 - Copies of one deployment on several machines: every copy of a deployment runs on one machine and shares one `journal.dir`.
 - Screening of a tool's response. Watch mode and enforce mode decide on the request.
 - A Python-aware program form: a Python upstream runs in enforce mode as a [declared program](#declared-programs).
