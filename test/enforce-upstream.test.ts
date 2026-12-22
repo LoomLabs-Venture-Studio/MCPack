@@ -276,6 +276,14 @@ const PASS: Outcome = { upstream: 'pass', owner: 'pass', mode: 'pass' };
 
 const D = UPSTREAM_DETAIL;
 
+// The draft's amendment of 2026-12-22 (21A-fix19), written out: what a missing argument's failure says.
+const FIX = "use a folder owned by the gate's user that no one else can write to";
+/** Text 1 (`upstream`): the nearest existing directory `dir` is user `uid`'s. */
+const createdIn = (id: string, index: number, path: string, dir: string, uid = AGENT): string =>
+  `upstream "${id}": args[${index}] (${path}) would be created in ${dir}, which belongs to user ${uid}: ${FIX}`;
+/** Text 2 (`mode`, `owner`): what follows §1.6's text. */
+const createdThere = (id: string, index: number, path: string): string => `; upstream "${id}" args[${index}] (${path}) would be created there: ${FIX}`;
+
 // ─── The texts ─────────────────────────────────────────────────────────────────
 
 describe('EN-13b-0: §1.6\'s texts for upstream, word for word', () => {
@@ -288,6 +296,9 @@ describe('EN-13b-0: §1.6\'s texts for upstream, word for word', () => {
     expect(D.option('files', '-e')).toBe('upstream "files": Node option -e isn\'t on the allow-list');
     expect(D.entry('files', '/x')).toBe('upstream "files": its entry point /x isn\'t inside config.enforce.upstreamCode');
     expect(D.argument('files', '/x', 7)).toBe('upstream "files": its argument /x belongs to user 7');
+    expect(D.missingArgument('files', 2, '/x/y', '/x', 7)).toBe(
+      'upstream "files": args[2] (/x/y) would be created in /x, which belongs to user 7: use a folder owned by the gate\'s user that no one else can write to',
+    );
     expect(D.env('files', 'NODE_OPTIONS')).toBe('upstream "files": env names NODE_OPTIONS, a launch-sensitive variable');
     expect(D.unexaminable('files', '/x', 'EACCES')).toBe('upstream "files": /x can\'t be examined (EACCES)');
     expect(Object.isFrozen(D)).toBe(true);
@@ -752,17 +763,21 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
   // an argument split on `:` is resolved, and a missing one is judged by its nearest existing directory, by owner.
   describe('21A-fix17: each part of an argument; a missing one is judged by its nearest existing directory', () => {
     const tmp = (fs: FakeFs = healthy()): FakeFs => fs.dir('/tmp', 0, 0o1777);
-    const writable: Outcome = { upstream: 'pass', owner: 'pass', mode: '/tmp is writable by group or others' };
+    const writable = (index: number, path: string): Outcome => ({
+      upstream: 'pass',
+      owner: 'pass',
+      mode: `/tmp is writable by group or others${createdThere('files', index, path)}`,
+    });
 
     it('the review\'s cases: under a world-writable /tmp, one level down or two, fails mode, as an existing file does', () => {
       expect(judge(tmp().file('/tmp/up.json', GATE, 0o600), after('--config', '/tmp/up.json')).mode).toBe('/tmp is writable by group or others');
-      expect(judge(tmp(), after('--config', '/tmp/up.json'))).toEqual(writable);
-      expect(judge(tmp(), after('--config', '/tmp/a/b.json'))).toEqual(writable);
+      expect(judge(tmp(), after('--config', '/tmp/up.json'))).toEqual(writable(2, '/tmp/up.json'));
+      expect(judge(tmp(), after('--config', '/tmp/a/b.json'))).toEqual(writable(2, '/tmp/a/b.json'));
     });
 
     it('another user\'s nearest directory fails upstream, naming the argument: one level down or two', () => {
-      expect(judge(healthy(), after('/home/agent/x.json')).upstream).toBe(D.argument('files', '/home/agent/x.json', AGENT));
-      expect(judge(healthy(), after('/home/agent/a/b.json')).upstream).toBe(D.argument('files', '/home/agent/a/b.json', AGENT));
+      expect(judge(healthy(), after('/home/agent/x.json')).upstream).toBe(createdIn('files', 1, '/home/agent/x.json', '/home/agent'));
+      expect(judge(healthy(), after('/home/agent/a/b.json')).upstream).toBe(createdIn('files', 1, '/home/agent/a/b.json', '/home/agent'));
     });
 
     it('a list is split on `:`: a relative or empty first part no longer hides the rest', () => {
@@ -770,8 +785,8 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
       for (const list of ['.:/home/agent/evil.jar', 'lib:/home/agent/evil.jar', ':/home/agent/evil.jar', '/opt/mcpack-upstream/server.js:/home/agent/evil.jar']) {
         expect(judge(jar(), after('-cp', list, 'Main')).upstream, list).toBe(D.argument('files', '/home/agent/evil.jar', AGENT));
       }
-      expect(judge(tmp(), after('-cp', 'app.jar:/tmp/evil.jar', 'Main'))).toEqual(writable);
-      expect(judge(healthy(), after('/nowhere:/home/agent/later.jar')).upstream).toBe(D.argument('files', '/home/agent/later.jar', AGENT));
+      expect(judge(tmp(), after('-cp', 'app.jar:/tmp/evil.jar', 'Main'))).toEqual(writable(2, '/tmp/evil.jar'));
+      expect(judge(healthy(), after('/nowhere:/home/agent/later.jar')).upstream).toBe(createdIn('files', 1, '/home/agent/later.jar', '/home/agent'));
       // The whole is judged too: a file whose name holds `:`.
       expect(judge(healthy().file('/srv/mcpack-gate/a:b', AGENT), after('/srv/mcpack-gate/a:b')).upstream).toBe(D.argument('files', '/srv/mcpack-gate/a:b', AGENT));
       expect(judge(healthy().file('/opt/mcpack-upstream/a.jar'), after('/opt/mcpack-upstream/a.jar:lib:/opt/mcpack-upstream/server.js'))).toEqual(PASS);
@@ -779,9 +794,13 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
 
     it('a missing relative argument is judged where it resolves: under a directory the agent can write, it fails', () => {
       const data = (uid: number): FakeFs => healthy().dir('/srv/mcpack-gate/data', uid, 0o777);
-      expect(judge(data(AGENT), after('--config', 'data/up.json')).upstream).toBe(D.argument('files', '/srv/mcpack-gate/data/up.json', AGENT));
-      expect(judge(data(0), after('--config', 'data/up.json'))).toEqual({ upstream: 'pass', owner: 'pass', mode: '/srv/mcpack-gate/data is writable by group or others' });
-      expect(judge(tmp(), after('../../tmp/x'))).toEqual(writable);
+      expect(judge(data(AGENT), after('--config', 'data/up.json')).upstream).toBe(createdIn('files', 2, '/srv/mcpack-gate/data/up.json', '/srv/mcpack-gate/data'));
+      expect(judge(data(0), after('--config', 'data/up.json'))).toEqual({
+        upstream: 'pass',
+        owner: 'pass',
+        mode: `/srv/mcpack-gate/data is writable by group or others${createdThere('files', 2, '/srv/mcpack-gate/data/up.json')}`,
+      });
+      expect(judge(tmp(), after('../../tmp/x'))).toEqual(writable(1, '/srv/mcpack-gate/../../tmp/x'));
     });
 
     // 21A-fix18 (review round 3, R3-1): the gate user's nearest directory is judged through the missing path below it,
@@ -789,8 +808,15 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
     it('root\'s nearest directory joins the trusted set; under the gate user\'s, the first missing path the private set', () => {
       const args = after('/etc/later.json', '/srv/mcpack-gate/private/out.json');
       const launch = upstreamLaunch(inputOf([{ ...UPSTREAM, ...args }]), healthy().dir('/etc').io());
-      expect(launch.trusted).toContainEqual({ path: '/etc', kind: 'leaf' });
-      expect(launch.private).toEqual([{ path: '/srv/mcpack-gate/private/out.json', kind: 'leaf', mayBeMissing: true }]);
+      expect(launch.trusted).toContainEqual({ path: '/etc', kind: 'leaf', missingArgument: { upstream: 'files', index: 1, path: '/etc/later.json' } });
+      expect(launch.private).toEqual([
+        {
+          path: '/srv/mcpack-gate/private/out.json',
+          kind: 'leaf',
+          mayBeMissing: true,
+          missingArgument: { upstream: 'files', index: 2, path: '/srv/mcpack-gate/private/out.json' },
+        },
+      ]);
       expect(launch.trusted.some((entry) => entry.path.endsWith('.json'))).toBe(false);
       expect(judge(healthy().dir('/etc'), args)).toEqual(PASS);
     });
@@ -799,14 +825,15 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
       // systemd's StateDirectory= (0755 by default); the upstream creates its database there on its first start.
       const state = (perm: number): FakeFs => healthy().dir('/var/lib/mcp-up', GATE, perm);
       const db = after('--db', '/var/lib/mcp-up/db.sqlite');
+      const open = `/var/lib/mcp-up is writable by group or others${createdThere('files', 2, '/var/lib/mcp-up/db.sqlite')}`;
       expect(judge(state(0o755).file('/var/lib/mcp-up/db.sqlite', GATE, 0o600), db)).toEqual(PASS);
       expect(judge(state(0o755), db)).toEqual(PASS);
       expect(judge(state(0o755), after('--db', '/var/lib/mcp-up/cache/db.sqlite'))).toEqual(PASS);
       for (const perm of [0o775, 0o757, 0o777]) {
-        expect(judge(state(perm), db), perm.toString(8)).toEqual({ upstream: 'pass', owner: 'pass', mode: '/var/lib/mcp-up is writable by group or others' });
+        expect(judge(state(perm), db), perm.toString(8)).toEqual({ upstream: 'pass', owner: 'pass', mode: open });
       }
       // Root's nearest directory is unchanged: a trusted leaf, not writable by group or others.
-      expect(judge(healthy().dir('/var/lib/mcp-up', 0, 0o775), db).mode).toBe('/var/lib/mcp-up is writable by group or others');
+      expect(judge(healthy().dir('/var/lib/mcp-up', 0, 0o775), db).mode).toBe(open);
     });
 
     it('honest arguments pass: a route, a file in a directory the program creates, a file inside a code tree, words, a URL', () => {
@@ -818,7 +845,7 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
       // The gate user's nearest directory is judged as a component (21A-fix18): readable by others passes, writable fails.
       expect(judge(gate(0o755), after('--db', '/var/lib/mcpack-gate/cache/index.sqlite'))).toEqual(PASS);
       expect(judge(gate(0o775), after('--db', '/var/lib/mcpack-gate/cache/index.sqlite')).mode).toBe(
-        '/var/lib/mcpack-gate is writable by group or others',
+        `/var/lib/mcpack-gate is writable by group or others${createdThere('files', 2, '/var/lib/mcpack-gate/cache/index.sqlite')}`,
       );
     });
 
@@ -833,7 +860,7 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
 
     it('through links: a broken link is followed; a link or a directory on the way is judged by owner', () => {
       // A broken link leads where it points.
-      expect(judge(tmp().link('/etc/up/conf.json', '/tmp/evil.json'), after('/etc/up/conf.json'))).toEqual(writable);
+      expect(judge(tmp().link('/etc/up/conf.json', '/tmp/evil.json'), after('/etc/up/conf.json'))).toEqual(writable(1, '/etc/up/conf.json'));
       expect(judge(healthy().dir('/etc/app').link('/etc/up/conf.json', '/etc/app/later.json'), after('/etc/up/conf.json'))).toEqual(PASS);
       // macOS's layout: /var a root link to private/var, the gate user's 0700 directory there.
       const mac = (): FakeFs => healthy().dir('/private/var/mcpack-gate', GATE, 0o700).link('/var', 'private/var');
@@ -854,7 +881,7 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
       expect(judge(lib(), after('file:///home/agent/lib')).upstream).toBe(D.argument('files', '///home/agent/lib', AGENT));
       expect(judge(lib(), after('postgres://db.example:5432/app'))).toEqual(PASS);
       // A host that names a directory failing the rule: `//tmp/x` is `/tmp/x`.
-      expect(judge(tmp(), after('http://tmp/x'))).toEqual(writable);
+      expect(judge(tmp(), after('http://tmp/x'))).toEqual(writable(1, '//tmp/x'));
     });
   });
 
@@ -883,6 +910,144 @@ describe('EN-13b-5: the program\'s own arguments (§1.3)', () => {
     expect(judge(fs, after('/home/agent/notes.txt')).upstream).toBe(D.unexaminable('files', '/home/agent', 'EACCES'));
     const input = { ...inputOf([{ ...UPSTREAM, ...after('/home/agent/notes.txt') }]), subject: { uid: AGENT } };
     expect(upstreamLaunch(input, healthy().io()).private).toEqual([{ path: '/home/agent/notes.txt', kind: 'leaf' }]);
+  });
+});
+
+// ─── A missing argument's failure names it (21A-fix19) ─────────────────────────
+
+describe('21A-fix19: a missing argument\'s failure names the argument, its place and the fix (amendment of 2026-12-22)', () => {
+  const SERVER = '/opt/mcpack-upstream/server.js';
+  const tmp = (fs: FakeFs = healthy()): FakeFs => fs.dir('/tmp', 0, 0o1777);
+  const TMP = '/tmp is writable by group or others';
+  const withArgs = (fs: FakeFs, ...args: string[]): Outcome => judge(fs, { args: [SERVER, ...args] });
+  const declared = (fs: FakeFs, ...args: string[]): Outcome => judge(fs, { ...BILLING, args }, declaring(BILLING_DECLARED));
+
+  it('/tmp/out.json: mode names the argument, as the amendment\'s example prints it', () => {
+    expect(withArgs(tmp(), '--out', '/tmp/out.json')).toEqual({
+      upstream: 'pass',
+      owner: 'pass',
+      mode: '/tmp is writable by group or others; upstream "files" args[2] (/tmp/out.json) would be created there: use a folder owned by the gate\'s user that no one else can write to',
+    });
+  });
+
+  it('under another user\'s directory: upstream names the argument and the directory', () => {
+    expect(withArgs(healthy(), '/home/agent/new/x.json').upstream).toBe(
+      'upstream "files": args[1] (/home/agent/new/x.json) would be created in /home/agent, which belongs to user 1991: use a folder owned by the gate\'s user that no one else can write to',
+    );
+  });
+
+  it('under the gate user\'s directory that others can write: mode', () => {
+    expect(withArgs(healthy().dir('/var/lib/up', GATE, 0o775), '/var/lib/up/db').mode).toBe(
+      `/var/lib/up is writable by group or others${createdThere('files', 1, '/var/lib/up/db')}`,
+    );
+  });
+
+  it('one part of a `:` list: that part alone, never the rest of the argument', () => {
+    const list = `${SERVER}:/tmp/later.jar:token=s3cret`;
+    expect(withArgs(tmp(), '-cp', list).mode).toBe(`${TMP}${createdThere('files', 2, '/tmp/later.jar')}`);
+    expect(withArgs(healthy(), '-cp', `${SERVER}:/home/agent/later.jar:token=s3cret`).upstream).toBe(
+      createdIn('files', 2, '/home/agent/later.jar', '/home/agent'),
+    );
+  });
+
+  it('a path inside a declared program\'s option: the path alone, never the option', () => {
+    const out = declared(withPerl(tmp()), '/opt/billing/server.pl', '--s3cret=/tmp/later.json');
+    expect(out.mode).toBe(`${TMP}${createdThere('billing', 1, '/tmp/later.json')}`);
+    const agents = declared(withPerl(), '-Ms3cret=/home/agent/later', '/opt/billing/server.pl');
+    expect(agents.upstream).toBe(createdIn('billing', 0, '/home/agent/later', '/home/agent'));
+    expect(JSON.stringify([out, agents])).not.toContain('s3cret');
+  });
+
+  it('the place is the one in args as configured: the Node form\'s options, `--` and entry point count; the native form starts at 0', () => {
+    const args = ['--no-warnings', '--title=up', '--', SERVER, 'stdio', '/tmp/out.json'];
+    expect(judge(tmp(), { args }).mode).toBe(`${TMP}${createdThere('files', 5, '/tmp/out.json')}`);
+    expect(judge(healthy(), { args: [...args.slice(0, 5), '/home/agent/x'] }).upstream).toBe(createdIn('files', 5, '/home/agent/x', '/home/agent'));
+    const command = '/opt/tools/files-server';
+    expect(judge(tmp().program(command), { command, args: ['/tmp/out.json'] }, withCode([command])).mode).toBe(`${TMP}${createdThere('files', 0, '/tmp/out.json')}`);
+  });
+
+  it('above the nearest directory: owner and mode name the directory that fails, and the argument', () => {
+    // Root's directory below the agent's, and below one others can write.
+    const below = healthy().dir('/home/agent/out', 0);
+    expect(withArgs(below, '/home/agent/out/x.json')).toEqual({
+      upstream: 'pass',
+      owner: `/home/agent belongs to user ${AGENT}${createdThere('files', 1, '/home/agent/out/x.json')}`,
+      mode: 'pass',
+    });
+    expect(withArgs(tmp().dir('/tmp/out', 0), '/tmp/out/x.json').mode).toBe(`${TMP}${createdThere('files', 1, '/tmp/out/x.json')}`);
+    // The gate user's directory there: the private set's walk.
+    expect(withArgs(healthy().dir('/home/agent/gate', GATE, 0o700), '/home/agent/gate/x.json').owner).toBe(
+      `/home/agent belongs to user ${AGENT}${createdThere('files', 1, '/home/agent/gate/x.json')}`,
+    );
+  });
+
+  it('a macOS ACL on the nearest directory or above it, root\'s or the gate user\'s', () => {
+    const acl = (fs: FakeFs, at: string, ...args: string[]): string => {
+      const io: EnforceIo = {
+        ...fs.io({ platform: 'darwin' }),
+        macAcls: (queries) => new Map(queries.map(({ path }) => [path, path === at ? [' 0: group:staff allow add_file'] : []])),
+      };
+      return runEnforceCheck(inputOf([{ ...UPSTREAM, args: [SERVER, ...args] }]), io)[CHECK_IDS.indexOf('mode')]!.detail;
+    };
+    const fs = (): FakeFs => healthy().dir('/data/root').dir('/data/gate', GATE, 0o755);
+    const said = (at: string): string => `${at} has an ACL entry allowing another user or group`;
+    expect(acl(fs(), '/data/root', '/data/root/x')).toBe(`${said('/data/root')}${createdThere('files', 1, '/data/root/x')}`);
+    expect(acl(fs(), '/data/gate', '/data/gate/x')).toBe(`${said('/data/gate')}${createdThere('files', 1, '/data/gate/x')}`);
+    expect(acl(fs(), '/data', '/data/gate/x')).toBe(`${said('/data')}${createdThere('files', 1, '/data/gate/x')}`);
+    // Queued first for another reason (the gate's own code), it keeps the signed text; so does an existing argument.
+    expect(acl(fs(), '/opt', '/opt/later')).toBe(said('/opt'));
+    expect(acl(fs().file('/data/root/x'), '/data/root', '/data/root/x')).toBe(said('/data/root'));
+  });
+
+  it('the ID and the path are display-escaped, once', () => {
+    const id = 'fi\u202eles';
+    const args = [SERVER, '/tmp/a\u202e\\b'];
+    expect(judge(tmp(), { id, args }).mode).toBe(`${TMP}${createdThere('fi\\u{202e}les', 1, '/tmp/a\\u{202e}\\\\b')}`);
+    expect(judge(healthy(), { id, args: [SERVER, '/home/agent/a\u202eb'] }).upstream).toBe(createdIn('fi\\u{202e}les', 1, '/home/agent/a\\u{202e}b', '/home/agent'));
+  });
+
+  it('two arguments, or two upstreams, under one directory: the first in the walk\'s order is named', () => {
+    expect(withArgs(tmp(), '/tmp/a', '/tmp/b').mode).toBe(`${TMP}${createdThere('files', 1, '/tmp/a')}`);
+    const upstreams = [UPSTREAM, { ...UPSTREAM, id: 'second', args: [SERVER, '/tmp/b'] }];
+    expect(runEnforceCheck(inputOf(upstreams), tmp().io())[CHECK_IDS.indexOf('mode')]!.detail).toBe(`${TMP}${createdThere('second', 1, '/tmp/b')}`);
+  });
+
+  describe('every other failure keeps §1.6\'s text, byte for byte', () => {
+    it('the same directory failing first for another reason: the working directory, an existing argument, a config.enforce path', () => {
+      const open = (): FakeFs => healthy().dir('/data', 0, 0o777);
+      const text = '/data is writable by group or others';
+      expect(judge(open(), { cwd: '/data', args: [SERVER, '/data/x', 'y'] }).mode).toBe(text);
+      expect(withArgs(open().file('/data/there'), '/data/there', '/data/x').mode).toBe(text);
+      expect(judge(open().file('/data/own', GATE, 0o600), { args: [SERVER, '/data/x'] }, { ...REFERENCE, paths: ['/data/own'] }).mode).toBe(text);
+    });
+
+    it('an existing argument', () => {
+      expect(withArgs(tmp().file('/tmp/out.json'), '/tmp/out.json').mode).toBe(TMP);
+      expect(withArgs(healthy(), '/home/agent/notes.txt').upstream).toBe(`upstream "files": its argument /home/agent/notes.txt belongs to user ${AGENT}`);
+    });
+
+    it('a directory passed on the way and left again', () => {
+      expect(withArgs(tmp(), '/tmp/../srv/later.json').mode).toBe(TMP);
+      expect(withArgs(healthy(), '/home/agent/../../srv/later.json').upstream).toBe(
+        `upstream "files": its argument /home/agent/../../srv/later.json belongs to user ${AGENT}`,
+      );
+    });
+
+    it('a path through a file', () => {
+      expect(withArgs(tmp().file('/tmp/f'), '/tmp/f/x').mode).toBe(TMP);
+      expect(withArgs(healthy(), '/home/agent/notes.txt/x').upstream).toBe(`upstream "files": its argument /home/agent/notes.txt/x belongs to user ${AGENT}`);
+    });
+
+    it('a broken link another user owns', () => {
+      expect(withArgs(healthy().link('/etc/lnk', '/etc/later', AGENT), '/etc/lnk').upstream).toBe(`upstream "files": its argument /etc/lnk belongs to user ${AGENT}`);
+    });
+
+    it('another path\'s failure beside a missing argument that passes', () => {
+      expect(withArgs(healthy().file('/etc/open.conf', 0, 0o666), '/etc/later', '/etc/open.conf').mode).toBe('/etc/open.conf is writable by group or others');
+      expect(withArgs(healthy().file('/opt/mcpack-upstream/lib/evil.js', AGENT), '/opt/mcpack-upstream/lib/later').owner).toBe(
+        `/opt/mcpack-upstream/lib/evil.js belongs to user ${AGENT}, not root`,
+      );
+    });
   });
 });
 
@@ -1480,8 +1645,10 @@ describe('EN-29a-1: an absolute path inside a declared upstream\'s option is jud
 
   it('a missing path is judged as for an argument (21A-fix17): its nearest existing directory decides', () => {
     expect(run(['/opt/billing/server.pl', '--prefix=/api', '--base-path=/api/v1', '--data=/srv/mcpack-gate/missing/x'], machine())).toEqual(passing());
-    expect(run(['/opt/billing/server.pl', '--out=/tmp/later.json'], machine().dir('/tmp', 0, 0o1777)).mode).toBe('/tmp is writable by group or others');
-    expect(run(['/opt/billing/server.pl', '-I/home/agent/later'], machine()).upstream).toBe(D.argument('billing', '/home/agent/later', AGENT));
+    expect(run(['/opt/billing/server.pl', '--out=/tmp/later.json'], machine().dir('/tmp', 0, 0o1777)).mode).toBe(
+      `/tmp is writable by group or others${createdThere('billing', 1, '/tmp/later.json')}`,
+    );
+    expect(run(['/opt/billing/server.pl', '-I/home/agent/later'], machine()).upstream).toBe(createdIn('billing', 1, '/home/agent/later', '/home/agent'));
     expect(run(['/opt/billing/server.pl', '-I/opt/billing/server.pl/x'], machine())).toEqual(passing());
   });
 

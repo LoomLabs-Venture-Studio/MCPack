@@ -74,6 +74,21 @@ export interface PathIo {
 }
 
 /**
+ * The upstream argument an entry of the sets is judged for: one whose path doesn't exist yet, so its nearest existing
+ * directory is judged in its place (21A-fix19). A failure found while judging that directory, or one above it, names it.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface MissingArgument {
+  /** The upstream's ID, already display-escaped. */
+  readonly upstream: string;
+  /** The argument's place in `upstreams[].args` as configured, from 0. */
+  readonly index: number;
+  /** The path judged: the whole argument, one part of a `:` list or a path inside an option; never the rest of it. */
+  readonly path: string;
+}
+
+/**
  * A path the gate user must own with no group or other access (draft §1.4, "The private set").
  *
  * @since v2.0 (Phase 21)
@@ -88,6 +103,8 @@ export interface PrivatePath {
   readonly kind: 'leaf' | 'tree' | 'acl';
   /** It may not exist yet: then its parent, a component, is what is judged (the journal directory before creation). */
   readonly mayBeMissing?: boolean;
+  /** The missing upstream argument this entry is judged for; it changes a failure's text, never a verdict. */
+  readonly missingArgument?: MissingArgument;
 }
 
 /**
@@ -107,6 +124,8 @@ export interface TrustedPath {
    * resolves.
    */
   readonly nodeScope?: boolean;
+  /** The missing upstream argument this entry is judged for; it changes a failure's text, never a verdict. */
+  readonly missingArgument?: MissingArgument;
 }
 
 /** Both sets, in the order they are judged. @since v2.0 (Phase 21) */
@@ -132,11 +151,16 @@ export type SharedFinding =
   | { readonly kind: 'unexaminable'; readonly path: string; readonly code: string }
   | { readonly kind: 'limit' };
 
+/** What a finding adds when it was made while judging a missing upstream argument's nearest directory (21A-fix19). */
+interface ForArgument {
+  readonly missingArgument?: MissingArgument;
+}
+
 /** Why `owner` fails (its `<detail>`, draft §1.6). */
 export type OwnerFinding =
-  | { readonly kind: 'owner'; readonly path: string; readonly uid: number; readonly expected: number | 'root' }
+  | ({ readonly kind: 'owner'; readonly path: string; readonly uid: number; readonly expected: number | 'root' } & ForArgument)
   | { readonly kind: 'link'; readonly path: string }
-  | { readonly kind: 'component'; readonly path: string; readonly uid: number }
+  | ({ readonly kind: 'component'; readonly path: string; readonly uid: number } & ForArgument)
   | { readonly kind: 'outside'; readonly path: string }
   | { readonly kind: 'windows'; readonly path: string }
   | SharedFinding;
@@ -144,8 +168,8 @@ export type OwnerFinding =
 /** Why `mode` fails (its `<detail>`, draft §1.6). */
 export type ModeFinding =
   | { readonly kind: 'mode'; readonly path: string; readonly mode: number }
-  | { readonly kind: 'writable'; readonly path: string }
-  | { readonly kind: 'acl'; readonly path: string }
+  | ({ readonly kind: 'writable'; readonly path: string } & ForArgument)
+  | ({ readonly kind: 'acl'; readonly path: string } & ForArgument)
   | { readonly kind: 'acl-unlisted'; readonly path: string }
   | SharedFinding;
 
@@ -182,6 +206,19 @@ export function sharedDetail(finding: SharedFinding): string {
   return finding.kind === 'limit'
     ? `the code trees have more than ${CODE_TREE_ENTRY_LIMIT.toLocaleString('en-US')} entries`
     : `${showPath(finding.path)} can't be examined (${escapeForDisplay(finding.code)})`;
+}
+
+/** The fix every detail about a missing upstream argument ends with (the draft's amendment of 2026-12-22). */
+export const MISSING_ARGUMENT_FIX = "use a folder owned by the gate's user that no one else can write to";
+
+/**
+ * What `owner`'s and `mode`'s details add after §1.6's text when the finding was made for a missing upstream argument
+ * (the draft's amendment of 2026-12-22, text 2); nothing for any other finding.
+ */
+export function argumentSuffix({ missingArgument: missing }: ForArgument): string {
+  return missing === undefined
+    ? ''
+    : `; upstream "${missing.upstream}" args[${missing.index}] (${showPath(missing.path)}) would be created there: ${MISSING_ARGUMENT_FIX}`;
 }
 
 /** A mode as the details print it: `0644`, `01777`. */
@@ -445,6 +482,13 @@ function child(dir: string, name: string): string {
   return dir === '/' ? `/${name}` : `${dir}/${name}`;
 }
 
+const NO_ARGUMENT: ForArgument = Object.freeze({});
+
+/** What a finding made while judging `entry` adds. */
+function foundFor(entry: PrivatePath | TrustedPath): ForArgument {
+  return entry.missingArgument === undefined ? NO_ARGUMENT : { missingArgument: entry.missingArgument };
+}
+
 /** Every directory from `dir` up to `/`. */
 function ancestors(dir: string): string[] {
   const out: string[] = [];
@@ -461,13 +505,15 @@ class PathJudge {
   private readonly stats = new Map<string, PathStat | PathError>();
   private readonly judged = new Set<string>();
   private readonly stored = new Set<string>();
-  private readonly acls = new Map<string, { test: AclTest; query: AclQuery }>();
+  private readonly acls = new Map<string, { test: AclTest; query: AclQuery; found: ForArgument }>();
   private readonly counted = new Set<string>();
   private readonly privates: PrivatePlace[] = [];
   private readonly trustedLeaves: string[] = [];
   private roots: readonly string[] = [];
   private mounts: readonly Mount[] | null | undefined;
   private entries = 0;
+  /** What a finding made now adds: the missing argument the entry being judged is for, else nothing. */
+  private found: ForArgument = NO_ARGUMENT;
 
   constructor(
     private readonly subject: PathSubject,
@@ -482,9 +528,16 @@ class PathJudge {
       if (this.options.platform !== 'linux' && this.options.platform !== 'darwin') {
         this.failBoth({ kind: 'unexaminable', path: '/', code: `platform ${this.options.platform}` });
       }
-      for (const entry of sets.private) this.privatePath(entry);
+      for (const entry of sets.private) {
+        this.found = foundFor(entry);
+        this.privatePath(entry);
+      }
       const trees: string[] = [];
-      for (const entry of sets.trusted) this.trustedPath(entry, trees);
+      for (const entry of sets.trusted) {
+        this.found = foundFor(entry);
+        this.trustedPath(entry, trees);
+      }
+      this.found = NO_ARGUMENT;
       // A root inside another is walked as part of it.
       const sorted = [...new Set(trees)].sort((a, b) => a.length - b.length);
       this.roots = sorted.filter((root, index) => !sorted.slice(0, index).some((outer) => inside(root, outer)));
@@ -572,12 +625,15 @@ class PathJudge {
     else if (!LINUX_STORAGE.includes(mount.type)) this.failOwner({ kind: 'unexaminable', path, code: `file system ${mount.type}` });
   }
 
-  /** macOS: queue the path's ACL; a private path's test (no allow entry at all) outranks a component's. */
+  /**
+   * macOS: queue the path's ACL; a private path's test (no allow entry at all) outranks a component's. The argument a
+   * finding would name is kept with the test it was queued by.
+   */
   private acl(path: string, stat: PathStat, test: AclTest): void {
     if (this.options.platform !== 'darwin') return;
     const known = this.acls.get(path);
     if (known !== undefined && (known.test === 'private' || test === 'write')) return;
-    this.acls.set(path, { test, query: { path, ...(stat.dev === undefined ? {} : { dev: stat.dev }), ...(stat.ino === undefined ? {} : { ino: stat.ino }) } });
+    this.acls.set(path, { test, found: this.found, query: { path, ...(stat.dev === undefined ? {} : { dev: stat.dev }), ...(stat.ino === undefined ? {} : { ino: stat.ino }) } });
   }
 
   // -- components
@@ -590,8 +646,8 @@ class PathJudge {
     const key = `${role}:${path}`;
     if (this.judged.has(key)) return;
     this.judged.add(key);
-    if (!this.allowedOwner(stat.uid, role)) this.failOwner({ kind: 'component', path, uid: stat.uid });
-    if ((stat.mode & 0o022) !== 0) this.failMode({ kind: 'writable', path });
+    if (!this.allowedOwner(stat.uid, role)) this.failOwner({ kind: 'component', path, uid: stat.uid, ...this.found });
+    if ((stat.mode & 0o022) !== 0) this.failMode({ kind: 'writable', path, ...this.found });
     this.acl(path, stat, 'write');
   }
 
@@ -600,7 +656,7 @@ class PathJudge {
     const key = `${role}:${path}`;
     if (this.judged.has(key)) return;
     this.judged.add(key);
-    if (!this.allowedOwner(stat.uid, role)) this.failOwner({ kind: 'component', path, uid: stat.uid });
+    if (!this.allowedOwner(stat.uid, role)) this.failOwner({ kind: 'component', path, uid: stat.uid, ...this.found });
     this.acl(path, stat, 'write');
   }
 
@@ -629,6 +685,8 @@ class PathJudge {
 
   private privatePath(entry: PrivatePath): void {
     const resolved = this.resolve(entry.path, 'private', 'stop');
+    // Created since the `upstream` check looked: what is found from here is about the path itself, not its directory.
+    if (resolved.kind !== 'missing') this.found = NO_ARGUMENT;
     if (entry.kind === 'acl') {
       // The key file: its type, owner and mode are its provider's, which refuses a link or a missing file itself.
       if (resolved.kind === 'found' && resolved.stat.type === 'file') this.acl(resolved.physical, resolved.stat, 'private');
@@ -705,9 +763,9 @@ class PathJudge {
 
   /** Root's, a file or a directory, not writable by group or others. */
   private trustedObject(path: string, stat: PathStat): void {
-    if (stat.uid !== 0) this.failOwner({ kind: 'owner', path, uid: stat.uid, expected: 'root' });
+    if (stat.uid !== 0) this.failOwner({ kind: 'owner', path, uid: stat.uid, expected: 'root', ...this.found });
     if (!TRUSTED_TYPES.has(stat.type)) this.failBoth({ kind: 'unexaminable', path, code: stat.type });
-    if ((stat.mode & 0o022) !== 0) this.failMode({ kind: 'writable', path });
+    if ((stat.mode & 0o022) !== 0) this.failMode({ kind: 'writable', path, ...this.found });
     this.acl(path, stat, 'write');
   }
 
@@ -767,10 +825,10 @@ class PathJudge {
   private aclPhase(): void {
     if (this.options.platform !== 'darwin' || this.mode !== undefined || this.acls.size === 0) return;
     const answers = this.io.macAcls([...this.acls.values()].map((value) => value.query));
-    for (const [path, { test }] of this.acls) {
+    for (const [path, { test, found }] of this.acls) {
       const verdict = judgeAcl(answers.get(path) ?? 'unreadable', test);
       if (verdict === 'ok') continue;
-      this.failMode(verdict === 'allow' ? { kind: 'acl', path } : { kind: 'acl-unlisted', path });
+      this.failMode(verdict === 'allow' ? { kind: 'acl', path, ...found } : { kind: 'acl-unlisted', path });
       return;
     }
   }

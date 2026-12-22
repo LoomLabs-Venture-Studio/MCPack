@@ -15,6 +15,8 @@ import { createBuildBackend } from '../src/backend.js';
 import { snapshotConfig } from '../src/backend.js';
 import { CHECK_IDS, runEnforceCheck } from '../src/enforce/check.js';
 import type { EnforceCheckInput, EnforceCheckResult } from '../src/enforce/check.js';
+import { modeDetail } from '../src/enforce/checks/mode.js';
+import { ownerDetail } from '../src/enforce/checks/owner.js';
 import { readEnforceConfig } from '../src/enforce/config.js';
 import type { EnforceIo } from '../src/enforce/io.js';
 import { judgeAcl, parseLsAcls, queryMacAcls, READ_CLASS_RIGHTS, systemLs, WRITE_CLASS_RIGHTS } from '../src/enforce/acl-macos.js';
@@ -950,6 +952,74 @@ describe('EN-12a-7: macOS ACLs on paths and on components (/bin/ls -lde)', () =>
 });
 
 // ─── The system's readers ──────────────────────────────────────────────────────
+
+describe('21A-fix19: a finding names the missing argument its entry is judged for (amendment of 2026-12-22)', () => {
+  const missingArgument = { upstream: 'files', index: 2, path: '/data/out.json' } as const;
+  const there = '; upstream "files" args[2] (/data/out.json) would be created there: use a folder owned by the gate\'s user that no one else can write to';
+  const nearest = { path: '/data', kind: 'leaf', missingArgument } as const;
+  const below = { path: '/data/out.json', kind: 'leaf', mayBeMissing: true, missingArgument } as const;
+  const DARWIN = { platform: 'darwin' } as const;
+  const write = [' 0: group:staff allow add_file'];
+
+  it('each of the four findings, from the trusted set and the private set; the details add the argument', () => {
+    const swapped = judge(new FakeFs().dir('/data', OTHER, 0o777), { trusted: [nearest] });
+    expect(swapped).toEqual({
+      paths: 1,
+      owner: { kind: 'owner', path: '/data', uid: OTHER, expected: 'root', missingArgument },
+      mode: { kind: 'writable', path: '/data', missingArgument },
+    });
+    expect(ownerDetail(swapped.owner!)).toBe(`/data belongs to user 1002, not root${there}`);
+    expect(modeDetail(swapped.mode!)).toBe(`/data is writable by group or others${there}`);
+    const component = judge(new FakeFs().dir('/data', OTHER, 0o777), { private: [below] });
+    expect(component).toEqual({
+      paths: 0,
+      owner: { kind: 'component', path: '/data', uid: OTHER, missingArgument },
+      mode: { kind: 'writable', path: '/data', missingArgument },
+    });
+    expect(ownerDetail(component.owner!)).toBe(`/data belongs to user 1002${there}`);
+    const listed = new FakeFs().dir('/data');
+    listed.acls.set('/data', write);
+    const acl = judge(listed, { trusted: [nearest] }, DARWIN).mode!;
+    expect(acl).toEqual({ kind: 'acl', path: '/data', missingArgument });
+    expect(modeDetail(acl)).toBe(`/data has an ACL entry allowing another user or group${there}`);
+    // A link above it (swapped in since the `upstream` check resolved the path).
+    const link = judge(new FakeFs().dir('/real').link('/data', '/real', OTHER), { trusted: [nearest] });
+    expect(link.owner).toEqual({ kind: 'component', path: '/data', uid: OTHER, missingArgument });
+  });
+
+  it('only while its entry is judged: the entry before keeps the finding, and the entry after isn\'t named', () => {
+    const open = (): FakeFs => new FakeFs().dir('/data', 0, 0o777).file('/data/other');
+    expect(judge(open(), { trusted: [{ path: '/data/other', kind: 'leaf' }, nearest] }).mode).toEqual({ kind: 'writable', path: '/data' });
+    const after = new FakeFs().dir('/data').file('/etc/x', 0, 0o666);
+    expect(judge(after, { trusted: [nearest, { path: '/etc/x', kind: 'leaf' }] }).mode).toEqual({ kind: 'writable', path: '/etc/x' });
+    const tree = new FakeFs().dir('/data').file('/code/x', 0, 0o666);
+    expect(judge(tree, { trusted: [{ path: '/code', kind: 'tree' }, nearest] }).mode).toEqual({ kind: 'writable', path: '/code/x' });
+  });
+
+  it('an ACL finding belongs to the entry whose test is kept: the first, unless a private path\'s outranks it', () => {
+    const fs = (): FakeFs => {
+      const made = new FakeFs().dir('/data', GATE, 0o700).file('/data/other', GATE, 0o600);
+      made.acls.set('/data', write);
+      return made;
+    };
+    const other = { path: '/data/other', kind: 'leaf' } as const;
+    expect(judge(fs(), { private: [below, other] }, DARWIN).mode).toEqual({ kind: 'acl', path: '/data', missingArgument });
+    expect(judge(fs(), { private: [other, below] }, DARWIN).mode).toEqual({ kind: 'acl', path: '/data' });
+    expect(judge(fs(), { private: [below, { path: '/data', kind: 'leaf' }] }, DARWIN).mode).toEqual({ kind: 'acl', path: '/data' });
+  });
+
+  it('a path created since: a failure of the path itself, or an ACL that can\'t be listed, keeps the signed text', () => {
+    const created = new FakeFs().dir('/data', GATE, 0o755).file('/data/out.json', OTHER, 0o644);
+    expect(judge(created, { private: [below] })).toEqual({
+      paths: 1,
+      owner: { kind: 'owner', path: '/data/out.json', uid: OTHER, expected: GATE },
+      mode: { kind: 'mode', path: '/data/out.json', mode: 0o100644 },
+    });
+    const unlisted = new FakeFs().dir('/data');
+    unlisted.acls.set('/data', 'unreadable');
+    expect(judge(unlisted, { trusted: [nearest] }, DARWIN).mode).toEqual({ kind: 'acl-unlisted', path: '/data' });
+  });
+});
 
 describe('EN-12a-8: the real readers (a temporary tree; ownership not judged)', () => {
   const base = mkdtempSync(join(tmpdir(), 'mcpack-paths-'));

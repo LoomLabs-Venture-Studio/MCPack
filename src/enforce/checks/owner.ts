@@ -10,18 +10,18 @@
 import type { EnforceCheckInput, EnforceCheckResult } from '../check.js';
 import { pathVerdicts } from '../paths.js';
 import type { PathCheckIo } from '../paths.js';
-import { sharedDetail, showPath } from '../walk.js';
+import { argumentSuffix, sharedDetail, showPath } from '../walk.js';
 import type { OwnerFinding } from '../walk.js';
 
-/** `owner`'s `<detail>` (§1.6). */
+/** `owner`'s `<detail>` (§1.6; the amendment of 2026-12-22 for a missing upstream argument). */
 export function ownerDetail(finding: OwnerFinding): string {
   switch (finding.kind) {
     case 'owner':
-      return `${showPath(finding.path)} belongs to user ${finding.uid}, not ${finding.expected === 'root' ? 'root' : `user ${finding.expected}`}`;
+      return `${showPath(finding.path)} belongs to user ${finding.uid}, not ${finding.expected === 'root' ? 'root' : `user ${finding.expected}`}${argumentSuffix(finding)}`;
     case 'link':
       return `${showPath(finding.path)} is a symbolic link`;
     case 'component':
-      return `${showPath(finding.path)} belongs to user ${finding.uid}`;
+      return `${showPath(finding.path)} belongs to user ${finding.uid}${argumentSuffix(finding)}`;
     case 'outside':
       return `${showPath(finding.path)} in the code tree leads outside it`;
     case 'windows':

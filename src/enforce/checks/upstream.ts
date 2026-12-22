@@ -49,8 +49,8 @@ import { launchSensitive } from '../names.js';
 import { scanNodeOptions } from '../node-options.js';
 import type { PathCheckInput, PathCheckIo, PathFacts } from '../paths.js';
 import { refusedProgram } from '../refused-names.js';
-import { inside, resolvePath, showPath, systemLstat, systemReadlink } from '../walk.js';
-import type { PathStat, PrivatePath, TrustedPath } from '../walk.js';
+import { inside, MISSING_ARGUMENT_FIX, resolvePath, showPath, systemLstat, systemReadlink } from '../walk.js';
+import type { MissingArgument, PathStat, PrivatePath, TrustedPath } from '../walk.js';
 
 /** The seam members this check reads beyond the walk's (`src/enforce/io.ts` declares them for the gate). */
 export interface UpstreamIo extends PathCheckIo {
@@ -84,6 +84,9 @@ export const UPSTREAM_DETAIL = Object.freeze({
   option: (id: string, option: string) => `upstream "${id}": Node option ${option} isn't on the allow-list`,
   entry: (id: string, path: string) => `upstream "${id}": its entry point ${path} isn't inside config.enforce.upstreamCode`,
   argument: (id: string, path: string, uid: number) => `upstream "${id}": its argument ${path} belongs to user ${uid}`,
+  // A missing argument whose nearest existing directory is another user's (the draft's amendment of 2026-12-22, text 1).
+  missingArgument: (id: string, index: number, path: string, dir: string, uid: number) =>
+    `upstream "${id}": args[${index}] (${path}) would be created in ${dir}, which belongs to user ${uid}: ${MISSING_ARGUMENT_FIX}`,
   env: (id: string, name: string) => `upstream "${id}": env names ${name}, a launch-sensitive variable`,
   unexaminable: (id: string, path: string, code: string) => `upstream "${id}": ${path} can't be examined (${code})`,
   // Declared programs (board decision of 2026-12-16; the draft's amendment of that date).
@@ -258,7 +261,7 @@ class LaunchJudge {
       );
     }
     const args = strings(member(upstream, 'args'));
-    if (!node) return this.arguments(id, cwd, args, declared !== undefined);
+    if (!node) return this.arguments(id, cwd, args, 0, declared !== undefined);
 
     // The selected Node's own global folder, whether or not it is the gate's (§1.3).
     this.trusted.push({ path: posix.join(posix.resolve(program.physical, '..', '..'), 'lib', 'node'), kind: 'tree', optional: true });
@@ -274,7 +277,7 @@ class LaunchJudge {
       return UPSTREAM_DETAIL.entry(id, showPath(entry.physical));
     }
     this.trusted.push({ path: entryPath, kind: 'leaf' }, { path: posix.dirname(entry.physical), kind: 'tree', nodeScope: true });
-    return this.arguments(id, cwd, args.slice(scan.index + 1));
+    return this.arguments(id, cwd, args, scan.index + 1);
   }
 
   /**
@@ -306,12 +309,13 @@ class LaunchJudge {
   }
 
   /**
-   * The program's own arguments (21A-fix17). Each is split on `:` and judged whole and part by part (one without `:`
-   * is its own only part), so a list (`.:/a.jar`) is judged whatever its first part. Each is resolved: an absolute one
-   * as is, a relative one against the working directory, then through its links; a relative one both as the kernel
-   * resolves it (`..` from where its links lead) and as `path.resolve` writes it, where they differ. With `options` (a
-   * declared upstream, 21A-29a), each absolute path written inside an option argument before `--` ({@link optionPaths})
-   * is judged after its argument in the same way. Each such path:
+   * The program's own arguments: `args`, the upstream's as configured, from `first` on (21A-fix17). Each is split on
+   * `:` and judged whole and part by part (one without `:` is its own only part), so a list (`.:/a.jar`) is judged
+   * whatever its first part. Each is resolved: an absolute one as is, a relative one against the working directory,
+   * then through its links; a relative one both as the kernel resolves it (`..` from where its links lead) and as
+   * `path.resolve` writes it, where they differ. With `options` (a declared upstream, 21A-29a), each absolute path
+   * written inside an option argument before `--` ({@link optionPaths}) is judged after its argument in the same way.
+   * Each such path:
    * - that exists is root's (a trusted leaf) or the gate user's (a private leaf), never another user's;
    * - that doesn't exist, or passes through a file, is judged by where it could be created: its nearest existing
    *   directory, where resolving it stopped (a broken link is followed to where it points), and every directory and
@@ -320,12 +324,14 @@ class LaunchJudge {
    *   judged, by its owner alone). The nearest directory, when the gate user's, is judged as an existing path's
    *   directories are (21A-fix18): not writable by group or others, through the first missing path below it, a private
    *   leaf that may be missing; through a file, that file's directory stays a private leaf. So it can appear later only
-   *   where the agent can't create it.
+   *   where the agent can't create it. A failure found for the nearest directory names the argument (21A-fix19): this
+   *   check's own, and through the set entry's `missingArgument` the walk's.
    */
-  private arguments(id: string, cwd: string, args: readonly string[], options = false): string | undefined {
+  private arguments(id: string, cwd: string, args: readonly string[], first: number, options = false): string | undefined {
     const uid = this.input.subject?.uid ?? this.facts!.uid;
     let ended = false;
-    for (const arg of args) {
+    for (const [index, arg] of args.entries()) {
+      if (index < first) continue;
       const forms = new Set<string>();
       const add = (value: string): void => {
         const parts = value.split(':');
@@ -340,7 +346,7 @@ class LaunchJudge {
       }
       if (arg === '--') ended = true;
       for (const path of forms) {
-        const failure = this.argumentPath(id, path, uid);
+        const failure = this.argumentPath(id, index, path, uid);
         if (failure !== undefined) return failure;
       }
     }
@@ -348,7 +354,7 @@ class LaunchJudge {
   }
 
   /** One path an argument names, judged as {@link arguments} says: its failure, or undefined. */
-  private argumentPath(id: string, path: string, uid: number | undefined): string | undefined {
+  private argumentPath(id: string, index: number, path: string, uid: number | undefined): string | undefined {
     const byOwner = (at: string, owner: number): string | undefined => {
       if (owner === 0) this.trusted.push({ path: at, kind: 'leaf' });
       else if (owner === uid) this.private.push({ path: at, kind: 'leaf' });
@@ -377,10 +383,16 @@ class LaunchJudge {
       if (failure !== undefined) return failure;
     }
     const owner = dirs.get(nearest)!;
-    if (owner === 0 || owner !== uid || throughFile) return byOwner(nearest, owner);
+    if (throughFile) return byOwner(nearest, owner);
+    if (owner !== 0 && owner !== uid) return UPSTREAM_DETAIL.missingArgument(id, index, showPath(path), showPath(nearest), owner);
+    const missingArgument: MissingArgument = { upstream: id, index, path };
+    if (owner === 0) {
+      this.trusted.push({ path: nearest, kind: 'leaf', missingArgument });
+      return undefined;
+    }
     // The gate user's: judged as an existing path's directories are (21A-fix18), through the first missing path below
     // it, which the walk sees isn't there yet one level down; so that directory is a component, never a private leaf.
-    this.private.push({ path: place.physical, kind: 'leaf', mayBeMissing: true });
+    this.private.push({ path: place.physical, kind: 'leaf', mayBeMissing: true, missingArgument });
     return undefined;
   }
 
