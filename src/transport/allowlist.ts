@@ -1,10 +1,10 @@
 /**
  * The `Host` and `Origin` allowlist entries' case rule (21A-29e, board decision 10).
  *
- * SDKs have differed: 2.4 compared an entry as written with the request's lowercase hostname, so an entry with a
- * capital matched nothing; 2.6, the floor MCPack declares, ignores case in host names, but still compares a
- * `scheme://*` origin entry as written. An entry with an ASCII capital letter is refused at startup, its scheme
- * included, so a configuration never depends on which of these an SDK does.
+ * SDKs differ: 2.4, the floor MCPack declares, compares an entry as written with the request's lowercase hostname,
+ * so an entry with a capital matches nothing; 2.6 ignores case in host names, but still compares a `scheme://*`
+ * origin entry as written. An entry with an ASCII capital letter is refused at startup, its scheme included, so a
+ * configuration never depends on which of these an SDK does.
  *
  * @since v2.0 (Phase 21)
  */

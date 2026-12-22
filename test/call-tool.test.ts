@@ -13,7 +13,7 @@ import type { Principal } from '../src/contracts.js';
 import type { RoleConfig } from '../src/types.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
-import { SDK_SERVER_VERSION } from './support/sdk-version.js';
+import { SDK_SERVER_VERSION, sdkServerAtLeast } from './support/sdk-version.js';
 
 // ADR-002 §1: call_tool is gated exactly like a direct call (R-11; threats
 // TM-21 and TM-51). Each comparison below is on whole results and whole
@@ -548,13 +548,17 @@ describe('malformed requests are answered by the SDK before the gate runs (SDK 2
     expect(side.payloads).toEqual([]);
   });
 
-  it(`tools/list with a numeric cursor: -32602 "Invalid params for tools/list" (server ${SDK_SERVER_VERSION})`, async () => {
+  it(`tools/list with a numeric cursor: -32602 "Invalid params for tools/list" from SDK 2.6.0, -32603 with the validator's text alone before (server ${SDK_SERVER_VERSION})`, async () => {
     // SDK 2.6.0's release: invalid params on a spec method answer -32602, no longer -32603. MCPack matches neither
     // code; its tools/list handler never runs either way, so nothing is listed or recorded.
     const side = await makeSide();
     const error = errorOf(await rawRequest(side.gate, BOB, 'tools/list', { cursor: 5 }));
-    expect(error.code).toBe(-32602);
-    expect(error.message).toMatch(/^Invalid params for tools\/list: /);
+    if (sdkServerAtLeast(2, 6)) {
+      expect(error.code).toBe(-32602);
+      expect(error.message).toMatch(/^Invalid params for tools\/list: /);
+    } else {
+      expect(error.code).toBe(-32603);
+    }
     expect(events(side.engine)).toEqual([]);
   });
 

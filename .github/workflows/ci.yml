@@ -257,7 +257,7 @@ jobs:
         run: npm run test:multi -- test/multi-copy/exclusion.multi.ts test/multi-copy/shared-quota.multi.ts
 
   # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
-  # floor (server 2.6.0, client 2.6.0, node 2.1.2) and at the latest 2.x.
+  # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.
   sdk2-compat:
     name: core vs SDK 2.x ${{ matrix.label }} (Node 22)
     runs-on: ubuntu-latest
@@ -266,8 +266,8 @@ jobs:
       matrix:
         include:
           - label: floor
-            server: '2.6.0'
-            client: '2.6.0'
+            server: '2.4.0'
+            client: '2.4.0'
             node: '2.1.2'
           - label: latest 2.x
             server: '2'

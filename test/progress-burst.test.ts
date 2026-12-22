@@ -1,7 +1,9 @@
 /**
- * Finding 1 of plan 21A-29b: progress that arrives in the same read as its request's result. An SDK client before
- * 2.6.0 dropped it; 2.6.0, the floor MCPack declares, delivers it, so every report must reach the SDK client and,
- * through a proxy, the agent.
+ * Finding 1 of plan 21A-29b: an SDK client can drop a progress notification that arrives in the same read as its
+ * request's result (SDK 2.4.0 and 2.5.0 drop all of them; the fix is in 2.6.0, where the progress handler is removed
+ * one microtask later). On a 2.6.0 or later client every report must reach the SDK client and, through a proxy, the
+ * agent. On an older client the test asks only whether MCPack adds loss of its own: what reaches the agent through a
+ * proxy is exactly what an SDK client delivers over the same transport from the same upstream.
  */
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,6 +11,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { createMCPackProxy } from '../src/index.js';
 import { UpstreamStdioTransport } from '../src/transport/upstream-stdio.js';
 import { createStdioPair } from './support/line-transport.js';
+import { SDK_CLIENT_VERSION, sdkClientAtLeast } from './support/sdk-version.js';
 
 const UPSTREAM = fileURLToPath(new URL('./support/burst-upstream.mjs', import.meta.url));
 /** Every test starts a child process: generous, for slow CI runners. */
@@ -57,9 +60,17 @@ async function deliveredToAgent(mode: 'together' | 'spaced', direct: boolean): P
 }
 
 describe('21A-29b: progress written in the same read as the result', () => {
-  it.each([true, false])('through the proxy (direct: %s) every report the upstream wrote reaches the agent, in order', async (direct) => {
-    expect(await deliveredBySdk('together')).toEqual(ALL);
-    expect(await deliveredToAgent('together', direct)).toEqual(ALL);
+  it.each([true, false])(`through the proxy (direct: %s) everything the SDK client delivers reaches the agent, in order, and nothing more; all of it from client 2.6.0 (client ${SDK_CLIENT_VERSION})`, async (direct) => {
+    const delivered = await deliveredBySdk('together');
+    const reached = await deliveredToAgent('together', direct);
+    if (sdkClientAtLeast(2, 6)) {
+      expect(delivered).toEqual(ALL);
+      expect(reached).toEqual(ALL);
+    } else {
+      expect(reached).toEqual(delivered);
+      // Whatever the SDK delivers is a prefix of what was sent: 0 on 2.4.0 and 2.5.0.
+      expect(reached).toEqual(ALL.slice(0, reached.length));
+    }
   }, TEST_TIMEOUT);
 
   it.each([true, false])('control: with a turn between the writes, all of them reach the agent (direct: %s)', async (direct) => {

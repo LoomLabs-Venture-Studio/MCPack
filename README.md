@@ -15,7 +15,7 @@ This page describes MCPack 2.0, which is in progress and not yet published; `npm
 ### Requirements
 
 - **Node.js 22.13 or later.** Stay on MCPack 1.1.x for older Node.
-- **Peer dependencies (MCP SDK 2.x):** `@modelcontextprotocol/server ^2.6.0` (required); `@modelcontextprotocol/node ^2.1.2` (optional, for HTTP serving) and `@modelcontextprotocol/client ^2.6.0` (optional, for wrap mode). The optional ones are loaded only when used.
+- **Peer dependencies (MCP SDK 2.x):** `@modelcontextprotocol/server ^2.4.0` (required); `@modelcontextprotocol/node ^2.1.2` (optional, for HTTP serving) and `@modelcontextprotocol/client ^2.4.0` (optional, for wrap mode). The optional ones are loaded only when used. 2.6.0 or later is recommended for wrap and proxy mode: older clients can drop progress written in the same read as the result.
 - MCPack 2.0 does not support `@modelcontextprotocol/sdk` 1.x. MCPack 1.1.x serves SDK 1.x servers; its SDK compatibility matrix is in the 1.1.1 CHANGELOG entry.
 
 ## MCPack 2.0 (in progress): a gate for agent tool calls
