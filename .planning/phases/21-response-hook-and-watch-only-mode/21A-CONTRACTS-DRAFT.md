@@ -1455,8 +1455,8 @@ An argument is **plain** when, as configured in `upstreams[].args`, it starts wi
 
 1. **`upstream`, a missing argument path in another user's directory:** a plain argument keeps the text above; any other gives
    `upstream "<id>": args[<n>] would be created in <dir>, which belongs to user <uid>: use a folder owned by the gate's user that no one else can write to`
-2. **`mode` and `owner`, the added part:** a plain argument keeps it; any other gives
-   `; upstream "<id>" args[<n>] would be created there: use a folder owned by the gate's user that no one else can write to`
+2. **`mode` and `owner`, the added part:** `would be created there` becomes `would be created below it` for every argument (board, 2026-12-22, after QA: the directory named can be one above the nearest existing one). A plain argument keeps the rest; any other gives
+   `; upstream "<id>" args[<n>] would be created below it: use a folder owned by the gate's user that no one else can write to`
 3. **`upstream "<id>": its argument <path> belongs to user <uid>`:** when the path doesn't exist and the argument isn't plain, `<path>` is `args[<n>]`. A path that exists is shown as before.
 4. **`upstream "<id>": <path> can't be examined (<code>)`:** when the path came from an argument that isn't plain (the entry point excepted: text 7), `<path>` is `args[<n>]`. Without this, a token longer than a file name may be (`--token=<long value>`, `ENAMETOOLONG`) is printed whole.
 5. **`Node option <option> isn't on the allow-list`** (`upstream` and `launcher`): `<option>` is the option's name, never its value: `--name=…` for a value after `=`, `--name …` for a value in the next element, `-x…` for a short option with more characters after its letter; a name alone is shown as it is. A name is `--` and the ASCII letters, digits, `-` and `_` after it; whatever follows, other than `=`, is `…` (`--token:x` and `--token x` in one element give `--token…`). Escaped and cut as before.
