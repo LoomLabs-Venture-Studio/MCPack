@@ -1,0 +1,86 @@
+name: latency compare (old against new)
+
+# Phase 21A: did the branch make MCPack slower than main, on GitHub's Linux
+# runners? Both commits run on one machine, alternating
+# (test/harness/latency-compare.ts, which holds the pre-registered verdict).
+# A relative comparison only, not the judged absolute run.
+#
+# workflow_dispatch works only once this file is on the default branch, so
+# the push trigger on the branch is what runs it until then.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/21a-latency-compare]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: ${{ matrix.mode }} (${{ matrix.pair }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # base-vs-head is the question; aa (base against a second copy of
+        # base) shows how often the method raises a false alarm.
+        include:
+          - { mode: gated, pair: base-vs-head, head: d509064289310228d36f6dd6df6571a47565e55d, timeout: 90 }
+          - { mode: gated, pair: aa, head: a58cc87b82932b916b1e6c13f87ed6b88c9f77dd, timeout: 90 }
+          - { mode: durable, pair: base-vs-head, head: d509064289310228d36f6dd6df6571a47565e55d, timeout: 150 }
+          - { mode: durable, pair: aa, head: a58cc87b82932b916b1e6c13f87ed6b88c9f77dd, timeout: 150 }
+    steps:
+      - name: The comparison script
+        uses: actions/checkout@v4
+        with:
+          path: tool
+
+      - name: Base tree
+        uses: actions/checkout@v4
+        with:
+          ref: a58cc87b82932b916b1e6c13f87ed6b88c9f77dd
+          path: base
+
+      - name: Head tree
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.head }}
+          path: head
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.3
+
+      - name: Install both trees, each from its own lockfile
+        run: |
+          (cd base && npm ci)
+          (cd head && npm ci)
+
+      - name: Compare
+        run: |
+          mkdir -p "$RUNNER_TEMP/ld"
+          node head/node_modules/tsx/dist/cli.mjs tool/test/harness/latency-compare.ts \
+            --base base --head head --mode ${{ matrix.mode }} --rounds 8 --reps 2 \
+            --dir "$RUNNER_TEMP/ld" --out results
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.mode }}, ${{ matrix.pair }}"
+            if [ -f results/summary.md ]; then cat results/summary.md; else echo "The run did not complete: no result."; fi
+            echo '```'
+            uname -sr
+            nproc
+            free -m
+            df -T "$RUNNER_TEMP"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: latency-compare-${{ matrix.mode }}-${{ matrix.pair }}
+          path: results/results.json
+          if-no-files-found: warn
