@@ -81,7 +81,7 @@ All ten met on 2026-12-09, pending the board's merge; test and doc references pe
 ### Phase 21: Response hook and watch-only mode
 
 - [ ] **REQ-v2-response-hook**: Tool results pass to the engine's response detectors, which can only raise a score; a per-principal session drift score is kept.
-- [ ] **REQ-v2-watch-mode**: Watch-only mode scores and records everything and blocks nothing on risk; identity and role checks still apply, and the call forwarded upstream is byte-identical to a run with the gate off.
+- [x] **REQ-v2-watch-mode**: Watch-only mode scores and records everything and blocks nothing on risk; identity and role checks still apply, and the call forwarded upstream is byte-identical to a run with the gate off.
 - [ ] **REQ-v2-cross-tool-rules**: A mechanism for rules about data copied from one tool's result into another tool's arguments; specific detectors are adapters.
 - [ ] **REQ-v2-invariant-properties**: Property tests show four invariants: scores never decrease, floors hold, hard rules dominate, and a session's reach (tools and data classes touched) never shrinks.
 - [ ] **REQ-v2-adr004-freeze**: ADR-004 is frozen for 2.0.0 once the last hook (responses) is in.
@@ -150,7 +150,7 @@ All eighteen met on 2026-12-09, pending the board's merge (`18-PHASE-GATE.md`). 
 
 ### Owned by Phase 21
 
-- [ ] **R-34** *Enforce mode against a same-user agent*: enforce mode requires a separate OS user for the gate, owning journal, keys, configuration and upstream credentials, which the agent's user can't become; approvals from another device or account; a startup check enforces it, and without it the gate runs in watch mode and says so; off-machine checkpoints are an optional tamper alarm only. [TM-42, TM-64]
+- [x] **R-34** *Enforce mode against a same-user agent*: enforce mode requires a separate OS user for the gate, owning journal, keys, configuration and upstream credentials, which the agent's user can't become; approvals from another device or account; a startup check enforces it, and without it the gate runs in watch mode and says so; off-machine checkpoints are an optional tamper alarm only. [TM-42, TM-64]
 
 ---
 
@@ -307,13 +307,13 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 | REQ-v2-e2e-example | Phase 20 | Met (board merge pending) |
 | REQ-v2-adr004-v1 | Phase 20 | Met (board merge pending) |
 | REQ-v2-response-hook | Phase 21B | Pending |
-| REQ-v2-watch-mode | Phase 21A | Pending |
+| REQ-v2-watch-mode | Phase 21A | Met (merged 2026-12-23, PR #12) |
 | REQ-v2-cross-tool-rules | Phase 21B | Pending |
 | REQ-v2-invariant-properties | Phase 21B | Pending |
 | REQ-v2-adr004-freeze | Phase 21B | Pending |
-| R-34 | Phase 21A | Pending |
-| FU-14 | Phase 21A | Pending |
-| FU-15 | Phase 21A | Pending |
+| R-34 | Phase 21A | Met on Linux (merged 2026-12-23, PR #12); macOS deferred, issue #13 |
+| FU-14 | Phase 21A | Met (merged 2026-12-23, PR #12) |
+| FU-15 | Phase 21A | Met (merged 2026-12-23, PR #12) |
 | REQ-v2-threat-audit | Phase 22 | Pending |
 | REQ-v2-perf-verify | Phase 22 | Pending |
 | REQ-v2-docs | Phase 22 | Pending |
