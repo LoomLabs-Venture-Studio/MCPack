@@ -270,13 +270,13 @@ The detail is fixed text. Operator paths are display-escaped, and no secret or e
 
 **When an upstream's argument names a path that doesn't exist yet,** MCPack judges the [nearest existing directory](#a-proxy-upstreams-launch), and a failure found there, or in a directory or link above it, names the argument. `upstream` has its own text, in the table. `owner` and `mode` add this after their `belongs to user`, `is writable by group or others` and `has an ACL entry` texts:
 
-`; upstream "<id>" args[<n>] (<path>) would be created there: use a folder owned by the gate's user that no one else can write to`
+`; upstream "<id>" args[<n>] (<path>) would be created below it: use a folder owned by the gate's user that no one else can write to`
 
-For example: `/tmp is writable by group or others; upstream "files" args[2] (/tmp/out.json) would be created there: use a folder owned by the gate's user that no one else can write to`. `<n>` is the argument's place in `upstreams[].args`, from 0; a Node upstream's options and entry point count. `<path>` is the path judged. Each check reports only its first failure, so when the same directory fails first for another reason (it is the working directory, say), the text doesn't name the argument.
+For example: `/tmp is writable by group or others; upstream "files" args[2] (/tmp/out.json) would be created below it: use a folder owned by the gate's user that no one else can write to`. `<n>` is the argument's place in `upstreams[].args`, from 0; a Node upstream's options and entry point count. `<path>` is the path judged. Each check reports only its first failure, so when the same directory fails first for another reason (it is the working directory, say), the text doesn't name the argument.
 
 **Argument text that may hold a secret isn't shown.** An argument is shown as a path only when, as configured, it starts with `/` and holds neither `:` nor `=`. For any other one (a `:` list, an option, `NAME=value`, a word, a relative path):
 
-- `args[<n>] (<path>)` in the texts above is `args[<n>]` alone: `/tmp is writable by group or others; upstream "files" args[2] would be created there: …`.
+- `args[<n>] (<path>)` in the texts above is `args[<n>]` alone: `/tmp is writable by group or others; upstream "files" args[2] would be created below it: …`.
 - `upstream`'s `its argument <path> belongs to user <uid>` gives `args[<n>]` for `<path>` when the path doesn't exist, and `<path> can't be examined (<code>)` gives it whenever the path came from such an argument.
 
 A refused Node option, in `launcher` and `upstream`, is shown by its name, never its value: `--name=…`, `--name …` when the value is the next element, `-x…` for a short option with more characters after its letter. The name is `--` and the ASCII letters, digits, `-` and `_` after it; anything else that follows is `…` (`--token:x` gives `--token…`).
@@ -285,7 +285,7 @@ A refused Node option, in `launcher` and `upstream`, is shown by its name, never
 
 A Node upstream's entry point that holds `:` or `=` (a stray `NAME=value` that Node reads as the script) is `args[<n>]` in `<path> can't be examined (<code>)`.
 
-**What is still shown:** a secret inside a plain path (`/srv/<token>/x`), a path that exists, whatever argument named it, or that appears or vanishes while the check runs, a refused option's name (a secret run together with it, `--tokenabc123`, is part of the name), the command, and any other entry point. So don't put a secret in an argument at all: put it in a file and name it in [`secretFiles`](#a-proxy-upstreams-credentials), which gives it to the upstream as an environment variable.
+**What is still shown:** a secret inside a plain path (`/srv/<token>/x`), a path that exists, whatever argument named it, or that appears or vanishes while the check runs, a refused option's name (a secret run together with it, `--tokenabc123`, is part of the name), the command, and any other entry point. An upstream's own error output also goes to the gate's stderr unchanged ([stderr is inherited](proxy.md#how-the-upstream-runs)), so a program that prints its arguments (`node: bad option: --api=…`) can still show a secret. So don't put a secret in an argument at all: put it in a file and name it in [`secretFiles`](#a-proxy-upstreams-credentials), which gives it to the upstream as an environment variable.
 
 ### Groups `privileges` refuses
 

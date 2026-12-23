@@ -225,7 +225,7 @@ export function argumentName(index: number, path?: string): string {
 export function argumentSuffix({ missingArgument: missing }: ForArgument): string {
   return missing === undefined
     ? ''
-    : `; upstream "${missing.upstream}" ${argumentName(missing.index, missing.path)} would be created there: ${MISSING_ARGUMENT_FIX}`;
+    : `; upstream "${missing.upstream}" ${argumentName(missing.index, missing.path)} would be created below it: ${MISSING_ARGUMENT_FIX}`;
 }
 
 /** A mode as the details print it: `0644`, `01777`. */

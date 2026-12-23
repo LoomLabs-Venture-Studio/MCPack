@@ -955,7 +955,7 @@ describe('EN-12a-7: macOS ACLs on paths and on components (/bin/ls -lde)', () =>
 
 describe('21A-fix19: a finding names the missing argument its entry is judged for (amendment of 2026-12-22)', () => {
   const missingArgument = { upstream: 'files', index: 2, path: '/data/out.json' } as const;
-  const there = '; upstream "files" args[2] (/data/out.json) would be created there: use a folder owned by the gate\'s user that no one else can write to';
+  const belowIt = '; upstream "files" args[2] (/data/out.json) would be created below it: use a folder owned by the gate\'s user that no one else can write to';
   const nearest = { path: '/data', kind: 'leaf', missingArgument } as const;
   const below = { path: '/data/out.json', kind: 'leaf', mayBeMissing: true, missingArgument } as const;
   const DARWIN = { platform: 'darwin' } as const;
@@ -968,20 +968,20 @@ describe('21A-fix19: a finding names the missing argument its entry is judged fo
       owner: { kind: 'owner', path: '/data', uid: OTHER, expected: 'root', missingArgument },
       mode: { kind: 'writable', path: '/data', missingArgument },
     });
-    expect(ownerDetail(swapped.owner!)).toBe(`/data belongs to user 1002, not root${there}`);
-    expect(modeDetail(swapped.mode!)).toBe(`/data is writable by group or others${there}`);
+    expect(ownerDetail(swapped.owner!)).toBe(`/data belongs to user 1002, not root${belowIt}`);
+    expect(modeDetail(swapped.mode!)).toBe(`/data is writable by group or others${belowIt}`);
     const component = judge(new FakeFs().dir('/data', OTHER, 0o777), { private: [below] });
     expect(component).toEqual({
       paths: 0,
       owner: { kind: 'component', path: '/data', uid: OTHER, missingArgument },
       mode: { kind: 'writable', path: '/data', missingArgument },
     });
-    expect(ownerDetail(component.owner!)).toBe(`/data belongs to user 1002${there}`);
+    expect(ownerDetail(component.owner!)).toBe(`/data belongs to user 1002${belowIt}`);
     const listed = new FakeFs().dir('/data');
     listed.acls.set('/data', write);
     const acl = judge(listed, { trusted: [nearest] }, DARWIN).mode!;
     expect(acl).toEqual({ kind: 'acl', path: '/data', missingArgument });
-    expect(modeDetail(acl)).toBe(`/data has an ACL entry allowing another user or group${there}`);
+    expect(modeDetail(acl)).toBe(`/data has an ACL entry allowing another user or group${belowIt}`);
     // A link above it (swapped in since the `upstream` check resolved the path).
     const link = judge(new FakeFs().dir('/real').link('/data', '/real', OTHER), { trusted: [nearest] });
     expect(link.owner).toEqual({ kind: 'component', path: '/data', uid: OTHER, missingArgument });
@@ -989,7 +989,7 @@ describe('21A-fix19: a finding names the missing argument its entry is judged fo
 
   it('21A-fix20: an argument that isn\'t a plain path has none to show: the details add its place alone', () => {
     const place = { missingArgument: { upstream: 'files', index: 2 } } as const;
-    const bare = '; upstream "files" args[2] would be created there: use a folder owned by the gate\'s user that no one else can write to';
+    const bare = '; upstream "files" args[2] would be created below it: use a folder owned by the gate\'s user that no one else can write to';
     const root = judge(new FakeFs().dir('/data', OTHER, 0o777), { trusted: [{ path: '/data', kind: 'leaf', ...place }] });
     expect(ownerDetail(root.owner!)).toBe(`/data belongs to user 1002, not root${bare}`);
     expect(modeDetail(root.mode!)).toBe(`/data is writable by group or others${bare}`);
@@ -1010,6 +1010,12 @@ describe('21A-fix19: a finding names the missing argument its entry is judged fo
     expect(judge(after, { trusted: [nearest, { path: '/etc/x', kind: 'leaf' }] }).mode).toEqual({ kind: 'writable', path: '/etc/x' });
     const tree = new FakeFs().dir('/data').file('/code/x', 0, 0o666);
     expect(judge(tree, { trusted: [{ path: '/code', kind: 'tree' }, nearest] }).mode).toEqual({ kind: 'writable', path: '/code/x' });
+  });
+
+  it('a private entry with no missing argument isn\'t named after an earlier private entry that had one', () => {
+    const fs = new FakeFs().dir('/var/g', GATE, 0o755).dir('/x775', 0, 0o775).file('/x775/data', GATE, 0o600);
+    const earlier = { path: '/var/g/new', kind: 'leaf', mayBeMissing: true, missingArgument: { upstream: 'files', index: 2, path: '/var/g/new' } } as const;
+    expect(judge(fs, { private: [earlier, { path: '/x775/data', kind: 'leaf' }] }).mode).toEqual({ kind: 'writable', path: '/x775' });
   });
 
   it('an ACL finding belongs to the entry whose test is kept: the first, unless a private path\'s outranks it', () => {
@@ -1034,6 +1040,10 @@ describe('21A-fix19: a finding names the missing argument its entry is judged fo
     const unlisted = new FakeFs().dir('/data');
     unlisted.acls.set('/data', 'unreadable');
     expect(judge(unlisted, { trusted: [nearest] }, DARWIN).mode).toEqual({ kind: 'acl-unlisted', path: '/data' });
+    // An ACL on the path itself, which is queued after the path is found.
+    const listed = new FakeFs().dir('/data', GATE, 0o755).file('/data/out.json', GATE, 0o600);
+    listed.acls.set('/data/out.json', write);
+    expect(judge(listed, { private: [below] }, DARWIN).mode).toEqual({ kind: 'acl', path: '/data/out.json' });
   });
 });
 
