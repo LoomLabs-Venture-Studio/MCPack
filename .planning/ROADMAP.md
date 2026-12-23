@@ -58,7 +58,7 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09) (merged to `main` 2026-12-09, PR #3)
 - [x] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (merged to `main` 2026-12-11, PR #4)
 - [x] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once (merged to `main` 2026-12-12, PR #9)
-- [ ] **Phase 21A: Separate-user enforcement, watch mode and `_meta`** - Enforce mode only with a separate OS user (else watch, one mode per deployment); watch-only mode; `_meta` forwarded under rules; the release guard's last switch
+- [x] **Phase 21A: Separate-user enforcement, watch mode and `_meta`** - Enforce mode only with a separate OS user (else watch, one mode per deployment); watch-only mode; `_meta` forwarded under rules (merged to `main` 2026-12-23, PR #12; the release guard's last switch waits for the judged latency runs)
 - [ ] **Phase 21B: Response hook, sessions and cross-tool rules** - Responses can only raise risk; per-person sessions; cross-tool data flow; the four guarantees; ADR-004 frozen for 2.0.0
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
 
@@ -419,7 +419,8 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 18. Gate pipeline and declared plans | v2.0 | 22/22 | Complete; merged to `main` (PR #3) | 2026-12-09 |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 18/18 | Complete; merged to `main` (PR #4) | 2026-12-11 |
 | 20. Adapter conformance and end-to-end example | v2.0 | 16/16 | Complete; merged to `main` (PR #9) | 2026-12-12 |
-| 21. Response hook and watch-only mode | v2.0 | 0/TBD | Not started | - |
+| 21A. Separate-user enforcement, watch mode and `_meta` | v2.0 | 39/39 | Complete; merged to `main` (PR #12) | 2026-12-23 |
+| 21B. Response hook, sessions and cross-tool rules | v2.0 | 0/TBD | Not started | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
 
 ## Backlog
