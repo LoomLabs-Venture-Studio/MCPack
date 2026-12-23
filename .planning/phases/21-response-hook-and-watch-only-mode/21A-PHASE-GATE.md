@@ -28,28 +28,28 @@ Commands are the plan's must_haves, one row each. **Last pre-close-out run:** th
 
 | Command | Last pre-close-out run (`20bd2ef`) | Final head |
 |---|---|---|
-| `npm run build` | passed | PENDING (final head) |
-| `npm run typecheck` | passed | PENDING (final head) |
-| `npm run typecheck:test` | passed | PENDING (final head) |
-| `npm run test:coverage` (99% statement floor) | 7,068 tests, statements 99.4%, passed | PENDING (final head) |
-| `npm run check:invisible` | passed | PENDING (final head) |
-| `npm run test:multi` | 91 passed, 1 skipped | PENDING (final head) |
-| `npx tsx test/harness/ph2-timing.ts` | not reported to this draft | PENDING (final head) |
-| Latency quick cells, gated (`latency-v2.ts --gated --quick`) | not reported to this draft; each plan's margin is in its summary | PENDING (final head) |
-| Latency quick cells, durable (`latency-v2.ts --durable --quick`) | not reported to this draft | PENDING (final head) |
-| `npx tsx test/harness/rc18-self-check.ts` | 90 passed | PENDING (final head) |
-| `npx tsx test/harness/rc19-self-check.ts` | 83 passed | PENDING (final head) |
-| `npx tsx test/harness/rc21a-self-check.ts` | 32 passed (one progress report short of four is allowed, fix11) | PENDING (final head) |
-| `npm run example:e2e` | passed | PENDING (final head) |
-| `MCPACK_E2E_FAULT=<fault> npm run example:e2e` for each of the 11 faults (each must exit 1 with its own `FAIL` line) | 11 of 11 | PENDING (final head) |
-| `cmp README.md docs/docs.md` | identical | PENDING (final head) |
-| Private-terms grep over the whole diff against `main` (0 hits) | not reported to this draft | PENDING (final head) |
-| `npm audit --omit=dev --audit-level=high`; zero runtime dependencies | not reported to this draft | PENDING (final head) |
-| `! node scripts/release-guard.mjs` (the guard still refuses) | not reported to this draft | PENDING (final head) |
-| `npm --prefix packages/mcpack-oidc run typecheck`, `typecheck:test`, `test:coverage` (CI's oidc job) | not reported to this draft | PENDING (final head) |
-| `journal-macos` command (exclusion and shared quotas on APFS), on the board's Mac if available | n/a | PENDING (board's Mac) |
+| `npm run build` | passed | passed in CI (run 51242321442, `d509064`) |
+| `npm run typecheck` | passed | passed in CI (run 51242321442, `d509064`) |
+| `npm run typecheck:test` | passed | passed in CI (run 51242321442, `d509064`) |
+| `npm run test:coverage` (99% statement floor) | 7,068 tests, statements 99.4%, passed | passed in CI (run 51242321442, `d509064`) |
+| `npm run check:invisible` | passed | passed in CI (run 51242321442, `d509064`) |
+| `npm run test:multi` | 91 passed, 1 skipped | passed in CI (run 51242321442, `d509064`); 92 passed |
+| `npx tsx test/harness/ph2-timing.ts` | not reported to this draft | passed in CI (run 51242321442, `d509064`) |
+| Latency quick cells, gated (`latency-v2.ts --gated --quick`) | not reported to this draft; each plan's margin is in its summary | not run; CI's full gated step passed (same run) |
+| Latency quick cells, durable (`latency-v2.ts --durable --quick`) | not reported to this draft | not run; CI's full durable step passed (same run) |
+| `npx tsx test/harness/rc18-self-check.ts` | 90 passed | 90, passed on `37921bf`; not rerun after fix21 (one text, two tests, docs) |
+| `npx tsx test/harness/rc19-self-check.ts` | 83 passed | 83, passed on `37921bf`; not rerun after fix21 (one text, two tests, docs) |
+| `npx tsx test/harness/rc21a-self-check.ts` | 32 passed (one progress report short of four is allowed, fix11) | 32, passed on `37921bf`; not rerun after fix21 (one text, two tests, docs) |
+| `npm run example:e2e` | passed | passed in CI (run 51242321442, `d509064`) |
+| `MCPACK_E2E_FAULT=<fault> npm run example:e2e` for each of the 11 faults (each must exit 1 with its own `FAIL` line) | 11 of 11 | 11 of 11 passed in CI (run 51242321442, `d509064`) |
+| `cmp README.md docs/docs.md` | identical | passed in CI (run 51242321442, `d509064`) |
+| Private-terms grep over the whole diff against `main` (0 hits) | not reported to this draft | 0 hits on `d509064` |
+| `npm audit --omit=dev --audit-level=high`; zero runtime dependencies | not reported to this draft | passed in CI (run 51242321442, `d509064`) |
+| `! node scripts/release-guard.mjs` (the guard still refuses) | not reported to this draft | refuses (exit 1) on `d509064` |
+| `npm --prefix packages/mcpack-oidc run typecheck`, `typecheck:test`, `test:coverage` (CI's oidc job) | not reported to this draft | passed in CI (run 51242321442, `d509064`) |
+| `journal-macos` command (exclusion and shared quotas on APFS), on the board's Mac if available | n/a | n/a; passed in CI (run 51242321442, `d509064`) |
 
-`journal-multi` (Docker, loop-mounted ext4, the `fsync` EIO shim, the quick soak) and `latency` are CI jobs whose commands are mirrored locally per the memory note on merge gates; their local runs are PENDING at the final head.
+`journal-multi` (Docker, loop-mounted ext4, the `fsync` EIO shim, the quick soak) and `latency` are CI jobs whose commands are mirrored locally per the memory note on merge gates; at the final head they ran in CI only.
 
 ## 3. CI
 
@@ -57,7 +57,7 @@ Run **49905338726** on `20bd2ef`: https://github.com/LoomLabs-Venture-Studio/MCP
 
 Run **50252601194** on `665a9b8` (after 29a, 29b, 29c, fix13 and fix14; the first run with SDK 2.6.0 as "latest 2.x"): https://github.com/LoomLabs-Venture-Studio/MCPack/actions/runs/50252601194. **16 of 16 jobs green.** The `separate-user` job's tree proof ran against the archive's `perl-modules-5.38` 5.38.2-3.2ubuntu0.9, the installed 5.38.2-3.2ubuntu0.7 having left the archive (fix14), and tightened 1,406 entries the package ships without group or other write. The run before it (`775cce8`, run 50245856468) failed only that step, when the exact version couldn't be fetched; nothing was tightened.
 
-CI on the final head: PENDING. Per the plan, every job on the PR must be green, `separate-user` included; the run URL goes here.
+CI on the final code: run **51242321442** on `d509064`: https://github.com/LoomLabs-Venture-Studio/MCPack/actions/runs/51242321442. **16 of 16 jobs green on the second attempt.** On the first, `core vs SDK 2.x latest 2.x` failed one test of 7,218: `test/duties.test.ts`, "a copy that resigned the drain duty with a checkpoint append that never settles", whose expected checkpoint append hadn't started within 10 s. The same code and SDK versions passed on the rerun, on `7827195` (run 51210602868) and in 36 local runs, 30 of them under load. **Cause not established** (section 14). Commits after `d509064` change records only.
 
 ## 4. The board's live runs (plan 28)
 
@@ -76,9 +76,22 @@ Unconditional (plan 29's must_haves): `npx tsx test/harness/latency-v2.ts --gate
 
 | Run | Result |
 |---|---|
-| Gated, board limits (no plan 1 / 2 ms; plan 1.5 / 20 ms at N=1 / 32) | PENDING |
-| Durable, board limits (adds 2 x `fsync_p99`, D-19-08) | PENDING |
-| Durable head against `a58cc87` on a quiet machine (the CTO note of 2026-12-16, CI on `78a7d92`) | PENDING |
+| Gated, board limits (no plan 1 / 2 ms; plan 1.5 / 20 ms at N=1 / 32) | POSTPONED until before the release (board, 2026-12-22): the board's Mac is in use |
+| Durable, board limits (adds 2 x `fsync_p99`, D-19-08) | POSTPONED, as above |
+| Head against `a58cc87`, gated and durable, on GitHub's runners instead of a quiet machine (board, 2026-12-22) | **No clear slowdown in any of 16 cells** (below) |
+
+**The comparison** (run 51243370328: https://github.com/LoomLabs-Venture-Studio/MCPack/actions/runs/51243370328; script, tests and workflow at `c6f1c12` on the branch `ci/21a-latency-compare`, not in this PR). `a58cc87` (SDK 2.4.0) and `d509064` (SDK 2.6.0) alternate on one machine, 8 rounds of 2 repetitions; the difference in overhead over bare SDK by Hodges-Lehmann with an exact 95% CI. The rule was fixed before the run: slower means a CI above 0 and an estimate of at least the greater of 0.25 ms and 25% of the base's overhead. It is relative only: **the product limits aren't confirmed by it**, and slowdowns under the margin don't fail it.
+
+| With a plan | Base overhead | Head overhead | Difference [95% CI], ms |
+|---|---|---|---|
+| Gated N=1, p50 | 0.347 | 0.364 | 0.017 [0.013, 0.022] |
+| Gated N=32, p50 | 19.006 | 19.712 | 0.784 [0.588, 0.944] |
+| Gated N=32, p99 | 22.745 | 23.530 | 0.862 [0.229, 1.527] |
+| Durable N=1, p50 | 1.108 | 1.123 | 0.013 [0.002, 0.024] |
+| Durable N=32, p50 | 13.571 | 13.585 | 0.011 [-0.246, 0.253] |
+| Durable N=32, p99 | 23.143 | 24.090 | 0.971 [0.182, 1.627] |
+
+Eight cells show a small slowdown within the margin (the largest: durable, no plan, N=32, p99, 10.8 to 11.8 ms, 1.247 [0.270, 2.186]). The control (base against itself) gave no `SLOWER` in 16 cells and one `INCONCLUSIVE` (gated, no plan, N=32, p99). The judged runs must look at the plan cell at N=32, the closest to its limit.
 
 **What the durable cells are compared with.** Phase 20's judged durable run failed one cell: with a plan, N=32, upper bound 39.2 ms against a 32.12 ms limit (disk-flush stalls in two of 15 repetitions; the point estimate was within the limit; the board accepted the run on 2026-12-12). The figures are reported against Phase 20's and Phase 19's (`20-PHASE-GATE.md`, `19-PHASE-GATE.md`); a repeat failure of that cell is a stop for the board.
 
@@ -241,7 +254,8 @@ From the CTO notes, `STATE.md` and the summaries. None changes a public contract
 
 ## 14. Known issues and accepted limits
 
-- **The durable latency step on runner disks.** CI's step fails intermittently from runner flush stalls (section 5). Status: not called environment until the `a58cc87` comparison is run; the board has the durable-path work for a future phase.
+- **The durable latency step on runner disks.** CI's step fails intermittently from runner flush stalls (section 5). The `a58cc87` comparison found no clear slowdown in the durable cells (section 5), so there is no sign that 21A causes those failures; the board has the durable-path work for a future phase.
+- **One intermittent test failure, cause unknown** (section 3): `test/duties.test.ts`, the resigned drain duty with a checkpoint append that never settles. Suspected, not shown: the test assumes the first checkpoint append comes after it arms the hang. Find the cause before the release.
 - **Progress reports are advisory.** On SDK client 2.4.0 and 2.5.0 the client between MCPack and an upstream drops progress written in the same read as the result, so an upstream's last reports can be lost (fixed in 2.6.0; MCPack relays exactly what the client delivers, 29b). An unsafe-integer `progressToken` gets `-32600` at once from MCPack's stdio and HTTP transports; it hangs only an SDK server used directly in process.
 - **MRTR approvals are invisible to the model** (17-20 finding 2; STATE.md): after an MRTR approval the model never sees the hold, and MCPack's audit log is the record; an option is a short line in the result of a call that ran after approval.
 - **After the last copy stops, the sink can be a few records behind the journal** (fix12; documented).
@@ -300,4 +314,4 @@ A-7 (ADR-001 amendments) is the last row above (21A-27a). Fixes merged: `21A-fix
 
 ## 16. Board checkpoint
 
-PENDING. After the final gate, CI, the live runs, the judged latency and the reviews, the board is asked to: (1) accept this record and section 8; (2) answer section 9; (3) decide `sameUserCheckReady`; (4) approve the squash merge of the phase PR into `main`.
+Sections 8 and 9 are answered (section 9). `sameUserCheckReady` **stays `false` until the judged latency run passes** (the board chose this path on 2026-12-22), so 2.0 can't be published before it. PENDING: the board's approval of the squash merge of PR #12 into `main`.

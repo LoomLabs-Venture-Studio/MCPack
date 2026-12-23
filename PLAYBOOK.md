@@ -59,9 +59,12 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
   - [x] Enforce mode on WSL labelled "experimental, not verified on a real machine" (docs only; the `wsl` check stays)
 - [x] Live runs (plan 28): neither WSL nor macOS is required for 2.0 (board, 2026-12-22). The macOS run was done on a GitHub-hosted Mac and failed at the gate's start; enforce mode on macOS is deferred to issue #13, since servers run Linux
 - [ ] Close-out items the board started on 2026-12-18: the host-action `_meta` name matched on its last non-empty segment; absolute paths inside a declared upstream's options judged; the declared detail shown where an operator reads (never changing the signed startup line); the SDK findings (dropped last progress report, unsafe-integer `progressToken` hang) reproduced and drafted for the SDK; the stale `PERSISTED_LIMITS` comment; the gate file drafted with the board's question list
-- [ ] Judged latency runs (gated and durable, Node 22.23.3, idle machine), with a durable comparison against `a58cc87`
+- [x] Comparison against `a58cc87` on GitHub's runners: no clear slowdown in 16 cells (run 51243370328; `21A-PHASE-GATE.md` section 5)
+- [ ] Judged latency runs (gated and durable, Node 22.23.3, idle machine): after the merge, **before the release** (board, 2026-12-22)
+- [ ] Before the release: the cause of the intermittent `test/duties.test.ts` failure (`21A-PHASE-GATE.md` section 14)
 - [ ] External reviews (board's call per PR; at most 3 rounds)
-- [ ] `sameUserCheckReady` → true (board's explicit OK, own commit; the macOS run is no longer a condition)
+- [ ] `sameUserCheckReady` → true (after the judged latency runs pass; board's explicit OK, own commit; the macOS run is no longer a condition)
+- Cost of the last day's work on this PR (2026-12-22): about $47 at API prices, a slight overestimate; earlier days not totalled
 - [ ] Board merges PR #12 into `main`; post-ship docs (CLAUDE.md, PLAYBOOK, README)
 **Next after 21A:** Phase 21B (HTTP upstreams and a separate OS user for the tool server first, the response hook and cross-tool rules, the agent-identity review), then Phase 22.
 
