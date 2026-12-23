@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 20 merged to main 2026-12-12 (PR #9, 18b0466); Phase 21 not yet planned
-last_updated: "2026-12-12T18:00:00.000Z"
-last_activity: 2026-12-12 -- Phase 20 merged to main (PR #9); PR #8 closed as carried by #9
+stopped_at: Phase 21A merged to main 2026-12-23 (PR #12, d19371b); Phase 21B not yet planned
+last_updated: "2026-12-23T18:00:00.000Z"
+last_activity: 2026-12-23 -- Phase 21A merged to main (PR #12); PR #11 closed as carried by #12
 progress:
   total_phases: 7
   completed_phases: 5
@@ -21,13 +21,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 21 — Response hook and watch-only mode (not yet planned)
+**Current focus:** Phase 21B — Response hook, sessions and cross-tool rules, with HTTP upstreams first (not yet planned)
 
 ## Current Position
 
+Phase: 21A of 16–22 (Separate-user enforcement, watch mode and `_meta`) — **complete, merged to `main` 2026-12-23** (PR #12, squash d19371b; PR #11 closed as carried by #12). CI on `main` after the merge: 16 of 16 jobs, first attempt (run 51272283869).
+Record: `phases/21-response-hook-and-watch-only-mode/21A-PHASE-GATE.md` (gate results, the live runs, the speed comparison, the board's answers, the 21B, 22 and 2.1 carry lists).
+**Open before the 2.0 release:** the judged latency runs (gated and durable, Node 22.23.3, idle machine; postponed by the board, 2026-12-22; the comparison on GitHub's runners showed no clear slowdown); `sameUserCheckReady`, off until they pass, then the board's explicit OK; the cause of the one-off `test/duties.test.ts` failure. Enforce mode on macOS is deferred (issue #13).
+**Next: Phase 21B** (HTTP upstreams and a separate OS user for the tool server first, then the response hook, sessions, cross-tool rules, the agent-identity review and the ADR-004 freeze), not yet planned. Its carry list is `21A-PHASE-GATE.md` section 11.
+
 Phase: 20 of 16–22 (Adapter conformance and end-to-end example) — **complete, merged to `main` 2026-12-12** (PR #9, squash 18b0466; PR #8 closed as carried by #9). All 16 plans, the 3 fixes and the review fixes merged. The conformance suite `@llvs/mcpack/conformance`, the credential-free end-to-end example (`npm run example:e2e`, the `e2e-example` CI job on Linux and macOS) and ADR-004 v1 (`docs/contracts.md`) are on `main`. CI on the PR: all 14 jobs green (run 48942553614). Judged latency: every gated cell and three of four durable cells passed; the durable cell with a plan at N=32 failed its upper bound (disk-flush stalls), and the board accepted the run (2026-12-12): durable-path performance goes to a future phase.
 Record: `phases/20-adapter-conformance-and-e2e-example/20-PHASE-GATE.md` (SC1–SC3, the requirements, the D-20 decisions, the board's decisions, the independent review, the judged run, the Phase 21 and Phase 22 carry lists).
-**Next: Phase 21** (response hook and watch-only mode; ADR-004 frozen), not yet planned. Its carry list is `20-PHASE-GATE.md` "Phase 21 carry list": `sameUserCheckReady` (set once the separate-OS-user check exists, with the board's OK) and the `argHash` decision.
 
 Phase 19 (complete, merged to `main` 2026-12-11, PR #4, squash b444e33; CLAUDE.md refreshed in PR #6, 824d5eb; CI green on `main`, all 12 jobs; the 10 M-call soak passed on `main`, T-S1):
 Plan: 17 of 18 merged into `feat/19-sealed-journal`, with the fixes (FIX-evidence-shape, FIX-surrogates, FIX-identity-surrogates, FIX-invisible-check, FIX-noplan-latency, FIX-mc5-fairness, FIX-iv14, FIX-duties A to D). 19-18: Task 1 (phase-gate record, docs, upgrade notes, requirements) and Task 2's board checkpoint done; the merge approval is requested next, after the final CI run.
@@ -44,7 +48,7 @@ Status: Phase 17 complete and merged to `main` (PR #1, squash `dfae37b`, 2026-12
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
-Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-12); Phase 21 next
+Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-12); Phase 21A merged 2026-12-23, 21B next
 
 ## Performance Metrics
 

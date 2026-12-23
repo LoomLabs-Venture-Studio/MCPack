@@ -1,4 +1,6 @@
-# Phase 21A: Phase Gate Record (draft)
+# Phase 21A: Phase Gate Record
+
+**Merged to `main` 2026-12-23** as `d19371b` (squash of PR #12, board: "merge"); PR #11 closed as carried by it. CI on `main`: 16 of 16 jobs on the first attempt (run 51272283869). The text below is the record as it stood before the merge.
 
 **Status:** DRAFT, written by plan 21A-29c (2026-12-18) for plan 21A-29. Written from `21A-29-PLAN.md` (its `cto_notes` are the gate's list), `21-CONTEXT.md`, `21A-PLAN-OUTLINE.md`, the plans' summaries, `21A-CONTRACTS-DRAFT.md` (signed 2026-12-16; never edited), `ADR-004-v1-HISTORY.md` Appendix B.5, `.planning/STATE.md`, `ROADMAP.md` and `git log a58cc87..4a90ded`. Every result not yet known says PENDING. Nothing here is a result that was not run.
 
@@ -314,4 +316,4 @@ A-7 (ADR-001 amendments) is the last row above (21A-27a). Fixes merged: `21A-fix
 
 ## 16. Board checkpoint
 
-Sections 8 and 9 are answered (section 9). `sameUserCheckReady` **stays `false` until the judged latency run passes** (the board chose this path on 2026-12-22), so 2.0 can't be published before it. PENDING: the board's approval of the squash merge of PR #12 into `main`.
+Sections 8 and 9 are answered (section 9). `sameUserCheckReady` **stays `false` until the judged latency run passes** (the board chose this path on 2026-12-22), so 2.0 can't be published before it. The board approved the squash merge of PR #12 into `main` on 2026-12-23 (`d19371b`).

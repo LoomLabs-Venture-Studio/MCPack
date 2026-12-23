@@ -46,9 +46,9 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Sprint 5: Phase 21A (separate-user enforcement, watch mode and `_meta`) — CLOSE-OUT
+### Sprint 5: Phase 21A (separate-user enforcement, watch mode and `_meta`) — MERGED 2026-12-23
 **Priority:** P0
-**Branch / PR:** `feat/21a-enforce-watch-meta`, draft PR #12 (PR #11, the planning, is carried by it). Plans 02–28 and fixes 1–12 merged into the phase branch; CI green on `20bd2ef` (16 of 16 jobs, the `separate-user` job included).
+**Branch / PR:** `feat/21a-enforce-watch-meta`, PR #12, squash-merged as `d19371b` (PR #11, the planning, closed as carried by it). CI on `main`: 16 of 16 (run 51272283869). Plans 02–28 and fixes 1–12 merged into the phase branch; CI green on `20bd2ef` (16 of 16 jobs, the `separate-user` job included).
 **Binding spec:** `.planning/phases/21-response-hook-and-watch-only-mode/21A-CONTRACTS-DRAFT.md` (signed 2026-12-16) and `21-CONTEXT.md` (the board's answers: Q1 refused list, Q2 strict native, declared programs, Q3 layout; HTTP upstreams moved to 21B).
 **Close-out (plan 29), acceptance criteria:**
 - [x] Every CI job green on the phase branch, the `separate-user` job included (`20bd2ef`, 2026-12-16)
@@ -58,14 +58,14 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
   - [x] Startup errors hide argument text that might hold a password (21A contracts draft, Amendment 2)
   - [x] Enforce mode on WSL labelled "experimental, not verified on a real machine" (docs only; the `wsl` check stays)
 - [x] Live runs (plan 28): neither WSL nor macOS is required for 2.0 (board, 2026-12-22). The macOS run was done on a GitHub-hosted Mac and failed at the gate's start; enforce mode on macOS is deferred to issue #13, since servers run Linux
-- [ ] Close-out items the board started on 2026-12-18: the host-action `_meta` name matched on its last non-empty segment; absolute paths inside a declared upstream's options judged; the declared detail shown where an operator reads (never changing the signed startup line); the SDK findings (dropped last progress report, unsafe-integer `progressToken` hang) reproduced and drafted for the SDK; the stale `PERSISTED_LIMITS` comment; the gate file drafted with the board's question list
+- [x] Close-out items the board started on 2026-12-18 (29a, 29b; `21A-PHASE-GATE.md` section 7): the host-action `_meta` name matched on its last non-empty segment; absolute paths inside a declared upstream's options judged; the declared detail shown where an operator reads (never changing the signed startup line); the SDK findings (dropped last progress report, unsafe-integer `progressToken` hang) reproduced and drafted for the SDK; the stale `PERSISTED_LIMITS` comment; the gate file drafted with the board's question list
 - [x] Comparison against `a58cc87` on GitHub's runners: no clear slowdown in 16 cells (run 51243370328; `21A-PHASE-GATE.md` section 5)
 - [ ] Judged latency runs (gated and durable, Node 22.23.3, idle machine): after the merge, **before the release** (board, 2026-12-22)
 - [ ] Before the release: the cause of the intermittent `test/duties.test.ts` failure (`21A-PHASE-GATE.md` section 14)
 - [ ] External reviews (board's call per PR; at most 3 rounds)
 - [ ] `sameUserCheckReady` → true (after the judged latency runs pass; board's explicit OK, own commit; the macOS run is no longer a condition)
 - Cost of the last day's work on this PR (2026-12-22): about $47 at API prices, a slight overestimate; earlier days not totalled
-- [ ] Board merges PR #12 into `main`; post-ship docs (CLAUDE.md, PLAYBOOK, README)
+- [x] Board merged PR #12 into `main` (2026-12-23); post-ship docs (CLAUDE.md, PLAYBOOK, STATE, ROADMAP; the README was already current)
 **Next after 21A:** Phase 21B (HTTP upstreams and a separate OS user for the tool server first, the response hook and cross-tool rules, the agent-identity review), then Phase 22.
 
 ### Sprint 4: Phase 20 (Adapter conformance and end-to-end example) — DONE (merged 2026-12-12, PR #9)
