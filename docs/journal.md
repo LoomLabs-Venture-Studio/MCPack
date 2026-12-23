@@ -92,7 +92,7 @@ Startup refuses a journal directory on (Linux, detected from `statfs`):
 - network or virtual filesystems, where locks and flushes aren't reliable: NFS, SMB/CIFS, 9p (including the Windows drives WSL mounts), FUSE, Ceph and AFS;
 - tmpfs and ramfs, which are lost at reboot.
 
-overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either.
+overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either. On macOS 2.0 runs in watch mode only ([enforce mode doesn't start there](enforce-mode.md#platforms)).
 
 **Native Windows** is refused: run the server inside WSL ([enforce mode](enforce-mode.md#platforms) on WSL is experimental, not verified on a real machine). A deployment with a rulebook or a risk engine refuses to start on native Windows even without `journal.dir`, with the same pointer.
 

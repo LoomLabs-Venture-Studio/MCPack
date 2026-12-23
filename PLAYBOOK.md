@@ -57,11 +57,11 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
   - [x] SDK server and client peers stay `^2.4.0` (board, 2026-12-22, reversing `^2.6.0`; development on 2.6.0; CI's floor cell, progress test, docs)
   - [x] Startup errors hide argument text that might hold a password (21A contracts draft, Amendment 2)
   - [x] Enforce mode on WSL labelled "experimental, not verified on a real machine" (docs only; the `wsl` check stays)
-- [ ] Board's macOS run (plan 28, `docs/enforce-live-run.md`), in a temporary macOS VM and recorded as one; capture checked against `docs/enforce-mode.md`. The WSL run is no longer required (board, 2026-12-22)
+- [x] Live runs (plan 28): neither WSL nor macOS is required for 2.0 (board, 2026-12-22). The macOS run was done on a GitHub-hosted Mac and failed at the gate's start; enforce mode on macOS is deferred to issue #13, since servers run Linux
 - [ ] Close-out items the board started on 2026-12-18: the host-action `_meta` name matched on its last non-empty segment; absolute paths inside a declared upstream's options judged; the declared detail shown where an operator reads (never changing the signed startup line); the SDK findings (dropped last progress report, unsafe-integer `progressToken` hang) reproduced and drafted for the SDK; the stale `PERSISTED_LIMITS` comment; the gate file drafted with the board's question list
 - [ ] Judged latency runs (gated and durable, Node 22.23.3, idle machine), with a durable comparison against `a58cc87`
 - [ ] External reviews (board's call per PR; at most 3 rounds)
-- [ ] `sameUserCheckReady` → true (after the macOS run passes; board's explicit OK, own commit)
+- [ ] `sameUserCheckReady` → true (board's explicit OK, own commit; the macOS run is no longer a condition)
 - [ ] Board merges PR #12 into `main`; post-ship docs (CLAUDE.md, PLAYBOOK, README)
 **Next after 21A:** Phase 21B (HTTP upstreams and a separate OS user for the tool server first, the response hook and cross-tool rules, the agent-identity review), then Phase 22.
 

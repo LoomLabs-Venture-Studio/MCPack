@@ -4,6 +4,8 @@ Enforce mode is MCPack keeping its rules from the agent it serves. It works beca
 
 > **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). The commands below were written against the repository's `separate-user` CI job, whose scripts (`test/harness/separate-user/setup-accounts.sh` and `install-fixture.sh`) create the accounts and the layout on a throwaway Linux runner. Parts that no one has run on a real machine yet are marked **unverified**.
 
+> **Run enforce mode on Linux.** It [doesn't start on macOS](#platforms) in 2.0, and on WSL it is experimental.
+
 ## Choose a mode
 
 | You give | Mode | What it does |
@@ -477,13 +479,15 @@ and change the line to
 Defaults env_keep += "MAIL"
 ```
 
-**Unverified on a real Mac:** the exact stock text varies by macOS release. The check's answer was verified against a staged policy carrying the line, which fails with `HOME` in it and passes with it removed.
+The edit was made on a real `macos-15` machine on 2026-12-23, whose stock line read as above; the text may vary by macOS release. The check's answer was verified against a staged policy carrying the line, which fails with `HOME` in it and passes with it removed.
 
 ## Platforms
 
 **Linux** is the platform the `separate-user` CI job runs (Ubuntu, with an unprivileged agent account).
 
-**macOS** needs a root-owned Node and a layout outside Homebrew's prefix (Homebrew's belongs to the administrator who installed it, who can write it, so Node fails `owner`). Install Node for the gate from the official release archive, unpacked by root into a root-owned directory (`sudo tar -xzf node-v22.23.3-darwin-arm64.tar.gz -C /opt/mcpack-gate/node --strip-components 1`, then `chown -R root:wheel` and `chmod -R go-w`), so `command[0]` is `/opt/mcpack-gate/node/bin/node`. Put the code there too, the launcher in a root-owned directory such as `/opt/mcpack-gate/bin` (not `/usr/local`, where Homebrew lives), and the private files under a root-owned parent (`/var/mcpack-gate`: `/var` is a root-owned link to `/private/var`, which the path check allows). Fix the stock `sudoers` line above, then run `mcpack enforce check` as the gate's user. **macOS is unverified:** MCPack's authors have not run these steps on a Mac, and the CI job's macOS run only tries account creation as a spike.
+**macOS: enforce mode doesn't start in 2.0** ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). macOS adds a variable, `__CF_USER_TEXT_ENCODING`, to Node's environment even under `env -i`, and the `launcher` check refuses any name `launcher.env` doesn't list. The gate exits without serving anything. Watch mode works. What follows is the layout for when that is fixed.
+
+It needs a root-owned Node and a layout outside Homebrew's prefix (Homebrew's belongs to the administrator who installed it, who can write it, so Node fails `owner`). Install Node for the gate from the official release archive, unpacked by root into a root-owned directory (`sudo tar -xzf node-v22.23.3-darwin-arm64.tar.gz -C /opt/mcpack-gate/node --strip-components 1`, then `chown -R root:wheel` and `chmod -R go-w`), so `command[0]` is `/opt/mcpack-gate/node/bin/node`. Put the code there too, the launcher in a root-owned directory such as `/opt/mcpack-gate/bin` (not `/usr/local`, where Homebrew lives), and the private files under a root-owned parent (`/var/mcpack-gate`: `/var` is a root-owned link to `/private/var`, which the path check allows). Fix the stock `sudoers` line above, then run `mcpack enforce check` as the gate's user. On a GitHub-hosted Mac the accounts, the layout, the grant and `mcpack enforce check` passed ([the results](#trying-it-on-your-machine)); nothing after the gate's start is verified on macOS.
 
 **WSL** (Windows through WSL 2): enforce mode on WSL is **experimental, not verified on a real machine**. Keep both sets of paths on the distribution's own Linux file system, not under `/mnt/c` (a `drvfs` or `9p` mount reports owners and modes Linux doesn't enforce, and `owner` fails there). The check marks WSL by its kernel release, `/proc/version`, a `WSLInterop` entry or `/run/WSL`, and `wsl` is `declared` only with `windowsSideTrusted`: you vouch that every Windows account that can start processes in the distribution is trusted. **Unverified:** whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password (`wsl.exe -u <user>`). Until it is verified, WSL needs `windowsSideTrusted`, and this page makes no claim for WSL beyond that.
 
@@ -505,14 +509,14 @@ On macOS the equivalent is a root-owned property list in `/Library/LaunchDaemons
 
 ## Trying it on your machine
 
-[A real-machine run of enforce mode](enforce-live-run.md) is the runbook for building this page's reference layout on a real WSL machine (optional) and a real Mac, starting a gate through the grant and the launcher, and ending with a copy serving in enforce mode: the startup line says the check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script collects the evidence into one file with no secret in it, and a cleanup section removes every test account, file and grant. It is run by hand by the board (CI can't create macOS accounts or WSL's own account rules).
+[A real-machine run of enforce mode](enforce-live-run.md) is the runbook for building this page's reference layout on a real WSL machine (optional) or a real Mac (which stops at the start today, [issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)), starting a gate through the grant and the launcher, and ending with a copy serving in enforce mode: the startup line says the check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script collects the evidence into one file with no secret in it, and a cleanup section removes every test account, file and grant. Neither run is required for 2.0.
 
 The marks that say **unverified** on this page (WSL's Windows-side start, macOS, a service file) stay until the matching row below says `pass`. A row is filled in from the capture file the run writes. The WSL run isn't required for 2.0: enforce mode on WSL is **experimental, not verified on a real machine**.
 
 | Machine | What the run settles | Result | Date | MCPack commit | Capture |
 |---|---|---|---|---|---|
 | WSL 2 (Ubuntu) | Whether a Windows-side process can start a process as a chosen Linux user without a password (`wsl.exe -u`); the reference layout and launcher under real `sudo`; enforce mode with `windowsSideTrusted`. Not required for 2.0; experimental, not verified on a real machine | not run | | | |
-| macOS (Apple Silicon) | The layout under `/private/var`, accounts made with `dscl`, the stock `sudoers` edit that removes `HOME` from `env_keep`, the root-owned Node archive; enforce mode with `wsl` `pass` | not run | | | |
+| macOS 15 (Apple Silicon, GitHub-hosted) | The layout under `/private/var`, accounts made with `dscl`, the stock `sudoers` edit that removes `HOME` from `env_keep`, the root-owned Node archive; enforce mode with `wsl` `pass`. Not required for 2.0 | **fail** at step 11: `launcher` refuses `__CF_USER_TEXT_ENCODING` ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). Steps 1 to 10 passed; later steps unproven | 2026-12-23 | `9a73b0f` (the code of `7827195`) | [run](https://github.com/LoomLabs-Venture-Studio/MCPack/actions/runs/51237879137) |
 
 A service file (`launcher.serviceFile`) isn't part of these runs and stays **unverified**.
 

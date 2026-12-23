@@ -495,6 +495,7 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 
 #### Known limits
 
+- **Enforce mode doesn't start on macOS.** macOS adds the variable `__CF_USER_TEXT_ENCODING` to Node's environment, and the `launcher` check refuses any name `launcher.env` doesn't list ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). Run enforce mode on Linux; watch mode works on macOS.
 - **Enforce mode on WSL is experimental, not verified on a real machine.** The `wsl` check and `windowsSideTrusted` work as described in [`docs/enforce-mode.md`](./docs/enforce-mode.md#platforms), but no real run on WSL has been done, and 2.0 doesn't require one.
 
 ## [1.1.1] - 2026-12-06
