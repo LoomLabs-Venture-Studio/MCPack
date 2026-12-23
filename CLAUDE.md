@@ -62,7 +62,7 @@ src/
 
 packages/mcpack-embeddings/  # @llvs/mcpack-embeddings
 packages/mcpack-oidc/        # @llvs/mcpack-oidc
-test/                        # 149 test files, 7,218 tests (2026-12-22, CI before the Phase 21A merge); multi-copy/ (19 multi-process files), support/ and harness/ (latency, ph2-timing, journal soak, lock handoff, separate-user accounts, the enforce live-run kit, rc18, rc19 and rc21a real-client servers)
+test/                        # 149 test files, 7,218 tests (2026-12-22, CI before the Phase 21A merge); multi-copy/ (25 multi-process files), support/ and harness/ (latency, ph2-timing, journal soak, lock handoff, separate-user accounts, the enforce live-run kit, rc18, rc19 and rc21a real-client servers)
 scripts/                     # check-invisible-chars.mjs (CI), release-guard.mjs (prepublishOnly)
 examples/                    # approval-webhook-connector.ts (typechecked by typecheck:test); e2e/ (credential-free end-to-end example: gate, counting upstream, ledger, run.ts; `npm run example:e2e`)
 spec/mcpack-spec-v1.md       # v1 protocol + architecture reference (predates 2.0)
