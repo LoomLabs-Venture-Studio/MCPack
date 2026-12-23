@@ -19,7 +19,7 @@ import type { DeadLetterAction } from '../../src/approvals/dead-letter.js';
 import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
 import type { StrictSchema } from '../../src/canonical.js';
-import type { Principal } from '../../src/contracts.js';
+import type { GateMode, Principal } from '../../src/contracts.js';
 import { MCPackEngine } from '../../src/core.js';
 import { createGate } from '../../src/gate.js';
 import type { Gate } from '../../src/gate.js';
@@ -171,6 +171,8 @@ export interface StartGateOptions {
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   readonly batchItems?: number;
   readonly rulebook?: Rulebook;
+  /** The gate's mode (21A-19); default enforce. A watch gate declares plans under watch's own admission keys. */
+  readonly mode?: GateMode;
   /** What evidence records disclose; default the gate's (`'facts'`). `'raw'` adds the arguments to caller records. */
   readonly evidenceProfile?: EvidenceProfile;
   /** Roles added to the gate's own (agent, finance, lead, ops, ops-lead), for a rulebook that names them. */
@@ -286,6 +288,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     principalKey: () => keys.principal,
     requestKey: () => keys.request,
     holdSweepMs: 0,
+    ...(options.mode === undefined ? {} : { mode: options.mode }),
     ...(options.evidenceProfile === undefined ? {} : { evidenceProfile: options.evidenceProfile }),
   });
   const signal = new AbortController().signal;

@@ -51,6 +51,9 @@
  * - `--invalid=<tool>`: calls of that tool answer with a result that isn't a
  *   valid tool result (a text item without `text`), whose other member and
  *   its value are `CANARY_RV5_PROXY` (20-RV-5).
+ * - `--result-file=<file>`: a JSON object from a tool's name to the whole
+ *   result that tool answers with, as given, read at each call (21A-24a: a
+ *   result's `_meta`).
  *
  * Tools: `echo` (answers with the arguments and `_meta` it received),
  * `env_report` (its own environment: the sorted names, and the values),
@@ -137,6 +140,10 @@ function call(id, params) {
   if (options.hang === name) return;
   if (options.late === name) return void waitingLate.set(id, name);
   if (options.invalid === name) return reply(id, { content: [{ type: 'text', CANARY_RV5_PROXY: 'CANARY_RV5_PROXY' }] });
+  if (options['result-file'] !== undefined) {
+    const results = JSON.parse(readFileSync(options['result-file'], 'utf8'));
+    if (Object.hasOwn(results, name)) return reply(id, results[name]);
+  }
   if (name === 'echo') return reply(id, text({ arguments: args, meta }));
   if (name === 'env_report') return reply(id, text({ keys: Object.keys(process.env).sort(), env: process.env }));
   if (name === 'die') process.exit(5);

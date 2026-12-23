@@ -10,7 +10,7 @@
  * in-memory store gives no rollback protection.
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync as writeFileRaw } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -69,12 +69,16 @@ import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, confirmationNotWrittenLine, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled, writeUnwrittenConfirmation } from '../src/serve.js';
+import { assembleEnforcing, HEALTHY_IO } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
 import type { EvidenceConfig, MCPackConfig } from '../src/types.js';
 import { callRecord, firstCheckpoint, JournalBuilder, POLICY_HASH, restatement, SETTING, switchCheckpoint, writerRecord } from './support/journal-builder.js';
 import { lockTable } from './support/journal-gate.js';
+
+/** 21A-12b: the sink refuses a file with group or other access, so a test's files are private, as the sink's own are. */
+const writeFileSync = (path: Parameters<typeof writeFileRaw>[0], data: Parameters<typeof writeFileRaw>[1]): void => writeFileRaw(path, data, { mode: 0o600 });
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -109,6 +113,7 @@ interface ReferenceStore extends CheckpointStore {
 function memoryCheckpointStore(held: Checkpoint[] = []): ReferenceStore {
   const store: ReferenceStore = {
     location: 'remote',
+    destination: 'test:location-110',
     held,
     log: [],
     async latest() {
@@ -132,6 +137,7 @@ function memoryCheckpointStore(held: Checkpoint[] = []): ReferenceStore {
 function anchoredSink(store: CheckpointStore): EvidenceSink {
   return {
     name: 'anchored',
+    destination: 'test:name-133',
     checkpoints: store,
     write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }),
     close: async () => undefined,
@@ -140,7 +146,7 @@ function anchoredSink(store: CheckpointStore): EvidenceSink {
 
 /** A sink without checkpoints. */
 function plainSink(): EvidenceSink {
-  return { name: 'plain', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }), close: async () => undefined };
+  return { name: 'plain', destination: 'test:name-143', write: async (batch) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }), close: async () => undefined };
 }
 
 // ─── A served deployment over a journal ────────────────────────────────────────
@@ -170,20 +176,24 @@ function deploymentKeys(principal = 'p1'): DeploymentKeysConfig {
 interface Deployment {
   readonly journalDir: string;
   readonly journalPath: string;
-  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo }): Promise<Assembled>;
+  /** `generation`: a copy of another generation (a sink or store changed, so the fingerprint did: 21A-03), default the deployment's. */
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo; generation?: number; watch?: boolean }): Promise<Assembled>;
 }
 
 async function deployment(options: { generation?: number; keys?: DeploymentKeysConfig } = {}): Promise<Deployment> {
   const root = await tempDir('mcpack-cp-served-');
   const keys = options.keys ?? deploymentKeys();
-  const file = join(root, 'manifest.json');
-  writeFileSync(
-    file,
-    JSON.stringify({
-      mcpackManifest: 1, deployment: { id: DEPLOYMENT, generation: options.generation ?? 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
-      tools: tools().map((tool) => manifestToolEntry(tool, 'local')),
-    }),
-  );
+  const manifestOf = (generation: number): NonNullable<MCPackConfig['manifest']> => {
+    const file = join(root, `manifest-${generation}.json`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        mcpackManifest: 1, deployment: { id: DEPLOYMENT, generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
+        tools: tools().map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+    return { file, hash: loadManifest(file).hash };
+  };
   const journalDir = join(root, 'journal');
   return {
     journalDir,
@@ -193,16 +203,18 @@ async function deployment(options: { generation?: number; keys?: DeploymentKeysC
         roles: { agent: { tools: '*' }, approver: { tools: '*' } },
         defaultRole: 'agent',
         keys,
-        manifest: { file, hash: loadManifest(file).hash },
+        manifest: manifestOf(over.generation ?? options.generation ?? 1),
         journal: { dir: journalDir, fsyncProbe: 'off' },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
-      const assembled = assemble(config, {
+      const input = {
         ...createBuildBackend(tools()),
         serverInfo: { name: 'cp-test', version: '1.0.0' },
-        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journal },
+        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, ...over.journal },
         evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, log: () => undefined, ...over.io },
-      });
+      };
+      // `watch`: the same deployment without `config.enforce` (21A-15: T-J2 and T-J4 (v) to (vii) in both modes).
+      const assembled = over.watch === true ? assemble(config, { ...input, enforceIo: HEALTHY_IO }) : assembleEnforcing(config, input);
       const started = await startAssembled(assembled);
       cleanups.push(() => stop(started));
       return started;
@@ -287,11 +299,11 @@ const hashOf = (r: JournalRecord): string => (r.kind === 'evidence' ? r.record.h
  * Two runs anchored in a reference store: a backup of the journal taken after the first (both copies
  * stopped), then more calls whose checkpoints the store acknowledged.
  */
-async function twoRuns() {
+async function twoRuns(watch = false) {
   const store = memoryCheckpointStore();
   const d = await deployment();
   const evidence = { sink: anchoredSink(store) };
-  const first = await d.start({ evidence });
+  const first = await d.start({ evidence, watch });
   await ping(first);
   await ping(first);
   const firstLast = await drained(first);
@@ -299,7 +311,7 @@ async function twoRuns() {
   await stop(first);
   expect(store.held[store.held.length - 1]!.seq).toBe(firstLast.seq);
   const backup = readFileSync(d.journalPath);
-  const second = await d.start({ evidence });
+  const second = await d.start({ evidence, watch });
   for (let i = 0; i < 4; i += 1) await ping(second);
   const secondLast = await drained(second);
   await stop(second);
@@ -448,7 +460,7 @@ describe('T-C4: rollback and rewrite against the checkpoint store (ADR-001 §4.5
     const d = await deployment();
     const store = memoryCheckpointStore();
     let aborted: AbortSignal | undefined;
-    const never: CheckpointStore = { location: 'remote', append: store.append, latest: (s) => ((aborted = s), new Promise(() => undefined)) };
+    const never: CheckpointStore = { location: 'remote', destination: 'test:location-451', append: store.append, latest: (s) => ((aborted = s), new Promise(() => undefined)) };
     const timers: number[] = [];
     const checkpointTimer: CheckpointTimer = (ms, fire) => {
       timers.push(ms);
@@ -650,6 +662,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const appended: Checkpoint[] = [];
     const flaky: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-651',
       latest: store.latest,
       append: async (cp, s) => {
         appended.push(cp);
@@ -757,6 +770,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const signals: AbortSignal[] = [];
     const store: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-758',
       latest: async () => L0,
       // Never answers, and ignores its signal.
       append: (_cp, s) => {
@@ -786,6 +800,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const signals: AbortSignal[] = [];
     const store: CheckpointStore = {
       location: 'remote',
+      destination: 'test:location-787',
       latest: async () => L0,
       append: (_cp, s) => {
         signals.push(s);
@@ -835,17 +850,18 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     const head = (await readJournal(d.journalPath)).report.headSeq;
     const store = memoryCheckpointStore();
     const sink = anchoredSink(store);
-    await expect(d.start({ evidence: { sink } })).rejects.toThrow(emptyCheckpointStore(DEPLOYMENT, head));
+    // The sink changed, so the fingerprint did: generation 2 (21A-03).
+    await expect(d.start({ generation: 2, evidence: { sink } })).rejects.toThrow(emptyCheckpointStore(DEPLOYMENT, head));
     expect(emptyCheckpointStore('payments', 1342)).toBe(
       'MCPack: the checkpoint store has no checkpoint for the deployment "payments", but the journal already holds records up to seq 1342: ' +
         'the store was reset, or it names another deployment. If checkpoints are being enabled for this existing journal, confirm it once ' +
         'with config.evidence.enableCheckpointsAtSeq = 1342, start, then remove it.',
     );
-    await expect(d.start({ evidence: confirming({ sink }, head - 1) })).rejects.toThrow(enableCheckpointsMismatch(head - 1, head));
+    await expect(d.start({ generation: 2, evidence: confirming({ sink }, head - 1) })).rejects.toThrow(enableCheckpointsMismatch(head - 1, head));
     expect(store.log).toEqual(['latest', 'latest']);
     expect((await readJournal(d.journalPath)).report.headSeq).toBe(head);
 
-    const confirmed = await d.start({ evidence: confirming({ sink }, head) });
+    const confirmed = await d.start({ generation: 2, evidence: confirming({ sink }, head) });
     const enabled = await confirmed.journal!.store()!.get<Record<string, unknown>>(CHECKPOINTS_ENABLED_KEY);
     const evidenceHead = (await journalEvidence(confirmed)).filter((r) => r.seq <= head).pop()!;
     expect(enabled?.value).toEqual({ v: 0, seq: head, evidenceSeq: evidenceHead.evidenceSeq, ts: expect.any(Number) });
@@ -854,10 +870,10 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     await stop(confirmed);
 
     // The confirmation left in the configuration: the store is no longer empty, so it does nothing.
-    await stop(await d.start({ evidence: confirming({ sink }, head) }));
+    await stop(await d.start({ generation: 2, evidence: confirming({ sink }, head) }));
     // Another empty store later: the confirmation names the old last seq, so it confirms nothing.
     const now = (await readJournal(d.journalPath)).report.headSeq;
-    await expect(d.start({ evidence: confirming({ sink: anchoredSink(memoryCheckpointStore()) }, head) })).rejects.toThrow(enableCheckpointsMismatch(head, now));
+    await expect(d.start({ generation: 2, evidence: confirming({ sink: anchoredSink(memoryCheckpointStore()) }, head) })).rejects.toThrow(enableCheckpointsMismatch(head, now));
   });
 
   it("CK-3: the default file sink's local store (not declared) starts anchoring an existing journal without confirmation", async () => {
@@ -865,7 +881,8 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     const plain = await d.start({ evidence: { sink: plainSink() } });
     await ping(plain);
     await stop(plain);
-    const started = await d.start();
+    // The default sink after a plain one: another configuration, so generation 2 (21A-03).
+    const started = await d.start({ generation: 2 });
     const [first] = await journalEvidence(started);
     const lines = readFileSync(join(d.journalDir, 'evidence', CHECKPOINTS_FILE), 'utf8').split('\n');
     expect(JSON.parse(lines[0]!)).toMatchObject({ seq: 1, head: first!.hash, prev: null, deployment: DEPLOYMENT });
@@ -881,6 +898,38 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
     expect(readEnableCheckpointsAtSeq(undefined)).toBeUndefined();
     expect(readEnableCheckpointsAtSeq(7)).toBe(7);
     expect(() => readEnableCheckpointsAtSeq('7')).toThrow('enableCheckpointsAtSeq');
+  });
+});
+
+// ─── 21A-15: T-J2 and T-J4 (v) to (vii) in both modes ─────────────────────────
+
+describe.each([[false], [true]])('T-J2, T-J4 (v) and (vii) with a declared remote store: refused in both modes (watch: %s)', (watch) => {
+  it('T-J2: a journal restored from before the store\'s latest checkpoint is refused, and left untouched', async () => {
+    const { d, evidence, backup, latest } = await twoRuns(watch);
+    writeFileSync(d.journalPath, backup);
+    const { report } = await readJournal(d.journalPath);
+    await expect(d.start({ evidence, watch })).rejects.toThrow(behindCheckpointStore(report.headSeq, latest.seq));
+    expect(readFileSync(d.journalPath).equals(backup)).toBe(true);
+  });
+
+  it('T-J4 (v): a declared store that fails the read refuses startup, and nothing is created', async () => {
+    const d = await deployment();
+    const down: CheckpointStore = { location: 'remote', destination: 'test:location-down', append: async () => ({ ok: true }), latest: async () => Promise.reject(new Error('store down')) };
+    await expect(d.start({ evidence: { sink: anchoredSink(down) }, watch })).rejects.toThrow('store down');
+    expect(existsSync(d.journalPath)).toBe(false);
+  });
+
+  it('T-J4 (vii): an empty store over a journal with records is refused until enableCheckpointsAtSeq, then starts', async () => {
+    const d = await deployment();
+    const plain = await d.start({ evidence: { sink: plainSink() }, watch });
+    await ping(plain);
+    await drained(plain);
+    await stop(plain);
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const sink = anchoredSink(memoryCheckpointStore());
+    await expect(d.start({ generation: 2, evidence: { sink }, watch })).rejects.toThrow(emptyCheckpointStore(DEPLOYMENT, head));
+    await expect(d.start({ generation: 2, evidence: confirming({ sink }, head - 1), watch })).rejects.toThrow(enableCheckpointsMismatch(head - 1, head));
+    await stop(await d.start({ generation: 2, evidence: confirming({ sink }, head), watch }));
   });
 });
 
@@ -1521,7 +1570,7 @@ describe('checkpoints: validation, the store read, the matcher and the file form
   });
 
   it('readLatestCheckpoint refuses an invalid answer, another deployment, a throw and a timeout; an empty store is null', async () => {
-    const store = (latest: () => Promise<unknown>): CheckpointStore => ({ location: 'remote', append: async () => ({ ok: true }), latest: latest as CheckpointStore['latest'] });
+    const store = (latest: () => Promise<unknown>): CheckpointStore => ({ location: 'remote', destination: 'test:location-1524', append: async () => ({ ok: true }), latest: latest as CheckpointStore['latest'] });
     const read = (s: CheckpointStore, timer?: CheckpointTimer) => readLatestCheckpoint(s, { deployment: DEPLOYMENT, ...(timer === undefined ? {} : { timer }) });
     expect(await read(store(async () => null))).toBeNull();
     expect(await read(store(async () => base))).toEqual(base);
@@ -1667,17 +1716,17 @@ describe('startup anchor: the extend step', () => {
     diverging.anchor.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
     await expect(diverging.anchor.extend(diverging.context)).rejects.toThrow('the journal was rewritten after the store anchored it');
 
-    const failing: CheckpointStore = { location: 'local', latest: async () => null, append: async () => ({ ok: false }) as never };
+    const failing: CheckpointStore = { location: 'local', destination: 'test:location-1670', latest: async () => null, append: async () => ({ ok: false }) as never };
     const failed = await anchorOver(failing);
     failed.anchor.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
     await expect(failed.anchor.extend(failed.context)).rejects.toThrow(checkpointAppendFailed(1, 'it answered an object'));
-    const throwing: CheckpointStore = { location: 'local', latest: async () => null, append: async () => Promise.reject('nope') };
+    const throwing: CheckpointStore = { location: 'local', destination: 'test:location-1674', latest: async () => null, append: async () => Promise.reject('nope') };
     const thrown = await anchorOver(throwing);
     thrown.anchor.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
     await expect(thrown.anchor.extend(thrown.context)).rejects.toThrow(checkpointAppendFailed(1, 'the string "nope"'));
     // An append that never answers: the timeout (through an injected timer) refuses.
     let appendSignal: AbortSignal | undefined;
-    const silent: CheckpointStore = { location: 'remote', latest: async () => null, append: (_cp, s) => ((appendSignal = s), new Promise(() => undefined)) };
+    const silent: CheckpointStore = { location: 'remote', destination: 'test:location-1680', latest: async () => null, append: (_cp, s) => ((appendSignal = s), new Promise(() => undefined)) };
     const timers: number[] = [];
     const quiet = new StartupAnchor({ store: silent, deployment: DEPLOYMENT, declared: true, timer: (ms, fire) => (timers.push(ms), setImmediate(fire), () => undefined) }, null);
     quiet.verify({ status: 'empty', headSeq: 0, evidenceSeq: 0 });
@@ -1717,7 +1766,7 @@ describe('I-10: a remote checkpoint store takes appends only from the drain duty
   it("I-10: before each append to a remote store the duty's fence is read fresh; a copy whose epoch was overtaken appends nothing", async () => {
     const dutyRecord = dutyKey('drain');
     const appended: number[] = [];
-    const remote: CheckpointStore = { location: 'remote', latest: async () => null, append: async (cp) => (appended.push(cp.seq), { ok: true }) };
+    const remote: CheckpointStore = { location: 'remote', destination: 'test:location-1720', latest: async () => null, append: async (cp) => (appended.push(cp.seq), { ok: true }) };
     const local: CheckpointStore = { ...remote, location: 'local' };
     const versions = new Map<string, number>([[dutyRecord, 5]]);
     const freshReads: string[] = [];

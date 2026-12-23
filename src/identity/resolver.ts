@@ -24,7 +24,6 @@ import {
   verifyBearerToken,
 } from '@modelcontextprotocol/server';
 import type { IdentityResolver, Principal, VerifiedToken } from '../contracts.js';
-import { resolveGateMode } from './config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './config.js';
 import { admitPrincipal, isAdmittedPrincipal, warnOverLimitOnce } from './limits.js';
 import type { PrincipalSource } from './limits.js';
@@ -70,9 +69,8 @@ export interface IdentityRuntime {
  */
 export function createIdentityRuntime(
   identity: IdentitySnapshot,
-  opts: { mode: 'enforce'; staticConfig?: StaticPrincipalConfig },
+  opts: { staticConfig?: StaticPrincipalConfig } = {},
 ): IdentityRuntime {
-  const mode = resolveGateMode(own(opts, 'mode'));
   const configured = own(opts, 'staticConfig') ?? identity.static;
   const staticPrincipal = configured === undefined ? undefined : createStaticPrincipal(configured as StaticPrincipalConfig);
   const staticRole = staticPrincipal === undefined ? undefined : (own(configured as object, 'role') as string);
@@ -115,7 +113,7 @@ export function createIdentityRuntime(
     if (principal.kind === 'static') {
       // D-17-18: never at the approver endpoint, never over HTTP in enforce mode.
       try {
-        assertStaticAllowed({ transport, endpoint, mode, allowStaticOverHttp: identity.allowStaticOverHttp });
+        assertStaticAllowed({ transport, endpoint, allowStaticOverHttp: identity.allowStaticOverHttp });
       } catch {
         return null;
       }

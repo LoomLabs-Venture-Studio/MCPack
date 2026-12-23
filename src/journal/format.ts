@@ -1,11 +1,13 @@
 /**
  * The journal file, format 1 (19-FORMAT-DRAFT §2.1–§2.3, signed off by the
- * board on 2026-12-09; ADR-001 §4.4 "Framing"; plan 19-04).
+ * board on 2026-12-09; ADR-001 §4.4 "Framing"; plan 19-04). From Phase 21 every
+ * batch is written as format 2, which differs only in the header's version
+ * number (21A, §4); formats 1 and 2 are read.
  *
  * The journal is a sequence of **batches**, each valid only as a whole. All
  * integers are little-endian.
  *
- * - **Header** (44 bytes): `magic` `MCJ1` (0), `format` 1 (4), `flags` 0 (6),
+ * - **Header** (44 bytes): `magic` `MCJ1` (0), `format` 1 or 2 (4), `flags` 0 (6),
  *   `writer` (8), `firstSeq` (12, u64), `count` (20), `payloadBytes` (24),
  *   `time` (28, u64, whole ms), `payloadCrc` (36), `headerCrc` (40, over bytes
  *   0–39). Both checksums are CRC-32 through {@link batchChecksum} (§2.5, the
@@ -39,8 +41,18 @@ import { batchChecksum } from './checksum.js';
 /** `MCJ1`, the first four bytes of every batch. @since v2.0 (Phase 19) */
 export const BATCH_MAGIC: Uint8Array = new Uint8Array([0x4d, 0x43, 0x4a, 0x31]);
 
-/** The journal format this module reads and writes. @since v2.0 (Phase 19) */
-export const FORMAT_VERSION = 1;
+/**
+ * The journal format this module writes: every batch, snapshots and
+ * compaction output included. Format 2 changed only this number (21A, §4):
+ * `BATCH_MAGIC` and the layout are as in format 1, so code from before 21A,
+ * which reads format 1 only, refuses a journal 21A wrote.
+ *
+ * @since v2.0 (Phase 19; 2 from Phase 21)
+ */
+export const FORMAT_VERSION = 2;
+
+/** The formats this module reads: 1 (Phase 19 and 20) and 2. A header above them is a newer MCPack's. @since v2.0 (Phase 21) */
+export const READ_FORMATS: readonly number[] = Object.freeze([1, 2]);
 
 /** Batch header length. @since v2.0 (Phase 19) */
 export const HEADER_BYTES = 44;
@@ -94,7 +106,7 @@ export type CheckpointReason = (typeof CHECKPOINT_REASONS)[number];
 const OUTCOMES: readonly unknown[] = ['allow', 'deny', 'hold'];
 
 /** Why a `gap` record was written (§3.4). */
-const GAP_CAUSES: readonly unknown[] = ['torn_tail', 'accepted_truncation', 'unrecorded'];
+const GAP_CAUSES: readonly unknown[] = ['torn_tail', 'accepted_truncation'];
 
 /** What a `clock` record reports (§3.4). */
 const CLOCK_EVENTS: readonly unknown[] = ['raised', 'cleared', 'reset'];
@@ -145,6 +157,16 @@ export interface EventRecord {
   readonly hash: Digest;
 }
 
+/** What a writer record says of the separate-OS-user check (§1.6). @since v2.0 (Phase 21) */
+export interface WriterEnforcement {
+  readonly checked: boolean;
+  readonly failed: readonly string[];
+}
+
+/** The most failed-check IDs a writer record may name (§1.6's shape check; an ID is 1–64 bytes of `[a-z_]`). */
+const WRITER_FAILED_MAX = 16;
+const FAILED_ID = /^[a-z_]{1,64}$/;
+
 /**
  * A copy opened the journal (ADR-001 §4.3, §4.7 item 10). The field types
  * are this module's reading of §2.3, which names the fields only.
@@ -165,7 +187,14 @@ export interface WriterRecord {
   readonly fingerprint: string;
   /** The manifest hash; `null` without a manifest. */
   readonly manifest: string | null;
-  readonly mode: string;
+  /** `'enforce'` when `config.enforce` was given, else `'watch'` (21A-10; §1.6). */
+  readonly mode: 'enforce' | 'watch';
+  /**
+   * The separate-OS-user check as this copy ran it, as `metrics().copy.enforcement`: IDs only, never a path or a
+   * detail. Absent from a record written on unreleased `main` before Phase 21 ({@link WRITER_KEYS_V0}), whose `mode`
+   * was always `'enforce'`; `mcpack journal verify` prints its report as `not recorded`.
+   */
+  readonly enforcement?: WriterEnforcement;
   /** MCPack's version. */
   readonly mcpack: string;
   /** Node's version. */
@@ -335,7 +364,8 @@ export function isHashSetting(value: unknown): value is HashSetting {
 const SETTING_KEYS: readonly string[] = ['alg', 'contentKeyId', 'principalKeyId'];
 const STATE_KEYS: readonly string[] = ['hash', 'key', 'kind', 'prev', 'seq', 'v', 'value'];
 const EVENT_KEYS: readonly string[] = ['event', 'hash', 'kind', 'prev', 'seq', 'v'];
-const WRITER_KEYS: readonly string[] = [
+/** A writer record written before Phase 21 (unreleased `main`): without `enforcement`; still read (§1.6; B-21A-5). */
+const WRITER_KEYS_V0: readonly string[] = [
   'fingerprint',
   'generation',
   'hash',
@@ -351,6 +381,8 @@ const WRITER_KEYS: readonly string[] = [
   'writer',
   'writerId',
 ];
+/** A writer record as Phase 21 writes it: the old keys and `enforcement` (sorted, as {@link hasExactKeys} compares). */
+const WRITER_KEYS: readonly string[] = [...WRITER_KEYS_V0, 'enforcement'].sort();
 const ENVELOPE_KEYS: readonly string[] = ['kind', 'record', 'v'];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -390,6 +422,23 @@ function chainFieldsOk(record: Record<string, unknown>): boolean {
   return isSeq(record['seq']) && parseDigest(record['prev']) !== null && parseDigest(record['hash']) !== null;
 }
 
+/**
+ * The writer record's `mode` and report (§1.6): `mode` is `'enforce'` or `'watch'`; `failed` holds at most
+ * {@link WRITER_FAILED_MAX} IDs, each 1–64 bytes of `[a-z_]`, no repeats; `'enforce'` needs `checked: true` and
+ * `failed: []`. A record without `enforcement` (the old keys) has only its `mode` checked.
+ */
+function checkWriterMode(record: Record<string, unknown>): boolean {
+  const mode = record['mode'];
+  if (mode !== 'enforce' && mode !== 'watch') return false;
+  if (!Object.hasOwn(record, 'enforcement')) return true;
+  const report = record['enforcement'];
+  if (!isPlainObject(report) || !hasExactKeys(report, ['checked', 'failed'])) return false;
+  const failed = report['failed'];
+  if (typeof report['checked'] !== 'boolean' || !Array.isArray(failed) || failed.length > WRITER_FAILED_MAX) return false;
+  if (!failed.every((id) => typeof id === 'string' && FAILED_ID.test(id)) || new Set(failed).size !== failed.length) return false;
+  return mode === 'watch' || (report['checked'] === true && failed.length === 0);
+}
+
 function checkWriter(record: Record<string, unknown>): boolean {
   const generation = record['generation'];
   const manifest = record['manifest'];
@@ -404,7 +453,7 @@ function checkWriter(record: Record<string, unknown>): boolean {
     (generation === null || isTime(generation)) &&
     typeof record['fingerprint'] === 'string' &&
     (manifest === null || typeof manifest === 'string') &&
-    typeof record['mode'] === 'string' &&
+    checkWriterMode(record) &&
     typeof record['mcpack'] === 'string' &&
     typeof record['node'] === 'string'
   );
@@ -575,7 +624,7 @@ export function checkRecordShape(value: unknown): DecodedRecord {
       break;
     }
     case 'writer':
-      if (!hasExactKeys(value, WRITER_KEYS)) return shapeProblem('a writer record has other keys than §2.3 lists');
+      if (!hasExactKeys(value, WRITER_KEYS) && !hasExactKeys(value, WRITER_KEYS_V0)) return shapeProblem('a writer record has other keys than §2.3 lists');
       if (!chainFieldsOk(value) || !checkWriter(value)) return shapeProblem('a writer record has an invalid field');
       // Offline operator tools write under writer 0 and never write a writer record; copies number themselves from 1.
       if (value['writer'] === 0) return shapeProblem('a writer record names writer 0, which is reserved for offline operator tools');
@@ -697,7 +746,7 @@ export function decodeHeader(bytes: Uint8Array): DecodedHeader {
   const payloadBytes = view.readUInt32LE(24);
   const timeBig = view.readBigUInt64LE(28);
   const fields = { format, flags, writer, firstSeq: Number(firstSeqBig), count };
-  if (format !== FORMAT_VERSION) return { ok: false, problem: 'format', fields };
+  if (!READ_FORMATS.includes(format)) return { ok: false, problem: 'format', fields };
   if (flags !== 0) return { ok: false, problem: 'flags', fields };
   const maxSeq = BigInt(MAX_SEQ);
   if (

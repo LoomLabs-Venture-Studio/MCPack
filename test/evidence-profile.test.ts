@@ -33,7 +33,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
-import { buildCallerEvidence, buildClockEvidence, UNCHAINED, withRecords } from '../src/state/records.js';
+import { buildCallerEvidence, buildClockEvidence, evidenceKey, recordBytesOf, UNCHAINED, withRecords } from '../src/state/records.js';
 import type { CallerEvidenceRecord, EvidenceRecord, KeyedDigest, TruncatedFact } from '../src/state/store.js';
 import { testPrincipal } from './support/gate-harness.js';
 
@@ -205,6 +205,25 @@ describe('EVD-7: what each profile writes', () => {
     expect(withEvidenceProfile(memory, 'raw')).toBe(memory);
   });
 
+  it('21A-23 (MT-6): the store applies meta\'s profile to every caller record: none under minimal, names and counts under facts, values and redacted only under raw', async () => {
+    const tag = { truncated: true as const, hash: `hmac-sha384:c1:${'b'.repeat(96)}` as KeyedDigest, bytes: 12 };
+    const meta = { received: ['a', 'b', 'c'], dropped: 1, wouldDrop: ['c'], hash: `hmac-sha384:c1:${'a'.repeat(96)}` as KeyedDigest, values: { a: 'x' }, redacted: { b: tag }, truncated: true as const };
+    const written = async (profile: EvidenceProfile): Promise<Record<string, unknown> | undefined> => {
+      const memory = createMemoryStateStore();
+      const record = buildCallerEvidence({
+        ts: 1, decisionId: 'dec_m', policyHash: UNCHAINED, principalKey: `hmac-sha384:p1:${'a'.repeat(96)}` as KeyedDigest, role: 'agent',
+        tool: 'note', argHash: null, outcome: 'allow', rulesFired: [], planId: null, holdId: null, phase: 'authorized', facts: null, meta,
+      });
+      expect(await withEvidenceProfile(memory, profile).commit(withRecords({ put: {} }, { evidence: [record] }))).toEqual({ ok: true });
+      let found: CallerEvidenceRecord | undefined;
+      for await (const [, entry] of memory.scan('evidence/')) found = entry.value as CallerEvidenceRecord;
+      return found!.meta as Record<string, unknown> | undefined;
+    };
+    expect(await written('minimal')).toBeUndefined();
+    expect(await written('facts')).toEqual({ received: meta.received, dropped: 1, wouldDrop: meta.wouldDrop, hash: meta.hash, truncated: true });
+    expect(await written('raw')).toEqual(meta);
+  });
+
   it('EVD-7: the profile is the manifest\'s evidence.profile; facts when the manifest leaves it out or there is no manifest', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mcpack-evd7-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -307,5 +326,38 @@ describe('EVD-7: facts are the hold view\'s, bounded by its truncation rule (ADR
     // Under facts the same call runs: the body was never going to be stored.
     expect(textOf(await fixture('facts').call(ALICE, 'send_email', { to: ['a@b.c'], body: big }))).toBe('done send_email');
     expect(rawArgs({ canonicalArgs: '{"a":1}' })).toEqual({ a: 1 });
+  });
+
+  it('21A-07a: under raw an enforce call is written whole up to 16,384 bytes and refused at 16,385, byte by byte; the refusal leaves a denied record with no arguments, marked cut', async () => {
+    const authorizedOf = async (f: ReturnType<typeof fixture>) => (await f.records()).find((e) => e.phase === 'authorized');
+    const send = (f: ReturnType<typeof fixture>, n: number) => f.call(ALICE, 'send_email', { to: ['a@b.c'], body: 'b'.repeat(n) });
+    // The record grows one byte for each character of the body: calibrate on a small one.
+    const probe = fixture('raw');
+    await send(probe, 100);
+    const small = (await authorizedOf(probe))!;
+    const fit = 100 + PERSISTED_LIMITS.recordBytes - recordBytesOf(evidenceKey(small), small);
+    for (const n of [fit - 1, fit]) {
+      const f = fixture('raw');
+      expect(textOf(await send(f, n))).toBe('done send_email');
+      const authorized = (await authorizedOf(f))!;
+      expect(recordBytesOf(evidenceKey(authorized), authorized)).toBe(n === fit ? PERSISTED_LIMITS.recordBytes : PERSISTED_LIMITS.recordBytes - 1);
+      expect(authorized).toHaveProperty('args');
+      expect(authorized).not.toHaveProperty('cut');
+    }
+    const over = fixture('raw');
+    const answer = await send(over, fit + 1);
+    expect(textOf(answer)).toMatch(/^Refused\. \(decision dec_/);
+    const records = await over.records();
+    expect(records.some((e) => e.phase === 'authorized')).toBe(false);
+    const denied = records.find((e) => e.phase === 'denied')!;
+    expect(denied).toMatchObject({ rulesFired: ['record_too_large'], cut: ['args'] });
+    // Its arguments are in no record.
+    expect(JSON.stringify(records)).not.toContain('bbbbbbbb');
+  });
+
+  it('21A-07a: under facts (the default) the same call is never cut: the profile drops the arguments before the record is measured', async () => {
+    const f = fixture('facts');
+    expect(textOf(await f.call(ALICE, 'send_email', { to: ['a@b.c'], body: 'b'.repeat(20_000) }))).toBe('done send_email');
+    for (const record of await f.records()) expect(record).not.toHaveProperty('cut');
   });
 });

@@ -344,6 +344,7 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
       if (!place.storage.startsWith('v1-')) return store;
       return {
         location: store.location,
+        destination: store.destination,
         latest: (signal: AbortSignal) => store.latest(signal),
         append: (cp: Checkpoint, signal: AbortSignal) => {
           const problem = checkpointProblem(cp);
@@ -380,6 +381,7 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
       if (!place.storage.startsWith('v1-')) return store;
       return {
         location: store.location,
+        destination: store.destination,
         latest: (signal: AbortSignal) => store.latest(signal),
         append: async (cp: Checkpoint, signal: AbortSignal) => {
           const answer = await store.append(cp, signal);

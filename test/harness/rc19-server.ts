@@ -16,8 +16,10 @@
  * listener duty (19-12). Claude Desktop and Cursor start two copies of one
  * configured server; they need no launcher and no flag.
  *
- * What it serves: enforce mode, a sealed rulebook (in the manifest), and three
- * no-op tools (nothing is deployed, sent or restarted anywhere).
+ * What it serves: enforce mode (through the test seam, 21A-17a: watch no
+ * longer holds, and enforce has no developer approver, so the approver is a
+ * separate verified principal), a sealed rulebook (in the manifest), and three no-op
+ * tools (nothing is deployed, sent or restarted anywhere).
  * - `deploy_service(service, env, image)` needs a plan; its target is the
  *   composite `[/service, /env]`; a call with env `prod` is held (`hold.when`,
  *   rule `deploy.prod`) for the `release-manager` role.
@@ -118,7 +120,9 @@ import { fileKeyProvider } from '../../src/keys/file-provider.js';
 import { KEY_PURPOSES } from '../../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
-import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import { servingSurface, startAssembled } from '../../src/serve.js';
+import { assembleEnforcing } from '../support/enforce.js';
+import { tokenApprover } from '../support/separate-approver.js';
 import type { Assembled } from '../../src/serve.js';
 import { CALLER_PHASES } from '../../src/state/store.js';
 import type { EvidenceRecord } from '../../src/state/store.js';
@@ -233,7 +237,7 @@ const MAX_PLAN_EXPIRY_SECONDS = 7 * 24 * 3600;
 
 /**
  * The rulebook (rc18's, plus `restart_service` and its rolling cap). It goes in
- * the manifest: enforce mode refuses an inline rulebook (board Q3 (b)).
+ * the manifest: MCPack refuses an inline rulebook outside its test store (board Q3 (b)).
  * `deploy.prod` compares a target part, so MCPack warns at startup that it sees
  * the canonical value: intended (`Prod` is held too, D-18-32).
  */
@@ -986,14 +990,13 @@ async function serve(root: string): Promise<number> {
       keys: fileKeyProvider({ path: paths.keys }),
       manifest: { file: paths.manifest, hash: manifestHash as `sha384:${string}` },
       journal: { dir: paths.journal },
-      identity: { static: CALLER },
-      developerApprover: { principal: APPROVER, tokenFile: paths.token },
+      ...tokenApprover({ token: readFileSync(paths.token, 'utf8').trim(), subject: APPROVER.subject, role: APPROVER_ROLE, caller: CALLER }),
       holdEvents: { subscribers: [subscriber] },
       holdPrompt: 'none',
     };
     const tools = testTools(paths, log, () => status.writer);
     assembled = await startAssembled(
-      assemble(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
+      assembleEnforcing(config, { ...createBuildBackend(tools), serverInfo: { name: 'mcpack-rc19-test', version: '1.0.0' } }),
     );
     const writer = assembled.journal?.store()?.writerNumber ?? assembled.handle.metrics().copy.writer;
     status.writer = writer;
@@ -1395,7 +1398,10 @@ async function check(paths: DeploymentPaths): Promise<number> {
     if (!key.startsWith('hold/') || !isObject(value) || (value.kind !== 'call' && value.kind !== 'plan')) continue;
     holds += 1;
     const executions = Array.isArray(value.executions) ? value.executions.map((e) => (isObject(e) ? shown(e.outcome, 24) : '?')) : [];
-    const rules = Array.isArray(value.holdRules) ? value.holdRules.join(',') : '-';
+    // A v: 1 hold stores holdRules; a v: 2 hold stores only a digest, so its deciding rules are read from its `held` evidence record (that record's argHash is the hold's contentHash).
+    const heldRecord = evidence.find((e) => e.phase === 'held' && (e as unknown as Json).argHash === value.contentHash);
+    const heldRules = (heldRecord as unknown as Json | undefined)?.rulesFired;
+    const rules = Array.isArray(value.holdRules) ? value.holdRules.join(',') : Array.isArray(heldRules) && heldRules.length > 0 ? heldRules.join(',') : '-';
     out(
       `  ${shown(value.kind, 8)} hold ${shown(value.tool, 64)}: ${shown(value.status, 16)}; rules ${shown(rules, 120)}; approver role ${shown(value.approverRole, 64)}; ` +
         `created ${clock(Number(value.createdAt))}; runs ${executions.length}${executions.length === 0 ? '' : ` (${executions.join(', ')})`}`,

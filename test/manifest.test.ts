@@ -8,7 +8,7 @@
  * mode's tools, and its refusals by index.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,10 +35,12 @@ import {
   manifestToolPins,
   parseManifest,
   readManifestConfig,
+  sealManifest,
 } from '../src/manifest/manifest.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, startAssembled } from '../src/serve.js';
+import { HEALTHY_IO, assembleEnforcing, enforceFixture } from './support/enforce.js';
 import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -66,7 +68,7 @@ let files = 0;
 function write(content: unknown): string {
   files += 1;
   const file = join(dir, `manifest-${files}.json`);
-  writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+  writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2), { mode: 0o600 });
   return file;
 }
 
@@ -433,7 +435,7 @@ describe('manifest: the hash (SL-2)', () => {
 
   it('config.rulebook beside config.manifest is refused before the file is read', () => {
     expect(() =>
-      assemble({ roles: ROLES, keys, rulebook: RULEBOOK, manifest: { file: join(dir, 'never-read.json'), hash: sha384('x') as never } }, input()),
+      assembleEnforcing({ roles: ROLES, keys, rulebook: RULEBOOK, manifest: { file: join(dir, 'never-read.json'), hash: sha384('x') as never } }, input()),
     ).toThrow(new Error(RULEBOOK_BESIDE_MANIFEST));
   });
 });
@@ -442,13 +444,13 @@ describe('manifest: the hash (SL-2)', () => {
 
 describe('manifest: sealing in enforce mode (SL-1)', () => {
   it('SL-1: an inline rulebook is refused outside tests, and accepted with the test store', () => {
-    expect(() => assemble({ roles: ROLES, keys, rulebook: RULEBOOK }, input(productionStore()))).toThrow(new Error(UNSEALED_RULEBOOK));
+    expect(() => assembleEnforcing({ roles: ROLES, keys, rulebook: RULEBOOK }, input(productionStore()))).toThrow(new Error(UNSEALED_RULEBOOK));
     expect(UNSEALED_RULEBOOK).toBe(
       'MCPack: config.rulebook is inline, but enforce mode needs a sealed rulebook: put it in the manifest and set ' +
         'config.manifest = { file, hash }. Run: mcpack manifest hash <file>.',
     );
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const tested = assemble({ roles: ROLES, keys, rulebook: RULEBOOK }, input());
+    const tested = assembleEnforcing({ roles: ROLES, keys, rulebook: RULEBOOK }, input());
     cleanups.push(() => tested.handle.destroy());
     expect(tested.rulebook!.tools.refund_payment!.needsPlan).toBe(true);
     expect(tested.manifest).toBeUndefined();
@@ -457,7 +459,7 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
 
   it('SL-1: the same rulebook in the manifest is accepted outside tests; the policy hash is the rulebook\'s alone', () => {
     const manifest = sealed(doc({ rulebook: RULEBOOK }));
-    const assembled = assemble({ roles: ROLES, keys, manifest }, input(productionStore()));
+    const assembled = assembleEnforcing({ roles: ROLES, keys, manifest }, input(productionStore()));
     cleanups.push(() => assembled.handle.destroy());
     expect(assembled.manifest?.hash).toBe(manifest.hash);
     expect(assembled.manifest?.manifest.deployment).toEqual({ id: 'payments-prod', generation: 7 });
@@ -465,7 +467,7 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
     const inline = normaliseRulebook(RULEBOOK, { tools: TOOLS, roles: ROLES, mode: 'enforce', keys: true });
     expect(assembled.policyHash).toBe(policyHash(inline));
     // A manifest that differs only outside the rulebook keeps the policy hash (plans stay valid).
-    const other = assemble(
+    const other = assembleEnforcing(
       { roles: ROLES, keys, manifest: sealed(doc({ rulebook: RULEBOOK, deployment: { id: 'payments-prod', generation: 8 } })) },
       input(productionStore()),
     );
@@ -476,16 +478,16 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
 
   it('SL-1: the manifest\'s rulebook is validated as Phase 18 validates it, naming manifest.rulebook', () => {
     const missing = { ...RULEBOOK, tools: { list_invoices: { needsPlan: false } } };
-    expect(() => assemble({ roles: ROLES, keys, manifest: sealed(doc({ rulebook: missing })) }, input(productionStore()))).toThrow(
+    expect(() => assembleEnforcing({ roles: ROLES, keys, manifest: sealed(doc({ rulebook: missing })) }, input(productionStore()))).toThrow(
       'MCPack: manifest.rulebook.tools has no entry for "refund_payment".',
     );
   });
 
   it('SL-1 (risk engine): without a manifest it is refused outside tests; a manifest with rulebook null and hooks.riskEngine starts', () => {
-    expect(() => assemble({ roles: ROLES, riskEngine: ENGINE }, input(productionStore()))).toThrow(new Error(UNSEALED_RISK_ENGINE));
-    const tested = assemble({ roles: ROLES, riskEngine: ENGINE }, input());
+    expect(() => assembleEnforcing({ roles: ROLES, riskEngine: ENGINE }, input(productionStore()))).toThrow(new Error(UNSEALED_RISK_ENGINE));
+    const tested = assembleEnforcing({ roles: ROLES, riskEngine: ENGINE }, input());
     cleanups.push(() => tested.handle.destroy());
-    const sealedEngine = assemble(
+    const sealedEngine = assembleEnforcing(
       { roles: ROLES, riskEngine: ENGINE, manifest: sealed(doc({ hooks: { riskEngine: 'rules-1.4' } })) },
       input(productionStore()),
     );
@@ -495,11 +497,11 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
 
   it('SL-4: a risk-engine-only deployment decides under the hash of null; a roles-only one has no policy hash', () => {
     const nullHash = `sha384:${createHash('sha384').update('null').digest('hex')}`;
-    const engineOnly = assemble({ roles: ROLES, riskEngine: ENGINE }, input());
+    const engineOnly = assembleEnforcing({ roles: ROLES, riskEngine: ENGINE }, input());
     cleanups.push(() => engineOnly.handle.destroy());
     expect(engineOnly.policyHash).toBe(nullHash);
     expect(engineOnly.policyHash).toMatch(/^sha384:[0-9a-f]{96}$/);
-    const rolesOnly = assemble({ roles: ROLES }, input());
+    const rolesOnly = assembleEnforcing({ roles: ROLES }, input());
     cleanups.push(() => rolesOnly.handle.destroy());
     expect(rolesOnly.policyHash).toBeUndefined();
   });
@@ -550,6 +552,77 @@ function drifts(entries: ReturnType<typeof pins>, upstream: string) {
     },
   ];
 }
+
+describe('manifest: the file is read as the key file is, in enforce mode (21A-12b; draft §1.4 "Each path")', () => {
+  const configFor = (file: string, hash: string): ManifestConfig => ({ file, hash: hash as ManifestConfig['hash'] });
+
+  it('T-J5: a manifest that is a link, has group or other access, or is another user\'s refuses enforce startup, naming owner or mode', () => {
+    const good = write(doc({ rulebook: RULEBOOK }));
+    const hash = loadManifest(good).hash;
+    // A link to a good file.
+    const link = join(dir, `link-${files}.json`);
+    symlinkSync(good, link);
+    expect(() => loadManifest(link, { enforce: true })).toThrow(`MCPack: the manifest file fails the enforce check owner: ${link} is a symbolic link.`);
+    // A dangling link is the same refusal, not a read error.
+    const dangling = join(dir, `dangling-${files}.json`);
+    symlinkSync(join(dir, 'nowhere.json'), dangling);
+    expect(() => loadManifest(dangling, { enforce: true })).toThrow('fails the enforce check owner');
+    // Group or other access, each bit.
+    for (const mode of [0o640, 0o604, 0o644, 0o660, 0o666]) {
+      chmodSync(good, mode);
+      expect(() => loadManifest(good, { enforce: true })).toThrow(
+        `MCPack: the manifest file fails the enforce check mode: ${good} has mode 0${mode.toString(8)}; it must have no group or other access.`,
+      );
+    }
+    chmodSync(good, 0o600);
+    expect(loadManifest(good, { enforce: true }).hash).toBe(hash);
+    // Another user's.
+    const uid = process.getuid!();
+    vi.spyOn(process, 'getuid').mockReturnValue(uid + 1);
+    expect(() => loadManifest(good, { enforce: true })).toThrow(
+      `MCPack: the manifest file fails the enforce check owner: ${good} belongs to user ${uid}, not user ${uid + 1}.`,
+    );
+    vi.restoreAllMocks();
+    // The refusal reaches startup through the seal.
+    chmodSync(good, 0o644);
+    expect(() => sealManifestFor(good, hash, true)).toThrow('fails the enforce check mode');
+  });
+
+  const sealManifestFor = (file: string, hash: string, enforce: boolean) => sealManifest(configFor(file, hash), { enforce });
+
+  it('in watch (and by default) the manifest is read as before: a link, mode 0644 or any owner is accepted', () => {
+    const good = write(doc({ rulebook: RULEBOOK }));
+    const link = join(dir, `watch-link-${files}.json`);
+    symlinkSync(good, link);
+    chmodSync(good, 0o644);
+    const hash = loadManifest(good).hash;
+    expect(loadManifest(link).hash).toBe(hash);
+    expect(loadManifest(link, { enforce: false }).hash).toBe(hash);
+    expect(sealManifestFor(good, hash, false).hash).toBe(hash);
+  });
+
+  it('in enforce mode a directory is not a regular file, a missing file can\'t be read, and the size bound holds', () => {
+    const folder = join(dir, 'enforce-directory');
+    mkdirSync(folder, { mode: 0o700 });
+    expect(() => loadManifest(folder, { enforce: true })).toThrow(`MCPack: the manifest file ${JSON.stringify(folder)} isn't a regular file.`);
+    const missing = join(dir, 'enforce-missing.json');
+    expect(() => loadManifest(missing, { enforce: true })).toThrow(`MCPack: the manifest file ${JSON.stringify(missing)} can't be read (ENOENT).`);
+    const big = write(' '.repeat(MANIFEST_MAX_BYTES + 1));
+    expect(() => loadManifest(big, { enforce: true })).toThrow('is larger than');
+  });
+
+  it('startup: an enforcing assembly refuses a manifest with group access with the seam healthy; a watch assembly accepts it', () => {
+    const manifest = sealed(doc({ rulebook: RULEBOOK }));
+    chmodSync(manifest.file, 0o644);
+    // Not through assembleEnforcing: that helper makes the file private first.
+    expect(() => assemble({ roles: ROLES, keys, manifest, enforce: enforceFixture() }, { ...input(productionStore()), enforceIo: HEALTHY_IO })).toThrow(
+      'MCPack: the manifest file fails the enforce check mode:',
+    );
+    const watching = assemble({ roles: ROLES, keys, manifest }, input(productionStore()));
+    cleanups.push(() => watching.handle.destroy());
+    expect(watching.mode).toBe('watch');
+  });
+});
 
 describe('manifest: the tool surface (SL-3)', () => {
   it.each(drifts(pins('local'), 'local').map((d) => [d.label, d] as const))(
@@ -616,7 +689,7 @@ describe('manifest: the tool surface (SL-3)', () => {
   });
 
   it('SL-3: the input-schema digest is taken before MCPack adds plan_handle to an advertised schema', async () => {
-    const assembled = assemble({ roles: ROLES, keys, manifest: sealed(doc({ rulebook: RULEBOOK })) }, input(productionStore()));
+    const assembled = assembleEnforcing({ roles: ROLES, keys, manifest: sealed(doc({ rulebook: RULEBOOK })) }, input(productionStore()));
     cleanups.push(() => assembled.handle.destroy());
     const searched = await assembled.engine.searchTools({ tools: ['refund_payment'] }, { role: 'agent', owner: 'o' });
     expect(JSON.stringify(searched)).toContain('plan_handle');
@@ -931,27 +1004,27 @@ describe('manifest: code-hook versions (SL-5)', () => {
     ['identityResolver', { roles: ROLES, identity: identity({ claim: 'oid' }, { resolver: async () => null }) }, 'config.identity.resolver'],
     ['personResolver', { roles: ROLES, identity: identity({ resolver: async () => 'p', version: '1' }) }, 'config.identity.issuers[1].person.resolver'],
   ])('SL-5: a code %s without a hooks version refuses startup; with one it starts', (hook, config, where) => {
-    expect(() => assemble({ ...config, manifest: sealed(doc()) } as MCPackConfig, input())).toThrow(
+    expect(() => assembleEnforcing({ ...config, manifest: sealed(doc()) } as MCPackConfig, input())).toThrow(
       new Error(`MCPack: ${where} is code, so the manifest must name its version in hooks.${hook}.`),
     );
-    const assembled = assemble({ ...config, manifest: sealed(doc({ hooks: { [hook]: '2026-12-01' } })) } as MCPackConfig, input());
+    const assembled = assembleEnforcing({ ...config, manifest: sealed(doc({ hooks: { [hook]: '2026-12-01' } })) } as MCPackConfig, input());
     cleanups.push(() => assembled.handle.destroy());
     expect(assembled.manifest!.manifest.hooks).toEqual({ [hook]: '2026-12-01' });
   });
 
   it('SL-5: the format\'s example message, word for word', () => {
-    expect(() => assemble({ roles: ROLES, roleMapping: () => 'agent', manifest: sealed(doc()) }, input())).toThrow(
+    expect(() => assembleEnforcing({ roles: ROLES, roleMapping: () => 'agent', manifest: sealed(doc()) }, input())).toThrow(
       new Error('MCPack: config.roleMapping is code, so the manifest must name its version in hooks.roleMapping.'),
     );
   });
 
   it('SL-5: declarative role-mapping rules need no version; without a manifest no version is asked for', () => {
-    const rules = assemble(
+    const rules = assembleEnforcing(
       { roles: ROLES, roleMapping: [{ when: { issuer: ISSUER }, role: 'agent' }], identity: identity({ claim: 'oid' }), manifest: sealed(doc()) },
       input(),
     );
     cleanups.push(() => rules.handle.destroy());
-    const unsealed = assemble({ roles: ROLES, roleMapping: () => 'agent', callerStatus: async () => true }, input());
+    const unsealed = assembleEnforcing({ roles: ROLES, roleMapping: () => 'agent', callerStatus: async () => true }, input());
     cleanups.push(() => unsealed.handle.destroy());
     expect(unsealed.manifest).toBeUndefined();
   });
@@ -962,7 +1035,7 @@ describe('manifest: code-hook versions (SL-5)', () => {
 describe('manifest: what the assembly exposes', () => {
   it('the manifest, the role snapshot and the tool source', async () => {
     const manifest = sealed(doc());
-    const assembled = assemble({ roles: ROLES, manifest }, input());
+    const assembled = assembleEnforcing({ roles: ROLES, manifest }, input());
     cleanups.push(() => assembled.handle.destroy());
     expect(assembled.manifest?.file).toBe(manifest.file);
     expect(Object.keys(assembled.roles!)).toEqual(['agent', 'finance-lead']);
@@ -973,7 +1046,7 @@ describe('manifest: what the assembly exposes', () => {
 
   it('proxy mode: the tool source is the upstream with its route', () => {
     const backend: ToolBackend = { call: async () => ({ content: [] }) };
-    const assembled = assemble(
+    const assembled = assembleEnforcing(
       { allowAll: true },
       {
         backend,
@@ -987,7 +1060,7 @@ describe('manifest: what the assembly exposes', () => {
       upstream: 'payments',
       route: { command: '/usr/bin/node', args: ['server.js'], env: ['TOKEN'], cwd: '/srv' },
     });
-    const bare = assemble(
+    const bare = assembleEnforcing(
       { allowAll: true },
       { backend, toolDefinitions: UPSTREAM_TOOLS_FOR_SOURCE, serverInfo: { name: 'up', version: '1' }, upstream: { id: 'payments', command: 'node' } },
     );

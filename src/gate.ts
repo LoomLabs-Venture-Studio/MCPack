@@ -1,9 +1,9 @@
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
-import { toolFailure } from './backend.js';
+import { filteredResult, toolFailure } from './backend.js';
 import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
-import type { CallToolArguments, Principal } from './contracts.js';
+import type { CallToolArguments, GateMode, Principal } from './contracts.js';
 import type { MCPackEngine } from './core.js';
 import { isUsablePrincipal, principalAtEntry } from './identity/resolver.js';
 import { isToolAllowed } from './roles.js';
@@ -12,9 +12,14 @@ import type { StrictSchema } from './canonical.js';
 import type { Digest } from './crypto/digest.js';
 import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
-import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
-import { genericRefusal, newDecisionId } from './pipeline/refusals.js';
+import { createPipeline, createReservationQueue, forwardingNothing, judgeCallerMeta, reservedArgumentOf } from './pipeline/stages.js';
+import { metaEvidenceOf } from './meta/evidence.js';
+import { relayableProgressToken } from './meta/classify.js';
+import type { MetaRuleView } from './meta/classify.js';
+import { createRelayHost } from './meta/relay.js';
+import type { ProgressChannel, ProgressRelay } from './meta/relay.js';
+import type { CallerMeta, PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
+import { genericRefusal, isUnavailable, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
 import type { LoadedKeyRing } from './keys/provider.js';
 import { D9_CAUSE_RULES } from './evidence/buffer.js';
@@ -23,9 +28,11 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
-import { createHoldAdmission } from './holds/admit.js';
+import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import { runLegacyPass } from './holds/legacy.js';
+import type { LegacyReport } from './holds/legacy.js';
 import type { SweepReport } from './holds/hold-store.js';
 import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState, servedRevision } from './holds/mrtr.js';
 import type { HoldPromptCall, ServedProtocol } from './holds/mrtr.js';
@@ -41,7 +48,7 @@ import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { buildCallerEvidence, buildClockEvidence, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
+import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
 import type { CommitBatch, GateEvidenceRecord, StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -205,6 +212,8 @@ export interface GateOptions {
   /** The normalised rulebook and its policy hash (18-06). */
   readonly rulebook?: NormalisedRulebook | undefined;
   readonly policyHash?: Digest | undefined;
+  /** The gate's mode, from `config.enforce` (21A-09a; draft §0.3): what `CallContext.mode` and `PlanContext.mode` carry. Default `'enforce'` (a gate built directly, in tests). */
+  readonly mode?: GateMode | undefined;
   /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
   readonly riskEngine?: RiskEngine | undefined;
   /** Stage 6's plan lookup; default: the gate's own plan store (18-08). A test may inject another. */
@@ -356,11 +365,22 @@ export interface Gate {
     opts?: {
       readonly implicitHandle?: string;
       /**
-       * MCPack's own `_meta` for this call, never the caller's: the wire
-       * handler doesn't pass the request's `_meta` here (RA-11).
-       * `mcpack/operation-id` makes a retry reconcile (ADR-003 §5.9).
+       * The request's `_meta` as the SDK hands it to the wire handler (`ctx.mcpReq._meta`, its envelope keys already
+       * lifted; contracts draft 3.1). Judged once, where the tool resolves (for `call_tool`, the inner tool) and by that
+       * tool's `meta` rule, in the gate's mode; anything but a plain object is none. Nothing read from it can set an
+       * operation ID, an idempotency key or an execution ID: MCPack's own keys go on the outgoing `_meta` last.
        */
-      readonly meta?: Readonly<Record<string, unknown>>;
+      readonly callerMeta?: unknown;
+      /**
+       * Internal (21A-22; draft 3.4): the request's `notify` and the tokens relaying on its connection, given by the
+       * wire handler only. A call whose `callerMeta` carries a relayable `progressToken` takes a relay slot from them.
+       */
+      readonly progress?: ProgressChannel;
+      /**
+       * Internal (21A-21b; draft 3.1): the operation ID MCPack's own code names for this call; a retry carrying it
+       * reconciles (ADR-003 §5.9). Only MCPack's code and tests set it; the wire handler never does.
+       */
+      readonly operationId?: string;
       /** Internal (18-17): the wire request's MRTR material, only with `holdPrompt: 'mrtr'`. */
       readonly prompt?: HoldPromptCall;
     },
@@ -412,6 +432,13 @@ export interface Gate {
    * it expired.
    */
   expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
+  /**
+   * Internal (21A-16b; contracts draft 4, A-26): the first 21A start's pass, run once the journal is open and before
+   * serving. Ends every `v: 1` call hold `pending` or `approved` (`hold.legacy`), `v: 1` plan hold `pending` and `v: 1`
+   * plan not closed (`plan.legacy`), each with its record, one batch each; holds `executing` or `uncertain` are left to
+   * settle. Rejects when a batch is refused for a reason other than another copy having ended the record.
+   */
+  legacyPass(): Promise<LegacyReport>;
   /**
    * Internal (19-14; CTO decision 2): the open plans (approved or pending)
    * and pending holds created after `at` and still unexpired then. After a
@@ -606,6 +633,9 @@ export interface DecisionMetrics {
   readonly held: number;
   readonly refusedD9: number;
   readonly refusedClock: number;
+  /** Watch mode (21A-20): calls forwarded that enforce mode would have denied, and would have held; also counted in `allowed`. 0 in an enforce copy. */
+  readonly wouldDeny: number;
+  readonly wouldHold: number;
 }
 
 /**
@@ -632,9 +662,6 @@ const D9_REFUSALS: ReadonlySet<string> = new Set([...Object.values(D9_RULES), ..
 
 /** Default interval of the hold sweep. */
 export const DEFAULT_HOLD_SWEEP_MS = 60_000;
-
-/** MCPack's internal `_meta` key for an operation ID (set by MCPack only, never read from the wire). */
-export const OPERATION_META_KEY = 'mcpack/operation-id';
 
 /**
  * `store`, with each batch passed through `change` as it is committed: the
@@ -711,6 +738,10 @@ export function createGate(opts: GateOptions): Gate {
 
   // search_tools advertises plan_handle on the tools that need a plan (ADR-003 §6, D-18-17).
   const rulebook = opts.rulebook;
+  const mode: GateMode = opts.mode ?? 'enforce';
+  /** A tool's caller `_meta` allow-list, if its rule has one (draft 3.3): what enforce forwards besides the trace keys. */
+  const metaRuleOf = (tool: string): MetaRuleView | undefined =>
+    rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
   if (rulebook !== undefined) {
     engine.advertisePlanHandle(Object.keys(rulebook.tools).filter((tool) => rulebook.tools[tool]!.needsPlan));
   }
@@ -721,7 +752,7 @@ export function createGate(opts: GateOptions): Gate {
   // Every evidence record any module writes passes the profile as the store commits it (19-05).
   const profile = opts.evidenceProfile ?? DEFAULT_EVIDENCE_PROFILE;
   // Metrics (19-07): the decisions, and what the records committed show (§8).
-  const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
+  const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 };
   const recordCounts = { truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 };
   // Shutdown (20-11a; draft §5.1): 'refusing' from step 1 (every new call refused, the refusal recorded), 'quiet'
   // from step 8 (nothing more recorded). The work taken before it is counted, so step 2 can wait for it.
@@ -738,9 +769,8 @@ export function createGate(opts: GateOptions): Gate {
   const base = opts.store ?? createMemoryStateStore();
   // Without evidence, the store leaves every evidence record out and the view hears of decisions from the
   // gate (D-19-04). With it, analytics' calls and denials are read from the records this store commits (19-11, D-19-33).
-  const composed = records
-    ? engine.analyticsView.observe(
-        withEvidenceProfile(
+  const shaped = records
+    ? withEvidenceProfile(
           mapEvidence(base, (record) => {
             if (!('principalKey' in record)) return record;
             if (record.facts !== null) {
@@ -750,16 +780,20 @@ export function createGate(opts: GateOptions): Gate {
             return record;
           }),
           profile,
-        ),
-      )
+        )
     : withoutEvidence(base);
+  const composed = records ? engine.analyticsView.observe(shaped) : shaped;
   // D-19-18: a clock record whose write failed is retried once, with the next batch any module commits.
-  const store = records
-    ? changingBatches(composed, (batch) => {
-        retryClockRecords();
-        return batch;
-      })
-    : composed;
+  // The wrappers change no record, so the store keeps how records are stamped and profiled (`fitRecord` measures it).
+  const store = carryEvidenceShape(
+    shaped,
+    records
+      ? changingBatches(composed, (batch) => {
+          retryClockRecords();
+          return batch;
+        })
+      : composed,
+  );
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
   const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
@@ -890,6 +924,7 @@ export function createGate(opts: GateOptions): Gate {
     evidenceProfile: profile,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    mode: opts.mode ?? 'enforce',
     riskEngine: opts.riskEngine,
     engineOptions,
     isVisible,
@@ -897,20 +932,26 @@ export function createGate(opts: GateOptions): Gate {
     unusedBurst: opts.unusedBurst,
     now,
     clockRefuses,
+    // `declare_intent` asks the journal's question first, as a call does (draft 2.3 row 0).
+    journalRefuses: () => opts.hooks?.journal?.(),
     holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
-  const admitHold = createHoldAdmission(holdStore, {
+  const holdAdmission = {
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     approverResource: resource,
     evidenceProfile: profile,
-  });
+    roles: roles === undefined ? [] : Object.keys(roles),
+  };
+  const admitHold = createHoldAdmission(holdStore, holdAdmission);
   const checkBack = createCheckBack(holdStore);
   // Plan 19-12: the check-back carries authority (a stored result), so it reads after a catch-up, and a
   // superseded copy answers it with the generic refusal.
   const authorityRead = opts.authorityRead;
   const holdHooks: PipelineHooks = {
     admitHold,
+    // A watch copy's stage 8 (21A-17b): the checks that need no stored state, nothing sealed or stored.
+    predictHold: createHoldPrediction(holdStore, holdAdmission),
     checkBack:
       authorityRead === undefined
         ? checkBack
@@ -1001,6 +1042,16 @@ export function createGate(opts: GateOptions): Gate {
     readonly known: boolean;
     readonly rulesFired: readonly string[];
     readonly call?: StagedCall | undefined;
+    /** Stage 7's scores, only for a refusal at stage 7 (contracts draft 5.2); never for stage 8 or 9. */
+    readonly scores?: Readonly<Record<string, number>> | undefined;
+    /** Stage 7: an engine's own cap dropped hits, so `rulesFired` is not every hit (contracts draft 5.3). */
+    readonly rulesCapped?: boolean | undefined;
+    /**
+     * The caller's `_meta` as the gate judged it, on a refusal from stage 2 on (contracts draft 3.5): nothing is
+     * forwarded, so the record's `meta` has a null `hash` and every key counted in `dropped`. Never on `tool.unknown`,
+     * `call_tool.shape` or a refusal before the name is read.
+     */
+    readonly meta?: CallerMeta | undefined;
   }): Promise<void> => {
     const ring = contentKey();
     const { call } = input;
@@ -1015,6 +1066,7 @@ export function createGate(opts: GateOptions): Gate {
       });
       return;
     }
+    const argsRefused = profile === 'raw' && call !== undefined && input.rulesFired.includes('record_too_large');
     const record = buildCallerEvidence({
       ts: call?.now ?? now(),
       phase: 'denied',
@@ -1023,28 +1075,51 @@ export function createGate(opts: GateOptions): Gate {
       role: input.role ?? null,
       ...(input.tool === null ? { tool: null } : toolRefOf(ring, input.tool, input.known)),
       argHash: call === undefined ? null : callArgHash(ring, call),
-      ...(call !== undefined && profile === 'raw' ? { args: rawArgs(call) } : {}),
+      // A call refused because its own `authorized` record wouldn't fit was refused for its arguments: they are in no
+      // record (contracts draft 5.3), and the record says so.
+      ...(call !== undefined && profile === 'raw' && !argsRefused ? { args: rawArgs(call) } : {}),
       outcome: 'deny',
       rulesFired: input.rulesFired,
+      ...(input.scores === undefined ? {} : { scores: input.scores }),
+      ...(input.rulesCapped === true || argsRefused ? { cut: Object.freeze([...(argsRefused ? ['args'] : []), ...(input.rulesCapped === true ? ['rulesFired'] : [])]) } : {}),
       planId: call?.plan?.id ?? null,
       holdId: null,
       policyHash: policy,
       facts: call === undefined || profile === 'minimal' ? null : callFacts(ruleOf(call.tool), call, ring),
+      ...(input.meta === undefined || profile === 'minimal' ? {} : { meta: metaEvidenceOf(forwardingNothing(input.meta), ring, profile === 'raw').meta }),
     });
     await commitDenied(store, record);
   };
 
   /**
-   * Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure.
-   * Analytics count the call from its `completed` record (19-11), whatever the tool answered (without
-   * evidence, from the pipeline's dispatch below).
+   * Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure. The
+   * result comes back with its `_meta` filtered (draft 3.7). Analytics count the call from its `completed` record
+   * (19-11), whatever the tool answered (without evidence, from the pipeline's dispatch below).
    */
-  const toBackend = async (call: StagedCall, ctx: GateHandlerContext): Promise<CallToolResult> => {
+  const toBackend = async (
+    call: StagedCall,
+    ctx: GateHandlerContext,
+    callerKeys?: Readonly<Record<string, unknown>>,
+  ): Promise<CallToolResult> => {
     try {
       // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
       // that went straight to dispatch already has its own copy, as sent (P1-5).
-      const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
-      return await backend.call(call.tool, args, ctx);
+      // A watch call goes on as sent (21A-17a, B-21A-24): the copy its always-on checks made, or none when the request had no `arguments`.
+      const args =
+        call.watch !== undefined
+          ? call.watch.forward
+          : call.argsAsSent === true
+            ? (call.args as Record<string, unknown>)
+            : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
+      // The caller's `_meta` keys the rules let through (21A-21b; draft 3.1, 3.2), only on a live call that has some.
+      const result = await (callerKeys === undefined || Object.keys(callerKeys).length === 0
+        ? backend.call(call.tool, args, ctx)
+        : backend.call(call.tool, args, ctx, callerKeys));
+      // The result's `_meta` (21A-24a; draft 3.7, A-15), filtered here, where every backend call passes (the live
+      // dispatch, a call without a settler, the run on approval), before anything else reads the result; whether it is
+      // MCPack's own no-answer failure is read from the original first. Hook point (21B; draft 0.5 item 2): the
+      // response hook's projection and fingerprints read this filtered result.
+      return filteredResult(result);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
     }
@@ -1053,16 +1128,20 @@ export function createGate(opts: GateOptions): Gate {
   /** Stage 8 as `admit`, watched: a refusal it records is a denial, not a hold (metrics). */
   const withAdmissionWatch = (hooks: PipelineHooks, admit: NonNullable<PipelineHooks['admitHold']>): PipelineHooks => ({
     ...hooks,
-    admitHold: async (call, decision) => {
+    admitHold: async (call, decision, runs) => {
       admitting.set(call.decisionId, undefined);
+      let result: CallToolResult | undefined;
       try {
-        return await admit(call, decision);
+        return (result = await admit(call, decision, runs));
       } finally {
         const refused = admitting.get(call.decisionId);
         admitting.delete(call.decisionId);
         if (refused !== undefined) {
           decisionCounts.denied += 1;
           if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
+        } else if (result !== undefined && isUnavailable(result)) {
+          // A commit that didn't resolve (draft 2.7): no record, and the call isn't held now; counted as not run.
+          decisionCounts.denied += 1;
         } else {
           decisionCounts.held += 1;
         }
@@ -1081,11 +1160,13 @@ export function createGate(opts: GateOptions): Gate {
   const pipeline = createPipeline({
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
     now,
-    clockRefuses,
+    // A watch call is never refused for the alarm: it reads the alarm without counting a refusal (draft 2.6).
+    clockRefuses: (opts.mode ?? 'enforce') === 'watch' ? () => clockState.active : clockRefuses,
     schemas: opts.schemas ?? new Map(),
     isVisible,
     rulebook,
     policyHash: opts.policyHash,
+    mode: opts.mode ?? 'enforce',
     riskEngine: opts.riskEngine,
     engineOptions,
     plans: opts.plans ?? planStore,
@@ -1100,7 +1181,10 @@ export function createGate(opts: GateOptions): Gate {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
       // deduplicate a retried run. A call without MCPack's operation ID has
-      // none, so nothing the agent sends can carry one (RA-11).
+      // none, and only MCPack's own code names one (the `operationId` option,
+      // never the caller's `_meta`; 21A-21b), so nothing the agent sends can
+      // carry one (RA-11). The caller's keys the rules let through go on
+      // beside it, MCPack's own written last (draft 3.1).
       const named = call.operationId !== call.decisionId;
       const answer = toBackend(
         call,
@@ -1110,7 +1194,10 @@ export function createGate(opts: GateOptions): Gate {
           role: call.role,
           signal,
           ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
+          // The progress relay starts here, at dispatch (draft 3.4); a live call whose token got a slot only.
+          ...(call.meta?.relay === undefined ? {} : { reportProgress: call.meta.relay.report }),
         }),
+        call.meta?.forwarded,
       );
       if (records) return answer;
       // Without evidence (D-19-04): the call counts once the tool has answered, as its `completed` record
@@ -1127,12 +1214,15 @@ export function createGate(opts: GateOptions): Gate {
 
   // The run on approval (18-11): checks 2 to 7 and the start batch, then the gate runs the stored
   // request itself with the hold's idempotency key, under the caller's stored principal and role.
+  // A run and a re-dispatch send none of the caller's `_meta`: the sealed request holds none (draft 3.6), and
+  // toBackend is given no caller keys here, so only MCPack's two keys go out.
   const runner = createRunner({
     holds: holdStore,
     quotas,
     plans: opts.plans ?? planStore,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    mode: opts.mode ?? 'enforce',
     riskEngine: opts.riskEngine,
     engineOptions,
     isVisible,
@@ -1201,6 +1291,23 @@ export function createGate(opts: GateOptions): Gate {
     },
   });
 
+  // The progress relay's tables (draft 3.4), one set per copy.
+  const relays = createRelayHost();
+  /**
+   * A relay slot for a live call whose `_meta` carries a `progressToken` the classification would relay (draft 3.2
+   * rules 1, 2a and 5: among the first 32 keys, canonical, relayable), else none: a token it drops takes no slot.
+   */
+  const takeRelay = (
+    caller: Principal,
+    callerMeta: unknown,
+    progress: ProgressChannel | undefined,
+    signal: AbortSignal,
+  ): ProgressRelay | undefined => {
+    if (progress === undefined) return undefined;
+    const token = relayableProgressToken(callerMeta);
+    return token === undefined ? undefined : relays.take(caller.quotaKey, token, progress, signal);
+  };
+
   /**
    * The single call path for a direct call and for `call_tool`'s inner call:
    * stage 1's identity check, the name snapshot, then the pipeline.
@@ -1219,6 +1326,8 @@ export function createGate(opts: GateOptions): Gate {
     signal: AbortSignal,
     operationId?: string,
     prompt?: HoldPromptCall,
+    callerMeta?: unknown,
+    progress?: ProgressChannel,
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
@@ -1234,24 +1343,41 @@ export function createGate(opts: GateOptions): Gate {
       return deny(name);
     }
     const retry = prompt !== undefined && prompt.requestState !== undefined;
-    const outcome = await pipeline({
-      decisionId,
-      principal: caller,
-      role,
-      tool: name,
-      args: retry ? { hold_id: holdIdOfState(requestStateKey(), prompt.requestState, caller, now()) } : args,
-      signal,
-      // Without MCPack's key, the pipeline uses the fresh decision ID.
-      ...(operationId === undefined ? {} : { operationId }),
-    });
+    // The caller's `_meta`, judged once here, where the tool resolved (draft 3.1): by this tool's rule, in this mode.
+    // The relay slot is taken first, so the call's `_meta` counts a token that got none (draft 3.4); a check-back
+    // relays nothing. It is released when the call settles or aborts, and on every exit before dispatch.
+    const relay = retry ? undefined : takeRelay(caller, callerMeta, progress, signal);
+    let outcome: Awaited<ReturnType<typeof pipeline>>;
+    let meta: CallerMeta | undefined;
+    try {
+      meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode, relay);
+      outcome = await pipeline({
+        decisionId,
+        principal: caller,
+        role,
+        tool: name,
+        args: retry ? { hold_id: holdIdOfState(requestStateKey(), prompt.requestState, caller, now()) } : args,
+        signal,
+        // Without MCPack's operation ID, the pipeline uses the fresh decision ID.
+        ...(operationId === undefined ? {} : { operationId }),
+        ...(meta === undefined ? {} : { meta }),
+      });
+    } finally {
+      relay?.close();
+    }
     // Every refusal's record, before it is answered (stage 8 writes its own and is counted there).
-    if (outcome.outcome === 'allow') decisionCounts.allowed += 1;
+    if (outcome.outcome === 'allow') {
+      decisionCounts.allowed += 1;
+      // A watch copy forwarded it; what enforce would have done is counted beside (21A-20, A-5).
+      if (outcome.wouldBe === 'deny') decisionCounts.wouldDeny += 1;
+      else if (outcome.wouldBe === 'hold') decisionCounts.wouldHold += 1;
+    }
     if (outcome.outcome === 'deny') {
       decisionCounts.denied += 1;
       if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
-      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call });
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call, scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta });
     }
     if (outcome.stage === 2) return deny(name);
     if (prompt !== undefined && !retry && outcome.stage === 8) {
@@ -1273,14 +1399,15 @@ export function createGate(opts: GateOptions): Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
-    callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>>; readonly prompt?: HoldPromptCall },
+    callOpts?: Parameters<Gate['callTool']>[4],
   ): Promise<CallToolResult> => {
     // Draft §7: from here on only the checked copy; one MCPack made or admitted is a WeakSet lookup.
     const principal = principalAtEntry(given, 'a caller of createGate');
-    const metaId = callOpts?.meta !== undefined && Object.hasOwn(callOpts.meta, OPERATION_META_KEY)
-      ? callOpts.meta[OPERATION_META_KEY]
-      : undefined;
-    const operationId = typeof metaId === 'string' && metaId.length > 0 && metaId.length <= 128 ? metaId : undefined;
+    // MCPack's own operation ID, from its own option only (21A-21b; draft 3.1): never read from the caller's `_meta`.
+    const named = callOpts?.operationId;
+    const operationId = typeof named === 'string' && named.length > 0 && named.length <= 128 ? named : undefined;
+    const callerMeta = callOpts?.callerMeta;
+    const progress = callOpts?.progress;
     if (name === 'search_tools') {
       if (!isUsablePrincipal(principal)) return deny(name);
       // Plan 19-12: what a role may see is authority; a superseded copy (old roles) answers nothing.
@@ -1316,9 +1443,12 @@ export function createGate(opts: GateOptions): Gate {
         innerArgs = { ...innerArgs };
         Reflect.deleteProperty(innerArgs, '__proto__');
       }
-      return callPath(principal, inner.name, innerArgs, signal, operationId, callOpts?.prompt);
+      // An inner call that omits `arguments` is a call that omits them, as a direct call is (21A-17a, B-21A-24).
+      const omitted = isPlainObject(args) && args['arguments'] === undefined;
+      // The outer request's `_meta` is the inner call's, judged by the inner tool's rule (draft 3.1).
+      return callPath(principal, inner.name, omitted ? undefined : innerArgs, signal, operationId, callOpts?.prompt, callerMeta, progress);
     }
-    return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
+    return callPath(principal, name, args, signal, operationId, callOpts?.prompt, callerMeta, progress);
   };
 
   /**
@@ -1349,6 +1479,8 @@ export function createGate(opts: GateOptions): Gate {
     const implicitHandle = serverOpts?.implicitHandle;
     const protocol = serverOpts?.protocol;
     const server = new Server({ ...serverInfo }, { capabilities: { tools: { listChanged: true } } });
+    // The tokens relaying on this connection (draft 3.4): one set per SDK server, so over HTTP, one request's.
+    const activeTokens = new Set<string>();
     // The standard surface changed with declare_intent (D-18-01): tell a client
     // that may have cached the old list, where the connection allows a push.
     server.oninitialized = () => {
@@ -1369,12 +1501,19 @@ export function createGate(opts: GateOptions): Gate {
     // can show it (MR-4), else with its HeldResult.
     server.setRequestHandler('tools/call', async (request, ctx) => {
       const prompt: HoldPromptCall | undefined = promptHolds ? { requestState: ctx.mcpReq.requestState() } : undefined;
+      // The request's `_meta` as the SDK hands it, its envelope keys lifted (21A-21b; draft 3.1); never an operation ID.
+      const callerMeta: unknown = ctx.mcpReq._meta;
       const result = await callTool(
         principal,
         request.params.name,
         request.params.arguments,
         ctx.mcpReq.signal,
-        prompt === undefined ? { implicitHandle } : { implicitHandle, prompt },
+        {
+          implicitHandle,
+          callerMeta,
+          progress: { notify: (notification) => ctx.mcpReq.notify(notification), active: activeTokens },
+          ...(prompt === undefined ? {} : { prompt }),
+        },
       );
       const held = prompt?.held;
       // The served revision comes from the transport that built this instance (20-06, S3).
@@ -1444,6 +1583,7 @@ export function createGate(opts: GateOptions): Gate {
       countSweep(report);
       return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
     },
+    legacyPass: () => runLegacyPass({ store, holds: holdStore, now }),
     async openCreatedAfter(at) {
       const after = (record: { readonly createdAt?: unknown; readonly expiresAt?: unknown }): boolean =>
         typeof record.createdAt === 'number' && record.createdAt > at && typeof record.expiresAt === 'number' && record.expiresAt > at;

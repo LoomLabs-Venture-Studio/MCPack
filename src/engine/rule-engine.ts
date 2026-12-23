@@ -46,6 +46,31 @@ export interface RuleEngine extends RiskEngine {
 }
 
 /**
+ * Every hit an engine returned for one decision, before any cap (contracts
+ * draft section 4, "Counted before any cap"). INTERNAL: beside the capped
+ * `Decision`, never in it, so `RiskEngine`'s public contract is unchanged.
+ */
+export interface EngineHits {
+  /** The sorted, distinct IDs of every hit. */
+  readonly holdIds: readonly string[];
+  /** The engine's own cap dropped at least one ID. */
+  readonly capped: boolean;
+}
+
+const HITS = new WeakMap<object, EngineHits>();
+
+/** Remember the full hit list of `decision`: all IDs found, and the IDs its capped list kept. */
+export function noteEngineHits(decision: Decision, found: readonly string[], kept: readonly string[]): void {
+  const all = [...new Set(found)].sort();
+  HITS.set(decision, Object.freeze({ holdIds: Object.freeze(all), capped: all.length > new Set(kept).size }));
+}
+
+/** The full hit list of a decision `runEngine` or `runRuleEngine` made; undefined for any other object. */
+export function engineHitsOf(decision: Decision): EngineHits | undefined {
+  return HITS.get(decision);
+}
+
+/**
  * A `RiskEngine` over a normalised rulebook. For a call:
  *
  * 1. a tool with no rulebook entry, or a missing measure argument → deny;
@@ -67,16 +92,21 @@ export interface RuleEngine extends RiskEngine {
  * @since v2.0 (Phase 18)
  */
 export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
-  const decide = (ctx: CallContext, outcome: Decision['outcome'], rulesFired: RuleHit[], approverRole?: string): Decision =>
-    Object.freeze({
+  const decide = (ctx: CallContext, outcome: Decision['outcome'], rulesFired: RuleHit[], approverRole?: string): Decision => {
+    const kept = rulesFired.slice(0, PERSISTED_LIMITS.rulesFired);
+    const decision: Decision = Object.freeze({
       outcome,
       decisionId: ctx.decisionId,
       policyHash: ctx.policyHash,
       engine: RULE_ENGINE,
       scores: Object.freeze({}),
-      rulesFired: Object.freeze(rulesFired.slice(0, PERSISTED_LIMITS.rulesFired).map((hit) => Object.freeze(hit))),
+      rulesFired: Object.freeze(kept.map((hit) => Object.freeze(hit))),
       ...(outcome === 'hold' ? { hold: Object.freeze({ reason: 'rule', approverRole }) } : {}),
     });
+    // The hits as found, before the slice: a hold's threshold comes after up to 16 conditions (contracts draft section 4).
+    noteEngineHits(decision, rulesFired.map((hit) => hit.id), kept.map((hit) => hit.id));
+    return decision;
+  };
 
   const made: RuleEngine = Object.freeze({
     ...RULE_ENGINE,

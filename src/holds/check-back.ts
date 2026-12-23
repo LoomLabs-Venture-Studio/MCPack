@@ -17,7 +17,7 @@
  * |---|---|
  * | `pending` | `HeldResult` again (`expired` once past its expiry, before the sweep) |
  * | `executing` | `HeldResult` with the fixed "approved and running" text |
- * | `completed`, `failed` | the stored result exactly as stored, while kept; then `HoldStatusResult` from the tombstone |
+ * | `completed`, `failed` | the stored result, its `_meta` filtered (contracts draft 3.7), while kept; then `HoldStatusResult` from the tombstone |
  * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text |
  * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" text |
  *
@@ -27,6 +27,7 @@
  */
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
+import { filterResultMeta } from '../meta/result.js';
 import { genericRefusal, PLAN_HINT_TEXTS } from '../pipeline/refusals.js';
 import { principalDigest } from '../plans/plan-store.js';
 import type { PlanHint } from '../pipeline/refusals.js';
@@ -131,7 +132,9 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
       case 'failed': {
         const kept = record.resultUntil === undefined || now < record.resultUntil;
         const stored = kept ? await holds.readResult(id, hold) : undefined;
-        return stored ?? holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.status]);
+        // Filtered at delivery (21A-24a; contracts draft 3.7): a result sealed before Phase 21 was stored as the tool
+        // answered it.
+        return stored === undefined ? holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.status]) : filterResultMeta(stored);
       }
       case 'refused': {
         if (record.refusal === 'rules_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS.rules_changed);

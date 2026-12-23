@@ -67,13 +67,14 @@ import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
-import { keyedDigest } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
-import { stateSealCounterStore } from '../holds/hold-store.js';
+import { fittingArgHash, stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
 import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
+import { filterResultMeta } from '../meta/result.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
@@ -82,10 +83,13 @@ import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
-import { buildCallerEvidence, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, fitRecord, mergedCut, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
+import { metaEvidenceOf } from '../meta/evidence.js';
+import type { BuiltMetaEvidence, MetaJudgement } from '../meta/evidence.js';
 import type {
   ApprovalEvidence,
   CallerEvidencePhase,
+  CallerEvidenceRecord,
   CommitBatch,
   CommitResult,
   EvidenceRecord,
@@ -95,9 +99,10 @@ import type {
   TwoPhaseCommit,
 } from '../state/store.js';
 import { JournalFailedError } from '../journal/fileops.js';
+import { D9_CAUSE_RULES, decisionUnavailable, evidenceUnavailable, rejectionConflict as rejectedWith } from '../evidence/buffer.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
-import { onceFor } from './stages.js';
+import { enforceView, onceFor } from './stages.js';
 import type { DurableOutcome, PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
 
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
@@ -147,6 +152,8 @@ export interface RunReservation {
   readonly notAfter: number;
   readonly holdId: string;
   readonly approval: ApprovalEvidence;
+  /** The hold's content hash: what the run's `authorized` record carries as `argHash` (contracts draft §5.1). */
+  readonly contentHash: KeyedDigest;
 }
 
 /**
@@ -304,7 +311,7 @@ export interface QuotaOptions {
  * @since v2.0 (Phase 18)
  */
 export interface Quotas {
-  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'reserve'>>;
+  readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'usageAlone' | 'predictRecord' | 'reserve' | 'authorize'>>;
   /**
    * Stage 9 for an approved hold's run (18-11): the reservation, committed in
    * one batch with `run.parts`, under the earlier of `run.notAfter` and the
@@ -316,7 +323,9 @@ export interface Quotas {
    * Settle an operation (18-11, a hold's execution): one compare-and-set over
    * the operation record, its usage (`usage` of the record read) and the
    * parts `extra` adds, read fresh on every attempt. False when `change` or
-   * `extra` declines, or the batch can't commit.
+   * `extra` declines, or the batch can't commit; `'unavailable'` when the journal
+   * couldn't take it (a D9 cause, a newer generation, a durable wait that timed
+   * out, a failed journal).
    */
   settleOperation(input: {
     readonly opKey: string;
@@ -324,7 +333,7 @@ export interface Quotas {
     usage(before: OperationRecord): UsageChange;
     extra(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
     readonly now: number;
-  }): Promise<boolean>;
+  }): Promise<boolean | 'unavailable'>;
   /**
    * Release an `uncertain` operation's usage (an operator action, recorded as
    * evidence with the operator's keyed digest). False when there is no such
@@ -422,7 +431,27 @@ const fitsRecord = (key: string, value: unknown): boolean =>
 export const D9_RULES: Readonly<Record<string, string>> = Object.freeze({
   durable_timeout: 'journal.durable_timeout',
   journal_failed: 'journal.failed',
+  // A batch the buffer refused at its commit names its cause (21A-08a; draft 2.7): the cause's own rule.
+  [evidenceUnavailable('buffer')]: D9_CAUSE_RULES.buffer,
+  [evidenceUnavailable('disk')]: D9_CAUSE_RULES.disk,
+  [evidenceUnavailable('failed')]: D9_CAUSE_RULES.failed,
 });
+
+/** The rule of a call refused because a newer configuration generation began (draft 1.7, 2.7); the same text as `SUPERSEDED_RULE` in `serve.ts`. */
+const SUPERSEDED_CALL_RULE = 'journal.superseded';
+
+/**
+ * The refusal a call's `authorized` commit answers for a conflict that isn't
+ * a version or `notAfter` one (draft 2.7's table, first column): a record
+ * past the limit, `superseded` (the draining check and the generation
+ * fence), a D9 cause, a failed journal or a durable wait that timed out.
+ * Anything else is the store's.
+ */
+function callCommitRule(conflict: string): string {
+  if (conflict === 'record_too_large') return 'record_too_large';
+  if (conflict === 'superseded') return SUPERSEDED_CALL_RULE;
+  return D9_RULES[conflict] ?? 'quota.store_refused';
+}
 
 /** A store rejection as a conflict name: the journal's failed state, or any other error. */
 function rejectionConflict(error: unknown): string {
@@ -455,7 +484,7 @@ function reserveRefusal(conflict: string, opKey: string): Exclude<ReserveOutcome
   if (conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
   // A record past the limit (the 'raw' profile's arguments, a run's approval): named, for direct calls too (19-05).
   if (conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
-  return { kind: 'refused', rule: D9_RULES[conflict] ?? 'quota.store_refused' };
+  return { kind: 'refused', rule: callCommitRule(conflict) };
 }
 
 /** How a queued reservation ended, once on disk or not (D-19-09). */
@@ -520,12 +549,15 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       return null;
     }
   };
-  /** A kept result, or undefined when none is kept or its seal doesn't open. */
+  /**
+   * A kept result, or undefined when none is kept or its seal doesn't open. Its `_meta` is filtered at delivery
+   * (21A-24a; contracts draft 3.7): a result kept before Phase 21 was kept as the tool answered it.
+   */
   const openResult = (opKey: string, op: OperationRecord): CallToolResult | undefined => {
     if (op.result === null) return undefined;
     try {
       const plain = open(requestKey(), op.result, sealAd('result', opKey, op.argHash));
-      return JSON.parse(Buffer.from(plain).toString('utf8')) as CallToolResult;
+      return filterResultMeta(JSON.parse(Buffer.from(plain).toString('utf8')) as CallToolResult);
     } catch {
       return undefined;
     }
@@ -541,6 +573,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   /** Under `raw`, a fresh copy of the call's canonical arguments for its `authorized` record. */
   const argsOf = (call: StagedCall): { readonly args?: unknown } =>
     profile === 'raw' ? { args: JSON.parse(call.canonicalArgs) as unknown } : {};
+  /**
+   * A live call's `meta` for its `authorized` record (contracts draft 3.5), from the gate's judgement of its `_meta`:
+   * none when the request had none, or under `minimal`, which drops it; `values` and `redacted` only under `raw`.
+   */
+  const metaOf = (ring: LoadedKeyRing, judged: MetaJudgement | undefined): { readonly meta?: BuiltMetaEvidence } =>
+    judged === undefined || profile === 'minimal' ? {} : { meta: metaEvidenceOf(judged, ring, profile === 'raw') };
 
   const evidence = (
     ring: LoadedKeyRing,
@@ -550,7 +588,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly principal: Principal;
       readonly role: string | null | undefined;
       readonly tool: string;
-      readonly argHash: KeyedDigest;
+      readonly argHash: KeyedDigest | null;
       readonly outcome: Outcome;
       /** The first rule fired; none for a call of a tool with no rule (19-05). */
       readonly rule?: string;
@@ -562,9 +600,20 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly args?: unknown;
       readonly holdId?: string;
       readonly approval?: ApprovalEvidence;
+      /** On a call's `authorized` record: stage 7's scores (contracts draft §5.2). */
+      readonly scores?: Readonly<Record<string, number>> | undefined;
+      /** On a `completed` record: the tool's own result was an error (contracts draft §5.4). */
+      readonly toolError?: boolean;
+      /** A watch call's `authorized` record (contracts draft 2.2): what enforce would have done, and the fields that say how it was cut. */
+      readonly wouldBe?: CallerEvidenceRecord['wouldBe'];
+      readonly cumulativeSkipped?: CallerEvidenceRecord['cumulativeSkipped'];
+      readonly cut?: readonly string[];
+      /** A live call's `authorized` record only (contracts draft 3.5): its `meta`; an omission adds `'meta'` to `cut`. */
+      readonly meta?: BuiltMetaEvidence;
     },
-  ): EvidenceRecord =>
-    buildCallerEvidence({
+  ): EvidenceRecord => {
+    const cut = input.meta?.omitted === true ? mergedCut(input.cut, 'meta') : input.cut;
+    return buildCallerEvidence({
       ts: input.now,
       phase: input.phase,
       decisionId: input.decisionId,
@@ -575,16 +624,36 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       ...(input.args === undefined ? {} : { args: input.args }),
       outcome: input.outcome,
       rulesFired: input.rule === undefined ? [] : [input.rule, ...(input.also ?? [])],
+      ...(input.scores === undefined ? {} : { scores: input.scores }),
       planId: input.planId,
       holdId: input.holdId ?? null,
       policyHash: policy,
       facts: input.facts ?? null,
       ...(input.approval === undefined ? {} : { approval: input.approval }),
+      ...(input.toolError === true ? { toolError: true as const } : {}),
+      ...(input.meta === undefined ? {} : { meta: input.meta.meta }),
+      ...(input.wouldBe === undefined ? {} : { wouldBe: input.wouldBe }),
+      ...(input.cumulativeSkipped === undefined ? {} : { cumulativeSkipped: input.cumulativeSkipped }),
+      ...(cut === undefined ? {} : { cut }),
     });
+  };
+
+  /**
+   * A call's own `authorized` record, fitted to the record limit by steps 1 to 5 (contracts draft §5.3): it loses
+   * only `meta` details and `scores`, never its arguments or its rule. Still too large, it is the store that refuses
+   * it (`record_too_large`), so the call doesn't run.
+   */
+  const fitted = (record: EvidenceRecord, kind: 'enforce' | 'denied' = 'enforce'): EvidenceRecord =>
+    fitRecord(store, record as CallerEvidenceRecord, kind).record;
 
   // ─── Usage (before stage 6) ──────────────────────────────────────────────────
 
-  const usage = async (call: StagedCall): Promise<UsageRead> => {
+  /**
+   * `alone` (a watch copy, 21A-17b; contracts draft 2.5): nothing is read or kept for the call but its keyed target
+   * hashes. Every stored usage is taken as zero, so the cumulative window is 0, a rolling cap is judged on this call's
+   * measure alone, and no snapshot is made to reserve against.
+   */
+  const usageOf = async (call: StagedCall, alone: boolean): Promise<UsageRead> => {
     const rule = ruleOf(call.tool);
     if (rule === undefined) return { ok: true, view: {}, snapshot: undefined, capsHaveRoom: true };
     // Refused at stage 5 with the generic refusal, before any usage is read.
@@ -601,8 +670,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     }
     // FU-11: a hold's run leaves its own earlier executions out of the cumulative windows its
     // rules re-check, for the part of their charge still inside the window.
-    const own = call.ownOperations === undefined ? undefined : new Map<string, number>();
-    for (const opKey of call.ownOperations ?? []) {
+    const own = call.ownOperations === undefined || alone ? undefined : new Map<string, number>();
+    for (const opKey of alone ? [] : (call.ownOperations ?? [])) {
       const op = (await store.get<OperationRecord>(opKey, { fresh: true }))?.value;
       if (op === undefined || op.status === 'released' || op.status === 'failed') continue;
       for (const charge of windowChargesOf(op.charges.windows)) {
@@ -614,7 +683,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const windows: { key: string; windowSeconds: number; version: number; record: WindowRecord }[] = [];
     // Q5 (a), 19-15: after a content-key switch, the windows the switch carried under a retired key count too,
     // until they end. Charges go to the active key's window only; an old one only ever shrinks, so it needs no expect.
-    const carried = ring.retired.length === 0 ? undefined : carriedIds((await store.get(CARRIED_KEY))?.value);
+    const carried = alone || ring.retired.length === 0 ? undefined : carriedIds((await store.get(CARRIED_KEY))?.value);
     const olderKeys = (prefix: string, label: string, value: unknown): string[] => {
       if (carried === undefined || carried.size === 0) return [];
       const keys: string[] = [];
@@ -637,6 +706,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       return { calls, measure };
     };
     const read = async (key: string, windowSeconds: number, old: readonly string[] = []): Promise<number> => {
+      if (alone) return 0;
       const got = await store.get<WindowRecord>(key, { fresh: true });
       const record = got?.value ?? EMPTY_WINDOW;
       windows.push({ key, windowSeconds, version: got?.version ?? 0, record });
@@ -673,6 +743,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // The per-person rolling caps.
     let capsHaveRoom = true;
     for (const cap of rollingCapsFor(rulebook, call.tool, call.role)) {
+      if (alone) {
+        if (!capHasRoom(cap, { calls: 0, measure: 0 }, call.measure)) capsHaveRoom = false;
+        continue;
+      }
       const key = `rolling/${keyed(`rolling\n${cap.id}`, ROLLING_LABEL, [person, cap.id])}`;
       await read(key, cap.windowSeconds);
       const entry = windows[windows.length - 1]!;
@@ -680,9 +754,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const old = await older(olderKeys('rolling/', ROLLING_LABEL, [person, cap.id]), cap.windowSeconds);
       if (!capHasRoom(cap, { calls: now.calls + old.calls, measure: now.measure + old.measure }, call.measure)) capsHaveRoom = false;
     }
-    const snapshot: Snapshot = { ring, windows };
+    const snapshot: Snapshot | undefined = alone ? undefined : { ring, windows };
     return { ok: true, view: Object.freeze(view), snapshot, capsHaveRoom };
   };
+  const usage = (call: StagedCall): Promise<UsageRead> => usageOf(call, false);
 
   // ─── Settling ────────────────────────────────────────────────────────────────
 
@@ -718,6 +793,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     durable: boolean,
     extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
     drop?: (next: OperationRecord) => boolean,
+    refusal?: { conflict?: string },
   ): Promise<OperationRecord | undefined> => {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
       const got = await store.get<OperationRecord>(opKey, { fresh: true });
@@ -773,7 +849,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
       const committed = await store.commit(withRecords({ expect, put }, { evidence, events: added?.events ?? [] }), { durable });
       if (committed.ok) return next;
-      if (!committed.conflict.startsWith('version:')) return undefined;
+      if (!committed.conflict.startsWith('version:')) {
+        if (refusal !== undefined) refusal.conflict = committed.conflict;
+        return undefined;
+      }
     }
     return undefined;
   };
@@ -792,13 +871,16 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     sideEffects: NormalisedToolRule['sideEffects'],
   ): Reserved['settle'] => {
     const note =
-      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[]) =>
+      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[], toolError = false) =>
       (): EvidenceRecord =>
         evidence(ring, {
           phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash, outcome, rule, planId, now,
           facts: factsOf(ring, call),
           ...(also === undefined ? {} : { also }),
+          ...(toolError ? { toolError } : {}),
         });
+    // By origin (contracts draft §5.4): the tool's own error answer, never a failure MCPack made itself.
+    const toolErrorOf = (result: CallToolResult): boolean => result.isError === true && !isNoAnswer(result);
     // Only an operation ID MCPack set can be asked again, so only then is a result kept (D-18-44).
     const keeps = call.operationId !== call.decisionId;
     /**
@@ -829,7 +911,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           (op) => (mine(op) && LATE_SETTLES.has(op.status) ? { ...op, status: 'completed', result, keepUntil: settled } : undefined),
           (op) => (op.status === 'released' ? 'charge' : 'keep'),
           (before) =>
-            note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined)(),
+            note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined, toolErrorOf(settlement.result))(),
           now,
           false,
           undefined,
@@ -846,7 +928,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           opKey,
           (op) => (mine(op) ? { ...op, status: failed ? 'failed' : 'completed', result, keepUntil: settled } : undefined),
           () => (failed ? 'release' : 'keep'),
-          note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now),
+          note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now, undefined, toolErrorOf(settlement.result)),
           now,
           false,
           undefined,
@@ -902,25 +984,70 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const authorizeUnreserved = async (call: StagedCall): Promise<ReserveOutcome> => {
     const ring = opts.contentKey();
     const argHash = argHashOf(ring, call);
-    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown }): EvidenceRecord =>
+    // A watch call (21A-17a; contracts draft 2.2): what enforce would have done rides on its `authorized` record, the
+    // rules that decided it first; the record is fitted by steps 1 to 7, so its core always fits. A strict-parse
+    // failure has no facts to give.
+    const watch = call.watch;
+    const wouldRules = watch?.rulesFired ?? [];
+    // The plan the call presented and would have used, as an enforce copy's records name it (board decision 5,
+    // 2026-12-19): the one stage 6 found usable, set on the call once the plan check and the rolling caps passed. A
+    // tool without a rulebook entry never has one, so an enforce call on this path still names none.
+    const planId = call.plan?.id ?? null;
+    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean }): EvidenceRecord =>
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
-        outcome: 'allow', planId: null, now, facts: factsOf(ring, call), ...args,
+        outcome: 'allow', planId, now, facts: watch?.wouldBe?.stage === 'arguments' ? null : factsOf(ring, call), ...args,
+        // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21B).
+        ...(phase === 'authorized'
+          ? {
+              scores: call.scores,
+              ...(wouldRules.length === 0 ? {} : { rule: wouldRules[0]!, also: wouldRules.slice(1) }),
+              ...(watch?.wouldBe === undefined ? {} : { wouldBe: watch.wouldBe }),
+              ...(watch?.cumulativeSkipped === undefined ? {} : { cumulativeSkipped: watch.cumulativeSkipped }),
+              ...(watch?.rulesCapped === true ? { cut: ['rulesFired'] } : {}),
+              // What the gate forwarded of the caller's `_meta` (in watch, with what enforce would have dropped).
+              ...metaOf(ring, call.meta),
+            }
+          : {}),
       });
-    const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [record('authorized', call.now, argsOf(call))] })).durable;
+    const committed = await commitInTwo(
+      store,
+      withRecords({ put: {} }, { evidence: [fitted(record('authorized', call.now, argsOf(call)), watch === undefined ? 'enforce' : 'denied')] }),
+    ).durable;
     if (!committed.ok) {
-      return { kind: 'refused', rule: committed.conflict === 'record_too_large' ? 'record_too_large' : (D9_RULES[committed.conflict] ?? 'quota.store_refused') };
+      return { kind: 'refused', rule: callCommitRule(committed.conflict) };
     }
     return {
       kind: 'reserved',
       timeoutMs: undefined,
       settle: async (settlement) => {
-        await store.commit(withRecords({ put: {} }, { evidence: [record('completed', clock(), {})] }), { durable: false }).catch(() => undefined);
+        // The tool's own error answer sets the flag; a thrown dispatch has no answer (§5.4).
+        const toolError = settlement.kind === 'result' && settlement.result.isError === true && !isNoAnswer(settlement.result);
+        await store.commit(withRecords({ put: {} }, { evidence: [record('completed', clock(), toolError ? { toolError } : {})] }), { durable: false }).catch(() => undefined);
         if (settlement.kind === 'error') throw settlement.error;
         // No handler timeout, so no 'timeout' and no 'late' settlement.
         return settlement.kind === 'timeout' ? undefined : settlement.result;
       },
     };
+  };
+
+  /**
+   * A watch copy's `'record'` prediction (21A-17b; contracts draft 5.3): whether the `authorized` record enforce would write
+   * for this call fits, built from enforce's own fields (its rule, `quota.reserved` for a rulebook tool, and the plan it
+   * names; its arguments, facts and scores) and none of watch's, then fitted by steps 1 to 5.
+   */
+  const enforceRecordFits = (call: StagedCall): boolean => {
+    if (!records) return true;
+    const ring = opts.contentKey();
+    const record = evidence(ring, {
+      phase: 'authorized', decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool,
+      argHash: argHashOf(ring, call), outcome: 'allow',
+      ...(ruleOf(call.tool) === undefined ? {} : { rule: 'quota.reserved' }),
+      planId: call.plan?.id ?? null, now: call.now, facts: factsOf(ring, call), scores: call.scores, ...argsOf(call),
+      // Its `meta` as enforce judges the keys: enforce's forwarded set and count, and no `wouldDrop`.
+      ...metaOf(ring, call.meta === undefined ? undefined : enforceView(call.meta)),
+    });
+    return fitRecord(store, record as CallerEvidenceRecord, 'enforce').fits;
   };
 
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
@@ -941,7 +1068,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
+    // Two hashes, named apart (contracts draft §5.1): the operation's argument hash, which the operation record
+    // stores, the reconcile compares and the sealed result binds, and the one a run's `authorized` record carries
+    // (the hold's content hash, as every record of a held call does).
     const argHash = argHashOf(ring, call);
+    const evidenceArgHash = run === undefined ? argHash : fittingArgHash(ring, run.contentHash, DEFAULT_HASH_ALG);
     const opKey = callOpKeyOf(ring, call);
     const expect: Record<string, number> = { [opKey]: 0 };
     const put: Record<string, unknown> = {};
@@ -998,8 +1129,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // Once per call, whatever the attempt (P1-7); keyed by the plan it names.
     const authorizedOf = (): EvidenceRecord =>
       run === undefined
-        ? onceFor(call.memo, ring, `authorized\n${op.planId}`, () =>
-            evidence(ring, {
+        ? onceFor(call.memo, ring, `authorized\n${op.planId}\n${JSON.stringify(call.scores ?? null)}`, () =>
+            fitted(evidence(ring, {
               phase: 'authorized',
               decisionId: call.decisionId,
               principal: call.principal,
@@ -1011,8 +1142,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
               planId: op.planId,
               now: call.now,
               facts: factsOf(ring, call),
+              scores: call.scores,
               ...argsOf(call),
-            }),
+              ...metaOf(ring, call.meta),
+            })),
           )
         : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12); its role is the
           // caller's stored one, never the approver's (board Q6a).
@@ -1022,7 +1155,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
             principal: call.principal,
             role: call.role,
             tool: call.tool,
-            argHash,
+            argHash: evidenceArgHash,
             outcome: 'allow',
             rule: 'hold.run',
             planId: op.planId,
@@ -1124,6 +1257,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           return refused('plan.not_usable');
         }
         if (call.now >= plan.expiresAt) return refused('plan.expired');
+        // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26).
+        if (plan.v === 1) return refused('plan.legacy');
+        // A plan a watch copy approved is never used by an enforcing one (21A-19; contracts draft 2.3).
+        if (plan.watch !== undefined) return refused('plan.watch_only');
         // The claim commits only against the plan as checked.
         expect[charge.key] = planFound.version;
       }
@@ -1135,8 +1272,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         attempt: op.attempt + 1,
         keepUntil: call.now + UNCERTAIN_RETENTION_MS,
       };
-      const authorized = onceFor(call.memo, ring, `authorized-reconcile\n${op.planId}`, () =>
-        evidence(ring, {
+      const authorized = onceFor(call.memo, ring, `authorized-reconcile\n${op.planId}\n${JSON.stringify(call.scores ?? null)}`, () =>
+        fitted(evidence(ring, {
           phase: 'authorized',
           decisionId: call.decisionId,
           principal: call.principal,
@@ -1148,8 +1285,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           planId: op.planId,
           now: call.now,
           facts: factsOf(ring, call),
+          scores: call.scores,
           ...argsOf(call),
-        }),
+          // A live call: it forwards the caller's `_meta` again, so its record says what (contracts draft 3.5); fitted
+          // as a call's own `authorized` record is, by steps 1 to 5.
+          ...metaOf(ring, call.meta),
+        }), 'enforce'),
       );
       const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
       const committed = await commitInTwo(store, withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] })).durable;
@@ -1161,11 +1302,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         };
       }
       if (committed.conflict === 'notAfter') return refused('plan.expired_at_commit');
-      const d9 = D9_RULES[committed.conflict];
-      if (d9 !== undefined) return refused(d9);
       // The plan moved between the check and the claim: check again.
       if (charge !== null && committed.conflict === `version:${charge.key}`) continue;
-      return refused('quota.operation_in_flight');
+      // The operation moved: another retry claimed it first.
+      if (committed.conflict.startsWith('version:')) return refused('quota.operation_in_flight');
+      // Anything else as a call's `authorized` commit answers it (draft 1.7 part 4, 2.7's table; 21A-fix16): a record past
+      // the limit, a newer generation, D9's causes, a failed journal, a durable wait that timed out, else the store's.
+      return refused(callCommitRule(committed.conflict));
     }
     return refused('quota.contention');
   };
@@ -1203,11 +1346,28 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return done !== undefined;
   };
 
-  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now }) =>
-    (await update(opKey, change, change2, undefined, now, true, extra)) !== undefined;
+  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now }) => {
+    // As `update`, best effort, but a commit the journal couldn't take is named: an operator's action is answered
+    // `journal_unavailable` for it (draft 2.7's table), not retried or read as the hold having moved.
+    const refusal: { conflict?: string } = {};
+    try {
+      if ((await attempts(opKey, change, change2, undefined, now, true, extra, undefined, refusal)) !== undefined) return true;
+    } catch (error: unknown) {
+      return rejectedWith(error) === 'journal_failed' ? 'unavailable' : false;
+    }
+    return refusal.conflict !== undefined && decisionUnavailable(refusal.conflict) ? 'unavailable' : false;
+  };
 
   return {
-    hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true) }),
+    hooks: Object.freeze({
+      reconcile,
+      usage,
+      usageAlone: (call: StagedCall) => usageOf(call, true),
+      predictRecord: enforceRecordFits,
+      reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true),
+      // A watch copy's calls (21A-17a): every tool takes the unreserved path; none without evidence (D-19-04).
+      authorize: (call: StagedCall): ReserveOutcome | Promise<ReserveOutcome> => (records ? authorizeUnreserved(call) : true),
+    }),
     reserveRun: (call, snapshot, run) => reserve(call, snapshot, run),
     settleOperation,
     release,

@@ -92,13 +92,13 @@ Startup refuses a journal directory on (Linux, detected from `statfs`):
 - network or virtual filesystems, where locks and flushes aren't reliable: NFS, SMB/CIFS, 9p (including the Windows drives WSL mounts), FUSE, Ceph and AFS;
 - tmpfs and ramfs, which are lost at reboot.
 
-overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either.
+overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either. On macOS 2.0 runs in watch mode only ([enforce mode doesn't start there](enforce-mode.md#platforms)).
 
-**Native Windows** is refused: run the server inside WSL. A deployment with a rulebook or a risk engine refuses to start on native Windows even without `journal.dir`, with the same pointer.
+**Native Windows** is refused: run the server inside WSL ([enforce mode](enforce-mode.md#platforms) on WSL is experimental, not verified on a real machine). A deployment with a rulebook or a risk engine refuses to start on native Windows even without `journal.dir`, with the same pointer.
 
 ### Windows through WSL
 
-The journal, its locks and the approver socket are POSIX-only in 2.0, so on Windows the server runs inside WSL (WSL 2), and a Windows client starts it through `wsl.exe`. For a stdio server in Claude Desktop or Cursor, the entry runs a shell inside the distribution, changes to the server's directory and starts it:
+The journal, its locks and the approver socket are POSIX-only in 2.0, so on Windows the server runs inside WSL (WSL 2), and a Windows client starts it through `wsl.exe`. [Enforce mode](enforce-mode.md#platforms) on WSL is **experimental, not verified on a real machine**. For a stdio server in Claude Desktop or Cursor, the entry runs a shell inside the distribution, changes to the server's directory and starts it:
 
 ```json
 {
@@ -144,6 +144,20 @@ The manifest's `deployment.generation` only goes up: raise it with every configu
 | Lower | Refused: `MCPack: this copy's configuration generation is 6, but the journal's is 7. A copy with an older configuration can't start; start it with the current manifest.` |
 
 A refused copy appends nothing to the journal.
+
+**The mode is part of the fingerprint.** A copy in [watch mode](watch-mode.md) and one in [enforce mode](enforce-mode.md) are different configurations, so moving from one to the other is a new generation. Raise it, stop the older copies, then start ([watch to enforce](enforce-mode.md#moving-from-watch-to-enforce)).
+
+**Give every copy the same spelling of `journal.dir`.** MCPack resolves it with `path.resolve`, not `realpath`. A path through a symbolic link, or with `..` in it, is a different fingerprint from the real path, so the second copy is refused as another configuration. The same goes for the paths derived from it (the evidence directory and the approver socket).
+
+### The format, and older copies
+
+Every batch a 2.0 build writes is journal format 2 (only the header's version number differs). 2.0 reads formats 1 and 2, so a journal an earlier build wrote carries on. **Code from before this change reads format 1 only:** it refuses a format-2 journal at startup, as damage, with the file untouched (never accept the truncation it offers: it would cut every new batch), and fails at its next write. **Stop every older copy before the first new copy starts.** A copy left running keeps serving what it read until that write.
+
+There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 2 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.` and write nothing.
+
+### Where the journal can live in enforce mode
+
+In enforce mode the directory is part of the check's private set: its owner, its mode (every directory exactly 0700) and **every component of the path above it** must pass `owner` and `mode`. A journal under `/tmp` fails `mode` (a world-writable component, the sticky bit or not). A [watch](watch-mode.md#the-report-in-watch) copy runs the same check as a report, so the failure is printed and nothing is refused. The check walks the journal's tree at every start, in both modes: about 40 ms on a small tree, up to about a second at 100,000 entries.
 
 ## When the disk is slow or fails
 
@@ -379,6 +393,8 @@ Changing the active content key, the principal key or the hash method is a **swi
 1. A copy whose keys differ from the journal's asks for the presence lock exclusively. While other copies run it retries for 10 s, reading the journal's setting again each time (another copy starting with the same new keys may switch first, and then this one starts normally), and then refuses to start.
 2. For a content-key or method change, it closes every live hold and plan made under the old key: a pending hold is closed and its stored request deleted; a hold whose call was running becomes a dead letter, as when the copy running it dies: an `uncertain` evidence record with the rule `hold.switch`, and a `hold.uncertain` event; a plan is closed (the agent declares a new one). If that record can't be made (the old content key isn't loaded, or the record couldn't be built), the hold is still a dead letter, without its record and event, and the start logs `MCPack: warning: the hash or key switch closed 1 running hold without an evidence record (…)` to stderr. This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
 3. Dead letters, and every running rolling cap, usage window and admission counter, are **carried**: they keep their old-key names, and the retired key reads them until their windows end, so a rotation never resets a limit (board decision Q5 (a)). Keep the old content key in the key file's `retired` list until the longest window has ended and every dead letter is settled.
+   The carried list is one journal record, so it has a size limit: with short key IDs it holds about 95 usage windows or 90 admission counters (fewer with longer key IDs). The switch measures the list before it closes anything, and if it doesn't fit the start stops with `the content-key switch would carry <n> items … The switch changed nothing`. Keep the current content key in that case: waiting doesn't help, since a person's counters are carried while any of their lists holds an entry, and a later release lifts the limit.
+   After a switch a person's carried counters still count against the admission limits and the creation rate, and the bucket the new key's record keeps is the lowest of the two. A compaction drops a counter the carried list doesn't name.
 4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
 
 A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request, and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup.
@@ -499,8 +515,11 @@ Every line printed is escaped for the terminal: control, BiDi and invisible char
 ```
 $ mcpack journal verify /var/lib/mcpack/payments
 journal: 18,224 records in 2,113 batches, seq 1–18224, evidence 1–6031; setting sha384 c3/p1 since seq 1
+writer: writer 3, generation 7, mode watch, failed ancestor_user launcher declaration
 damage: none
 ```
+
+One `writer:` line follows the summary for each writer record in the file: the copy's number, the configuration generation (`none` without a manifest), the mode (`enforce` or `watch`) and the separate-OS-user check as that copy ran it: `failed` and the IDs of the checks that failed (`failed none` when it ran and none did), or `check not run` when the deployment had nothing for it to check. A record written before Phase 21 reads `report not recorded`.
 
 After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, then sha384 c3/p1 since seq 9001`. An incomplete last batch adds a `tail:` line and still exits 0: while copies run it is a write in progress, and after a crash it is a torn tail the next start repairs. If compaction replaces the journal during the read, the read starts again (at most three times). With damage, the summary is followed by the damage, the discard list batch by batch with its IDs, the digest and both commands, and the exit code is 3.
 
@@ -516,7 +535,10 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
     { "fromSeq": 1, "alg": "sha384", "contentKeyId": "c3", "principalKeyId": "p1", "reason": "first" }
   ],
   "tail": null,
-  "damage": null
+  "damage": null,
+  "writers": [
+    { "seq": 2, "writer": 3, "generation": 7, "mode": "watch", "enforcement": { "checked": true, "failed": ["ancestor_user", "launcher", "declaration"] } }
+  ]
 }
 ```
 
@@ -527,6 +549,7 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
 | `settings` | The hash-setting history: the file's first setting, then each switch from the seq it applies (`reason` is `first`, `restatement` or `switch`) |
 | `tail` | `{ offset, bytes, afterSeq }` of an incomplete last batch, or `null` |
 | `damage` | `null`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
+| `writers` | Every writer record in the valid batches read, in order: `seq`, `writer`, `generation` (or `null`), `mode` and `enforcement` (`{ checked, failed }`, or `null` for a record written before Phase 21) |
 
 ### `manifest hash` and `manifest check`
 

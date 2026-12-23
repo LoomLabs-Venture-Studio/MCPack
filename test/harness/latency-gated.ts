@@ -51,6 +51,7 @@ import type { Client } from '@modelcontextprotocol/client';
 import { connectBenchClient, selectClientTransport } from './client-transport.js';
 import type { ClientTransportKind } from './client-transport.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import { assembleEnforcing } from '../support/enforce.js';
 import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
 import { createTestMemoryStateStore } from '../../src/state/test-only.js';
@@ -255,7 +256,7 @@ export async function makeGated(
   const tools = [...CORPUS, BENCH_TOOL].map((tool) => ({ ...tool, handler })) as unknown as BuildToolDefinition[];
   const store = createTestMemoryStateStore();
   // createMCPackServer's own path (assemble, startAssembled, servingSurface) with the test-only store.
-  const assembled = assemble(
+  const assembled = assembleEnforcing(
     {
       roles: { bench: '*', approver: '*' },
       identity: {
@@ -309,7 +310,7 @@ export async function makeGatedDurable(
   const handler = async () => NOOP_TEXT;
   const tools = [...CORPUS, BENCH_TOOL].map((tool) => ({ ...tool, handler })) as unknown as BuildToolDefinition[];
   const durable = durableDeployment(opts.durable, 'latency-gpd', tools, gatedRulebook() as unknown as Readonly<Record<string, unknown>>);
-  const assembled = assemble(
+  const assembled = assembleEnforcing(
     {
       roles: { bench: '*', approver: '*' },
       identity: {

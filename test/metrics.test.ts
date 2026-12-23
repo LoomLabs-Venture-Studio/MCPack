@@ -22,7 +22,8 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createMetricsRegistry, METRIC_SAMPLES, round3, SampleWindow } from '../src/metrics.js';
 import type { MCPackMetrics } from '../src/metrics.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { MCPackConfig, MCPackServer } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
@@ -39,12 +40,12 @@ afterAll(async () => {
   for (const dir of dirs) await rm(dir, { recursive: true, force: true });
 });
 
-/** §8's field names, section by section. */
+/** §8's field names, section by section (`decisions` and `plans` end with Phase 21's `wouldDeny` and `wouldHold`, 21A-20). */
 const TOP = ['v', 'at', 'copy', 'decisions', 'plans', 'holds', 'clock', 'journal', 'evidence', 'records', 'duties', 'approverListener', 'holdEvents'];
 const SECTIONS: Record<string, readonly string[]> = {
   copy: ['writer', 'generation', 'startedAt'],
-  decisions: ['allowed', 'denied', 'held', 'refusedD9', 'refusedClock'],
-  plans: ['approved', 'held', 'unusedBursts', 'refusals'],
+  decisions: ['allowed', 'denied', 'held', 'refusedD9', 'refusedClock', 'wouldDeny', 'wouldHold'],
+  plans: ['approved', 'held', 'unusedBursts', 'refusals', 'wouldDeny', 'wouldHold'],
   holds: ['sweeps', 'sweepErrors', 'expired', 'uncertain', 'deadLetters', 'results', 'tombstones', 'operations', 'windows'],
   clock: ['alarms', 'active', 'stepMs', 'largestStepMs', 'refusals', 'sweepsPaused', 'recordsLost'],
   journal: [
@@ -81,7 +82,7 @@ const PHASE_19_KEYS = [
   ...PROBE.map((k) => `journal.fsyncProbe.${k}`),
   ...[
     'profile', 'headEvidenceSeq', 'ackedThroughEvidenceSeq', 'bufferBytes', 'bufferLimitBytes', 'atLimit', 'sinkWrites', 'sinkFailures',
-    'lastAckAt', 'checkpoints', 'checkpointFailures', 'lastCheckpointSeq', 'gapRecords', 'unrecorded',
+    'lastAckAt', 'checkpoints', 'checkpointFailures', 'lastCheckpointSeq', 'gapRecords',
   ].map((k) => `evidence.${k}`),
   ...SECTIONS['records']!.map((k) => `records.${k}`),
   ...DUTY_NAMES.flatMap((name) => ['held', 'epoch', 'takeovers'].map((k) => `duties.${name}.${k}`)),
@@ -90,6 +91,8 @@ const PHASE_19_KEYS = [
 ];
 
 /** The two fields the signed contracts draft adds (§9; 20-10). Nothing else changes, and `v` stays 1. */
+/** Phase 21 (21A-10; contracts draft §1.6): the copy's mode and report. `enforcement.failed` is an empty array here, so it has no path. */
+const SECTION_21_KEYS = ['copy.mode', 'copy.enforcement.checked'];
 const SECTION_9_KEYS = ['clock.recordsLost', ...DUTY_NAMES.map((name) => `duties.${name}.fenceRefusals`)];
 
 /** The gate's time at the start of a test that moves the system clock. */
@@ -146,7 +149,7 @@ async function journalDeployment(
     }),
   );
   const audit: HoldEventSubscriber = { name: 'audit', scope: { tenant: 'local', roles: ['agent'] }, deliver: async () => ({ ackedThroughSeq: 0 }) };
-  const assembled = assemble(
+  const assembled = assembleEnforcing(
     {
       roles: { agent: { tools: '*' } },
       defaultRole: 'agent',
@@ -182,10 +185,10 @@ describe('FS-12: handle.metrics()', () => {
     expect(before.v).toBe(1);
     // Not configured: no journal, evidence sink, duties, listener or hold events.
     expect([before.journal, before.evidence, before.duties, before.approverListener, before.holdEvents]).toEqual([null, null, null, null, null]);
-    expect(before.copy).toEqual({ writer: null, generation: null, startedAt: before.copy.startedAt });
+    expect(before.copy).toEqual({ writer: null, generation: null, startedAt: before.copy.startedAt, mode: 'watch', enforcement: { checked: false, failed: [] } });
     expect(before.records).toEqual({ sizeP99Bytes: 0, nearCap: 0, truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 });
     for (const section of ['copy', 'decisions', 'plans', 'holds', 'clock', 'records'] as const) {
-      expect(Object.keys(before[section])).toEqual(SECTIONS[section]);
+      expect(Object.keys(before[section])).toEqual(section === 'copy' ? [...SECTIONS['copy']!, 'mode', 'enforcement'] : SECTIONS[section]);
     }
     expect(isDeepFrozen(before)).toBe(true);
     checkUnits(before);
@@ -205,7 +208,7 @@ describe('FS-12: handle.metrics()', () => {
     await started.gate.callTool(principal, 'no_such_tool', {}, signal());
     await started.gate.callTool(principal, 'call_tool', 'not arguments', signal());
     const m: MCPackMetrics = started.handle.metrics();
-    expect(m.decisions).toEqual({ allowed: 1, denied: 2, held: 0, refusedD9: 0, refusedClock: 0 });
+    expect(m.decisions).toEqual({ allowed: 1, denied: 2, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 });
     expect(m.copy).toMatchObject({ writer: 1, generation: 3 });
     expect(Object.keys(m.journal!)).toEqual(SECTIONS['journal']);
     expect(Object.keys(m.journal!.conflicts)).toEqual(CONFLICTS);
@@ -237,7 +240,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
     expect((await pay(started)).isError).not.toBe(true);
     const m = started.handle.metrics();
     expect(m.v).toBe(1);
-    expect(keyPaths(m)).toEqual([...PHASE_19_KEYS, ...SECTION_9_KEYS].sort());
+    expect(keyPaths(m)).toEqual([...PHASE_19_KEYS, ...SECTION_9_KEYS, ...SECTION_21_KEYS].sort());
     expect(m.clock.recordsLost).toBe(0);
     for (const name of DUTY_NAMES) expect(m.duties![name].fenceRefusals).toBe(0);
   });
@@ -292,18 +295,18 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
     const lowLog: string[] = [];
     const low = await journalDeployment({ evidenceIo: { freeBytes: async () => 0, log: (line) => void lowLog.push(line) } });
     expect((await pay(low)).isError).toBe(true);
-    expect(lowLog).toEqual([d9AlertLine('disk')]);
+    expect(lowLog).toEqual([expect.stringMatching(/^MCPack: enforce mode: /), d9AlertLine('disk')]);
     expect(low.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 1, refusedD9: 1 });
     expect(low.handle.metrics().decisions).toEqual(low.gate.decisionMetrics());
     // The buffer at its limit with the sink down (startup's own evidence fills a 1-byte buffer): evidence.buffer_full.
     const fullLog: string[] = [];
-    const down: EvidenceSink = { name: 'down', write: async () => Promise.reject(new Error('down')), close: async () => undefined };
+    const down: EvidenceSink = { name: 'down', destination: 'test:name-300', write: async () => Promise.reject(new Error('down')), close: async () => undefined };
     const full = await journalDeployment({
       config: { evidence: { sink: down } },
       evidenceIo: { bufferLimitBytes: 1, reserveBytes: 0, log: (line) => void fullLog.push(line) },
     });
     for (let amount = 1; amount <= 3; amount += 1) expect((await pay(full, amount)).isError).toBe(true);
-    expect(fullLog).toEqual([d9AlertLine('buffer')]);
+    expect(fullLog).toEqual([expect.stringMatching(/^MCPack: enforce mode: /), d9AlertLine('buffer')]);
     expect(full.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 3, refusedD9: 3 });
     expect(full.handle.metrics().decisions).toEqual(full.gate.decisionMetrics());
   });
@@ -311,12 +314,12 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
 
 describe('the registry and the sample window', () => {
   it('registers, replaces and snapshots sections as frozen copies; a section without a provider is null', () => {
-    const copy = { writer: null, generation: null, startedAt: 7 };
-    const zero = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
+    const copy = { writer: null, generation: null, startedAt: 7, mode: 'watch' as const, enforcement: { checked: false, failed: [] } };
+    const zero = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0, wouldDeny: 0, wouldHold: 0 };
     const registry = createMetricsRegistry(() => 9, {
       copy: () => copy,
       decisions: () => zero,
-      plans: () => ({ approved: 0, held: 0, unusedBursts: 0, refusals: { 'plan.above_cap_limit': 2 } }),
+      plans: () => ({ approved: 0, held: 0, unusedBursts: 0, refusals: { 'plan.above_cap_limit': 2 }, wouldDeny: 0, wouldHold: 0 }),
       holds: () => ({ sweeps: 0, sweepErrors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 }),
       clock: () => ({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 }),
       records: () => ({ sizeP99Bytes: 0, nearCap: 0, truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 }),

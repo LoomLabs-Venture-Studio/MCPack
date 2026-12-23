@@ -4,6 +4,7 @@
  * (single copy), RA-2, RA-3, RA-5, RA-6 (state view), RA-8, RA-9 (in-memory
  * bytes), RA-12(a), FU-11 and GN-4, plus the run's handler context, wrap
  * mode's `_meta`, the per-person turn and the sweep of a run whose copy died.
+ * MT-7 (21A-24a): a run's result has its `_meta` filtered before it is stored.
  *
  * A real gate over the in-memory store, with a gate clock the test moves by
  * hand. Handlers that must not answer hang on a promise the test releases;
@@ -30,7 +31,7 @@ import type { ApprovalDecisionRequest } from '../src/approvals/rule-ar.js';
 import { createRunner, RUN_DEADLINE_MARGIN_MS, RUN_FAILED_TEXT } from '../src/approvals/run.js';
 import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/statement.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
-import { createHoldStore, holdKeyOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
+import { contentHashOf, createHoldStore, holdKeyOf, holdRulesDigestOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest, StoredResult } from '../src/holds/hold-store.js';
 import { createPlanStore, planKeyOf, principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
@@ -136,17 +137,19 @@ const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0
 
 /** A test engine whose answer the test sets: allow, deny, a hold for given rules and role, an error, or no answer. */
 function testEngine() {
-  const state: { mode: 'allow' | 'deny' | 'hold' | 'throw' | 'hang'; rules: string[]; role: string } = { mode: 'allow', rules: ['risk.a'], role: 'finance' };
+  const state: { mode: 'allow' | 'deny' | 'hold' | 'throw' | 'hang'; rules: string[]; role: string | undefined; scores: Record<string, number> } = {
+    mode: 'allow', rules: ['risk.a'], role: 'finance', scores: {},
+  };
   const engine: RiskEngine = {
     name: 'test-engine',
     version: '1',
     evaluateCall(ctx) {
-      const base = { decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'test-engine', version: '1' }, scores: {} };
+      const base = { decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'test-engine', version: '1' }, scores: state.scores };
       switch (state.mode) {
         case 'deny':
           return { ...base, outcome: 'deny', rulesFired: [{ id: 'risk.deny' }] } as Decision;
         case 'hold':
-          return { ...base, outcome: 'hold', rulesFired: state.rules.map((id) => ({ id })), hold: { reason: 'test', approverRole: state.role } } as Decision;
+          return { ...base, outcome: 'hold', rulesFired: state.rules.map((id) => ({ id })), hold: { reason: 'test', ...(state.role === undefined ? {} : { approverRole: state.role }) } } as Decision;
         case 'throw':
           throw new Error('engine broke');
         case 'hang':
@@ -602,6 +605,18 @@ describe('run on approval: the checks', () => {
     expect(g.calls).toHaveLength(0);
   });
 
+  it('21A-19: an approval whose plan carries watch (a plan a watch copy approved) → refused, plan_expired, rule plan.watch_only; nothing runs, nothing is charged', async () => {
+    const f = fixture();
+    const handle = await f.planHandle();
+    const holdId = await f.held('issue_refund', REFUND(handle));
+    const [[planKey, plan]] = (await f.scan<PlanRecord>('plan/')) as [[string, PlanRecord]];
+    await f.memory.commit({ expect: { [planKey]: (await f.memory.get(planKey))!.version }, put: { [planKey]: { ...plan, watch: { wouldBe: null } } } });
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'refused', refusal: 'plan_expired' });
+    expect(f.calls).toHaveLength(0);
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 0, measure: 0 });
+    expect((await f.evidence()).some((e) => e.rulesFired.includes('plan.watch_only'))).toBe(true);
+  });
+
   it('H-4: an approval after a policy change → refused, policy_changed; nothing runs; the check-back tells the agent to declare a new plan', async () => {
     const f = fixture();
     const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
@@ -751,7 +766,7 @@ describe('run on approval: the checks', () => {
     const same = await f.held('wire_funds', wire(101));
     const otherRules = await f.held('wire_funds', wire(102));
     const otherRole = await f.held('wire_funds', wire(103));
-    expect((await f.record(same)).holdRules).toEqual(['risk.a']);
+    expect((await f.record(same)).holdRulesDigest).toBe(holdRulesDigestOf({ rules: null, engine: ['risk.a'] }));
 
     state.mode = 'deny';
     expect(await f.decide(BOB, denied)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
@@ -775,7 +790,7 @@ describe('run on approval: the checks', () => {
     const handle = await f.planHandle();
     // Held for the flag alone: 6,000 is under the 10,000 threshold.
     const flagged = await f.held('issue_refund', REFUND(handle, { amount: 6_000, note: 'flag' }));
-    expect((await f.record(flagged)).holdRules).toEqual(['refund.flagged']);
+    expect((await f.record(flagged)).holdRulesDigest).toBe(holdRulesDigestOf({ rules: ['refund.flagged'] }));
     // Meanwhile 5,000 more on the same invoice ran: now the threshold fires too.
     expect(textOf(await f.call(ALICE, 'issue_refund', REFUND(handle, { amount: 5_000 })))).toBe('done issue_refund');
     expect(await f.decide(BOB, flagged)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
@@ -1131,6 +1146,55 @@ describe('the run\'s turn and wrap mode', () => {
     await wrapped.backend.close?.();
   });
 
+  it('MT-7 (21A-24a): a run\'s result has its _meta filtered before it is stored, so its check-back returns it filtered; build and wrap mode', async () => {
+    const answer = (): CallToolResult => ({
+      content: [
+        { type: 'text', text: 'refunded', _meta: { 'mcp/www_authenticate': 'Bearer realm="x"', 'example.com/k': 'part' } },
+        { type: 'resource', resource: { uri: 'file:///receipt.txt', text: 'receipt', _meta: { 'mcpack/execution-id': 'exe_forged', www_authenticate: 'y', keep: 1 } } },
+      ],
+      structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+      _meta: { 'io.modelcontextprotocol/related-task': { taskId: 't' }, 'x/WWW-Authenticate': 'z', 'example.com/region': 'eu' },
+    });
+    const filtered: CallToolResult = {
+      content: [
+        { type: 'text', text: 'refunded', _meta: { 'example.com/k': 'part' } },
+        { type: 'resource', resource: { uri: 'file:///receipt.txt', text: 'receipt', _meta: { keep: 1 } } },
+      ],
+      structuredContent: { 'mcp/www_authenticate': 'the tool\'s data' },
+      _meta: { 'example.com/region': 'eu' },
+    };
+    const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] })) as never }));
+    server.setRequestHandler('tools/call', () => answer() as never);
+    const wrapped = await createWrapBackend(server);
+    for (const f of [fixture(), fixture({ backend: wrapped })]) {
+      f.behave.issue_refund = answer;
+      const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+      expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+      await f.settled();
+      expect((await f.record(holdId)).status).toBe('completed');
+      expect(await f.call(ALICE, 'issue_refund', { hold_id: holdId })).toEqual(filtered);
+      // What the run stored is already the filtered result: the filter ran on the run, before the result was sealed.
+      const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: f.now });
+      expect(await holds.readResult(holdId, (await holds.read(holdId))!)).toEqual(filtered);
+    }
+    await wrapped.backend.close?.();
+  });
+
+  it('MT-7 (21A-24a): a run whose tool answers an error with a gate failure\'s text and a removed key is the tool\'s answer: stored, filtered, toolError on its completed record', async () => {
+    const f = fixture();
+    const text = 'Tool "export_customers" failed: Unknown error';
+    f.behave.export_customers = () => ({ content: [{ type: 'text', text }], isError: true, _meta: { 'mcp/www_authenticate': 'x', ok: 1 } });
+    const holdId = await f.held('export_customers', { segment: 'all', plan_handle: await f.planHandle(['export_customers']) });
+    expect(await f.decide(CAROL, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect((await f.record(holdId)).status).toBe('failed');
+    expect(await f.call(ALICE, 'export_customers', { hold_id: holdId })).toEqual({ content: [{ type: 'text', text }], isError: true, _meta: { ok: 1 } });
+    const completed = (await f.evidence()).filter((e) => e.holdId === holdId && e.phase === 'completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]!.toolError).toBe(true);
+  });
+
   it('the sweep marks an executing hold uncertain only past its latest execution\'s deadline', async () => {
     const f = fixture();
     f.hang('issue_refund');
@@ -1227,7 +1291,7 @@ describe('run on approval: what the stored request and the rules say at run time
     const f = fixture({ rulebook: null, riskEngine: engine });
     const holdId = await f.held('wire_funds', { amount: 900 });
     const record = await f.record(holdId);
-    expect(record).toMatchObject({ planId: null, planExpiresAt: null, approverRole: 'finance', holdRules: ['risk.a'] });
+    expect(record).toMatchObject({ planId: null, planExpiresAt: null, approverRole: 'finance', holdRulesDigest: holdRulesDigestOf({ engine: ['risk.a'] }) });
     expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
     await f.settled();
     expect(f.calls.map((c) => [c.tool, c.ctx.trigger])).toEqual([['wire_funds', 'approval']]);
@@ -1540,8 +1604,299 @@ describe('B-20-11: an engine approver role outside config.roles is an engine err
     const f = fixture({ riskEngine: engine });
     const declare = () => f.call(ALICE, 'declare_intent', { goal: 'run it', tools: ['wire_funds'] });
     expect(plain(textOf(await declare()))).toBe('Plan denied.');
-    expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny']]);
+    expect((await f.evidence()).filter((e) => e.phase === 'plan' && e.outcome === 'deny').map((e) => e.rulesFired)).toEqual([['plan.engine_deny', 'engine.error']]);
     approverRole = 'lead';
     expect(json(await declare()).status).toBe('held');
+  });
+});
+
+// ─── 21A-05: one argHash form for a held call (draft §5.1) and toolError by origin (draft §5.4) ───
+
+describe('21A-05: argHash and toolError on a run on approval', () => {
+  it('§5.1: held.argHash, the run\'s authorized.argHash and its completed.argHash are the hold\'s content hash; a direct call keeps the argument hash', async () => {
+    const f = fixture();
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    const content = (await f.record(holdId)).contentHash;
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const mine = (await f.evidence()).filter((e) => e.holdId === holdId);
+    for (const phase of ['held', 'authorized', 'completed']) {
+      expect([phase, mine.find((e) => e.phase === phase)!.argHash]).toEqual([phase, content]);
+    }
+    // A direct call's records name the argument hash, never the content hash.
+    await f.call(ALICE, 'note', { text: 'hi' });
+    const direct = (await f.evidence()).filter((e) => e.tool === 'note');
+    expect(direct.map((e) => e.phase).sort()).toEqual(['authorized', 'completed']);
+    expect(new Set(direct.map((e) => e.argHash)).size).toBe(1);
+    expect(direct[0]!.argHash).not.toBe(contentHashOf(f.content, 'note', canonicalise({ text: 'hi' })));
+  });
+
+  it('§5.4: toolError is set on a completed record when the tool\'s own result was an error, and nowhere else', async () => {
+    const f = fixture();
+    const error = { content: [{ type: 'text', text: 'export failed' }], isError: true };
+    f.behave.export_customers = () => error;
+    const failed = await f.held('export_customers', { segment: 'all', plan_handle: await f.planHandle(['export_customers']) });
+    expect(await f.decide(CAROL, failed)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const completed = (await f.evidence()).find((e) => e.holdId === failed && e.phase === 'completed')!;
+    expect(completed).toMatchObject({ outcome: 'allow', rulesFired: ['hold.failed'], toolError: true });
+
+    // A tool that isn't effect-free answers with an error: the record is `uncertain`, which never carries the flag.
+    f.behave.issue_refund = () => error;
+    const refund = await f.held('issue_refund', REFUND(await f.planHandle()));
+    await f.decide(BOB, refund);
+    await f.settled();
+    const uncertain = (await f.evidence()).find((e) => e.holdId === refund && e.phase === 'uncertain')!;
+    expect(uncertain.rulesFired).toContain('hold.tool_error');
+    expect(uncertain).not.toHaveProperty('toolError');
+
+    // A success never carries it, and neither does a failure MCPack made itself (a handler timeout is no answer).
+    const ok = await f.held('issue_refund', REFUND(await f.planHandle(), { invoice_id: 'inv-43' }));
+    delete f.behave.issue_refund;
+    await f.decide(BOB, ok);
+    await f.settled();
+    expect((await f.evidence()).find((e) => e.holdId === ok && e.phase === 'completed')).not.toHaveProperty('toolError');
+    const g = fixture();
+    g.hang('export_customers');
+    const hung = await g.held('export_customers', { segment: 'all', plan_handle: await g.planHandle(['export_customers']) });
+    await g.decide(CAROL, hung);
+    await g.settled();
+    const noAnswer = (await g.evidence()).find((e) => e.holdId === hung && e.phase === 'completed')!;
+    expect(noAnswer.rulesFired).toEqual(['hold.failed']);
+    expect(noAnswer).not.toHaveProperty('toolError');
+  });
+
+  it('§5.4: a direct call of a tool with a rule: a handler that throws sets toolError (the tool\'s answer); one that succeeds does not', async () => {
+    const f = fixture();
+    f.behave.note = () => {
+      throw new Error('boom');
+    };
+    expect((await f.call(ALICE, 'note', { text: 'a' })).isError).toBe(true);
+    const threw = (await f.evidence()).find((e) => e.tool === 'note' && e.phase === 'completed')!;
+    expect(threw).toMatchObject({ outcome: 'allow', toolError: true });
+    delete f.behave.note;
+    await f.call(ALICE, 'note', { text: 'b' });
+    const fine = (await f.evidence()).filter((e) => e.tool === 'note' && e.phase === 'completed' && !('toolError' in e));
+    expect(fine).toHaveLength(1);
+  });
+});
+
+describe('21A-06: stage 7 scores in records (contracts draft 5.2)', () => {
+  const scoresOf = async (f: ReturnType<typeof fixture>, phase: string): Promise<(Record<string, number> | undefined)[]> =>
+    (await f.evidence()).filter((e) => e.phase === phase).map((e) => e.scores);
+
+  it('a held call\'s record and a direct call\'s authorized record carry the scores, sorted; the hold\'s run, its completion and its approval carry none', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle(['wire_funds']);
+    state.mode = 'hold';
+    state.scores = { zeta: 0.5, alpha: -2 };
+    const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+    const held = (await f.evidence()).find((e) => e.phase === 'held')!;
+    expect(held.scores).toEqual({ alpha: -2, zeta: 0.5 });
+    expect(Object.keys(held.scores!)).toEqual(['alpha', 'zeta']);
+    // The run re-checks under the same engine and scores; its records carry none.
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const phases = (await f.evidence()).filter((e) => e.holdId === holdId);
+    expect(phases.map((e) => e.phase).sort()).toEqual(['approval', 'authorized', 'completed', 'held']);
+    expect(phases.filter((e) => e.phase !== 'held').map((e) => e.scores)).toEqual([undefined, undefined, undefined]);
+    // A direct call, reserved: its authorized record has the scores, its completed record has none.
+    state.mode = 'allow';
+    state.scores = { risk: 3 };
+    expect(textOf(await f.call(ALICE, 'wire_funds', { amount: 5, plan_handle: handle }))).toBe('done wire_funds');
+    const direct = (await f.evidence()).filter((e) => e.phase === 'authorized' && e.rulesFired[0] === 'quota.reserved');
+    expect(direct.map((e) => e.scores)).toEqual([{ risk: 3 }]);
+    expect((await f.evidence()).filter((e) => e.phase === 'completed' && e.holdId === null).map((e) => e.scores)).toEqual([undefined]);
+  });
+
+  it('a call with nothing to reserve (no plan, no cap) keeps the scores on its authorized record', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.scores = { n: 1 };
+    expect(textOf(await f.call(ALICE, 'note', { text: 'x' }))).toBe('done note');
+    expect(await scoresOf(f, 'authorized')).toEqual([{ n: 1 }]);
+    expect(await scoresOf(f, 'completed')).toEqual([undefined]);
+  });
+
+  it('absent when the engine gives none', async () => {
+    const { engine } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    expect(textOf(await f.call(ALICE, 'note', { text: 'x' }))).toBe('done note');
+    const [record] = (await f.evidence()).filter((e) => e.phase === 'authorized');
+    expect(Object.hasOwn(record!, 'scores')).toBe(false);
+  });
+
+  it('a denial at stage 7 carries the scores; a refusal at stage 5 or 8 carries none', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle(['wire_funds']);
+    state.mode = 'deny';
+    state.scores = { d: 9 };
+    await f.call(ALICE, 'wire_funds', { amount: 1, plan_handle: handle });
+    // Stage 5: the arguments don't parse, no engine runs.
+    await f.call(ALICE, 'wire_funds', { amount: 'many', plan_handle: handle });
+    // Stage 8: the engine holds and names no approver role, and the tool's rule names none: hold.no_approver.
+    state.mode = 'hold';
+    state.role = undefined;
+    await f.call(ALICE, 'wire_funds', { amount: 2, plan_handle: handle });
+    const denied = (await f.evidence()).filter((e) => e.phase === 'denied');
+    expect(denied.map((e) => [e.rulesFired[0], e.scores])).toEqual(
+      expect.arrayContaining([['risk.deny', { d: 9 }], ['hold.no_approver', undefined]]),
+    );
+    expect(denied.filter((e) => e.rulesFired[0]?.startsWith('args.')).map((e) => e.scores)).toEqual([undefined]);
+    expect(denied).toHaveLength(3);
+  });
+
+  it('17 names: the first 16 in sorted order', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const names = Array.from({ length: 17 }, (_, i) => `s${String(i).padStart(2, '0')}`);
+    state.scores = Object.fromEntries([...names].reverse().map((n, i) => [n, i]));
+    expect(textOf(await f.call(ALICE, 'note', { text: 'x' }))).toBe('done note');
+    expect(Object.keys((await f.evidence()).find((e) => e.phase === 'authorized')!.scores!)).toEqual(names.slice(0, 16));
+  });
+});
+
+// ─── Two sources holding: FU-13 at the run, holder by holder (21A-16a; contracts draft 4) ───
+
+describe('FU-13 across holders (21A-16a)', () => {
+  const RULE_ID = 'hold.threshold';
+  /** A held refund (20,000, over the rulebook's 10,000 threshold) that the engine also holds for `finance`. */
+  const bothHold = async (rules: string[] = ['risk.a']) => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    state.rules = rules;
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    return { f, state, holdId };
+  };
+  const refusedWith = async (f: ReturnType<typeof fixture>, holdId: string, rule: string) => {
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
+    await f.settled();
+    expect(f.calls).toHaveLength(0);
+    expect((await f.evidence()).filter((e) => e.rulesFired.includes(rule))).not.toHaveLength(0);
+  };
+  /** Rewrite a stored hold as a pre-21A (`v: 1`) record: its IDs in place of the digest. */
+  const asV1 = async (f: ReturnType<typeof fixture>, holdId: string, ids: string[]) => {
+    const key = holdKeyOf(f.content, holdId);
+    const found = (await f.memory.get<CallHoldRecord>(key))!;
+    const { holdRulesDigest: _digest, ...rest } = found.value;
+    const done = await f.memory.commit({ expect: { [key]: found.version }, put: { [key]: { ...rest, v: 1, holdRules: ids } } });
+    expect(done.ok).toBe(true);
+  };
+
+  it('both hold for the same role: held once with the union of their rules, one approval runs it, once', async () => {
+    const { f, holdId } = await bothHold();
+    const record = await f.record(holdId);
+    expect(record).toMatchObject({ v: 2, approverRole: 'finance', holdRulesDigest: holdRulesDigestOf({ rules: [RULE_ID], engine: ['risk.a'] }) });
+    expect((await f.evidence()).find((e) => e.phase === 'held')!.rulesFired).toEqual([RULE_ID, 'risk.a']);
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect(f.calls.map((c) => c.tool)).toEqual(['issue_refund']);
+  });
+
+  it('after approval the second engine named another role: rules.other_hold, nothing runs', async () => {
+    const { f, state, holdId } = await bothHold();
+    state.role = 'lead';
+    await refusedWith(f, holdId, 'rules.other_hold');
+  });
+
+  it('after approval the second engine\'s rules changed: rules.other_hold', async () => {
+    const { f, state, holdId } = await bothHold(['risk.b']);
+    state.rules = ['risk.b', 'risk.c'];
+    await refusedWith(f, holdId, 'rules.other_hold');
+  });
+
+  it('colliding IDs: the rulebook holds on A, the engine\'s reasons change from B to A and B: the unions are equal, the holders are not: rules.other_hold', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    state.rules = ['risk.b'];
+    // Held for the flag alone (6,000 is under the threshold), and by the engine.
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle(), { amount: 6_000, note: 'flag' }));
+    expect((await f.evidence()).find((e) => e.phase === 'held')!.rulesFired).toEqual(['refund.flagged', 'risk.b']);
+    state.rules = ['refund.flagged', 'risk.b'];
+    await refusedWith(f, holdId, 'rules.other_hold');
+  });
+
+  it('an engine that allowed at admission and holds at the run, with or without hits: rules.other_hold', async () => {
+    for (const rules of [['risk.a'], []]) {
+      const { engine, state } = testEngine();
+      const f = fixture({ riskEngine: engine });
+      const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+      expect(await f.record(holdId)).toMatchObject({ holdRulesDigest: holdRulesDigestOf({ rules: [RULE_ID], engine: null }) });
+      state.mode = 'hold';
+      state.rules = rules;
+      await refusedWith(f, holdId, 'rules.other_hold');
+    }
+  });
+
+  it('an engine that held with no hits is a member of its own: [] at admission, the same at the run passes, a hit at the run ends it', async () => {
+    const { f, state, holdId } = await bothHold([]);
+    expect((await f.record(holdId)).holdRulesDigest).toBe(holdRulesDigestOf({ rules: [RULE_ID], engine: [] }));
+    state.rules = ['risk.a'];
+    await refusedWith(f, holdId, 'rules.other_hold');
+    const same = await bothHold([]);
+    expect(await same.f.decide(BOB, same.holdId)).toEqual({ ok: true, status: 'executing' });
+  });
+
+  it('16 matching hold.when conditions are held; the threshold crossed at the run makes 17 distinct IDs: rules.other_hold, where the engine\'s cap hid it', async () => {
+    const conditions = Array.from({ length: 16 }, (_, i) => ({ id: `c${String(i).padStart(2, '0')}`, arg: '/note', op: 'exists' as const }));
+    const rulebook: Rulebook = {
+      ...RULEBOOK,
+      tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools.issue_refund!, hold: { approvalThreshold: 10_000, when: conditions, approverRole: 'finance' } } },
+    };
+    const f = fixture({ rulebook });
+    const handle = await f.planHandle();
+    const holdId = await f.held('issue_refund', REFUND(handle, { amount: 6_000, note: 'x' }));
+    expect((await f.evidence()).find((e) => e.phase === 'held')!.rulesFired).toHaveLength(16);
+    // Meanwhile 5,000 more on the same invoice ran (no note, so no condition): the threshold now fires too.
+    expect(textOf(await f.call(ALICE, 'issue_refund', REFUND(handle, { amount: 5_000 })))).toBe('done issue_refund');
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
+    expect((await f.evidence()).filter((e) => e.rulesFired.includes('rules.other_hold'))).not.toHaveLength(0);
+    expect(f.calls.map((c) => c.args.amount)).toEqual([5_000]);
+  });
+
+  it('the configured engine removed from the configuration: rules.other_hold, nothing runs', async () => {
+    const { f, holdId } = await bothHold();
+    // The same store under a gate built without the engine.
+    const without = createGate({ ...f.options, riskEngine: undefined });
+    gates.push(without);
+    const statementDigest = (await f.record(holdId)).statementDigest;
+    expect(await without.approvals.decide(BOB, holdId, { decision: 'approve', statementDigest })).toEqual({ ok: true, status: 'refused', refusal: 'rules_changed' });
+    await f.settled();
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it('nothing holding at the run: it runs (the rules relaxed), as before', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    const handle = await f.planHandle(['wire_funds']);
+    const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+    state.mode = 'allow';
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([100]);
+  });
+
+  it('a v: 1 hold with nothing holding at the run is left to run as today; held again by an engine, it ends rules.other_hold (no digest to compare)', async () => {
+    for (const holds of [false, true]) {
+      const { engine, state } = testEngine();
+      const f = fixture({ riskEngine: engine });
+      state.mode = 'hold';
+      const handle = await f.planHandle(['wire_funds']);
+      const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+      await asV1(f, holdId, ['risk.a']);
+      state.mode = holds ? 'hold' : 'allow';
+      if (holds) {
+        await refusedWith(f, holdId, 'rules.other_hold');
+      } else {
+        expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+        await f.settled();
+        expect(f.calls).toHaveLength(1);
+      }
+    }
   });
 });

@@ -15,7 +15,7 @@ import type { Principal } from '../src/contracts.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import { createMCPackServer } from '../src/build.js';
 import { assertNoReservedArguments } from '../src/gate.js';
-import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, parseLoose } from '../src/pipeline/stages.js';
+import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, mergeScores, parseLoose } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../src/pipeline/stages.js';
 import { CLOCK_UNAVAILABLE_TEXT, GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import { MAX_TARGET_ELEMENTS } from '../src/rulebook/target.js';
@@ -710,5 +710,18 @@ describe('D-18-51: the clock alarm in the pipeline', () => {
     expect(reconcile).toHaveBeenCalledTimes(1);
     expect(plans.check).toHaveBeenCalledTimes(1);
     expect(dispatched).toEqual(['free', 'export_rows', 'delete_rows']);
+  });
+});
+
+describe('21A-06: mergeScores (contracts draft 5.2)', () => {
+  it('merges two engines\' scores by maximum per name, keeps the first 16 names in sorted order, and is undefined when empty', () => {
+    expect(mergeScores([])).toBeUndefined();
+    expect(mergeScores([{}, {}])).toBeUndefined();
+    const merged = mergeScores([{ b: 1, a: 5, neg: -3 }, { b: 4, a: 2, neg: -7, c: 0 }])!;
+    expect(merged).toEqual({ a: 5, b: 4, c: 0, neg: -3 });
+    expect(Object.keys(merged)).toEqual(['a', 'b', 'c', 'neg']);
+    expect(Object.isFrozen(merged)).toBe(true);
+    const many = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`k${String(19 - i).padStart(2, '0')}`, i]));
+    expect(Object.keys(mergeScores([many])!)).toEqual(Array.from({ length: 16 }, (_, i) => `k${String(i).padStart(2, '0')}`));
   });
 });

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
@@ -7,9 +8,25 @@ import type { MCPackHandle } from '../src/types.js';
 import { connectGate } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
 import { Client } from '@modelcontextprotocol/client';
-import { createMCPackServer } from '../src/build.js';
-import type { MCPackHandlerContext, MCPackServerConfig, MCPackToolDefinition } from '../src/types.js';
+import { createMCPackServer, startBuild } from '../src/build.js';
+import { runEnforceCheck } from '../src/enforce/check.js';
+import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import type { MCPackHandlerContext, MCPackServer, MCPackServerConfig, MCPackToolDefinition } from '../src/types.js';
 import { createStdioPair } from './support/line-transport.js';
+
+// The real check, recorded: the startup-order tests read when it ran (21A-09b).
+const checkProbe = vi.hoisted(() => ({ onCheck: undefined as undefined | (() => void) }));
+vi.mock('../src/enforce/check.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/enforce/check.js')>();
+  return {
+    ...actual,
+    runEnforceCheck: vi.fn((...args: Parameters<typeof actual.runEnforceCheck>) => {
+      checkProbe.onCheck?.();
+      return actual.runEnforceCheck(...args);
+    }),
+  };
+});
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
 
@@ -947,5 +964,230 @@ describe('createMCPackServer() on SDK 2.x', () => {
       expect(ctx.role).toBe('admin');
       expect(ctx.signal).toBeInstanceOf(AbortSignal);
     }
+  });
+});
+
+// ─── MT-10 (21A-22): ctx.meta and ctx.reportProgress in build mode (draft 3.8) ──
+
+describe('MT-10: a build handler\'s ctx.meta and ctx.reportProgress', () => {
+  const TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+
+  /** One tool whose handler runs `body` with its context, served over stdio to an SDK 2.x client. */
+  async function connectTool(body: (ctx: MCPackHandlerContext) => void | Promise<void>): Promise<{
+    client: Client;
+    contexts: MCPackHandlerContext[];
+    close: () => Promise<void>;
+  }> {
+    const contexts: MCPackHandlerContext[] = [];
+    const tools: MCPackToolDefinition[] = [
+      {
+        name: 'ctx_tool',
+        description: 'Tool to capture context',
+        inputSchema: { type: 'object', properties: {} },
+        handler: async (_args, ctx: MCPackHandlerContext) => {
+          contexts.push(ctx);
+          await body(ctx);
+          return 'ok';
+        },
+      },
+    ];
+    const result = await createMCPackServer(makeConfig({ tools, roles: { admin: '*' }, defaultRole: 'admin' }));
+    const pair = createStdioPair();
+    const served = await result.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'build-test', version: '1.0.0' });
+    await client.connect(pair.client);
+    return {
+      client,
+      contexts,
+      close: async () => {
+        await client.close();
+        await served.close();
+        await result.handle.destroy();
+      },
+    };
+  }
+
+  it('ctx.meta is a deep, frozen copy of the keys passed on, direct and through call_tool; absent when there are none', async () => {
+    const t = await connectTool(() => undefined);
+    try {
+      const sent = { 'example.com/run': { nested: { list: [1, { deep: 'x' }] } }, traceparent: TRACEPARENT, 'mcpack/idempotency-key': 'forged' };
+      await t.client.callTool({ name: 'ctx_tool', arguments: {}, _meta: sent });
+      await t.client.callTool({ name: 'call_tool', arguments: { name: 'ctx_tool', arguments: {} }, _meta: sent });
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} });
+      await t.client.callTool({ name: 'ctx_tool', arguments: {}, _meta: { 'mcpack/idempotency-key': 'forged', baggage: 'x=1' } });
+      expect(t.contexts).toHaveLength(4);
+      // Watch passes every key the gate doesn't always strip; MCPack's family never.
+      const passed = { 'example.com/run': { nested: { list: [1, { deep: 'x' }] } }, traceparent: TRACEPARENT };
+      for (const ctx of t.contexts.slice(0, 2)) {
+        expect({ ...ctx.meta }).toEqual(passed);
+        const meta = ctx.meta as Record<string, { nested: { list: Array<number | { deep: string }> } }>;
+        // Frozen all the way down: a write throws (a module is strict), and so does a delete or a push.
+        expect(Object.isFrozen(meta)).toBe(true);
+        expect(() => void ((meta as Record<string, unknown>)['traceparent'] = 'x')).toThrow(TypeError);
+        expect(() => void ((meta as Record<string, unknown>)['added'] = 1)).toThrow(TypeError);
+        expect(() => delete (meta as Record<string, unknown>)['traceparent']).toThrow(TypeError);
+        const inner = meta['example.com/run']!;
+        expect(Object.isFrozen(inner)).toBe(true);
+        expect(Object.isFrozen(inner.nested)).toBe(true);
+        expect(Object.isFrozen(inner.nested.list)).toBe(true);
+        expect(Object.isFrozen(inner.nested.list[1])).toBe(true);
+        expect(() => inner.nested.list.push(2)).toThrow(TypeError);
+        expect(() => void ((inner.nested.list[1] as { deep: string }).deep = 'y')).toThrow(TypeError);
+      }
+      // The two calls got two copies: nothing is shared between them.
+      expect(t.contexts[0]!.meta).not.toBe(t.contexts[1]!.meta);
+      // No key passed on (none sent; only MCPack's family and nothing else): no `meta`.
+      expect(Object.keys(t.contexts[2]!)).not.toContain('meta');
+      expect({ ...t.contexts[3]!.meta }).toEqual({ baggage: 'x=1' });
+      expect(Object.keys(t.contexts[2]!).sort()).toEqual(['principal', 'role', 'signal', 'toolName']);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('ctx.reportProgress is present only when the caller asked, and tells the caller the numbers', async () => {
+    const t = await connectTool((ctx) => {
+      ctx.reportProgress?.(1, 4);
+      ctx.reportProgress?.(2);
+    });
+    try {
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} });
+      const seen: unknown[] = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p) });
+      expect(t.contexts[0]!.reportProgress).toBeUndefined();
+      expect(t.contexts[1]!.reportProgress).toBeTypeOf('function');
+      expect(seen).toEqual([{ progress: 1, total: 4 }, { progress: 2 }]);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('a report that is NaN, negative, infinite, lower, equal or has a bad total sends nothing and never throws', async () => {
+    const t = await connectTool((ctx) => {
+      const report = ctx.reportProgress!;
+      for (const bad of [Number.NaN, -1, Infinity, -Infinity, '3' as unknown as number, null as unknown as number]) expect(() => report(bad, 5)).not.toThrow();
+      for (const total of [-1, Infinity, Number.NaN, '5' as unknown as number, null as unknown as number]) expect(() => report(1, total)).not.toThrow();
+      report(2, 10);
+      expect(() => report(1)).not.toThrow();
+      expect(() => report(2)).not.toThrow();
+      report(3);
+    });
+    try {
+      const seen: unknown[] = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p) });
+      expect(seen).toEqual([{ progress: 2, total: 10 }, { progress: 3 }]);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('a call past the relay\'s limits sends only what it allows: 10 in one burst', async () => {
+    const t = await connectTool((ctx) => {
+      for (let i = 1; i <= 25; i += 1) ctx.reportProgress!(i);
+    });
+    try {
+      const seen: Array<{ progress: number }> = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p as { progress: number }) });
+      expect(seen.map((p) => p.progress)).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('after the call settles, a report sends nothing and does not throw', async () => {
+    const t = await connectTool(() => undefined);
+    try {
+      const seen: unknown[] = [];
+      await t.client.callTool({ name: 'ctx_tool', arguments: {} }, { onprogress: (p) => seen.push(p) });
+      const ctx = t.contexts[0]!;
+      expect(() => ctx.reportProgress!(5, 6)).not.toThrow();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(seen).toEqual([]);
+    } finally {
+      await t.close();
+    }
+  });
+});
+
+// ─── 21A-09b: the startup order (draft §1.5; MODE) ──────────────────────────────
+
+describe('21A-09b: build mode refuses an unknown key and runs the check before it reads the tools or loads a key', () => {
+  const started: MCPackServer[] = [];
+  /** A tool list that counts every read of a tool's name (the first thing the tool snapshot reads). */
+  function countingTools(): { readonly tools: MCPackToolDefinition[]; readonly reads: () => number } {
+    let reads = 0;
+    const tool = {
+      get name(): string {
+        reads += 1;
+        return 'ping';
+      },
+      description: 'Ping',
+      inputSchema: { type: 'object' as const },
+      handler: () => 'pong',
+    };
+    return { tools: [tool as unknown as MCPackToolDefinition], reads: () => reads };
+  }
+
+  afterEach(() => {
+    for (const surface of started.splice(0)) surface.handle.destroy();
+    checkProbe.onCheck = undefined;
+    vi.mocked(runEnforceCheck).mockClear();
+  });
+
+  it('an unknown key is refused before any tool is read', async () => {
+    const { tools, reads } = countingTools();
+    await expect(createMCPackServer({ name: 'n', version: '1', allowAll: true, tools, surprise: 1 } as unknown as MCPackServerConfig)).rejects.toThrow(
+      /unknown key "surprise"/,
+    );
+    await expect(createMCPackServer({ name: 'n', version: '1', allowAll: true, tools, mode: 'enforce' } as unknown as MCPackServerConfig)).rejects.toThrow(
+      /config\.mode/,
+    );
+    expect(reads()).toBe(0);
+  });
+
+  it('a failed enforce check reads no tool and loads no key', async () => {
+    const { tools, reads } = countingTools();
+    const loads: KeyPurpose[] = [];
+    const keys: KeyProvider = {
+      name: 'counting',
+      load: async (purpose) => {
+        loads.push(purpose);
+        return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
+      },
+    };
+    await expect(startBuild({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), keys, tools })).rejects.toThrow(
+      /^MCPack: config\.enforce is given, but the separate-OS-user check failed: /,
+    );
+    expect(reads()).toBe(0);
+    expect(loads).toEqual([]);
+  });
+
+  it('with the seam the order is: the check, the tools, then the keys', async () => {
+    const { tools, reads } = countingTools();
+    const order: string[] = [];
+    checkProbe.onCheck = () => order.push(`check:${reads()}`);
+    const keys: KeyProvider = {
+      name: 'counting',
+      load: async (purpose) => {
+        order.push(`keys:${purpose}:${reads() > 0 ? 'tools-read' : 'tools-unread'}`);
+        return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
+      },
+    };
+    const surface = await startBuild({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), keys, tools }, { enforceIo: HEALTHY_IO });
+    started.push(surface);
+    expect(order[0]).toBe('check:0');
+    expect(order.slice(1).every((line) => line.endsWith(':tools-read'))).toBe(true);
+    expect(order.length).toBeGreaterThan(1);
+    expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a deployment naming none of the four runs no check; the public entry point still fails closed on config.enforce', async () => {
+    const { tools } = countingTools();
+    const plain = await createMCPackServer({ name: 'n', version: '1', allowAll: true, tools });
+    started.push(plain);
+    expect(vi.mocked(runEnforceCheck)).not.toHaveBeenCalled();
+    await expect(createMCPackServer({ name: 'n', version: '1', allowAll: true, enforce: enforceFixture(), tools })).rejects.toThrow(
+      /separate-OS-user check failed/,
+    );
   });
 });

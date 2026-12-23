@@ -25,12 +25,19 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
+  mergeAdmission,
   PLAN_HOLD_MIN_COUNT_MS,
+  pruneCarried,
   pruneDeployment,
   pruneUser,
+  USER_ADMISSION_PREFIX,
+  WATCH_DEPLOYMENT_ADMISSION_KEY,
+  WATCH_USER_ADMISSION_PREFIX,
+  withMergedBalance,
 } from '../src/plans/admission.js';
+import type { UserAdmission } from '../src/plans/admission.js';
 import { snapshotRoleConfig } from '../src/roles.js';
-import { createPlanStore } from '../src/plans/plan-store.js';
+import { admissionKeyOfPerson, carriedAdmission, createPlanStore, personDigest, userAdmissionKeyOf } from '../src/plans/plan-store.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
@@ -568,7 +575,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     return { refused: denied.rulesFired };
   }
 
-  /** What admission writes, counted: holds, sealed requests, hold.created events, held records, record_too_large refusals. */
+  /** What admission writes, counted: holds, sealed requests, hold.created events, held records, refusals (record_too_large, or the hold limits' hold.request_too_large). */
   async function written(g: JournalGate): Promise<Record<string, number>> {
     const count = async (prefix: string, keep: (value: Record<string, unknown>) => boolean = () => true): Promise<number> => {
       let n = 0;
@@ -580,7 +587,10 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
       requests: await count('hold-request/'),
       created: await count('outbox/', (event) => event.type === 'hold.created'),
       held: await count('evidence/', (record) => record.phase === 'held'),
-      refused: await count('evidence/', (record) => record.phase === 'denied' && (record.rulesFired as string[]).includes('record_too_large')),
+      refused: await count(
+        'evidence/',
+        (record) => record.phase === 'denied' && ['record_too_large', 'hold.request_too_large'].some((rule) => (record.rulesFired as string[]).includes(rule)),
+      ),
     };
   }
 
@@ -604,7 +614,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     }
   }
 
-  it('across principals up to every identity limit, with small arguments or a held request of exactly 8 KiB: held, or refused record_too_large at admission with nothing else written; the writer refuses no batch; each hold runs once when approved', async () => {
+  it('across principals up to every identity limit, with small arguments or a held request of exactly 8 KiB: held, or (a principal over 2,048 bytes) refused hold.request_too_large at admission with nothing else written; the writer refuses no batch; each hold runs once when approved', async () => {
     const home = await journalHome();
     const keys = gateKeys();
     // The 'raw' profile: a run's authorized record carries the arguments (20-07b).
@@ -660,7 +670,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
             expect(after).toEqual({ ...before, holds: before.holds + 1, requests: before.requests + 1, created: before.created + 1, held: before.held + 1 });
           } else {
             refused += 1;
-            expect(outcome.refused).toContain('record_too_large');
+            expect(outcome.refused).toEqual(['hold.request_too_large']);
             // Its denied record, and nothing of the hold: no hold, no sealed request, no event.
             expect(after).toEqual({ ...before, refused: before.refused + 1 });
           }
@@ -670,7 +680,11 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
       // Both outcomes happen: the matrix runs through both paths.
       expect(holdIds.length).toBeGreaterThan(0);
       expect(refused).toBeGreaterThan(0);
-      expect(g.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: refused, recordTooLargeAtDecision: 0 });
+      // Over the principal's cap is its own rule, so no call here is refused record_too_large (21A-07b).
+      expect(g.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 });
+      // Only the ordinary principal is within the 2,048 bytes: two holds, one per request size.
+      expect(holdIds).toHaveLength(2);
+      expect(refused).toBe((MATRIX.length - 1) * NOTES.length);
 
       await approveAll(g, holdIds);
       writerRefusedNothing(g);
@@ -693,14 +707,14 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
 
   // The practical limits (CHANGELOG, Known limits). A record format that grows or shrinks moves them: update both.
 
-  it('(a) with an ordinary principal (297 bytes of JSON; 298 before quotaKey\'s shorter name), a held request of 7,302 bytes is still held and one of 7,303 is refused at admission (the authorized record counted with its key, 20-07b)', async () => {
+  it('(a) with an ordinary principal (297 bytes of JSON), a held request of exactly 8 KiB is held, and one byte more is refused hold.request_too_large at the request bound (21A-07b: the old limit of 7,302 bytes was the run\'s worst case, which the record\'s own fields replace)', async () => {
     const g = await startGate(await journalHome(), { keys: gateKeys(), evidenceProfile: 'raw' });
     try {
       const ordinary = principal();
       expect(jsonBytes(ordinary)).toBe(297);
-      const held = await attempt(g, ordinary, noteFor(7302));
+      const held = await attempt(g, ordinary, noteFor(PERSISTED_LIMITS.heldRequestBytes));
       expect(held).toEqual({ held: expect.any(String) });
-      expect(await attempt(g, ordinary, noteFor(7303))).toEqual({ refused: expect.arrayContaining(['record_too_large']) });
+      expect(await attempt(g, ordinary, noteFor(PERSISTED_LIMITS.heldRequestBytes + 1))).toEqual({ refused: ['hold.request_too_large'] });
       writerRefusedNothing(g);
       await approveAll(g, [(held as { held: string }).held]);
       writerRefusedNothing(g);
@@ -709,16 +723,26 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     }
   }, 60_000);
 
-  it('(b) with tiny arguments, a principal of 11,449 bytes of JSON is still held and one of 11,450 is refused at admission, whichever fields hold the bytes', async () => {
+  /** A principal of exactly `bytes` of JSON, the bytes in a longer user key (a person of its own for each size). */
+  const keyedPrincipal = (bytes: number): Principal => {
+    const room = bytes - jsonBytes(principal());
+    const made = principal({ userKey: ALICE.userKey + pad('u', room) });
+    expect(jsonBytes(made)).toBe(bytes);
+    return made;
+  };
+
+  it('(b) with tiny arguments or a request of exactly 8 KiB, a principal of 2,048 bytes of JSON is held and one of 2,049 is refused hold.request_too_large, whichever fields hold the bytes', async () => {
     const g = await startGate(await journalHome(), { keys: gateKeys(), evidenceProfile: 'raw' });
     try {
       const holdIds: string[] = [];
-      for (const make of [largeToken, manyClaims]) {
-        const held = await attempt(g, make(11_449), 'x');
-        expect(held).toEqual({ held: expect.any(String) });
-        holdIds.push((held as { held: string }).held);
-        expect(await attempt(g, make(11_450), 'x')).toEqual({ refused: expect.arrayContaining(['record_too_large']) });
-        writerRefusedNothing(g);
+      for (const make of [keyedPrincipal, manyClaims]) {
+        for (const note of ['x', noteFor(PERSISTED_LIMITS.heldRequestBytes)]) {
+          const held = await attempt(g, make(PERSISTED_LIMITS.heldPrincipalBytes), note);
+          expect(held).toEqual({ held: expect.any(String) });
+          holdIds.push((held as { held: string }).held);
+          expect(await attempt(g, make(PERSISTED_LIMITS.heldPrincipalBytes + 1), note)).toEqual({ refused: ['hold.request_too_large'] });
+          writerRefusedNothing(g);
+        }
       }
       await approveAll(g, holdIds);
       writerRefusedNothing(g);
@@ -758,7 +782,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
    * when admission's estimate is at it. The authorized record of a run, at (a) and (b) with 32-character key IDs; the
    * hold record at its largest, past two escaped role names, at the alsoApprovedBy boundary.
    */
-  const AUTHORIZED_SLACK = 3_234;
+  const AUTHORIZED_SLACK = 2_344;
   const HOLD_SLACK_PAST_ESCAPES = 179;
   /** An alsoApprovedBy list whose JSON is exactly `bytes`: 64-character role names, the last one shorter. */
   const approvers = (bytes: number): string[] => {
@@ -783,19 +807,19 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     };
   };
 
-  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,694 bytes of JSON is held and one of 9,695 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
+  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,601 bytes of JSON is held and one of 9,602 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
     const outcome = async (bytes: number) => {
       const g = await startGate(await journalHome(), { keys: longKeys(), ...withApprovers(approvers(bytes)) });
       return { g, outcome: await attempt(g, ALICE, 'x') };
     };
-    const over = await outcome(9_695);
+    const over = await outcome(9_602);
     try {
       expect(over.outcome).toEqual({ refused: expect.arrayContaining(['record_too_large']) });
       writerRefusedNothing(over.g);
     } finally {
       await over.g.close();
     }
-    const { g, outcome: held } = await outcome(9_694);
+    const { g, outcome: held } = await outcome(9_601);
     try {
       expect(held).toEqual({ held: expect.any(String) });
       await approveAll(g, [(held as { held: string }).held]);
@@ -828,7 +852,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
   }, 120_000);
 
   it('with 32-character key IDs, across the boundaries (a) and (b), byte by byte: each call is held or refused at admission, every hold runs when approved with a 4 KiB attestation, and the writer refuses nothing; the authorized records keep room for the upstream stamp', async () => {
-    // 114 plans and up to 58 pending holds: above the default admission caps of 32, and the largest the rulebook allows
+    // Up to 33 + 33 pending holds: above the default admission caps of 32, and the largest the rulebook allows
     // is 50 (20-RV-12), so a person's plans and holds are spread over several people, as the same sizes.
     const admission = { ...DEFAULT_ADMISSION, openPlans: 50, pendingHolds: 50 };
     // The 'raw' profile: the run's authorized record carries the arguments, as the estimate assumes.
@@ -840,27 +864,28 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
         const outcome = await attempt(g, who, note);
         if ('held' in outcome) holdIds.push(outcome.held);
         else {
-          expect(outcome.refused).toContain('record_too_large');
+          expect(outcome.refused).toEqual(['hold.request_too_large']);
           refused += 1;
         }
         writerRefusedNothing(g);
       };
-      // (a): an ordinary principal, held requests from 7,270 to 7,334 bytes (7,302 held, 7,303 refused).
+      // (a): an ordinary principal, held requests from 8,160 to 8,224 bytes (8,192 held, 8,193 refused).
       // A new person every 25 calls, of a user key of the same length, so the request is the same size.
       const person = (n: number): Principal => principal({ userKey: `${ALICE.userKey.slice(0, -2)}${String(n).padStart(2, '0')}` });
-      for (let bytes = 7_270; bytes <= 7_334; bytes += 1) await sweep(person(Math.floor((bytes - 7_270) / 25)), noteFor(bytes));
-      expect(holdIds).toHaveLength(7_302 - 7_270 + 1);
-      // (b): tiny arguments, principals from 11,380 to 11,428 bytes of JSON, the bytes in keys over scopes and hops.
-      // The longer key IDs lengthen the sealed request's key and its digests: 11,404 is held, 11,405 refused (11,449
-      // under 2-character IDs). One person: 25 more holds stay within the plan caps (20,000 each, 1,000,000 a plan).
-      for (let bytes = 11_380; bytes <= 11_428; bytes += 1) await sweep(largeToken(bytes), 'x');
-      expect(holdIds).toHaveLength(7_302 - 7_270 + 1 + 11_404 - 11_380 + 1);
-      expect(refused).toBe(7_334 - 7_302 + 11_428 - 11_404);
+      const bound = PERSISTED_LIMITS.heldRequestBytes;
+      for (let bytes = bound - 32; bytes <= bound + 32; bytes += 1) await sweep(person(Math.floor((bytes - (bound - 32)) / 25)), noteFor(bytes));
+      expect(holdIds).toHaveLength(33);
+      expect(refused).toBe(32);
+      // (b): tiny arguments, principals from 2,016 to 2,080 bytes of JSON (2,048 held, 2,049 refused), each its own person.
+      const cap = PERSISTED_LIMITS.heldPrincipalBytes;
+      for (let bytes = cap - 32; bytes <= cap + 32; bytes += 1) await sweep(keyedPrincipal(bytes), 'x');
+      expect(holdIds).toHaveLength(66);
+      expect(refused).toBe(64);
       await approveAll(g, holdIds);
       writerRefusedNothing(g);
-      expect(g.gate.recordMetrics()).toMatchObject({ recordTooLargeAtDecision: 0 });
+      expect(g.gate.recordMetrics()).toMatchObject({ recordTooLargeAtDecision: 0, recordTooLargeAtHold: 0 });
       // The runs' authorized records, as the writer measured them: the largest keeps room for the upstream stamp
-      // proxy and wrap mode add (a 64-character upstream ID: 78 bytes), which the estimate leaves to this margin.
+      // proxy and wrap mode add (a 64-character upstream ID: 78 bytes), which admission counts through the store.
       const authorized = await largestRunAuthorized(g);
       expect(PERSISTED_LIMITS.recordBytes - authorized).toBeGreaterThanOrEqual(78);
       expect(PERSISTED_LIMITS.recordBytes - authorized).toBe(AUTHORIZED_SLACK);
@@ -1181,7 +1206,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(await count(f.memory, 'plan/')).toBe(0);
     const [denied, ...others] = await planRecords(f.memory);
     expect(others).toEqual([]);
-    expect(denied).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'] });
+    expect(denied).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'], cut: ['args'] });
     expect(Object.hasOwn(denied!, 'args')).toBe(false);
     expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: 1 });
   });
@@ -1197,10 +1222,15 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
       if (goal <= 365) {
         expect(statusOf(reply)).toBe('approved');
         expect(Object.hasOwn(record!, 'args')).toBe(true);
+        // An approved plan's record is never cut.
+        expect(Object.hasOwn(record!, 'cut')).toBe(false);
       } else {
         expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
         // With its arguments while they fit (it is a few bytes shorter than the plan's own record), else without.
         expect(record).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'] });
+        // Whatever it lost, it says: its arguments are cut exactly when they are not there.
+        expect(Object.hasOwn(record!, 'cut')).toBe(!Object.hasOwn(record!, 'args'));
+        if (Object.hasOwn(record!, 'cut')) expect(record!.cut).toEqual(['args']);
       }
       expect(f.refusedByStore).toEqual([]);
     }
@@ -1251,6 +1281,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(burst).toHaveLength(1);
     expect(recordBytesOf(evidenceKey(burst[0]!), burst[0]!)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
     expect(Object.hasOwn(burst[0]!, 'args')).toBe(false);
+    expect(burst[0]!.cut).toEqual(['args']);
     expect(f.refusedByStore).toEqual([]);
   });
 
@@ -1288,5 +1319,79 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(await count(f.memory, 'plan/')).toBe(plans);
     expect(f.refusedByStore).toEqual([]);
     expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
+  });
+});
+
+describe('21A-18: carried admission records: prefixes, pruning, the merged balance', () => {
+  const limits = { ...DEFAULT_ADMISSION, burst: 3, perMinute: 1 };
+  const burst = { count: 10, windowMs: 3_600_000 };
+  const NOW = 1_000_000_000;
+  const rec = (over: Partial<UserAdmission> = {}): UserAdmission => ({ ...EMPTY_USER, ...over });
+
+  it('a record key takes the enforce or the watch prefix, and the carried lookup follows the prefix it is given', async () => {
+    const k1 = key('c1');
+    const c1 = ring(k1);
+    const c2 = ring(key('c2'), [k1]);
+    expect(USER_ADMISSION_PREFIX).toBe('admission/user/');
+    expect(WATCH_USER_ADMISSION_PREFIX).toBe('admission/watch/user/');
+    const person = personDigest(c1, 'person-a');
+    expect(admissionKeyOfPerson(person)).toBe(`admission/user/${person}`);
+    expect(admissionKeyOfPerson(person, WATCH_USER_ADMISSION_PREFIX)).toBe(`admission/watch/user/${person}`);
+    expect(userAdmissionKeyOf(c1, 'person-a')).toBe(`admission/user/${person}`);
+    expect(userAdmissionKeyOf(c1, 'person-a', WATCH_USER_ADMISSION_PREFIX)).toBe(`admission/watch/user/${person}`);
+    // A watch record under the retired key, named on the carried list, is found under the watch prefix only.
+    const store = createMemoryStateStore();
+    const watchKey = userAdmissionKeyOf(c1, 'person-a', WATCH_USER_ADMISSION_PREFIX);
+    const listed = rec({ holds: [NOW + 1] });
+    const items = { [watchKey]: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } };
+    expect(await store.commit({ put: { [watchKey]: listed, 'mcpack/carried': { v: 0, items } } })).toEqual({ ok: true });
+    expect(await carriedAdmission(store, c2, 'person-a', WATCH_USER_ADMISSION_PREFIX)).toEqual([listed]);
+    expect(await carriedAdmission(store, c2, 'person-a')).toEqual([]);
+    // No retired key, nothing carried.
+    expect(await carriedAdmission(store, c1, 'person-a', WATCH_USER_ADMISSION_PREFIX)).toEqual([]);
+  });
+
+  it('21A-19: a watch plan weighs 1 and holds nothing, and counts as an unused auto-approved one only when enforce would have approved it (admit\'s auto)', () => {
+    const wide = { ...limits, aboveCapPerDay: 3 };
+    const deployment = { record: { buckets: {} }, count: 0 };
+    const approved = admit(EMPTY_USER, deployment, wide, { key: 'plan/a', expiresAt: NOW + 60_000, held: false, aboveCap: false, now: NOW });
+    const wouldHold = admit(EMPTY_USER, deployment, wide, { key: 'plan/b', expiresAt: NOW + 60_000, held: false, aboveCap: false, now: NOW, auto: false });
+    expect(approved.ok && approved.user.open[0]!.auto).toBe(true);
+    expect(wouldHold.ok && wouldHold.user.open[0]!.auto).toBe(false);
+    for (const r of [approved, wouldHold]) {
+      expect(r.ok && r.user.holds).toEqual([]);
+      expect(r.ok && r.user.aboveCap).toEqual([]);
+      expect(r.ok && Object.values(r.deployment.buckets)).toEqual([1]);
+    }
+    expect(WATCH_DEPLOYMENT_ADMISSION_KEY).toBe('admission/watch/deployment');
+  });
+
+  it('carried records are pruned at now, every plan taken as used: an expired plan neither counts nor becomes an unused-burst instant', () => {
+    const old = rec({
+      open: [
+        { key: 'plan/a', expiresAt: NOW - 10, auto: true },
+        { key: 'plan/b', expiresAt: NOW + 10, auto: true },
+      ],
+      holds: [NOW - 1, NOW + 5],
+      aboveCap: [NOW - 25 * 3_600_000, NOW - 5],
+      rate: { tokens: 1, at: NOW - 60_000 },
+    });
+    const [pruned] = pruneCarried([old], NOW, burst);
+    expect(pruned!.open.map((o) => o.key)).toEqual(['plan/b']);
+    expect(pruned!.holds).toEqual([NOW + 5]);
+    expect(pruned!.aboveCap).toEqual([NOW - 5]);
+    expect(pruned!.unused).toEqual([]);
+    expect(pruned!.rate).toEqual(old.rate);
+  });
+
+  it('the merged bucket is the fewest tokens of any record at now, written after the token with the active record\'s own lists', () => {
+    const own = rec({ open: [{ key: 'plan/own', expiresAt: NOW + 1, auto: false }], rate: { tokens: 3, at: NOW } });
+    const older = rec({ open: [{ key: 'plan/old', expiresAt: NOW + 1, auto: false }], rate: { tokens: 1, at: NOW } });
+    const merged = mergeAdmission(own, [older], limits, NOW);
+    expect(merged.open.map((o) => o.key)).toEqual(['plan/own', 'plan/old']);
+    const written = withMergedBalance(own, { ...merged, rate: { tokens: 0, at: NOW } });
+    expect(written.open.map((o) => o.key)).toEqual(['plan/own']);
+    expect(written.rate).toEqual({ tokens: 0, at: NOW });
+    expect(own.rate).toEqual({ tokens: 3, at: NOW });
   });
 });

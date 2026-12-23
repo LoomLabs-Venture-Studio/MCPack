@@ -84,7 +84,7 @@ describe('the approver listener as a single duty', () => {
   it(
     'DU-6: two copies start at once; one listens and one stands by; the holder exits and the standby takes the socket within one retry interval; a short-lived probe copy that takes the duty and is killed hands over the same way',
     async () => {
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'du6' });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'du6' });
       const [a, b] = await d.startMany(2);
       procs.push(a!, b!);
       const [la, lb] = await Promise.all([a!.request<ListenerState>('listen'), b!.request<ListenerState>('listen')]);
@@ -105,7 +105,7 @@ describe('the approver listener as a single duty', () => {
       await standby.close();
 
       // Probe, then the real process (carry C2): the probe takes the duty and is killed.
-      const e = copyDeployment(root(), { developerApprover: true, deploymentId: 'du6p' });
+      const e = copyDeployment(root(), { approverToken: true, deploymentId: 'du6p' });
       const probe = await start(e);
       await probe.request('listen');
       await untilActive(probe, 15_000);
@@ -126,7 +126,7 @@ describe('the approver listener as a single duty', () => {
     'DU-7: the default socket path follows §6.4 (the journal directory, else per deployment under the OS temp directory), and mcpack-approve --journal finds it',
     async () => {
       // A journal directory whose approver socket path fits 103 bytes.
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'du7short' });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'du7short' });
       const a = await start(d);
       const state = await a.request<ListenerState>('listen');
       expect(state?.address.socketPath).toBe(join(d.journalDir, 'approver', 'approver.sock'));
@@ -135,23 +135,35 @@ describe('the approver listener as a single duty', () => {
       expect(await runApproveCli(['list', '--journal', d.journalDir, '--token-file', d.tokenFile!], run.io)).toBe(0);
       expect(run.out.stdout).toBe('No holds.\n');
 
-      // One whose path is too long: the per-deployment socket under the OS temp directory.
+      // One whose path is too long: an enforce copy refuses the per-deployment socket under the OS temp directory
+      // (21A-12b) and a watch copy binds nothing (21A-20), so a copy with such a path names its socket, and the journal's
+      // listener record carries the name.
       const deep = join(root(), 'x'.repeat(40), 'y'.repeat(40));
       mkdirSync(deep, { recursive: true });
-      const id = `du7long-${process.pid}`;
-      const e = copyDeployment(deep, { developerApprover: true, deploymentId: id });
+      const e = copyDeployment(deep, { approverToken: true, deploymentId: `du7long-${process.pid}` });
       expect(journalSocketPath(e.journalDir)).toBeUndefined();
+      const named = join(root(), 'approver.sock');
       const b = await start(e);
-      const longState = await b.request<ListenerState>('listen');
-      const expected = join(tmpdir(), `mcpack-${process.getuid!()}`, `${id}.sock`);
-      expect(longState?.address.socketPath).toBe(expected);
+      const longState = await b.request<ListenerState>('listen', { socketPath: named });
+      expect(longState?.address.socketPath).toBe(named);
       await untilActive(b, 15_000);
       const run2 = cliIo();
       expect(await runApproveCli(['list', '--journal', e.journalDir, '--token-file', e.tokenFile!], run2.io)).toBe(0);
       expect(run2.out.stdout).toBe('No holds.\n');
       await b.close();
-      // A clean close removes the socket file: nothing is left under the shared temp directory.
-      expect(() => readFileSync(expected)).toThrow();
+      // A clean close removes the socket file.
+      expect(() => readFileSync(named)).toThrow();
+
+      // A watch copy of a deployment never binds, whatever its path: inactive, and whenActive() rejects at once.
+      const w = copyDeployment(root(), { approverToken: true, deploymentId: 'du7watch' });
+      const watching = await start(w, { tweak: { mode: 'watch' } });
+      const watchState = await watching.request<ListenerState>('listen');
+      expect(watchState).toMatchObject({ active: false, address: { socketPath: join(w.journalDir, 'approver', 'approver.sock') } });
+      await expect(watching.request('whenActive')).rejects.toThrow(
+        "MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.",
+      );
+      expect(() => readFileSync(join(w.journalDir, 'approver', 'approver.sock'))).toThrow();
+      expect(await active(watching)).toBe(false);
     },
     60_000,
   );
@@ -163,7 +175,7 @@ describe('the approver listener as a single duty', () => {
       const deep = join(root(), 'w'.repeat(40), 'z'.repeat(40));
       mkdirSync(deep, { recursive: true });
       const id = `wa-${process.pid}`;
-      const d = copyDeployment(deep, { developerApprover: true, deploymentId: id });
+      const d = copyDeployment(deep, { approverToken: true, deploymentId: id });
       expect(journalSocketPath(d.journalDir)).toBeUndefined();
       const client = createApproverClient({ journal: d.journalDir, token: readFileSync(d.tokenFile!, 'utf8').trim() });
       // Before any copy ran: nothing is listening yet, and nothing is sent.
@@ -172,12 +184,14 @@ describe('the approver listener as a single duty', () => {
         message: 'MCPack: no approver listener is listening at this socket yet; no token was sent.',
       });
 
+      // 21A-12b, 21A-20: as above, the socket is named.
+      const named = join(root(), 'approver.sock');
       const a = await start(d);
-      await a.request('listen');
+      await a.request('listen', { socketPath: named });
       // The first copy takes the duty: its whenActive() resolves once it listens.
       expect(await a.request<ListenerState>('whenActive')).toMatchObject({ active: true });
       const b = await start(d);
-      await b.request('listen');
+      await b.request('listen', { socketPath: named });
       expect(await active(b)).toBe(false);
       let standbyListening = false;
       const standby = b.request<ListenerState>('whenActive').then((state) => {
@@ -192,7 +206,7 @@ describe('the approver listener as a single duty', () => {
       await a.close();
       const state = await standby;
       expect(state?.active).toBe(true);
-      expect(state?.address.socketPath).toBe(join(tmpdir(), `mcpack-${process.getuid!()}`, `${id}.sock`));
+      expect(state?.address.socketPath).toBe(named);
       // Every copy of the deployment uses the same path, so the client's kept path still reaches the API.
       expect((await client.listHolds()).holds).toEqual([]);
       await b.close();
@@ -203,7 +217,7 @@ describe('the approver listener as a single duty', () => {
   it(
     "T-M2: a hold created through copy A, approved through copy B's API, runs once; check-backs through either copy find it and A returns the stored result; one operation sent to A and B at once makes one hold",
     async () => {
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'tm2' });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'tm2' });
       // B starts first and holds the listener duty; A stands by.
       const b = await start(d);
       await b.request('listen');
@@ -249,7 +263,7 @@ describe('the approver listener as a single duty', () => {
   it(
     'T-M10 (reads form): a generation-1 copy holding the listener answers no approver read, dead-letter view, check-back or search_tools after a generation-2 copy starts, gives up the listener within one retry interval, and exits after draining',
     async () => {
-      const d = copyDeployment(root(), { developerApprover: true, deploymentId: 'tm10', exitDelayMs: 1_000 });
+      const d = copyDeployment(root(), { approverToken: true, deploymentId: 'tm10', exitDelayMs: 1_000 });
       const old = await start(d, { generation: 1 });
       await old.request('listen');
       await untilActive(old, 15_000);

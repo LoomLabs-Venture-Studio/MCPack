@@ -16,6 +16,7 @@ import type { JournalRecord } from '../../src/journal/format.js';
 import { inspectJournal } from '../../src/journal/recover.js';
 import { copyDeployment } from '../support/copy-runner.js';
 import type { CopyProcess } from '../support/copy-runner.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
 const procs: CopyProcess[] = [];
@@ -48,9 +49,7 @@ function sinkRecords(journalDir: string): Record<string, unknown>[] {
     .filter((name) => name.startsWith('evidence-') && name.endsWith('.jsonl'))
     .sort()
     .flatMap((name) =>
-      readFileSync(join(dir, name), 'utf8')
-        .split('\n')
-        .filter((line) => line.length > 0)
+      completeLines(readFileSync(join(dir, name), 'utf8'))
         .map((line) => JSON.parse(line) as Record<string, unknown>),
     );
 }

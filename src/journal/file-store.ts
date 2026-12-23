@@ -96,8 +96,10 @@ import { readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalise } from '../canonical.js';
+import type { GateMode } from '../contracts.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
+import { isFencedBatch } from '../evidence/buffer.js';
 import type { Checkpoint } from '../evidence/sink.js';
 import { SampleWindow, round3 } from '../metrics.js';
 import type { MCPackMetrics } from '../metrics.js';
@@ -267,7 +269,12 @@ export interface WriterIdentity {
   readonly fingerprint: string;
   /** The manifest hash, or `null`. */
   readonly manifest: string | null;
-  readonly mode: string;
+  readonly mode: GateMode;
+  /**
+   * The separate-OS-user check as this copy ran it (21A-10; §1.6). Without it the record reports what a start that
+   * ran no check would: `{ checked: false, failed: [] }` in watch, `{ checked: true, failed: [] }` in enforce.
+   */
+  readonly enforcement?: { readonly checked: boolean; readonly failed: readonly string[] };
 }
 
 /** @since v2.0 (Phase 19) */
@@ -572,13 +579,14 @@ export function startupLockRefusal(ms: number): string {
  * answers with, so a gated call gets D9's `journal.failed`:
  * - `JOURNAL_DAMAGED`: damage other than a torn tail (a forged line, T-J1);
  * - `JOURNAL_SHRANK`: the file lost bytes this copy had applied;
+ * - `JOURNAL_NEWER_FORMAT`: a newer MCPack wrote a batch this version can't read (21A, §4);
  * - `OWN_WRITER`: a batch, or a `writer` record, under this copy's writer number that it didn't write (T-J3);
  * - `SETTING_CHANGED`: the journal's hash setting changed under this copy;
  * - `JOURNAL_UNREADABLE`: reading the journal failed (an I/O error), so what other copies wrote is unknown.
  *
  * @since v2.0 (Phase 19)
  */
-export type CatchUpFailureCode = 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK' | 'OWN_WRITER' | 'SETTING_CHANGED' | 'JOURNAL_UNREADABLE';
+export type CatchUpFailureCode = 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK' | 'JOURNAL_NEWER_FORMAT' | 'OWN_WRITER' | 'SETTING_CHANGED' | 'JOURNAL_UNREADABLE';
 
 /**
  * The operator line when catch-up stops this copy (19-08) **[DOCUMENTED]**:
@@ -597,7 +605,7 @@ export function catchUpFailedLine(writer: number | null, detail: string): string
 function catchUpFailure(error: unknown): JournalFailedError {
   if (error instanceof JournalFailedError) return error;
   const code = (error as { code?: unknown } | null)?.code;
-  const known: CatchUpFailureCode = code === 'JOURNAL_DAMAGED' || code === 'JOURNAL_SHRANK' ? code : 'JOURNAL_UNREADABLE';
+  const known: CatchUpFailureCode = code === 'JOURNAL_DAMAGED' || code === 'JOURNAL_SHRANK' || code === 'JOURNAL_NEWER_FORMAT' ? code : 'JOURNAL_UNREADABLE';
   const detail = error instanceof Error ? error.message : String(error);
   const message = known === 'JOURNAL_UNREADABLE' ? `reading the journal failed (${detail}).` : detail;
   // `write`: the copy can't write behind what it read (JournalFailure names no catch-up step).
@@ -641,6 +649,15 @@ function toJson(value: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether a caller record's `meta` is over `PERSISTED_LIMITS.metaEvidenceBytes` of JSON (21A-23; Phase 21 contracts
+ * draft 3.5): its builder caps every part, so at most 3,911 bytes; a larger one is a writer bug, refused at commit.
+ */
+function metaTooLarge(record: Readonly<Record<string, unknown>>): boolean {
+  const meta = record['meta'];
+  return meta !== undefined && Buffer.byteLength(JSON.stringify(meta), 'utf8') > PERSISTED_LIMITS.metaEvidenceBytes;
 }
 
 /** A record's size as the record limit measures it: the UTF-8 of `JSON.stringify([key, value])`. */
@@ -785,7 +802,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const path = join(options.dir, JOURNAL_FILE);
   const stat = options.stat ?? nodeJournalStat;
   const ownsWriteLock = options.writeLock === undefined;
-  // Made at open (I-worker starts its thread then), and dropped again by a refused open, so a later open makes its own.
+  // Made at open (I-worker starts its thread then), and dropped again by a refused open, so a later open makes its own:
+  // the dropped worker's exit hands the lock file back before `close` resolves (21A-fix1), never two workers at once.
   let ownLock: WriteLock | undefined;
   const lockOf = (): WriteLock => options.writeLock ?? (ownLock ??= createWriteLock({ locks, dir: options.dir, timer }));
   const log = options.log ?? ((line: string) => console.error(line));
@@ -1118,7 +1136,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           // Indexed by its own decision ID and phase, so the key survives a restart.
           if (item.key !== evidenceKey(item.value as unknown as EvidenceRecord)) return settledBoth(conflict('record_invalid'));
           const probe = { v: 0, kind: 'evidence', record: { ...item.value, seq: 1, prev: zero, evidenceSeq: 1, evidencePrev: zero, hash: zero } };
-          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, activeSetting) !== null) return settledBoth(conflict('record_invalid'));
+          // A malformed gate tag, `meta`'s included, or a `meta` past its limit is a writer bug (21A-23; draft 3.5).
+          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, activeSetting) !== null || metaTooLarge(item.value)) {
+            return settledBoth(conflict('record_invalid'));
+          }
           if (DECIDING_PHASES.has(String(item.value['phase']))) decides = true;
           unchained = { kind: 'evidence', record: item.value as unknown as EvidenceBody };
         } else {
@@ -1185,6 +1206,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       keys: new Set([...Object.keys(batch.expect ?? {}), ...Object.keys(batch.put)]),
       durable: queued.durable,
       decides,
+      fenced: isFencedBatch(batch),
       notAfter: batch.notAfter,
       bytes: payload,
       done: (records, at) => done(queued, records, at),
@@ -1283,6 +1305,20 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (supersededBy !== null && record.generation <= supersededBy) return;
     supersededBy = record.generation;
     options.onSuperseded?.(record.generation);
+  };
+
+  /**
+   * After every catch-up (21A-04; draft 1.7 part 1): the highest generation the tally names against this copy's. A
+   * compaction's `mcpack/writers` record raises it without any `writer` record in the file, so this is what
+   * supersedes a copy that was paused across one. Once per generation, as {@link noteWriterRecord}.
+   */
+  const noteTally = (): void => {
+    const mine = identity.generation;
+    const highest = writers.generation;
+    if (mine === null || highest === null || highest <= mine) return;
+    if (supersededBy !== null && highest <= supersededBy) return;
+    supersededBy = highest;
+    options.onSuperseded?.(highest);
   };
 
   /** One batch another copy wrote, validated by catch-up: into the view and the indexes, as recovery applies them. */
@@ -1384,6 +1420,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       throw failedWith('SETTING_CHANGED', `the journal's hash setting changed under this copy to ${now.alg} with "${now.contentKeyId}" and "${now.principalKeyId}".`);
     }
     if (keys !== null) revalidate(keys);
+    noteTally();
   };
 
   let stopLogged = false;
@@ -1547,6 +1584,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     fingerprint: identity.fingerprint,
     manifest: identity.manifest,
     mode: identity.mode,
+    enforcement: identity.enforcement ?? { checked: identity.mode === 'enforce', failed: [] },
     mcpack: mcpackVersion(),
     node: process.version,
   });
@@ -1653,6 +1691,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           ...(options.flushStamps === undefined ? {} : { stamped: options.flushStamps }),
         },
         beforeWrite,
+        superseded: () => supersededBy !== null,
         othersActive: () => clock.now() - othersAt < OTHERS_ACTIVE_MS,
         beforeLock: () => catchUp(),
         onPrepended(records, at) {

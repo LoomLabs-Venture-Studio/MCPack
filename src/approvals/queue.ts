@@ -48,7 +48,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Principal } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
-import { finalTimes, grantKeyOf, holdKeyOf, requestKeyOf } from '../holds/hold-store.js';
+import { alternatesOf, finalTimes, grantKeyOf, holdKeyOf, requestKeyOf } from '../holds/hold-store.js';
 import type {
   BatchParts,
   CallHoldRecord,
@@ -65,6 +65,7 @@ import type { UserAdmission } from '../plans/admission.js';
 import { admissionKeyOfPerson, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
+import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
 import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { Quotas } from '../pipeline/reserve.js';
@@ -190,6 +191,10 @@ export interface ApprovalQueueOptions {
 
 /** Compare-and-set passes of one decision before it gives up: room for H-10's 100 forced conflicts. */
 export const DECIDE_ATTEMPTS = 128;
+
+/** The answer when the journal can't take a decision (D9, a newer generation, an unresolved commit): the hold is unchanged. */
+const JOURNAL_UNAVAILABLE: ApprovalDecisionResponse = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
+
 /** Holds per page of `list` by default, and at most. */
 export const HOLD_PAGE = 50;
 export const HOLD_PAGE_MAX = 100;
@@ -229,6 +234,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const selfApprovalRoles = opts.selfApprovalRoles ?? new Set<string>();
 
   const roleFor = (principal: Principal): string | undefined => opts.roleOf(principal);
+  const ruleOf = (tool: string) => (opts.rulebook !== undefined && Object.hasOwn(opts.rulebook.tools, tool) ? opts.rulebook.tools[tool] : undefined);
 
   /** The hold, call or plan, unless unknown or past its tombstone. */
   const readHold = async (ring: LoadedKeyRing, holdId: string, now: number): Promise<AnyHold | undefined> => {
@@ -258,7 +264,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     return {
       status: r.status,
       ...(r.tenant === undefined ? {} : { tenant: r.tenant }),
-      roles: [r.approverRole, ...r.alsoApprovedBy],
+      roles: [r.approverRole, ...alternatesOf(r, ruleOf(r.tool))],
       callerKeys: r.callerKeys,
       statementDigest: r.statementDigest,
       expiresAt: r.expiresAt,
@@ -346,16 +352,23 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   /**
    * Commit a decision's batch: the answer once it is durable; undefined to
    * decide again from a fresh read (a version conflict, or an expiry at the
-   * lock); an error when the store refuses it otherwise.
+   * lock); `journal_unavailable` when the journal can't take the decision (a D9
+   * cause, a newer generation, a durable wait that timed out, a failed journal;
+   * draft 2.7, 1.7 part 3), the hold unchanged; an error when the store refuses
+   * it otherwise.
    */
   const commitDecision = async (
     batch: CommitBatch,
     records: { readonly evidence: readonly EvidenceRecord[]; readonly events: readonly HoldEvent[] },
     answer: ApprovalDecisionResponse,
   ): Promise<ApprovalDecisionResponse | undefined> => {
-    const committed = await store.commit(withRecords(batch, records));
+    const committed = await store.commit(withRecords(batch, records)).catch((error: unknown) => {
+      if (rejectionConflict(error) === 'journal_failed') return { ok: false as const, conflict: 'journal_failed' };
+      throw error;
+    });
     if (committed.ok) return answer;
     if (committed.conflict.startsWith('version:') || committed.conflict === 'notAfter') return undefined;
+    if (decisionUnavailable(committed.conflict)) return JOURNAL_UNAVAILABLE;
     throw new Error('MCPack: the decision could not be recorded: the state store refused it.');
   };
 
@@ -450,6 +463,8 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       case 'retry':
         return undefined;
       case 'refuse':
+        // The journal couldn't take the run's reservation: nothing is written, the hold stays pending (draft 2.7).
+        if (verdict.reason === 'journal_unavailable') return JOURNAL_UNAVAILABLE;
         return refused(verdict.reason, verdict.rule, { ...ctx, hold, decision: 'approve' });
       case 'started':
         return { ok: true, status: 'executing' };

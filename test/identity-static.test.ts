@@ -13,7 +13,6 @@ import {
   staticConfigFromDefaultRole,
   validateStaticConfig,
 } from '../src/identity/static.js';
-import { resolveGateMode } from '../src/identity/config.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { admitPrincipal, isAdmittedPrincipal } from '../src/identity/limits.js';
 import { PROTOTYPE_MEMBER_NAMES, snapshotRoleConfig } from '../src/roles.js';
@@ -179,16 +178,16 @@ describe('SR-7: the static principal is held to the identity limits (draft §7)'
 describe('SR-2 to SR-4: assertStaticAllowed', () => {
   it('SR-2: over HTTP without explicit enablement the static principal is refused (TM-03)', () => {
     refusal(
-      () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', mode: 'enforce', allowStaticOverHttp: false }),
+      () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: false }),
       'not allowed over HTTP without explicit enablement',
       'allowStaticOverHttp',
     );
   });
 
-  it('SR-3: over HTTP with allowStaticOverHttp: true, enforce mode still refuses it', () => {
+  it('SR-3: over HTTP with allowStaticOverHttp: true the static principal is still refused, in every mode (A-13)', () => {
     refusal(
-      () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', mode: 'enforce', allowStaticOverHttp: true }),
-      'enforce mode never runs the static principal over HTTP',
+      () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: true }),
+      'the static principal is never run over HTTP, in any mode',
     );
   });
 
@@ -196,7 +195,6 @@ describe('SR-2 to SR-4: assertStaticAllowed', () => {
     const input = Object.assign(Object.create({ allowStaticOverHttp: true }), {
       transport: 'http',
       endpoint: 'mcp',
-      mode: 'enforce',
     }) as Parameters<typeof assertStaticAllowed>[0];
     refusal(() => assertStaticAllowed(input), 'not allowed over HTTP without explicit enablement');
   });
@@ -208,21 +206,20 @@ describe('SR-2 to SR-4: assertStaticAllowed', () => {
     ['http', true],
   ] as const)('SR-4: the approver endpoint refuses the static principal (%s, allowStaticOverHttp %s)', (transport, allow) => {
     refusal(
-      () => assertStaticAllowed({ transport, endpoint: 'approver', mode: 'enforce', allowStaticOverHttp: allow }),
+      () => assertStaticAllowed({ transport, endpoint: 'approver', allowStaticOverHttp: allow }),
       'approver endpoint',
     );
   });
 
   it('SR-4: stdio at the mcp endpoint is allowed', () => {
     expect(() =>
-      assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', mode: 'enforce', allowStaticOverHttp: false }),
+      assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', allowStaticOverHttp: false }),
     ).not.toThrow();
   });
 
   it.each([
-    ['an unknown transport', { transport: 'ws', endpoint: 'mcp', mode: 'enforce', allowStaticOverHttp: false }, 'transport'],
-    ['an unknown endpoint', { transport: 'stdio', endpoint: 'admin', mode: 'enforce', allowStaticOverHttp: false }, 'endpoint'],
-    ['watch mode', { transport: 'stdio', endpoint: 'mcp', mode: 'watch', allowStaticOverHttp: false }, 'watch-only mode'],
+    ['an unknown transport', { transport: 'ws', endpoint: 'mcp', allowStaticOverHttp: false }, 'transport'],
+    ['an unknown endpoint', { transport: 'stdio', endpoint: 'admin', allowStaticOverHttp: false }, 'endpoint'],
   ])('SR-4: %s is refused', (_label, input, fragment) => {
     refusal(() => assertStaticAllowed(input as Parameters<typeof assertStaticAllowed>[0]), fragment);
   });
@@ -344,14 +341,3 @@ describe('SR-5: validateStaticConfig and the defaultRole shorthand', () => {
   });
 });
 
-// ─── SR-6 ───
-
-describe('SR-6: gate mode', () => {
-  it("SR-6: resolveGateMode('watch') is refused at startup", () => {
-    refusal(() => resolveGateMode('watch'), 'watch-only mode is not available yet');
-  });
-
-  it("SR-6: resolveGateMode(undefined) is 'enforce'", () => {
-    expect(resolveGateMode(undefined)).toBe('enforce');
-  });
-});

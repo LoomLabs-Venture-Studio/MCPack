@@ -83,6 +83,7 @@ import {
 import type { Principal } from '../contracts.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
 import { admitPrincipal } from '../identity/limits.js';
+import { refuseCapitalEntries } from '../transport/allowlist.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
 import { scanRawJson } from '../transport/raw-scan.js';
 import type { DutyHandle, DutyWork } from '../journal/duties.js';
@@ -191,7 +192,13 @@ export interface ApproverListenerInput {
   readonly options?: ApproverListenerOptions | undefined;
   /** The socket path without `socketPath` (plan 19-12: the per-deployment path, §6.4); default {@link defaultApproverSocketPath}. */
   readonly defaultSocketPath?: string | undefined;
+  /** An enforce copy (21A-12b; CTO 2026-12-16): the refusal for a socket the listener would put under the temporary directory. */
+  readonly refuseDefaultSocket?: string | undefined;
 }
+
+/** The refusal for an approver socket under the temporary directory, in an enforce copy (draft §1.9, A-14, B-21A-16). */
+export const APPROVER_SOCKET_UNDER_TMPDIR =
+  'MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.';
 
 /** Where a listener listens, as validated. */
 type Place =
@@ -240,7 +247,7 @@ function isLoopback(host: string): boolean {
 }
 
 /** Validate the options: where to listen, the allowlists and the limits. */
-function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSocketPath?: string) {
+function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSocketPath?: string, refuseDefault?: string) {
   const options = readObject(raw, OPTION_KEYS, 'createApproverListener options');
   if (options.socketPath !== undefined && options.tcp !== undefined) {
     throw new Error('MCPack: createApproverListener takes socketPath or tcp, not both.');
@@ -261,6 +268,7 @@ function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSock
     }
     place = { kind: 'tcp', host, port };
   } else {
+    if (options.socketPath === undefined && refuseDefault !== undefined) throw new Error(refuseDefault);
     const path = options.socketPath ?? defaultSocketPath ?? defaultApproverSocketPath(env);
     if (typeof path !== 'string' || !isAbsolute(path)) {
       throw new Error(`MCPack: createApproverListener options.socketPath must be an absolute path, but it is ${describe(path)}.`);
@@ -272,6 +280,8 @@ function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSock
   }
   const allowedHosts = hostList(options.allowedHosts, 'createApproverListener options.allowedHosts');
   const allowedOrigins = hostList(options.allowedOrigins, 'createApproverListener options.allowedOrigins');
+  refuseCapitalEntries('allowedHosts', allowedHosts ?? [], 'createApproverListener options.allowedHosts');
+  refuseCapitalEntries('allowedOrigins', allowedOrigins ?? [], 'createApproverListener options.allowedOrigins');
   if (place.kind === 'socket' && (allowedHosts !== undefined || allowedOrigins !== undefined)) {
     throw new Error('MCPack: allowedHosts and allowedOrigins apply to the loopback TCP listener only.');
   }
@@ -460,7 +470,7 @@ interface Approver {
 /** Validate the options and read the developer token once; refusals as {@link startApproverListener}'s. */
 async function prepareApprover(input: ApproverListenerInput, env: ListenerEnvironment): Promise<Approver> {
   if (env.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
-  const options = readListenerOptions(input.options, env, input.defaultSocketPath);
+  const options = readListenerOptions(input.options, env, input.defaultSocketPath, input.refuseDefaultSocket);
   const { place } = options;
   const developer = input.developer;
   const developerToken = developer === undefined ? undefined : sha256(await readDeveloperToken(developer.tokenFile, env.uid));
@@ -648,6 +658,39 @@ export async function startApproverListener(
       waiters.close();
       return close();
     },
+  });
+}
+
+/**
+ * What `whenActive()` rejects with in a watch copy (21A-20; contracts draft 2.6, A-14, B-21A-13): signed text. A watch
+ * copy's approver listener never listens, so waiting for it would wait forever.
+ */
+export const WATCH_LISTENER_MESSAGE =
+  "MCPack: this deployment runs in watch mode (config.enforce isn't given), so its approver listener never listens.";
+
+/** The one operator line a watch copy logs when an approver listener is asked for (contracts draft 2.6) [DOCUMENTED]. */
+export const WATCH_LISTENER_LINE = "MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.";
+
+/**
+ * A watch copy's approver listener (21A-20; contracts draft 2.6): the options are checked as an enforce copy's are, so
+ * one script serves a deployment in either mode, and nothing is bound, created or read: no socket, no directory, no
+ * token file. `active` stays false and `whenActive()` rejects at once. `address` is where an enforce copy would listen.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function startWatchApproverListener(
+  input: ApproverListenerInput,
+  env: ListenerEnvironment = currentEnvironment(),
+): MCPackApproverListener {
+  if (env.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
+  const { place } = readListenerOptions(input.options, env, input.defaultSocketPath, undefined);
+  const address: MCPackApproverListener['address'] =
+    place.kind === 'socket' ? Object.freeze({ socketPath: place.path }) : Object.freeze({ host: place.host, port: place.port });
+  return Object.freeze({
+    address,
+    active: false,
+    whenActive: (): Promise<void> => Promise.reject(new Error(WATCH_LISTENER_MESSAGE)),
+    close: (): Promise<void> => Promise.resolve(),
   });
 }
 

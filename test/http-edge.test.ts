@@ -549,6 +549,38 @@ describe('IG-4: Host and Origin are checked first (TM-09, P-05)', () => {
     ).toBe(403);
   });
 
+  it('IG-4: Host and Origin match whatever their case, on every SDK: the SDK reads them through the URL parser, which lowercases the hostname (21A-fix13)', async () => {
+    const h = await startEdge({ resourceUrl: 'https://gate.test.invalid/mcp' });
+    expect((await send(h.port, { headers: { host: 'GATE.Test.Invalid' }, body: CALL_BODY })).status).toBe(200);
+    expect(
+      (await send(h.port, { headers: { host: 'gate.test.invalid', origin: 'https://Gate.TEST.invalid' }, body: CALL_BODY })).status,
+    ).toBe(200);
+    expect((await send(h.port, { headers: { host: 'EVIL.Example' }, body: CALL_BODY })).status).toBe(403);
+    expect(
+      (await send(h.port, { headers: { host: 'gate.test.invalid', origin: 'https://Evil.EXAMPLE' }, body: CALL_BODY })).status,
+    ).toBe(403);
+    expectUntouchedExceptOk(h, 2);
+  });
+
+  it('IG-4: an allowlist entry with an ASCII capital letter is refused at startup, on every SDK; lower case works (21A-29e)', async () => {
+    const refused = (option: 'allowedHosts' | 'allowedOrigins', index: number) =>
+      `MCPack: ${option}[${index}] has a capital letter; host names must be in lower case, so write every ${option} entry in lower case.`;
+    await expect(startEdge({ allowedHosts: ['API.Test.Invalid'] })).rejects.toThrow(refused('allowedHosts', 0));
+    await expect(startEdge({ allowedHosts: ['api.test.invalid', 'apI.test.invalid'] })).rejects.toThrow(refused('allowedHosts', 1));
+    await expect(startEdge({ allowedHosts: ['api.test.invalid'], allowedOrigins: ['App.Test.Invalid'] })).rejects.toThrow(
+      refused('allowedOrigins', 0),
+    );
+    // The scheme counts: an entry with a capital anywhere is refused.
+    await expect(startEdge({ allowedHosts: ['api.test.invalid'], allowedOrigins: ['HTTPS://app.test.invalid'] })).rejects.toThrow(
+      refused('allowedOrigins', 0),
+    );
+    // The message never carries the value.
+    await expect(startEdge({ allowedHosts: ['Secret-Name.Invalid'] })).rejects.not.toThrow(/Secret-Name/);
+    const h = await startEdge({ allowedHosts: ['api.test.invalid'], allowedOrigins: ['app.test.invalid'] });
+    expect((await send(h.port, { headers: { host: 'API.TEST.INVALID', origin: 'https://app.test.invalid' }, body: CALL_BODY })).status).toBe(200);
+    expect((await send(h.port, { headers: { host: 'evil.example' }, body: CALL_BODY })).status).toBe(403);
+  });
+
   it('IG-4: the Host check comes before the path, method and metadata checks', async () => {
     const h = await startEdge();
     for (const [method, path] of [

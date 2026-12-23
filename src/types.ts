@@ -1,6 +1,6 @@
 import type { Server as HttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
-import type { GateMode, Principal, RoleMapping } from './contracts.js';
+import type { Principal, RoleMapping } from './contracts.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import type { ApprovalQueue } from './approvals/queue.js';
@@ -32,6 +32,67 @@ import type { EvidenceSink } from './evidence/sink.js';
 export type EmbeddingProvider = (texts: string[]) => Promise<number[][]>;
 
 /**
+ * Enforce mode and the separate-OS-user check's configuration (docs/contracts.md §13.4; ADR-001 §4.8). Given: MCPack
+ * enforces, and refuses to start when a check fails; it never falls back to watch mode. Not given: watch mode.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface EnforceConfig {
+  /** How the gate is started: a root-controlled chain fixes the working directory, environment and command line before Node runs; the gate compares what it sees with these fields. */
+  readonly launcher: {
+    /** The launcher: absolute, root-owned; replaces the environment and execs Node (§1.3). A sudo or doas grant names it; a service file starts it. */
+    readonly wrapper: string;
+    /** The root-owned unit file or property list that starts the launcher, when a system service manager does. */
+    readonly serviceFile?: string;
+    /** The working directory the launcher sets. */
+    readonly cwd: string;
+    /** `[process.execPath, ...process.execArgv, ...process.argv.slice(1)]`, element by element. */
+    readonly command: readonly string[];
+    /** Every environment variable the launcher sets, and no other, with its exact value; `PATH` and `HOME` required. */
+    readonly env: Readonly<Record<string, string>>;
+  };
+  /** More paths the gate's user must own with no group or other access (configuration files, a relay's). At most 64. */
+  readonly paths?: readonly string[];
+  /**
+   * Proxy mode, and required there: the root-owned code the upstream runs (§1.3, §1.4). A directory is walked as a code
+   * tree. A file names a program: a Node entry point, a native executable or a Node runtime other than the gate's; naming
+   * a native executable or another Node here is what lets the upstream run it, and the file's directory is walked too. 1–16.
+   */
+  readonly upstreamCode?: readonly string[];
+  /**
+   * Proxy mode: programs the operator vouches for, at most one entry per upstream and 16 in all (an interpreter such
+   * as Perl or Python, or any program that isn't this machine's own native executable). For an upstream named here the
+   * `upstream` check skips its refused list, its identification of the program's form and Node's option allow-list,
+   * and reports `declared`, not `pass`; the rest still applies (an absolute `command` that is a regular file, the
+   * `env` rule, the working directory, each argument's path root's or the gate user's, `upstreamCode` given). MCPack
+   * doesn't learn the program's search path or loader variables: the protection is only as good as `code`.
+   */
+  readonly declaredPrograms?: readonly {
+    /** The `id` of a `config.upstreams` entry; another value refuses startup. */
+    readonly upstream: string;
+    /** Absolute; it must lead, through its links, to the same file as that upstream's `command`, else `upstream` fails. */
+    readonly program: string;
+    /** 1–16 absolute paths the program loads code from (the script, its module folders, the runtime's own library folders), each judged as an `upstreamCode` entry is. */
+    readonly code: readonly string[];
+  }[];
+  /** What the check can't see, in the operator's words; every statement `true` (docs/enforce-mode.md says what each commits to). */
+  readonly declaration: {
+    /** No agent with a shell, nor code an agent controls, runs as the gate's user. */
+    readonly noAgentRunsAsGateUser: true;
+    /** No account an agent runs as can become the gate's user or root: no grant beyond the launcher with no arguments, no administrator or container-runtime group, and on WSL no Windows account an agent uses. */
+    readonly agentCannotBecomeGateUser: true;
+    /** The gate is started only through `launcher`. */
+    readonly startedOnlyThroughLauncher: true;
+    /** No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user (a proxy upstream and a build-mode handler run as that user). */
+    readonly toolsCannotActAsGateUser: true;
+    /** Approvals come from another device, or an account no agent uses. */
+    readonly approvalsFromElsewhere: true;
+    /** WSL only, and required there: every Windows account that can start processes in this distribution is trusted. */
+    readonly windowsSideTrusted?: true;
+  };
+}
+
+/**
  * Configuration for MCPack wrap mode.
  */
 export interface MCPackConfig {
@@ -46,12 +107,13 @@ export interface MCPackConfig {
   allowAll?: boolean;
   defaultRole?: string;
   /**
-   * The gate mode. Only `'enforce'`, the default, is available; `'watch'` is
-   * refused at startup until watch-only mode exists (D-17-20).
+   * Enforce mode and the separate-OS-user check's configuration (docs/contracts.md §13.4; ADR-001 §4.8). Given:
+   * MCPack enforces, and refuses to start when a check fails; it never falls back to watch mode. Not given: watch
+   * mode. `config.mode` is gone (Phase 21): naming it is a startup error.
    *
-   * @since v2.0 (Phase 17)
+   * @since v2.0 (Phase 21)
    */
-  mode?: GateMode;
+  enforce?: EnforceConfig;
   /**
    * Caller identity: trusted issuers, the token verifier and each endpoint's
    * audience for HTTP, and the static principal for stdio. Without it, stdio
@@ -135,6 +197,10 @@ export interface MCPackConfig {
    * deployment that serves HTTP (`identity.resources.mcp` set). Its approvals
    * are recorded with `approverKind: 'static'`. Any process running as the
    * same OS user can read the token file.
+   *
+   * Inert in 2.0: it approves nothing. With it set, enforce mode refuses to
+   * start (the `developer_approver` check fails), and a watch copy makes no
+   * holds, so it has nothing to approve. Kept for 2.1's same-user work.
    *
    * @since v2.0 (Phase 18)
    */
@@ -371,6 +437,8 @@ export interface MCPackServerConfig extends MCPackConfig {
  *   skipped. Name variables here, never values: a refusal never repeats an
  *   entry.
  * - `cwd`: the upstream's working directory; default MCPack's own.
+ * - `secretFiles` (Phase 21): variables whose values MCPack reads from files
+ *   it checks, given to the upstream only (below).
  *
  * The upstream's stderr is MCPack's stderr (inherited), so its logs appear
  * wherever MCPack's do; its stdout carries only MCP.
@@ -384,6 +452,17 @@ export interface UpstreamConfig {
   args?: readonly string[];
   env?: readonly string[];
   cwd?: string;
+  /**
+   * Variables the upstream receives whose values MCPack reads from files (docs/proxy.md): name → absolute path. Each
+   * file is read once, at startup, after the separate-OS-user check and before the upstream starts, with the key file's
+   * checks: not a symbolic link, opened with O_NOFOLLOW, its descriptor a regular file owned by this user with no group
+   * or other access; at most 4,096 bytes of UTF-8 without NUL; one trailing "\n" or "\r\n" removed, any other line break
+   * refused. The value goes into the upstream's environment only, never MCPack's own. At most 16; names as `env`'s,
+   * in neither `env` nor docs/enforce-mode.md's launch-sensitive list (`PATH` and `HOME` among them), in every mode.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly secretFiles?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -464,6 +543,22 @@ export interface MCPackHandlerContext {
    * @since v2.0 (Phase 18)
    */
   readonly decisionId?: string;
+  /**
+   * The caller's `_meta` keys this call passes on (docs/contracts.md §4.5): in enforce mode the valid trace keys and
+   * the tool's allow-list; in watch mode every key the gate doesn't always strip. A deep, frozen copy; absent when
+   * there are none, and on a run on approval.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly meta?: Readonly<Record<string, unknown>>;
+  /**
+   * Present on a live call whose caller asked for progress: tells the caller (docs/contracts.md §4.5). A value that
+   * isn't finite, is negative or doesn't increase is dropped, as is a call past the relay's limits, and any call once
+   * the request has settled or aborted. Never throws.
+   *
+   * @since v2.0 (Phase 21)
+   */
+  readonly reportProgress?: (progress: number, total?: number) => void;
 }
 
 /**
@@ -793,7 +888,8 @@ export interface StdioServeOptions {
  *
  * - `allowedHosts`, `allowedOrigins`: hostnames accepted in `Host` and
  *   `Origin` (default: the `identity.resources.mcp` hostname, plus the
- *   loopback names when it is a loopback host).
+ *   loopback names when it is a loopback host). Write every entry in lower
+ *   case: an entry with a capital letter is refused at startup.
  * - `maxBodyBytes`: per-request body limit (default 4 MiB).
  * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
  *
@@ -839,7 +935,8 @@ export interface MCPackHttpListener {
  *   or `localhost`; `port` 0 by default, any free port). Any other host is
  *   refused: put a TLS-terminating proxy in front of a loopback listener.
  * - `allowedHosts`, `allowedOrigins` (TCP only): hostnames accepted in `Host`
- *   and `Origin` (default: the loopback names).
+ *   and `Origin` (default: the loopback names). Write every entry in lower
+ *   case: an entry with a capital letter is refused at startup.
  * - `maxBodyBytes`: per-request body limit (default 64 KiB).
  * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
  *

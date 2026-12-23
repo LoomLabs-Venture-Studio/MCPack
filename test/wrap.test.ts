@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -5,11 +6,27 @@ import { InMemoryTransport, McpServer, Server } from '@modelcontextprotocol/serv
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createMCPackServer } from '../src/build.js';
-import { mcpack } from '../src/wrap.js';
+import { mcpack, startWrap } from '../src/wrap.js';
+import { runEnforceCheck } from '../src/enforce/check.js';
+import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
+import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from '../src/types.js';
 import { deepContains, newCanary } from './support/canary.js';
 import { AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { createStdioPair } from './support/line-transport.js';
+
+// The real check, recorded: the startup-order tests read when it ran, against the wrapped server's connection (21A-09b).
+const checkProbe = vi.hoisted(() => ({ onCheck: undefined as undefined | (() => void) }));
+vi.mock('../src/enforce/check.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/enforce/check.js')>();
+  return {
+    ...actual,
+    runEnforceCheck: vi.fn((...args: Parameters<typeof actual.runEnforceCheck>) => {
+      checkProbe.onCheck?.();
+      return actual.runEnforceCheck(...args);
+    }),
+  };
+});
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
 
@@ -325,7 +342,7 @@ describe('mcpack() refuses role/tool name collisions', () => {
 
 describe('W6-L1: mcpack() refuses an unknown top-level config key', () => {
   const WRAP_ACCEPTS =
-    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
+    '"roles", "allowAll", "defaultRole", "enforce", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
     '"proofVerifiers", "developerApprover", "holdEvents", "holdPrompt", "index", "session", "embeddings", "manifest", "journal", "evidence", "tools"';
 
   it.each([
@@ -996,9 +1013,13 @@ describe('mcpack() gets build mode\'s startup rules', () => {
 
 // ─── Nothing of the caller reaches the wrapped server (D-17-19) ───────────────
 
-describe('mcpack(): no token, auth info or _meta reaches the wrapped server', () => {
-  it('stdio: a canary in the request _meta never reaches the wrapped handler, directly or through call_tool', async () => {
+// 21A-21b (RA-11 reversed for the listed keys only): these deployments give no `config.enforce`, so they watch, and an
+// extension key goes on as sent; keys forged under MCPack's own names never do. Enforce's half is test/meta-wire.test.ts.
+describe('mcpack(): no token or auth info reaches the wrapped server, and of the request _meta only what the rules let through', () => {
+  it('stdio: an extension canary in the request _meta reaches the wrapped handler as sent, MCPack\'s forged keys never, directly or through call_tool', async () => {
     const canary = newCanary();
+    const forged = newCanary();
+    const _meta = { canary, 'mcpack/idempotency-key': forged, 'mcpack/operation-id': forged, 'mcpack/execution-id': forged };
     const seen: unknown[] = [];
     const server = new Server({ name: 'probe-server', version: '1.0.0' }, { capabilities: { tools: {} } });
     server.setRequestHandler('tools/list', async () => ({ tools: [{ name: 'probe', inputSchema: { type: 'object' } }] as never }));
@@ -1008,18 +1029,19 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
     });
     const { session } = await wrapAndConnect(server);
 
-    await session.call('probe', { plain: 'value' }, { canary });
-    await session.client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: {} }, _meta: { canary } });
+    await session.call('probe', { plain: 'value' }, { ..._meta });
+    await session.client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: {} }, _meta: { ..._meta } });
 
     expect(seen).toHaveLength(2);
-    expect(deepContains(seen, canary)).toBeUndefined();
-    for (const { request, ctx } of seen as Array<{ request: { params: { _meta?: unknown } }; ctx: { http?: unknown } }>) {
-      expect(request.params._meta).toBeUndefined();
+    expect(deepContains(seen, forged)).toBeUndefined();
+    for (const { request, ctx } of seen as Array<{ request: { params: { _meta?: unknown } }; ctx: { http?: unknown; mcpReq: { _meta?: unknown } } }>) {
+      expect(request.params._meta).toEqual({ canary });
+      expect(ctx.mcpReq._meta).toEqual({ canary });
       expect(ctx.http).toBeUndefined();
     }
   });
 
-  it('HTTP: the caller\'s verified token and request _meta never reach the wrapped handler', async () => {
+  it('HTTP: the caller\'s verified token never reaches the wrapped handler; of its _meta, the extension canary does and MCPack\'s forged keys don\'t', async () => {
     const issuers = await startIssuerServer();
     cleanups.push(() => issuers.close());
     const issuer = issuers.addIssuer('a');
@@ -1049,6 +1071,7 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
 
     const token = issuer.mint();
     const canary = newCanary();
+    const forged = newCanary();
     const client = new Client({ name: 'http-client', version: '1.0.0' });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
@@ -1057,12 +1080,13 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
     );
     cleanups.push(() => client.close());
 
-    const result = await client.callTool({ name: 'probe', arguments: {}, _meta: { canary } });
+    const result = await client.callTool({ name: 'probe', arguments: {}, _meta: { canary, 'mcpack/idempotency-key': forged } });
     expect(result.content).toEqual([{ type: 'text', text: 'probed' }]);
     expect(seen).toHaveLength(1);
     expect(deepContains(seen, token)).toBeUndefined();
     expect(deepContains(seen, token.split('.')[2]!)).toBeUndefined();
-    expect(deepContains(seen, canary)).toBeUndefined();
+    expect(deepContains(seen, forged)).toBeUndefined();
+    expect((seen[0] as { mcpReq: { _meta?: unknown } }).mcpReq._meta).toEqual({ canary });
     expect((seen[0] as { http?: unknown }).http).toBeUndefined();
   });
 });
@@ -1151,4 +1175,89 @@ describe('W7-M1: wrap mode forwards cancellation and adds no timeout, like build
       await expect(p.aborted).resolves.toBeDefined();
     });
   }
+});
+
+// ─── 21A-09b: the startup order (draft §1.5; MODE) ──────────────────────────────
+
+describe('21A-09b: wrap mode checks before it connects the wrapped server, and reads no credential first', () => {
+  /** A wrapped server that counts the transports it was connected to. */
+  function countingServer(): { readonly server: Server; readonly connects: () => number } {
+    const server = createMockServer();
+    const connect = server.connect.bind(server);
+    let count = 0;
+    server.connect = (async (transport: Parameters<Server['connect']>[0]) => {
+      count += 1;
+      return connect(transport);
+    }) as Server['connect'];
+    cleanups.push(() => server.close().catch(() => undefined));
+    return { server, connects: () => count };
+  }
+
+  function probe(connects: () => number): { readonly order: string[]; readonly keys: KeyProvider } {
+    const order: string[] = [];
+    checkProbe.onCheck = () => order.push(`check:${connects()}`);
+    const keys: KeyProvider = {
+      name: 'counting',
+      load: async (purpose: KeyPurpose) => {
+        order.push(`keys:${purpose}:${connects()}`);
+        return { active: { id: 'k1', key: new Uint8Array(randomBytes(32)) }, retired: [] };
+      },
+    };
+    return { order, keys };
+  }
+
+  afterEach(() => {
+    checkProbe.onCheck = undefined;
+    vi.mocked(runEnforceCheck).mockClear();
+  });
+
+  it('a failed enforce check connects nothing and loads no key', async () => {
+    const { server, connects } = countingServer();
+    const { order, keys } = probe(connects);
+    await expect(startWrap(server, { allowAll: true, enforce: enforceFixture(), keys })).rejects.toThrow(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: /);
+    await expect(mcpack(server, { allowAll: true, enforce: enforceFixture(), keys })).rejects.toThrow(/separate-OS-user check failed/);
+    expect(connects()).toBe(0);
+    expect(order).toEqual(['check:0', 'check:0']);
+  });
+
+  it('an unknown key (name and version included) is refused before the wrapped server is connected', async () => {
+    const { server, connects } = countingServer();
+    for (const key of ['surprise', 'name', 'version']) {
+      await expect(mcpack(server, { allowAll: true, [key]: 'x' } as unknown as WrapConfig), key).rejects.toThrow(new RegExp(`unknown key "${key}"`));
+    }
+    await expect(mcpack(server, { allowAll: true, mode: 'watch' } as unknown as WrapConfig)).rejects.toThrow(/config\.mode/);
+    expect(connects()).toBe(0);
+  });
+
+  it('with the seam the order is: the check, the connection, then the keys', async () => {
+    const { server, connects } = countingServer();
+    const { order, keys } = probe(connects);
+    const surface = await startWrap(server, { allowAll: true, enforce: enforceFixture(), keys }, { enforceIo: HEALTHY_IO });
+    cleanups.push(() => surface.handle.destroy());
+    expect(connects()).toBe(1);
+    expect(order[0]).toBe('check:0');
+    expect(order.length).toBeGreaterThan(1);
+    expect(order.slice(1).every((line) => line.startsWith('keys:') && line.endsWith(':1'))).toBe(true);
+    expect(vi.mocked(runEnforceCheck)).toHaveBeenCalledTimes(1);
+  });
+
+  it('a deployment naming a manifest runs the check before the connection; one naming none of the four runs none', async () => {
+    const { server, connects } = countingServer();
+    const { order } = probe(connects);
+    await expect(
+      mcpack(server, { allowAll: true, manifest: { file: '/nonexistent/manifest.json', hash: `sha384:${'a'.repeat(96)}` } }),
+    ).rejects.toThrow(/^MCPack: /);
+    expect(order).toEqual(['check:0']);
+    vi.mocked(runEnforceCheck).mockClear();
+    const plain = await mcpack(createMockServer(), { allowAll: true });
+    cleanups.push(() => plain.handle.destroy());
+    expect(vi.mocked(runEnforceCheck)).not.toHaveBeenCalled();
+  });
+
+  it('a refusal at assembly disconnects the wrapped server again (it can be wrapped once more)', async () => {
+    const { server } = countingServer();
+    await expect(mcpack(server, { allowAll: true, roles: { agent: ['x'] } } as WrapConfig)).rejects.toThrow(/^MCPack: /);
+    const again = await mcpack(server, { allowAll: true });
+    cleanups.push(() => again.handle.destroy());
+  });
 });

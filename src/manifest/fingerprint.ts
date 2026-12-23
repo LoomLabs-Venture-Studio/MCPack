@@ -17,15 +17,21 @@
  * - digests of the role-mapping configuration (roles, `allowAll`,
  *   `defaultRole`, the mapping rules) and of the identity configuration
  *   (trusted issuers, audiences, claim mapping and tenant namespaces);
- * - the upstream route with its credential references (the command, its
- *   arguments, the names of the variables it is given, never their values)
- *   as an `hmac-sha384` under the active content key: arguments may carry
- *   secrets, so they never enter an unkeyed hash. Every copy holds the same
- *   keys, so copies still compare equal; a content-key switch (every copy
- *   stopped) changes the fingerprint. Without deployment keys only the
- *   upstream label (`'local'`, `'wrap'` or the upstream ID) counts;
- * - the deployment ID, the checkpoint store's location and the evidence
- *   profile;
+ * - the upstream route (the command, its arguments, the names and, from
+ *   `fingerprint: 2`, the values of the variables it is given, and each
+ *   secret file's name, path and keyed digest of its bytes) as an
+ *   `hmac-sha384` under the active content key: arguments, values and files
+ *   may carry secrets, so they never enter an unkeyed hash and no value is
+ *   held. Every copy holds the same keys, so copies still compare equal; a
+ *   content-key switch (every copy stopped) changes the fingerprint, and so
+ *   does a rotated credential. Without deployment keys only the upstream
+ *   label (`'local'`, `'wrap'` or the upstream ID) counts;
+ * - the deployment ID and the evidence profile;
+ * - from `fingerprint: 2` (21A-03; contracts draft §1.7, A-27, A-32): the
+ *   mode, the digest of `config.enforce`, and the evidence member: the sink's
+ *   name and `destination` (and, for MCPack's own file sink, its directory),
+ *   the checkpoint store's `destination`, whether it was declared and its
+ *   `location`, the effective D9 limits and the effective durable wait;
  * - the code-hook versions (and the risk engine's own name and version);
  * - the manifest hash.
  *
@@ -59,6 +65,9 @@ export const FINGERPRINT_KEY_PURPOSES = ['request', 'requestState', 'content', '
 /** The domain label of the keyed route digest. */
 const ROUTE_LABEL = 'mcpack-fingerprint-route-v1';
 
+/** The domain label of a secret file's keyed digest (21A-13a reads the files; draft §1.3). @since v2.0 (Phase 21) */
+export const SECRET_FILE_LABEL = 'mcpack-secret-file-v1';
+
 /**
  * What the fingerprint reads from an assembly.
  *
@@ -70,15 +79,56 @@ export type FingerprintSource = Pick<
 >;
 
 /**
- * Inputs that aren't on the assembly yet: the active hash method (default
- * `sha384`, until the journal's hash-setting history exists) and the
- * checkpoint store's location (default `null`, until the evidence sink exists).
+ * The evidence member of `fingerprint: 2` (draft §1.7, A-27, A-32): what copies of one generation share, a sink
+ * cursor and one checkpoint chain. All of it as configured and read once at startup.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface EvidenceFingerprint {
+  readonly sink: {
+    readonly name: string;
+    readonly destination: string;
+    /** MCPack's own file sink's resolved directory; null for any other sink. */
+    readonly directory: string | null;
+  };
+  readonly checkpoints: {
+    /** The store's `destination`; null without a store. */
+    readonly destination: string | null;
+    /** Whether `config.evidence.sink` was given (the default file sink is not declared). */
+    readonly declared: boolean;
+    readonly location: 'local' | 'remote' | null;
+  };
+  /** The effective D9 limits: the buffer's limit and the free-space reserve, in bytes. */
+  readonly d9: { readonly bufferLimitBytes: number; readonly reserveFreeBytes: number };
+  /** The effective `journal.durableWaitTimeoutMs`. */
+  readonly durableWaitTimeoutMs: number;
+}
+
+/**
+ * A secret file the upstream is given (21A-13a reads them): its name and path, and its bytes, which are digested
+ * under the content key and never kept.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface SecretFileInput {
+  readonly name: string;
+  readonly path: string;
+  readonly bytes: Uint8Array;
+}
+
+/**
+ * Inputs that aren't on the assembly: the active hash method (default `sha384`, until the journal's hash-setting
+ * history exists); from `fingerprint: 2`, the evidence member (null without a journal), the environment the proxy
+ * started its upstream with (name to value, `PATH` first; only ever hashed keyed, in the route) and the upstream's
+ * secret files.
  *
  * @since v2.0 (Phase 19)
  */
 export interface FingerprintOptions {
   readonly hashAlg?: HashAlg;
-  readonly checkpointLocation?: string | null;
+  readonly evidence?: EvidenceFingerprint | null;
+  readonly forwardedEnv?: Readonly<Record<string, string>>;
+  readonly secretFiles?: readonly SecretFileInput[];
 }
 
 /** One key as the fingerprint names it: the ID and the check value, never the bytes. */
@@ -171,10 +221,17 @@ function identityConfig(identity: IdentitySnapshot): unknown {
   };
 }
 
-/** The upstream route: where calls go, with the names of the variables the upstream is given. Hashed only keyed. */
-function routeConfig(source: ToolSource): unknown {
+/**
+ * The upstream route: where calls go, the names of the variables the upstream is given and, as it was started, their
+ * values (`PATH` first in the environment `upstreamEnv` built), and each secret file's name, path and keyed digest
+ * (draft §1.7). Hashed only keyed, so no value is held.
+ */
+function routeConfig(source: ToolSource, keys: DeploymentKeys, options: FingerprintOptions): unknown {
   const route = source.route;
   if (route === undefined) return { upstream: source.upstream };
+  const files = [...(options.secretFiles ?? [])]
+    .map((file) => ({ name: file.name, path: file.path, digest: keyedDigest(keys.content, SECRET_FILE_LABEL, file.bytes) }))
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
   return {
     upstream: source.upstream,
     transport: 'stdio',
@@ -182,6 +239,8 @@ function routeConfig(source: ToolSource): unknown {
     args: route.args,
     env: route.env,
     cwd: route.cwd ?? null,
+    environment: options.forwardedEnv ?? {},
+    secretFiles: files,
   };
 }
 
@@ -189,9 +248,13 @@ function routeConfig(source: ToolSource): unknown {
  * The route as the fingerprint holds it: an `hmac-sha384` of the canonical
  * route under the active content key; without keys, the upstream label alone.
  */
-function routeRef(source: ToolSource, keys: DeploymentKeys | undefined): KeyedDigest | { readonly upstream: string } {
+function routeRef(
+  source: ToolSource,
+  keys: DeploymentKeys | undefined,
+  options: FingerprintOptions,
+): KeyedDigest | { readonly upstream: string } {
   if (keys === undefined) return { upstream: source.upstream };
-  return keyedDigest(keys.content, ROUTE_LABEL, Buffer.from(canonicalise(routeConfig(source)), 'utf8'));
+  return keyedDigest(keys.content, ROUTE_LABEL, Buffer.from(canonicalise(routeConfig(source, keys, options)), 'utf8'));
 }
 
 /**
@@ -209,7 +272,10 @@ export function fingerprintInput(
 ): Readonly<Record<string, unknown>> {
   const sealed = source.manifest?.manifest;
   return Object.freeze({
-    fingerprint: 1,
+    fingerprint: 2,
+    // The gate's mode and the digest of `config.enforce`'s canonical JSON (draft §1.7; 21A-09a). No secret is in it.
+    mode: source.config.enforce === undefined ? 'watch' : 'enforce',
+    enforce: source.config.enforce === undefined ? null : sha384Hex(canonicalise(source.config.enforce)),
     generation: sealed?.deployment.generation ?? null,
     policyHash: source.policyHash ?? null,
     hashAlg: options.hashAlg ?? DEFAULT_HASH_ALG,
@@ -217,9 +283,9 @@ export function fingerprintInput(
     approvers: approverRules(source),
     roleMapping: sha384Hex(canonicalise(roleMappingConfig(source))),
     identity: sha384Hex(canonicalise(identityConfig(source.identity))),
-    routes: routeRef(source.toolSource, keys),
+    routes: routeRef(source.toolSource, keys, options),
     deployment: sealed?.deployment.id ?? null,
-    checkpointStore: options.checkpointLocation ?? null,
+    evidence: options.evidence ?? null,
     evidenceProfile: sealed?.evidence.profile ?? 'facts',
     hooks: sealed?.hooks ?? {},
     engine: source.riskEngine === undefined ? null : { name: source.riskEngine.name, version: source.riskEngine.version },

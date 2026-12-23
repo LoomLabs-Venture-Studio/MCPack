@@ -34,6 +34,7 @@ import {
   type UnchainedRecord,
 } from '../src/journal/chain.js';
 import {
+  BATCH_MAGIC,
   checkRecordShape,
   decodeHeader,
   decodePayload,
@@ -41,6 +42,7 @@ import {
   encodeBatch,
   encodeRecord,
   EVIDENCE_PHASES,
+  FORMAT_VERSION,
   hasDuplicateKey,
   HEADER_BYTES,
   isHashSetting,
@@ -52,6 +54,7 @@ import {
   MAX_SEQ,
   parseDigest,
   parseKeyedDigest,
+  READ_FORMATS,
   type ChainedEvidence,
   type EvidenceEnvelope,
   type JournalRecord,
@@ -68,6 +71,8 @@ import {
   eventRecord,
   firstCheckpoint,
   flipByte,
+  formatOf,
+  formatOneJournal,
   framesOf,
   gateRecord,
   headerBytes,
@@ -260,9 +265,9 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
     expect(problem(canonicalise(event, { undefinedMembers: 'omit' }))).toBe('ok');
     expect(problem(canonicalise({ ...event, event: { seq: 3 } }, { undefinedMembers: 'omit' }))).toMatch(/event's seq isn't the record's/);
     expect(problem(canonicalise({ ...event, more: 1 }, { undefinedMembers: 'omit' }))).toMatch(/an event record has other keys/);
-    const writer = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'm', mcpack: 'x', node: 'n', prev: z, hash: z };
+    const writer = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'enforce', mcpack: 'x', node: 'n', prev: z, hash: z };
     expect(problem(canonicalise(writer, { undefinedMembers: 'omit' }))).toBe('ok');
-    for (const bad of [{ writer: 2 ** 32 }, { writer: 1.5 }, { ts: -1 }, { generation: '7' }, { manifest: 1 }, { writerId: 1 }, { fingerprint: 1 }, { mode: 1 }, { mcpack: 1 }, { node: 1 }]) {
+    for (const bad of [{ writer: 2 ** 32 }, { writer: 1.5 }, { ts: -1 }, { generation: '7' }, { manifest: 1 }, { writerId: 1 }, { fingerprint: 1 }, { mode: 1 }, { mode: 'm' }, { mode: '' }, { mcpack: 1 }, { node: 1 }]) {
       expect(problem(canonicalise({ ...writer, ...bad }, { undefinedMembers: 'omit' }))).toBe('shape: a writer record has an invalid field');
     }
     expect(problem(canonicalise({ ...writer, extra: 1 }, { undefinedMembers: 'omit' }))).toMatch(/a writer record has other keys/);
@@ -282,6 +287,71 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
     expect(problem(envelope({ ...cp, nextHash: { ...SETTING, alg: 'md5' } }))).toBe('shape: its checkpoint has an invalid nextHash (unknown method or key ID)');
     expect(problem(envelope({ ...cp, nextHash: { ...SETTING, contentKeyId: 'a b' } }))).toMatch(/invalid nextHash/);
     expect(problem(envelope({ ...cp, nextHash: { ...SETTING, extra: 1 } }))).toMatch(/invalid nextHash/);
+  });
+
+  // 21A-10 (contracts draft §1.6; A-8): the writer record keeps `mode` ('enforce' or 'watch') and gains `enforcement`;
+  // the shape check takes exactly the new keys or exactly the old ones, and refuses an inconsistent report.
+  describe('21A-10: the writer record\'s mode and enforcement', () => {
+    const z = zeroDigest('sha384');
+    const V0 = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'enforce', mcpack: 'x', node: 'n', prev: z, hash: z };
+    const V1 = { ...V0, enforcement: { checked: true, failed: [] as string[] } };
+    const problem = (record: object): string => {
+      const d = decodeRecord(Buffer.from(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8'));
+      return d.ok ? 'ok' : `${d.problem}: ${d.detail}`;
+    };
+    const INVALID = 'shape: a writer record has an invalid field';
+    const watch = (failed: unknown, checked: unknown = true) => ({ ...V1, mode: 'watch', enforcement: { checked, failed } });
+    const idOf = (length: number, char = 'a') => char.repeat(length);
+
+    it('accepts exactly the new keys or exactly the old, and no other mix', () => {
+      expect(problem(V1)).toBe('ok');
+      expect(problem(V0)).toBe('ok');
+      expect(problem({ ...V0, mode: 'watch' })).toBe('ok');
+      expect(problem({ ...V1, extra: 1 })).toMatch(/a writer record has other keys/);
+      const { mode: _mode, ...noMode } = V1;
+      expect(problem(noMode)).toMatch(/a writer record has other keys/);
+      // The report itself is closed: exactly `checked` and `failed`.
+      expect(problem({ ...V1, enforcement: { checked: true } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: true, failed: [], more: 1 } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: [] })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: null })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: 'yes', failed: [] } })).toBe(INVALID);
+      expect(problem(watch('root'))).toBe(INVALID);
+    });
+
+    it('refuses a mode that is not enforce or watch, old keys or new', () => {
+      for (const mode of ['', 'm', 'Enforce', 'WATCH', 'enforce ', 1, null]) {
+        expect(problem({ ...V1, mode })).toBe(INVALID);
+        expect(problem({ ...V0, mode })).toBe(INVALID);
+      }
+    });
+
+    it('bounds failed: 16 IDs pass, 17 do not; an ID of 64 bytes passes, 65 does not; upper case, empty, repeated and foreign characters are refused', () => {
+      const ids = (n: number) => Array.from({ length: n }, (_, i) => `${'a'.repeat(1 + Math.floor(i / 5))}${'b'.repeat(i % 5)}_c`);
+      expect(new Set(ids(17)).size).toBe(17);
+      expect(problem(watch(ids(16)))).toBe('ok');
+      expect(problem(watch(ids(17)))).toBe(INVALID);
+      expect(problem(watch([idOf(64)]))).toBe('ok');
+      expect(problem(watch([idOf(65)]))).toBe(INVALID);
+      expect(problem(watch([idOf(64, '_')]))).toBe('ok');
+      for (const bad of ['Root', 'ROOT', '', 'root1', 'ro-ot', 'ro ot', 'ro\nt', 'rôot', 'root\n']) expect(problem(watch([bad]))).toBe(INVALID);
+      expect(problem(watch(['root', 'root']))).toBe(INVALID);
+      expect(problem(watch(['root', 'launcher', 'root']))).toBe(INVALID);
+      expect(problem(watch([1]))).toBe(INVALID);
+      expect(problem(watch(null))).toBe(INVALID);
+      expect(problem(watch({ length: 0 }))).toBe(INVALID);
+    });
+
+    it('enforce needs checked: true and nothing failed; watch takes any consistent report, checked or not, failed or not', () => {
+      expect(problem({ ...V1, enforcement: { checked: false, failed: [] } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: true, failed: ['root'] } })).toBe(INVALID);
+      expect(problem({ ...V1, enforcement: { checked: false, failed: ['root'] } })).toBe(INVALID);
+      expect(problem(watch([], false))).toBe('ok');
+      expect(problem(watch([], true))).toBe('ok');
+      expect(problem(watch(['ancestor_user', 'launcher', 'declaration'], true))).toBe('ok');
+      // An open set: an ID this version doesn't know is kept, not refused.
+      expect(problem(watch(['a_check_from_a_later_version']))).toBe('ok');
+    });
   });
 });
 
@@ -313,13 +383,52 @@ describe('JR-2: a checksum mismatch makes the batch invalid; unknown flags are d
     expect(decodeHeader(withHeader(batch.bytes, { flags: 2 }))).toEqual({
       ok: false,
       problem: 'flags',
-      fields: { format: 1, flags: 2, writer: 1, firstSeq: batch.firstSeq, count: 4 },
+      fields: { format: 2, flags: 2, writer: 1, firstSeq: batch.firstSeq, count: 4 },
     });
-    expect(decodeHeader(withHeader(batch.bytes, { format: 2 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 2 } });
+    expect(decodeHeader(withHeader(batch.bytes, { format: 3 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 3 } });
+    expect(decodeHeader(withHeader(batch.bytes, { format: 0 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 0 } });
   });
 });
 
 // ── JR-3 ─────────────────────────────────────────────────────────────────────
+
+describe('21A-02: journal format 2 is written, formats 1 and 2 are read (§4, A-26)', () => {
+  it('every batch the code writes carries format 2, and nothing else in the header or framing changed', () => {
+    expect(FORMAT_VERSION).toBe(2);
+    expect([...READ_FORMATS]).toEqual([1, 2]);
+    const b = smallJournal(2);
+    for (const batch of b.batches) {
+      expect(formatOf(batch.bytes)).toBe(2);
+      expect([...batch.bytes.subarray(0, 4)]).toEqual([...BATCH_MAGIC]);
+      expect(decodeHeader(batch.bytes).ok).toBe(true);
+    }
+    // The same bytes, with format 1 in the header, decode to the same batch (both checksums cover the rest).
+    const one = formatOneJournal(b.batches);
+    const first = b.batches[1] as BuiltBatch;
+    const as1 = one.subarray(first.offset, first.offset + first.length);
+    expect(formatOf(as1)).toBe(1);
+    expect(decodeHeader(as1).ok).toBe(true);
+    expect(batchEqualAfterHeader(as1, first.bytes)).toBe(true);
+  });
+
+  it('formats 1 and 2 decode; 0 and anything above 2 are refused with the fields as written', () => {
+    const batch = smallJournal(1).batches[1] as BuiltBatch;
+    for (const format of [1, 2]) expect(decodeHeader(withHeader(batch.bytes, { format })).ok).toBe(true);
+    for (const format of [0, 3, 4, 65_535]) {
+      expect(decodeHeader(withHeader(batch.bytes, { format }))).toMatchObject({ ok: false, problem: 'format', fields: { format } });
+    }
+  });
+});
+
+/** Whether two batches' bytes are equal after the header's format and header checksum (bytes 4–5 and 40–43). */
+function batchEqualAfterHeader(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if ((i >= 4 && i < 6) || (i >= 40 && i < 44)) continue;
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 describe('JR-3: §2.4 hash input [PUBLIC, STABLE]', () => {
   // Fixed vectors: canonical text written out by hand, digests computed once with node:crypto alone
@@ -675,6 +784,33 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
       [{ approval: { ...ok.approval, actionDigest: digestTag('sha256') } }, 'approval.actionDigest'],
     ] as const) {
       expect(() => c.add([callRecord(SETTING, 'dec_bad', { extra })])).toThrow(`(${field})`);
+    }
+  });
+});
+
+describe('JR-4 (21A-23, MT-6): `meta` tags', () => {
+  it('evidenceTags reads meta.hash and each redacted tag under the content key, nothing from values; a tag under another key, or a redacted entry that is not a tag, is refused', () => {
+    const tags = evidenceTags({
+      principalKey: 'p', argHash: null, tool: 't', facts: null,
+      meta: { received: ['a', 'b', 'c'], dropped: 0, hash: 'h', values: { a: 'looks like a tag' }, redacted: { c: { truncated: true, hash: 'r2' }, b: { truncated: true, hash: 'r1' } } },
+    });
+    expect(tags.map((t) => `${t.field}:${t.purpose}:${String(t.value)}`)).toEqual([
+      'principalKey:principal:p', 'meta.hash:content:h', 'meta.redacted:content:r1', 'meta.redacted:content:r2',
+    ]);
+    // A null hash (nothing forwarded) is no tag.
+    expect(evidenceTags({ principalKey: 'p', meta: { received: [], dropped: 2, hash: null } }).map((t) => t.field)).toEqual(['principalKey']);
+
+    const ok = { meta: { received: ['a', 'b'], dropped: 0, hash: keyedTag('sha384', 'c1'), values: { a: keyedTag('sha384', 'c2') }, redacted: { b: { truncated: true, hash: keyedTag('sha384', 'c1'), bytes: 9 } } } };
+    const c = new JournalBuilder();
+    c.add([firstCheckpoint()]);
+    expect(() => c.add([callRecord(SETTING, 'dec_meta_ok', { extra: ok })])).not.toThrow();
+    for (const [meta, field] of [
+      [{ ...ok.meta, hash: keyedTag('sha384', 'c2') }, 'meta.hash'],
+      [{ ...ok.meta, hash: keyedTag('sha384', 'p1') }, 'meta.hash'],
+      [{ ...ok.meta, redacted: { b: { truncated: true, hash: keyedTag('sha384', 'c2'), bytes: 9 } } }, 'meta.redacted'],
+      [{ ...ok.meta, redacted: { b: 'not a tag' } }, 'meta.redacted'],
+    ] as const) {
+      expect(() => c.add([callRecord(SETTING, 'dec_meta_bad', { extra: { meta } })])).toThrow(`(${field})`);
     }
   });
 });
@@ -1227,7 +1363,9 @@ describe('§3 evidence shape: every common field required; caller and gate field
     refusedEverywhere(GAP, { role: null }, 'its gate record carries the caller field role; gate records name no caller (§3.4)');
     // Each phase's own field.
     for (const cause of [undefined, 'other', null]) refusedEverywhere(GAP, { cause }, 'its gap record has a missing or unknown cause');
-    for (const cause of ['torn_tail', 'accepted_truncation', 'unrecorded']) expect(shapeOf({ ...GAP, cause })).toBe('ok');
+    for (const cause of ['torn_tail', 'accepted_truncation']) expect(shapeOf({ ...GAP, cause })).toBe('ok');
+    // 21A-08a: the watch branch's cause is gone; a record that names it is refused like any unknown cause.
+    refusedEverywhere(GAP, { cause: 'unrecorded' }, 'its gap record has a missing or unknown cause');
     const alarm = GATES['alarm_gap'] as Record<string, unknown>;
     for (const unverifiable of [undefined, null, [], { fromSeq: 0, throughSeq: 9 }, { fromSeq: 3 }, { fromSeq: 3, throughSeq: '9' }]) {
       expect(shapeOf({ ...alarm, unverifiable })).toBe('its alarm_gap record has a missing or invalid unverifiable range');
@@ -1282,7 +1420,6 @@ describe('§3 evidence shape: every common field required; caller and gate field
       buildGateEvidence({ ts: T0, phase: 'checkpoint', decisionId: 'cp_switch', policyHash: policy, reason: 'switch', nextHash: setting }),
       buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_t', policyHash: policy, cause: 'torn_tail', lastGoodSeq: 4, discardedBytes: 10, quarantineFile: 'quarantine/torn-5-1.bin' }),
       buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_a', policyHash: policy, cause: 'accepted_truncation', discarded: { fromSeq: 5, throughSeq: 9 }, quarantineFile: 'quarantine/accepted-4-1.bin' }),
-      buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_u', policyHash: policy, cause: 'unrecorded', gapCount: 3 }),
       buildGateEvidence({ ts: T0, phase: 'alarm_gap', decisionId: 'gap_k', policyHash: policy, unverifiable: { fromSeq: 2, throughSeq: 8 } }),
       buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + 9000, stepMs: 9000 }, policyHash: policy }),
       buildClockEvidence({ clock: { event: 'cleared', wall: T0 + 9000, highWater: T0 + 9000, stepMs: 0 }, policyHash: policy }),

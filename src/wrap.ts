@@ -1,6 +1,7 @@
-import { createWrapBackend, snapshotConfig, snapshotToolDefinitions } from './backend.js';
+import { createWrapBackend, snapshotToolDefinitions } from './backend.js';
 import type { WrappableServer } from './backend.js';
-import { WRAP_CONFIG_KEYS, assemble, servingSurface, startAssembled } from './serve.js';
+import { WRAP_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
+import type { AssembleInternals } from './serve.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
 
 // ─── Entry Point ────────────────────────────────────────────────────────────────
@@ -23,9 +24,14 @@ import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
  * - **The tool list is fixed at startup.** A tool registered after wrapping
  *   is refused with `Unknown tool: <name>`, even for a role with `'*'` or
  *   `allowAll`, and `notifications/tools/list_changed` is ignored.
- * - **Nothing of the caller reaches your server**: no token, no auth info,
- *   no request `_meta`; arguments arrive as a copy. Your handlers see a
- *   client named `mcpack-wrap`.
+ * - **No token or auth info of the caller reaches your server**; arguments
+ *   arrive as a copy. Of the request's `_meta`, your server receives only
+ *   the keys MCPack lets through (docs/contracts.md §4.5): in enforce mode a
+ *   valid `traceparent` and `tracestate` and the keys the tool's rule lists
+ *   in `meta`; in watch mode every key it doesn't always strip (its own,
+ *   MCP-reserved keys and `progressToken`). MCPack's own idempotency key and
+ *   execution ID come last, and a run on approval carries only those. Your
+ *   handlers see a client named `mcpack-wrap`.
  * - **Cancellation is forwarded, and MCPack sets no timeout.** When a caller
  *   cancels a call, your handler's abort signal fires. How long a call may
  *   run is up to the caller's own timeout, as in build mode and v1.1.
@@ -58,6 +64,21 @@ export async function mcpack(
   server: WrappableServer,
   config: MCPackConfig & { readonly tools?: readonly ToolDefinition[] } = {},
 ): Promise<MCPackServer> {
+  return startWrap(server, config);
+}
+
+/**
+ * Wrap mode with MCPack's own seams (`internal`: test stores and I/O, and the check's seam). The public entry point
+ * is {@link mcpack}, which gives none. Not exported from the package.
+ *
+ * @internal
+ * @since v2.0 (Phase 21)
+ */
+export async function startWrap(
+  server: WrappableServer,
+  config: MCPackConfig & { readonly tools?: readonly ToolDefinition[] } = {},
+  internal: AssembleInternals = {},
+): Promise<MCPackServer> {
   if (typeof (server as Partial<WrappableServer> | null | undefined)?.connect !== 'function') {
     throw new Error('MCPack: mcpack() needs an SDK 2.x Server or McpServer (an object with connect(transport)).');
   }
@@ -65,13 +86,16 @@ export async function mcpack(
   // Each own key is read once into a copy, which is all that is checked and
   // used: an inherited key is ignored, and a getter can't change its value
   // between the checks and the setup (QA W8-L5).
-  const snapshot = snapshotConfig(config);
+  // The snapshot is deep and its unknown keys are refused before the wrapped server is connected, then the
+  // separate-OS-user check runs: all before anything starts (draft §1.5 steps 1 and 2).
+  const snapshot = snapshotForStartup(config, WRAP_CONFIG_KEYS) as MCPackConfig & Record<string, unknown>;
+  checkAtStartup(snapshot, internal);
   const fallbackTools = snapshot.tools === undefined ? undefined : snapshotToolDefinitions(snapshot.tools, 'config.tools');
   if (fallbackTools !== undefined) snapshot.tools = fallbackTools;
   const wrapped = await createWrapBackend(server, { fallbackTools });
   try {
     // The manifest pins the wrapped server's tools under upstream 'wrap' (19-06), and evidence records name it (D-19-39).
-    const assembled = assemble(snapshot as MCPackConfig, { ...wrapped, configKeys: WRAP_CONFIG_KEYS, toolUpstream: 'wrap' });
+    const assembled = assemble(snapshot as MCPackConfig, { ...internal, ...wrapped, configKeys: WRAP_CONFIG_KEYS, toolUpstream: 'wrap' });
     return servingSurface(await startAssembled(assembled));
   } catch (error: unknown) {
     await wrapped.backend.close?.();

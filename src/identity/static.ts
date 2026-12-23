@@ -17,7 +17,6 @@ import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig } from '../types.js';
-import { resolveGateMode } from './config.js';
 import type { StaticPrincipalConfig } from './config.js';
 import { admitPrincipal } from './limits.js';
 
@@ -76,7 +75,7 @@ export function staticConfigFromDefaultRole(role: string | undefined): StaticPri
 /**
  * Refuse a static principal where D-17-18 forbids it: at the approver
  * endpoint on any transport, over HTTP without `allowStaticOverHttp: true`,
- * and over HTTP in enforce mode even with it. Only an own
+ * and over HTTP in every mode even with it (21A-09a; A-13). Only an own
  * `allowStaticOverHttp` that is exactly `true` counts as enabled.
  *
  * @since v2.0 (Phase 17)
@@ -84,12 +83,10 @@ export function staticConfigFromDefaultRole(role: string | undefined): StaticPri
 export function assertStaticAllowed(input: {
   transport: 'stdio' | 'http';
   endpoint: 'mcp' | 'approver';
-  mode: 'enforce';
   allowStaticOverHttp: boolean;
 }): void {
   const transport = own(input, 'transport');
   const endpoint = own(input, 'endpoint');
-  const mode = resolveGateMode(own(input, 'mode'));
   if (transport !== 'stdio' && transport !== 'http') {
     throw new Error(`MCPack: the static principal's transport must be 'stdio' or 'http', but it is ${describeValue(transport)}.`);
   }
@@ -109,12 +106,11 @@ export function assertStaticAllowed(input: {
           '(identity.allowStaticOverHttp: true). Over HTTP, callers present verified tokens (identity.verifier).',
       );
     }
-    if (mode === 'enforce') {
-      throw new Error(
-        'MCPack: enforce mode never runs the static principal over HTTP, even with identity.allowStaticOverHttp: true. ' +
-          'Configure identity.verifier so HTTP callers present verified tokens.',
-      );
-    }
+    // Refused in every mode, gated or not (21A-09a; draft §2.9, A-13): the flag no longer opens it.
+    throw new Error(
+      'MCPack: the static principal is never run over HTTP, in any mode, even with identity.allowStaticOverHttp: true. ' +
+        'Configure identity.verifier so HTTP callers present verified tokens.',
+    );
   }
 }
 

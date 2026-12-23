@@ -109,6 +109,12 @@ export type CommitResult = { readonly ok: true; readonly seq?: number } | { read
  * - `durable_timeout`: not on disk within the durable-wait timeout (D-19-11);
  *   the batch stays queued and may still land.
  * - `cross_copy`: reserved for 19-08 (another copy's batch at the flush).
+ * - `superseded` (21A-04): the copy learnt of a newer configuration generation
+ *   (a `writer` record, or the `mcpack/writers` record a compaction writes in
+ *   its place) and the batch is one the generation fence stops (an ordinary
+ *   batch, an approver's decision or a dead-letter action that writes state,
+ *   a plan refusal that takes a token; `isFencedBatch`). Nothing of it is
+ *   written. Only the file store answers it.
  *
  * @since v2.0 (Phase 19)
  */
@@ -119,7 +125,8 @@ export type ConflictCode =
   | 'record_too_large'
   | 'batch_too_large'
   | 'durable_timeout'
-  | 'cross_copy';
+  | 'cross_copy'
+  | 'superseded';
 
 /**
  * Options of {@link StateStore.commit}. **[INTERNAL]**

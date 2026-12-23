@@ -27,7 +27,11 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { CallerEvidenceRecord } from '../src/state/store.js';
+import type { CallerEvidenceRecord, CommitBatch, StateStore } from '../src/state/store.js';
+import type { PipelineHooks } from '../src/pipeline/stages.js';
+import { isFencedBatch, isOrdinaryBatch } from '../src/evidence/buffer.js';
+import { JournalFailedError } from '../src/journal/fileops.js';
+import { UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { quotaFixture } from './support/counting-upstream.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 
@@ -125,7 +129,7 @@ function spyableStore(): MemoryStateStore {
   };
 }
 
-function fixture(rulebook: Rulebook = RULEBOOK): Fixture {
+function fixture(rulebook: Rulebook = RULEBOOK, extra: { readonly wrap?: (store: MemoryStateStore) => StateStore; readonly hooks?: PipelineHooks } = {}): Fixture {
   const ran: string[] = [];
   const tools: BuildToolDefinition[] = NAMES.map((name) => ({
     name,
@@ -152,7 +156,8 @@ function fixture(rulebook: Rulebook = RULEBOOK): Fixture {
     schemas: new Map(Object.entries(SCHEMAS)),
     rulebook: rb,
     policyHash: policyHash(rb),
-    store,
+    store: extra.wrap === undefined ? store : extra.wrap(store),
+    ...(extra.hooks === undefined ? {} : { hooks: extra.hooks }),
   });
   const signal = new AbortController().signal;
   return {
@@ -416,6 +421,38 @@ describe('plan checks', () => {
   });
 });
 
+describe('plans written before 21A (21A-16b; draft 4, A-26)', () => {
+  it('a v: 1 plan the first start missed is refused plan.legacy with the expired hint, before the tool-in-plan check; the same plan at v: 2 is used; a v: 1 plan hold and plan are ended by the pass with their records', async () => {
+    const { declare, call, store, gate } = fixture();
+    const handle = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 60 })).plan_handle as string;
+    const held = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 6 } } }));
+    expect(held.status).toBe('held');
+    const rewrite = async (patch: Record<string, unknown>, only: (plan: PlanRecord) => boolean): Promise<void> => {
+      for await (const [key, entry] of store.scan('plan/')) {
+        if (only(entry.value as PlanRecord)) await store.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as object), ...patch } } });
+      }
+    };
+    const approved = (plan: PlanRecord): boolean => plan.status === 'approved';
+    await rewrite({ v: 1 }, approved);
+    // A tool the plan doesn't name still reads `expired` first: the legacy check precedes the tool check.
+    expect(norm(textOf(await call(AGENT, 'send_email', { to: ['a@b'], plan_handle: handle })))).toBe(hint('expired'));
+    expect(norm(textOf(await call(AGENT, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle })))).toBe(hint('expired'));
+    const denied = (await records<{ phase: string; rulesFired: string[] }>(store, 'evidence/')).filter((r) => r.phase === 'denied');
+    expect(denied.map((r) => r.rulesFired)).toEqual([['plan.legacy'], ['plan.legacy']]);
+    await rewrite({ v: 2 }, approved);
+    expect(norm(textOf(await call(AGENT, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle })))).toBe('ran delete_rows');
+
+    // The pass: the held plan (pending) and its hold, both written by the earlier code.
+    await rewrite({ v: 1 }, () => true);
+    for await (const [key, entry] of store.scan('hold/')) await store.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as object), v: 1 } } });
+    expect(await gate.legacyPass()).toEqual({ holds: 0, planHolds: 1, plans: 2 });
+    expect((await records<PlanRecord>(store, 'plan/')).map((p) => p.status)).toEqual(['closed', 'closed']);
+    const evidence = await records<{ phase: string; rulesFired: string[]; planId: string | null }>(store, 'evidence/');
+    expect(evidence.filter((r) => r.phase === 'plan' && r.rulesFired[0] === 'plan.legacy')).toHaveLength(2);
+    expect(evidence.filter((r) => r.phase === 'expired').map((r) => r.rulesFired)).toEqual([['plan.legacy']]);
+  });
+});
+
 // ─── PH-5 ───────────────────────────────────────────────────────────────────────
 
 /** Every number in a JSON value. */
@@ -653,6 +690,8 @@ describe('declare_intent: the configured engine and the store', () => {
       plans.declare({ decisionId: `dec_${String(n++).padStart(22, 'a')}`, principal, role, args: { goal: 'g', tools } });
     expect(norm(textOf(await run(AGENT, 'agent', ['delete_rows'])))).toBe(PLAN_DENIED);
     expect(seen).toEqual([{ delete_rows: { calls: 5, measure: 100 } }]);
+    // B-21A-18: the engine's rule IDs stay on the record, after the rule that refused.
+    expect((await records<CallerEvidenceRecord>(store, 'evidence/')).filter((r) => r.phase === 'plan').map((r) => r.rulesFired)).toEqual([['plan.engine_deny', 'risk.rule']]);
     outcome = 'hold';
     approverRole = 'mail-admin';
     expect(bodyOf(await run(AGENT, 'agent', ['delete_rows', 'read_rows'])).status).toBe('held');
@@ -663,6 +702,70 @@ describe('declare_intent: the configured engine and the store', () => {
     outcome = 'allow';
     expect(bodyOf(await run(OPS, 'ops', ['delete_rows'])).status).toBe('approved');
     expect(plans.metrics()).toMatchObject({ plansApproved: 1, plansHeld: 2, refusals: { 'plan.engine_deny': 1 } });
+  });
+
+  it('21A-16a: a plan the caps hold and the engine holds naming role X is held once only when the caps\' roles are exactly [X]; otherwise refused plan.approvers_incompatible with the engine\'s rule IDs; an engine naming none defers to the caps; the plan and hold are v: 2', async () => {
+    const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+    const { toolDefinitions } = createBuildBackend(
+      NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => 'ok' })),
+    );
+    const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    let named: string | undefined;
+    const build = () => {
+      const store = createMemoryStateStore();
+      const plans = createPlanStore({
+        store,
+        contentKey: () => ({ active: { id: 'k1', key: new Uint8Array(32), checkValue: 'x' }, retired: [], byId: () => undefined }),
+        rulebook: rb,
+        policyHash: policyHash(rb),
+        isVisible: () => true,
+        toolNames: new Set(NAMES),
+        riskEngine: {
+          name: 'e', version: '1', evaluateCall: () => { throw new Error('unused'); },
+          evaluatePlan: (ctx) => ({
+            outcome: 'hold', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {},
+            rulesFired: [{ id: 'risk.one' }, { id: 'risk.two' }], hold: { reason: 'r', ...(named === undefined ? {} : { approverRole: named }) },
+          }),
+        },
+      });
+      let n = 0;
+      // Above the caps for the agent (50 calls against 5): the caps hold it for the platform lead.
+      const above = (tools: string[] = ['delete_rows']) =>
+        plans.declare({ decisionId: `dec_${String(n++).padStart(22, 'a')}`, principal: AGENT, role: 'agent', args: { goal: 'g', tools, limits: { delete_rows: { max_calls: 50 } } } });
+      return { store, plans, above };
+    };
+    // A different role: refused, nothing created, the engine's rule IDs kept after the rule.
+    named = 'mail-admin';
+    const refused = build();
+    expect(norm(textOf(await refused.above()))).toBe(PLAN_DENIED);
+    expect(await records(refused.store, 'plan/')).toEqual([]);
+    expect(await records(refused.store, 'hold/')).toEqual([]);
+    const evidence = await records<CallerEvidenceRecord>(refused.store, 'evidence/');
+    expect(evidence.map((e) => [e.phase, e.outcome, e.rulesFired])).toEqual([['plan', 'deny', ['plan.approvers_incompatible', 'risk.one', 'risk.two']]]);
+    expect(refused.plans.metrics().refusals).toEqual({ 'plan.approvers_incompatible': 1 });
+    // The caps' roles are not exactly [X] when two tools are held for two roles, even if X is one of them.
+    named = 'platform-lead';
+    const same = build();
+    expect(bodyOf(await same.above()).status).toBe('held');
+    const [hold] = await records<PlanHoldRecord>(same.store, 'hold/');
+    expect(hold).toMatchObject({ v: 2, approverRole: 'platform-lead', approverRoles: ['platform-lead'] });
+    expect((await records<PlanRecord>(same.store, 'plan/'))[0]).toMatchObject({ v: 2, status: 'pending' });
+    expect(await records(same.store, 'hold/')).toHaveLength(1);
+    // The engine names no role: it defers to the caps' roles, held once.
+    named = undefined;
+    const defers = build();
+    expect(bodyOf(await defers.above()).status).toBe('held');
+    expect((await records<PlanHoldRecord>(defers.store, 'hold/'))[0]).toMatchObject({ approverRoles: ['platform-lead'] });
+    // Two caps-held tools (two approver roles) and an engine naming one of them: not exactly the caps' roles.
+    named = 'platform-lead';
+    const two = build();
+    const text = norm(textOf(await two.plans.declare({
+      decisionId: 'dec_bbbbbbbbbbbbbbbbbbbbbb', principal: AGENT, role: 'agent',
+      args: { goal: 'g', tools: ['delete_rows', 'send_email'], limits: { delete_rows: { max_calls: 50 }, send_email: { max_calls: 30 } } },
+    })));
+    // send_email's rule names mail-admin: the caps hold the plan for two roles.
+    expect(text).toBe(PLAN_DENIED);
+    expect((await records<CallerEvidenceRecord>(two.store, 'evidence/'))[0]!.rulesFired[0]).toBe('plan.approvers_incompatible');
   });
 
   it('an engine hold without a rulebook has no approver and is denied', async () => {
@@ -872,5 +975,144 @@ describe('review round 1 (R1-C)', () => {
     expect(textOf(await call(calls, 1))).toBe('ran delete_rows');
     expect(norm(textOf(await call(calls, 1)))).toBe(hint('over_limits'));
     expect(f.ran).toHaveLength(3);
+  });
+});
+
+// ─── 21A-08b: D9 and the fence at a plan's commit; `declare_intent` asks the journal first (draft 2.3 row 0, 2.7) ───
+
+describe('declare_intent and the journal (21A-08b)', () => {
+  const UNAVAILABLE = `${UNAVAILABLE_TEXT} (decision dec_X)`;
+  const planBatch = (b: CommitBatch): boolean => Object.keys(b.put).some((k) => k.startsWith('plan/'));
+  const admissionKeys = async (store: MemoryStateStore): Promise<string[]> => {
+    const out: string[] = [];
+    for await (const [key] of store.scan('admission/')) out.push(key);
+    return out;
+  };
+
+  it.each(['evidence.buffer_full', 'journal.disk_low', 'journal.failed', 'journal.superseded'])(
+    'under %s a declaration is refused before anything is read: no token is taken, it counts under its rule, and its record is written',
+    async (rule) => {
+      const f = fixture(RULEBOOK, { hooks: { journal: () => ({ rule }) } });
+      expect(norm(textOf(await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })))).toBe(PLAN_DENIED);
+      // A request that wouldn't parse is refused for the journal's reason, not its own: nothing was read.
+      expect(norm(textOf(await f.declare(AGENT, 'garbage')))).toBe(PLAN_DENIED);
+      expect(await admissionKeys(f.store)).toEqual([]);
+      expect(await records(f.store, 'plan/')).toEqual([]);
+      expect(f.gate.planMetrics().refusals).toEqual({ [rule]: 2 });
+      const denied = (await records<CallerEvidenceRecord>(f.store, 'evidence/')).filter((r) => r.phase === 'plan' && r.outcome === 'deny');
+      expect(denied.map((r) => r.rulesFired)).toEqual([[rule], [rule]]);
+    },
+  );
+
+  it('sixteen refused declarations leave the principal its creation-rate tokens', async () => {
+    let blocked = true;
+    const f = fixture(RULEBOOK, { hooks: { journal: () => (blocked ? { rule: 'evidence.buffer_full' } : undefined) } });
+    for (let i = 0; i < 16; i += 1) await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] });
+    blocked = false;
+    expect(await admissionKeys(f.store)).toEqual([]);
+    expect(bodyOf(await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('approved');
+  });
+
+  const SIMPLE = { goal: 'g', tools: ['delete_rows'] };
+  const timeoutOnPlan = (landed: CommitBatch[]) => (memory: MemoryStateStore): StateStore => ({
+    ...memory,
+    get: memory.get.bind(memory),
+    scan: memory.scan.bind(memory),
+    commit: async (batch, opts) => {
+      if (!planBatch(batch)) return memory.commit(batch, opts);
+      landed.push(batch);
+      return { ok: false as const, conflict: 'durable_timeout' as const };
+    },
+  });
+
+  it('a commit that timed out answers UNAVAILABLE: no record, no token, no handle; the batch landing later is an ordinary plan', async () => {
+    const landed: CommitBatch[] = [];
+    const f = fixture(RULEBOOK, { wrap: timeoutOnPlan(landed) });
+    const answer = await f.declare(AGENT, SIMPLE);
+    expect(answer.isError).toBe(true);
+    expect(norm(textOf(answer))).toBe(UNAVAILABLE);
+    expect(textOf(answer)).not.toMatch(/again|retry|plan_handle|hold_id/i);
+    expect(await records(f.store, 'plan/')).toEqual([]);
+    expect(await records(f.store, 'evidence/')).toEqual([]);
+    expect(await admissionKeys(f.store)).toEqual([]);
+    expect(f.gate.planMetrics().refusals).toEqual({});
+    // It lands after all (the store was never told to cancel it): a plan like any other, with the batch's own record.
+    expect(await f.store.commit(landed[0]!)).toMatchObject({ ok: true });
+    expect(await records(f.store, 'plan/')).toHaveLength(1);
+    expect((await records<CallerEvidenceRecord>(f.store, 'evidence/')).map((r) => r.phase)).toEqual(['plan']);
+  });
+
+  it('a plan hold whose commit timed out answers the same text; once landed it is a pending hold with one hold.created', async () => {
+    const landed: CommitBatch[] = [];
+    const f = fixture(RULEBOOK, { wrap: timeoutOnPlan(landed) });
+    const answer = await f.declare(AGENT, { goal: 'g', tools: ['send_email'], limits: { send_email: { max_calls: 50 } } });
+    expect(norm(textOf(answer))).toBe(UNAVAILABLE);
+    expect(await records(f.store, 'hold/')).toEqual([]);
+    expect(await f.store.commit(landed[0]!)).toMatchObject({ ok: true });
+    expect(await records(f.store, 'hold/')).toHaveLength(1);
+    const created = (await records<{ type: string }>(f.store, 'outbox/')).filter((e) => e.type === 'hold.created');
+    expect(created).toHaveLength(1);
+  });
+
+  it('a rejection with JournalFailedError answers the same text', async () => {
+    const f = fixture(RULEBOOK, {
+      wrap: (memory) => ({
+        ...memory,
+        get: memory.get.bind(memory),
+        scan: memory.scan.bind(memory),
+        commit: async (batch, opts) => {
+          if (planBatch(batch)) throw new JournalFailedError({ op: 'append', code: 'EIO' } as never);
+          return memory.commit(batch, opts);
+        },
+      }),
+    });
+    expect(norm(textOf(await f.declare(AGENT, SIMPLE)))).toBe(UNAVAILABLE);
+    expect(await records(f.store, 'plan/')).toEqual([]);
+  });
+
+  it.each([
+    ['evidence_unavailable:buffer', 'evidence.buffer_full'],
+    ['evidence_unavailable:disk', 'journal.disk_low'],
+    ['evidence_unavailable:failed', 'journal.failed'],
+    ['superseded', 'journal.superseded'],
+    ['notAfter', 'plan.store_refused'],
+    ['something_else', 'plan.store_refused'],
+  ])('a commit answering %s is a refusal under %s, with its record (the batch was never written)', async (conflict, rule) => {
+    const f = fixture(RULEBOOK, {
+      wrap: (memory) => ({
+        ...memory,
+        get: memory.get.bind(memory),
+        scan: memory.scan.bind(memory),
+        commit: async (batch, opts) => {
+          if (planBatch(batch)) return { ok: false as const, conflict: conflict as never };
+          // The journal's answer to the refusal's own batch (21A-fix16; draft 1.7, 2.7): once superseded, every fenced
+          // batch is refused `superseded`; under D9 the buffer refuses every ordinary batch and lets a refusal through.
+          if (conflict === 'superseded' && isFencedBatch(batch)) return { ok: false as const, conflict: 'superseded' as const };
+          if (conflict.startsWith('evidence_unavailable:') && isOrdinaryBatch(batch)) return { ok: false as const, conflict: conflict as never };
+          return memory.commit(batch, opts);
+        },
+      }),
+    });
+    expect(norm(textOf(await f.declare(AGENT, SIMPLE)))).toBe(PLAN_DENIED);
+    expect(f.gate.planMetrics().refusals).toEqual({ [rule]: 1 });
+    expect(await records(f.store, 'plan/')).toEqual([]);
+    const denied = (await records<CallerEvidenceRecord>(f.store, 'evidence/')).filter((r) => r.phase === 'denied' || r.phase === 'plan');
+    expect(denied.map((r) => r.rulesFired)).toEqual([[rule]]);
+    // D9's causes and a newer generation take no creation-rate token, as at row 0 (draft 2.3 row 0, 2.7): only the record.
+    if (conflict.startsWith('evidence_unavailable:') || conflict === 'superseded') expect(await admissionKeys(f.store)).toEqual([]);
+  });
+
+  it("a refusal that takes a creation-rate token, fenced as superseded, still answers its fixed text and is still counted", async () => {
+    const f = fixture(RULEBOOK, {
+      wrap: (memory) => ({
+        ...memory,
+        get: memory.get.bind(memory),
+        scan: memory.scan.bind(memory),
+        commit: async (batch, opts) => (isFencedBatch(batch) ? { ok: false as const, conflict: 'superseded' as const } : memory.commit(batch, opts)),
+      }),
+    });
+    expect(norm(textOf(await f.declare(AGENT, { goal: 'g', tools: ['no_such_tool'] })))).toBe(PLAN_DENIED);
+    expect(Object.values(f.gate.planMetrics().refusals).reduce((a, b) => a + b, 0)).toBe(1);
+    expect(await admissionKeys(f.store)).toEqual([]);
   });
 });

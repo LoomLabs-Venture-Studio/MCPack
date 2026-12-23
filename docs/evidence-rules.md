@@ -78,11 +78,13 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.above_cap` | `plan` (hold) | The plan asks for more calls, a larger measure or a later expiry than the role's cap for a tool that needs a plan. It is held for an approver. |
 | `plan.above_cap_limit` | `plan` (deny) | The plan would be held above its caps, but the person has used the role's allowance of above-cap requests for 24 hours (3 by default). |
 | `plan.deployment_limit` | `plan` (deny) | The deployment's open plans and pending holds are at their limit (10,000 by default). |
-| `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are not kept. |
+| `plan.approvers_incompatible` | `plan` (deny) | The caps hold the plan for one set of approver roles and the risk engine holds it naming a role that isn't exactly that set, so one hold can't ask both. The engine's rule IDs are kept after this rule. |
+| `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are kept after this rule. |
 | `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
 | `plan.handle_not_string` | `denied` | The tool needs a plan, and the call's `plan_handle` isn't a string. |
 | `plan.invalid_request` | `plan` (deny) | The `declare_intent` arguments aren't a valid plan request. |
+| `plan.legacy` | `expired`, `plan` (deny); `denied` | A plan, or a plan hold, written by an earlier development build of 2.0 was still live at the first start of a build with this rule, so it was ended (a plan hold expired, a plan closed). A call naming such a plan the start missed is refused with this rule, and the agent declares again. |
 | `plan.no_approver` | `plan` (deny) | The risk engine held the plan, but no approver role is known: the engine named none, and there is no rulebook. |
 | `plan.no_cap` | `plan` (hold) | A tool in the plan needs a plan, but neither the caller's role nor `'*'` has a cap for it. |
 | `plan.no_measure` | `plan` (deny) | The plan sets `max_measure` for a tool whose rule has no measure. |
@@ -111,6 +113,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.tool_not_visible` | `plan` (deny) | The plan names a tool the caller's role can't see, or one MCPack doesn't serve. |
 | `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle. |
 | `plan.unused_burst` | `plan` (allow) | An alert, in the same batch as the declare's own record: the person had let the burst count of approved plans expire unused (10 in an hour by default). The declare goes on, and the count starts again. |
+| `plan.watch_only` | `denied`; `completed`, `dead_letter` (deny) | An enforcing deployment found a plan that a watch copy approved, which no person did. The plan is refused as an expired one and nothing runs: the agent declares again. Also on a run on approval and on a retried uncertain call. |
 
 ### `hold.*`: held calls
 
@@ -121,6 +124,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.after_settled_done` | `completed` | A run's result arrived after an operator had settled that execution as done. Nothing changes. |
 | `hold.after_settled_not_done` | `completed` | An error, or no success, arrived after an operator had settled that execution as not done. Nothing changes. A success is `settlement.contradicted` instead. |
 | `hold.after_uncertain` | `uncertain` | A tool error arrived for an execution already uncertain (its handler timed out, or its copy died). The error is kept for the operator; nothing else changes. With `hold.uncertain` and `hold.tool_error`. |
+| `hold.approvers_incompatible` | `denied` | Two engines would hold the call for different approver roles; MCPack 2.0 asks one. The record names this rule first, then every engine's hits in firing order. |
 | `hold.caller_inactive` | `completed`, `dead_letter` (deny) | A run on approval was refused: the caller-status hook says the caller is no longer active. With `caller.inactive`. |
 | `hold.check_back` | `denied` | The agent called with `hold_id` to check on a held call. Nothing ran, also when the stored result was returned. |
 | `hold.completed` | `completed` | A run on approval returned a result that isn't an error. |
@@ -131,6 +135,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.facts_unshowable` | `denied` | The call would be held, but its target can't be read, or its facts are over 1 KiB, so an approver couldn't see them. |
 | `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Its usage is released; there is no dead letter. |
 | `hold.handler_timeout` | `uncertain` | A run on approval didn't answer within its handler timeout. It becomes a dead letter. With `hold.uncertain`. |
+| `hold.legacy` | `expired` | A call hold written by an earlier development build of 2.0 (a `v: 1` record) was still pending or approved at the first start of a build with this rule, so it was expired: MCPack can't tell how many engines held it. Its stored request is deleted. A hold already running or uncertain is left to settle. |
 | `hold.lost_reply` | `uncertain` | A run on approval failed without an answer: in wrap and proxy mode, the connection to the tool was lost mid-call. It becomes a dead letter. With `hold.uncertain`. A build-mode handler that throws gives a tool error instead (`hold.tool_error`), unless what it throws is the gate's own abort reason: that is no answer. |
 | `hold.no_approver` | `denied` | The call would be held, but neither the engine nor the tool's rule names an approver role. |
 | `hold.over_limits` | `completed`, `dead_letter` (deny) | A run on approval was refused: the plan's limits are spent, or a rolling cap has no room. With the rule that decided it. |
@@ -138,7 +143,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.plan_expired` | `completed`, `dead_letter` (deny) | A run on approval was refused: the hold's plan is gone, closed, expired or not the hold's. With the plan check's rule. |
 | `hold.policy_changed` | `completed`, `dead_letter` (deny) | A run on approval was refused: the rulebook changed since the call was held. With `plan.policy_changed`. |
 | `hold.rate_limit` | `denied` | The call would be held, but the person's creation rate is used up. |
-| `hold.request_too_large` | `denied` | The call would be held, but its tool name and arguments are over 8 KiB in canonical form. The record's facts are `{"hold.request_too_large": true}`. |
+| `hold.request_too_large` | `denied` | The call would be held, but its tool name and arguments are over 8 KiB in canonical form, or its principal is over 2,048 bytes of JSON. The record's facts are `{"hold.request_too_large": true}`. |
 | `hold.request_unreadable` | `completed`, `dead_letter` (deny) | A run on approval was refused: the sealed request is gone, doesn't open, or doesn't match the hold. It is its own rule, so the record names it once. |
 | `hold.rules_changed` | `completed`, `dead_letter` (deny) | A run on approval was refused: the rules no longer allow the call exactly as approved. With the rule that decided it (`rules.forbidden`, `rules.deny`, `rules.other_hold`, or a usage refusal). |
 | `hold.run` | `authorized` | A run on approval may go ahead. The record names the hold, carries the approval, and is on the disk before the tool sees the call. |
@@ -147,6 +152,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.store_refused` | `denied` | The store refused to create the hold, or taking seals failed. |
 | `hold.switch` | `uncertain` | A run on approval was still running when a content-key or hash-method switch closed what the old setting made. A switch runs at a start, with every other copy stopped, so the copy running it had stopped. It becomes a dead letter. With `hold.uncertain`. |
 | `hold.threshold` | `held` | The rulebook holds the call: its measure plus the person's usage in the window is over the tool's `approvalThreshold` (0 holds every call). |
+| `hold.too_many_rules` | `denied` | The call would be held, but more than 16 distinct rules fired for the hold, counted on the engine's full list before its own cap of 16. The record names this rule first, then the hits the engine kept (cut to 16, with `cut: ["rulesFired"]`). |
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error: an error result, a build-mode handler's own throw, or a JSON-RPC error from the wrapped server or upstream. The error is kept for the operator, and the run becomes a dead letter. |
 | `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
 | `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
@@ -213,7 +219,7 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 
 ### `evidence.*` and `journal.*`: when evidence can't be written
 
-These are the causes of a refusal because evidence couldn't be written (decision D9; see [Evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). A call that would run or be held gets the generic refusal and doesn't run; the caller sees nothing about storage.
+These are the causes of a refusal because evidence couldn't be written (decision D9; see [Evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). A call that would run or be held gets the generic refusal and doesn't run; the caller sees nothing about storage. D9 refuses in every mode, and these rules also appear on a refusal at the commit of a call's `authorized` record, when the cause began after MCPack asked (in place of `quota.store_refused`), and `journal.superseded` also when a newer generation began after the call was queued.
 
 | Rule ID | Records | Meaning |
 |---|---|---|
@@ -250,7 +256,7 @@ A rulebook's own conditions fire under their own IDs, which are your text. These
 | `rules.deny` | `completed`, `dead_letter` (deny) | A run on approval: the rules or the risk engine now deny the stored call. With `hold.rules_changed`. |
 | `rules.forbidden` | `denied`; `completed`, `dead_letter` (deny) | The tool's rule forbids it for the caller's role (`forbiddenFor`). On a run on approval: the role is now forbidden; with `hold.rules_changed`. |
 | `rules.no_entry` | `denied` | The rulebook has no entry for the tool, and the built-in engine refuses it. In enforce mode, startup refuses a rulebook that lacks an entry, so no record carries it yet. |
-| `rules.other_hold` | `completed`, `dead_letter` (deny) | A run on approval: the rules now hold the call for other rules or another approver role than the approved ones. With `hold.rules_changed`. |
+| `rules.other_hold` | `completed`, `dead_letter` (deny) | A run on approval: the rules now hold the call for other rules, from other engines or for another approver role than the approved ones (each engine is compared on its own; more than 16 rules in the holders' union, and a `v: 1` hold, which has nothing to compare, end here too). With `hold.rules_changed`. |
 
 ### `measure.*`: the measure
 

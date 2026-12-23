@@ -34,7 +34,9 @@
  * How a copy waits for a busy lock is `wait.ts`'s (19-08, the strategy T-M9
  * chose): this module only tries. With I-worker (D-19-45) the write lock's one
  * connection lives in a worker thread: {@link JournalLocks.handOver} gives it
- * the file and stops this module from ever opening it.
+ * the file and stops this module from opening it while that worker lives;
+ * {@link JournalLocks.handBack}, once the worker's thread has exited, lets a
+ * later worker take it (21A-fix1: the store the startup switch reopens).
  *
  * **Self-check** (ADR-001 §4.3): with the shared presence lock held, a child
  * process tries to take it exclusively and must be refused; otherwise the
@@ -107,13 +109,23 @@ export interface JournalLocks extends LockProvider {
   /**
    * Hands the write lock's file to its one other opener in this process, the
    * wait strategy's worker thread (19-08, I-worker; D-19-45), and resolves
-   * its path. RT-17 rule 1 still holds: from then on this module never opens
-   * that file (`tryExclusive('write')` and `tryShared('write')` throw,
-   * `held('write')` is null, `release('write')` does nothing), so the
-   * worker's connection is the only one. Refused while this module holds the
-   * lock, a second time, and after close.
+   * its path. RT-17 rule 1 still holds: until {@link JournalLocks.handBack}
+   * this module never opens that file (`tryExclusive('write')` and
+   * `tryShared('write')` throw, `held('write')` is null, `release('write')`
+   * does nothing), so the worker's connection is the only one. Refused while
+   * this module holds the lock, while the file is handed over (a second
+   * worker would be a second opener), and after close.
    */
   handOver(name: 'write'): string;
+  /**
+   * Ends a hand-over (21A-fix1): the worker's thread has exited, and its
+   * connection with it, so nothing in this process has the file open and it
+   * may be handed over again (a file store opened again after a refused open:
+   * the startup switch's second store, 19-15). Called by the worker's own
+   * write lock when its thread exits, never before. Refused when the file
+   * isn't handed over; does nothing after close.
+   */
+  handBack(name: 'write'): void;
   /**
    * The startup self-check: needs the shared presence lock held. Rejects
    * with the §11.1 text when a child process could take it exclusively.
@@ -290,6 +302,12 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
       }
       handed.add(name);
       return fileOf(name);
+    },
+
+    handBack(name) {
+      if (closed) return;
+      if (!handed.has(name)) throw new Error(`MCPack: internal: the ${name} lock isn't handed over, so it can't be handed back.`);
+      handed.delete(name);
     },
 
     close() {

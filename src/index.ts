@@ -5,6 +5,8 @@ export { createMCPackProxy } from './proxy.js';
 
 export type {
   MCPackConfig,
+  // Phase 21 — enforce mode's configuration (21A-09a; contracts draft §1.2)
+  EnforceConfig,
   MCPackServerConfig,
   MCPackToolDefinition,
   MCPackHandlerContext,
@@ -61,6 +63,10 @@ export type { EvidenceProfile } from './evidence/profile.js';
 export type {
   EvidenceRecord,
   CallerEvidenceRecord,
+  // Phase 21 — where enforce mode would have refused or held a watch call (docs/contracts.md §9.10)
+  WouldBeStage,
+  // Phase 21 — what a caller record says about the request's `_meta` (docs/contracts.md §4.5)
+  MetaEvidence,
   GateEvidenceRecord,
   EvidencePhase,
   // Phase 20 — the two halves of EvidencePhase, as docs/contracts.md's contract map lists them (20-RV-5)
@@ -102,6 +108,9 @@ export type {
   RollingCap,
   AdmissionLimits,
 } from './rulebook/types.js';
+
+/** @since v2.0 (Phase 21) */
+export type { MetaKeyRule } from './rulebook/types.js';
 
 // Phase 18 — the pluggable risk engine (18-06, ADR-004 decision 3)
 export type {

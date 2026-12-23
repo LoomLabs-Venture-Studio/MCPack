@@ -9,7 +9,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +17,7 @@ import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'v
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { prepareRecord } from '../src/journal/chain.js';
+import { WRITERS_KEY } from '../src/journal/compaction.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { probeFsync } from '../src/journal/fsync-probe.js';
 import { catchUpFailedLine, createFileStateStore, JOURNAL_FILE, OTHERS_ACTIVE_MS } from '../src/journal/file-store.js';
@@ -34,17 +35,18 @@ import { JournalWriter } from '../src/journal/writer.js';
 import type { WriterEntry } from '../src/journal/writer.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE, SUPERSEDED_READ } from '../src/serve.js';
+import { drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE, SUPERSEDED_READ } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, JournalIo, JournalSlot } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HashSetting } from '../src/state/store.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { MCPackConfig } from '../src/types.js';
-import { EVIDENCE_UNAVAILABLE, EvidenceBuffer } from '../src/evidence/buffer.js';
-import { EVIDENCE_PREFIX, evidenceKey, outboxKey, withRecords } from '../src/state/records.js';
+import { EvidenceBuffer } from '../src/evidence/buffer.js';
+import { buildCallerEvidence, EVIDENCE_PREFIX, evidenceKey, outboxKey, withRecords } from '../src/state/records.js';
 import { faultFs } from './support/fault-fs.js';
 import { manualClock, sampleEvent, sampleEvidence } from './support/store-contract.js';
-import { switchCheckpoint, writerRecord } from './support/journal-builder.js';
+import { formatOf, switchCheckpoint, withHeader, writerRecord } from './support/journal-builder.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -91,6 +93,8 @@ const ticks = async (n = 5): Promise<void> => {
 /** A lock provider of the in-process lock table; `paused` makes its write lock look held by another process. */
 interface TableLocks extends LockProvider {
   paused: boolean;
+  /** Write-lock tries this provider made while paused: once above zero, its flush has passed the unlocked catch-up and waits. */
+  pausedTries: number;
 }
 
 /** OS locks between in-process copies: an exclusive lock excludes every other holder, a shared one only an exclusive one. */
@@ -105,9 +109,11 @@ function lockTable(): { provider(): TableLocks } {
     provider() {
       const p: TableLocks = {
         paused: false,
+        pausedTries: 0,
         tryExclusive(name) {
           const map = on(name);
           if (map.has(p)) throw new Error(`already held: ${name}`);
+          if (name === 'write' && p.paused) p.pausedTries += 1;
           if ((name === 'write' && p.paused) || map.size > 0) return false;
           map.set(p, 'exclusive');
           return true;
@@ -465,6 +471,53 @@ describe('catch-up puts a copy in the failed state', () => {
     await expect(t.open()).rejects.toThrow(/damaged/);
   });
 
+  it("21A-02: a batch of a newer format fails the copy under the lock (JOURNAL_NEWER_FORMAT) and nothing is written after it; a fresh read stops silently (Phase 22's)", async () => {
+    const s = await shared();
+    const a = await s.open();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    // Every batch the store wrote is format 2.
+    const raw = readFileSync(s.path);
+    let at = 0;
+    const formats: number[] = [];
+    while (at < raw.length) {
+      formats.push(formatOf(raw.subarray(at)));
+      at += 44 + raw.readUInt32LE(at + 24);
+    }
+    expect(formats.length).toBeGreaterThan(0);
+    expect(new Set(formats)).toEqual(new Set([2]));
+    // A newer MCPack's batch, correctly chained, appended by another process.
+    const report = await inspectJournal(s.path, createFileOps());
+    const bytes = encodeBatch({
+      writer: 99,
+      firstSeq: report.headSeq + 1,
+      time: Date.now(),
+      frames: [encodeRecord({ v: 0, kind: 'state', seq: report.headSeq + 1, prev: report.head!, hash: `sha384:${'1'.repeat(96)}`, key: 'k', value: 2 } as unknown as JournalRecord)],
+    });
+    appendFileSync(s.path, withHeader(bytes, { format: 3 }));
+    const size = statSync(s.path).size;
+    // The known limit: an unlocked read doesn't refuse; it stops at a header it can't decode.
+    expect((await a.store.get('k', { fresh: true }))?.value).toBe(1);
+    expect(a.store.journalMetrics().state).toBe('ok');
+    // The next write catches up under the lock, meets the batch and fails the copy; nothing is written.
+    const error = await a.store.commit({ put: { z: 1 } }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(JournalFailedError);
+    expect((error as JournalFailedError).failure.code).toBe('JOURNAL_NEWER_FORMAT');
+    expect((error as JournalFailedError).failure.message).toBe(
+      'MCPack: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.',
+    );
+    expect(a.store.journalMetrics().state).toBe('failed');
+    expect(statSync(s.path).size).toBe(size);
+    expect(a.logs[0]).toContain('written by a newer version of MCPack (format 3)');
+    // And a copy that starts now refuses at startup, the file untouched.
+    await a.store.close();
+    const t = await shared();
+    writeFileSync(t.path, raw);
+    appendFileSync(t.path, withHeader(bytes, { format: 3 }));
+    const before = readFileSync(t.path);
+    await expect(t.open()).rejects.toThrow(/written by a newer version of MCPack \(format 3\); this version reads formats 1 and 2/);
+    expect(readFileSync(t.path)).toEqual(before);
+  });
+
   it("T-J3 in process: a correctly chained batch under a copy's own writer number puts that copy in the failed state", async () => {
     const s = await shared();
     const a = await s.open();
@@ -545,6 +598,152 @@ describe('generations seen while catching up', () => {
     await t.open(5);
     await none.store.catchUp();
     expect(none.superseded).toEqual([]);
+  });
+});
+
+// ─── The generation fence (21A-04; draft 1.7 parts 1 to 3) ──────────────────
+
+/** How a newer generation becomes visible: its own `writer` record, or the `mcpack/writers` record a compaction writes in its place. */
+type WriterForm = 'writer' | 'mcpack/writers';
+const FORMS: readonly WriterForm[] = ['writer', 'mcpack/writers'];
+
+/** A copy of generation 2 starts (a `writer` record), or a state record restates it as a compaction does. */
+async function newerGeneration(s: Copies, form: WriterForm, generation = 2): Promise<void> {
+  if (form === 'writer') {
+    await s.open(generation);
+    return;
+  }
+  const writer = await s.open(1, { identity: { ...identityOf(1), generation: null } });
+  const restated = { v: 0, maxWriter: 40, generation, fingerprint: identityOf(generation).fingerprint };
+  expect(await writer.store.commit({ put: { [WRITERS_KEY]: restated } })).toEqual(OK);
+}
+
+/** A caller evidence record for the batches below. */
+function callerEvidence(decisionId: string, phase: 'authorized' | 'completed' | 'denied' | 'approval' | 'plan', outcome: 'allow' | 'deny') {
+  return buildCallerEvidence({
+    ts: 1_000_000,
+    phase,
+    decisionId,
+    principalKey: `hmac-sha384:k1:${'a'.repeat(96)}`,
+    role: 'agent',
+    tool: 'ping',
+    argHash: null,
+    outcome,
+    rulesFired: [],
+    planId: null,
+    holdId: null,
+    policyHash: POLICY,
+    facts: null,
+  });
+}
+
+/** The decision IDs of the evidence records on disk. */
+const decisionsOn = async (path: string): Promise<string[]> =>
+  (await recordsOn(path)).flatMap((r) => (r.kind === 'evidence' && 'decisionId' in r.record ? [String(r.record.decisionId)] : []));
+
+describe('supersession on either form of a writer record (1.7 part 1)', () => {
+  it.each(FORMS)('the unlocked catch-up a read makes learns of a newer generation from %s, once', async (form) => {
+    const s = await shared();
+    const a = await s.open(1);
+    await newerGeneration(s, form);
+    expect(a.store.supersededBy).toBeNull();
+    await a.store.catchUp();
+    expect(a.superseded).toEqual([2]);
+    expect(a.store.supersededBy).toBe(2);
+    await a.store.catchUp();
+    expect(a.superseded).toEqual([2]);
+  });
+
+  it.each(FORMS)("the writer's catch-up under the lock learns of it from %s, not before", async (form) => {
+    const s = await shared();
+    const a = await s.open(1);
+    a.locks.paused = true;
+    const queued = a.store.commitQueued({ put: { 'test/k': 1 } });
+    // The flush has passed its unlocked catch-up and waits for the lock; only then does the newer generation land.
+    await vi.waitFor(() => expect(a.locks.pausedTries).toBeGreaterThan(0));
+    await newerGeneration(s, form);
+    expect(a.superseded).toEqual([]);
+    a.locks.paused = false;
+    expect(await queued.durable).toMatchObject(OK);
+    expect(a.superseded).toEqual([2]);
+    expect(a.store.supersededBy).toBe(2);
+  });
+
+  it('two copies of one generation, and a copy with no generation, supersede nothing', async () => {
+    const s = await shared();
+    const a = await s.open(2);
+    await s.open(2);
+    const t = await shared();
+    const none = await t.open(1, { identity: { ...identityOf(1), generation: null } });
+    await newerGeneration(t, 'mcpack/writers', 9);
+    await a.store.catchUp();
+    await none.store.catchUp();
+    expect([a.superseded, none.superseded]).toEqual([[], []]);
+  });
+});
+
+describe('the fence under the lock (1.7 parts 2 and 3)', () => {
+  /** A copy of generation 1 whose flush is queued behind a paused lock, with `batches` queued; then the newer generation lands. */
+  async function queuedThenSuperseded(form: WriterForm, batches: Parameters<FileStateStore['commitQueued']>[0][]) {
+    const s = await shared();
+    const a = await s.open(1);
+    a.locks.paused = true;
+    const queued = batches.map((batch) => a.store.commitQueued(batch));
+    await vi.waitFor(() => expect(a.locks.pausedTries).toBeGreaterThan(0));
+    await newerGeneration(s, form);
+    a.locks.paused = false;
+    const durable = (await Promise.all(queued.map((q) => q.durable))).map((r) => (r.ok ? 'ok' : r.conflict));
+    return { s, a, durable };
+  }
+
+  it.each(FORMS)('a batch that lets a call run, queued before the copy learnt of the newer generation, fails superseded and is never written (%s)', async (form) => {
+    const { s, durable } = await queuedThenSuperseded(form, [
+      withRecords({ put: { 'test/k': 1 } }, { evidence: [callerEvidence('dec_authorized', 'authorized', 'allow')] }),
+      withRecords({ put: {} }, { evidence: [callerEvidence('dec_completed', 'completed', 'allow')] }),
+      withRecords({ put: {} }, { evidence: [callerEvidence('dec_denied', 'denied', 'deny')] }),
+      { put: { 'test/plain': 1 } },
+    ]);
+    expect(durable).toEqual(['superseded', 'ok', 'ok', 'ok']);
+    expect(await decisionsOn(s.path)).toEqual(expect.arrayContaining(['dec_completed', 'dec_denied']));
+    expect(await decisionsOn(s.path)).not.toContain('dec_authorized');
+    expect(stateKeys(await recordsOn(s.path))).not.toContain('test/k');
+    expect(stateKeys(await recordsOn(s.path))).toContain('test/plain');
+  });
+
+  it.each(FORMS)('a state-writing approval or dead-letter record, and a plan refusal that writes state, fail superseded; evidence-only ones are written (%s)', async (form) => {
+    const { s, a, durable } = await queuedThenSuperseded(form, [
+      withRecords({ put: { 'test/hold': 2 } }, { evidence: [callerEvidence('dec_deny_state', 'approval', 'deny')] }),
+      withRecords({ put: { 'test/dead': 2 } }, { evidence: [callerEvidence('dec_dead_state', 'approval', 'allow')] }),
+      withRecords({ put: { 'test/admission': 19 } }, { evidence: [callerEvidence('dec_plan_token', 'plan', 'deny')] }),
+      withRecords({ put: {} }, { evidence: [callerEvidence('dec_deny_only', 'approval', 'deny')] }),
+      withRecords({ put: {} }, { evidence: [callerEvidence('dec_plan_only', 'plan', 'deny')] }),
+    ]);
+    expect(durable).toEqual(['superseded', 'superseded', 'superseded', 'ok', 'ok']);
+    const decisions = await decisionsOn(s.path);
+    expect(decisions).toEqual(expect.arrayContaining(['dec_deny_only', 'dec_plan_only']));
+    for (const id of ['dec_deny_state', 'dec_dead_state', 'dec_plan_token']) expect(decisions).not.toContain(id);
+    expect(stateKeys(await recordsOn(s.path))).not.toEqual(expect.arrayContaining(['test/hold']));
+    // The copy is superseded for good: a batch it queues later fails the same way.
+    expect(await a.store.commit(withRecords({ put: {} }, { evidence: [callerEvidence('dec_later', 'authorized', 'allow')] }))).toEqual({
+      ok: false,
+      conflict: 'superseded',
+    });
+    expect(a.store.journalMetrics().state).toBe('ok');
+  });
+
+  it('a batch that depends on a fenced one fails with it (the cascade), and a copy that is not superseded fences nothing', async () => {
+    const s = await shared();
+    const a = await s.open(1);
+    expect(await a.store.commit(withRecords({ put: { 'test/k': 1 } }, { evidence: [callerEvidence('dec_fine', 'authorized', 'allow')] }))).toEqual(OK);
+    a.locks.paused = true;
+    const first = a.store.commitQueued(withRecords({ put: { 'test/c': 1 } }, { evidence: [callerEvidence('dec_first', 'authorized', 'allow')] }));
+    const second = a.store.commitQueued({ expect: { 'test/c': 0 }, put: { 'test/c': 2 } });
+    await vi.waitFor(() => expect(a.locks.pausedTries).toBeGreaterThan(0));
+    await newerGeneration(s, 'writer');
+    a.locks.paused = false;
+    expect(await first.durable).toEqual({ ok: false, conflict: 'superseded' });
+    expect(await second.durable).toMatchObject({ ok: false });
+    expect(stateKeys(await recordsOn(s.path))).not.toContain('test/c');
   });
 });
 
@@ -796,6 +995,66 @@ describe('waiting for locks', () => {
     await lock.close();
     await expect(probeExclusiveInChild(file)).resolves.toBe('acquired');
     expect(await lock.acquire()).toBe(false);
+  });
+
+  it("I-worker (21A-fix1): the hand-over lasts until the worker's thread exits: a second worker is refused while one lives, held or not; after its exit (a close or a failure) the next worker takes the file, one descriptor at a time", async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const file = join(locks.dir, 'write.lock');
+    /** This process's descriptors of the write lock file (Linux: /proc/self/fd); elsewhere nothing is checked. */
+    const expectDescriptors = (n: number): void => {
+      if (process.platform !== 'linux') return;
+      const target = realpathSync(file);
+      const fds = readdirSync('/proc/self/fd').filter((fd) => {
+        try {
+          return realpathSync(join('/proc/self/fd', fd)) === target;
+        } catch {
+          return false;
+        }
+      });
+      expect(fds).toHaveLength(n);
+    };
+    // Nothing handed over: nothing to hand back.
+    expect(() => locks.handBack('write')).toThrow(/isn't handed over/);
+    const first = createWriteLock({ locks, dir });
+    cleanups.push(() => first.close());
+    expect(await first.acquire()).toBe(true);
+    // While its worker lives the guard holds, whether the worker holds the lock or not.
+    expect(() => createWriteLock({ locks, dir })).toThrow(/already handed over/);
+    first.release();
+    expect(() => locks.handOver('write')).toThrow(/already handed over/);
+    expectDescriptors(1);
+    await first.close();
+    // Its thread exited, its connection with it: nothing in this process has the file open, and the lock is free.
+    expectDescriptors(0);
+    expect(await probeExclusiveInChild(file)).toBe('acquired');
+    const second = createWriteLock({ locks, dir });
+    cleanups.push(() => second.close());
+    expect(await second.acquire()).toBe(true);
+    expect(await probeExclusiveInChild(file)).toBe('blocked');
+    expectDescriptors(1);
+    expect(() => createWriteLock({ locks, dir })).toThrow(/already handed over/);
+    second.release();
+    await second.close();
+    expectDescriptors(0);
+    // A worker that fails (a lock file in WAL mode) exits, and hands the file back as it does.
+    const { DatabaseSync } = await import('node:sqlite');
+    const wal = new DatabaseSync(file);
+    wal.exec('PRAGMA journal_mode = WAL');
+    wal.close();
+    const failing = createWriteLock({ locks, dir });
+    cleanups.push(() => failing.close());
+    await expect(failing.acquire()).rejects.toThrow(/WAL mode/);
+    await failing.close();
+    expectDescriptors(0);
+    const after = createWriteLock({ locks, dir });
+    cleanups.push(() => after.close());
+    await expect(after.acquire()).rejects.toThrow(/WAL mode/);
+    await after.close();
+    // After close the lock files hand nothing back.
+    locks.close();
+    expect(() => locks.handBack('write')).not.toThrow();
   });
 
   it('I-worker: a busy lock waits, times out, aborts and gives back a lock taken after the abort; a contended acquisition says so; close mid-wait', async () => {
@@ -1186,10 +1445,16 @@ describe('catch-up: failures under the lock, stop conditions, re-validation', ()
     // An `authorized` record lets a call run: ordinary (19-09), so refused while draining; state alone passes.
     expect(await store.commit({ put: { [`${EVIDENCE_PREFIX}dec_drain`]: { phase: 'authorized', outcome: 'allow' } } })).toEqual({
       ok: false,
-      conflict: EVIDENCE_UNAVAILABLE,
+      conflict: 'superseded',
     });
+    // 21A-04 (1.7 part 3): an approver's decision that writes state is fenced, whatever its outcome; one that only records a refusal isn't.
+    expect(await store.commit({ put: { 'holds/h': { s: 1 }, [`${EVIDENCE_PREFIX}dec_deny`]: { phase: 'approval', outcome: 'deny' } } })).toEqual({
+      ok: false,
+      conflict: 'superseded',
+    });
+    expect(await store.commit({ put: { [`${EVIDENCE_PREFIX}dec_refused`]: { phase: 'approval', outcome: 'deny' } } })).toEqual({ ok: true });
     expect(await store.commit({ put: { k: 1 } })).toEqual({ ok: true });
-    expect(committed).toHaveLength(1);
+    expect(committed).toHaveLength(2);
   });
 
   it('yieldHandoff below a millisecond spins on the default clock', async () => {
@@ -1288,7 +1553,7 @@ async function servedDeployment(): Promise<Served> {
         journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
       };
       const built = createBuildBackend(tools());
-      const assembled = assemble(config, {
+      const assembled = assembleEnforcing(config, {
         // A backend with close, as wrap and proxy mode have.
         backend: { call: (name, args, ctx) => built.backend.call(name, args, ctx), close: async () => undefined },
         toolDefinitions: built.toolDefinitions,

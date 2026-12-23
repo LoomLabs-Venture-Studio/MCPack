@@ -29,6 +29,8 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { HEALTHY_IO_SOURCE } from './enforce.js';
+import { completeLines } from './complete-lines.js';
 
 /** The repository's built package. */
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
@@ -65,7 +67,8 @@ export interface JournalDeployment {
   readonly holdSweepMs: number;
   /** Every line the counting upstream logged, across processes. */
   upstream(): UpstreamLine[];
-  start(): Promise<JournalProcess>;
+  /** `dist`: another built package (a `file:` URL ending in `/`; 21A-02's `priorBuildDist`), default this checkout's `dist/`. */
+  start(options?: { readonly dist?: string }): Promise<JournalProcess>;
 }
 
 const CHILD = String.raw`
@@ -113,9 +116,17 @@ const rulebook = {
 writeFileSync(cfg.manifestFile, JSON.stringify({
   mcpackManifest: 1, deployment: { id: 'restart', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
-}));
+}), { mode: 0o600 });
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
-const developer = { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' };
+// B-21A-4 (21A-11): enforce mode has no developer approver; a separate, verified approver decides, placed by the
+// role mapping's rules.
+const approverIssuer = 'https://approver-issuer.test';
+const approver = {
+  kind: 'verified', issuer: approverIssuer, subject: 'separate-approver', clientId: 'separate-approver-app', tenant: 'local',
+  delegation: [], scopes: [],
+  quotaKey: JSON.stringify([approverIssuer, 'local', 'separate-approver', 'separate-approver-app']),
+  userKey: JSON.stringify([approverIssuer, 'separate-approver']),
+};
 const assembled = assemble(
   {
     roles: { agent: { tools: '*' }, approver: { tools: '*' } },
@@ -123,13 +134,17 @@ const assembled = assemble(
     keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
     manifest: { file: cfg.manifestFile, hash: loadManifest(cfg.manifestFile).hash },
     journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
-    developerApprover: { principal: developer, tokenFile: cfg.tokenFile },
+    roleMapping: [{ when: { issuer: approverIssuer, subject: 'separate-approver' }, role: 'approver' }],
+    // 21A-09a: this child enforces, through the internal seam (as journalIo is reached); no public option does this.
+    enforce: {
+      launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
+      declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
+    },
   },
-  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
+  { ...createBuildBackend(tools), serverInfo: { name: 'restart', version: '1.0.0' }, enforceIo: ${HEALTHY_IO_SOURCE}, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
 );
 started = await startAssembled(assembled);
 const caller = started.stdioPrincipal;
-const approver = started.developer.principal;
 const store = started.journal.store();
 const signal = new AbortController().signal;
 const text = (result) => (result.content ?? []).map((c) => c.text ?? '').join('');
@@ -199,20 +214,17 @@ export function journalDeployment(root: string, opts: { readonly holdSweepMs?: n
     holdSweepMs: opts.holdSweepMs ?? 200,
     upstream() {
       if (!existsSync(deployment.effectsFile)) return [];
-      return readFileSync(deployment.effectsFile, 'utf8')
-        .split('\n')
-        .filter((line) => line !== '')
+      return completeLines(readFileSync(deployment.effectsFile, 'utf8'))
         .map((line) => JSON.parse(line) as UpstreamLine);
     },
-    async start() {
+    async start(start = {}) {
       const configFile = join(root, 'child.json');
       writeFileSync(
         configFile,
         JSON.stringify({
-          dist: pathToFileURL(DIST).href,
+          dist: start.dist ?? pathToFileURL(DIST).href,
           journalDir: deployment.journalDir,
           manifestFile: join(root, 'manifest.json'),
-          tokenFile: join(root, 'developer-token'),
           effectsFile: deployment.effectsFile,
           holdSweepMs: deployment.holdSweepMs,
           keys,

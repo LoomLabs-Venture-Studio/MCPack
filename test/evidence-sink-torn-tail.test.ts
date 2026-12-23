@@ -2,7 +2,7 @@
  * The reference file sink's open after a crash (20-RV-8, the second reviewer #7): a torn tail the length of the tail window, cut
  * off a short valid line, leaves a valid file.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync as writeFileRaw } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,9 @@ import { sampleEvidenceRecords } from '../src/conformance/index.js';
 import { evidenceFileName, fileEvidenceSink } from '../src/evidence/file-sink.js';
 import { readFileSinkRecords } from '../src/evidence/file-sink-reader.js';
 import type { EvidenceRecord } from '../src/state/store.js';
+
+/** 21A-12b: the sink refuses a file with group or other access, so a test's files are private, as the sink's own are. */
+const writeFileSync = (path: Parameters<typeof writeFileRaw>[0], data: Parameters<typeof writeFileRaw>[1]): void => writeFileRaw(path, data, { mode: 0o600 });
 
 const dirs: string[] = [];
 afterEach(async () => {

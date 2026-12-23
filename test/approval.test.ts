@@ -28,6 +28,7 @@ import { DECIDE_ATTEMPTS } from '../src/approvals/queue.js';
 import { askCallerStatus, callerStatusFor } from '../src/approvals/caller-status.js';
 import { approverKeyOf, attestationRefusal, identityOverlap } from '../src/approvals/rule-ar.js';
 import type { ApprovalDecisionRequest } from '../src/approvals/rule-ar.js';
+import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import {
   actionDigestOf,
   DEFAULT_APPROVER_RESOURCE,
@@ -54,6 +55,9 @@ import { createGateClock, createMemoryStateStore } from '../src/state/memory-sto
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CallerEvidenceRecord, EvidenceRecord, GateEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext } from '../src/types.js';
+import { isFencedBatch } from '../src/evidence/buffer.js';
+import { JournalFailedError } from '../src/journal/fileops.js';
+import { ANSWERS, runRoute } from '../src/approver/routes.js';
 import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal, unreadablePrincipals } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, TestIssuer, toVerifiedToken } from './support/identity-kit.js';
@@ -134,6 +138,8 @@ interface FixtureInput {
   readonly callerStatusTimeoutMs?: number;
   /** Put a wrapper between the gate and the memory store. */
   readonly wrap?: (memory: MemoryStateStore) => StateStore;
+  /** A configured risk engine (21A-16a). */
+  readonly riskEngine?: RiskEngine;
 }
 
 const gates: Gate[] = [];
@@ -186,6 +192,7 @@ function fixture(input: FixtureInput = {}) {
     ...(input.developerApprover === undefined ? {} : { developerApprover: input.developerApprover }),
     ...(input.approverResource === undefined ? {} : { approverResource: input.approverResource }),
     ...(input.callerStatusTimeoutMs === undefined ? {} : { callerStatusTimeoutMs: input.callerStatusTimeoutMs }),
+    ...(input.riskEngine === undefined ? {} : { riskEngine: input.riskEngine }),
   };
   const gate = createGate(options);
   gates.push(gate);
@@ -718,7 +725,7 @@ describe('identity scoping (AP-15, AP-16)', () => {
     ...extra,
   });
   const identity = (issuers: TrustedIssuerConfig[]) =>
-    snapshotIdentityConfig({ issuers, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } } as IdentityConfig, { mode: 'enforce' });
+    snapshotIdentityConfig({ issuers, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } } as IdentityConfig);
   const mapped = async (
     issuer: TestIssuer,
     claims: Json,
@@ -817,7 +824,6 @@ describe('identity scoping (AP-15, AP-16)', () => {
           resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
           issuerMetadata: { [issuerA.issuer]: { subjectTypesSupported: ['pairwise'] } },
         } as unknown as IdentityConfig,
-        { mode: 'enforce' },
       ),
     ).toThrow(/^MCPack: /);
   });
@@ -1675,5 +1681,247 @@ describe('handle.approvals: an approver from outside goes through the identity c
     await f.idle();
     expect(f.calls).toHaveLength(1);
     expect((await f.record(holdId)).status).toBe('completed');
+  });
+});
+
+// ─── 21A-08b: D9 and the generation fence at every approver committer (draft 2.7's table, last column) ───
+
+/** The conflicts a commit the journal can't take answers, as a test store throws or returns them. */
+const JOURNAL_CAUSES = [
+  'evidence_unavailable:buffer',
+  'evidence_unavailable:disk',
+  'evidence_unavailable:failed',
+  'journal_failed',
+  'durable_timeout',
+  'superseded',
+] as const;
+
+/** A store that answers `cause` to every batch `isFencedBatch` fences (an approver's decision, a run's reservation). */
+const armed = { on: false };
+afterEach(() => {
+  armed.on = false;
+});
+const failing = (cause: (typeof JOURNAL_CAUSES)[number], when: (batch: CommitBatch) => boolean = isFencedBatch) => (memory: MemoryStateStore): StateStore =>
+  ({
+    durability: memory.durability,
+    sharing: memory.sharing,
+    clock: memory.clock,
+    open: () => memory.open(),
+    get: (k: string, o?: { readonly fresh?: boolean }) => memory.get(k, o),
+    scan: (p: string, o?: { readonly limit?: number }) => memory.scan(p, o),
+    close: () => memory.close(),
+    async commit(batch: CommitBatch, o?: { readonly durable?: boolean }) {
+      if (!armed.on || !when(batch)) return memory.commit(batch, o);
+      if (cause === 'journal_failed') throw new JournalFailedError({ op: 'append', code: 'EIO' } as never);
+      return { ok: false, conflict: cause };
+    },
+  }) as unknown as StateStore;
+
+const UNAVAILABLE_DECISION = { ok: false, reason: 'journal_unavailable' } as const;
+
+describe('an approver decision the journal can not take answers journal_unavailable (21A-08b)', () => {
+  it.each(JOURNAL_CAUSES)('%s: an approval (the run\'s reservation) answers journal_unavailable; nothing runs; the hold stays pending; the API answers 503 with its fixed body', async (cause) => {
+    const f = fixture({ wrap: failing(cause) });
+    const holdId = await f.held(await f.planHandle());
+    const before = await f.record(holdId);
+    armed.on = true;
+    expect(await f.decide(BOB, holdId, 'approve')).toEqual(UNAVAILABLE_DECISION);
+    const statementDigest = before.statementDigest;
+    const answer = await runRoute(f.gate.approvals, BOB, { name: 'decision', holdId }, { decision: 'approve', statementDigest });
+    expect(answer).toBe(ANSWERS.journalUnavailable);
+    expect([answer.status, answer.body]).toEqual([503, '{"error":"journal_unavailable"}']);
+    await f.idle();
+    expect(f.calls).toHaveLength(0);
+    expect(await f.record(holdId)).toEqual(before);
+  });
+
+  it.each(JOURNAL_CAUSES)('%s: a denial of a call hold answers journal_unavailable; the hold is pending and its sealed request is kept', async (cause) => {
+    const f = fixture({ wrap: failing(cause) });
+    const holdId = await f.held(await f.planHandle());
+    const before = await f.record(holdId);
+    const request = requestKeyOf(holdKeyOf(f.content, holdId));
+    armed.on = true;
+    expect(await f.decide(BOB, holdId, 'deny')).toEqual(UNAVAILABLE_DECISION);
+    const answer = await runRoute(f.gate.approvals, BOB, { name: 'decision', holdId }, { decision: 'deny', statementDigest: before.statementDigest });
+    expect([answer.status, answer.body]).toEqual([503, '{"error":"journal_unavailable"}']);
+    expect(await f.record(holdId)).toEqual(before);
+    expect(await f.memory.get(request)).toBeDefined();
+  });
+
+  it.each(JOURNAL_CAUSES)('%s: a denial of a plan hold answers journal_unavailable; the hold and its plan are unchanged', async (cause) => {
+    const f = fixture({ wrap: failing(cause) });
+    const reply = await f.declare(ALICE, ['issue_refund', 'export_customers'], { limits: { issue_refund: { max_calls: 25 }, export_customers: { max_calls: 25 } } });
+    const holdId = reply.hold_id as string;
+    const before = await f.record<PlanHoldRecord>(holdId);
+    const plans = await f.scan<PlanRecord>('plan/');
+    armed.on = true;
+    expect(await f.decide(BOB, holdId, 'deny')).toEqual(UNAVAILABLE_DECISION);
+    expect(await f.record<PlanHoldRecord>(holdId)).toEqual(before);
+    expect(await f.scan<PlanRecord>('plan/')).toEqual(plans);
+  });
+
+  it('a decision a superseded copy refuses for its own reasons still writes its refusal record (a refusal that only writes evidence is not fenced)', async () => {
+    const f = fixture({ wrap: failing('superseded') });
+    const holdId = await f.held(await f.planHandle());
+    armed.on = true;
+    expect(await f.decide(CAROL, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.evidence()).filter((e) => e.phase === 'approval').map((e) => e.rulesFired)).toEqual([['approval.role']]);
+  });
+
+  it('a start batch that lands late leaves an executing hold with nothing running; the answer was journal_unavailable', async () => {
+    const queued: CommitBatch[] = [];
+    let memory!: MemoryStateStore;
+    const f = fixture({
+      wrap: (m) => {
+        memory = m;
+        const real = failing('durable_timeout', (b) => Object.keys(b.put).some((k) => k.startsWith('hold-grant/')))(m);
+        return { ...real, get: real.get.bind(real), scan: real.scan.bind(real), commit: async (b: CommitBatch, o?: never) => (queued.push(b), real.commit(b, o)) } as unknown as StateStore;
+      },
+    });
+    const holdId = await f.held(await f.planHandle());
+    armed.on = true;
+    expect(await f.decide(BOB, holdId, 'approve')).toEqual(UNAVAILABLE_DECISION);
+    const start = queued.find((b) => Object.keys(b.put).some((k) => k.startsWith('hold-grant/')))!;
+    expect(await memory.commit(start)).toMatchObject({ ok: true });
+    await f.idle();
+    expect(f.calls).toHaveLength(0);
+    expect((await f.record(holdId)).status).toBe('executing');
+  });
+
+  it('a late-landed call hold is approved and runs once; a retry after that makes a fresh hold (the documented limit)', async () => {
+    const landed: CommitBatch[] = [];
+    let memory!: MemoryStateStore;
+    let timeout = false;
+    const f = fixture({
+      wrap: (m) => {
+        memory = m;
+        return {
+          durability: m.durability, sharing: m.sharing, clock: m.clock, open: () => m.open(), get: m.get.bind(m), scan: m.scan.bind(m), close: () => m.close(),
+          commit: async (b: CommitBatch, o?: never) => {
+            if (timeout && Object.keys(b.put).some((k) => k.startsWith('hold/'))) {
+              landed.push(b);
+              return { ok: false, conflict: 'durable_timeout' };
+            }
+            return m.commit(b, o);
+          },
+        } as unknown as StateStore;
+      },
+    });
+    const handle = await f.planHandle();
+    timeout = true;
+    const args = { invoice_id: 'inv-42', amount: 20_000, plan_handle: handle };
+    const first = await f.call(ALICE, 'issue_refund', args);
+    expect(first.isError).toBe(true);
+    expect(plain(textOf(first))).toMatch(/^UNAVAILABLE: /);
+    timeout = false;
+    expect(await memory.commit(landed[0]!)).toMatchObject({ ok: true });
+    const [[, hold]] = await f.scan<CallHoldRecord>('hold/');
+    expect(hold.status).toBe('pending');
+    const holdId = (await f.events()).find((e) => e.type === 'hold.created')!.holdId;
+    expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await f.idle();
+    expect(f.calls).toHaveLength(1);
+    // The dedupe entry is gone with the approval: a retry makes a fresh hold, not a second run.
+    const retried = json(await f.call(ALICE, 'issue_refund', args));
+    expect(retried.status).toBe('held');
+    expect(retried.hold_id).not.toBe(holdId);
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it('the gate counts an UNAVAILABLE call as denied, not held', async () => {
+    const f = fixture({ wrap: failing('durable_timeout', (b) => Object.keys(b.put).some((k) => k.startsWith('hold/'))) });
+    const handle = await f.planHandle();
+    armed.on = true;
+    const answer = await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: handle });
+    expect(plain(textOf(answer))).toMatch(/^UNAVAILABLE: /);
+    expect(f.gate.decisionMetrics()).toMatchObject({ held: 0, denied: 1 });
+  });
+});
+
+// ─── Alternates only under the rule's own role (21A-16a; contracts draft 4, N6) ───
+
+describe('alsoApprovedBy applies only to a hold of the rule\'s own role (21A-16a)', () => {
+  /** An engine that holds `issue_refund` for `state.role`, with `risk.a`, while `state.on`. */
+  const holdingEngine = () => {
+    const state = { on: true, role: 'lead' };
+    const engine: RiskEngine = {
+      name: 'role-engine',
+      version: '1',
+      evaluateCall(ctx) {
+        const base = { decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'role-engine', version: '1' }, scores: {} };
+        return state.on
+          ? ({ ...base, outcome: 'hold', rulesFired: [{ id: 'risk.a' }], hold: { reason: 'test', approverRole: state.role } } as Decision)
+          : ({ ...base, outcome: 'allow', rulesFired: [] } as Decision);
+      },
+    };
+    return { engine, state };
+  };
+  /** Rewrite a stored hold as a pre-21A (`v: 1`) record with `fields`. */
+  const asV1 = async (f: ReturnType<typeof fixture>, holdId: string, fields: Partial<CallHoldRecord>): Promise<void> => {
+    const key = holdKeyOf(f.content, holdId);
+    const found = (await f.memory.get<CallHoldRecord>(key))!;
+    const { holdRulesDigest: _digest, ...rest } = found.value;
+    const done = await f.memory.commit({ expect: { [key]: found.version }, put: { [key]: { ...rest, v: 1, holdRules: ['hold.threshold'], ...fields } } });
+    expect(done.ok).toBe(true);
+  };
+
+  it('an engine-chosen role approves alone: the controller may not approve a hold for lead, the lead may; the rule\'s own role keeps its alternate', async () => {
+    const { engine, state } = holdingEngine();
+    const f = fixture({ riskEngine: engine });
+    // The rule holds this refund for finance (alternate controller) and the engine for lead: two roles, refused.
+    const handle = await f.planHandle();
+    expect(plain(textOf(await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: handle })))).toBe(GENERIC_REFUSAL_TEXT);
+    // Under threshold the rule allows; the engine alone holds, naming lead: its alternates are none.
+    const chosen = await f.held(handle, 5_000, 'inv-43');
+    expect(await f.record(chosen)).toMatchObject({ v: 2, approverRole: 'lead', alsoApprovedBy: [] });
+    expect(await f.decide(DAVE, chosen, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    expect(await f.gate.approvals.get(DAVE, chosen)).toBeUndefined();
+    expect(await f.gate.approvals.get(CAROL, chosen)).toBeDefined();
+    expect(await f.decide(CAROL, chosen, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await f.idle();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([5_000]);
+    // Both for the rule's own role: the controller may approve it, as before.
+    state.role = 'finance';
+    const own = await f.held(handle, 20_000, 'inv-44');
+    expect(await f.record(own)).toMatchObject({ v: 2, approverRole: 'finance', alsoApprovedBy: ['controller'] });
+    expect(await f.decide(DAVE, own, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await f.idle();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([5_000, 20_000]);
+  });
+
+  it('a hold for different roles from the rule and the engine is refused hold.approvers_incompatible and records both sources\' IDs', async () => {
+    const { engine } = holdingEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle();
+    const reply = await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: handle });
+    expect(plain(textOf(reply))).toBe(GENERIC_REFUSAL_TEXT);
+    const [denied] = (await f.evidence()).filter((e) => e.phase === 'denied');
+    expect(denied!.rulesFired).toEqual(['hold.approvers_incompatible', 'hold.threshold', 'risk.a']);
+    expect((await f.scan('hold/')).filter(([, v]) => (v as { kind: string }).kind === 'call')).toHaveLength(0);
+  });
+
+  it('a v: 1 hold grants its rule\'s alternates only under the rule\'s own role: a hold for another role refuses the alternate; the rule\'s own role accepts it', async () => {
+    const f = fixture();
+    const handle = await f.planHandle();
+    const other = await f.held(handle, 20_000, 'inv-50');
+    await asV1(f, other, { approverRole: 'lead', alsoApprovedBy: ['controller'] });
+    expect(await f.decide(DAVE, other, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    expect(await f.gate.approvals.get(DAVE, other)).toBeUndefined();
+    const own = await f.held(handle, 20_000, 'inv-51');
+    await asV1(f, own, {});
+    expect(await f.gate.approvals.get(DAVE, own)).toBeDefined();
+    expect((await f.gate.approvals.list(DAVE, { status: 'pending' })).holds).toHaveLength(1);
+  });
+
+  it('a v: 1 executing or uncertain hold for another role is not shown to an alternate approver', async () => {
+    const f = fixture();
+    const handle = await f.planHandle();
+    for (const status of ['executing', 'uncertain'] as const) {
+      const holdId = await f.held(handle, 20_000, status === 'executing' ? 'inv-60' : 'inv-61');
+      const execution = { id: 'exe_x', attempt: 1, startedAt: f.now(), reservedAt: f.now(), deadline: f.now() + 60_000, outcome: status === 'executing' ? 'running' : 'uncertain', opKey: 'op/x' };
+      await asV1(f, holdId, { status, approverRole: 'lead', alsoApprovedBy: ['controller'], executions: [execution as never] });
+      expect(await f.gate.approvals.get(DAVE, holdId)).toBeUndefined();
+      expect(await f.gate.approvals.get(CAROL, holdId)).toBeDefined();
+    }
   });
 });

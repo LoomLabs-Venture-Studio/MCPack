@@ -1,0 +1,467 @@
+/**
+ * The separate-user harness (plan 21A-25), checked where it can be without a runner.
+ *
+ * The `separate-user` CI job is the evidence the board reads before it sets `sameUserCheckReady`; it creates accounts
+ * and installs files, so it runs only on a throwaway runner. These tests check the rest:
+ * - the self-check: `SUDO_VECTORS` is the contracts draft's vectors table, the sets are the documented ones, the query
+ *   builders and answer readers are right, and every compared case gives its expected status through the check's code;
+ * - every script refuses to run for real outside a CI runner as root (exit 2), whatever it was asked;
+ * - the dry runs print what the job would do and change nothing outside the staging root;
+ * - the job itself runs every leg, skips nothing (no `continue-on-error`, no `|| true`) and has the self-test;
+ * - on Linux, a full dry run: the installer places the files under a staging root, and the flow (an approval through
+ *   the TLS proxy, the failover, the ledger and the auditor) and the declared program pass through MCPack's check seam;
+ *   the view-differs self-test fails the flow. The gate runs from `dist/` (build first).
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import type { SpawnSyncReturns } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { IDENTITY, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
+import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
+import { selfCheck } from './harness/separate-user/self-check.js';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const HARNESS = join(ROOT, 'test/harness/separate-user');
+const LOADER = join(ROOT, 'node_modules/tsx/dist/loader.mjs');
+const FIXTURE_LAUNCHER = readFileSync(join(ROOT, 'test/fixtures/enforce/mcpack-gate-launcher'), 'utf8');
+/** Every multi-process test waits at least 30 s; the full dry run, three minutes. */
+const SLOW_MS = 180_000;
+const SCRIPT_MS = 60_000;
+
+/** The environment without `CI` (and without the workspace): every script must refuse, whoever runs the tests. */
+function outsideCi(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.CI;
+  delete env.GITHUB_WORKSPACE;
+  delete env.GITHUB_STEP_SUMMARY;
+  return env;
+}
+
+function run(argv: readonly string[], env: NodeJS.ProcessEnv = outsideCi()): SpawnSyncReturns<string> {
+  return spawnSync(argv[0]!, argv.slice(1), { encoding: 'utf8', env, cwd: ROOT, timeout: SLOW_MS });
+}
+
+const tsx = (file: string, ...args: string[]): string[] => [process.execPath, '--import', LOADER, join(HARNESS, file), ...args];
+const shell = (file: string, ...args: string[]): string[] => ['/bin/bash', join(HARNESS, file), ...args];
+const isRoot = process.getuid?.() === 0;
+
+describe('the self-check', () => {
+  it.each(selfCheck().map((item) => [item.name, item.problems] as const))('%s', (_name, problems) => {
+    expect(problems).toEqual([]);
+  });
+});
+
+describe('every script refuses to run for real outside a CI runner as root (exit 2)', () => {
+  const refusals: [string, string[], RegExp][] = [
+    ['setup-accounts.sh', shell('setup-accounts.sh'), /setup-accounts: this creates accounts; it runs only on a CI runner as root/],
+    ['install-fixture.sh', shell('install-fixture.sh'), /install-fixture: this installs into \/usr, \/opt, \/srv and \/etc\/sudoers\.d; it runs only on a CI runner as root/],
+    ['prepare-runner.sh proof', shell('prepare-runner.sh', 'proof'), /prepare-runner: proof changes or judges the installed layout; it runs only on a CI runner as root/],
+    ['prepare-runner.sh tighten', shell('prepare-runner.sh', 'tighten'), /prepare-runner: tighten changes or judges the installed layout; it runs only on a CI runner as root/],
+    ['prepare-runner.sh trees', shell('prepare-runner.sh', 'trees'), /prepare-runner: trees changes or judges the installed layout; it runs only on a CI runner as root/],
+    ['policy-vectors.ts --native-forms', tsx('policy-vectors.ts', '--native-forms'), /policy-vectors: --native-forms changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
+    ['policy-vectors.ts --run', tsx('policy-vectors.ts', '--run'), /policy-vectors: --run changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
+    ['enforce-example.ts stage', tsx('enforce-example.ts', 'stage'), /enforce-example: stage installs into \/ unless --dry-run; it runs only on a CI runner as root/],
+    ['enforce-example.ts run --leg flow', tsx('enforce-example.ts', 'run', '--leg', 'flow'), /enforce-example: run starts processes as other accounts .* it runs only on a CI runner as root/],
+  ];
+
+  it.each(refusals)('%s, without CI=true', (_name, argv, message) => {
+    const result = run(argv);
+    expect(result.status).toBe(2);
+    expect(`${result.stdout}${result.stderr}`).toMatch(message);
+  }, SCRIPT_MS);
+
+  // With CI=true but not root (never run as root: then CI=true would let the scripts act).
+  it.skipIf(isRoot).each(refusals)('%s, with CI=true as a user other than root', (_name, argv, message) => {
+    const result = run(argv, { ...outsideCi(), CI: 'true' });
+    expect(result.status).toBe(2);
+    expect(`${result.stdout}${result.stderr}`).toMatch(message);
+  }, SCRIPT_MS);
+
+  it('enforce-example.ts refuses an unknown leg, a fault on a leg other than flow, and a dry run with no root', () => {
+    for (const args of [
+      ['run', '--leg', 'nope'],
+      ['run', '--leg', 'installed', '--fault', 'view-differs'],
+      ['run', '--leg', 'flow', '--fault', 'nope'],
+      ['run', '--leg', 'flow', '--dry-run'],
+      ['stage', '--dry-run'],
+      ['--role', 'nobody'],
+    ]) {
+      const result = run(tsx('enforce-example.ts', ...args));
+      expect(result.status, args.join(' ')).toBe(2);
+      expect(result.stdout, args.join(' ')).toMatch(/^usage: enforce-example\.ts /);
+    }
+  }, SCRIPT_MS);
+});
+
+describe('the dry runs print what the job would do', () => {
+  it('setup-accounts.sh --dry-run lists the four accounts and the two groups, and runs nothing', () => {
+    const result = run(shell('setup-accounts.sh', '--dry-run'));
+    expect(result.status).toBe(0);
+    const lines = result.stdout.split('\n');
+    for (const account of ['mcpack-gate', 'mcpack-agent', 'mcpack-approver', 'mcpack-admin']) {
+      expect(lines.some((line) => line.startsWith('accounts: (dry run, not run) useradd --system ') && line.endsWith(` ${account}`))).toBe(true);
+    }
+    expect(lines).toContain('accounts: (dry run, not run) groupadd --system mcpack-admins');
+    expect(lines).toContain('accounts: (dry run, not run) groupadd --system mcpack-wheel');
+    expect(result.stdout).toContain('--home-dir /srv/mcpack-gate --no-create-home --shell /usr/sbin/nologin mcpack-gate');
+    expect(result.stdout).toContain('--groups mcpack-admins,mcpack-wheel mcpack-admin');
+    expect(lines.filter((line) => line.startsWith('accounts: ') && !line.includes('(dry run, not run)') && !line.includes('no --workspace'))).toEqual([]);
+  }, SCRIPT_MS);
+
+  it('install-fixture.sh --dry-run needs an existing --root', () => {
+    const result = run(shell('install-fixture.sh', '--dry-run'));
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--dry-run needs --root <an existing directory>');
+  }, SCRIPT_MS);
+
+  it('policy-vectors.ts --dry-run: each compared case staged under its own root, its questions, and the sudo.conf case', () => {
+    const result = run(tsx('policy-vectors.ts', '--dry-run'));
+    expect(result.status).toBe(0);
+    const cases = comparedCases();
+    expect(cases.every((item) => !PARSER_ONLY.includes(item.vector.n))).toBe(true);
+    for (const item of cases) {
+      expect(result.stdout).toContain(`vector ${item.vector.n} (${item.case.label}): stage `);
+    }
+    expect(result.stdout).toContain(`/usr/bin/sudo -n -l -U mcpack-agent -u mcpack-gate ${PROBE_PATH}`);
+    expect(result.stdout).toContain('/usr/bin/doas -C <root>/etc/doas.conf -u mcpack-gate');
+    expect(result.stdout).toMatch(/^sudo\.conf case: Plugin sudoers_policy sudoers\.so sudoers_file=<staged grant with arguments>; expect mcpack unreadable and real sudo allowed for <L> x$/m);
+  }, SCRIPT_MS);
+});
+
+describe("the installer's pieces", () => {
+  it('the launcher is the fixture byte for byte on the runner; under a staging root only its three paths move', () => {
+    expect(launcherText(FIXTURE_LAUNCHER, '')).toBe(FIXTURE_LAUNCHER);
+    const moved = launcherText(FIXTURE_LAUNCHER, '/stage');
+    expect(moved).toContain('HOME=/stage/srv/mcpack-gate ');
+    expect(moved).toContain('cd /stage/srv/mcpack-gate ');
+    expect(moved).toContain(' /stage/usr/bin/node /stage/opt/mcpack-gate/gate.mjs');
+    expect(moved.replaceAll('/stage', '')).toBe(FIXTURE_LAUNCHER);
+    expect(() => launcherText('#!/bin/sh\nexit 0\n', '/stage')).toThrow(/doesn't hold .* exactly once/);
+  });
+
+  it("the layout: Q3's private directory under the gate's root-owned HOME, the journal's socket within it", () => {
+    const layout = layoutOf('');
+    expect(layout.home).toBe('/srv/mcpack-gate');
+    expect(layout.priv).toBe('/srv/mcpack-gate/private');
+    expect(layout.socket).toBe('/srv/mcpack-gate/private/journal/approver/approver.sock');
+    expect(layout.launcher).toBe('/usr/local/sbin/mcpack-gate-launcher');
+    expect(layout.grant).toBe('/etc/sudoers.d/mcpack-gate');
+    expect(() => layoutOf('/a b')).toThrow(/must have no space/);
+  });
+
+  it("the gate's package closure: both SDK packages and what they need, found as Node finds them", () => {
+    const closure = packageClosure(ROOT, ['@modelcontextprotocol/server', '@modelcontextprotocol/client']);
+    expect(closure).toEqual(expect.arrayContaining(['@modelcontextprotocol/server', '@modelcontextprotocol/client', '@modelcontextprotocol/core', 'zod']));
+    expect(closure).not.toContain('@llvs/mcpack');
+    expect(() => packageClosure(ROOT, ['mcpack-no-such-package'])).toThrow(/isn't installed/);
+  });
+
+  it("the identities gate.mjs reads are the harness's: three audiences on .invalid names", () => {
+    expect(Object.values(IDENTITY).filter((value) => value.startsWith('https://')).every((url) => new URL(url).hostname.endsWith('.invalid'))).toBe(true);
+  });
+});
+
+/** A job's text in ci.yml: from its key to the next job's, without comment lines (the next job's lead in among them). */
+function job(name: string): string {
+  const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const start = ci.indexOf(`\n  ${name}:\n`);
+  expect(start, `a ${name} job in .github/workflows/ci.yml`).toBeGreaterThan(-1);
+  const rest = ci.slice(start + 1);
+  const next = rest.slice(1).search(/^ {2}[a-z0-9-]+:$/m);
+  const text = next === -1 ? rest : rest.slice(0, next + 1);
+  return text
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+describe('the separate-user job', () => {
+  it('runs every step in order, OpenDoas required, and passes nothing by skipping', () => {
+    const text = job('separate-user');
+    expect(text).not.toMatch(/continue-on-error|\|\| true|if: /);
+    const order = [
+      'sudo apt-get install -y opendoas',
+      'test -u /usr/bin/doas',
+      'setup-accounts.sh --workspace "$GITHUB_WORKSPACE"',
+      'policy-vectors.ts --native-forms',
+      'install-fixture.sh --node "$(command -v node)"',
+      'prepare-runner.sh proof',
+      'prepare-runner.sh tighten',
+      'prepare-runner.sh trees',
+      'policy-vectors.ts --run',
+      'enforce-example.ts run --leg installed',
+      'enforce-example.ts run --leg flow\n',
+      'enforce-example.ts run --leg flow --fault view-differs',
+      'enforce-example.ts run --leg own-user',
+      'enforce-example.ts run --leg service',
+      'enforce-example.ts run --leg declared',
+    ];
+    const at = order.map((step) => text.indexOf(step));
+    expect(at.every((index) => index > -1), JSON.stringify(order.filter((_, i) => at[i] === -1))).toBe(true);
+    expect([...at].sort((a, b) => a - b)).toEqual(at);
+  });
+
+  it('prepares the runner after the install and before every leg, and never relaxes the check', () => {
+    const text = job('separate-user');
+    expect(text.indexOf('prepare-runner.sh proof')).toBeGreaterThan(text.indexOf('install-fixture.sh'));
+    expect(text.indexOf('prepare-runner.sh trees')).toBeLessThan(text.indexOf('enforce-example.ts run --leg installed'));
+    const script = readFileSync(join(HARNESS, 'prepare-runner.sh'), 'utf8');
+    expect(script).not.toMatch(/--skip|mode_ok|\|\| true\s*$/m);
+  });
+
+  it('the trees step proves the image is to blame from each package, tightens, re-checks, and never pipes into head', () => {
+    const script = readFileSync(join(HARNESS, 'prepare-runner.sh'), 'utf8');
+    const trees = script.slice(script.indexOf('  trees)\n'));
+    // The proof: the owning package (dpkg -S), the package's own listing (apt-get download, dpkg-deb -c).
+    for (const part of ['dpkg -S', 'apt-get download', 'dpkg-deb -c', 'SHIPPED-WRITABLE', 'NOT-LISTED', 'UNOWNED']) expect(trees, part).toContain(part);
+    // Tighten exactly the trees with hits, named; then look again with the same find.
+    expect(trees).toContain('chmod -R go-w "$tree"');
+    expect(trees).toContain('TIGHTENED $tree');
+    expect(trees.indexOf('dpkg-deb -c')).toBeLessThan(trees.indexOf('chmod -R'));
+    expect(trees.indexOf('chmod -R')).toBeLessThan(trees.indexOf('re-checked'));
+    expect(trees).toContain('find "$tree" -xdev ! -type l -perm /022');
+    // A long listing is never piped into `head` (SIGPIPE under pipefail made "echo: write error: Broken pipe").
+    expect(trees).not.toMatch(/\|\s*head\b/);
+  });
+
+  describe('the trees step against stand-ins for id, dpkg, apt-get and apt-cache (nothing real is installed or changed)', () => {
+    const INSTALLED = '5.38.2-3.2ubuntu0.7';
+    const CANDIDATE = '5.38.2-3.2ubuntu0.8';
+    const PKG = 'perl-modules-5.38';
+    const STUBS: Record<string, string> = {
+      id: 'echo 0',
+      chown: 'exit 0',
+      dpkg: `[ "$1" = -S ] || exit 2\nshift 2\nfor f in "$@"; do echo "${PKG}: $f"; done`,
+      'dpkg-query': `echo "${INSTALLED}"`,
+      'apt-cache': `echo "$3:"\necho "  Installed: ${INSTALLED}"\necho "  Candidate: \${STUB_CANDIDATE:-(none)}"`,
+      'dpkg-deb': 'cat "$2"',
+      'apt-get': [
+        'case "$1" in',
+        '  update) echo update >>"$STUB_LOG"; exit 0 ;;',
+        '  download) echo "download $2" >>"$STUB_LOG"',
+        '    case " $STUB_AVAILABLE " in *" ${2#*=} "*) cp "$STUB_LISTING_DIR/${2#*=}" "./${2%%=*}_${2#*=}.deb"; exit 0 ;; esac',
+        '    echo "E: Cannot find a source to download version ${2#*=} of ${2%%=*}:amd64" >&2; exit 100 ;;',
+        'esac',
+      ].join('\n'),
+    };
+
+    /** A tree with three entries the image made writable; `shipped` lists the paths each version's package ships. */
+    function trial(options: { available: string[]; candidate?: string; candidateOmits?: string; shippedMode?: string }) {
+      const base = realpathSync(mkdtempSync(join(tmpdir(), 'prr-')));
+      try {
+        const tree = join(base, 'tree');
+        mkdirSync(join(tree, 'sub'), { recursive: true });
+        writeFileSync(join(tree, 'a.pm'), 'a');
+        writeFileSync(join(tree, 'sub/b.pm'), 'b');
+        chmodSync(join(tree, 'a.pm'), 0o666);
+        chmodSync(join(tree, 'sub/b.pm'), 0o666);
+        chmodSync(join(tree, 'sub'), 0o777);
+        const bin = join(base, 'bin');
+        const listings = join(base, 'listings');
+        mkdirSync(bin);
+        mkdirSync(listings);
+        for (const [name, body] of Object.entries(STUBS)) {
+          writeFileSync(join(bin, name), `#!/bin/bash\n${body}\n`);
+          chmodSync(join(bin, name), 0o755);
+        }
+        const paths = [`${tree}/a.pm`, `${tree}/sub`, `${tree}/sub/b.pm`];
+        for (const version of [INSTALLED, CANDIDATE]) {
+          const lines = paths
+            .filter((path) => !(version === CANDIDATE && options.candidateOmits !== undefined && path.endsWith(`/${options.candidateOmits}`)))
+            .map((path) => `${path.endsWith('sub') ? 'drwxr-xr-x' : (options.shippedMode ?? '-rw-r--r--')} root/root 1 2024-01-01 00:00 .${path}`);
+          writeFileSync(join(listings, version), `${lines.join('\n')}\n`);
+        }
+        const summary = join(base, 'summary');
+        const log = join(base, 'apt.log');
+        writeFileSync(log, '');
+        const env = {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          CI: 'true',
+          GITHUB_STEP_SUMMARY: summary,
+          STUB_AVAILABLE: options.available.join(' '),
+          STUB_CANDIDATE: options.candidate ?? '',
+          STUB_LISTING_DIR: listings,
+          STUB_LOG: log,
+        };
+        if (options.candidate === undefined) delete (env as Record<string, string | undefined>).STUB_CANDIDATE;
+        const result = run(shell('prepare-runner.sh', 'trees', tree), env);
+        const mode = (path: string) => statSync(path).mode & 0o777;
+        return {
+          result,
+          output: `${result.stdout}${result.stderr}`,
+          summary: existsSync(summary) ? readFileSync(summary, 'utf8') : '',
+          downloads: readFileSync(log, 'utf8').split('\n').filter((line) => line.startsWith('download ')),
+          updated: readFileSync(log, 'utf8').includes('update'),
+          tightened: (mode(join(tree, 'a.pm')) & 0o022) === 0 && (mode(join(tree, 'sub')) & 0o022) === 0 && (mode(join(tree, 'sub/b.pm')) & 0o022) === 0,
+          untouched: mode(join(tree, 'a.pm')) === 0o666 && mode(join(tree, 'sub')) === 0o777 && mode(join(tree, 'sub/b.pm')) === 0o666,
+        };
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    }
+
+    it('the exact version is available: updates the index first, reads the installed version, tightens, re-checks', () => {
+      const t = trial({ available: [INSTALLED], candidate: CANDIDATE });
+      expect(t.result.status, t.output).toBe(0);
+      expect(t.updated).toBe(true);
+      expect(t.downloads).toEqual([`download ${PKG}=${INSTALLED}`]);
+      expect(t.output).not.toContain('no longer in the archive');
+      expect(t.output).toContain('proved: every entry');
+      expect(t.output).toContain('re-checked: no group- or other-writable entry is left');
+      expect(t.tightened).toBe(true);
+    });
+
+    it('the exact version is gone and the candidate is clean: says so (log and summary), tightens', () => {
+      const t = trial({ available: [CANDIDATE], candidate: CANDIDATE });
+      expect(t.result.status, t.output).toBe(0);
+      expect(t.downloads).toEqual([`download ${PKG}=${INSTALLED}`, `download ${PKG}=${CANDIDATE}`]);
+      const line = `proved against ${CANDIDATE}, the installed ${INSTALLED} is no longer in the archive`;
+      expect(t.result.stdout).toContain(line);
+      expect(t.summary).toContain(line);
+      expect(t.tightened).toBe(true);
+      expect(t.output).toContain('re-checked: no group- or other-writable entry is left');
+    });
+
+    it('the candidate does not ship a hit path: fails listing the path, tightens nothing', () => {
+      const t = trial({ available: [CANDIDATE], candidate: CANDIDATE, candidateOmits: 'sub/b.pm' });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toMatch(/NOT-LISTED\s+perl-modules-5\.38\s+\S+\/tree\/sub\/b\.pm/);
+      expect(t.output).toContain(`read the candidate ${CANDIDATE}'s listing, the installed ${INSTALLED} is no longer in the archive`);
+      expect(t.output).toContain('nothing is tightened');
+      expect(t.untouched).toBe(true);
+    });
+
+    it('the candidate ships a hit path writable: fails, tightens nothing', () => {
+      const t = trial({ available: [CANDIDATE], candidate: CANDIDATE, shippedMode: '-rw-rw-rw-' });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toContain('SHIPPED-WRITABLE');
+      expect(t.untouched).toBe(true);
+    });
+
+    it('neither version can be fetched: fails, nothing tightened', () => {
+      const t = trial({ available: [], candidate: CANDIDATE });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toContain(`cannot fetch ${PKG}=${INSTALLED} to read what it ships (nor its candidate ${CANDIDATE}); nothing is tightened`);
+      expect(t.untouched).toBe(true);
+    });
+
+    it('no candidate at all: fails as before', () => {
+      const t = trial({ available: [] });
+      expect(t.result.status, t.output).toBe(1);
+      expect(t.output).toContain(`cannot fetch ${PKG}=${INSTALLED} to read what it ships; nothing is tightened`);
+      expect(t.untouched).toBe(true);
+    });
+  });
+
+  it('the view-differs self-test expects exit 1 and finds its own FAIL line and detail', () => {
+    const text = job('separate-user');
+    expect(text).toContain('test "$code" -eq 1');
+    expect(text).toContain(`grep -qF "FAIL  approver  the approver's view of the hold is the sealed request" "$log"`);
+    expect(text).toContain(`grep -qF 'the view shows request {"tool":"issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}' "$log"`);
+  });
+
+  it('the macOS spike never gates CI, and is the only job that may fail as a whole', () => {
+    expect(job('separate-user-macos-spike')).toMatch(/^ {4}continue-on-error: true$/m);
+    const ci = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+    expect(ci.match(/^ {4}continue-on-error: true$/gm)).toHaveLength(1);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('a full dry run under a staging root (Linux; build first)', () => {
+  it(
+    "installs, then the flow and the declared program pass through MCPack's check seam; view-differs fails the flow",
+    () => {
+      // Never under /tmp (sticky, writable by all: the walk refuses it) nor the repository (its node_modules would be
+      // walked as an ancestor's). The approver socket's path must stay within 103 bytes: a short name.
+      const cache = join(homedir(), '.cache');
+      mkdirSync(cache, { recursive: true });
+      const stage = realpathSync(mkdtempSync(join(cache, 'msu-')));
+      try {
+        const install = run(shell('install-fixture.sh', '--dry-run', '--root', stage, '--node', process.execPath));
+        expect(install.status, `${install.stdout}${install.stderr}`).toBe(0);
+        expect(install.stdout).toContain(`install: (dry run, not run) /usr/sbin/visudo -cf ${stage}/root/mcpack-separate-user/sudoers-grant`);
+        expect(install.stdout).toContain(`install: drwx------ `);
+        expect(install.stdout).toMatch(/stage: the grant, for visudo: Defaults secure_path="\/usr\/bin:\/bin" \/ mcpack-agent ALL=\(mcpack-gate\) NOPASSWD: \S+\/usr\/local\/sbin\/mcpack-gate-launcher ""/);
+
+        const flow = run(tsx('enforce-example.ts', 'run', '--leg', 'flow', '--dry-run', '--root', stage));
+        expect(flow.status, flow.stdout).toBe(0);
+        expect(flow.stdout).not.toMatch(/^FAIL/m);
+        for (const line of [
+          /^PASS {2}gate {6}copy A's startup line: MCPack: enforce mode: the separate-OS-user check passed: /m,
+          /^PASS {2}approver {2}that token approving the hold: refused, self_approval \(rule AR\); nothing run$/m,
+          /^PASS {2}failover {2}copy B took the approver listener/m,
+          /^PASS {2}gate {6}copy B holds the drain duty: the sink holds the journal's last evidenceSeq \(\d+\) before B, the last copy, stops$/m,
+          /^PASS {2}ledger {4}issue_refund inv_1002: run on approval exactly once, by copy B/m,
+          /^PASS {2}auditor {3}readFileSinkRecords and verifyEvidenceChain: \d+ records from evidenceSeq 1 through the journal's last/m,
+          /^PASS {2}auditor {3}21A-05's four-way argHash line on hold hold_\S+: its held, approval, authorized and completed records carry one argHash/m,
+          /^PASS {2}auditor {3}mcpack journal verify --json --checkpoints: no damage, the checkpoints agree; 2 writer records/m,
+          /^PASS {2}secrets {3}none of the 4 secrets appears in any of the \d+ lines the roles printed$/m,
+        ]) {
+          expect(flow.stdout).toMatch(line);
+        }
+
+        const fault = run(tsx('enforce-example.ts', 'run', '--leg', 'flow', '--fault', 'view-differs', '--dry-run', '--root', stage));
+        expect(fault.status, fault.stdout).toBe(1);
+        expect(fault.stdout).toContain("FAIL  approver  the approver's view of the hold is the sealed request");
+        expect(fault.stdout).toContain('the view shows request {"tool":"issue_refund","args":{"amount":2500,"invoice_id":"inv_1002"}}');
+
+        const declared = run(tsx('enforce-example.ts', 'run', '--leg', 'declared', '--dry-run', '--root', stage));
+        expect(declared.status, declared.stdout).toBe(0);
+        expect(declared.stdout).toMatch(/^PASS {2}declared {2}a file writable by others in \S+ \(dry run: the script's folder\): startup refused by mode, naming it$/m);
+        expect(declared.stdout).toMatch(/^PASS {2}declared {2}the startup line says upstream declared /m);
+        expect(declared.stdout).toContain('PASS  declared  perl_echo through the gate: "perl says: hello from mcpack-agent"');
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
+    },
+    SLOW_MS * 2,
+  );
+
+  it(
+    "judges only the staging root: a host-like writable ancestor of Perl's folders is made right under the root, and the fault case still names the script's folder",
+    () => {
+      const cache = join(homedir(), '.cache');
+      mkdirSync(cache, { recursive: true });
+      const stage = realpathSync(mkdtempSync(join(cache, 'msu-')));
+      try {
+        // What GitHub's image does to /usr/share (and its like), simulated inside the root: each ancestor of the host's
+        // Perl library folders already exists, writable by others. Never a chmod of a real system directory.
+        const libraries = execFileSync('/usr/bin/perl', ['-MConfig', '-e', 'print "$Config{privlibexp}\n$Config{archlibexp}\n"'], { encoding: 'utf8' })
+          .split('\n')
+          .filter((line) => line !== '' && existsSync(line))
+          .map((line) => realpathSync(line));
+        expect(libraries.length).toBeGreaterThan(0);
+        for (const library of libraries) {
+          for (let path = dirname(library); path !== '/'; path = dirname(path)) {
+            mkdirSync(join(stage, path), { recursive: true });
+            chmodSync(join(stage, path), 0o777);
+          }
+        }
+        expect(statSync(join(stage, dirname(libraries[0]!))).mode & 0o022).not.toBe(0);
+
+        const install = run(shell('install-fixture.sh', '--dry-run', '--root', stage, '--node', process.execPath));
+        expect(install.status, `${install.stdout}${install.stderr}`).toBe(0);
+
+        // The declared program and every `code` path lie under the root, none writable by others.
+        const deployment = JSON.parse(readFileSync(join(stage, 'opt/mcpack-gate/deployment.json'), 'utf8')) as { perl: { program: string; code: string[] } };
+        for (const path of [deployment.perl.program, ...deployment.perl.code]) {
+          expect(path.startsWith(`${stage}/`), path).toBe(true);
+          for (let at = path; at !== stage; at = dirname(at)) expect(statSync(at).mode & 0o022, at).toBe(0);
+        }
+
+        const declared = run(tsx('enforce-example.ts', 'run', '--leg', 'declared', '--dry-run', '--root', stage));
+        expect(declared.status, declared.stdout).toBe(0);
+        expect(declared.stdout).not.toMatch(/^FAIL/m);
+        expect(declared.stdout).toContain(`a file writable by others in ${stage}/opt/mcpack-perl (dry run: the script's folder): startup refused by mode, naming it`);
+        expect(declared.stdout).toMatch(/^PASS {2}declared {2}the startup line says upstream declared /m);
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
+    },
+    SLOW_MS * 2,
+  );
+});

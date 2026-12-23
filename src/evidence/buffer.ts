@@ -27,21 +27,17 @@
  * So refusal and `gap` records still fit after D9 starts, and D9 never drops
  * a record the journal accepted: the buffer is the journal itself.
  *
- * **Enforce mode** ({@link EvidenceBuffer.verdict}): a call that would run or
- * be held gets the generic refusal instead (rules `evidence.buffer_full`,
- * `journal.disk_low`, `journal.failed`), and nothing is reserved or
- * dispatched; the gate counts it in `metrics().decisions.refusedD9`, as it
- * counts its own D9 refusals (carry 12), and `metrics().evidence.atLimit` is
- * true while it lasts. The operator log line
- * (§11.2) repeats at most once a minute per cause; a durable wait that timed
- * out (`journal.durable_timeout`, 19-07) logs as "disk too slow". The agent
- * sees only the generic refusal.
- *
- * **The watch branch** (internal; D-19-25: watch mode is public only in
- * Phase 21): such a call is dispatched with nothing reserved and nothing
- * recorded, and counted. When ordinary batches can be written again, one
- * `gap` record (`cause: 'unrecorded'`) carries the count: a lower bound on
- * the decisions left unrecorded.
+ * **Both modes** ({@link EvidenceBuffer.verdict}; 21A-08a, S2): a call that
+ * would run or be held gets the generic refusal instead (rules
+ * `evidence.buffer_full`, `journal.disk_low`, `journal.failed`), and nothing
+ * is reserved or dispatched; the gate counts it in
+ * `metrics().decisions.refusedD9`, as it counts its own D9 refusals (carry
+ * 12), and `metrics().evidence.atLimit` is true while it lasts. The question
+ * is asked first; a batch refused at its commit (D9 began in between) names
+ * its cause in its conflict, `evidence_unavailable:<cause>`. The operator log
+ * line (§11.2) repeats at most once a minute per cause; a durable wait that
+ * timed out (`journal.durable_timeout`, 19-07) logs as "disk too slow". The
+ * agent sees only the generic refusal. Nothing is dispatched unrecorded.
  *
  * **The approver API** ({@link guardApprovals}): while ordinary batches are
  * refused, a decision or a dead-letter action is answered
@@ -50,13 +46,11 @@
  *
  * @since v2.0 (Phase 19)
  */
-import { randomBytes } from 'node:crypto';
 import { JournalFailedError } from '../journal/fileops.js';
 import type { MCPackMetrics } from '../metrics.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
-import type { Digest } from '../crypto/digest.js';
-import { buildGateEvidence, EVIDENCE_PREFIX, withRecords } from '../state/records.js';
-import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, StateStore } from '../state/store.js';
+import { EVIDENCE_PREFIX, OUTBOX_PREFIX } from '../state/records.js';
+import type { CommitBatch, CommitOptions, CommitResult, StateStore } from '../state/store.js';
 import type { EvidenceProfile } from './profile.js';
 
 /** Ordinary batches are refused within this many bytes of the buffer limit (§6.1, not configurable). @since v2.0 (Phase 19) */
@@ -105,12 +99,46 @@ const CAUSE_WORDS: Readonly<Record<D9Cause, string>> = Object.freeze({
  *
  * @since v2.0 (Phase 19)
  */
-export function d9AlertLine(cause: D9Cause, watch = false): string {
-  return `MCPack: evidence can't be written (${CAUSE_WORDS[cause]}); ${watch ? 'calls continue unrecorded' : 'gated calls are refused'}.`;
+export function d9AlertLine(cause: D9Cause): string {
+  return `MCPack: evidence can't be written (${CAUSE_WORDS[cause]}); gated calls are refused.`;
 }
 
-/** The conflict a refused ordinary batch answers with (stage 9 names it `quota.store_refused`; the pipeline asks first). */
+/**
+ * The start of the conflict a refused ordinary batch answers with: the full
+ * conflict names the cause, `evidence_unavailable:buffer`, `:disk` or
+ * `:failed` [INTERNAL] (21A-08a; draft 2.7). A committer maps it to the cause's rule.
+ */
 export const EVIDENCE_UNAVAILABLE = 'evidence_unavailable';
+
+/** The conflict of a batch refused for `cause` (see {@link EVIDENCE_UNAVAILABLE}). */
+export const evidenceUnavailable = (cause: Exclude<D9Cause, 'slow'>): string => `${EVIDENCE_UNAVAILABLE}:${cause}`;
+
+/**
+ * The rule a plan's or a call hold's commit is refused under for a conflict that means the batch was never written
+ * (draft 2.7's table): a D9 cause's rule, or `journal.superseded`. Undefined for any other conflict.
+ */
+export function neverWrittenRule(conflict: string): string | undefined {
+  if (conflict === 'superseded') return 'journal.superseded';
+  const prefix = `${EVIDENCE_UNAVAILABLE}:`;
+  if (!conflict.startsWith(prefix)) return undefined;
+  const cause = conflict.slice(prefix.length);
+  return Object.hasOwn(D9_CAUSE_RULES, cause) ? D9_CAUSE_RULES[cause as keyof typeof D9_CAUSE_RULES] : undefined;
+}
+
+/**
+ * Whether a commit's answer leaves it unknown whether the batch will land (draft 2.7, round 4): a durable wait that
+ * timed out (the batch stays queued) or a journal that failed.
+ */
+export const commitUnresolved = (conflict: string): boolean => conflict === 'durable_timeout' || conflict === 'journal_failed';
+
+/**
+ * Whether an approver's decision or action whose commit answered `conflict` is answered `journal_unavailable` (draft 2.7's
+ * table, last column): a D9 cause, a newer generation, a durable wait that timed out or a failed journal.
+ */
+export const decisionUnavailable = (conflict: string): boolean => commitUnresolved(conflict) || neverWrittenRule(conflict) !== undefined;
+
+/** A store's rejection as a conflict name: the journal's failed state, or any other error. */
+export const rejectionConflict = (error: unknown): string => (error instanceof JournalFailedError ? 'journal_failed' : 'error');
 
 /** Phases a call that already ran leaves behind: never ordinary. */
 const AFTER_DISPATCH: ReadonlySet<string> = new Set(['completed', 'uncertain']);
@@ -132,6 +160,39 @@ export function isOrdinaryBatch(batch: CommitBatch): boolean {
   return false;
 }
 
+/** The evidence phases of an approver's decision and of a dead-letter action. */
+const DECISION_PHASES: ReadonlySet<string> = new Set(['approval', 'dead_letter']);
+
+/**
+ * Whether the generation fence stops a batch (21A-04; draft 1.7 part 3): it
+ * is ordinary; or it writes state (any `put` outside `evidence/` and
+ * `outbox/`) together with an `approval` or `dead_letter` record, whatever
+ * its outcome (every approver decision and dead-letter action that changes a
+ * hold, call or plan); or it writes state together with a `plan` record whose
+ * outcome is `deny` (a refusal that takes a creation-rate token writes the
+ * person's admission record beside it). A refusal that only writes evidence is
+ * not fenced, nor are what a run leaves behind, the sweep's expiry or a gate
+ * record. Judged when the batch is queued.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function isFencedBatch(batch: CommitBatch): boolean {
+  if (isOrdinaryBatch(batch)) return true;
+  let writesState = false;
+  let decision = false;
+  for (const key of Object.keys(batch.put)) {
+    if (key.startsWith(OUTBOX_PREFIX)) continue;
+    if (!key.startsWith(EVIDENCE_PREFIX)) {
+      writesState = true;
+      continue;
+    }
+    const record = batch.put[key] as Partial<Record<'outcome' | 'phase', unknown>> | null;
+    if (record === null || typeof record !== 'object') continue;
+    if (DECISION_PHASES.has(String(record.phase)) || (record.phase === 'plan' && record.outcome === 'deny')) decision = true;
+  }
+  return writesState && decision;
+}
+
 /**
  * Options of {@link EvidenceBuffer}. Every one but `limitBytes` is internal
  * (tests; `assemble`'s `evidenceIo`).
@@ -145,8 +206,6 @@ export interface EvidenceBufferOptions {
   readonly reserveBytes?: number;
   /** Default {@link RESERVE_FREE_BYTES}. */
   readonly reserveFreeBytes?: number;
-  /** D9's watch branch (D-19-25): calls continue unrecorded. Never a config value before Phase 21. */
-  readonly watch?: boolean;
   /** Monotonic milliseconds, for pacing `statfs` and the log; default `performance.now`. */
   readonly now?: () => number;
   /** The operator log; default `console.error` (stdout is a stdio server's protocol). */
@@ -159,14 +218,8 @@ export interface EvidenceBufferOptions {
  * @since v2.0 (Phase 19)
  */
 export interface BufferJournal {
-  /** The open store: the watch branch's `gap` record is committed there. */
-  readonly store: Pick<StateStore, 'commit'>;
   /** Free bytes on the journal's filesystem (`statfs`: `bavail × bsize`). */
   freeBytes(): Promise<number>;
-  /** The gate's time, for the `gap` record. */
-  gateNow(): number;
-  /** The policy hash the `gap` record names. */
-  readonly policyHash: Digest;
   /** Acknowledged `evidenceSeq` at startup: the drain's stored position. */
   readonly ackedEvidenceSeq: number;
 }
@@ -185,7 +238,6 @@ export interface DrainStatus {
  */
 export class EvidenceBuffer {
   readonly limitBytes: number;
-  readonly watch: boolean;
   readonly #reserveBytes: number;
   readonly #reserveFreeBytes: number;
   readonly #now: () => number;
@@ -206,18 +258,14 @@ export class EvidenceBuffer {
   #statfsBusy = false;
   readonly #alertedAt = new Map<D9Cause, number>();
 
-  // Counts (§8).
-  #unrecorded = 0;
-  #pendingGap = 0;
+  // Counts (§8): `gap` records a repaired torn tail wrote at startup.
   #gapRecords = 0;
-  #gapWriting = false;
 
   /** Called after each commit through {@link EvidenceBuffer.commit} that succeeded (the drain's wake-up). */
   onCommitted: () => void = () => undefined;
 
   constructor(options: EvidenceBufferOptions) {
     this.limitBytes = options.limitBytes;
-    this.watch = options.watch === true;
     this.#reserveBytes = options.reserveBytes ?? RESERVE_BUFFER_BYTES;
     this.#reserveFreeBytes = options.reserveFreeBytes ?? RESERVE_FREE_BYTES;
     this.#now = options.now ?? (() => performance.now());
@@ -321,27 +369,19 @@ export class EvidenceBuffer {
     const last = this.#alertedAt.get(cause);
     if (last !== undefined && now - last < ALERT_INTERVAL_MS) return;
     this.#alertedAt.set(cause, now);
-    this.#log(d9AlertLine(cause, this.watch));
+    this.#log(d9AlertLine(cause));
   }
 
   /**
    * The pipeline's question (`PipelineHooks.journal`; stages.ts): asked once
    * by a call that would run or be held. Undefined: go on. Otherwise the
-   * refusal's rule (enforce; the gate counts the refusal in `refusedD9`), or
-   * the watch branch's go-ahead (counted as unrecorded).
+   * refusal's rule (the gate counts it in `refusedD9`).
    */
-  verdict(): { readonly rule: string; readonly watch: boolean } | undefined {
+  verdict(): { readonly rule: string } | undefined {
     const cause = this.cause();
-    if (cause === undefined) {
-      if (this.#pendingGap > 0) void this.writeGap();
-      return undefined;
-    }
+    if (cause === undefined) return undefined;
     this.alert(cause);
-    if (this.watch) {
-      this.#unrecorded += 1;
-      this.#pendingGap += 1;
-    }
-    return { rule: D9_CAUSE_RULES[cause], watch: this.watch };
+    return { rule: D9_CAUSE_RULES[cause] };
   }
 
   /**
@@ -354,7 +394,7 @@ export class EvidenceBuffer {
     const cause = this.cause();
     if (cause !== undefined && isOrdinaryBatch(batch)) {
       this.alert(cause);
-      return Promise.resolve(Object.freeze({ ok: false as const, conflict: EVIDENCE_UNAVAILABLE }));
+      return Promise.resolve(Object.freeze({ ok: false as const, conflict: evidenceUnavailable(cause) }));
     }
     return store.commit(batch, opts).then(
       (result) => {
@@ -370,41 +410,6 @@ export class EvidenceBuffer {
         throw error;
       },
     );
-  }
-
-  // ─── The watch branch's gap record ────────────────────────────────────────
-
-  /**
-   * Write one `gap` record (`cause: 'unrecorded'`) for the decisions the
-   * watch branch dispatched unrecorded, once ordinary batches can be written
-   * again. Its `gapCount` is every such decision since the last one: a lower
-   * bound on what went unrecorded. Called by {@link verdict} and the drain.
-   */
-  async writeGap(): Promise<void> {
-    const journal = this.#journal;
-    const count = this.#pendingGap;
-    if (journal === undefined || count === 0 || this.#gapWriting || this.cause() !== undefined) return;
-    this.#gapWriting = true;
-    try {
-      const record: EvidenceRecord = buildGateEvidence({
-        ts: journal.gateNow(),
-        phase: 'gap',
-        decisionId: `gap_${randomBytes(16).toString('base64url')}`,
-        policyHash: journal.policyHash,
-        cause: 'unrecorded',
-        gapCount: count,
-      });
-      const result = await journal.store.commit(withRecords({ put: {} }, { evidence: [record] }));
-      if (result.ok) {
-        this.#pendingGap -= count;
-        this.#gapRecords += 1;
-        this.onCommitted();
-      }
-    } catch (error: unknown) {
-      if (error instanceof JournalFailedError) this.markFailed();
-    } finally {
-      this.#gapWriting = false;
-    }
   }
 
   // ─── §8 ───────────────────────────────────────────────────────────────────
@@ -425,7 +430,6 @@ export class EvidenceBuffer {
       checkpointFailures: 0,
       lastCheckpointSeq: null,
       gapRecords: this.#gapRecords,
-      unrecorded: this.#unrecorded,
     };
   }
 
@@ -442,9 +446,11 @@ const JOURNAL_UNAVAILABLE = Object.freeze({ ok: false as const, reason: 'journal
  * The approval queue, through D9 (§11.2): while ordinary batches are refused,
  * `decide` and `act` answer `journal_unavailable` before the queue reads or
  * writes anything, so the hold stays pending; one the store refused (D9
- * started meanwhile, or the journal failed) gets the same answer. A durable
- * wait that timed out is not this case (the decision may still land), and
- * keeps the queue's own answer. Reads pass through.
+ * started meanwhile, or the journal failed) gets the same answer. So does a
+ * durable wait that timed out and a newer generation's fence (21A-08b; draft
+ * 2.7's table): the queue and the dead-letter actions answer `journal_unavailable`
+ * themselves for every such conflict, the decision unchanged (it may still land,
+ * as a run's start batch may; the sweep settles what that leaves). Reads pass through.
  *
  * @since v2.0 (Phase 19)
  */

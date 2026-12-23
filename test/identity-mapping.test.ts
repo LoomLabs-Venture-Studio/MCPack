@@ -8,7 +8,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   snapshotIdentityConfig,
-  resolveGateMode,
 } from '../src/identity/config.js';
 import type {
   IdentityConfig,
@@ -37,7 +36,6 @@ import {
 import type { KitVerifiedToken } from './support/identity-kit.js';
 import { deepContains, newCanary } from './support/canary.js';
 
-const ENFORCE = { mode: 'enforce' } as const;
 const ISSUER_B = 'https://issuer-b.test.invalid';
 const ISSUER_C = 'https://issuer-c.test.invalid';
 
@@ -97,7 +95,7 @@ describe('IM-8: identity configuration startup refusals', () => {
   const q = JSON.stringify;
 
   it('IM-8: accepts a complete configuration', () => {
-    const snapshot = snapshotIdentityConfig(identityConfig(), ENFORCE);
+    const snapshot = snapshotIdentityConfig(identityConfig());
     expect([...snapshot.issuers.keys()]).toEqual([DEFAULT_ISSUER]);
     expect(snapshot.resources).toEqual({ mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER });
   });
@@ -106,7 +104,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     const config = identityConfig({
       issuers: [issuerConfig(), issuerConfig({ namespace: 'other' })],
     });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), 'duplicate', q(DEFAULT_ISSUER), 'identity.issuers[1]');
+    refusal(() => snapshotIdentityConfig(config), 'duplicate', q(DEFAULT_ISSUER), 'identity.issuers[1]');
   });
 
   it.each([
@@ -119,7 +117,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['a non-ASCII letter', 'corpé'],
   ])('IM-8: a namespace with %s is refused, naming the issuer', (_label, namespace) => {
     const config = identityConfig({ issuers: [issuerConfig({ namespace })] });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), 'namespace', q(namespace));
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), 'namespace', q(namespace));
   });
 
   it.each([
@@ -129,7 +127,7 @@ describe('IM-8: identity configuration startup refusals', () => {
   ])('IM-8: a namespace that is %s is refused', (_label, namespace) => {
     const entry: Record<string, unknown> = { ...issuerConfig(), namespace };
     if (namespace === undefined) delete entry.namespace;
-    refusal(() => snapshotIdentityConfig(untyped({ issuers: [entry] }), ENFORCE), q(DEFAULT_ISSUER), 'namespace');
+    refusal(() => snapshotIdentityConfig(untyped({ issuers: [entry] })), q(DEFAULT_ISSUER), 'namespace');
   });
 
   it('IM-8: namespaces at the edge of the pattern are accepted', () => {
@@ -140,13 +138,13 @@ describe('IM-8: identity configuration startup refusals', () => {
         issuerConfig({ issuer: ISSUER_C, namespace: '-' }),
       ],
     });
-    expect(snapshotIdentityConfig(config, ENFORCE).issuers.size).toBe(3);
+    expect(snapshotIdentityConfig(config).issuers.size).toBe(3);
   });
 
   it('IM-8: an issuer with no person claim and no person resolver is refused', () => {
     const entry: Record<string, unknown> = { ...issuerConfig() };
     delete entry.person;
-    refusal(() => snapshotIdentityConfig(untyped({ issuers: [entry] }), ENFORCE), q(DEFAULT_ISSUER), 'person');
+    refusal(() => snapshotIdentityConfig(untyped({ issuers: [entry] })), q(DEFAULT_ISSUER), 'person');
   });
 
   it.each([
@@ -156,7 +154,7 @@ describe('IM-8: identity configuration startup refusals', () => {
   ])('IM-8: a person resolver with %s is refused', (_label, extra) => {
     const person = { resolver: () => 'p', ...extra };
     const config = untyped({ issuers: [{ ...issuerConfig(), person }] });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), 'version');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), 'version');
   });
 
   it.each([
@@ -170,14 +168,13 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['an Object.prototype member as the claim', { claim: 'constructor' }],
   ])('IM-8: a person source that is %s is refused', (_label, person) => {
     const config = untyped({ issuers: [{ ...issuerConfig(), person }] });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), 'person');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), 'person');
   });
 
   it('IM-8: a person resolver with a version is accepted', () => {
     const resolver = () => 'person-1';
     const snapshot = snapshotIdentityConfig(
       identityConfig({ issuers: [issuerConfig({ person: { resolver, version: 'directory-v1' } })] }),
-      ENFORCE,
     );
     expect(snapshot.issuers.get(DEFAULT_ISSUER)!.person).toEqual({ resolver, version: 'directory-v1' });
   });
@@ -187,12 +184,12 @@ describe('IM-8: identity configuration startup refusals', () => {
       issuers: [issuerConfig({ person: { claim: 'sub' } })],
       issuerMetadata: { [DEFAULT_ISSUER]: PUBLIC },
     });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), '"sub"', 'publicSubjects');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), '"sub"', 'publicSubjects');
   });
 
   it('IM-8: sub as the person claim with publicSubjects but no discovery metadata (unreachable) is refused', () => {
     const config = identityConfig({ issuers: [issuerConfig({ person: { claim: 'sub' }, publicSubjects: true })] });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), 'discovery metadata');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), 'discovery metadata');
   });
 
   it('IM-8: sub as the person claim for a pairwise-only issuer is refused', () => {
@@ -200,7 +197,7 @@ describe('IM-8: identity configuration startup refusals', () => {
       issuers: [issuerConfig({ person: { claim: 'sub' }, publicSubjects: true })],
       issuerMetadata: new Map([[DEFAULT_ISSUER, PAIRWISE_ONLY]]),
     });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), '"pairwise"', '"public"');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), '"pairwise"', '"public"');
   });
 
   it.each([
@@ -215,7 +212,7 @@ describe('IM-8: identity configuration startup refusals', () => {
       issuers: [issuerConfig({ person: { claim: 'sub' }, publicSubjects: true })],
       issuerMetadata: { [DEFAULT_ISSUER]: metadata },
     });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER));
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER));
   });
 
   it('IM-8: sub as the person claim is accepted with publicSubjects and metadata listing public', () => {
@@ -225,7 +222,7 @@ describe('IM-8: identity configuration startup refusals', () => {
       { [DEFAULT_ISSUER]: PUBLIC },
       new Map([[DEFAULT_ISSUER, both]]),
     ]) {
-      expect(snapshotIdentityConfig(identityConfig({ issuers, issuerMetadata }), ENFORCE).issuers.size).toBe(1);
+      expect(snapshotIdentityConfig(identityConfig({ issuers, issuerMetadata })).issuers.size).toBe(1);
     }
   });
 
@@ -237,11 +234,11 @@ describe('IM-8: identity configuration startup refusals', () => {
       },
       metadata: new Map([[DEFAULT_ISSUER, PUBLIC]]),
     };
-    expect(snapshotIdentityConfig(identityConfig({ issuers, verifier }), ENFORCE).verifier).toBe(verifier);
+    expect(snapshotIdentityConfig(identityConfig({ issuers, verifier })).verifier).toBe(verifier);
 
     const pairwiseVerifier = { ...verifier, metadata: new Map([[DEFAULT_ISSUER, PAIRWISE_ONLY]]) };
     refusal(
-      () => snapshotIdentityConfig(identityConfig({ issuers, verifier: pairwiseVerifier }), ENFORCE),
+      () => snapshotIdentityConfig(identityConfig({ issuers, verifier: pairwiseVerifier })),
       q(DEFAULT_ISSUER),
       '"public"',
     );
@@ -256,7 +253,7 @@ describe('IM-8: identity configuration startup refusals', () => {
       metadata: new Map([[DEFAULT_ISSUER, PAIRWISE_ONLY]]),
     };
     const config = identityConfig({ issuers, verifier, issuerMetadata: { [DEFAULT_ISSUER]: PUBLIC } });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), '"pairwise"');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), '"pairwise"');
   });
 
   it.each([
@@ -270,7 +267,7 @@ describe('IM-8: identity configuration startup refusals', () => {
   ])('IM-8: a tenant mode that is %s is refused', (_label, tenant) => {
     const entry: Record<string, unknown> = { ...issuerConfig(), tenant };
     if (tenant === undefined) delete entry.tenant;
-    refusal(() => snapshotIdentityConfig(untyped({ issuers: [entry] }), ENFORCE), q(DEFAULT_ISSUER), 'tenant');
+    refusal(() => snapshotIdentityConfig(untyped({ issuers: [entry] })), q(DEFAULT_ISSUER), 'tenant');
   });
 
   it.each([
@@ -284,7 +281,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['an empty string', ''],
   ])('IM-8: resources.mcp with %s is refused', (_label, mcp) => {
     const config = identityConfig({ resources: { mcp } });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), 'identity.resources.mcp');
+    refusal(() => snapshotIdentityConfig(config), 'identity.resources.mcp');
   });
 
   it.each([
@@ -293,7 +290,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['not a URL', 'approver'],
   ])('IM-8: resources.approver with %s is refused', (_label, approver) => {
     const config = untyped({ ...identityConfig(), resources: { mcp: AUDIENCE_MCP, approver } });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), 'identity.resources.approver');
+    refusal(() => snapshotIdentityConfig(config), 'identity.resources.approver');
   });
 
   it.each([
@@ -302,17 +299,17 @@ describe('IM-8: identity configuration startup refusals', () => {
     'http://[::1]:9000/mcp',
     'https://gate.test.invalid',
   ])('IM-8: resource %s is accepted (https, or http on a loopback host)', (mcp) => {
-    expect(snapshotIdentityConfig(identityConfig({ resources: { mcp } }), ENFORCE).resources.mcp).toBe(mcp);
+    expect(snapshotIdentityConfig(identityConfig({ resources: { mcp } })).resources.mcp).toBe(mcp);
   });
 
   it('IM-8: resources.mcp equal to resources.approver is refused', () => {
     const config = identityConfig({ resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_MCP } });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), 'identity.resources.mcp', 'identity.resources.approver', q(AUDIENCE_MCP));
+    refusal(() => snapshotIdentityConfig(config), 'identity.resources.mcp', 'identity.resources.approver', q(AUDIENCE_MCP));
   });
 
   it('IM-8: resources that differ only in URL normalisation count as equal and are refused', () => {
     const config = identityConfig({ resources: { mcp: 'https://GATE.test.invalid', approver: 'https://gate.test.invalid/' } });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), 'same resource');
+    refusal(() => snapshotIdentityConfig(config), 'same resource');
   });
 
   it.each([
@@ -323,7 +320,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['a number', 1],
   ])('IM-8: an issuer URL with %s is refused', (_label, issuer) => {
     const config = untyped({ issuers: [{ ...issuerConfig(), issuer }] });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), 'identity.issuers[0].issuer');
+    refusal(() => snapshotIdentityConfig(config), 'identity.issuers[0].issuer');
   });
 
   it.each([
@@ -333,14 +330,14 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['an Object.prototype member', ['toString']],
   ])('IM-8: a claims allowlist that has %s is refused', (_label, claims) => {
     const config = untyped({ issuers: [{ ...issuerConfig(), claims }] });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), 'claims');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), 'claims');
   });
 
   it('IM-8 (§7): a claims allowlist of 64 names starts, and of 65 is refused, naming the issuer\'s field', () => {
     const names = (n: number) => Array.from({ length: n }, (_, i) => `claim_${i}`);
-    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: names(64) })] }), ENFORCE).issuers.get(DEFAULT_ISSUER)!.claims).toHaveLength(64);
+    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: names(64) })] })).issuers.get(DEFAULT_ISSUER)!.claims).toHaveLength(64);
     const message = refusal(
-      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: names(65) })] }), ENFORCE),
+      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: names(65) })] })),
       'identity.issuers[0].claims',
       q(DEFAULT_ISSUER),
       '65',
@@ -352,15 +349,15 @@ describe('IM-8: identity configuration startup refusals', () => {
     );
     // Duplicates are one name: 65 entries naming 64 claims start.
     const withDuplicate = [...names(64), 'claim_0'];
-    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: withDuplicate })] }), ENFORCE).issuers.get(DEFAULT_ISSUER)!.claims).toHaveLength(64);
+    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: withDuplicate })] })).issuers.get(DEFAULT_ISSUER)!.claims).toHaveLength(64);
   });
 
   it('IM-8 (§7): a claim name of 256 UTF-8 bytes starts, and of 257 is refused, naming its place and not its value', () => {
     const at = 'a'.repeat(254) + '\u00e9';
     const over = 'a'.repeat(255) + '\u00e9';
-    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['dept', at] })] }), ENFORCE).issuers.get(DEFAULT_ISSUER)!.claims).toEqual(['dept', at]);
+    expect(snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['dept', at] })] })).issuers.get(DEFAULT_ISSUER)!.claims).toEqual(['dept', at]);
     const message = refusal(
-      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['dept', over] })] }), ENFORCE),
+      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['dept', over] })] })),
       'identity.issuers[0].claims[1]',
       q(DEFAULT_ISSUER),
     );
@@ -374,7 +371,7 @@ describe('IM-8: identity configuration startup refusals', () => {
   it('IM-8 (§7): a claim name with a lone surrogate is refused, naming its place', () => {
     for (const name of ['dept\ud800', '\udfff']) {
       const message = refusal(
-        () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['level', name] })] }), ENFORCE),
+        () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ claims: ['level', name] })] })),
         'identity.issuers[0].claims[1]',
         'lone (unpaired) UTF-16 surrogate',
       );
@@ -384,7 +381,7 @@ describe('IM-8: identity configuration startup refusals', () => {
 
   it('IM-8 (§7): the person and tenant claim names are not held to the allowlist\'s limits (they never enter the principal)', () => {
     const long = 'p'.repeat(300);
-    const snapshot = snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ person: { claim: long }, tenant: { claim: long } })] }), ENFORCE);
+    const snapshot = snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ person: { claim: long }, tenant: { claim: long } })] }));
     expect(snapshot.issuers.get(DEFAULT_ISSUER)!.person).toEqual({ claim: long });
   });
 
@@ -393,7 +390,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['a number', 1],
   ])('IM-8: publicSubjects that is %s is refused', (_label, publicSubjects) => {
     const config = untyped({ issuers: [{ ...issuerConfig(), publicSubjects }] });
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), q(DEFAULT_ISSUER), 'publicSubjects');
+    refusal(() => snapshotIdentityConfig(config), q(DEFAULT_ISSUER), 'publicSubjects');
   });
 
   it.each([
@@ -401,7 +398,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['an array', []],
     ['a string', 'https://issuer.test.invalid'],
   ])('IM-8: an identity configuration that is %s is refused', (_label, input) => {
-    refusal(() => snapshotIdentityConfig(untyped(input), ENFORCE), 'identity');
+    refusal(() => snapshotIdentityConfig(untyped(input)), 'identity');
   });
 
   it.each([
@@ -409,7 +406,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['an issuer', { issuers: [{ ...issuerConfig(), audience: AUDIENCE_MCP }] }, 'identity.issuers[0]'],
     ['resources', { resources: { mcp: AUDIENCE_MCP, admin: AUDIENCE_APPROVER } }, 'identity.resources'],
   ])('IM-8: an unknown key in %s is refused', (_label, input, field) => {
-    refusal(() => snapshotIdentityConfig(untyped(input), ENFORCE), field, 'unknown key');
+    refusal(() => snapshotIdentityConfig(untyped(input)), field, 'unknown key');
   });
 
   it.each([
@@ -424,7 +421,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['authorizationServers that is a string', { authorizationServers: DEFAULT_ISSUER }, 'identity.authorizationServers'],
     ['an authorization server that is not a URL', { authorizationServers: ['as'] }, 'identity.authorizationServers[0]'],
   ])('IM-8: %s is refused', (_label, input, field) => {
-    refusal(() => snapshotIdentityConfig(untyped(input), ENFORCE), field);
+    refusal(() => snapshotIdentityConfig(untyped(input)), field);
   });
 
   it.each([
@@ -436,13 +433,13 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['an empty clientId', { issuer: 'static', subject: 's', tenant: 'local', userKey: 'k', role: 'r', clientId: '' }],
     ['an unknown key', { issuer: 'static', subject: 's', tenant: 'local', userKey: 'k', role: 'r', scopes: [] }],
   ])('IM-8: a static principal with %s is refused', (_label, staticConfig) => {
-    refusal(() => snapshotIdentityConfig(untyped({ static: staticConfig }), ENFORCE), 'identity.static');
+    refusal(() => snapshotIdentityConfig(untyped({ static: staticConfig })), 'identity.static');
   });
 
   it('IM-8: refusals quote issuer names with JSON.stringify and name the field', () => {
     const odd = 'https://issuer.test.invalid/"quoted"';
     const message = refusal(
-      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ issuer: odd, namespace: 'a b' })] }), ENFORCE),
+      () => snapshotIdentityConfig(identityConfig({ issuers: [issuerConfig({ issuer: odd, namespace: 'a b' })] })),
       q(odd),
     );
     expect(message).toContain('identity.issuers[0].namespace');
@@ -453,7 +450,7 @@ describe('IM-8: identity configuration startup refusals', () => {
 
 describe('IM-8: identity snapshot', () => {
   it('IM-8: no identity configuration gives an empty, frozen snapshot', () => {
-    const snapshot = snapshotIdentityConfig(undefined, ENFORCE);
+    const snapshot = snapshotIdentityConfig(undefined);
     expect(snapshot.issuers.size).toBe(0);
     expect(snapshot.resources).toEqual({});
     expect(snapshot.allowStaticOverHttp).toBe(false);
@@ -469,13 +466,12 @@ describe('IM-8: identity snapshot', () => {
       identityConfig({
         issuers: [issuerConfig({ issuer: ISSUER_C }), issuerConfig(), issuerConfig({ issuer: ISSUER_B, namespace: 'b' })],
       }),
-      ENFORCE,
     );
     expect(snapshot.authorizationServers).toEqual([ISSUER_C, DEFAULT_ISSUER, ISSUER_B]);
   });
 
   it('IM-8: an endpoint left out of resources stays absent', () => {
-    const approverOnly = snapshotIdentityConfig({ resources: { approver: AUDIENCE_APPROVER } }, ENFORCE);
+    const approverOnly = snapshotIdentityConfig({ resources: { approver: AUDIENCE_APPROVER } });
     expect(approverOnly.resources).toEqual({ approver: AUDIENCE_APPROVER });
     expect(Object.hasOwn(approverOnly.resources, 'mcp')).toBe(false);
   });
@@ -483,14 +479,13 @@ describe('IM-8: identity snapshot', () => {
   it('IM-8: a static principal without clientId keeps clientId absent', () => {
     const snapshot = snapshotIdentityConfig(
       { static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: 'k', role: 'support' } },
-      ENFORCE,
     );
     expect(snapshot.static).toEqual({ issuer: 'static', subject: 'stdio', tenant: 'local', userKey: 'k', role: 'support' });
     expect(Object.hasOwn(snapshot.static!, 'clientId')).toBe(false);
   });
 
   it('IM-8: explicit authorizationServers are kept as given', () => {
-    const snapshot = snapshotIdentityConfig(identityConfig({ authorizationServers: [ISSUER_B] }), ENFORCE);
+    const snapshot = snapshotIdentityConfig(identityConfig({ authorizationServers: [ISSUER_B] }));
     expect(snapshot.authorizationServers).toEqual([ISSUER_B]);
   });
 
@@ -506,7 +501,6 @@ describe('IM-8: identity snapshot', () => {
         static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: 'k', role: 'support', clientId: 'cli' },
         allowStaticOverHttp: true,
       }),
-      ENFORCE,
     );
     expect(Object.isFrozen(snapshot)).toBe(true);
     expect(Object.isFrozen(snapshot.resources)).toBe(true);
@@ -544,7 +538,7 @@ describe('IM-8: identity snapshot', () => {
     const resources = { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER };
     const issuers = [entry];
     const config = { issuers, resources } as IdentityConfig;
-    const snapshot = snapshotIdentityConfig(config, ENFORCE);
+    const snapshot = snapshotIdentityConfig(config);
 
     claims.push('secret');
     tenant.claim = 'other';
@@ -575,37 +569,9 @@ describe('IM-8: identity snapshot', () => {
     config.issuers = [inherited];
     config.issuerMetadata = { [DEFAULT_ISSUER]: PUBLIC };
     // publicSubjects is only inherited, so sub as the person claim is refused.
-    refusal(() => snapshotIdentityConfig(config, ENFORCE), 'publicSubjects');
+    refusal(() => snapshotIdentityConfig(config), 'publicSubjects');
     const plain = Object.create({ allowStaticOverHttp: true });
-    expect(snapshotIdentityConfig(plain, ENFORCE).allowStaticOverHttp).toBe(false);
-  });
-});
-
-// ─── Gate mode (D-17-20) ───
-
-describe('mode: gate mode (D-17-20)', () => {
-  it("mode: undefined defaults to 'enforce'", () => {
-    expect(resolveGateMode(undefined)).toBe('enforce');
-  });
-
-  it("mode: 'enforce' is accepted", () => {
-    expect(resolveGateMode('enforce')).toBe('enforce');
-  });
-
-  it("mode: 'watch' is refused as not available yet", () => {
-    refusal(() => resolveGateMode('watch'), 'config.mode', '"watch"', 'watch-only mode is not available yet');
-  });
-
-  it.each([null, '', 'Enforce', 'ENFORCE', 'enforce ', 'audit', 1, true, {}, ['enforce']])(
-    'mode: %j is refused',
-    (mode) => {
-      refusal(() => resolveGateMode(mode), 'config.mode');
-    },
-  );
-
-  it("mode: snapshotIdentityConfig refuses mode 'watch'", () => {
-    const watch = { mode: 'watch' } as unknown as typeof ENFORCE;
-    refusal(() => snapshotIdentityConfig(identityConfig(), watch), 'watch-only mode is not available yet');
+    expect(snapshotIdentityConfig(plain).allowStaticOverHttp).toBe(false);
   });
 });
 
@@ -619,7 +585,7 @@ function mappingIdentity(
   issuers: TrustedIssuerConfig[] = [issuerConfig()],
   overrides: Partial<IdentityConfig> = {},
 ): IdentitySnapshot {
-  return snapshotIdentityConfig(identityConfig({ issuers, ...overrides }), ENFORCE);
+  return snapshotIdentityConfig(identityConfig({ issuers, ...overrides }));
 }
 
 const IDENTITY = mappingIdentity();
@@ -1147,7 +1113,7 @@ describe('W3-L1: inherited Object.prototype members never configure or map anyth
 
   it('W3-L1: Object.prototype.claim at startup does not make a resolver issuer a "sub" issuer', async () => {
     const config = identityConfig({ issuers: [issuerConfig({ person: { resolver: () => 'p', version: 'v1' } })] });
-    const error = await polluted('claim', 'sub', () => thrown(() => snapshotIdentityConfig(config, ENFORCE)));
+    const error = await polluted('claim', 'sub', () => thrown(() => snapshotIdentityConfig(config)));
     expect(error).toBeUndefined();
   });
 
@@ -1190,15 +1156,9 @@ describe('W3-L1: inherited Object.prototype members never configure or map anyth
     expect(await polluted('1', 'admin', () => map(token))).toBeNull();
   });
 
-  it('W3-L1: an inherited mode is not read', async () => {
-    const opts = {} as typeof ENFORCE;
-    const error = await polluted('mode', 'watch', () => thrown(() => snapshotIdentityConfig(identityConfig(), opts)));
-    expect(error).toBeUndefined();
-  });
-
   it('W3-L1: an inherited verifyAccessToken does not make {} a verifier', async () => {
     const config = untyped({ ...identityConfig(), verifier: {} });
-    const error = await polluted('verifyAccessToken', async () => ({}), () => thrown(() => snapshotIdentityConfig(config, ENFORCE)));
+    const error = await polluted('verifyAccessToken', async () => ({}), () => thrown(() => snapshotIdentityConfig(config)));
     expect(error?.message).toContain('identity.verifier');
   });
 
@@ -1206,7 +1166,7 @@ describe('W3-L1: inherited Object.prototype members never configure or map anyth
     const verifier = { verifyAccessToken: async (): Promise<never> => { throw new Error('not called'); } };
     const config = identityConfig({ issuers: [issuerConfig({ person: { claim: 'sub' }, publicSubjects: true })], verifier });
     const error = await polluted('metadata', new Map([[DEFAULT_ISSUER, PUBLIC]]), () =>
-      thrown(() => snapshotIdentityConfig(config, ENFORCE)),
+      thrown(() => snapshotIdentityConfig(config)),
     );
     expect(error?.message).toContain('no discovery metadata');
   });
@@ -1222,7 +1182,7 @@ describe('W3-L1: inherited Object.prototype members never configure or map anyth
     }
     const verifier = new ClassVerifier();
     const config = identityConfig({ issuers: [issuerConfig({ person: { claim: 'sub' }, publicSubjects: true })], verifier });
-    expect(snapshotIdentityConfig(config, ENFORCE).verifier).toBe(verifier);
+    expect(snapshotIdentityConfig(config).verifier).toBe(verifier);
   });
 
   it.each([
@@ -1230,7 +1190,7 @@ describe('W3-L1: inherited Object.prototype members never configure or map anyth
     ['a claims allowlist', () => untyped({ issuers: [{ ...issuerConfig(), claims: sparse(['dept'], 2) }] }), '1', () => 'secret', 'claims[1]'],
     ['authorizationServers', () => untyped({ authorizationServers: sparse([DEFAULT_ISSUER], 2) }), '1', () => ISSUER_B, 'identity.authorizationServers[1]'],
   ])('W3-L1: a hole in %s is not filled from the prototype', async (_label, config, key, value, field) => {
-    const error = await polluted(key, value(), () => thrown(() => snapshotIdentityConfig(config(), ENFORCE)));
+    const error = await polluted(key, value(), () => thrown(() => snapshotIdentityConfig(config())));
     expect(error?.message).toContain(field);
   });
 
@@ -1240,7 +1200,7 @@ describe('W3-L1: inherited Object.prototype members never configure or map anyth
       issuers: [issuerConfig({ person: { claim: 'sub' }, publicSubjects: true })],
       issuerMetadata: { [DEFAULT_ISSUER]: { subjectTypesSupported: sparse(['pairwise'], 2) } },
     });
-    const error = await polluted('1', 'public', () => thrown(() => snapshotIdentityConfig(config, ENFORCE)));
+    const error = await polluted('1', 'public', () => thrown(() => snapshotIdentityConfig(config)));
     expect(error?.message).toContain(JSON.stringify(DEFAULT_ISSUER));
   });
 });

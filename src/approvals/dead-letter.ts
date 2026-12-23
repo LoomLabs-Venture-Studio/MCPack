@@ -64,6 +64,7 @@
 import { randomBytes } from 'node:crypto';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
+import { DEFAULT_HASH_ALG } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { escapeForDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
@@ -83,6 +84,7 @@ import type { LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, requesterOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
+import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
@@ -228,6 +230,9 @@ export const DEAD_LETTER_PAGE_MAX = 100;
 /** Compare-and-set passes of one action before it gives up, as for a decision. */
 export const DEAD_LETTER_ATTEMPTS = 128;
 
+/** The answer when the journal can't take an action (D9, a newer generation, an unresolved commit): the hold is unchanged. */
+const JOURNAL_UNAVAILABLE: DeadLetterActionResponse = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
+
 /**
  * What the dead-letter actions are built from, once per gate.
  *
@@ -308,6 +313,8 @@ const ACTION_KEYS: Readonly<Record<DeadLetterAction['action'], ReadonlySet<strin
 });
 /** A result or proof reference (ADR-004 `ApprovalEvidence.resultRef`): ASCII, so characters are bytes. */
 const REF = new RegExp(`^[A-Za-z0-9._:/-]{1,${PERSISTED_LIMITS.resultRefBytes}}$`);
+/** An execution ID as an action names it (contracts draft §5.3): 1 to 64 bytes of `[A-Za-z0-9_-]`; MCPack mints `exe_` and 22 base64url characters. */
+const EXECUTION_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SHAPE_ERROR =
   'MCPack: a dead-letter action must be { action: "settle_done" | "settle_not_done" | "redispatch", executionId, statementDigest, ' +
   'resultRef? (settle_done), proofRef? and reason? (settle_not_done), attestation? }, with nothing else.';
@@ -327,7 +334,7 @@ function parseAction(raw: unknown): ParsedAction {
     if (typeof value !== 'string' || !REF.test(value)) throw new TypeError(SHAPE_ERROR);
     return value;
   };
-  if (typeof raw.executionId !== 'string') throw new TypeError(SHAPE_ERROR);
+  if (typeof raw.executionId !== 'string' || !EXECUTION_ID.test(raw.executionId)) throw new TypeError(SHAPE_ERROR);
   const resultRef = ref(raw.resultRef);
   const proofRef = ref(raw.proofRef);
   if (raw.reason !== undefined && typeof raw.reason !== 'string') throw new TypeError(SHAPE_ERROR);
@@ -586,7 +593,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       role: record?.callerRole ?? null,
       ...(record === undefined ? { tool: '' } : toolRefOf(ctx.ring, record.tool)),
       // 19-15: a dead letter carried across a content-key switch names no argument hash in evidence (ADR-004 decision 9).
-      argHash: record === undefined ? null : fittingArgHash(ctx.ring, record.contentHash),
+      argHash: record === undefined ? null : fittingArgHash(ctx.ring, record.contentHash, DEFAULT_HASH_ALG),
       outcome,
       rulesFired: [...rules],
       planId: record?.planId ?? null,
@@ -696,9 +703,13 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const op = await store.get(execution.opKey, { fresh: true });
     if (op === undefined) {
       // No operation to settle (none was kept): the hold alone.
-      const committed = await store.commit(withRecords({ expect: parts.expect, put }, parts));
+      const committed = await store.commit(withRecords({ expect: parts.expect, put }, parts)).catch((error: unknown) => {
+        if (rejectionConflict(error) === 'journal_failed') return { ok: false as const, conflict: 'journal_failed' };
+        throw error;
+      });
       if (committed.ok) return { ok: true, status: next.status };
       if (committed.conflict.startsWith('version:')) return undefined;
+      if (decisionUnavailable(committed.conflict)) return JOURNAL_UNAVAILABLE;
       throw new Error('MCPack: the action could not be recorded: the state store refused it.');
     }
     // An uncertain execution's operation is still reserved (they change together, and nothing but
@@ -711,6 +722,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       usage: () => (done ? 'keep' : 'release'),
       extra: async () => ((await store.get(key, { fresh: true }))?.version === version ? parts : undefined),
     });
+    if (ok === 'unavailable') return JOURNAL_UNAVAILABLE;
     return ok ? { ok: true, status: next.status } : undefined;
   };
 
@@ -832,6 +844,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
         case 'retry':
           continue;
         case 'refuse':
+          // The journal couldn't take the run's reservation: nothing is written, the hold stays uncertain (draft 2.7).
+          if (verdict.reason === 'journal_unavailable') return JOURNAL_UNAVAILABLE;
           return refused(verdict.reason, verdict.rule, ctx, { actionDigest: base.actionDigest });
         case 'started':
           return { ok: true, status: 'executing', newExecutionId: verdict.executionId };

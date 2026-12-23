@@ -8,19 +8,17 @@
  *
  * Deployments are assembled for real (`assemble`, `startAssembled`,
  * `servingSurface`) over a test memory store with a gate clock the test moves
- * by hand. The caller is a static principal and the approver the developer
- * approver, so no issuer is needed. Webhooks go to a local `node:http`
+ * by hand. The caller is a static principal and the approver a separate,
+ * verified one placed by the role mapping (B-21A-4: enforce mode has no
+ * developer approver), so no issuer is needed. Webhooks go to a local `node:http`
  * receiver on 127.0.0.1, which checks them with the public
  * `verifyHoldWebhook`. Nothing sleeps: the duty is polled by hand.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { promises as fsp } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingHttpHeaders, Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
@@ -31,6 +29,8 @@ import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import type { DeploymentKeysConfig, KeyRing } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { assembleEnforcing } from './support/enforce.js';
+import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HoldEvent } from '../src/state/store.js';
@@ -42,7 +42,6 @@ import { textOf } from './support/counting-upstream.js';
 
 const TENANT = 'local';
 const CALLER: StaticPrincipalConfig = { issuer: 'static', subject: 'stdio', tenant: TENANT, userKey: '["static","stdio"]', role: 'agent' };
-const DEVELOPER: StaticPrincipalConfig = { issuer: 'static', subject: 'dev-approver', tenant: TENANT, userKey: '["static","dev-approver"]', role: 'finance' };
 
 const ROLES = {
   agent: { tools: ['issue_refund', 'note'] },
@@ -181,20 +180,17 @@ async function deployment(input: DeploymentInput = {}) {
   });
   let t = T0;
   const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
-  const tokenDir = await fsp.mkdtemp(join(tmpdir(), 'mcpack-he-'));
-  cleanups.push(() => fsp.rm(tokenDir, { recursive: true, force: true }));
-  const tokenFile = join(tokenDir, 'approver.token');
-  await fsp.writeFile(tokenFile, randomBytes(32).toString('base64url'), { mode: 0o600 });
   const keys = input.keys === undefined ? configKeys() : input.keys;
   const config: MCPackConfig = {
     roles: ROLES,
     rulebook: RULEBOOK,
     ...(keys === false ? {} : { keys }),
     identity: { static: CALLER },
-    developerApprover: { principal: DEVELOPER, tokenFile },
+    // B-21A-4: enforce mode has no developer approver; a separate, verified approver decides.
+    roleMapping: separateApproverMapping('finance'),
     ...(input.holdEvents === undefined ? {} : { holdEvents: input.holdEvents }),
   };
-  const assembledFirst = assemble(config, {
+  const assembledFirst = assembleEnforcing(config, {
     ...createBuildBackend(tools),
     serverInfo: { name: 'hold-events-served-test', version: '1.0.0' },
     store: memory,
@@ -223,9 +219,9 @@ async function deployment(input: DeploymentInput = {}) {
       expect(reply.status).toBe('held');
       return reply.hold_id as string;
     },
-    /** Approve as the developer approver (role finance). */
+    /** Approve as the separate approver (role finance). */
     async approve(holdId: string): Promise<unknown> {
-      const approver = assembled.developer!.principal;
+      const approver = separateApprover(TENANT);
       const view = (await surface.handle.approvals.get(approver, holdId))!;
       return surface.handle.approvals.decide(approver, holdId, { decision: 'approve', statementDigest: view.statementDigest });
     },
@@ -383,7 +379,7 @@ describe('config.holdEvents is checked at startup; no refusal repeats a webhook 
     ({ name, scope, deliver: async () => ({ ackedThroughSeq: 0 }), ...extra }) as unknown as HoldEventSubscriber;
   /** With `keys: false`, no keys and no rulebook (which needs keys in enforce mode, and is checked first). */
   const assembleWith = (holdEvents: unknown, keys: boolean = true) => () =>
-    assemble(
+    assembleEnforcing(
       {
         roles: ROLES,
         ...(keys ? { keys: configKeys(), rulebook: RULEBOOK } : {}),

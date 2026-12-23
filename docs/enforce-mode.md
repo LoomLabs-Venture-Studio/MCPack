@@ -1,0 +1,568 @@
+# Enforce mode (v2.0)
+
+Enforce mode is MCPack keeping its rules from the agent it serves. It works because the gate runs as an operating-system user the agent can't act as, from code and files the agent can't change. This page is how to set that up, what MCPack checks at every start, and what it can't check.
+
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). The commands below were written against the repository's `separate-user` CI job, whose scripts (`test/harness/separate-user/setup-accounts.sh` and `install-fixture.sh`) create the accounts and the layout on a throwaway Linux runner. Parts that no one has run on a real machine yet are marked **unverified**.
+
+> **Run enforce mode on Linux.** It [doesn't start on macOS](#platforms) in 2.0, and on WSL it is experimental.
+
+## Choose a mode
+
+| You give | Mode | What it does |
+|---|---|---|
+| `config.enforce` | **Enforce** | MCPack runs the separate-user check at startup and refuses to start if any check fails. It never falls back to watch mode. |
+| nothing | **Watch** ([watch mode](watch-mode.md)) | The gate records what enforce mode would have refused or held, forwards the call, and blocks nothing on risk. |
+
+There is no third setting. `config.mode` is gone: a configuration that names it is refused with
+
+```
+MCPack: config.mode is gone in 2.0: give config.enforce to enforce; without it, MCPack runs in watch mode. See docs/enforce-mode.md.
+```
+
+A same-user run (a laptop, the [example](walkthrough.md), a test through the public API) is watch mode. There is no option, environment variable or flag that enforces as the same user.
+
+## What the check proves, and what it doesn't
+
+The check reads what the machine says: user IDs, groups, file owners and modes, the process's own command line and environment, and the `sudo` and `doas` policy files. A rule can't be kept from an agent that can become the gate's user, change the gate's code, or read its files, so the check looks for each of those. What it can't see, you declare in `config.enforce.declaration`, and every statement must be `true`:
+
+| Statement | What you commit to |
+|---|---|
+| `noAgentRunsAsGateUser` | No agent with a shell, nor code an agent controls, runs as the gate's user. |
+| `agentCannotBecomeGateUser` | No account an agent runs as can become the gate's user or root: no grant beyond the launcher with no arguments, no administrator or container-runtime group, and on WSL no Windows account an agent uses. |
+| `startedOnlyThroughLauncher` | The gate is started only through `launcher`. |
+| `toolsCannotActAsGateUser` | No tool the gate serves lets an agent read or change the gate's files, or run code, as the gate's user. A proxy upstream and a build-mode handler run as that user, so a filesystem or shell tool served through the gate could otherwise reach the journal and the key file within the rulebook's rules. |
+| `approvalsFromElsewhere` | Approvals come from another device, or an account no agent uses. |
+| `windowsSideTrusted` | WSL only, and required there: every Windows account that can start processes in this distribution is trusted. Enforce mode on WSL is **experimental, not verified on a real machine**. |
+
+Limits you should know before you rely on it:
+
+- **The gate user's account is the boundary.** If an administrator can lie to the machine's own answers (a kernel that hides WSL's marks, a PID namespace that hides the starter, a tool that reports the wrong owner), the check believes the lie. The check is an audit of a correctly set-up machine. It isn't proof against someone with administrator rights, who by definition can do what the agent mustn't. Admins keep control through administrator rights, which the agent must not have.
+- **Declared is the operator's word.** `declared` and `unreadable` are never shown as `pass`. They don't refuse a start on their own, because the `declaration` check, which must pass, covers them.
+- **It checks the launch, not what the upstream does.** The upstream's tool pins check what it says, the `upstream` check checks what runs. A proxy upstream's start and its `initialize` and `tools/list` happen before the generation check and the pins can be judged (they need the running upstream), with its credentials. **An upstream whose start or discovery acts on something outside itself (a send, a write, a charge) isn't supported in enforce mode.** MCPack can't check this, as it can't check the tools themselves.
+- **Upstreams of different trust belong behind different gates.** A shared upstream connection sees every inner request of every caller of that gate.
+- **Evidence files aren't yours to rotate by hand.** Don't rotate, move or replace files in the evidence directory while MCPack runs: the sink doesn't notice a replaced file and keeps appending to the old one. In enforce mode the agent's user can't write there (it is in the private set, below).
+
+## The reference layout
+
+One machine, one gate user, one unprivileged account for the agent, and one grant. The table is the layout `install-fixture.sh` builds.
+
+| Path | Owner and mode | Holds |
+|---|---|---|
+| `/usr/local/sbin/mcpack-gate-launcher` | root:root 0755 | The [launcher](#the-launcher) |
+| `/opt/mcpack-node` | root, no group or other write | Node, from the official release archive |
+| `/opt/mcpack-gate` | root, no group or other write | `gate.mjs`, `manifest.sha384`, and `node_modules` with `@llvs/mcpack` |
+| `/opt/mcpack-upstream` | root, no group or other write | The proxy upstream's code |
+| `/srv/mcpack-gate` | **root:root 0755** | The gate's `HOME` and working directory. Nothing private lives here. |
+| `/srv/mcpack-gate/private` | **mcpack-gate 0700** | `journal/`, `keys.json`, `manifest.json`, the upstream's secret file |
+| `/etc/sudoers.d/mcpack-gate` | root:root 0440 | The one grant |
+
+**`/opt` and every directory above the gate's code must not be writable by group or others.** The `mode` check judges each directory on the way to a trusted path, so a writable `/opt` lets any local user swap `/opt/mcpack-gate` and is refused. A standard system has `/opt` at 0755 root; some images, CI runners for example, leave it writable. MCPack refuses that, by design: tighten it (`sudo chmod go-w /opt`) and check the others with `stat -c '%a %U:%G %n' / /opt /srv /usr /usr/local /usr/local/sbin`. The repository's `separate-user` CI job does this on its runner and names each directory it changes.
+
+**Why `HOME` belongs to root.** Node looks for CommonJS code in `$HOME/.node_modules` and `$HOME/.node_libraries`, and MCPack judges both as code folders, present or not: every component of each path must be root's. If the gate's own `HOME` belonged to the gate's user, a tool running as that user (a proxy upstream does) could create `.node_modules` and the next start would load it. So `HOME` is root's, and everything private goes one level down, in a directory the gate user owns with no group or other access.
+
+### Accounts
+
+```sh
+sudo useradd --system --user-group --home-dir /srv/mcpack-gate --no-create-home --shell /usr/sbin/nologin mcpack-gate
+sudo useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin mcpack-agent
+```
+
+`mcpack-agent` stands for the account your MCP client runs as. Use your own unprivileged account if you have one: it must not be in an administrator group (`root`, `sudo`, `wheel`, `admin`) or in a container-runtime group (see [`privileges`](#the-eleven-checks)), and it must have no grant beyond the one below.
+
+### Node, the code and the private directory
+
+Node 22.13 or later, installed by root. Unpack the official release archive into a root-owned directory (a package-manager Node under `/usr` is fine too, if it is root's; then use its resolved path wherever `/opt/mcpack-node/bin/node` appears below):
+
+```sh
+sudo install -d -o root -g root -m 0755 /opt/mcpack-node /opt/mcpack-gate /opt/mcpack-upstream /srv/mcpack-gate
+sudo tar -xJf node-v22.23.3-linux-x64.tar.xz -C /opt/mcpack-node --strip-components 1
+sudo chown -R root:root /opt/mcpack-node
+/opt/mcpack-node/bin/node --version
+```
+
+Install MCPack and its SDK peers as root, then make sure nothing is group- or other-writable. Until 2.0 is published, build a package from a checkout of this repository (`npm ci && npm run build && npm pack`) and install that file in place of `@llvs/mcpack`:
+
+```sh
+sudo /opt/mcpack-node/bin/node /opt/mcpack-node/lib/node_modules/npm/bin/npm-cli.js install --prefix /opt/mcpack-gate --omit=dev ./llvs-mcpack-1.1.1.tgz @modelcontextprotocol/server@^2.6.0 @modelcontextprotocol/client@^2.6.0
+sudo chown -R root:root /opt/mcpack-gate
+sudo chmod -R go-w /opt/mcpack-gate
+```
+
+(`npm install` run by root leaves root-owned files; the `chown` and `chmod` make it certain. Add `@modelcontextprotocol/node@^2.1.2` for an HTTP gate. The tarball's name carries `package.json`'s version, 1.1.1 until the release.) The upstream's own code goes under `/opt/mcpack-upstream` the same way. `pnpm` needs `--package-import-method=copy`, so no file is a hard link into a store another user owns. Yarn Plug'n'Play isn't supported in enforce mode (there is no `node_modules` tree to walk): use `nodeLinker: node-modules`.
+
+The private directory, the deployment keys and the manifest:
+
+```sh
+sudo install -d -o mcpack-gate -g mcpack-gate -m 0700 /srv/mcpack-gate/private
+sudo -u mcpack-gate /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js keys init /srv/mcpack-gate/private/keys.json
+```
+
+`keys init` prints the key IDs and never a key; the file is mode 600. Write `/srv/mcpack-gate/private/manifest.json` as [the manifest](manifest.md) says (start with `"tools": []` and paste the pins the first refusal prints), then pin its hash where only root can change it:
+
+```sh
+sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js manifest hash /srv/mcpack-gate/private/manifest.json | sudo tee /opt/mcpack-gate/manifest.sha384
+```
+
+### The launcher
+
+`/usr/local/sbin/mcpack-gate-launcher`, root:root, mode 0755, in a root-owned directory. This is the reference launcher with this layout's Node path:
+
+```sh
+#!/bin/sh
+# Run as mcpack-gate, with no arguments, by sudo or doas, or by a system service manager. Root-owned; so is everything it runs.
+[ "$#" -eq 0 ] || exit 64
+exec /usr/bin/env -i PATH=/opt/mcpack-node/bin:/usr/bin:/bin HOME=/srv/mcpack-gate /bin/sh -c '
+umask 077
+cd /srv/mcpack-gate || exit 1
+exec /usr/bin/env -u OLDPWD -u PWD -u SHLVL /opt/mcpack-node/bin/node /opt/mcpack-gate/gate.mjs'
+```
+
+```sh
+sudo install -o root -g root -m 0755 mcpack-gate-launcher /usr/local/sbin/mcpack-gate-launcher
+```
+
+What it does: `env -i` drops whatever `sudo`, `doas` or a service manager passed (before any shell of the gate's reads a variable), and the final `env -u` removes the `PWD`, `OLDPWD` and `SHLVL` that `dash` and `bash` export after `cd`. It holds no secret. A caller's argument makes it exit 64.
+
+Rules for a launcher of your own (the reference one follows them; the `sudo` check's judgement of your grant relies on them):
+
+- **Drop the caller's environment (`env -i`), set `umask 077`, and `cd` to the gate's working directory.** The `sudo` check treats `CWD=*`, `closefrom_override`, `preserve_groups` and `umask=0777` in a grant as neutral because the reference launcher does these three things.
+- **Start it directly.** `sudo`, `doas` or the service manager runs it through its `#!/bin/sh` line. **Never as `bash mcpack-gate-launcher`**: bash started that way runs the caller's `BASH_ENV` file before the launcher's `env -i`. A service file's `ExecStart` names the launcher itself.
+- **`config.enforce.launcher.command` must not contain `--`.** Node never reports it, so a command naming it never matches and `launcher` fails at every start. The script's path is absolute, so `--` is never needed.
+- **Write Node's options as `--name=value`.** Node rejects `--max-old-space-size 4096`, `--max-semi-space-size 16` and `--stack-size 900` (`bad option`, exit 9).
+
+`mcpack-gate-launcher` execs Node, which is the gate. If the launcher didn't `exec`, the shell would stay as the gate's parent, and `ancestor_user` fails when an ancestor runs as the gate's user.
+
+### The grant
+
+One line in a root-owned file under `/etc/sudoers.d`, with `secure_path` in the same policy. Without it, `sudo` passes the caller's `PATH` and the `sudo` check fails:
+
+```sh
+printf 'Defaults secure_path="/usr/bin:/bin"\nmcpack-agent ALL=(mcpack-gate) NOPASSWD: /usr/local/sbin/mcpack-gate-launcher ""\n' > mcpack-gate.sudoers
+sudo /usr/sbin/visudo -cf mcpack-gate.sudoers
+sudo install -o root -g root -m 0440 mcpack-gate.sudoers /etc/sudoers.d/mcpack-gate
+```
+
+`visudo -cf` prints `mcpack-gate.sudoers: parsed OK`. The empty `""` is `sudo`'s way of allowing no arguments. A `Defaults:mcpack-agent secure_path=…` line also passes the check and leaves other users' `sudo` `PATH` alone; the line above is the one the CI job installs.
+
+The agent's stdio client starts the gate as
+
+```sh
+sudo -n -u mcpack-gate /usr/local/sbin/mcpack-gate-launcher
+```
+
+`doas` form: `permit nopass mcpack-agent as mcpack-gate cmd /usr/local/sbin/mcpack-gate-launcher args` (bare `args` allows no argument). An HTTP gate starts the same launcher from a root-owned service file that sets the gate's user ([below](#a-service-manager)).
+
+### The gate
+
+`/opt/mcpack-gate/gate.mjs`, root-owned. A proxy gate with one stdio upstream, its credential in a secret file:
+
+```js
+import { readFileSync } from 'node:fs';
+import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
+
+const priv = '/srv/mcpack-gate/private';
+const { serveStdio } = await createMCPackProxy({
+  roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] }, finance: { tools: [] } },
+  defaultRole: 'agent',
+  upstreams: [{
+    id: 'billing',
+    transport: 'stdio',
+    command: '/opt/mcpack-node/bin/node',
+    args: ['/opt/mcpack-upstream/server.js'],
+    secretFiles: { BILLING_TOKEN: `${priv}/billing-token` },
+  }],
+  manifest: { file: `${priv}/manifest.json`, hash: readFileSync('/opt/mcpack-gate/manifest.sha384', 'utf8').trim() },
+  keys: fileKeyProvider({ path: `${priv}/keys.json` }),
+  journal: { dir: `${priv}/journal` },
+  enforce: {
+    launcher: {
+      wrapper: '/usr/local/sbin/mcpack-gate-launcher',
+      cwd: '/srv/mcpack-gate',
+      command: ['/opt/mcpack-node/bin/node', '/opt/mcpack-gate/gate.mjs'],
+      env: { PATH: '/opt/mcpack-node/bin:/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
+    },
+    upstreamCode: ['/opt/mcpack-upstream'],
+    declaration: {
+      noAgentRunsAsGateUser: true,
+      agentCannotBecomeGateUser: true,
+      startedOnlyThroughLauncher: true,
+      toolsCannotActAsGateUser: true,
+      approvalsFromElsewhere: true,
+    },
+  },
+});
+
+await serveStdio();
+```
+
+Give every copy of a deployment the same spelling of `journal.dir`. The default evidence sink's directory and `destination` come from `journal.dir` resolved with `path.resolve`, not `realpath`, so a symlinked or `..`-spelled path is a different fingerprint, and the second copy is refused.
+
+Write the upstream's credential as a file the gate user owns, with no group or other access, in the private directory, and name it in `secretFiles` ([below](#a-proxy-upstreams-credentials)):
+
+```sh
+sudo -u mcpack-gate sh -c 'umask 077 && cat > /srv/mcpack-gate/private/billing-token'
+```
+
+(Type or paste the credential, press Enter, then Ctrl-D. The file is the gate user's, mode 0600.)
+
+### Check it, then start it
+
+Before the first start, [`mcpack enforce check`](#mcpack-enforce-check) judges the files and accounts the gate user depends on. Run it as the gate's user:
+
+```sh
+sudo -u mcpack-gate /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js enforce check --journal /srv/mcpack-gate/private/journal --keys /srv/mcpack-gate/private/keys.json --manifest /srv/mcpack-gate/private/manifest.json --path /srv/mcpack-gate/private/billing-token --wrapper /usr/local/sbin/mcpack-gate-launcher --script /opt/mcpack-gate/gate.mjs --upstream-code /opt/mcpack-upstream
+```
+
+Then start the gate once the way the agent's client will, with its input closed so it exits after the startup line:
+
+```sh
+sudo -u mcpack-agent sudo -n -u mcpack-gate /usr/local/sbin/mcpack-gate-launcher < /dev/null
+```
+
+On stderr you should see the `enforce mode: the separate-OS-user check passed` line ([below](#what-startup-prints)). The gate runs all eleven checks itself at every start.
+
+## The eleven checks
+
+The check runs at startup in every mode of serving, right after the configuration is snapshotted and before anything starts or any credential is read. It runs when `config.enforce` is given, and also, as a report, for any deployment that names a rulebook, a manifest or a risk engine ([watch mode](watch-mode.md#the-report-in-watch)). In enforce mode a failed check refuses the start. The IDs run in this order, and `metrics().copy.enforcement.failed` lists failures in it. The set is open: a reader ignores an ID it doesn't know.
+
+**Statuses.**
+
+| Status | Meaning |
+|---|---|
+| `pass` | MCPack saw what it needs, and it was right. |
+| `fail` | Something is wrong, or MCPack can't judge a line it read (a `sudoers` line it doesn't understand), or, for all checks but two, it couldn't see. It refuses an enforce start. |
+| `declared` | Only your declaration can answer it: an administrator's grant, WSL's Windows side, a declared program. It doesn't refuse. |
+| `unreadable` | MCPack couldn't see, and **only** `sudo` and `ancestor_user` may say so. It doesn't refuse: `agentCannotBecomeGateUser` and `noAgentRunsAsGateUser` cover them. |
+
+Every other check fails closed. A file that may legitimately not exist and doesn't (`/etc/doas.conf`, `/etc/nsswitch.conf`, `/etc/sudoers`, an `@includedir` directory) is read as absent, not `unreadable`.
+
+| ID | It fails when | `declared` or `unreadable` |
+|---|---|---|
+| `root` | A real, effective, saved or file-system user ID is 0, or they differ (a set-user-ID start), or one can't be read | |
+| `privileges` | The gate's user is in an administrator group (`root`, `sudo`, `wheel`, `admin`, or group ID 0; also the saved group ID on Linux) or in a [container-runtime or virtual-machine group](#groups-privileges-refuses), or any of `CapEff`, `CapPrm` or `CapAmb` is non-zero (Linux), or a group or the capability sets can't be read | |
+| `ancestor_user` | Any ancestor process, from the parent to PID 1, runs as the gate's user: a stdio client of that user, a launcher that doesn't `exec`, the gate user's shell or user-level service manager | `unreadable` when `/proc` is mounted `hidepid` and hides an ancestor's IDs |
+| `owner` | A private path isn't the gate user's, or a trusted path (or a component above one) isn't root's; a private leaf is a link; a code-tree link leads out of the trusted roots; a private path is inside a code tree; a path or listing can't be read; on WSL a path is on Windows storage (`9p`, `drvfs`); the code trees hold more than 100,000 entries | |
+| `mode` | A private path has any group or other access (the journal's directories must be exactly 0700); a trusted path or component is writable by group or others (the sticky `/tmp` too); on macOS an ACL gives another user a right on a private path or a write-class right on a trusted one | |
+| `launcher` | `config.enforce` isn't given; the working directory isn't `launcher.cwd`; the command line differs from `launcher.command`; a Node option isn't on the [allow-list](#nodes-option-allow-list); the environment isn't exactly `launcher.env`; the script isn't an absolute path of a regular file | |
+| `upstream` | A proxy deployment without `upstreamCode`, or an upstream whose launch MCPack can't verify ([below](#a-proxy-upstreams-launch)) | `declared` when an upstream runs a [declared program](#declared-programs) and none failed |
+| `sudo` | A grant lets another user run anything but `launcher.wrapper` with no arguments and none of the caller's environment as the gate's user; a launcher grant has no applicable `secure_path`; a line can't be judged ([the reader](#the-sudo-and-doas-reader)) | `declared`: a run-as list `ALL` or root, or `doas` `as root` (an administrator's right). `unreadable`: a file that exists and can't be read (the gate usually can't read `/etc/sudoers`, mode 0440 root), or a `sudoers:` source other than `files` |
+| `wsl` | The machine is WSL (a kernel release or `/proc/version` naming `WSL` or `microsoft`, a `WSLInterop` entry in `binfmt_misc`, or `/run/WSL`) and `windowsSideTrusted` isn't `true`; `/proc` can't be read | `declared`: WSL with `windowsSideTrusted` |
+| `developer_approver` | `config.developerApprover` is set. The option is inert in 2.0: enforce refuses to start with it, and a watch copy makes no holds, so it approves nothing. It is kept for 2.1's same-user work | |
+| `declaration` | `config.enforce` isn't given, or a required statement isn't `true` | |
+
+Enforce mode on WSL is **experimental, not verified on a real machine** ([Platforms](#platforms)). `wsl` is `pass` on macOS. Native Windows is refused before any check runs. A gate reparented to PID 1 (or a subreaper) shows no starter, and one in a PID namespace sees only that namespace: the declaration covers both.
+
+### What each failure says
+
+The detail is fixed text. Operator paths are display-escaped, and no secret or environment value is in one.
+
+| ID | Detail |
+|---|---|
+| `root` | `the gate runs as root` / `the gate's real, effective, saved and file-system users differ` / `the gate's user IDs can't be read` |
+| `privileges` | `the gate's user is in group "<group>"` / `the gate has capabilities (<set>)` / `the gate's groups can't be read` / `/proc/self/status can't be read` |
+| `ancestor_user` | `process <pid> ("<name>"), an ancestor, runs as the gate's user <uid>; start the gate through the launcher, which must exec Node` / `the gate's ancestors changed during each of <n> walks (a process vanished mid-walk)` / `process <pid>, an ancestor, can't be read` / `the gate's user IDs can't be read` / `process <pid>, an ancestor, hides its user IDs (/proc is mounted hidepid); config.enforce.declaration.noAgentRunsAsGateUser covers it` |
+| `owner` | `<path> belongs to user <uid>, not root` (or `not user <uid>`) / `<path> is a symbolic link` / `<component> belongs to user <uid>` / `<link> in the code tree leads outside it` / `<path> is on Windows storage` / `<path> can't be examined (<code>)` / `the code trees have more than 100,000 entries` |
+| `mode` | `<path> has mode <octal>; it must have no group or other access` / `<component> is writable by group or others` / `<path> has an ACL entry allowing another user or group` / `the ACLs of <path> can't be listed` |
+| `launcher` | `config.enforce isn't given` / `the working directory isn't config.enforce.launcher.cwd` / `the command line differs from config.enforce.launcher.command at element <n>` / `Node option <option> isn't on the allow-list` / `the environment has <n> names config.enforce.launcher.env doesn't list` / `…lacks <n> names …lists` / `the environment has <n> values that differ` / `the script isn't an absolute path of a regular file` |
+| `upstream` | `config.enforce.upstreamCode isn't given; a proxy deployment needs it in enforce mode` / `upstream "<id>": its command <command> isn't an absolute path` / `upstream "<id>" runs <command>, which isn't Node or a native executable inside config.enforce.upstreamCode` / `…, which isn't an executable for this machine (<wanted>)` / `…, which config.enforce.upstreamCode doesn't name itself` / `…, an interpreter, launcher or process wrapper MCPack refuses in enforce mode` / `upstream "<id>": Node option <option> isn't on the allow-list` / `upstream "<id>": its entry point <path> isn't inside config.enforce.upstreamCode` / `upstream "<id>": its argument <path> belongs to user <uid>` / `upstream "<id>": args[<n>] (<path>) would be created in <dir>, which belongs to user <uid>: use a folder owned by the gate's user that no one else can write to` / `upstream "<id>": env names <NAME>, a launch-sensitive variable` / `upstream "<id>": <path> can't be examined (<code>)` / `upstream "<id>": config.enforce.declaredPrograms names <program>, which doesn't lead to its command <command>` |
+| `sudo` | `<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user` / `<file>:<line> can't be judged` / `<file>:<line> includes <path>, which doesn't exist` / `<file>:<line> grants an administrator's right` (`declared`) / `<path> can't be read` (`unreadable`) / `/etc/nsswitch.conf:<line> names a sudoers source other than files` (`unreadable`) / `/etc/sudo.conf:<line> names a sudo policy other than /etc/sudoers` (`unreadable`) / `/etc/sudo.conf:<line> developer_mode lets sudo load plugins root doesn't own` |
+| `wsl` | `this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true` / `/proc can't be read` / `/run/WSL can't be examined` |
+| `developer_approver` | `config.developerApprover is set; the developer approver is a same-user convenience` |
+| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` |
+
+**When an upstream's argument names a path that doesn't exist yet,** MCPack judges the [nearest existing directory](#a-proxy-upstreams-launch), and a failure found there, or in a directory or link above it, names the argument. `upstream` has its own text, in the table. `owner` and `mode` add this after their `belongs to user`, `is writable by group or others` and `has an ACL entry` texts:
+
+`; upstream "<id>" args[<n>] (<path>) would be created below it: use a folder owned by the gate's user that no one else can write to`
+
+For example: `/tmp is writable by group or others; upstream "files" args[2] (/tmp/out.json) would be created below it: use a folder owned by the gate's user that no one else can write to`. `<n>` is the argument's place in `upstreams[].args`, from 0; a Node upstream's options and entry point count. `<path>` is the path judged. Each check reports only its first failure, so when the same directory fails first for another reason (it is the working directory, say), the text doesn't name the argument.
+
+**Argument text that may hold a secret isn't shown.** An argument is shown as a path only when, as configured, it starts with `/` and holds neither `:` nor `=`. For any other one (a `:` list, an option, `NAME=value`, a word, a relative path):
+
+- `args[<n>] (<path>)` in the texts above is `args[<n>]` alone: `/tmp is writable by group or others; upstream "files" args[2] would be created below it: …`.
+- `upstream`'s `its argument <path> belongs to user <uid>` gives `args[<n>]` for `<path>` when the path doesn't exist, and `<path> can't be examined (<code>)` gives it whenever the path came from such an argument.
+
+A refused Node option, in `launcher` and `upstream`, is shown by its name, never its value: `--name=…`, `--name …` when the value is the next element, `-x…` for a short option with more characters after its letter. The name is `--` and the ASCII letters, digits, `-` and `_` after it; anything else that follows is `…` (`--token:x` gives `--token…`).
+
+`owner`'s `<path> can't be examined (in the trusted set)`, for a missing path under a folder of the gate's user inside a code tree, is `upstream "<id>": args[<n>] can't be examined (in the trusted set)` for such an argument.
+
+A Node upstream's entry point that holds `:` or `=` (a stray `NAME=value` that Node reads as the script) is `args[<n>]` in `<path> can't be examined (<code>)`.
+
+**What is still shown:** a secret inside a plain path (`/srv/<token>/x`), a path that exists, whatever argument named it, or that appears or vanishes while the check runs, a refused option's name (a secret run together with it, `--tokenabc123`, is part of the name), the command, and any other entry point. An upstream's own error output also goes to the gate's stderr unchanged ([stderr is inherited](proxy.md#how-the-upstream-runs)), so a program that prints its arguments (`node: bad option: --api=…`) can still show a secret. So don't put a secret in an argument at all: put it in a file and name it in [`secretFiles`](#a-proxy-upstreams-credentials), which gives it to the upstream as an environment variable.
+
+### Groups `privileges` refuses
+
+Besides the administrator groups (`root`, `sudo`, `wheel`, `admin`, or group ID 0), the gate's user must be in none of these, compared without regard to case. Each lets a member control a daemon or device that runs code as root, or start a guest that mounts the host:
+
+`docker`, `dockerroot`, `podman`, `containerd`, `lxd`, `incus`, `incus-admin`, `microk8s`, `libvirt`, `libvirtd`, `kvm`, `vboxusers`.
+
+The list only grows. The agent's account must stay out of all of them too: `agentCannotBecomeGateUser` says no administrator or container-runtime group.
+
+### Node's option allow-list
+
+The gate's own `launcher.command`, and a Node upstream's command, may give Node only these options before the script. Any other option is refused, in either spelling (`--x v`, `--x=v`) and as a short flag:
+
+`--enable-source-maps`, `--no-warnings`, `--no-deprecation`, `--trace-warnings`, `--trace-uncaught`, `--disable-warning=<code>`, `--max-old-space-size=<n>`, `--max-semi-space-size=<n>`, `--stack-size=<n>`, `--unhandled-rejections=<mode>`, `--title=<text>`, and `--`, which ends them.
+
+So `--require`, `--import`, `--loader`, `-e`, `-p`, the REPL, `--env-file`, `--test`, `--run`, `--openssl-config`, `--snapshot-blob`, `--experimental-sea-config`, the inspector and Node's underscore spelling and negations are refused. The list only grows.
+
+### Launch-sensitive names
+
+A name that starts `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, or is one of `PATH`, `HOME`, `TMPDIR`, `ENV`, `BASH_ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `PS4`, `GCONV_PATH`, `LOCPATH`, `NLSPATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `OPENSSL_CONF`, `OPENSSL_MODULES`. `npm_` matches in any letter case (`NPM_CONFIG_PREFIX` and `Npm_config_x` are launch-sensitive too, because npm reads its variables that way); the other prefixes match as written. A `sudo` or `doas` grant never keeps one (`env_keep`, `setenv`, `keepenv`). `launcher.env` names only `PATH` and `HOME`, which it must set, and `upstreams[].env` only `HOME`. `secretFiles` names none. The list only grows.
+
+## A proxy upstream's credentials
+
+`upstreams[].secretFiles` maps up to 16 variable names to absolute paths. The gate reads each file itself, once, after the check and before the upstream starts, and gives the value to the upstream's environment only: not MCPack's own environment, not an argument. Read the file as MCPack reads the key file:
+
+- opened with `O_NOFOLLOW`, a regular file this user owns, with no group or other access;
+- at most 4,096 bytes of UTF-8 with no NUL; one trailing `\n` or `\r\n` is removed, any other line break is refused;
+- the name is neither in `env` nor on the launch-sensitive list, in every mode;
+- POSIX only.
+
+A file that fails refuses startup, in both modes, with `MCPack: upstream "<id>": secret file for <NAME> (<path>) <reason>; see docs/proxy.md.` The reasons are `is a symbolic link`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)`, `is not owned by the user running MCPack`, `is over 4,096 bytes`, `holds a NUL or a line break`, **`isn't UTF-8`** and **`can't be read (<code>)`**. A name on the launch-sensitive list is refused before any file is read: `MCPack: upstream "<id>": secretFiles can't set <NAME>, a launch-sensitive variable; see docs/enforce-mode.md.`
+
+In enforce mode each file and its directories are in the private set too, so their parents are checked first. Under the reference launcher MCPack's environment is `PATH` and `HOME`, so a credential reaches a proxy upstream only through `secretFiles`.
+
+**Build and wrap mode** run your code in the gate's process, which reads its own credentials. Read them as `secretFiles` does, from a file listed in `config.enforce.paths`. Not supported in 2.0: `LoadCredential=` of a service manager (its files aren't verified against these checks), and a root-owned credential read under `sudo` or `doas`, which can't work, since both run the launcher as the gate's user.
+
+Rotating a credential is a new configuration generation: the fingerprint holds each secret file's keyed digest and the values of the variables the gate forwards, so two copies given different credentials are refused as different configurations.
+
+## A proxy upstream's launch
+
+In enforce mode MCPack must be able to verify what an upstream runs. The `upstream` check judges each upstream before it starts, so before any secret file is read:
+
+- `config.enforce.upstreamCode` is required, 1 to 16 paths. A directory is walked as a code tree; a file names a program.
+- `command` is an absolute path (`spawn` would otherwise search `PATH` or the working directory).
+- The program is positively identified, never inferred, in one of two forms. **The Node form:** `command` resolves to the gate's own Node, or to a file named `node` that `upstreamCode` names itself (another installation, such as `/opt/node20/bin/node`). Its options are the [allow-list](#nodes-option-allow-list), and its entry point, resolved against the upstream's `cwd` (else the gate's), must be a regular file `upstreamCode` names or that lies inside a listed directory. **The native form:** `command` resolves to a regular file that `upstreamCode` names itself (a file merely inside a listed directory isn't enough), is this machine's own executable, and isn't on the refused list.
+- Everything it loads is root's: the entry point's directory is walked in full, every `node_modules` and `package.json` from there up to `/`, the selected Node's own `<prefix>/lib/node` folder, and, when the upstream gets a `HOME`, the CommonJS folders under it.
+- Each of the program's own arguments that resolves to an existing path must be root's or the gate user's, never another user's. MCPack can't tell whether a program runs a path it is given: a program that loads code named by its arguments must be given that code inside `upstreamCode`.
+- Each argument is judged whole and, split on `:`, part by part, so a list (`.:/opt/app/lib.jar`) is judged whatever its first part. Each is resolved as the program would resolve it: an absolute one as written, a relative one against the working directory, then through its links.
+- A path that doesn't exist yet is judged by its nearest existing directory, so it can appear later only where the agent can't create it: root's or the gate user's must not be writable by group or others, as an existing path's directories are, and another user's fails `upstream`. The failure [names the argument (its place, and its text only when it is a plain absolute path) and the fix](#what-each-failure-says): a folder owned by the gate's user that no one else can write to. A broken link is followed to where it points. A path that passes through a file is judged by that file's directory, and a directory passed on the way and left again (through `..` or a link) by its owner, as an existing path is: root's must not be writable by group or others (it joins the trusted set), the gate user's must have no group or other access (it joins the private set), and another user's fails `upstream`. A link on the way must be root's or the gate user's. So `/tmp/out.json`, `/tmp/a/b.json` and `../../tmp/x` fail `mode`; `/home/agent/x.json`, and `data/up.json` under a `data/` the agent owns, fail `upstream`; a missing path under the gate user's directory that others can write (0775) fails `mode`. A route such as `/api/v1` (`/` is root's), `/srv/app/out/today.json` under a root-owned `/srv/app`, `/var/lib/mcp-up/db.sqlite` under the gate user's 0755 directory (systemd's default `StateDirectory=` mode) before the upstream creates it, a missing file inside a code tree, a word such as `Main` or `hello/world` (the working directory, already judged) and a URL such as `https://example.com/v1` (its `//example.com/v1` part under `/`) pass.
+- `upstreams[].env` may name no launch-sensitive variable but `HOME`.
+- The upstream's working directory, its `cwd` when given, else `launcher.cwd` where it runs then, must be root's and not writable by group or others, or the gate user's with no group or other access. The reference's `/srv/mcpack-gate` (root:root 0755) passes.
+
+Anything else is an unsupported loader in enforce mode: an interpreter whose option grammar and library search MCPack doesn't model (Python, a shell, `npx`, `uvx`, a container runtime), or a native program `upstreamCode` doesn't name itself. It runs in watch mode, which reports the failure. For an interpreter such as Perl or Python, see [declared programs](#declared-programs).
+
+### The native test is strict
+
+A native program must be this machine's own executable, not merely start with an ELF or Mach-O header. On Linux: an ELF file whose class, byte order and machine match the running process and whose type is an executable or a shared object. On macOS: a 64-bit Mach-O executable for this processor, or a universal binary with a slice for it. Anything else fails `upstream`: it would otherwise run through `/bin/sh` or an emulator. `binfmt_misc` isn't read. **An Intel-only program on Apple Silicon (run through Rosetta) is refused.** A script (`#!`) isn't native: its interpreter would load it.
+
+### The refused list
+
+A native program's name, as given and as resolved, is compared without regard to case, and a mistaken listing in `upstreamCode` doesn't override it. A name ending `*` matches every name that starts with what precedes it (`python*`: `python`, `python3`, `python3.12`). A name ending `+` matches every name that starts with it and has at least one more character: `node+` refuses `nodejs`, `node20` and `node-v22`, never `node` itself, which is the Node form (a renamed Node would skip its option allow-list). The list doesn't apply to the gate's own Node: a `command` that leads to the file `process.execPath` leads to is the Node form whatever its name (`nodejs` on Debian and Ubuntu, a versioned `node22`), judged by that form's rules; another file with such a name is refused.
+
+| Category | Refused |
+|---|---|
+| Shells | `sh`, `bash`, `dash`, `zsh`, `ksh`, `fish`, `ash`, `mksh`, `csh`, `tcsh`, `rbash`, `pwsh` |
+| `env` | `env` |
+| Interpreters | `python*`, `pypy*`, `ruby*`, `perl*`, `php*`, `java`, `lua*`, `Rscript`, `tclsh*`, `awk`, `gawk`, `mawk`, `nawk` |
+| JavaScript runtimes | `nodejs`, `node+`, `deno`, `bun`, `qjs` |
+| Package runners | `npm`, `npx`, `pnpm`, `yarn`, `uv`, `uvx`, `pipx` |
+| Container clients | `docker`, `podman`, `nerdctl`, `ctr`, `crictl`, `runc`, `crun`, `kubectl` |
+| Process wrappers | `timeout`, `nice`, `ionice`, `nohup`, `stdbuf`, `setsid`, `setpriv`, `chrt`, `taskset`, `numactl`, `flock`, `xargs`, `time`, `chroot`, `unshare`, `nsenter`, `runuser`, `su`, `sudo`, `doas`, `systemd-run`, `firejail`, `bwrap`, `strace`, `ltrace`, `gdb`, `valgrind`, `busybox`, `toybox`, `setarch`, `i386`, `x86_64`, `linux32`, `linux64`, `prlimit`, `script`, `watch`, `sg`, `newgrp`, `dbus-run-session`, `ip`, `find`, `capsh`, `pkexec`, and on macOS `arch`, `sandbox-exec`, `caffeinate`, `osascript` |
+| The dynamic loader | `ld.so`, `ld-linux*`, `ld64.so*`, `dyld` |
+
+The list only grows. A wrapper such as `timeout 10 python3 -c …` hands code to an interpreter, and any native wrapper passes a header test, so the check refuses them by name.
+
+### Declared programs
+
+`config.enforce.declaredPrograms` is for an upstream the refused list or the native test would otherwise stop: an interpreter such as Perl or Python, a runtime, or any program that isn't this machine's own native executable. You vouch for it, and MCPack checks the rest. It is a proxy-mode setting: at most 16 entries, one per upstream.
+
+```js
+declaredPrograms: [{
+  upstream: 'reports',                                  // the id of a config.upstreams entry
+  program: '/usr/bin/perl',                             // absolute; must lead to the same file as that upstream's command
+  code: ['/opt/mcpack-reports/server.pl', '/opt/mcpack-reports/lib', '/usr/share/perl5', '/usr/lib/x86_64-linux-gnu/perl-base'],
+}],
+```
+
+`code` is 1 to 16 absolute paths the program loads code from: the script, its module folders, the runtime's own library folders. Each is judged as an `upstreamCode` entry is: it joins the trusted set, so `owner` and `mode` require it, and every directory above it, to be root's and not writable by group or others, and a missing one fails `owner`.
+
+- **Skipped for a declared upstream:** the refused list, the identification of the program's form (the Node form, the native header test, "`upstreamCode` names itself") and Node's option allow-list.
+- **Still applied:** `upstreamCode` given; `command` an absolute path that resolves to an existing regular file; `program`, resolved through its links, the same file as `command` resolved (a hard link is another path, so it fails); the `env` rule; the working directory's rule; the argument rule (an existing path root's or the gate user's, a missing one judged by its nearest existing directory).
+- **Paths written inside an option are judged too.** For a declared upstream, an absolute path inside an option argument is judged exactly as an absolute argument is: one that exists must be root's (it joins the trusted set, so `owner` and `mode` judge it) or the gate user's (the private set); another user's fails `upstream` with `upstream "<id>": its argument <path> belongs to user <uid>`, naming the path, not the whole option; a missing one is judged by its nearest existing directory, with the same texts as a missing argument (`args[<n>]`, without the path), and a list part by part, as for an argument; one that can't be examined fails `upstream`. The parse is small and fixed, not the program's own:
+  - an argument that starts with `-` (not `-` or `--`): the value after its first `=`, when it starts with `/` (`--import=/x`, `--config=/x`, `-Mlib=/x`, `-Xpycache_prefix=/x`);
+  - `-`, then ASCII letters or digits, then `/`: the value from that `/` (`-I/x`, and a cluster such as Perl's `-wI/x`);
+  - after an argument that is exactly `--`, nothing more is read this way (what follows is judged only as a standalone argument, as it always was). A separate `-I` `/x` was already two arguments, and `/x` is judged as one.
+- **Report:** when at least one upstream is judged this way and none fails, `upstream` is `declared`, **the operator's word, not MCPack's**. It lets an enforce start go ahead. The detail text is `upstream "<id>" runs <program>, which the operator vouches for (config.enforce.declaredPrograms)`.
+- **Where an auditor sees it.** The startup line shows only `upstream declared`, as it shows `wsl declared`. `metrics().copy.enforcement` and the writer record's `enforcement` don't list `upstream` among the failures. The detail is printed nowhere else in 2.0, and `mcpack enforce check` doesn't run `upstream`. The declaration is in the sealed configuration: `config.enforce` is part of the fingerprint, so a deployment that declares a program is a different configuration from one that doesn't, and an auditor reads `declaredPrograms` in the gate's root-owned config.
+- **A bad entry refuses startup**, naming it: an upstream declared twice, `declaredPrograms` without `config.upstreams`, an `upstream` that is no entry's `id`.
+
+**What a declaration doesn't check:**
+
+- **Paths inside an option that the parse above doesn't read.** A relative path (`-Ilib`), a long option's value written without `=` and attached (`--path/x`), and a word that isn't an option (`PREFIX=/x`) aren't judged. A value with a `:` in it is, as every argument is split on `:`: the `/x` of `--import=file:///x`, `--path=:/x` and `--path=lib:/x` is judged as a path. You write these arguments in root's config; list every folder they name in `code`.
+- **What it can catch that isn't a path.** A value that only looks like one is judged as a path: `--prefix=/api/v1`, a URL path, passes when `/api` doesn't exist (`/` is root's), but `--log-dir=/tmp` fails `mode` (`/tmp` is writable by others), and `--data=/var/lib/app`, owned by a service account, fails `upstream`, as those paths would as arguments. So does a URL whose host names a directory that fails the rule: `http://tmp/x` is read as `/tmp/x`. Move such a value where the rule allows it, or keep it out of the option.
+- **A declared Node's options.** No allow-list applies to it.
+- **The interpreter on a `#!` script's first line.** Declare the runtime itself, give it its script as an argument, and list what it loads in `code`.
+- **A runtime's search path and loader variables.** `PERL5LIB`, `PYTHONPATH`, `RUBYLIB` and the like aren't judged. List the folders in `code`; the protection is only as good as that list. To find them:
+
+```sh
+perl -V
+python3 -c 'import sys; print(sys.path)'
+```
+
+A Python-aware form that finds the interpreter and its packages itself isn't built; a declared Python program runs in enforce mode as `declared`.
+
+## `mcpack enforce check`
+
+A dry run of the file and account checks for one gate user, to run before the first start:
+
+```
+mcpack enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>] [--manifest <file>]
+                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--json]
+```
+
+- **Which user it judges.** Without `--gate-user`, the user running it, which must not be root (`root` fails). With `--gate-user`, that account, whoever runs the command: `root` judges its ID, `privileges` its groups (`id -Gn <user>`), `owner` and `mode` its ID, `sudo` the grants that let another user run as it. The capability sets belong to a process, so for another account they're `not run here`.
+- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree) and `--upstream-code` are trusted. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
+- **What it can't run:** `ancestor_user`, `launcher`, `upstream`, `developer_approver` and `declaration` are about the gate's own process and configuration. It prints them as `not run here`, a word only this command prints.
+- **It reads declarations from `config.enforce` only, and has no flag to give one.** So on WSL `wsl` fails there unless the configuration the gate reads declares `windowsSideTrusted`.
+- **Unprivileged, `sudo` reads `unreadable`.** The gate's user (and any ordinary user) can't read `/etc/sudoers`. `unreadable` is listed and isn't a failure. Run as root, it reads `sudoers`. `--policy-root <dir>` reads `sudoers`, its includes, `doas.conf`, `nsswitch.conf` and `sudo.conf` from `<dir>/etc/` instead, to audit a staged policy, and must name an existing directory.
+- **Exit codes:** 0 no check it ran failed, 1 a check failed (an unreadable path or listing included), 2 usage error, 4 I/O error. **Exit 0 still lists every `unreadable`, `declared` and `not run here` item**, so a clean exit never reads as "everything verified".
+- **`--json`** prints `{ "checks": [{ "id", "status", "detail" }] }`. The text is documented; a stable machine interface isn't promised in 2.0.
+
+A run on a development machine (the account's home directory name is changed; this account is in the `sudo` group, runs WSL, and keeps its code in its own home):
+
+```
+$ mcpack enforce check
+root pass
+privileges fail (the gate's user is in group "sudo")
+ancestor_user not run here: it judges the gate's own process, which doesn't exist yet
+owner fail (/home/dev belongs to user 1000)
+mode pass
+launcher not run here: it judges the gate's own process, which doesn't exist yet
+upstream not run here: it judges the configuration's proxy upstreams, which this command isn't given
+sudo unreadable: /etc/sudoers can't be read
+wsl fail (this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true)
+developer_approver not run here: it judges the gate's configuration, which this command isn't given
+declaration not run here: it judges config.enforce.declaration, which this command isn't given
+enforce check: failed: privileges, owner, wsl.
+$ echo $?
+1
+```
+
+A staged policy checked against the gate user `nobody`, with the reference grant for it (`--policy-root` and `--wrapper`), shows `sudo pass`:
+
+```
+$ mcpack enforce check --gate-user nobody --policy-root ./staged --wrapper /usr/local/sbin/mcpack-gate-launcher
+…
+sudo pass
+```
+
+## The `sudo` and `doas` reader
+
+The `sudo` check reads `/etc/sudoers` and every file its `@include`, `#include`, `@includedir` and `#includedir` lines name, `/etc/doas.conf`, `/etc/nsswitch.conf` and `/etc/sudo.conf`. It resolves aliases, matches `%group` and `(:group)` through NSS, and evaluates every applicable `Defaults` (global, user-, run-as-, host- and command-scoped, and `runas_default`). It judges grants **for the gate's user**.
+
+A grant passes only when it lets another user run `launcher.wrapper` as the gate's user, **with no arguments** (`""` for `sudo`, bare `args` for `doas`) **and none of the caller's environment** (no `SETENV`, `keepenv` or `setenv`; no applicable `!env_reset` or `setenv`; no `env_keep` that names or globs a launch-sensitive name: `NODE_*`, `N*`, `*`, `PATH` and `HOME` all count, `LC_*` and `LANG` don't), **and an applicable `secure_path`**: `sudo` keeps the caller's `PATH` otherwise.
+
+- **Order isn't modelled.** Both tools let the last match decide, and a negation (`!cmd`) or a later `doas` `deny` can narrow a grant. The reader judges each grant as if nothing later removed it, so a superseded grant still fails. Write a policy that needs no later exception.
+- **A command-scoped `Defaults` counts wherever its path may be the launcher.** `sudo` matches a path by its file name, then its directory resolved, so `Defaults!//usr/local/sbin/mcpack-gate-launcher`, a `..` or a linked directory reach the launcher, and so does a `Cmnd_Alias` entry with a digest (`sha256:…`) when the digest is the launcher's. A loosening on any path with the launcher's file name fails a launcher grant; a `secure_path` counts there only on `launcher.wrapper` exactly, with no digest. `sudo` 1.9.15 refuses a digest written in `Defaults!` itself (a syntax error), and the reader can't judge one.
+- **Four places where the reader is stricter than the signed text,** each fail-closed: `env_file`, `restricted_env_file` and `runchroot` (or `CHROOT=`) loosen a launcher grant, so a grant under one fails; and `env_check` counts like `env_keep`. A file with CRLF line ends is refused, and a construct it can't read is "can't be judged".
+- **`/etc/sudo.conf` is read.** A `Plugin` line other than the default policy (`sudoers_policy sudoers.so` with nothing after it) or sudo's own `sudoers_io` and `sudoers_audit`, and a `Path plugin_dir` line, name a policy other than `/etc/sudoers`: `sudo` reads `unreadable`, as it does for a `sudoers:` source other than `files`, and you declare `agentCannotBecomeGateUser`. `Set developer_mode` on **fails**. A line it doesn't know can't be judged (`fail`).
+- **An administrator's right is `declared`:** a run-as list `ALL` or root (explicit or by default), or `doas` `as root`. An omitted run-as list fails when `runas_default` names a user other than root.
+
+### macOS: the stock `sudoers` keeps `HOME`
+
+macOS's stock `/etc/sudoers` has
+
+```
+Defaults env_keep += "HOME MAIL"
+```
+
+The reader doesn't model order, so a later `env_keep -= HOME` can't undo it: `sudo` fails for a launcher grant until `HOME` is removed from that stock line. Edit it with `visudo` (not by hand):
+
+```sh
+sudo visudo
+```
+
+and change the line to
+
+```
+Defaults env_keep += "MAIL"
+```
+
+The edit was made on a real `macos-15` machine on 2026-12-23, whose stock line read as above; the text may vary by macOS release. The check's answer was verified against a staged policy carrying the line, which fails with `HOME` in it and passes with it removed.
+
+## Platforms
+
+**Linux** is the platform the `separate-user` CI job runs (Ubuntu, with an unprivileged agent account).
+
+**macOS: enforce mode doesn't start in 2.0** ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). macOS adds a variable, `__CF_USER_TEXT_ENCODING`, to Node's environment even under `env -i`, and the `launcher` check refuses any name `launcher.env` doesn't list. The gate exits without serving anything. Watch mode works. What follows is the layout for when that is fixed.
+
+It needs a root-owned Node and a layout outside Homebrew's prefix (Homebrew's belongs to the administrator who installed it, who can write it, so Node fails `owner`). Install Node for the gate from the official release archive, unpacked by root into a root-owned directory (`sudo tar -xzf node-v22.23.3-darwin-arm64.tar.gz -C /opt/mcpack-gate/node --strip-components 1`, then `chown -R root:wheel` and `chmod -R go-w`), so `command[0]` is `/opt/mcpack-gate/node/bin/node`. Put the code there too, the launcher in a root-owned directory such as `/opt/mcpack-gate/bin` (not `/usr/local`, where Homebrew lives), and the private files under a root-owned parent (`/var/mcpack-gate`: `/var` is a root-owned link to `/private/var`, which the path check allows). Fix the stock `sudoers` line above, then run `mcpack enforce check` as the gate's user. On a GitHub-hosted Mac the accounts, the layout, the grant and `mcpack enforce check` passed ([the results](#trying-it-on-your-machine)); nothing after the gate's start is verified on macOS.
+
+**WSL** (Windows through WSL 2): enforce mode on WSL is **experimental, not verified on a real machine**. Keep both sets of paths on the distribution's own Linux file system, not under `/mnt/c` (a `drvfs` or `9p` mount reports owners and modes Linux doesn't enforce, and `owner` fails there). The check marks WSL by its kernel release, `/proc/version`, a `WSLInterop` entry or `/run/WSL`, and `wsl` is `declared` only with `windowsSideTrusted`: you vouch that every Windows account that can start processes in the distribution is trusted. **Unverified:** whether a Windows-side process can start a process in the distribution as a chosen Linux user without a password (`wsl.exe -u <user>`). Until it is verified, WSL needs `windowsSideTrusted`, and this page makes no claim for WSL beyond that.
+
+**Native Windows** isn't supported; the journal is POSIX only. Run the server inside WSL, where enforce mode is **experimental, not verified on a real machine**.
+
+### A service manager
+
+An HTTP gate starts the same launcher from a root-owned unit file that sets the gate's user. Name the unit in `launcher.serviceFile`, so the check requires it to be root's and not writable by group or others. **Unverified on a real machine** (the CI job tries a transient system service as a spike):
+
+```ini
+# /etc/systemd/system/mcpack-gate.service (root:root 0644)
+[Service]
+User=mcpack-gate
+Group=mcpack-gate
+ExecStart=/usr/local/sbin/mcpack-gate-launcher
+```
+
+On macOS the equivalent is a root-owned property list in `/Library/LaunchDaemons` with `UserName` set to the gate's user and the launcher as its `ProgramArguments`; the system service manager refuses a non-root-owned property list anyway. A user-level service manager (a unit or agent the gate's own user owns) fails `ancestor_user` or `owner`, since the gate's user could then change how it is started.
+
+## Trying it on your machine
+
+[A real-machine run of enforce mode](enforce-live-run.md) is the runbook for building this page's reference layout on a real WSL machine (optional) or a real Mac (which stops at the start today, [issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)), starting a gate through the grant and the launcher, and ending with a copy serving in enforce mode: the startup line says the check passed, `metrics().copy.mode` is `'enforce'` with nothing failed, and a start by the gate's own user is refused naming `ancestor_user`. A script collects the evidence into one file with no secret in it, and a cleanup section removes every test account, file and grant. Neither run is required for 2.0.
+
+The marks that say **unverified** on this page (WSL's Windows-side start, macOS, a service file) stay until the matching row below says `pass`. A row is filled in from the capture file the run writes. The WSL run isn't required for 2.0: enforce mode on WSL is **experimental, not verified on a real machine**.
+
+| Machine | What the run settles | Result | Date | MCPack commit | Capture |
+|---|---|---|---|---|---|
+| WSL 2 (Ubuntu) | Whether a Windows-side process can start a process as a chosen Linux user without a password (`wsl.exe -u`); the reference layout and launcher under real `sudo`; enforce mode with `windowsSideTrusted`. Not required for 2.0; experimental, not verified on a real machine | not run | | | |
+| macOS 15 (Apple Silicon, GitHub-hosted) | The layout under `/private/var`, accounts made with `dscl`, the stock `sudoers` edit that removes `HOME` from `env_keep`, the root-owned Node archive; enforce mode with `wsl` `pass`. Not required for 2.0 | **fail** at step 11: `launcher` refuses `__CF_USER_TEXT_ENCODING` ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). Steps 1 to 10 passed; later steps unproven | 2026-12-23 | `9a73b0f` (the code of `7827195`) | [run](https://github.com/LoomLabs-Venture-Studio/MCPack/actions/runs/51237879137) |
+
+A service file (`launcher.serviceFile`) isn't part of these runs and stays **unverified**.
+
+## Approvals
+
+- **Verified approver tokens only.** Approvals come over the approver listener with a token verified for the approver audience ([approvals](approvals.md)). **`config.developerApprover` refuses an enforce start** (`developer_approver`): in 2.0 it approves nothing (a watch copy makes no holds, so it has nothing to approve), and it is kept for 2.1's same-user work.
+- **The channel is the journal's Unix socket,** `<journal.dir>/approver/approver.sock`, in the gate's private directory, which the agent can't list or bind in. A connector beside MCPack (`runApprovalConnector`) runs as the gate's user and checks, before each request, that the socket is its own user's, not a link, in a 0700 directory of its own.
+- **From another machine:** a TLS-terminating proxy run as the gate's user, with **the same socket** as its backend. **A real token never goes to a loopback port:** loopback TCP stays for tests and same-user development, since any local process can take a port first. Across a restart or a listener failover nothing else can take the socket.
+- **No temporary-directory fallback in enforce mode.** A socket path past 103 bytes falls back to `<tmpdir>/mcpack-<uid>/<deployment.id>.sock` in other modes, under a world-writable parent. An enforce copy refuses it: `MCPack: the approver socket would be under a temporary directory; give createApproverListener({ socketPath }) a path under a directory the enforce check accepts, or shorten journal.dir.` A given `socketPath`'s directory is held to the private set's rules.
+- The approver is an account no agent uses (`approvalsFromElsewhere`), and its decision on a hold made for its own person is refused (`self_approval`).
+
+## What startup prints
+
+To stderr, never stdout (a stdio gate's stdout is the protocol), once per copy.
+
+Enforce mode, every check passed (the `declared` and `unreadable` items are named, never `pass`):
+
+```
+MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass (12 paths); mode pass; launcher pass; upstream pass; sudo unreadable (config.enforce.declaration covers it); wsl pass; developer_approver pass; declaration pass. Tamper alarm: remote.
+```
+
+`Tamper alarm:` is `remote`, `local (not off-machine)` or `none`. A local store never counts as off-machine, and no store changes the mode. An `upstream` that was judged under `declaredPrograms` prints `upstream declared`, and `wsl` with `windowsSideTrusted` prints `wsl declared`.
+
+Enforce mode, a failed check, in the order of the table above (startup is refused and nothing was started or read):
+
+```
+MCPack: config.enforce is given, but the separate-OS-user check failed: <id> (<detail>); <id> (<detail>). MCPack doesn't fall back to watch mode: fix these, or remove config.enforce to run in watch mode. See docs/enforce-mode.md.
+```
+
+Watch mode: [the watch line](watch-mode.md#the-report-in-watch).
+
+The same facts are in `handle.metrics().copy`: `mode` (`'enforce'` with `config.enforce`, else `'watch'`) and `enforcement` (`{ checked, failed }`: whether the check ran, and the IDs that failed, an open set; empty in enforce mode). The journal's `writer` record carries both, and `mcpack journal verify` prints one `writer:` line for each, for example `writer 3, generation 7, mode watch, failed ancestor_user launcher declaration`.
+
+## Moving from watch to enforce
+
+- **Give `config.enforce`, raise the manifest's generation, and start** ([configuration generations](journal.md#configuration-generations)). The mode is in the configuration fingerprint, so two copies of one generation in different modes are refused, and a new generation of the other mode supersedes the older copies. Each older copy learns of it at its next catch-up, drains, and exits 75 once its dispatched calls settle. **Stop every older copy first** for a clean change.
+- **A watch copy has no handler timeout.** It forwards as a gate-off run does, so a superseded watch copy exits only when its calls settle.
+- **Rehearse with separate accounts and credentials.** A watch rehearsal forwards every call, so rehearse a protected deployment as its own deployment (its own `deployment.id`, journal and keys), **with its own accounts and credentials** (a test account at the upstream's service, its own secret files), or as a watch generation before the enforce one, never beside it, and never with the production credentials.
+- **Every copy reads the same configuration** and the same spelling of `journal.dir`.
+- **`UNAVAILABLE`.** A call hold or plan whose commit didn't resolve (a durable timeout or a journal failure) answers `UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run. (decision <id>)`, in both modes, with no record and no advice to retry: the batch may still land as an ordinary hold or plan. An `authorized` record is permission, not dispatch: a call is dispatched only once its record's commit resolved `ok`, and a `denied` record with the same `decisionId` means it never ran. See [approvals](approvals.md#what-mcpack-records).
+- **If a check fails,** the fix is the detail's: make the path root's or the gate user's, take the group off the account, remove the grant that is more than the launcher, or start the gate through the launcher.
+
+## Not in this release
+
+- Native Windows. Use WSL, where enforce mode is experimental, not verified on a real machine.
+- Copies of one deployment on several machines: every copy of a deployment runs on one machine and shares one `journal.dir`.
+- Screening of a tool's response. Watch mode and enforce mode decide on the request.
+- A Python-aware program form: a Python upstream runs in enforce mode as a [declared program](#declared-programs).
+- A guarantee against an administrator, or against a machine that lies to the check: see [what the check proves](#what-the-check-proves-and-what-it-doesnt).

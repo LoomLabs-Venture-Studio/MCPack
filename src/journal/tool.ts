@@ -56,6 +56,11 @@
  *   repeat, and the only one where `--` ends the options: everything after it
  *   is the command and its arguments. Every other command's parsing is as it
  *   was.
+ * - `enforce check [--gate-user <name|uid>] [--policy-root <dir>] ... [--json]`
+ *   (21A-15; 21A-CONTRACTS-DRAFT §1.8; `src/enforce/cli.ts`): a dry run of the
+ *   account and file checks of enforce mode's startup. Exit 0 no check it ran
+ *   failed, 1 one did, 2 usage, 4 I/O; the lines still list every item not
+ *   verified.
  * - `keys init <file> [--json]` (20-12b; 20-CONTRACTS-DRAFT §5.3;
  *   `src/keys/init.ts`): a new deployment key file with the five purposes,
  *   key IDs `r1`, `s1`, `c1`, `w1` and `p1`, mode 0600. It prints the key IDs,
@@ -91,6 +96,8 @@ import type { Checkpoint } from '../evidence/sink.js';
 import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/cli.js';
 import { isManifestUpstream } from '../manifest/manifest.js';
 import { isEnvName, pinsFromFile, pinsFromUpstream, PINS_DEFAULT_TIMEOUT_MS, PINS_MAX_TIMEOUT_MS, type PinsOutcome } from '../manifest/pins.js';
+import { runEnforceCheckCommand } from '../enforce/cli.js';
+import type { EnforceCheckArgs } from '../enforce/cli.js';
 import { initKeyFile } from '../keys/init.js';
 import { KEY_PURPOSES } from '../keys/provider.js';
 import { buildGateEvidence } from '../state/records.js';
@@ -99,7 +106,7 @@ import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from
 import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { openJournalLocks } from './locks.js';
-import { discardListAfter, inspectJournal, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { discardListAfter, inspectJournal, newerFormatMessage, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────
@@ -168,9 +175,19 @@ Commands:
       r1, s1, c1, w1 and p1, 32 random bytes each, mode 600. Prints the key
       IDs, never a key. Never overwrites a file; <file>'s directory must
       exist. POSIX only.
+  enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>]
+                [--manifest <file>] [--wrapper <file>] [--service-file <file>] [--script <file>]
+                [--upstream-code <p>]... [--path <p>]... [--json]
+      A dry run, before the first start, of the checks on accounts and files
+      that enforce mode makes at startup: root, privileges, owner, mode, sudo
+      and wsl, for the user running it (which must not be root) or, with
+      --gate-user, that account. It prints every check, and a check it can't
+      run (ancestor_user, launcher, upstream, developer_approver, declaration)
+      as "not run here". A clean exit is not a verification of the
+      deployment: the gate runs all eleven at its own startup.
 
 Options:
-  --json        verify, manifest check, manifest pins, keys init: print JSON
+  --json        verify, manifest check, manifest pins, keys init, enforce check: print JSON
   --checkpoints <file>
                 verify: the checkpoints.jsonl to compare the journal with
   --yes         restore, accept-truncation, clock-reset: don't ask for
@@ -184,12 +201,24 @@ Options:
                 ms (default ${PINS_DEFAULT_TIMEOUT_MS}; 1 to ${PINS_MAX_TIMEOUT_MS})
   --tools <file>
                 pins: the JSON array of tools to pin, instead of a command
+  --gate-user <name|uid>
+                enforce check: judge this account, whoever runs the command
+                (its capability sets are not run here)
+  --policy-root <dir>
+                enforce check: read sudoers, its includes, doas.conf and
+                nsswitch.conf from <dir>/etc/ instead of /etc/
+  --journal <dir>, --keys <file>, --manifest <file>, --path <p>
+                enforce check: paths that must be this user's and private
+  --wrapper <file>, --service-file <file>, --script <file>, --upstream-code <p>
+                enforce check: paths that must be root's (the script's code
+                tree and each --upstream-code root included); repeat --path
+                and --upstream-code for each
   -h, --help    Print this help
   --version     Print the version
 
 Exit status: 0 done or clean; 1 refused (a copy is running, the digest
 doesn't match, nothing to reset, no confirmation, the key file exists, or
-keys init on Windows); 2 usage error; 3 damage, mismatch (a checkpoint the
+keys init on Windows) or, for enforce check, a check failed; 2 usage error; 3 damage, mismatch (a checkpoint the
 journal diverges from) or invalid input (a tool that can't be pinned); 4 I/O
 or permission error (also: the command couldn't start or didn't answer, or
 the key file's directory is missing).
@@ -212,6 +241,8 @@ export interface McpackCliIo {
   readonly now?: () => number;
   /** @internal The platform, for keys init's POSIX check. Default `process.platform`. */
   readonly platform?: NodeJS.Platform;
+  /** @internal `enforce check`'s operating-system reads, replaced by MCPack's own tests. Default: the real system. */
+  readonly checkReads?: import('../enforce/cli.js').EnforceCheckReads;
 }
 
 // ── Output ───────────────────────────────────────────────────────────────────
@@ -284,6 +315,16 @@ const OPTIONS = {
   env: { type: 'string', multiple: true },
   'timeout-ms': { type: 'string' },
   tools: { type: 'string' },
+  'gate-user': { type: 'string' },
+  'policy-root': { type: 'string' },
+  journal: { type: 'string' },
+  keys: { type: 'string' },
+  manifest: { type: 'string' },
+  wrapper: { type: 'string' },
+  'service-file': { type: 'string' },
+  script: { type: 'string' },
+  'upstream-code': { type: 'string', multiple: true },
+  path: { type: 'string', multiple: true },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
 } as const;
@@ -296,8 +337,8 @@ type Values = {
       : boolean;
 };
 
-/** The one option that may be given more than once (`manifest pins`; every other command refuses it). */
-const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env']);
+/** The options that may be given more than once (`--env` of `manifest pins`; `--upstream-code` and `--path` of `enforce check`). */
+const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'upstream-code', 'path']);
 
 /** What every command gets: where to print, the file operations, the clock. */
 interface Ctx {
@@ -311,8 +352,10 @@ interface Ctx {
 }
 
 interface CommandSpec {
-  /** What the one operand is, for the usage error; null for `manifest pins`, which takes none and reads a command after `--`. */
+  /** What the one operand is, for the usage error; null for a command with none (`manifest pins`, which reads a command after `--`; `enforce check`). */
   readonly operand: string | null;
+  /** `manifest pins` only: `--` ends the options and the upstream's command follows. */
+  readonly afterTerminator?: true;
   readonly options: readonly (keyof typeof OPTIONS)[];
   readonly required: ReadonlyMap<keyof typeof OPTIONS, string>;
   /** `command`: what follows `--`, for `manifest pins` only (undefined without `--`). */
@@ -352,9 +395,31 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
     'manifest pins',
     {
       operand: null,
+      afterTerminator: true,
       options: ['upstream', 'env', 'timeout-ms', 'tools', 'json'],
       required: new Map([['upstream', 'the upstream the tools are pinned under (local, wrap or the proxy upstream\'s ID)']]),
       run: (_operand, v, ctx, command) => manifestPins(v, command, ctx),
+    },
+  ],
+  [
+    'enforce check',
+    {
+      operand: null,
+      options: [
+        'gate-user',
+        'policy-root',
+        'journal',
+        'keys',
+        'manifest',
+        'wrapper',
+        'service-file',
+        'script',
+        'upstream-code',
+        'path',
+        'json',
+      ],
+      required: new Map(),
+      run: async (_operand, v, ctx) => enforceCheck(v, ctx),
     },
   ],
   ['keys init', { operand: 'key file', options: ['json'], required: new Map(), run: (file, v, ctx) => keysInit(file, v.json === true, ctx) }],
@@ -364,6 +429,7 @@ const GROUPS: ReadonlyMap<string, string> = new Map([
   ['journal', 'verify, restore, accept-truncation or clock-reset'],
   ['manifest', 'hash, check or pins'],
   ['keys', 'init'],
+  ['enforce', 'check'],
 ]);
 
 /**
@@ -424,9 +490,9 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
     given.add(name);
   }
   const [group, command, ...operands] = parsed.positionals;
-  if (group === undefined) return usage('a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins; keys init');
+  if (group === undefined) return usage('a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins; keys init; enforce check');
   const commands = GROUPS.get(group);
-  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal, manifest and keys`);
+  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal, manifest, keys and enforce`);
   if (command === undefined) return usage(`${group} needs a command: ${commands}`);
   const name = `${group} ${command}`;
   const spec = COMMANDS.get(name);
@@ -437,8 +503,12 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
     // manifest pins: nothing between the command's name and `--`; after `--`, the upstream's command line.
     const terminator = parsed.tokens.find((token) => token.kind === 'option-terminator');
     const before = parsed.tokens.filter((token) => token.kind === 'positional' && (terminator === undefined || token.index < terminator.index));
-    if (before.length !== 2) return usage(`${name} takes no operand: the upstream's command and its arguments go after --`);
-    upstreamCommand = terminator === undefined ? undefined : operands;
+    if (spec.afterTerminator !== true) {
+      if (before.length !== 2 || terminator !== undefined) return usage(`${name} takes no operand`);
+    } else {
+      if (before.length !== 2) return usage(`${name} takes no operand: the upstream's command and its arguments go after --`);
+      upstreamCommand = terminator === undefined ? undefined : operands;
+    }
   } else {
     if (operands.length !== 1) return usage(`${name} takes one ${spec.operand}`);
     operand = operands[0]!;
@@ -457,7 +527,7 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
   if (digest !== undefined && parseDigest(digest)?.alg !== 'sha384') {
     return usage('--discard-digest must be the digest the refusal printed: sha384: and 96 lowercase hex digits');
   }
-  if (spec.operand === null) {
+  if (spec.afterTerminator === true) {
     const problem = pinsUsage(values, upstreamCommand);
     if (problem !== undefined) return usage(problem);
   }
@@ -530,6 +600,32 @@ function manifestOutput(outcome: ManifestOutcome, json: boolean, ctx: Ctx): numb
   if (json) ctx.io.stdout.write(`${asciiJson(outcome.json)}\n`);
   else for (const line of outcome.text) ctx.out(line);
   return MCPACK_EXIT.ok;
+}
+
+/**
+ * `enforce check` (21A-15; draft §1.8): the file and account checks, as a dry run. It prints one line for each of the
+ * 11 checks (`not run here` for the five it can't run) and a last line; `--json`, `{ "checks": [...] }`. Exit 0 when
+ * no check it ran failed, 1 when one did, 2 usage, 4 I/O; the lines of an exit 0 still list every item that wasn't
+ * verified.
+ */
+async function enforceCheck(values: Values, ctx: Ctx): Promise<number> {
+  const args: EnforceCheckArgs = {
+    ...(values['gate-user'] === undefined ? {} : { gateUser: values['gate-user'] }),
+    ...(values['policy-root'] === undefined ? {} : { policyRoot: values['policy-root'] }),
+    ...(values.journal === undefined ? {} : { journal: values.journal }),
+    ...(values.keys === undefined ? {} : { keys: values.keys }),
+    ...(values.manifest === undefined ? {} : { manifest: values.manifest }),
+    ...(values.wrapper === undefined ? {} : { wrapper: values.wrapper }),
+    ...(values['service-file'] === undefined ? {} : { serviceFile: values['service-file'] }),
+    ...(values.script === undefined ? {} : { script: values.script }),
+    ...(values['upstream-code'] === undefined ? {} : { upstreamCode: values['upstream-code'] }),
+    ...(values.path === undefined ? {} : { path: values.path }),
+  };
+  const outcome = runEnforceCheckCommand(args, ctx.io.checkReads);
+  if (outcome.kind === 'refused') return ctx.fail(outcome.message, outcome.code);
+  if (values.json === true) ctx.io.stdout.write(`${asciiJson(outcome.json)}\n`);
+  else for (const line of outcome.lines) ctx.out(line);
+  return outcome.code;
 }
 
 /**
@@ -792,10 +888,30 @@ export interface JournalVerifyJson {
   }[];
   /** An incomplete last batch (a write in progress, or a torn tail the next start repairs); not damage. */
   readonly tail: { readonly offset: number; readonly bytes: number; readonly afterSeq: number } | null;
-  /** The first damage, the discard list of a truncation after its `afterSeq`, and the list's digest; null when there is none. */
-  readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | null;
+  /**
+   * The first damage, the discard list of a truncation after its `afterSeq`, and the list's digest; null when there is none.
+   * For a batch of a newer format (`kind` `newer_format`, 21A §4) it is the newer-version text in `description` and nothing
+   * else to act on: no `discard` and no `discardDigest`.
+   */
+  readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | JournalDamage | null;
+  /** Every writer record in the valid batches read, in order (21A-10; §1.8). */
+  readonly writers: readonly JournalVerifyWriter[];
   /** Only with `--checkpoints` (19-13): the comparison with the checkpoints file. */
   readonly checkpoints?: JournalVerifyCheckpointsJson;
+}
+
+/**
+ * One writer record in the file, for `journal verify`'s `writers` (21A-10; contracts draft §1.6, §1.8): an additive key.
+ * `enforcement` is `null` for a record written before Phase 21 (`report not recorded`).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface JournalVerifyWriter {
+  readonly seq: number;
+  readonly writer: number;
+  readonly generation: number | null;
+  readonly mode: 'enforce' | 'watch';
+  readonly enforcement: { readonly checked: boolean; readonly failed: readonly string[] } | null;
 }
 
 /**
@@ -842,7 +958,7 @@ export const JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS: readonly string[] = Object.fr
  *
  * @since v2.0 (Phase 19)
  */
-export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage']);
+export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage', 'writers']);
 
 /** How often verify reads again when the journal was replaced (compaction) during a read. */
 const VERIFY_ATTEMPTS = 3;
@@ -851,25 +967,39 @@ const VERIFY_ATTEMPTS = 3;
 interface Verified {
   readonly report: JournalReport;
   readonly start: { readonly seq: number; readonly evidenceSeq: number } | null;
+  /** The writer records read, in order (21A-10). */
+  readonly writers: readonly JournalVerifyWriter[];
 }
 
 /** One read of the journal, or `null` when the file at `path` was replaced during it. `matcher` sees every record read. */
 async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatcher): Promise<Verified | null> {
   const before = await ops.stat(path);
   let start: Verified['start'] = null;
+  const writers: JournalVerifyWriter[] = [];
   const report = await inspectJournal(path, ops, {
     onBatch: ({ header, records }) => {
       // The file's first record is a checkpoint, an evidence record (§2.4).
       const head = records[0];
       start ??= { seq: header.firstSeq, evidenceSeq: head?.kind === 'evidence' ? head.record.evidenceSeq : 0 };
-      if (matcher !== undefined) for (const record of records) matcher.observe(record);
+      for (const record of records) {
+        matcher?.observe(record);
+        if (record.kind === 'writer') {
+          writers.push({
+            seq: record.seq,
+            writer: record.writer,
+            generation: record.generation,
+            mode: record.mode,
+            enforcement: record.enforcement === undefined ? null : { checked: record.enforcement.checked, failed: [...record.enforcement.failed] },
+          });
+        }
+      }
     },
   });
   const after = await ops.stat(path);
-  return before.dev === after.dev && before.ino === after.ino ? { report, start } : null;
+  return before.dev === after.dev && before.ino === after.ino ? { report, start, writers } : null;
 }
 
-function verifyJson({ report, start }: Verified): JournalVerifyJson {
+function verifyJson({ report, start, writers }: Verified): JournalVerifyJson {
   return {
     records: report.records,
     batches: report.batches,
@@ -880,8 +1010,22 @@ function verifyJson({ report, start }: Verified): JournalVerifyJson {
     damage:
       report.damage === null
         ? null
-        : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard! },
+        : report.damage.kind === 'newer_format'
+          ? report.damage
+          : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard! },
+    writers,
   };
+}
+
+/** Prints a newer format's refusal on stderr exactly as startup words it (no `mcpack:` prefix) and returns `code`. */
+function refuseNewer(ctx: Ctx, report: JournalReport, code: number): number {
+  ctx.io.stderr.write(`${forTerminal(report.message!)}\n`);
+  return code;
+}
+
+/** Whether the report stopped at a batch of a newer format (21A, §4): not damage, nothing to truncate or restore around. */
+function isNewerFormat(report: JournalReport): boolean {
+  return report.damage?.kind === 'newer_format';
 }
 
 /** "journal: 18,224 records in 2,113 batches, seq 1–18224, evidence 1–6031; setting sha384 c3/p1 since seq 1" (§9). */
@@ -894,6 +1038,20 @@ function summaryLine({ report, start }: Verified): string {
     `journal: ${plural(report.records, 'record', 'records')} in ${plural(report.batches, 'batch', 'batches')}, ` +
     `seq ${seqRange(start.seq, report.headSeq)}, evidence ${seqRange(start.evidenceSeq, report.evidenceSeq)}; ${settings}`
   );
+}
+
+/**
+ * "writer 3, generation 7, mode watch, failed ancestor_user launcher declaration" (§1.8); `failed none` when the check
+ * ran and nothing failed, `check not run` when it didn't, `report not recorded` for a record from before Phase 21.
+ */
+function writerLine(w: JournalVerifyWriter): string {
+  const report =
+    w.enforcement === null
+      ? 'report not recorded'
+      : !w.enforcement.checked
+        ? 'check not run'
+        : `failed ${w.enforcement.failed.length === 0 ? 'none' : w.enforcement.failed.join(' ')}`;
+  return `writer: writer ${w.writer}, generation ${w.generation ?? 'none'}, mode ${w.mode}, ${report}`;
 }
 
 /** Distinct IDs across batches. */
@@ -971,7 +1129,9 @@ function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
  */
 function verifyText(root: string, verified: Verified): string[] {
   const { report } = verified;
-  const lines = [summaryLine(verified)];
+  const lines = [summaryLine(verified), ...verified.writers.map(writerLine)];
+  // A newer format goes to stderr in journalVerify, in place of the damage and option lines.
+  if (isNewerFormat(report)) return lines;
   if (report.damage === null) {
     lines.push('damage: none');
     if (report.tornTail !== null) {
@@ -1016,6 +1176,7 @@ async function journalVerify(dir: string, json: boolean, checkpointsFile: string
   if (json) ctx.io.stdout.write(`${asciiJson(compared === undefined ? verifyJson(verified) : { ...verifyJson(verified), checkpoints: compared })}\n`);
   else {
     for (const line of verifyText(root, verified)) ctx.out(line);
+    if (isNewerFormat(verified.report)) refuseNewer(ctx, verified.report, MCPACK_EXIT.invalid);
     if (compared !== undefined) for (const line of checkpointsText(compared)) ctx.out(line);
   }
   return verified.report.damage === null && (compared?.divergence ?? null) === null ? MCPACK_EXIT.ok : MCPACK_EXIT.invalid;
@@ -1148,6 +1309,7 @@ export const RESTORE_TEMP_FILE = 'journal.restore.tmp';
 
 /** One line about a journal's state, for the restore's plan. */
 function stateText(report: JournalReport, verified: Verified): string {
+  if (isNewerFormat(report)) return report.message!.replace(/^MCPack: /, '');
   if (report.damage !== null) return `damaged at byte offset ${report.damage.offset} (${report.damage.description})`;
   const summary = summaryLine(verified).replace(/^journal: /, '');
   return report.tornTail === null ? `${summary}; verifies clean` : `${summary}; verifies, with an incomplete last batch`;
@@ -1184,6 +1346,7 @@ async function restoreLocked(root: string, backup: string, yes: boolean, ctx: Ct
     await withFd(ops, source, async () => copyRange(ops, source, 0, (await ops.stat(backup)).size, temp));
     const copied: Verified = (await verifyOnce(temp, ops))!;
     const report = copied.report;
+    if (isNewerFormat(report)) return refuseNewer(ctx, report, MCPACK_EXIT.refused);
     if (report.damage !== null) {
       return ctx.fail(
         `the backup's journal is damaged, so nothing was restored: byte offset ${report.damage.offset}: ${report.damage.description}`,
@@ -1251,6 +1414,11 @@ async function journalAcceptTruncation(dir: string, afterSeqText: string, given:
 async function acceptLocked(root: string, afterSeq: number, given: string, yes: boolean, ctx: Ctx): Promise<number> {
   const { ops } = ctx;
   const path = join(root, JOURNAL_FILE);
+
+  // 0. A batch of a newer format is a newer MCPack's work, not damage: never a truncation (21A, §4). The whole file is
+  // read first, because the discard list below can't see a batch it can't decode and would offer to cut it.
+  const newer = await inspectJournal(path, ops);
+  if (isNewerFormat(newer)) return refuseNewer(ctx, newer, MCPACK_EXIT.refused);
 
   // 1. The discard list, recomputed now, must be the one the operator was shown (TM-41).
   let computed: Awaited<ReturnType<typeof discardListAfter>>;
@@ -1352,6 +1520,7 @@ async function clockResetLocked(root: string, yes: boolean, ctx: Ctx): Promise<n
 
   // 1. The request goes after the journal's last batch, so the journal must verify to its end.
   const report = await inspectJournal(path, ops);
+  if (isNewerFormat(report)) return refuseNewer(ctx, report, MCPACK_EXIT.refused);
   if (report.damage !== null) {
     return ctx.fail(
       `the journal is damaged at byte offset ${report.damage.offset}: ${report.damage.description}. Recover it first ` +

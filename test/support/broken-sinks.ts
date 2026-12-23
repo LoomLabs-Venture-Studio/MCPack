@@ -111,6 +111,7 @@ function harness(variant: Variant = {}): SinkHarness {
     const top = (): number => Math.max(variant.cachesHeld === true ? (instance.cached ??= storage.held) : storage.held, ...instance.pending.map((r) => r.evidenceSeq));
     const sink: EvidenceSink = {
       name: variant.name ?? 'memory',
+      destination: `memory:${place.storage}`,
       async write(batch, signal) {
         if (signal.aborted && variant.onAborted !== undefined) return variant.onAborted() as { ackedThroughSeq: number };
         if (variant.checksSignal !== false) signal.throwIfAborted();

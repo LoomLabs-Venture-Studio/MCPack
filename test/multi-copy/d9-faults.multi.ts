@@ -24,6 +24,8 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { JournalProcess } from '../support/journal-process.js';
+import { HEALTHY_IO_SOURCE } from '../support/enforce.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
 
@@ -73,9 +75,9 @@ const rulebook = {
   rollingCaps: [{ id: 'ping.hourly', tools: ['ping'], windowSeconds: 3600, calls: 1000000 }],
 };
 writeFileSync(cfg.manifestFile, JSON.stringify({
-  mcpackManifest: 1, deployment: { id: 'd9-faults', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
+  mcpackManifest: 1, deployment: { id: 'd9-faults', generation: cfg.generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
-}));
+}), { mode: 0o600 });
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 const assembled = assemble(
   {
@@ -84,9 +86,15 @@ const assembled = assemble(
     keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
     manifest: { file: cfg.manifestFile, hash: loadManifest(cfg.manifestFile).hash },
     journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
+    // 21A-17a: this child enforces, through the internal seam (watch no longer reserves usage); no public option does this.
+    enforce: {
+      launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
+      declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
+    },
   },
   {
     ...createBuildBackend(tools), serverInfo: { name: 'd9-faults', version: '1.0.0' },
+    enforceIo: ${HEALTHY_IO_SOURCE},
     journalIo: { allowTmpfsForTests: true },
     evidenceIo: { log: () => {}, ...(cfg.reserveFreeBytes === null ? {} : { reserveFreeBytes: cfg.reserveFreeBytes }) },
   },
@@ -165,15 +173,17 @@ async function faultDeployment(journalDir?: string) {
   return {
     journalDir: dir,
     effects(): number {
-      return existsSync(effectsFile) ? readFileSync(effectsFile, 'utf8').split('\n').filter((l) => l !== '').length : 0;
+      return existsSync(effectsFile) ? completeLines(readFileSync(effectsFile, 'utf8')).length : 0;
     },
-    async start(opts: { readonly fileLimitKiB?: number; readonly reserveFreeBytes?: number } = {}): Promise<JournalProcess> {
+    // `generation`: copies whose configuration differs (fingerprint 2 covers the effective D9 limits, the free-space
+    // reserve among them) can't share a generation, so a start with another reserve names a higher one.
+    async start(opts: { readonly fileLimitKiB?: number; readonly reserveFreeBytes?: number; readonly generation?: number } = {}): Promise<JournalProcess> {
       const configFile = join(root, 'child.json');
       writeFileSync(
         configFile,
         JSON.stringify({
           dist: pathToFileURL(DIST).href, journalDir: dir, manifestFile: join(root, 'manifest.json'), effectsFile, keys,
-          reserveFreeBytes: opts.reserveFreeBytes ?? null,
+          reserveFreeBytes: opts.reserveFreeBytes ?? null, generation: opts.generation ?? 1,
         }),
       );
       const node = [process.execPath, '--disable-warning=ExperimentalWarning', childFile, configFile];
@@ -264,7 +274,7 @@ describe('T-D1: a write the disk refuses (real processes)', () => {
     await reserved.kill();
 
     // With the reserve set to zero (internal), calls run until the volume is full.
-    const filling = await d.start({ reserveFreeBytes: 0 });
+    const filling = await d.start({ reserveFreeBytes: 0, generation: 2 });
     for (let n = 0; n < 3; n += 1) expect((await call(filling, n)).isError).toBe(false);
     const filler = join(base, 'filler');
     const handle = await open(filler, 'w');
@@ -286,7 +296,7 @@ describe('T-D1: a write the disk refuses (real processes)', () => {
 
     // Room again, and a restart: nothing unwritten counts.
     await unlink(filler);
-    const restarted = await d.start({ reserveFreeBytes: 0 });
+    const restarted = await d.start({ reserveFreeBytes: 0, generation: 2 });
     await restartCounts(restarted, () => d.effects(), ran);
   });
 });

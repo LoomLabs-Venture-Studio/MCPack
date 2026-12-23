@@ -23,6 +23,7 @@ import { DUTY_NAMES } from '../../src/journal/duties.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
 import { copyDeployment } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess } from '../support/copy-runner.js';
+import { completeLines } from '../support/complete-lines.js';
 
 const roots: string[] = [];
 const procs: CopyProcess[] = [];
@@ -114,9 +115,7 @@ type Delivered = { eventId: string; seq: number; holdId: string; type: string };
 function deliveredTo(d: CopyDeployment, name: string): Delivered[] {
   const file = join(d.root, `events-${name}.jsonl`);
   if (!existsSync(file)) return [];
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .filter((l) => l !== '')
+  return completeLines(readFileSync(file, 'utf8'))
     .flatMap((l) => (JSON.parse(l) as { events: Delivered[] }).events);
 }
 
