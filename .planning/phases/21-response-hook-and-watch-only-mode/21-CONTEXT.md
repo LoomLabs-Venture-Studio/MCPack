@@ -429,24 +429,24 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 ### Acceptance criteria
 
 **Decision 1 (WSL label; docs only):**
-- [ ] `docs/enforce-mode.md` (the platforms section, the `windowsSideTrusted` and `wsl` rows' section, and the results table's WSL row) says enforce mode on WSL is "experimental, not verified on a real machine"; the WSL row says the run isn't required for 2.0, never that it passed.
-- [ ] `docs/enforce-live-run.md` marks the WSL leg optional and keeps its steps. README (with its copy `docs/docs.md`, `cmp` clean) and `docs/journal.md` carry the label wherever they send Windows users to WSL for enforce mode; the CHANGELOG lists the limit.
-- [ ] No change under `src/enforce/`: the `wsl` check, its statuses and `windowsSideTrusted` are untouched, and their tests pass unedited.
+- [x] `docs/enforce-mode.md` (the platforms section, the `windowsSideTrusted` and `wsl` rows' section, and the results table's WSL row) says enforce mode on WSL is "experimental, not verified on a real machine"; the WSL row says the run isn't required for 2.0, never that it passed.
+- [x] `docs/enforce-live-run.md` marks the WSL leg optional and keeps its steps. README (with its copy `docs/docs.md`, `cmp` clean) and `docs/journal.md` carry the label wherever they send Windows users to WSL for enforce mode; the CHANGELOG lists the limit.
+- [x] No change under `src/enforce/`: the `wsl` check, its statuses and `windowsSideTrusted` are untouched, and their tests pass unedited.
 
 **Decision 3 (item 25's error text; security code):**
 - [x] The exact texts are appended to `21A-CONTRACTS-DRAFT.md` as an amendment (board, 2026-12-22), confirmed by the board that day; §1.6's signed text isn't edited. The amendment lists the rare cases that keep the signed text alone; where it and the criteria below differ, the amendment applies.
-- [ ] When a missing argument path causes the failure, the detail names the upstream's ID, the argument (its place in `args` and the path judged), the directory that fails and why, and the fix. This holds for all three checks that can report it: `upstream` (the directory is another user's), `mode` (`/tmp/out.json`: today the text names only `/tmp`, not the argument) and `owner`.
-- [ ] A failure with any other cause keeps its signed text byte for byte, one about the same directory reached another way included.
-- [ ] No verdict changes: the existing cases in `test/enforce-upstream.test.ts` and `test/enforce-paths.test.ts` keep their status and check ID; only the detail text of missing-argument cases moves.
-- [ ] Paths are display-escaped and cut as today. The text shows the path judged, never the rest of the argument or another argument (an argument can hold a credential).
-- [ ] Added 2026-12-22 (the draft's Amendment 2): argument text that might hold a password isn't shown. Only a plain absolute path (no `:`, no `=`) is; otherwise the text says `args[<n>]`. It also covers a missing argument's `belongs to user` text, `can't be examined`, and a refused Node option's value. Tests put a marker secret in each shape and require that no detail contains it.
-- [ ] New tests, each failing on the old text: `/tmp/out.json`; a path under another user's directory; a path under the gate user's directory that others can write; one part of a `:` list; a path inside a declared program's option.
-- [ ] `docs/enforce-mode.md`'s detail table and `docs/contracts.md` match the code.
+- [x] When a missing argument path causes the failure, the detail names the upstream's ID, the argument (its place in `args` and the path judged), the directory that fails and why, and the fix. This holds for all three checks that can report it: `upstream` (the directory is another user's), `mode` (`/tmp/out.json`: today the text names only `/tmp`, not the argument) and `owner`.
+- [x] A failure with any other cause keeps its signed text byte for byte, one about the same directory reached another way included.
+- [x] No verdict changes: the existing cases in `test/enforce-upstream.test.ts` and `test/enforce-paths.test.ts` keep their status and check ID; only the detail text of missing-argument cases moves.
+- [x] Paths are display-escaped and cut as today. The text shows the path judged, never the rest of the argument or another argument (an argument can hold a credential).
+- [x] Added 2026-12-22 (the draft's Amendment 2): argument text that might hold a password isn't shown. Only a plain absolute path (no `:`, no `=`) is; otherwise the text says `args[<n>]`. It also covers a missing argument's `belongs to user` text, `can't be examined`, and a refused Node option's value. Tests put a marker secret in each shape and require that no detail contains it.
+- [x] New tests, each failing on the old text: `/tmp/out.json`; a path under another user's directory; a path under the gate user's directory that others can write; one part of a `:` list; a path inside a declared program's option.
+- [x] `docs/enforce-mode.md`'s detail table and `docs/contracts.md` match the code.
 
 **Decision 5 (SDK minimum, as reversed on 2026-12-22):**
-- [ ] The peer ranges of `server` and `client` are `^2.4.0` in `package.json`, and that of `server` in `packages/mcpack-oidc/package.json`. Development stays on 2.6.0 (dev ranges `^2.6.0`, the lockfile unchanged but for the peer ranges); still no runtime dependencies. `@modelcontextprotocol/node` stays `^2.1.2`.
-- [ ] CI's SDK floor cell runs server 2.4.0, client 2.4.0 and node 2.1.2; the "latest 2.x" cell stays; SDK 1.x client jobs are untouched.
-- [ ] `test/progress-burst.test.ts` requires 4 of 4 same-read progress reports on SDK client 2.6 or later, and below that exactly what the SDK client delivers. The known limit is back in `docs/watch-mode.md` and the CHANGELOG, and recommends 2.6.0 or later.
-- [ ] The startup refusal of capital letters in `allowedHosts` and `allowedOrigins` stays (decision 10 of 2026-12-19).
-- [ ] README, `docs/docs.md`, `docs/enforce-mode.md`, `docs/enforce-live-run.md` (its pinned install), `packages/mcpack-oidc/README.md`, CLAUDE.md and the CHANGELOG's upgrade notes name `^2.4.0` as the requirement; install commands may recommend 2.6.0. Historical records under `.planning/` keep the version they were run on.
-- [ ] The full suite, the rc18, rc19 and rc21a self-checks and `npm run example:e2e` pass on 2.6.0, and the suite on the 2.4.0 floor in CI. This lands before the macOS live run and the judged latency runs, so both measure what ships; the `a58cc87` comparison runs on its own lockfile (SDK 2.4.0), and the gate record says so.
+- [x] The peer ranges of `server` and `client` are `^2.4.0` in `package.json`, and that of `server` in `packages/mcpack-oidc/package.json`. Development stays on 2.6.0 (dev ranges `^2.6.0`, the lockfile unchanged but for the peer ranges); still no runtime dependencies. `@modelcontextprotocol/node` stays `^2.1.2`.
+- [x] CI's SDK floor cell runs server 2.4.0, client 2.4.0 and node 2.1.2; the "latest 2.x" cell stays; SDK 1.x client jobs are untouched.
+- [x] `test/progress-burst.test.ts` requires 4 of 4 same-read progress reports on SDK client 2.6 or later, and below that exactly what the SDK client delivers. The known limit is back in `docs/watch-mode.md` and the CHANGELOG, and recommends 2.6.0 or later.
+- [x] The startup refusal of capital letters in `allowedHosts` and `allowedOrigins` stays (decision 10 of 2026-12-19).
+- [x] README, `docs/docs.md`, `docs/enforce-mode.md`, `docs/enforce-live-run.md` (its pinned install), `packages/mcpack-oidc/README.md`, CLAUDE.md and the CHANGELOG's upgrade notes name `^2.4.0` as the requirement; install commands may recommend 2.6.0. Historical records under `.planning/` keep the version they were run on.
+- [x] The full suite, the rc18, rc19 and rc21a self-checks and `npm run example:e2e` pass on 2.6.0, and the suite on the 2.4.0 floor in CI. This lands before the macOS live run and the judged latency runs, so both measure what ships; the `a58cc87` comparison runs on its own lockfile (SDK 2.4.0), and the gate record says so.
