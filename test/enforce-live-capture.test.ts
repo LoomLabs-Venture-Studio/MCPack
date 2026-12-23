@@ -667,14 +667,14 @@ describe('docs/enforce-live-run.md, the runbook', () => {
     expect(created.size).toBe(4);
   });
 
-  it('the enforce page links it, keeps its unverified marks, and has a place for each machine\'s result', () => {
+  it('the enforce page links it, keeps its unverified marks and the macOS limit, and has a place for each machine\'s result', () => {
     expect(ENFORCE_PAGE).toContain('(enforce-live-run.md)');
     expect(ENFORCE_PAGE).toContain('\n## Trying it on your machine\n');
-    for (const mark of ['**Unverified on a real Mac:**', '**macOS is unverified:**', '**Unverified:** whether a Windows-side process', '**Unverified on a real machine**']) {
+    for (const mark of ["**macOS: enforce mode doesn't start in 2.0**", '**Unverified:** whether a Windows-side process', '**Unverified on a real machine**']) {
       expect(ENFORCE_PAGE, mark).toContain(mark);
     }
     expect(ENFORCE_PAGE).toMatch(/\| WSL 2 \(Ubuntu\) \|[^\n]*\| not run \|/);
-    expect(ENFORCE_PAGE).toMatch(/\| macOS \(Apple Silicon\) \|[^\n]*\| not run \|/);
+    expect(ENFORCE_PAGE).toMatch(/\| macOS 15 \(Apple Silicon, GitHub-hosted\) \|[^\n]*\| \*\*fail\*\* at step 11: [^\n]*issues\/13\)/);
     expect(readFileSync(join(root, 'mkdocs.yml'), 'utf8')).toContain('enforce-live-run.md');
   });
 });
