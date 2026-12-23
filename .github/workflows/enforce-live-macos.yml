@@ -1,0 +1,64 @@
+name: enforce-live-macos
+
+# The macOS leg of docs/enforce-live-run.md on a throwaway GitHub-hosted Mac (plan 21A-28). The script creates two
+# accounts, edits /etc/sudoers and writes under /private/var; it refuses to run anywhere else. This repository is public,
+# so these logs are public: the script prints no key, token or environment value.
+
+on:
+  # Dispatch needs this file on the default branch, where it isn't yet; until then the push trigger below starts it.
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/21a-macos-live-run
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: enforce live run (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: OS facts
+        run: |
+          {
+            echo '```'
+            sw_vers
+            echo "arch: $(uname -m)"
+            echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: The runbook's macOS leg
+        run: bash test/harness/enforce-live/macos-run.sh "$RUNNER_TEMP/mcpack-capture"
+
+      # capture.txt only. The capture script scans it for keys and tokens and writes nothing if it finds one.
+      - name: Upload the capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: enforce-live-macos-capture
+          path: ${{ runner.temp }}/mcpack-capture/capture.txt
+          if-no-files-found: warn
+
+      - name: The capture's verdict
+        if: always()
+        run: |
+          capture="$RUNNER_TEMP/mcpack-capture/capture.txt"
+          {
+            echo '```'
+            if [ -r "$capture" ]; then
+              awk '/^RESULT: / { print } /^== / { show = ($0 == "== Verdict ==") } show { print }' "$capture"
+            else
+              echo "no capture was written"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
