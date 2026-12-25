@@ -240,7 +240,10 @@ describe('the review findings across real copies: evidence, checkpoints, the app
     const b = await d.start({ sink: 'file' });
     expect((await metrics(a)).duties.drain.held).toBe(true);
     expect((await metrics(b)).duties.drain.held).toBe(false);
+    const startHead = (await metrics(a)).evidence.headEvidenceSeq;
     await a.request('ping');
+    // `headEvidenceSeq` is what A's drain has measured: wait until it has measured the ping before "drained".
+    await vi.waitFor(async () => expect((await metrics(a)).evidence.headEvidenceSeq).toBeGreaterThan(startHead), { timeout: 20_000, interval: 50 });
     const before = await drained(a);
     await a.request('ping');
     await sleep(200);

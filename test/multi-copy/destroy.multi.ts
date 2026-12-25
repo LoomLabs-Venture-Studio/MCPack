@@ -318,6 +318,12 @@ describe('20-11a: destroy() across real copies', () => {
     await vi.waitFor(async () => expect((await metrics(b)).duties.drain.held).toBe(true), { timeout: 20_000, interval: 20 });
     expect(await b.request('ping')).toBe('pong');
     await b.request('flush');
+    // `headEvidenceSeq` is what B's drain has measured, not the journal's head: right after the ping it may still
+    // be A's acknowledged position, with nothing left to send. So first wait until B has measured past that.
+    await vi.waitFor(
+      async () => expect((await metrics(b)).evidence.headEvidenceSeq).toBeGreaterThan(after.evidence.ackedThroughEvidenceSeq),
+      { timeout: 20_000, interval: 20 },
+    );
     const end = await drained(b);
 
     // The journal's order: A's last position commit, its value the target; B's epoch records for the other four
@@ -328,6 +334,7 @@ describe('20-11a: destroy() across real copies', () => {
     const target = (finalPosition.value as { evidenceSeq: number }).evidenceSeq;
     // Everything A had read when it was asked to stop, B's flushed records too, and nothing B wrote later.
     expect(target).toBeGreaterThanOrEqual(unsent.evidence.headEvidenceSeq);
+    expect(after.evidence.ackedThroughEvidenceSeq).toBe(target);
     expect(end.evidence.headEvidenceSeq).toBeGreaterThan(target);
     const takenByB = (name: DutyName): number => order.find((r) => r.key === dutyKey(name) && r.writer === b.writer)!.seq;
     for (const name of OTHER_FOUR) expect(takenByB(name)).toBeLessThan(finalPosition.seq);
