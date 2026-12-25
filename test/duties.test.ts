@@ -59,7 +59,8 @@ import {
 import type { DutiesOptions, DutyHandle, DutyName, DutyStore, DutyWork, HeartbeatIo } from '../src/journal/duties.js';
 import { createFileStateStore } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
-import { createFileOps } from '../src/journal/fileops.js';
+import { createFileOps, nodeRawFs } from '../src/journal/fileops.js';
+import type { RawFs } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
@@ -2585,6 +2586,44 @@ async function pingUntilItRuns(copy: Assembled, signal: AbortSignal): Promise<vo
   await vi.waitFor(async () => expect(textOf(await copy.gate.callTool(copy.stdioPrincipal, 'ping', {}, signal))).toBe('pong'), { timeout: 10_000, interval: 20 });
 }
 
+/**
+ * Retries a copy's duties until it holds the drain. A test that sets `journal.durableWaitTimeoutMs` to its 100 ms
+ * minimum can't take the claim at start for granted: a stall longer than that in the claim's own commit leaves the copy
+ * without its duties (correctly: it releases the locks), and with `timers: false` no retry comes. A deployment's comes
+ * within 5 s; here the test makes it. Without the drain duty the copy sends no evidence and appends no checkpoint.
+ */
+async function tickUntilItDrains(copy: Assembled): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      await copy.journal!.duties()!.tick();
+      expect(copy.handle.metrics().duties!.drain.held).toBe(true);
+    },
+    { timeout: 10_000, interval: 20 },
+  );
+}
+
+/** A disk whose first `fsync` of a drain duty's claim doesn't return until `release`; every other call is the real one. */
+function stalledClaimFs(): { readonly raw: RawFs; readonly stalled: () => boolean; readonly release: () => void } {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let state: 'waiting' | 'written' | 'stalled' = 'waiting';
+  const raw: RawFs = {
+    ...nodeRawFs,
+    write: (fd, buffer, offset, length, position) => {
+      if (state === 'waiting' && Buffer.from(buffer.buffer, buffer.byteOffset + offset, length).includes(dutyKey('drain'))) state = 'written';
+      return nodeRawFs.write(fd, buffer, offset, length, position);
+    },
+    fsync: async (fd) => {
+      if (state === 'written') {
+        state = 'stalled';
+        await released;
+      }
+      return nodeRawFs.fsync(fd);
+    },
+  };
+  return { raw, stalled: () => state === 'stalled', release };
+}
+
 /** A copy's log lines, each with the time it was logged on the steady clock (the clock a duty's stop bounds its wait on). */
 interface TimedLog {
   readonly lines: string[];
@@ -2942,6 +2981,57 @@ describe('served copies with duties', () => {
     expect(b.handle.metrics().evidence?.checkpoints).toBe(0);
     expect(appended).toBeGreaterThan(0);
   });
+  it("a copy whose claims at start outlast the journal's wait holds no duty and sends nothing; its next retry takes the drain duty, and the evidence waiting is sent and anchored", async () => {
+    const sent: number[] = [];
+    const anchored: number[] = [];
+    let top: Checkpoint | null = null;
+    const sink: EvidenceSink = {
+      name: 'slow-claim',
+      destination: 'test:slow-claim',
+      write: async (batch) => {
+        sent.push(...batch.map((record) => record.evidenceSeq));
+        return { ackedThroughSeq: batch.at(-1)!.evidenceSeq };
+      },
+      close: async () => undefined,
+      checkpoints: {
+        location: 'remote',
+        destination: 'test:slow-claim',
+        latest: async () => top,
+        append: async (cp) => {
+          top = cp;
+          anchored.push(cp.evidenceSeq);
+          return { ok: true as const };
+        },
+      },
+    };
+    const s = await servedCopies({ sink, evidence: { checkpointIntervalMs: 600_000 }, journal: { durableWaitTimeoutMs: 100 } });
+    const disk = stalledClaimFs();
+    cleanups.push(() => disk.release());
+    const a = await s.start(1, { raw: disk.raw });
+    expect(disk.stalled()).toBe(true);
+    const duties = () => a.handle.metrics().duties!;
+    expect(DUTY_NAMES.filter((name) => duties()[name].held)).toEqual([]);
+    disk.release();
+    await pingUntilItRuns(a, new AbortController().signal);
+    // The first claim landed late, for nobody. The call ran, its evidence waits in the journal; startup's own
+    // checkpoint is the only one.
+    expect(duties().drain.held).toBe(false);
+    expect([sent, anchored]).toEqual([[], [1]]);
+    await tickUntilItDrains(a);
+    expect(duties().drain.epoch).toBeGreaterThanOrEqual(2);
+    const evidence = () => a.handle.metrics().evidence!;
+    await vi.waitFor(
+      () => {
+        expect(evidence().headEvidenceSeq).toBeGreaterThan(1);
+        expect(evidence().ackedThroughEvidenceSeq).toBe(evidence().headEvidenceSeq);
+        expect(anchored.length).toBe(2);
+      },
+      { timeout: 10_000 },
+    );
+    expect(sent).toEqual(sent.map((_, i) => i + 1));
+    expect(anchored[1]).toBeGreaterThan(1);
+  }, 30_000);
+
   // 20-RV-10 (review round 2, R2-2): a lost or resigned drain duty waited for ever on a sink write that ignores its
   // abort and never settles, so its slot stayed busy and the copy never claimed the duty again.
   it('R2-2: a copy that lost the drain duty with a sink write that never settles releases the duty after the sink timeout plus the journal\'s bound, logs one line, and claims the duty again', async () => {
@@ -2967,9 +3057,9 @@ describe('served copies with duties', () => {
     const logs = timedLog();
     const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
     const a = await s.start(1, quick, { log: logs.log, drainBackoffMs: { min: 5, max: 20 } });
+    await tickUntilItDrains(a);
     const b = await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } });
     const signal = new AbortController().signal;
-    expect(a.handle.metrics().duties!.drain.held).toBe(true);
     hangNext = true;
     await pingUntilItRuns(a, signal);
     await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
@@ -3037,6 +3127,7 @@ describe('served copies with duties', () => {
     const logs = timedLog();
     const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
     const a = await s.start(1, quick, { log: logs.log, drainBackoffMs: { min: 5, max: 20 } });
+    await tickUntilItDrains(a);
     const b = how === 'lost' ? await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } }) : a;
     const signal = new AbortController().signal;
     hangNext = true;

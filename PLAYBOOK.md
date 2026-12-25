@@ -61,7 +61,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Close-out items the board started on 2026-12-18 (29a, 29b; `21A-PHASE-GATE.md` section 7): the host-action `_meta` name matched on its last non-empty segment; absolute paths inside a declared upstream's options judged; the declared detail shown where an operator reads (never changing the signed startup line); the SDK findings (dropped last progress report, unsafe-integer `progressToken` hang) reproduced and drafted for the SDK; the stale `PERSISTED_LIMITS` comment; the gate file drafted with the board's question list
 - [x] Comparison against `a58cc87` on GitHub's runners: no clear slowdown in 16 cells (run 51243370328; `21A-PHASE-GATE.md` section 5)
 - [ ] Judged latency runs (gated and durable, Node 22.23.3, idle machine): after the merge, **before the release** (board, 2026-12-22)
-- [ ] Before the release: the cause of the intermittent `test/duties.test.ts` failure (`21A-PHASE-GATE.md` section 14)
+- [x] Before the release: the cause of the intermittent `test/duties.test.ts` failure: the test, not MCPack (PR #15; `21A-PHASE-GATE.md` section 14)
 - [ ] External reviews (board's call per PR; at most 3 rounds)
 - [ ] `sameUserCheckReady` → true (after the judged latency runs pass; board's explicit OK, own commit; the macOS run is no longer a condition)
 - Cost of the last day's work on this PR (2026-12-22): about $47 at API prices, a slight overestimate; earlier days not totalled
