@@ -28,6 +28,11 @@
  *   so it waits for the timeout's own write. A late success after an
  *   operator release is charged again and recorded as
  *   `settlement.contradicted` (ADR-003 decision 15).
+ * - **Settlements that meet are all made** (21B, contracts draft 3.4). One that
+ *   loses its compare-and-set is tried again until it commits; only another
+ *   refusal of the journal, or the gate closing, ends it, and its usage then
+ *   stays reserved. This copy's settlements that change the same plan or
+ *   window take turns ({@link createTurns}), so they don't compete.
  * - **Reconcile.** Every reservation records an operation under its
  *   operation ID (the one MCPack set on the request, else the decision ID),
  *   keyed with the caller's principal. A request carrying the same ID gets
@@ -83,7 +88,7 @@ import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
-import { buildCallerEvidence, fitRecord, mergedCut, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, EVIDENCE_PREFIX, fitRecord, mergedCut, OUTBOX_PREFIX, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
 import { metaEvidenceOf } from '../meta/evidence.js';
 import type { BuiltMetaEvidence, MetaJudgement } from '../meta/evidence.js';
 import type {
@@ -111,8 +116,14 @@ export const KEPT_RESULT_BYTES = 8 * 1024;
 export const OPERATION_RETENTION_MS = 24 * 3600 * 1000;
 /** How long an uncertain or unfinished operation is kept for the operator: as long as a dead letter (ADR-003 §5.10). */
 export const UNCERTAIN_RETENTION_MS = 7 * 24 * 3600 * 1000;
-/** Compare-and-set attempts for a settlement or a release. */
-const SETTLE_ATTEMPTS = 16;
+/** Compare-and-set attempts of a reconcile's claim. */
+const RECONCILE_ATTEMPTS = 16;
+/** How often a settlement that keeps losing is still tried once the gate is closing; before that, until it commits. */
+const CLOSING_ATTEMPTS = 16;
+/** How often a settlement is tried again at once after losing, before it waits between tries. */
+const EAGER_ATTEMPTS = 4;
+/** The longest wait between two tries (ms): well past the journal's handoff window, so two copies fall out of step. */
+const RETRY_WAIT_MS = 50;
 
 /** Fixed answers. They carry no value from the call, the plan or the rulebook. */
 export const QUOTA_TEXTS = Object.freeze({
@@ -303,6 +314,8 @@ export interface QuotaOptions {
   requestKey?(): LoadedKeyRing;
   /** Seals for kept results (the gate passes the hold store's). Default: a counter of the quotas' own on the store. */
   takeSeals?(count: number): Promise<SealBlock>;
+  /** Whether the gate is shutting down: a settlement that keeps losing is then given up. Default: never. */
+  closing?(): boolean;
 }
 
 /**
@@ -322,7 +335,8 @@ export interface Quotas {
   /**
    * Settle an operation (18-11, a hold's execution): one compare-and-set over
    * the operation record, its usage (`usage` of the record read) and the
-   * parts `extra` adds, read fresh on every attempt. False when `change` or
+   * parts `extra` adds, read fresh on every attempt, and tried again for as
+   * long as another writer's batch comes first. False when `change` or
    * `extra` declines, or the batch can't commit; `'unavailable'` when the journal
    * couldn't take it (a D9 cause, a newer generation, a durable wait that timed
    * out, a failed journal).
@@ -475,6 +489,37 @@ export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () =
     .catch((error: unknown): CommitResult => ({ ok: false, conflict: rejectionConflict(error) }));
   void durable.then(markQueued);
   return { queued, durable };
+}
+
+/**
+ * Whether a settlement lost its compare-and-set to another batch: read again and retry. A conflict on a record that is
+ * written once (evidence, an event) is not one: this settlement's own record is already there, and stays.
+ */
+function lostToAnother(conflict: string): boolean {
+  return conflict.startsWith('version:') && ![EVIDENCE_PREFIX, OUTBOX_PREFIX].some((prefix) => conflict.startsWith(`version:${prefix}`));
+}
+
+/**
+ * Turns over the records settlements share: `inTurn(keys, run)` runs once every earlier caller that named one of
+ * `keys` is done. A caller takes its place on all its keys in one step, so it only ever waits for callers before it,
+ * and no two can wait for each other. A key is forgotten once its last caller is done (`last`: the keys in use, for tests).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function createTurns(last = new Map<string, Promise<void>>()): <T>(keys: readonly string[], run: () => Promise<T>) => Promise<T> {
+  return async (keys, run) => {
+    let leave!: () => void;
+    const mine = new Promise<void>((resolve) => (leave = resolve));
+    const before = keys.map((key) => last.get(key));
+    for (const key of keys) last.set(key, mine);
+    try {
+      await Promise.all(before);
+      return await run();
+    } finally {
+      for (const key of keys) if (last.get(key) === mine) last.delete(key);
+      leave();
+    }
+  };
 }
 
 /** Stage 9's answer to a conflict of the reservation batch (named by `opKey`). */
@@ -762,9 +807,18 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   // ─── Settling ────────────────────────────────────────────────────────────────
 
   /**
+   * Settlements of this copy that change the same plan or window go one after another, so they never compete. A turn
+   * lasts until the batch is queued, never until it is on disk: the next one reads the queued usage, and all of them
+   * share the next flush.
+   */
+  const inTurn = createTurns();
+
+  /**
    * One compare-and-set: change the operation record and, as `usage` says
    * for the record it read, take its usage back from the plan and every
    * window, or charge it again. The evidence record goes in the same batch.
+   * Tried again until it commits ({@link attempts}). Resolves once it is on
+   * disk; `onQueued` is called before that, once it is queued.
    */
   const update = async (
     opKey: string,
@@ -772,89 +826,129 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     usage: (before: OperationRecord) => UsageChange,
     record: ((before: OperationRecord, next: OperationRecord) => EvidenceRecord) | undefined,
     now: number,
-    durable: boolean,
-    extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
+    onQueued?: () => void,
     drop?: (next: OperationRecord) => boolean,
   ): Promise<OperationRecord | undefined> => {
     // Best effort: a store failure here never loses the caller's answer.
     try {
-      return await attempts(opKey, change, usage, record, now, durable, extra, drop);
+      return await attempts({ opKey, change, usage, record, now, onQueued, drop });
     } catch {
       return undefined;
     }
   };
 
-  const attempts = async (
-    opKey: string,
-    change: (record: OperationRecord) => OperationRecord | undefined,
-    usage: (before: OperationRecord) => UsageChange,
-    record: ((before: OperationRecord, next: OperationRecord) => EvidenceRecord) | undefined,
-    now: number,
-    durable: boolean,
-    extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
-    drop?: (next: OperationRecord) => boolean,
-    refusal?: { conflict?: string },
-  ): Promise<OperationRecord | undefined> => {
-    for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
-      const got = await store.get<OperationRecord>(opKey, { fresh: true });
-      if (got === undefined) return undefined;
-      const changed = change(got.value);
-      if (changed === undefined) return undefined;
-      // A kept result that would push the record past its limit isn't kept.
-      const next = changed.result === null || fitsRecord(opKey, changed) ? changed : { ...changed, result: null };
-      const added = extra === undefined ? undefined : await extra(got.value, next);
-      if (extra !== undefined && added === undefined) return undefined;
-      const expect: Record<string, number> = { ...added?.expect, [opKey]: got.version };
-      // A record nothing can read again is deleted in the batch that settles it (19-15; ADR-001 §4.6).
-      const put: Record<string, unknown> = { ...added?.put, [opKey]: drop?.(next) === true ? null : next };
-      const mode = usage(got.value);
-      if (mode !== 'keep') {
-        // A charge again records what happened: past the plan's limit or a cap if need be (ADR-003 §5.4).
-        const plan = got.value.charges.plan;
-        if (plan !== null) {
-          const found = await store.get<PlanRecord>(plan.key, { fresh: true });
-          const used = found?.value.used[plan.tool];
-          if (found !== undefined && used !== undefined) {
-            expect[plan.key] = found.version;
-            const back = mode === 'release';
-            put[plan.key] = {
-              ...found.value,
-              used: {
-                ...found.value.used,
-                [plan.tool]: {
-                  calls: back ? Math.max(0, used.calls - 1) : used.calls + 1,
-                  measure: back ? Math.max(0, used.measure - plan.measure) : used.measure + plan.measure,
-                },
+  /** What a settlement changes ({@link update}); `extra` adds a hold's parts, `refusal` names the conflict that ended it. */
+  interface Change {
+    readonly opKey: string;
+    change(record: OperationRecord): OperationRecord | undefined;
+    usage(before: OperationRecord): UsageChange;
+    readonly record?: ((before: OperationRecord, next: OperationRecord) => EvidenceRecord) | undefined;
+    readonly now: number;
+    readonly onQueued?: (() => void) | undefined;
+    extra?(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
+    readonly drop?: ((next: OperationRecord) => boolean) | undefined;
+    readonly refusal?: { conflict?: string };
+  }
+
+  /**
+   * One try, up to the batch being queued: `shares` when it changes usage and doesn't hold the turn for the plan and
+   * windows it names, else the record as changed and how the batch ends (`landed`). Undefined when there is nothing
+   * to settle.
+   */
+  const attempt = async (
+    { opKey, change, usage, record, now, onQueued, extra, drop }: Change,
+    inItsTurn: boolean,
+  ): Promise<{ readonly shares: readonly string[] } | { readonly next: OperationRecord; readonly landed: Promise<CommitResult> } | undefined> => {
+    const got = await store.get<OperationRecord>(opKey, { fresh: true });
+    if (got === undefined) return undefined;
+    const changed = change(got.value);
+    if (changed === undefined) return undefined;
+    const mode = usage(got.value);
+    const { plan } = got.value.charges;
+    const charged = mode === 'keep' ? [] : windowChargesOf(got.value.charges.windows);
+    if (mode !== 'keep' && !inItsTurn) return { shares: [...(plan === null ? [] : [plan.key]), ...charged.map((charge) => charge.key)] };
+    // A kept result that would push the record past its limit isn't kept.
+    const next = changed.result === null || fitsRecord(opKey, changed) ? changed : { ...changed, result: null };
+    const added = extra === undefined ? undefined : await extra(got.value, next);
+    if (extra !== undefined && added === undefined) return undefined;
+    const expect: Record<string, number> = { ...added?.expect, [opKey]: got.version };
+    // A record nothing can read again is deleted in the batch that settles it (19-15; ADR-001 §4.6).
+    const put: Record<string, unknown> = { ...added?.put, [opKey]: drop?.(next) === true ? null : next };
+    if (mode !== 'keep') {
+      // A charge again records what happened: past the plan's limit or a cap if need be (ADR-003 §5.4).
+      if (plan !== null) {
+        const found = await store.get<PlanRecord>(plan.key, { fresh: true });
+        const used = found?.value.used[plan.tool];
+        if (found !== undefined && used !== undefined) {
+          expect[plan.key] = found.version;
+          const back = mode === 'release';
+          put[plan.key] = {
+            ...found.value,
+            used: {
+              ...found.value.used,
+              [plan.tool]: {
+                calls: back ? Math.max(0, used.calls - 1) : used.calls + 1,
+                measure: back ? Math.max(0, used.measure - plan.measure) : used.measure + plan.measure,
               },
-            };
-          }
-        }
-        // Only the windows the operation was charged to, in the buckets it was charged in (SP-3).
-        for (const charge of windowChargesOf(got.value.charges.windows)) {
-          const found = await store.get<WindowRecord>(charge.key, { fresh: true });
-          if (found === undefined && mode === 'release') continue;
-          const window = addTo(
-            found?.value ?? EMPTY_WINDOW,
-            charge.start,
-            { calls: charge.calls, measure: charge.measure },
-            now,
-            charge.windowSeconds,
-            mode,
-          );
-          if (found === undefined && window.buckets.length === 0) continue;
-          expect[charge.key] = found?.version ?? 0;
-          put[charge.key] = window;
+            },
+          };
         }
       }
-      const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
-      const committed = await store.commit(withRecords({ expect, put }, { evidence, events: added?.events ?? [] }), { durable });
-      if (committed.ok) return next;
-      if (!committed.conflict.startsWith('version:')) {
-        if (refusal !== undefined) refusal.conflict = committed.conflict;
-        return undefined;
+      // Only the windows the operation was charged to, in the buckets it was charged in (SP-3).
+      for (const charge of charged) {
+        const found = await store.get<WindowRecord>(charge.key, { fresh: true });
+        if (found === undefined && mode === 'release') continue;
+        const window = addTo(
+          found?.value ?? EMPTY_WINDOW,
+          charge.start,
+          { calls: charge.calls, measure: charge.measure },
+          now,
+          charge.windowSeconds,
+          mode,
+        );
+        if (found === undefined && window.buckets.length === 0) continue;
+        expect[charge.key] = found?.version ?? 0;
+        put[charge.key] = window;
       }
     }
-    return undefined;
+    const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
+    const batch = withRecords({ expect, put }, { evidence, events: added?.events ?? [] });
+    // The answer of a call still in flight, its usage kept, changes only that call's own record, which no other
+    // settlement touches: it starts no flush and rides the next one. Any other batch can lose to another copy's at the
+    // flush, after it was queued, and only a durable commit says so.
+    const rides = onQueued !== undefined && mode === 'keep' && (got.value.status === 'reserved' || got.value.status === 'running');
+    if (rides) return { next, landed: Promise.resolve(await store.commit(batch, { durable: false })) };
+    const { queued, durable } = commitInTwo(store, batch);
+    if ((await queued).ok) onQueued?.();
+    return { next, landed: durable };
+  };
+
+  /**
+   * A settlement that loses to another writer's batch is tried again on fresh state until it commits (contracts draft
+   * 21B 3.4). It ends early only when the journal refuses it for another reason or the gate is closing: its usage then
+   * stays reserved, as after a crash. A batch that lost was never written, so nothing is given back or charged twice.
+   */
+  const attempts = async (settlement: Change): Promise<OperationRecord | undefined> => {
+    let shares: readonly string[] | undefined;
+    let closingAttempts = 0;
+    for (let lost = 0; ; ) {
+      const tried = await (shares === undefined ? attempt(settlement, false) : inTurn(shares, () => attempt(settlement, true)));
+      if (tried === undefined) return undefined;
+      if ('shares' in tried) {
+        shares = tried.shares;
+        continue;
+      }
+      const committed = await tried.landed;
+      if (committed.ok) return tried.next;
+      if (!lostToAnother(committed.conflict)) {
+        if (settlement.refusal !== undefined) settlement.refusal.conflict = committed.conflict;
+        return undefined;
+      }
+      if (opts.closing?.() === true && (closingAttempts += 1) >= CLOSING_ATTEMPTS) return undefined;
+      lost += 1;
+      // Outside the turn, and by a random time: two copies that keep meeting fall out of step, and neither spins.
+      if (lost > EAGER_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(RETRY_WAIT_MS, 2 ** (lost - EAGER_ATTEMPTS))));
+    }
   };
 
   /**
@@ -898,7 +992,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       keeps ? sealResult(opKey, argHash, result) : Promise.resolve(null);
     const mine = (op: OperationRecord): boolean => op.decisionId === call.decisionId;
 
-    const settleOne = async (settlement: Settlement): Promise<CallToolResult | undefined> => {
+    /** Answers with its return value, or earlier through `answer`, once a batch the caller needn't wait for is queued. */
+    const settleOne = async (settlement: Settlement, answer: (result: CallToolResult | undefined) => void): Promise<CallToolResult | undefined> => {
       const now = clock();
       const settled = now + OPERATION_RETENTION_MS;
       if (settlement.kind === 'late') {
@@ -913,8 +1008,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           (before) =>
             note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined, toolErrorOf(settlement.result))(),
           now,
-          false,
-          undefined,
+          () => answer(undefined),
           settledAway,
         );
         return undefined;
@@ -930,8 +1024,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           () => (failed ? 'release' : 'keep'),
           note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now, undefined, toolErrorOf(settlement.result)),
           now,
-          false,
-          undefined,
+          () => answer(settlement.result),
           settledAway,
         );
         return settlement.result;
@@ -945,7 +1038,6 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           () => 'release',
           note('completed', 'deny', `quota.failed_${rule}`, now),
           now,
-          true,
           undefined,
           settledAway,
         );
@@ -957,18 +1049,17 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         () => 'keep',
         note('uncertain', 'allow', `quota.uncertain_${rule}`, now),
         now,
-        true,
       );
       return fixed(QUOTA_TEXTS.uncertain, call.decisionId);
     };
 
     // settleOne never rejects (update and kept catch), so the chain never breaks.
     let queue: Promise<unknown> = Promise.resolve();
-    return (settlement: Settlement): Promise<CallToolResult | undefined> => {
-      const run = queue.then(() => settleOne(settlement));
-      queue = run;
-      return run;
-    };
+    return (settlement: Settlement): Promise<CallToolResult | undefined> =>
+      new Promise((answer, fail) => {
+        // The next one waits until this one has ended, not only until its caller is answered.
+        queue = queue.then(() => settleOne(settlement, answer)).then(answer, fail);
+      });
   };
 
   // ─── A call with nothing to reserve (board Q2 (a); 19-05) ────────────────────
@@ -1189,7 +1280,6 @@ export function createQuotas(opts: QuotaOptions): Quotas {
                   outcome: 'allow', rule: D9_RULES['durable_timeout']!, planId: op.planId, now, facts: factsOf(ring, call),
                 }),
               now,
-              true,
             );
           }
         : undefined;
@@ -1222,7 +1312,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const argHash = argHashOf(ring, call);
     const rule = ruleOf(call.tool);
     const refused = (name: string) => ({ kind: 'refused' as const, rule: name });
-    for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
+    for (let attempt = 0; attempt < RECONCILE_ATTEMPTS; attempt += 1) {
       const found = await store.get<OperationRecord>(opKey, { fresh: true });
       if (found === undefined) return undefined;
       const op = found.value;
@@ -1341,7 +1431,6 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           facts: { operatorKey: digest(principalRing(), OPERATOR_LABEL, operator) },
         }),
       now,
-      true,
     );
     return done !== undefined;
   };
@@ -1351,7 +1440,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // `journal_unavailable` for it (draft 2.7's table), not retried or read as the hold having moved.
     const refusal: { conflict?: string } = {};
     try {
-      if ((await attempts(opKey, change, change2, undefined, now, true, extra, undefined, refusal)) !== undefined) return true;
+      if ((await attempts({ opKey, change, usage: change2, extra, now, refusal })) !== undefined) return true;
     } catch (error: unknown) {
       return rejectedWith(error) === 'journal_failed' ? 'unavailable' : false;
     }
