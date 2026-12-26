@@ -474,7 +474,7 @@ They describe **one attempt**, and the line between them is §2.1's flag.
 - Notifications go to the SDK client. Progress is used (§7.4), and a tool-list change is ignored, as today.
 - Requests, such as `ping`, go to the SDK client, also when their ID equals the call's. Its reply is a separate POST, within §2.6's bounds. The client announces no capabilities, so requests for sampling or user input are refused, as over stdio.
 
-**Probed** through the SDK's `Client`, 2.4.0 and 2.6.0, with a prototype of this section: each row above, a string ID for a numeric one, `ping` with the call's own ID, 5,000 pings (stopped after 16), 2,000,000 nested arrays, and an empty first event all settled as written, with one `tools/call` sent.
+**Probed** through the SDK's `Client`, 2.4.0 and 2.6.0, with a prototype of this section. These settled as written, with one `tools/call` sent: a JSON and an event-stream answer, an empty first event, CR and CRLF line endings, another ID, a string ID for a numeric one, `ping` with the call's own ID, 5,000 pings (stopped after 16), 2,000,000 nested arrays, a compressed reply, a cut reply, a stream that ends without an answer, and the statuses 202, 307, 401, 421 and 503. Not probed: batches, invalid UTF-8, other content types and charsets.
 
 ### 3.4 Recording an attempt that wasn't sent, or was refused (A-21B-3 to A-21B-5)
 
