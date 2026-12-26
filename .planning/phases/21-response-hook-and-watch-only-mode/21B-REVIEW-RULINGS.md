@@ -53,3 +53,7 @@ Three independent reviews of `21B-CONTRACTS-DRAFT.md` at `e2d9f99`: Opus ("sign 
 - **The own-record promise has one exception.** If the content key is switched at the same start as the server, and the old key isn't loaded, MCPack can't tell whether the server changed. Those approvals still end, as they do at any key switch today, without the new record (draft §5.5).
 - **Ruling 21: no operator sees the `declared` detail of an HTTP upstream.** The gate's startup line leaves it out, and `mcpack enforce check` doesn't run the `upstream` check: it prints `upstream not run here` (`src/enforce/cli.ts:71-75`). So the printed line of ruling 11 is the only thing that tells the operator, and the draft says who prints it and when (§5.1).
 - **Ruling 7's 400 case** still rests on public reports that a reviewer read. The SDK's own server answers 404 for an unknown session.
+
+## The lead's check of the revision
+
+The revised draft was compared with all 65 findings (17, 27 and 21), one by one. Every serious one is in the text. Eight small points had been left out, and the lead added them: an empty `secretHeaders` counts as none (C7); the environment of `manifest pins` (C5, C19); resolver variables (G13); cookies aren't supported (C18); informational responses and 101 (C14); a failed attempt's session is ended (C12); a complete but empty tool list counts as changed (O-minor 1); and two cases for HU-O5, a late TLS alert and a large body (C2).

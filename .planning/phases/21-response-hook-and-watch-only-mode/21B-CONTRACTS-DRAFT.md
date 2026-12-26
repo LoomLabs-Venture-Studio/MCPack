@@ -232,6 +232,8 @@ export interface MCPackProxyConfig extends MCPackConfig {
 
 **The scheme**, when given, is a letter followed by up to 31 letters, digits or `-`.
 
+**An empty `headers` or `secretHeaders` object** counts as not given, in every rule that asks (§2.7, §5.1, §5.3).
+
 ### 1.3 Refusals of the entry **[DOCUMENTED]**
 
 `L` stands for `config.upstreams[0]`, `H` for `headers` or `secretHeaders`, and `<n>` is an entry's number. Texts shared with stdio (the array, the count, `id`) are unchanged.
@@ -342,7 +344,7 @@ The host name check is Node's own, and nothing turns it off. There is no option 
 
 With `NODE_USE_ENV_PROXY=1` and `HTTPS_PROXY` set, the global agent opened a tunnel through the proxy, and MCPack's own agent went straight to the server.
 
-**What this doesn't claim.** These settings protect against leftover and accidental variables. Whoever controls the gate's environment in watch mode can load code into it, write the TLS session keys to a file (`--tls-keylog`), or turn on Node's own debugging output, which can show replies. In enforce mode the `launcher` check fixes the environment and Node's options.
+**What this doesn't claim.** These settings protect against leftover and accidental variables. Whoever controls the gate's environment in watch mode, or that of `mcpack manifest pins`, can load code into it, write the TLS session keys to a file (`--tls-keylog`), or turn on Node's own debugging output, which can show replies. In enforce mode the `launcher` check fixes the environment and Node's options.
 
 **A network that requires a proxy isn't supported in 2.0.** A company proxy that opens TLS and signs with its own CA works if `caFile` names that CA. It then sees the credential and every call.
 
@@ -360,13 +362,15 @@ With `NODE_USE_ENV_PROXY=1` and `HTTPS_PROXY` set, the global agent opened a tun
 
 **The secret headers and the session ID are added only in §2.1's step 3.** **Probed:** a server holding the port with an untrusted certificate received no request at all. The order also closes a leak: with `NODE_DEBUG=https`, Node prints the headers a request was created with to stderr. The credential appeared there four times when given early, and not once when added late.
 
+**Cookies aren't supported:** `Set-Cookie` is ignored and none is sent back. A server behind a load balancer that needs a cookie to find its session won't work; `docs/proxy.md` says so.
+
 ### 2.4 No redirects
 
 Any 3xx status ends the request. The `Location` is never followed and never shown. During startup the refusal says what to do (§2.7). During a call the outcome is *unknown*, because a 303 can mean "done, look over there".
 
 ### 2.5 Names and addresses
 
-Names are resolved by the operating system for every connection, and MCPack doesn't pin the result. A wrong answer leads to a server without the right certificate, so it can stop calls but can't read them. MCPack doesn't block private or loopback addresses: the URL is root's own choice, and no caller can change it.
+Names are resolved by the operating system for every connection, and MCPack doesn't pin the result. A wrong answer, or a resolver variable such as `HOSTALIASES` or `RES_OPTIONS`, leads to a server without the right certificate, so it can stop calls but can't read them. MCPack doesn't block private or loopback addresses: the URL is root's own choice, and no caller can change it.
 
 ### 2.6 Bounds and versions
 
@@ -464,6 +468,7 @@ They describe **one attempt**, and the line between them is §2.1's flag.
 - **The content type** is compared without its parameters and without regard to case. A `charset` other than `utf-8` is *unknown*.
 - **Why every HTTP refusal is unknown.** A 401 or 429 usually means that the server did nothing, but a gateway can also send one after the work was done, and MCPack can't tell. An HTTP status is never the tool's answer, so it never sets `toolError` and stores no result (`docs/contracts.md` §9.3). The server's text is dropped.
 - **`Retry-After`** is ignored. The agent decides whether to call again.
+- **Informational responses (1xx)** are ignored, up to 16 on one exchange; the 17th makes it *unknown*. So does a 101: MCPack never asks for an upgrade.
 
 **To a notification or a reply that MCPack sends:** any 2xx is success, whatever the body, of which at most 64 KiB is read. Anything else fails that message only. For `notifications/initialized` that fails the session; for others it is ignored.
 
@@ -572,8 +577,8 @@ Something behind the server, such as a load balancer that retries, can still run
 **The next call opens a new session,** and calls that arrive meanwhile wait for the same attempt: a new transport and client, `initialize`, and every page of `tools/list`, in 30 s together.
 
 - **A waiting call that times out or is cancelled** leaves the wait alone; the attempt goes on for the others. It was never sent, and it is settled by today's rule for the gate's own aborts.
-- **The attempt fails** on any error, a failed first page included (`listAllTools` returns `[]` for one today, `src/backend.ts:561`, and isn't used here). The waiting calls are *not sent*, with the reason of the failure, and the next call tries again. **A failed list is never "changed tools".**
-- **The tools must be the same.** Only a list read to its end is compared: its pins (`manifestToolPins`) with the startup list's, manifest or not. If they differ, this copy refuses every later call as *not sent* (`tools_changed`) until a restart, ends the new session, and says so once on stderr.
+- **The attempt fails** on any error, a failed first page included (`listAllTools` returns `[]` for one today, `src/backend.ts:561`, and isn't used here). The waiting calls are *not sent*, with the reason of the failure, and the next call tries again. **A failed list is never "changed tools".** If the server had already given this attempt a session ID, one `DELETE` ends that session, within 2 s and with its answer ignored; when the backend is closing, only the current session gets one (§3.7).
+- **The tools must be the same.** Only a list read to its end is compared: its pins (`manifestToolPins`) with the startup list's, manifest or not. A complete list with no tools in it differs. If they differ, this copy refuses every later call as *not sent* (`tools_changed`) until a restart, ends the new session, and says so once on stderr.
 - **It becomes current** only if the backend is still open and the attempt wasn't abandoned.
 
 Calls still running on the old session finish there. A server without session IDs has nothing to end.
@@ -1002,8 +1007,8 @@ Two servers, both over `node:https` on `127.0.0.1` with a port the system picks:
 | **HU-T3** | 1 | `NODE_DEBUG=https,tls,http` in a child process: the credential and the session ID aren't in stdout or stderr when the request is created and sent |
 | **HU-T4** | 1 | Proxy variables set, with a listening fake proxy: it gets no connection |
 | **HU-T5** | 1 | The connection, header, body and silence bounds of §2.6, at the limit and one past it |
-| **HU-O5** | 1 | The flag: a cancel and a connect-timer expiry just before and just after `secureConnect`; a throw from `end()`; a reset after receipt but before the write callback. No exchange ends as *not sent* once `sent` is set. Cancels go through `Client.callTool({ signal })`: before the write the server receives nothing, after it exactly one notice |
-| **HU-W1** | 2 | Every row and rule of §3.3 as wire bytes: line endings, split characters, several `data` lines, an empty first event, other event types, content-type parameters, wrong and string IDs, batches, compression, 202 for notifications, exact request headers |
+| **HU-O5** | 1 | The flag: a cancel and a connect-timer expiry just before and just after `secureConnect`; a throw from `end()`; a reset after receipt but before the write callback; a TLS alert that arrives after `secureConnect`; a body larger than the socket takes at once. No exchange ends as *not sent* once `sent` is set. Cancels go through `Client.callTool({ signal })`: before the write the server receives nothing, after it exactly one notice |
+| **HU-W1** | 2 | Every row and rule of §3.3 as wire bytes: line endings, split characters, several `data` lines, an empty first event, other event types, content-type parameters, wrong and string IDs, batches, compression, 202 for notifications, exact request headers, 16 and 17 informational responses, a 101, and a `Set-Cookie` that isn't sent back |
 | **HU-W2** | 2 | `ping` with the call's own ID; 17 requests on one stream; four replies in flight; a failed reply doesn't fail the call; 257 levels of nesting |
 | **HU-O2** | 2 | The rows of §3.1 that hang or send twice with the SDK's transport settle within a second here, with one send |
 | **HU-K2** | 2 | The search: values, keys, an answer that was an error, a dropped notification, 15 and 16 characters of session ID, a number, a picture and a schema untouched when nothing matches. `isError` follows the server's answer |
@@ -1027,11 +1032,11 @@ Two servers, both over `node:https` on `127.0.0.1` with a port the system picks:
 | **HU-M1** | 6 | `_meta` and progress over HTTP: 21A's cases, run against the HTTPS server |
 | **HU-V1** | 6 | The client offers 2025-06-18, and a server built on the SDK that closes its stream early still answers on it |
 | **HU-S1** | 7 | A 404 and a 400 on an open session: that call isn't repeated. The next call opens one session, and 20 calls that arrive together share it. A second 400 within a minute opens none |
-| **HU-S2** | 7 | Changed tools on the new session: every call is refused as *not sent* until a restart. A failed first page isn't a change |
+| **HU-S2** | 7 | Changed tools on the new session: every call is refused as *not sent* until a restart. A complete empty list is a change; a failed first page isn't, and its session gets one `DELETE` |
 | **HU-S3** | 7 | `destroy()` with open calls on two sessions and an attempt in progress: one `DELETE`, nothing installed afterwards, within the bound |
 | **HU-S4** | 7 | Late 404s of an old session; a waiting call that times out while others go on |
 | **HU-E1** | 8 | The `upstream` check: `declared` in both modes, `upstreamCode` not needed, credential and CA files judged by `owner` and `mode`, a linked CA file refused by the check and by startup, `--ca`. The startup report says only `upstream declared`; §7.6's first line is on stderr before the first request, also when the start then fails, and never on stdout |
-| **HU-E2** | 8 | The login test: a server without a login, one that accepts any token, one that wants only a plain header, 401 and 403; the two requests carry the plain headers and no real credential. On this machine it refuses; elsewhere it prints the line |
+| **HU-E2** | 8 | The login test: a server without a login, one that accepts any token, one that wants only a plain header, 401 and 403, and an empty `secretHeaders`; the two requests carry the plain headers and no real credential. On this machine it refuses; elsewhere it prints the line |
 | **HU-E3** | 8 | The address rule: loopback, mapped IPv6, a second address of the machine, and a name that points elsewhere at startup and at the machine later |
 | **HU-K1** | 9 | The credential and the session ID echoed in a result, an `isError` result, a JSON-RPC error, a tool description, progress, an object key and a 401 body. They are in none of: the agent's results, evidence, journal bytes, metrics, stdout or stderr |
 | **HU-O3** | 9 | A seeded run of 1,000 calls with random faults and cancels. The server's list and the evidence agree: no call was received twice, and no call recorded with `call.not_sent` on `completed` was received |
