@@ -465,6 +465,27 @@ export interface UpstreamConfig {
   readonly secretFiles?: Readonly<Record<string, string>>;
 }
 
+/** One remote MCP server for proxy mode, reached over HTTPS (docs/proxy.md). @since v2.0 (Phase 21) */
+export interface HttpUpstreamConfig {
+  /** As a stdio upstream's: names it in evidence records, pins and refusals. */
+  readonly id: string;
+  readonly transport: 'http';
+  /** The server's MCP endpoint. https only, on this machine too. No user name, password or fragment. Not private: never put a credential in it. */
+  readonly url: string;
+  /** Request headers that aren't secret, such as an organisation ID: name → value. At most 16. Never put a credential here. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /**
+   * Request headers that are secret: name → the file MCPack reads the value from, and an optional scheme.
+   * `{ Authorization: { scheme: 'Bearer', file: '/…/token' } }` sends `Authorization: Bearer <the file's content>`.
+   * Each file is read once at startup with the key file's checks. A reply that repeats a value is withheld. At most 8. POSIX only.
+   */
+  readonly secretHeaders?: Readonly<Record<string, { readonly file: string; readonly scheme?: string }>>;
+  /** Absolute path of a PEM file with 1 to 16 CA certificates. When given, only these are trusted for this server. Default: the public CAs built into Node. */
+  readonly caFile?: string;
+  /** The longest silence while waiting for an answer, in ms: 1,000 to 3,600,000. Default 300,000 (5 minutes). */
+  readonly idleTimeoutMs?: number;
+}
+
 /**
  * Configuration for proxy mode (`createMCPackProxy`): the shared settings plus
  * `upstreams`, which holds exactly one upstream in this release (several
@@ -474,7 +495,7 @@ export interface UpstreamConfig {
  * @since v2.0 (Phase 18)
  */
 export interface MCPackProxyConfig extends MCPackConfig {
-  upstreams: readonly UpstreamConfig[];
+  upstreams: readonly (UpstreamConfig | HttpUpstreamConfig)[];
 }
 
 /**

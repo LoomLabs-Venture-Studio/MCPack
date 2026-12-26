@@ -2,13 +2,14 @@ import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce } from './
 import type { ClientBackend } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
+import { kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
+import type { HttpUpstream } from './http-upstream.js';
 import { launchSensitive } from './enforce/names.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
 import { describeValue } from './roles.js';
 import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
 import type { AssembleInternals } from './serve.js';
-import { decodeUtf8Strict } from './transport/ingress.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from './transport/upstream-stdio.js';
 import type { MCPackProxyConfig, MCPackServer } from './types.js';
@@ -41,9 +42,6 @@ const PROXY_CLIENT_INFO = { name: 'mcpack-proxy', version: '0.0.0' } as const;
 /** The keys an upstream entry accepts. */
 const UPSTREAM_KEYS: readonly string[] = ['id', 'transport', 'command', 'args', 'env', 'cwd', 'secretFiles'];
 
-/** An upstream ID: a lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. */
-const UPSTREAM_ID = /^[a-z][a-z0-9_-]{0,63}$/;
-
 /** A variable name the upstream may be given (D-18-30). */
 const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
 
@@ -66,12 +64,6 @@ export const SECRET_FILE_MAX_BYTES = 4_096;
 
 /** The longest `secretFiles` path, in UTF-8 bytes (the bound of every path in draft §1.2). */
 const SECRET_PATH_MAX_BYTES = 4_096;
-
-/**
- * Line breaks a secret's value may not hold once its one trailing `\n` or `\r\n` is removed: `\n`, `\r`, and the other
- * mandatory breaks of Unicode (vertical tab, form feed, NEL, the line and paragraph separators).
- */
-const LINE_BREAK = /[\n\r\v\f\u0085\u2028\u2029]/;
 
 const NUL = '\u0000';
 
@@ -104,13 +96,6 @@ export interface ProxyUpstream {
 export interface SecretFileEntry {
   readonly name: string;
   readonly path: string;
-}
-
-/** A value's kind for a refusal, never the value itself: arguments and names may carry secrets. */
-function kindOf(value: unknown): string {
-  if (value === null || value === undefined) return String(value);
-  if (Array.isArray(value)) return 'an array';
-  return typeof value === 'object' ? 'an object' : `a ${typeof value}`;
 }
 
 /** `list[index]` when it is an own element, read once; a hole is `undefined`. */
@@ -193,7 +178,9 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
  * - any number of entries but one: several upstreams arrive in v2.x;
  * - an entry that is not an object;
  * - `transport: 'http'`, with {@link HTTP_UPSTREAM_REFUSED}, before anything
- *   else about the entry; any other transport but `'stdio'`;
+ *   else about the entry; any other transport but `'stdio'`. With `http`
+ *   (internal, until HTTP upstreams are switched on) an HTTP entry is judged
+ *   by `readHttpUpstream` instead;
  * - an unknown key;
  * - an `id` that is not a lowercase letter followed by up to 63 lowercase
  *   letters, digits, `-` or `_`;
@@ -209,7 +196,10 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
  *
  * @since v2.0 (Phase 18)
  */
-export function readUpstreams(value: unknown): ProxyUpstream {
+export function readUpstreams(value: unknown): ProxyUpstream;
+export function readUpstreams(value: unknown, options: { readonly http: boolean }): ProxyUpstream | HttpUpstream;
+export function readUpstreams(value: unknown, options?: { readonly http: boolean }): ProxyUpstream | HttpUpstream {
+  const http = options?.http === true;
   if (value === undefined) {
     throw new Error("MCPack: proxy mode needs config.upstreams, holding exactly one upstream: [{ id, transport: 'stdio', command }].");
   }
@@ -233,8 +223,14 @@ export function readUpstreams(value: unknown): ProxyUpstream {
 
   // The transport first: an HTTP upstream gets its own answer, whatever else its entry holds.
   const transport = copy.transport;
-  if (transport === 'http') throw new Error(HTTP_UPSTREAM_REFUSED);
-  if (transport !== 'stdio') throw new Error(`MCPack: ${label}.transport must be 'stdio', but it is ${describeValue(transport)}.`);
+  if (transport === 'http') {
+    if (!http) throw new Error(HTTP_UPSTREAM_REFUSED);
+    return readHttpUpstream(copy, label);
+  }
+  if (transport !== 'stdio') {
+    if (http) throw new Error(`MCPack: ${label}.transport must be 'stdio' or 'http', but it is ${kindOf(transport)}.`);
+    throw new Error(`MCPack: ${label}.transport must be 'stdio', but it is ${describeValue(transport)}.`);
+  }
   for (const key of Object.keys(copy)) {
     if (!UPSTREAM_KEYS.includes(key)) {
       throw new Error(
@@ -243,10 +239,8 @@ export function readUpstreams(value: unknown): ProxyUpstream {
       );
     }
   }
-  const { id, command, cwd } = copy;
-  if (typeof id !== 'string' || !UPSTREAM_ID.test(id)) {
-    throw new Error(`MCPack: ${label}.id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".`);
-  }
+  const { command, cwd } = copy;
+  const id = readUpstreamId(copy.id, label);
   if (typeof command !== 'string' || command === '' || command.includes(NUL)) {
     throw new Error(`MCPack: ${label}.command must be a non-empty string without NUL characters.`);
   }
@@ -280,18 +274,6 @@ export function readUpstreams(value: unknown): ProxyUpstream {
  */
 export interface SecretFileRead extends SecretFileInput {
   readonly value: string;
-}
-
-/**
- * The value a secret file's bytes give, or why there is none: no NUL, strict UTF-8 (a byte-order mark is kept, as any
- * other character), one trailing `\n` or `\r\n` removed, no other line break.
- */
-function secretValue(bytes: Uint8Array): { readonly value: string } | { readonly reason: string } {
-  if (bytes.includes(0)) return { reason: 'holds a NUL or a line break' };
-  const text = decodeUtf8Strict(bytes);
-  if (text === undefined) return { reason: "isn't UTF-8" };
-  const value = text.endsWith('\r\n') ? text.slice(0, -2) : text.endsWith('\n') ? text.slice(0, -1) : text;
-  return LINE_BREAK.test(value) ? { reason: 'holds a NUL or a line break' } : { value };
 }
 
 /**
@@ -527,6 +509,19 @@ export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPa
 }
 
 /**
+ * What {@link startProxy} takes beyond `assemble`'s seams.
+ *
+ * @internal
+ */
+export interface ProxyInternals extends AssembleInternals {
+  /**
+   * Judge an HTTP upstream's entry and read its files (contracts §1.2 to §1.5) instead of refusing it. No public entry
+   * passes it: MCPack can't connect to an HTTP upstream yet.
+   */
+  readonly httpUpstreams?: boolean;
+}
+
+/**
  * Proxy mode with MCPack's own seams (`internal`: test stores and I/O, and the check's seam). The public entry point
  * is {@link createMCPackProxy}, which gives none. Not exported from the package.
  *
@@ -537,11 +532,18 @@ export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPa
  * @internal
  * @since v2.0 (Phase 21)
  */
-export async function startProxy(config: MCPackProxyConfig, internal: AssembleInternals = {}): Promise<MCPackServer> {
+export async function startProxy(config: MCPackProxyConfig, internal: ProxyInternals = {}): Promise<MCPackServer> {
   const snapshot = snapshotForStartup(config, PROXY_CONFIG_KEYS);
-  const upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams);
+  // An own property only, so nothing inherited switches it on.
+  const http = Object.hasOwn(internal, 'httpUpstreams') && internal.httpUpstreams === true;
+  const upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams, { http });
   // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
   checkAtStartup(snapshot, internal);
+  if ('transport' in upstream) {
+    // The files are read where `secretFiles` are (contracts §1.4). There is nothing to hand them to yet.
+    for (const read of readHttpUpstreamFiles(upstream).secretHeaders) read.bytes.fill(0);
+    throw new Error("MCPack: internal: connecting to an HTTP upstream isn't built yet.");
+  }
   // §1.5 step 3: the secret files, read by the gate itself, once, after the check and before the upstream starts.
   const secrets = readSecretFiles(upstream);
   try {

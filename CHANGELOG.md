@@ -498,6 +498,11 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **Enforce mode doesn't start on macOS.** macOS adds the variable `__CF_USER_TEXT_ENCODING` to Node's environment, and the `launcher` check refuses any name `launcher.env` doesn't list ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). Run enforce mode on Linux; watch mode works on macOS.
 - **Enforce mode on WSL is experimental, not verified on a real machine.** The `wsl` check and `windowsSideTrusted` work as described in [`docs/enforce-mode.md`](./docs/enforce-mode.md#platforms), but no real run on WSL has been done, and 2.0 doesn't require one.
 
+### Phase 21B (in progress): remote tool servers
+
+- **The configuration type exists and is still refused.** `HttpUpstreamConfig` is exported, and `MCPackProxyConfig.upstreams` widens to `readonly (UpstreamConfig | HttpUpstreamConfig)[]`: TypeScript code that reads `config.upstreams[0].command` must first check `transport`. `createMCPackProxy` still refuses `transport: 'http'` with `MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.`
+- **A configuration that can't be read under `config.upstreams` says less.** A getter or Proxy trap that throws there is refused as `MCPack: config.upstreams[0] could not be read.` (or `config.upstreams`), without the deeper name and without the getter's error as `cause`: either may hold a credential.
+
 ## [1.1.1] - 2026-12-06
 
 Hygiene and security patch. The runtime changes are the role-resolution fixes under Security and the `getAnalytics()` and `search_tools` `limit` fixes under Fixed. Read the upgrade note before updating: some configurations that started under 1.1.0 now fail at setup. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no runtime dependencies were added or changed; dev dependencies were updated (see Dependencies/CI). `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.
