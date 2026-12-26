@@ -13,12 +13,15 @@
  * - `refund` needs a plan and holds for the `finance` role from amount 100
  *   (a per-call condition, so earlier calls never make a small one held);
  *   its dead letters are the `ops` role's;
- * - `note` has no limits (the saturating load of MC-5).
+ * - `note` has no limits (the saturating load of MC-5);
+ * - `read`, only with {@link CopyOptions.reads} (21B PR 5a): no side effects, under a plan and the rolling cap
+ *   `read.cap`. A read of amount 0 answers at once; any other waits for `failReads`, which fails every one waiting
+ *   in the copy at the same instant.
  * Callers: the stdio principal (role `agent`); approvers and operators are
  * verified principals named by subject (`fin…` → `finance`, `op…` → `ops`,
  * through a code role mapping the manifest versions).
  *
- * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `approve`,
+ * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `failReads`, `approve`,
  * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
  * `runsIdle`, `scan` (the entries under a prefix) and `journal` (the journal's evidence and events in order; 21A-16b),
  * `switched` (what the copy's startup key switch did, or null; 21A-fix1), `metrics`, `journalMetrics` (the store's, internal fields
@@ -115,6 +118,8 @@ export interface CopyOptions {
   readonly exitDelayMs?: number;
   /** The rulebook's admission limits (19-12: FL-3 makes more holds a minute than the default allows). */
   readonly admission?: { readonly openPlans: number; readonly pendingHolds: number; readonly perMinute: number; readonly burst: number; readonly deploymentWide: number };
+  /** Adds the tool `read` (module comment). Default off, so no other suite's manifest changes. */
+  readonly reads?: boolean;
   /** How long a copy needing a key switch waits for the other copies to stop (`journalIo.switchWaitMs`; 21A-fix1). Default the gate's, 10 s. */
   readonly switchWaitMs?: number;
 }
@@ -252,6 +257,7 @@ const raw = Object.freeze({
 
 let arm = null;
 let release = null;
+const waitingReads = [];
 const effect = (line) => appendFileSync(cfg.effectsFile, JSON.stringify({ pid: process.pid, ...line }) + '\n');
 const handler = (tool) => async (args, ctx) => {
   const line = { tool, holdId: ctx.holdId ?? null, executionId: ctx.executionId ?? null, amount: typeof args.amount === 'number' ? args.amount : null };
@@ -272,13 +278,19 @@ const tools = [
   { name: 'tip', description: 'Tip', inputSchema: { type: 'object', properties: { amount }, required: ['amount'] }, handler: handler('tip') },
   { name: 'refund', description: 'Refund', inputSchema: { type: 'object', properties: { amount }, required: ['amount'] }, handler: handler('refund') },
   { name: 'note', description: 'Note', inputSchema: { type: 'object' }, handler: async () => 'noted' },
+  ...(cfg.reads !== true ? [] : [{ name: 'read', description: 'Read a page', inputSchema: { type: 'object', properties: { amount }, required: ['amount'] }, handler: async (args) => {
+    if (args.amount === 0) return 'read';
+    effect({ kind: 'seen', tool: 'read', holdId: null, executionId: null, amount: args.amount });
+    return new Promise((_, fail) => waitingReads.push(fail));
+  } }]),
 ];
+const readCaps = cfg.reads !== true ? {} : { read: { calls: 1000000, measure: 1000000000 } };
 const rulebook = {
   version: 1,
   ...(cfg.admission === undefined ? {} : { admission: cfg.admission }),
   planApproverRole: 'finance',
-  planCaps: { '*': { tools: { pay: { calls: 100000, measure: 1000000000 }, refund: { calls: 100000, measure: 1000000000 } }, maxExpiresInSeconds: 86400 } },
-  rollingCaps: [{ id: 'tip.cap', tools: ['tip'], windowSeconds: 3600, calls: cfg.tipCap }],
+  planCaps: { '*': { tools: { pay: { calls: 100000, measure: 1000000000 }, refund: { calls: 100000, measure: 1000000000 }, ...readCaps }, maxExpiresInSeconds: 86400 } },
+  rollingCaps: [{ id: 'tip.cap', tools: ['tip'], windowSeconds: 3600, calls: cfg.tipCap }, ...(cfg.reads !== true ? [] : [{ id: 'read.cap', tools: ['read'], windowSeconds: 3600, calls: 1000000 }])],
   tools: {
     pay: { needsPlan: true, measure: { arg: '/amount', unit: 'cents' }, sideEffects: 'once', handlerTimeoutMs: cfg.handlerTimeoutMs },
     tip: { needsPlan: false, sideEffects: 'once', handlerTimeoutMs: cfg.handlerTimeoutMs },
@@ -288,6 +300,7 @@ const rulebook = {
       handlerTimeoutMs: cfg.handlerTimeoutMs,
     },
     note: { needsPlan: false },
+    ...(cfg.reads !== true ? {} : { read: { needsPlan: true, measure: { arg: '/amount', unit: 'pages' }, sideEffects: 'none', handlerTimeoutMs: 60000 } }),
   },
 };
 const manifestFile = cfg.root + '/manifest-' + generation + '-' + variant + '.json';
@@ -448,6 +461,7 @@ const ops = {
     return open !== null;
   },
   arm: async ({ point }) => { arm = point ?? null; },
+  failReads: async () => { const all = waitingReads.splice(0); for (const fail of all) fail(new Error('store down')); return all.length; },
   release: async () => { const r = release; release = null; r?.(); return r !== null; },
   call: ({ tool, args }) => call(tool, args),
   burst: ({ tool, args, n }) => Promise.all(Array.from({ length: n }, () => call(tool, args))),
@@ -774,6 +788,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
       exitDelayMs: options.exitDelayMs ?? 0,
       admission: options.admission,
       switchWaitMs: options.switchWaitMs,
+      reads: options.reads,
     }),
   );
   const deployment: CopyDeployment = {

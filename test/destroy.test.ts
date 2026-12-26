@@ -36,7 +36,7 @@ import { assembleEnforcing } from './support/enforce.js';
 import { separateApprover, separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { EVIDENCE_PREFIX } from '../src/state/records.js';
-import type { CallerEvidenceRecord, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
+import type { CallerEvidenceRecord, CommitBatch, CommitOptions, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { EvidenceConfig, JournalConfig, MCPackApproverListener, MCPackConfig, MCPackProxyConfig } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
@@ -662,6 +662,38 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(took).toBeGreaterThanOrEqual(200 - 10);
     expect(took).toBeLessThan(400 + 2_000 + 2_000);
     expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed')).toEqual([]);
+  }, 60_000);
+
+  it.each([400, 0])('a settlement that keeps losing to another writer doesn\'t hold it back: D = %i', async (timeoutMs) => {
+    const d = await deployment({ handlerTimeoutMs: 50 });
+    // Another writer changes the operation just before every settlement of it, so none ever commits.
+    const store = d.started.journal!.store() as StateStore;
+    const commit = store.commit;
+    let lost = 0;
+    Object.assign(store, {
+      commit: async (batch: CommitBatch, opts?: CommitOptions) => {
+        const op = Object.keys(batch.put).find((k) => k.startsWith('op/'));
+        const found = op === undefined ? undefined : await store.get(op, { fresh: true });
+        if (found !== undefined) {
+          lost += 1;
+          await commit({ put: { [op!]: found.value } });
+        }
+        return commit(batch, opts);
+      },
+    });
+    d.tools.slowGate = latch();
+    const answer = call(d, 'slow');
+    await vi.waitFor(() => expect(lost).toBeGreaterThan(20), { timeout: 30_000 });
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs });
+    // Within D plus the journal's bound (2 s), plus 2 s for a loaded machine.
+    expect(performance.now() - t0).toBeLessThan(timeoutMs + 2_000 + 2_000);
+    // The tries end too, and the call is answered.
+    expect(textOf(await answer)).toMatch(/^Outcome unknown: /);
+    const after = lost;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(lost).toBe(after);
+    expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'uncertain')).toEqual([]);
   }, 60_000);
 
   it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, and waited for within the journal\'s bound only', async () => {
