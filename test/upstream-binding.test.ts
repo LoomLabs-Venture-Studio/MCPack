@@ -12,8 +12,9 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { holdFitBytes } from '../src/holds/admit.js';
-import { holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
+import { createHoldStore, holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
+import { runLegacyPass } from '../src/holds/legacy.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { keyCheckValue } from '../src/keys/provider.js';
@@ -22,9 +23,10 @@ import { configFingerprint, upstreamBinding } from '../src/manifest/fingerprint.
 import type { FingerprintOptions, FingerprintSource } from '../src/manifest/fingerprint.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { ToolSource } from '../src/manifest/manifest.js';
+import type { UserAdmission } from '../src/plans/admission.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { planKeyOf } from '../src/plans/plan-store.js';
-import { assemble, startAssembled, upstreamChangedLine } from '../src/serve.js';
+import { assemble, endedUnrecordedLine, startAssembled, upstreamChangedLine } from '../src/serve.js';
 import type { AssembleInput, Assembled } from '../src/serve.js';
 import { recordBytesOf } from '../src/state/records.js';
 import type { MCPackConfig } from '../src/types.js';
@@ -33,7 +35,8 @@ import { assembleEnforcing, HEALTHY_IO } from './support/enforce.js';
 import { faultFs, sysError } from './support/fault-fs.js';
 import { journalHome, key, lockTable, ring } from './support/journal-gate.js';
 import type { JournalHome } from './support/journal-gate.js';
-import { separateApprover, separateApproverMapping } from './support/separate-approver.js';
+import { testPrincipal } from './support/gate-harness.js';
+import { SEPARATE_APPROVER_ISSUER, separateApprover, separateApproverMapping } from './support/separate-approver.js';
 
 type Fields = Record<string, unknown>;
 type Route = NonNullable<AssembleInput['upstream']>;
@@ -45,7 +48,7 @@ const route = (change: Partial<Omit<Route, 'secrets'>> = {}, secret = 'mk-secret
   ...change,
 });
 
-const KEYS = Object.fromEntries(['r1', 's1', 'c1', 'w1', 'p1'].map((id) => [id, key(id)])) as Record<string, LoadedKey>;
+const KEYS = { ...Object.fromEntries(['r1', 'r2', 's1', 'c1', 'c2', 'w1', 'p1', 'p2'].map((id) => [id, key(id)])), 'r1 replaced': key('r1') } as Record<string, LoadedKey>;
 const HOLD = { effect: 'pay', hold: { approvalThreshold: 0, approverRole: 'approver' }, sideEffects: 'once', deadLetter: { role: 'approver' } };
 const RULEBOOK = {
   version: 1,
@@ -57,6 +60,9 @@ const RULEBOOK = {
     sync: { needsPlan: true, sideEffects: 'retryable', handlerTimeoutMs: 50 },
   },
 };
+
+/** The dead letters' override role, with `small`. */
+const LEAD = testPrincipal({ kind: 'verified', issuer: SEPARATE_APPROVER_ISSUER, subject: 'lead', clientId: 'lead-app', tenant: 'local' });
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -76,6 +82,10 @@ interface Start {
   readonly watch?: boolean;
   readonly answers?: boolean;
   readonly raw?: ReturnType<typeof faultFs>['raw'];
+  /** PR 4b: a purpose's keys by name in {@link KEYS}, the active one first and the retired ones after it. Default one each. */
+  readonly keys?: Partial<Record<'request' | 'content' | 'principal', readonly string[]>>;
+  /** PR 4b: a person's limits at 3 open plans, 3 waiting holds and 2 above-cap requests; for dead letters, `wire` times out at once and has an override role. */
+  readonly small?: boolean;
   /** HU-R7's sizes: a content key ID of 32 characters, tools that only need a plan with targets, and `wire`'s alternates. */
   readonly large?: { readonly names: readonly string[]; readonly alternates: readonly string[] };
 }
@@ -95,20 +105,27 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
     },
   })) as BuildToolDefinition[];
   const file = join(h.root, `manifest-${generation}.json`);
+  const dead = start.small === true ? { deadLetter: { role: 'approver', overrideRole: 'lead' } } : {};
   const rulebook = {
     ...RULEBOOK,
-    planCaps: { '*': { tools: { ...RULEBOOK.planCaps['*'].tools, ...Object.fromEntries(extra.map((name) => [name, { calls: 5 }])) }, maxExpiresInSeconds: 86_400 } },
+    ...(start.small === true ? { admission: { openPlans: 3, pendingHolds: 3, perMinute: 600, burst: 100, deploymentWide: 1000 } } : {}),
+    planCaps: { '*': { ...(start.small === true ? { aboveCapPerDay: 2 } : {}), tools: { ...RULEBOOK.planCaps['*'].tools, ...Object.fromEntries(extra.map((name) => [name, { calls: 5 }])) }, maxExpiresInSeconds: 86_400 } },
     tools: {
       ...RULEBOOK.tools, ...Object.fromEntries(extra.map((name) => [name, { needsPlan: true, target: { arg: '/id', canonicalise: [], pattern: '^.+$' } }])),
-      wire: { ...RULEBOOK.tools.wire, hold: { ...HOLD.hold, ...(large === undefined ? {} : { alsoApprovedBy: large.alternates }) } },
+      refund: { ...RULEBOOK.tools.refund, ...dead },
+      wire: { ...RULEBOOK.tools.wire, ...dead, ...(start.small === true ? { handlerTimeoutMs: 50 } : {}), hold: { ...HOLD.hold, ...(large === undefined ? {} : { alsoApprovedBy: large.alternates }) } },
     },
   };
   const pinned = upstream?.id ?? (start.wrap === true ? 'wrap' : 'local');
   writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'binding', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook, tools: tools.map((t) => manifestToolEntry(t, pinned)) }));
-  const only = (id: string) => ({ active: { id, key: KEYS[id]!.key } });
+  const only = (...names: readonly string[]) => {
+    const [active, ...retired] = names.map((name) => ({ id: KEYS[name]!.id, key: KEYS[name]!.key }));
+    return { active: active!, retired };
+  };
+  const of = { request: ['r1'], content: ['c1'], principal: ['p1'], ...start.keys };
   const config = {
-    roles: { agent: { tools: '*' }, approver: { tools: '*' }, ...Object.fromEntries((large?.alternates ?? []).map((role) => [role, { tools: '*' }])) }, defaultRole: 'agent', roleMapping: separateApproverMapping('approver'),
-    keys: { request: only('r1'), requestState: only('s1'), content: large === undefined ? only('c1') : { active: LARGE_KEY }, webhook: only('w1'), principal: only('p1') },
+    roles: { agent: { tools: '*' }, approver: { tools: '*' }, ...(start.small === true ? { lead: { tools: '*' } } : {}), ...Object.fromEntries((large?.alternates ?? []).map((role) => [role, { tools: '*' }])) }, defaultRole: 'agent', roleMapping: [...separateApproverMapping('approver'), ...(start.small === true ? [{ when: { issuer: LEAD.issuer, subject: LEAD.subject }, role: 'lead' }] : [])],
+    keys: { request: only(...of.request), requestState: only('s1'), content: large === undefined ? only(...of.content) : { active: LARGE_KEY }, webhook: only('w1'), principal: only(...of.principal) },
     manifest: { file, hash: loadManifest(file).hash }, journal: { dir: h.dir, fsyncProbe: 'off' },
   } as MCPackConfig;
   const input: AssembleInput = {
@@ -419,5 +436,325 @@ describe('the binding itself', () => {
   it('AC7: the stdio fingerprint has the bytes it had before the binding (a value taken from main at b50028e)', () => {
     const from = { config: {}, roles: undefined, identity: { issuers: new Map(), resources: {}, authorizationServers: [], allowStaticOverHttp: false }, toolSource: source } as unknown as FingerprintSource;
     expect(configFingerprint(from, rings(C1), options())).toBe('sha384:deaac79055fbe2332463d0cca58f27ea5760d531d465eb27975d748e9ac228e77b822f739bbcb9feb0de4f9ab1125410');
+  });
+});
+
+// ─── PR 4b: keys that changed, dead letters, and the person's limits (HU-R4, HU-R6, HU-R8) ───
+
+const OTHER: Start = { upstream: route({}, 'mk-other') };
+type Ids = Awaited<ReturnType<typeof one>>;
+const C1 = ring(KEYS['c1']!);
+const lines = (h: JournalHome): string[] => h.logs.filter((l) => /ended (?!by)/.test(l));
+
+/** The journal's state as it is on disk, whoever wrote it last. */
+async function disk(h: JournalHome): Promise<Map<string, Fields>> {
+  const state = new Map<string, Fields>();
+  await inspectJournal(join(h.dir, 'journal'), createFileOps(), {
+    onBatch: (batch) => {
+      for (const r of batch.records) if (r.kind === 'state') r.value === null ? state.delete(r.key) : state.set(r.key, r.value as Fields);
+    },
+  });
+  return state;
+}
+/** The status of each item of {@link one}, all made under `c1`. */
+const statuses = (state: Map<string, Fields>, ids: Ids): Record<keyof Ids, unknown> =>
+  Object.fromEntries(Object.entries(ids).map(([name, id]) => [name, state.get(name === 'plan' || name === 'pendingPlan' ? planKeyOf(C1, id) : holdKeyOf(C1, id))?.['status']])) as Record<keyof Ids, unknown>;
+const UNTOUCHED = { plan: 'approved', pendingPlan: 'pending', planHold: 'pending', call: 'pending', running: 'executing', uncertain: 'uncertain' };
+/** How many entries the one person's admission record under `c1` has: open plans, waiting holds, above-cap requests. */
+function counted(state: Map<string, Fields>): number[] {
+  const [user] = [...state].filter(([at]) => at.startsWith('admission/user/hmac-sha384:c1:')).map(([, value]) => value as unknown as UserAdmission);
+  return [user!.open.length, user!.holds.length, user!.aboveCap.length];
+}
+/** The items of {@link one} an `upstream_changed` record names, by name. */
+function recordedOf(evidence: readonly Fields[], state: Map<string, Fields>, ids: Ids): string[] {
+  const names = new Map<unknown, string>([[ids.call, 'call'], [ids.planHold, 'planHold'], ...(['plan', 'pendingPlan'] as const).map((name) => [state.get(planKeyOf(C1, ids[name]))!['id'], name] as const)]);
+  return endedBy(evidence).map((r) => names.get(r['holdId'] ?? r['planId'])!).sort();
+}
+
+describe('HU-R6: a deployment key changed since the items were made', () => {
+  const P2: Start['keys'] = { principal: ['p2', 'p1'] };
+  it.each<[string, Start['keys'], boolean, string[]]>([
+    ['the principal key, at this start', P2, false, ['call', 'planHold']],
+    ['the principal key, at an earlier start', P2, true, ['call', 'planHold']],
+    ['the request key, the old one not loaded', { request: ['r2'] }, false, ['pendingPlan', 'plan']],
+    ['the request key, the old one retired', { request: ['r2', 'r1'] }, false, ['call', 'pendingPlan', 'plan', 'planHold']],
+    ["the request key's bytes, under the same ID", { request: ['r1 replaced'] }, false, ['pendingPlan', 'plan']],
+    ['both, the old request key not loaded', { ...P2, request: ['r2'] }, false, []],
+  ])('%s: every start serves, and a changed server ends each item, with its record where one can be made', async (_, keys, earlier, recorded) => {
+    for (const change of [{}, OTHER]) {
+      const { h, table } = await home();
+      const first = await serve(h, table);
+      const brief = (await declare(first, 'refund', 1, 60)).plan_handle;
+      h.clock.t += 61_000;
+      const ids = await one(first);
+      const requests = [ids.call, ids.planHold].map((id) => requestKeyOf(holdKeyOf(C1, id)));
+      const { dedupeKey } = await holdOf(first, ids.call);
+      await stop(first);
+      if (earlier) await stop(await serve(h, table, { generation: 2, keys: keys! }));
+      const past = await journal(h);
+      expect(counted(await disk(h))).toEqual([2, 2, 1]);
+
+      const g = await serve(h, table, { generation: 3, keys: keys!, ...change });
+      const [now, state] = [await journal(h), await disk(h)];
+      expect(await g.agent('wire', { amount: 7 })).toContain('"status":"held"');
+      expect(state.get(planKeyOf(C1, brief))!['status']).toBe('approved');
+      if (change !== OTHER) {
+        expect([statuses(state, ids), endedBy(now.evidence), lines(h)]).toEqual([UNTOUCHED, [], []]);
+        continue;
+      }
+      expect(statuses(state, ids)).toEqual({ ...UNTOUCHED, plan: 'closed', pendingPlan: 'closed', planHold: 'expired', call: 'expired' });
+      for (const id of [ids.call, ids.planHold]) expect(state.get(holdKeyOf(C1, id))).toMatchObject({ refusal: 'upstream_changed', tombstoneUntil: expect.any(Number) });
+      expect([...requests, dedupeKey].filter((at) => state.has(at))).toEqual([]);
+      expect(recordedOf(now.evidence, state, ids)).toEqual(recorded);
+      const events = [ids.call, ids.planHold].filter((_id, i) => recorded.includes(['call', 'planHold'][i]!));
+      expect(now.events.slice(past.events.length).filter((e) => e['type'] === 'hold.expired').map((e) => e['holdId']).sort()).toEqual(events.sort());
+      // Only what ended with a record is given back.
+      const has = (...names: string[]): number => names.filter((name) => !recorded.includes(name)).length;
+      expect(counted(state)).toEqual([has('plan', 'pendingPlan'), has('call', 'planHold'), has('planHold')]);
+      const n = (name: string): number => (recorded.includes(name) ? 1 : 0);
+      expect(lines(h)).toEqual([
+        ...(recorded.length === 0 ? [] : [upstreamChangedLine({ holds: n('call'), planHolds: n('planHold'), plans: n('plan') + n('pendingPlan') })]),
+        ...(recorded.length === 4 ? [] : [endedUnrecordedLine(4 - recorded.length)]),
+      ]);
+      await stop(g);
+      await stop(await serve(h, table, { generation: 3, keys: keys!, ...change }));
+      expect(lines(h)).toHaveLength(recorded.length === 0 || recorded.length === 4 ? 1 : 2);
+    }
+    expect(endedUnrecordedLine(3)).toBe('MCPack: 3 holds and plans were ended without a record of their own, because a deployment key has changed since they were made.');
+  });
+
+  it('an item that ends as legacy too: the plan under the retired principal key without a record, in no other count; a v: 1 hold already approved gives nothing back again', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const ids = await one(first);
+    // Still waiting, and counted until the same instant as the approved one was.
+    const waiting = await held(first, 'wire', { amount: 5 });
+    expect((await holdOf(first, waiting)).expiresAt).toBe((await holdOf(first, ids.running)).expiresAt);
+    for (const at of [holdKeyOf(C1, ids.call), planKeyOf(C1, ids.plan)]) await rewrite(first, at, unbound);
+    await rewrite(first, holdKeyOf(C1, ids.running), (value) => ({ ...value, v: 1, status: 'approved', executions: [] }));
+    await stop(first);
+    expect(counted(await disk(h))).toEqual([2, 3, 1]);
+    await serve(h, table, { generation: 2, keys: P2! });
+    expect(endedBy((await journal(h)).evidence, '.legacy').map((r) => r['holdId']).sort()).toEqual([ids.call, ids.running].sort());
+    expect(statuses(await disk(h), ids)).toEqual({ ...UNTOUCHED, call: 'expired', running: 'expired', plan: 'closed' });
+    expect(counted(await disk(h))).toEqual([2, 2, 1]);
+    expect(lines(h)).toEqual([expect.stringContaining('ended 2 call holds written before this version'), endedUnrecordedLine(1)]);
+  });
+
+  it.each<[string, (ids: Ids) => string, Fields, RegExp]>([
+    ['a hold ID that the loaded key it was sealed under does not open', (ids) => holdKeyOf(C1, ids.call), { sealedId: `aes256gcm:r1:${'A'.repeat(64)}` }, /could not be opened/],
+    ['a record the journal refuses for another reason', (ids) => planKeyOf(C1, ids.plan), { policyHash: 'sha384:none' }, /\(record_invalid\); start again/],
+  ])('any other failure refuses the start, and is no missing key: %s', async (_, at, change, refusal) => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const ids = await one(first);
+    await rewrite(first, at(ids), (value) => ({ ...value, ...change }));
+    await stop(first);
+    await expect(serve(h, table, { generation: 2, ...OTHER })).rejects.toThrow(refusal);
+    expect((await disk(h)).get(at(ids))!['status']).toMatch(/pending|approved/);
+    expect(lines(h)).toEqual([]);
+  });
+});
+
+describe('HU-R6: a content-key switch at the same start', () => {
+  const C2: Start['keys'] = { content: ['c2', 'c1'] };
+  it('with the old key: what does not match ends with its record and its limits inside the switch, one line in all', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const ids = await one(first);
+    await stop(first);
+    const g = await serve(h, table, { generation: 2, keys: C2!, ...OTHER });
+    const [{ evidence, events }, state] = [await journal(h), await disk(h)];
+    expect(recordedOf(evidence, state, ids)).toEqual(['call', 'pendingPlan', 'plan', 'planHold']);
+    for (const r of endedBy(evidence)) expect(r).toMatchObject({ outcome: 'deny', principalKey: expect.stringMatching(/^hmac-sha384:p1:/), decisionId: expect.stringMatching(/^upc_/) });
+    expect(endedBy(evidence).find((r) => r['holdId'] === ids.call)).toMatchObject({ argHash: expect.stringMatching(/^hmac-sha384:c1:/), upstream: 'up' });
+    expect(events.filter((e) => e['type'] === 'hold.expired').map((e) => e['holdId']).sort()).toEqual([ids.call, ids.planHold].sort());
+    expect(statuses(state, ids)).toEqual({ plan: 'closed', pendingPlan: 'closed', planHold: 'expired', call: 'expired', running: 'uncertain', uncertain: 'uncertain' });
+    expect(counted(state)).toEqual([0, 0, 0]);
+    expect(lines(h)).toEqual([upstreamChangedLine({ holds: 1, planHolds: 1, plans: 2 })]);
+    expect(JSON.parse(await g.agent('wire', { amount: 1 }))).toMatchObject({ status: 'held' });
+  });
+
+  it.each<[string, Start]>([['without the old key, a changed server', { keys: { content: ['c2'] }, ...OTHER }], ['with the old key, an unchanged server', { keys: C2! }]])('%s: the items close as before, with no record, no line and nothing given back', async (_, start) => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const ids = await one(first);
+    await stop(first);
+    const g = await serve(h, table, { generation: 2, answers: true, ...start });
+    const [{ evidence }, state] = [await journal(h), await disk(h)];
+    expect([endedBy(evidence), lines(h)]).toEqual([[], []]);
+    expect(statuses(state, ids)).toMatchObject({ plan: 'closed', pendingPlan: 'closed', planHold: 'expired', call: 'closed', running: 'uncertain' });
+    expect(counted(state)).toEqual([2, 2, 1]);
+    if (start.upstream !== undefined) return;
+    // A dead letter carried across it can be run again.
+    const letter = state.get(holdKeyOf(C1, ids.running)) as unknown as CallHoldRecord;
+    expect(await act(g, ids.running, letter, 'redispatch')).toEqual({ ok: true, status: 'executing', newExecutionId: expect.any(String) });
+    await wait(async () => g.calls.length > 0);
+    expect(g.calls).toEqual(['wire']);
+  });
+
+  it('an item whose principal key was retired earlier ends in the switch without a record, and is counted', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const ids = await one(first);
+    await stop(first);
+    await stop(await serve(h, table, { generation: 2, keys: { principal: ['p2', 'p1'] } }));
+    await serve(h, table, { generation: 3, keys: { ...C2, principal: ['p2', 'p1'] }, ...OTHER });
+    const state = await disk(h);
+    expect(recordedOf((await journal(h)).evidence, state, ids)).toEqual(['call', 'planHold']);
+    expect(statuses(state, ids)).toMatchObject({ plan: 'closed', pendingPlan: 'closed', planHold: 'expired', call: 'expired' });
+    expect(counted(state)).toEqual([2, 0, 0]);
+    expect(lines(h)).toEqual([upstreamChangedLine({ holds: 1, planHolds: 1, plans: 0 }), endedUnrecordedLine(2)]);
+  });
+});
+
+/** An operator's action on a dead letter; `settle_not_done` as the override role. */
+const act = (g: Served, holdId: string, letter: CallHoldRecord, action: 'settle_done' | 'settle_not_done' | 'redispatch'): Promise<unknown> =>
+  g.handle.approvals.act(action === 'settle_not_done' ? LEAD : separateApprover(), holdId, { action, executionId: letter.executions.at(-1)!.id, statementDigest: letter.statementDigest, ...(action === 'settle_not_done' ? { reason: 'checked the old account' } : {}) });
+
+describe('HU-R4: a dead letter after the server changed', () => {
+  it('is settled as done and as not done, is not run again, and can be once the old server is back', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table, { small: true });
+    const letters: string[] = [];
+    for (const amount of [1, 2, 3]) {
+      letters.push(await held(first, 'wire', { amount }));
+      await approve(first, letters.at(-1)!);
+    }
+    await wait(async () => (await Promise.all(letters.map((id) => holdOf(first, id)))).every((r) => r.status === 'uncertain'));
+    const records = await Promise.all(letters.map((id) => holdOf(first, id)));
+    await stop(first);
+
+    const g = await serve(h, table, { small: true, generation: 2, answers: true, ...OTHER });
+    const before = (await journal(h)).evidence.length;
+    expect(await act(g, letters[0]!, records[0]!, 'redispatch')).toEqual({ ok: true, status: 'uncertain', refusal: 'upstream_changed' });
+    const written = (await journal(h)).evidence.slice(before);
+    expect(written).toEqual([expect.objectContaining({ phase: 'dead_letter', outcome: 'deny', rulesFired: ['hold.upstream_changed'], holdId: letters[0], tool: 'wire', upstream: 'up', approval: expect.objectContaining({ decision: 'redispatch' }) })]);
+    expect(await holdOf(g, letters[0]!)).toEqual(records[0]);
+    expect(await act(g, letters[1]!, records[1]!, 'settle_done')).toEqual({ ok: true, status: 'completed' });
+    expect(await act(g, letters[2]!, records[2]!, 'settle_not_done')).toEqual({ ok: true, status: 'not_done' });
+    expect([g.calls, lines(h)]).toEqual([[], []]);
+    await stop(g);
+
+    const back = await serve(h, table, { small: true, generation: 3, answers: true });
+    expect(await act(back, letters[0]!, records[0]!, 'redispatch')).toEqual({ ok: true, status: 'executing', newExecutionId: expect.any(String) });
+    await wait(async () => (await holdOf(back, letters[0]!)).status === 'completed');
+    expect(back.calls).toEqual(['wire']);
+  });
+
+  it('one made under a plan stays refused then, since its plan ended with the change', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const { uncertain } = await one(first);
+    const letter = await holdOf(first, uncertain);
+    await stop(first);
+    await stop(await serve(h, table, { generation: 2, ...OTHER }));
+    const back = await serve(h, table, { generation: 3, answers: true });
+    expect(await act(back, uncertain, letter, 'redispatch')).toEqual({ ok: true, status: 'uncertain', refusal: 'plan_expired' });
+    expect(back.calls).toEqual([]);
+  });
+});
+
+describe('HU-R8: what the pass ends stops counting toward its person', () => {
+  /** A request a limit refuses, named by its rule. */
+  const refused = async (h: JournalHome, g: Served, tool: string, args: Fields, rule: string): Promise<void> => {
+    await g.agent(tool, args);
+    expect((await journal(h)).evidence.at(-1)).toMatchObject({ outcome: 'deny', rulesFired: [rule] });
+  };
+  const plan = (calls: number): Fields => ({ goal: 'work', tools: ['refund'], limits: { refund: { max_calls: calls } } });
+
+  it('a person at each limit asks again at once, up to the limit and no further; the creation rate and the deployment-wide count stay', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table, { small: true });
+    await declare(first, 'refund', 5);
+    // One above-cap plan approved, so only the plan is left to give its request back; one still waiting.
+    expect(await approve(first, (await declare(first, 'refund', 50)).hold_id!)).toMatchObject({ ok: true, status: 'approved' });
+    await declare(first, 'refund', 50);
+    for (const amount of [1, 2]) await held(first, 'wire', { amount });
+    await refused(h, first, 'declare_intent', plan(5), 'plan.open_limit');
+    await refused(h, first, 'wire', { amount: 3 }, 'hold.pending_hold_limit');
+    await stop(first);
+    const before = await disk(h);
+    expect(counted(before)).toEqual([3, 3, 2]);
+
+    const g = await serve(h, table, { small: true, generation: 2, ...OTHER });
+    const after = await disk(h);
+    const person = [...before.keys()].find((at) => at.startsWith('admission/user/'))!;
+    expect(after.get(person)).toEqual({ ...before.get(person), open: [], holds: [], aboveCap: [] });
+    expect(after.get('admission/deployment')).toEqual(before.get('admission/deployment'));
+    for (let i = 0; i < 2; i += 1) expect((await declare(g, 'refund', 50)).hold_id).toBeDefined();
+    await refused(h, g, 'declare_intent', plan(50), 'plan.above_cap_limit');
+    await held(g, 'wire', { amount: 1 });
+    await refused(h, g, 'wire', { amount: 2 }, 'hold.pending_hold_limit');
+    await declare(g, 'refund', 5);
+    await refused(h, g, 'declare_intent', plan(5), 'plan.open_limit');
+  });
+
+  it('a denied and an expired request keep counting (D-18-49), and two copies that start together end each item, and give it back, once', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    await declare(first, 'refund', 50, 60);
+    h.clock.t += 61_000;
+    // Made at one instant, so they count under the same ones: given back twice, the denied request's entries would go too.
+    const [no, waiting] = [(await declare(first, 'refund', 50)).hold_id!, (await declare(first, 'refund', 50)).hold_id!];
+    const call = await held(first, 'wire', { amount: 1 });
+    const view = await first.handle.approvals.get(separateApprover(), no);
+    expect(await first.handle.approvals.decide(separateApprover(), no, { decision: 'deny', statementDigest: view!.statementDigest })).toMatchObject({ ok: true, status: 'denied' });
+    await stop(first);
+    expect(counted(await disk(h))).toEqual([2, 4, 3]);
+    await Promise.all([serve(h, table, { generation: 2, ...OTHER }), serve(h, table, { generation: 2, ...OTHER })]);
+    expect(counted(await disk(h))).toEqual([1, 2, 2]);
+    const ended = endedBy((await journal(h)).evidence);
+    expect([ended.length, ended.map((r) => r['holdId']).filter(Boolean).sort()]).toEqual([3, [call, waiting].sort()]);
+  });
+
+  it.each([1, 2, 3, 4])('the disk fails at item %i: an item still counts exactly when it is untouched, and the next start gives the rest back once', async (at) => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const ids = await one(first);
+    await stop(first);
+    let batches = 0;
+    const fs = faultFs().before('write', (_fd, buffer) => {
+      if (Buffer.from(buffer as Uint8Array).includes('.upstream_changed') && (batches += 1) >= at) throw sysError('EIO', 'write');
+    });
+    await expect(serve(h, table, { generation: 2, ...OTHER, raw: fs.raw })).rejects.toThrow(/MCPack: /);
+    const state = await disk(h);
+    const now = statuses(state, ids);
+    const live = (...names: (keyof Ids)[]): number => names.filter((name) => now[name] === UNTOUCHED[name]).length;
+    expect(live('plan', 'pendingPlan', 'planHold', 'call')).toBe(5 - at);
+    expect(counted(state)).toEqual([live('plan', 'pendingPlan'), live('planHold', 'call'), live('planHold')]);
+    await serve(h, table, { generation: 2, ...OTHER });
+    expect(counted(await disk(h))).toEqual([0, 0, 0]);
+  });
+
+  it("a write to the person's admission record between the pass's read and its batch isn't lost", async () => {
+    const { h, table } = await home();
+    const g = await serve(h, table);
+    const { store, keys } = { store: g.journal!.store()!, keys: g.keys! };
+    const call = await held(g, 'wire', { amount: 1 });
+    await rewrite(g, holdKeyOf(C1, call), unbound);
+    const person = [...(await disk(h)).keys()].find((at) => at.startsWith('admission/user/'))!;
+    let batches = 0;
+    const raced = Object.assign(Object.create(store) as typeof store, {
+      get: store.get.bind(store), scan: store.scan.bind(store),
+      commit: async (batch: Parameters<typeof store.commit>[0]) => {
+        if ((batches += 1) === 1) await rewrite(g, person, (user) => ({ ...user, aboveCap: [1] }));
+        return store.commit(batch);
+      },
+    });
+    const holds = createHoldStore({ store: raced, contentKey: () => keys.content, principalKey: () => keys.principal, requestKey: () => keys.request, now: () => g.gate.now() });
+    expect(await runLegacyPass({ store: raced, holds, now: () => g.gate.now(), binding: upstreamBinding({ upstream: 'up', route: { command: 'other', args: [], env: [] } }, keys, {}) })).toEqual({ holds: 1, planHolds: 0, plans: 0 });
+    expect([batches, (await disk(h)).get(person)]).toEqual([2, expect.objectContaining({ holds: [], aboveCap: [1] })]);
+  });
+
+  it("a watch copy's plan is given back where watch counted it", async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table, { watch: true });
+    await declare(first, 'refund', 5);
+    await stop(first);
+    const open = async (): Promise<unknown[]> => [...(await disk(h))].filter(([at]) => at.startsWith('admission/watch/user/')).map(([, value]) => (value as unknown as UserAdmission).open.length);
+    expect(await open()).toEqual([1]);
+    await serve(h, table, { watch: true, generation: 2, ...OTHER });
+    expect(await open()).toEqual([0]);
   });
 });
