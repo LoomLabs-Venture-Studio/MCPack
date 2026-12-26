@@ -8,7 +8,7 @@ This page is ADR-004 v1: the contracts between MCPack 2.0 and the code you plug 
 
 ## 0. Status, marks and version rules
 
-**Status.** Accepted: the board signed the Phase 20 contracts draft, from which this page is written, on 2026-12-11. v1 is *published* once it is on `main`; the documentation site follows at the 2.0.0 release. Phase 21B may change only the parts marked **[PROVISIONAL]** (§0.4) before it freezes ADR-004 for 2.0.0.
+**Status.** Accepted: the board signed the Phase 20 contracts draft, from which this page is written, on 2026-12-11. v1 is *published* once it is on `main`; the documentation site follows at the 2.0.0 release. Phase 21C may change only the parts marked **[PROVISIONAL]** (§0.4) before it freezes ADR-004 for 2.0.0.
 
 ### 0.1 Stability marks
 
@@ -17,7 +17,7 @@ This page is ADR-004 v1: the contracts between MCPack 2.0 and the code you plug 
 | **[PUBLIC, STABLE]** | Part of the 2.0.0 API or a format other software reads. After 2.0.0 it changes only in a major release. A minor release may add optional fields, new union members only where this page says readers must ignore unknown ones, and new exports |
 | **[DOCUMENTED]** | Operators see and rely on it (message wording, file names, rule IDs and fact names), but software shouldn't parse its wording. A minor release may change it, with a CHANGELOG note, under the rules given per item |
 | **[INTERNAL]** | May change without notice |
-| **[PROVISIONAL]** | Phase 21B may change it before it freezes ADR-004 (§0.4) |
+| **[PROVISIONAL]** | Phase 21C may change it before it freezes ADR-004 (§0.4) |
 
 ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**: they are state records, and none is exported. The public views are `HoldView`, `PlanView` (the engine's) and `DeadLetterView`.
 
@@ -41,11 +41,11 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 ### 0.4 Provisional parts
 
-Phase 21 is built in two halves. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. Phase 21B (the response hook) is not. These are marked **[PROVISIONAL]**, and 21B may change them, and nothing else, before it freezes ADR-004:
+Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. Phase 21B (remote tool servers) and Phase 21C (the response hook) are not. These are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
 
-1. **`RiskEngine.evaluateResponse`** and its context: a `ResponseContext` with a bounded projection of the result, its timeout and throw rules, the per-principal drift score and "reach" on `CallContext`, and data-class labels on tool rules. 21B builds it.
-2. **The cross-tool-rules adapter's** name and shape. 21B.
-3. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21B settles what `completed` carries.
+1. **`RiskEngine.evaluateResponse`** and its context: a `ResponseContext` with a bounded projection of the result, its timeout and throw rules, the per-principal drift score and "reach" on `CallContext`, and data-class labels on tool rules. 21C builds it.
+2. **The cross-tool-rules adapter's** name and shape. 21C.
+3. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
 
 Three items that stood here before 21A are settled by it:
 
@@ -53,7 +53,7 @@ Three items that stood here before 21A are settled by it:
 - **The separate-OS-user check's report.** The check, its report lines, its writer-record field and its metric are in §13.4.
 - **What a record's `argHash` covers.** One form for every record of a held call (§9.1).
 
-The conformance suite is versioned (§14.1). Phase 21B raises its version when it adds checks for the response hook.
+The conformance suite is versioned (§14.1). Phase 21C raises its version when it adds checks for the response hook.
 
 ## 1. Contract map
 
@@ -1172,7 +1172,7 @@ export type CallerEvidenceRecord = EvidenceBase & {
   readonly facts: Facts | null;
   /** On `approval` and `dead_letter` records, and on the `authorized` record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged. */
   readonly approval?: ApprovalEvidence;
-  /** [PROVISIONAL] (docs/contracts.md §0.4), expected to be settled when 21B freezes the record: on a `completed` record only, `true` when the tool's own result was an error (`isError`). Never set for a failure MCPack made itself, never `false`, never on `uncertain`. */
+  /** [PROVISIONAL] (docs/contracts.md §0.4), expected to be settled when 21C freezes the record: on a `completed` record only, `true` when the tool's own result was an error (`isError`). Never set for a failure MCPack made itself, never `false`, never on `uncertain`. */
   readonly toolError?: true;
   /**
    * The request's `_meta` as the gate judged it (docs/contracts.md §4.5): on `authorized`, `held` and `denied` records
@@ -1262,7 +1262,7 @@ Records are in `evidenceSeq` order, which is the order the gate decided things. 
 - A dead letter's re-dispatch: the `dead_letter` record (`dead_letter.redispatched`), then `authorized`, then `completed` or `uncertain`.
 - A tool error for an execution already `uncertain` adds one `uncertain` record with `hold.after_uncertain`. Each execution raises at most one `hold.uncertain` event.
 - A tool result for an execution an operator settled adds one `completed` record, whether or not it was late. It carries `hold.after_settled_done` or `hold.after_settled_not_done`; a success after `settled_not_done` instead completes the execution, and its record carries `settlement.contradicted`.
-- Readers ignore fields they don't know: Phase 21 added optional fields (`toolError?: true` on `completed`, `wouldBe`, `cumulativeSkipped`, `meta`, `cut`) and 21B adds more.
+- Readers ignore fields they don't know: Phase 21 added optional fields (`toolError?: true` on `completed`, `wouldBe`, `cumulativeSkipped`, `meta`, `cut`) and 21C adds more.
 
 The rules for those late results are §6.3.
 
@@ -1281,7 +1281,7 @@ readonly toolError?: true;
 - **Never `false`.** Absent means the tool didn't report an error, or the record predates Phase 21.
 - **Not on `uncertain` records.** The rule `hold.tool_error` already says it there.
 - **Set by origin.** The flag is the tool's own: a result MCPack made itself (a handler timeout, a lost connection, a refusal; "What is no answer", §6.3) never sets it, whatever its `isError`. A build-mode handler's throw is the tool's own failure and does set it.
-- **Built in 21A, settled in 21B.** The flag is built and written by 21A. Phase 21B's response hook adds its own fields to `completed`, so `completed` changes twice. The flag stays **[PROVISIONAL]** until then.
+- **Built in 21A, settled in 21C.** The flag is built and written by 21A. Phase 21C's response hook adds its own fields to `completed`, so `completed` changes twice. The flag stays **[PROVISIONAL]** until then.
 - **Readers** must ignore it until they use it (§0.2).
 
 ### 9.4 `EvidenceSink` **[PUBLIC, STABLE]**
@@ -1515,7 +1515,7 @@ The operator's view (the reserves, the causes, the log line, `refusedD9`) is in 
 
 Operators: [watch mode](watch-mode.md) is the guide to this section; this section is the contract.
 
-A watch copy forwards what enforce mode would refuse on risk, and records what enforce mode would have done. It screens no response and keeps no session; 21B adds those. The two fields and the stage type are copied from `src/contracts.ts` in §9.1 (`WouldBeStage`, `CallerEvidenceRecord.wouldBe` and `.cumulativeSkipped`).
+A watch copy forwards what enforce mode would refuse on risk, and records what enforce mode would have done. It screens no response and keeps no session; 21C adds those. The two fields and the stage type are copied from `src/contracts.ts` in §9.1 (`WouldBeStage`, `CallerEvidenceRecord.wouldBe` and `.cumulativeSkipped`).
 
 - **On which records.** `wouldBe` is on a watch call's `authorized` record and on a watch `plan` record of an approved `declare_intent`, never elsewhere and never in enforce mode. It is absent when enforce mode would have allowed the call. `cumulativeSkipped` is on the same records: on `authorized`, the checks the call reached; on a watch `plan` record, always `plan_admission`.
 - **One decision record per call,** then its completion record: `outcome: 'allow'` says what happened, `wouldBe` what enforce mode would have done. No second record, no new phase, no `watch.*` rule ID.
@@ -1752,7 +1752,7 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
   - Checks run one after another, because D4 replaces `globalThis.Date` for the whole process while it runs.
   - The suite runs core's drain with fast timings of its own (no pacing, short backoff). They aren't options, so the drain's scheduling stays internal.
 - **One process.** Everything runs in the caller's process (§14.6).
-- **Versions.** `SUITE_VERSION` is `1` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check, so the version is unchanged; Phase 21B raises it when it adds response-hook and watch-mode checks.
+- **Versions.** `SUITE_VERSION` is `1` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check, so the version is unchanged; Phase 21C raises it when it adds response-hook and watch-mode checks.
 
 ### 14.2 Exports
 
@@ -2491,7 +2491,7 @@ export const META_LIMITS = {
 - **An HTTP end-to-end example.** The example (`npm run example:e2e`, [walkthrough](walkthrough.md)) runs over stdio with a static principal; a credential-free run over HTTP needs a test-only identity kit, and is logged for later.
 - **The storage contract** (`StateStore`, §11), published with cluster mode, after 2.0.
 - **A configurable hash method** (§10), later and additive.
-- **The [PROVISIONAL] parts** (§0.4), which Phase 21B settles.
+- **The [PROVISIONAL] parts** (§0.4), which Phase 21C settles.
 
 ## 17. Decisions and consequences
 
