@@ -881,7 +881,7 @@ Stage 7 runs the built-in rule engine and then the configured `riskEngine`. Eith
 - **At each start with a journal, in both modes,** after the copy's `writer` record and before it serves, a pending call hold or plan hold whose binding isn't this copy's is expired (`hold.upstream_changed`, `plan.upstream_changed`), and a pending or approved plan closed (`plan.upstream_changed`), each with its record in the same batch. An item past its expiry is left alone, and a running or uncertain hold is left to settle. In proxy mode an item without a `binding`, from an earlier development build, ends as `hold.legacy` or `plan.legacy`.
 - **An ended hold keeps `refusal: 'upstream_changed'`,** a call hold and a plan hold alike, and its `HoldView` shows it. `HoldRefusal` has that value from 21B on.
 - **A second lock.** A run on approval or a re-dispatch compares the hold's binding just before its policy hash, and is refused `upstream_changed` (rule `hold.upstream_changed`) when they differ. A call under a plan with another binding is refused with the hint for an expired plan (rule `plan.upstream_changed`).
-- **A start that can't end an item is refused,** and so is one that reads a newer generation while it ends them.
+- **A start that can't end an item is refused,** and so is one that reads a newer generation while it ends them. A hold whose batch was already waiting for the write lock when the newer generation's record landed can still end; that only refuses an approval, never allows one.
 
 **Journal format 2.** Every batch a 21A copy writes is journal format 2; a build that doesn't know it refuses the file at start, naming the format, and its writes fail at the catch-up. 21A reads formats 1 and 2.
 
