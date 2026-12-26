@@ -57,3 +57,13 @@ Three independent reviews of `21B-CONTRACTS-DRAFT.md` at `e2d9f99`: Opus ("sign 
 ## The lead's check of the revision
 
 The revised draft was compared with all 65 findings (17, 27 and 21), one by one. Every serious one is in the text. Eight small points had been left out, and the lead added them: an empty `secretHeaders` counts as none (C7); the environment of `manifest pins` (C5, C19); resolver variables (G13); cookies aren't supported (C18); informational responses and 101 (C14); a failed attempt's session is ended (C12); a complete but empty tool list counts as changed (O-minor 1); and two cases for HU-O5, a late TLS alert and a large body (C2).
+
+## The re-check of the serious fixes (2026-12-26)
+
+One fresh Opus review of the revised draft at `b9c449c`, aimed at §3.4 and §5.5: "sign after small fixes", 3 serious, 4 medium and 13 minor findings, the serious ones and most of the medium ones shown by running today's code. The lead confirmed the three serious ones in the code and accepted all 20. No finding reopened a settled point. The corrections haven't been reviewed again.
+
+- **S1, a start refused for ever.** After a change of the principal key, the journal refuses the closing record of any older plan, and the pass refused the start for it, after the older copies had stopped. A replaced request key did the same to waiting holds. Such items are now ended without a record of their own (§5.5). **This adds an exception to the promise that each ended approval gets its own record.**
+- **S2, usage not given back in an outage.** Of many calls that fail together, only 16 got their usage back. This is a fault in today's code (`SETTLE_ATTEMPTS`), so far only for tools without side effects. It is its own PR (5a), and can go in before the rest of 21B.
+- **S3, run again did nothing.** After an unsent run, the same operator's next try was taken for a repeat and answered `ok` (§3.4).
+- **M1 to M4:** one binding for each content key; expired plans are left alone; a person's limits are given back; and Decision 6 now says that changed tools stop the gate until someone reviews them.
+- **Minor, all in the text:** a throw in the connection listener; a slow older copy in the pass; `legacy` for items without a binding; the `id` on an ended hold's record; `refusal` in place of a new `ended` member; the trailing line break; two limits for stdio; the settled dead letter's leftovers; analytics; short time limits in Decision 3; a warning that could be false; guessing a weak credential; and two tests in the wrong PR.

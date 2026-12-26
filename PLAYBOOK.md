@@ -68,16 +68,19 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Board merged PR #12 into `main` (2026-12-23); post-ship docs (CLAUDE.md, PLAYBOOK, STATE, ROADMAP; the README was already current)
 **Next after 21A:** Phase 21B, then 21C, then Phase 22.
 
-### Sprint 6: Phase 21B (remote tool servers) — CONTRACTS DRAFT
+### Sprint 6: Phase 21B (remote tool servers) — CONTRACTS DRAFT, WAITING FOR THE BOARD
 **Priority:** P0
 **Decision (board, 2026-12-26):** the former 21B is split. 21B is HTTP upstreams and a separate OS user for the tool server; 21C is the response hook, sessions, cross-tool rules and the ADR-004 freeze. Both ship in 2.0.0.
 **Acceptance criteria for the draft (no product code in this step):**
-- [ ] `21B-CONTRACTS-DRAFT.md` settles every point under Phase 21B in `ROADMAP.md`, against the code as it is, with the exact public types, refusal texts, evidence and test IDs
-- [ ] Threats named, each with its mitigation or its documented limit
-- [ ] The board's decisions in one short list: plain words, options, a recommendation
-- [ ] One independent review; its serious findings fixed in the draft
-- [ ] A build plan in PRs of about 1,000 lines or less, with a cost estimate
+- [x] `21B-CONTRACTS-DRAFT.md` settles every point under Phase 21B in `ROADMAP.md`, against the code as it is, with the exact public types, refusal texts, evidence and test IDs
+- [x] Threats named, each with its mitigation or its documented limit
+- [x] The board's decisions in one short list: plain words, options, a recommendation (seven)
+- [x] Independent review; its serious findings fixed in the draft (three reviews with 65 findings, then one re-check with 20; `21B-REVIEW-RULINGS.md`). The last corrections haven't been reviewed again
+- [x] A build plan in PRs of about 1,000 lines or less, with a cost estimate (14 PRs, about $210 to $440)
 - [ ] The board signs the draft
+
+**Cost of the draft (2026-12-26, API prices):** agents $37.90: draft $7.34, Opus review $7.34, revision $11.34, re-check $11.88. The lead's sessions are extra. The revision and re-check came to $23.22, over the $14 to $21 estimate.
+**Found on the way:** when more than 16 calls sharing a plan or cap fail together, only 16 get their usage back (today's code, tools without side effects). Planned as PR 5a.
 **Before this sprint:** the two one-off test failures were flaws in the tests, fixed in PR #15 and PR #16 (cost of the four agents: about $10.50)
 
 ### Sprint 4: Phase 20 (Adapter conformance and end-to-end example) — DONE (merged 2026-12-12, PR #9)

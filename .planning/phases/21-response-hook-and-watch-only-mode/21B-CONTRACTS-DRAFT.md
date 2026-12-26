@@ -1,6 +1,6 @@
 # Phase 21B: Contracts draft: remote tool servers
 
-**Status:** DRAFT, revised 2026-12-26 after the first review round (`21B-REVIEW-RULINGS.md`). Not yet re-checked, and not signed. No 21B code is written before the board signs it.
+**Status:** DRAFT, revised 2026-12-26 after the first review round, and corrected the same day after one independent re-check of the serious fixes (`21B-REVIEW-RULINGS.md`). Those corrections haven't been reviewed again. Not signed. No 21B code is written before the board signs it.
 **What this is:** every contract 21B adds before its code: proxy mode to a remote MCP server over HTTPS, a tool server that runs as its own OS user, and approvals that end when the server or its credential changes. Engineers build from this text. Where code and signed text disagree, the code changes, or the question goes back to the board.
 **Code baseline:** `36522ff` on `plan/21b-planning`; no source file has changed since. File and line references are to that code. "SDK" is the installed `@modelcontextprotocol/client` 2.6.0 (`dist/index.mjs`), compared with 2.4.0 where it matters.
 **Reads with:** `ROADMAP.md` (Phase 21B), `21-CONTEXT.md` (decisions of 2026-12-16, 2026-12-22 and 2026-12-26), `21A-CONTRACTS-DRAFT.md` (§1), `docs/proxy.md`, `docs/enforce-mode.md`, `docs/contracts.md`, `docs/evidence-rules.md`.
@@ -30,11 +30,11 @@ Everything behind the gate stays as it is: roles, plans, holds, evidence, tool p
 3. **Every call ends in one of three ways.** *Not sent*: nothing left the gate, so this attempt didn't run. *Answered*: the tool replied. *Unknown*: something was sent and no tool answer came, an HTTP refusal such as 401 included, so the call may have run.
 4. **The credential stays in the gate's private files.** It isn't put in a log, an evidence record, an error or a metric. If the server repeats it in a reply, MCPack withholds the whole reply.
 5. **Environment settings can't weaken the connection.** MCPack gives Node its trusted certificates, its verification setting and its ciphers explicitly (§2.2).
-6. **Changing the server or its credential ends the approvals given for the old one** (§5.5). The board decided this. Each ended approval gets its own evidence record.
+6. **Changing the server or its credential ends the approvals given for the old one** (§5.5). The board decided this. Each ended approval gets its own evidence record, except after some changes of MCPack's own keys (§5.5).
 7. **A tool server under its own OS user is started separately and reached by URL.** The operating system keeps it out of the gate's keys and journal.
 8. **A stdio tool server still runs as the gate's own user.** The docs will say so plainly. Point 6 applies to it too, if the board accepts Decision 7.
 
-**What it costs.** Twelve PRs (§10), no new runtime dependency, about 700 lines of connection code that MCPack then owns, and one extra connection setup per call.
+**What it costs.** Fourteen PRs (§10), no new runtime dependency, about 700 lines of connection code that MCPack then owns, and one extra connection setup per call.
 
 **The biggest risks.**
 
@@ -87,7 +87,7 @@ If the server is down, MCPack knows that nothing left the gate. Today's rules st
 
 | Option | What it costs |
 |---|---|
-| **(a) Record it as never sent and give the usage back (recommended)** | An approval is used up. After an outage the agent asks again and a person approves again, where today an operator could run the call again |
+| **(a) Record it as never sent and give the usage back (recommended)** | An approval is used up. After an outage the agent asks again and a person approves again, where today an operator could run the call again. A tool with a time limit under 10 seconds can run out of time first, and then still counts as "may have run" |
 | (b) The same for direct calls, but an approved call still goes to an operator, who can run it again | Every approved call that meets an outage is an operator's case, though MCPack knows it didn't run. A company without an operator role can't use it |
 | (c) Keep today's rule | During an outage, every call that can change something leaves usage to clear or a case to settle, though none of them ran |
 
@@ -124,7 +124,7 @@ Hosted servers may do this when they are updated or restarted.
 
 | Option | What it costs |
 |---|---|
-| **(a) Open a new session for the next call, after checking that the tools are the same (recommended)** | The call that met the ended session isn't repeated. It counts as "may have run": its usage stays counted, and an approved call becomes an operator's case. Anything the server remembered in the old session, such as a chosen workspace, is gone without notice |
+| **(a) Open a new session for the next call, after checking that the tools are the same (recommended)** | The call that met the ended session isn't repeated. It counts as "may have run": its usage stays counted, and an approved call becomes an operator's case. Anything the server remembered in the old session, such as a chosen workspace, is gone without notice. **If the update also changed a tool's name, description or inputs, every call is refused until someone reviews the change and restarts the gate,** and an approval given meanwhile is used up |
 | (b) Require a restart, as for a stdio server that stops | The same cost for that call, and the gate stops working each time the hosted server is updated |
 
 **Recommendation: (a).** The docs will say to use servers whose actions depend only on what each call contains.
@@ -135,7 +135,7 @@ You decided that a new URL or credential ends them. Four neighbouring cases need
 
 | Option | What it costs |
 |---|---|
-| **(a) Treat every setting that decides where a call goes, or as whom, the same way (recommended).** Plans end too. So do approvals for a server MCPack starts itself, when its command, arguments, variables or secrets change. An operator can still settle a call whose outcome is unknown, but can't run it again on the new server | Agents declare their plans again after such a change. Upgrading a stdio server by changing its command line ends its approvals |
+| **(a) Treat every setting that decides where a call goes, or as whom, the same way (recommended).** Plans end too. So do approvals for a server MCPack starts itself, when its command, arguments, variables or secrets change. An operator can still settle a call whose outcome is unknown, but can't run it again on the new server | Agents declare their plans again after such a change. Upgrading a stdio server by changing its command line ends its approvals. If MCPack's own keys were changed too, some ended items get no evidence record of their own (§5.5) |
 | (b) Only what you decided: waiting approvals of remote servers | An approved plan, or an operator's "run again", could still act on another account. That is today's gap, and stdio servers keep it |
 | (c) Any change to the server's settings, a renewed certificate and a time limit included | Routine maintenance, such as the yearly certificate renewal, also cancels approvals |
 
@@ -158,10 +158,10 @@ Every signed passage that changes. A PR that builds one changes the named passag
 | A-21B-1 | `MCPackProxyConfig.upstreams` (`src/types.ts:477`); `HTTP_UPSTREAM_REFUSED` (`src/proxy.ts:32`) | The array's type widens to `readonly (UpstreamConfig \| HttpUpstreamConfig)[]`. TypeScript code that reads `config.upstreams[0].command` must first check `transport`. The refusal is removed | §1 |
 | A-21B-2 | 21A §1.3: `config.enforce.upstreamCode` is required in a proxy deployment | Required only for a stdio upstream | §5.1 |
 | A-21B-3 | `docs/contracts.md` §6.3 "A lost connection" and §9.2 "A direct call with no answer" (`src/pipeline/reserve.ts:939-962`, `src/approvals/run.ts:481-500`) | An HTTP call that was never sent is `failed` and released, whatever the tool's `sideEffects`, unless an earlier attempt may have been sent | §3.4 |
-| A-21B-4 | `docs/contracts.md` §6.3 and `docs/approvals.md`: a re-dispatch names the hold's latest execution, and the hold follows it | An execution that was never sent is skipped when "latest" is decided. `ExecutionRecord` gains the optional `notSent` and `httpStatus` | §3.4 |
+| A-21B-4 | `docs/contracts.md` §6.3 and `docs/approvals.md`: a re-dispatch names the hold's latest execution, and the hold follows it | An execution that was never sent is skipped when "latest" is decided, and doesn't make the next `redispatch` a repeat. `ExecutionRecord` gains the optional `notSent` and `httpStatus` | §3.4 |
 | A-21B-5 | `docs/evidence-rules.md:136`: `hold.failed` is "a tool without side effects" | It also covers a run that was never sent. New rule IDs: `quota.failed_not_sent`, `call.not_sent`, `hold.upstream_changed`, `plan.upstream_changed` | §3.4, §5.5 |
 | A-21B-6 | `docs/contracts.md` §4.5: "`structuredContent` is the tool's data and is untouched" | Except a reply that repeats a credential or the session ID, which is withheld whole | §4.3 |
-| A-21B-7 | `docs/manifest.md:78`: editing the generation "doesn't invalidate open plans"; `docs/contracts.md` §6 (stored records, the run's checks) | Holds and plans are bound to the upstream's address and credential, and end when either changes. `HoldRefusal` gains `upstream_changed`, `HoldView` gains the optional `ended` | §5.5 |
+| A-21B-7 | `docs/manifest.md:78`: editing the generation "doesn't invalidate open plans"; `docs/contracts.md` §6 (stored records, the run's checks) | Holds and plans are bound to the upstream's address and credential, and end when either changes. `HoldRefusal` gains `upstream_changed`, a plan hold's record and view gain the optional `refusal` that a call hold's have. `hold.legacy` and `plan.legacy` also cover items a proxy gate stored before 21B. D-18-49 gains an exception: an item ended by this pass stops counting toward the person's limits | §5.5 |
 | A-21B-8 | `docs/contracts.md` §13.4: when the `upstream` check reports `declared` | Also for a URL, not only for a declared program | §5.1 |
 | A-21B-9 | `docs/contracts.md` §13.5: the fingerprint's route | A second form for HTTP. The stdio form keeps its bytes, so `fingerprint` stays 2 | §5.4 |
 | A-21B-10 | `docs/contracts.md` §13.1, §15.1 (step 8) and §15.2; `mcpack enforce check` | The metrics section `upstream`; how an HTTP upstream closes; `mcpack manifest pins --url`; `--ca` | §3.7, §5.2, §7 |
@@ -309,6 +309,8 @@ Failures refuse startup with `MCPack: upstream "<id>": the CA file (<path>) <rea
 4. Clear the connection timer.
 5. **Set `sent`.**
 6. Call `req.end(body)`, the first write.
+
+**A throw in steps 1 to 4** destroys the socket and ends the exchange as *not sent*. Nothing is ever thrown out of the listener, where it would stop the gate.
 
 **Whatever happens after step 5 is never *not sent*,** a throw from step 6 included. `sent` is never worked out from a callback, `bytesWritten`, an error code or the phase of the connection. The first event that ends an exchange wins; later ones do nothing.
 
@@ -502,6 +504,12 @@ They describe **one attempt**, and the line between them is §2.1's flag.
 - **A later attempt** (the retry of an uncertain `retryable` operation, `src/pipeline/reserve.ts:1243-1302`, which no 2.0 caller reaches): the operation goes back to `uncertain`, with its usage kept.
 - **The caller sees** `Not run: <reason>. Nothing was sent, and its usage was given back. (decision <id>)`. The middle clause appears only when that commit succeeded. If it didn't (`update` returned `undefined`), the text is `Not run: <reason>. Nothing was sent. (decision <id>)`, and the reservation stays, as after a crash. A later attempt gets today's `QUOTA_TEXTS.uncertain`.
 
+**Releases that meet each other are all made.** A release changes the plan's and the windows' shared records by compare-and-set, and today gives up after 16 tries (`SETTLE_ATTEMPTS`, `src/pipeline/reserve.ts:115`). **Shown** with today's code: of 64 calls that fail together, 48 keep their usage, get no final record, and can't be released by an operator. An outage makes calls fail together. So:
+
+- A settlement that loses a compare-and-set to another one is tried again until it commits. It stops only when the journal refuses it for another reason or the gate is closing.
+- One copy makes its own settlements that touch the same plan or window one after another, or several in one batch, so they don't compete.
+- This holds for every settlement, runs on approval and stdio upstreams included. It closes today's gap for tools without side effects.
+
 **A run on approval.** Each execution has its own operation and its own charges.
 
 - **The execution** gets the outcome `failed` with `notSent: true`, its own usage is released, and its evidence is written, in one batch. There is no dead letter for it.
@@ -511,8 +519,9 @@ They describe **one attempt**, and the line between them is §2.1's flag.
 |---|---|
 | None: this was the first run | `failed`. Its request is deleted, the text below is stored as its result, and a `hold.completed` event is raised |
 | `uncertain`: an operator had run a dead letter again | `uncertain` again, with the same `deadLetterUntil`, request and stored tool error. The earlier execution keeps its charges, and the operator can act on it again. One `hold.uncertain` event, this execution's only one |
-| Settled or finished meanwhile | What that execution's outcome gives: `completed`, `not_done` or `failed`, with its final times taken now |
+| Settled or finished meanwhile | What that execution's outcome gives: `completed`, `not_done` or `failed`, with its final times taken now. The sealed request and the stored tool error are deleted and a `hold.completed` event is raised, as an operator's settlement does today |
 
+- **Running it again after that.** The action log answers a repeat of the same action, on the same execution, by the same operator with the current status (`src/approvals/dead-letter.ts:759`). A recorded `redispatch` whose new execution is `notSent` doesn't count as a repeat: the same operator's next `redispatch` of the deciding execution starts a new run. While the new execution is running, or has any other outcome, a repeat still gets the current status.
 - An execution that wasn't sent counts toward the hold's limit of 8. `worstHold` (`src/holds/admit.ts`) counts `notSent` and `httpStatus` on all eight.
 - **The approval is used up** in the first row: the agent makes the call again and a person decides again. MCPack doesn't wait and retry.
 - **If the batch can't be written**, the hold stays `executing` and the sweep makes it a dead letter (`copy_died`), as today. No text ever claims a release that isn't on disk.
@@ -547,6 +556,8 @@ None has `toolError`. `outcome` follows today's records on each path: it says wh
 - `call.not_sent` | `completed`; `uncertain` | "The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it. On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. HTTP upstreams only."
 - `quota.failed_not_sent` | `completed` (deny) | "A direct call was never sent. Its usage is released, also for a tool with side effects. With `call.not_sent`." The template `quota.failed_<cause>` gains `not_sent`.
 - `hold.failed` gains: "Or a run on approval was never sent, whatever the tool's side effects; with `call.not_sent`."
+
+**Analytics.** `getAnalytics()` counts a `completed` record with outcome `allow` as a call (`src/evidence/analytics-view.ts:95`). It leaves out records with `call.not_sent`, and `docs/analytics.md` says so.
 
 **If the board picks Decision 3 (b),** the run on approval changes in one way: the execution is `uncertain` with the new `errorClass` `not_sent`, and the hold a dead letter. With (c), nothing in this section is built except the texts with a status.
 
@@ -644,7 +655,7 @@ The text: `The tool answered, but its reply contained a credential that belongs 
 - A session ID is searched for only if it has at least 16 characters: a shorter one would match ordinary text. A credential has at least 8 (§1.4).
 - The walk is iterative and stops at 256 levels (§2.6). **Probed:** 9.8 MiB searched for nine values in 30 ms.
 
-**The limits, stated in the docs.** It finds the exact value in a string. A server that encodes, splits or reverses it gets past the search, and so does a value printed as a JSON number, or the decoded name and password of a `Basic` credential. Such a server isn't leaking by mistake, and it has had the credential all along.
+**The limits, stated in the docs.** It finds the exact value in a string. A server that encodes, splits or reverses it gets past the search, and so does a value printed as a JSON number, or the decoded name and password of a `Basic` credential. Such a server isn't leaking by mistake, and it has had the credential all along. **A tool that repeats its input lets the agent test guesses,** because a reply that holds the right value is withheld, so the docs advise a random credential of at least 128 bits.
 
 ### 4.4 Changing it
 
@@ -687,7 +698,7 @@ In enforce mode only, at startup, after the credential is read and before the re
 
 | | On this machine | Elsewhere |
 |---|---|---|
-| No `secretHeaders` | Startup is refused | The second line of §7.6 |
+| No `secretHeaders` | Startup is refused | The second line of §7.6 (`without a credential`), once the real session has opened |
 | The login test fails or gets no answer | Startup is refused | The second line of §7.6. If the real session then can't open, startup is refused as usual |
 | The login test passes | Starts | Starts |
 
@@ -737,25 +748,31 @@ http:  { v: 1, transport: 'http', url, headers: [{ name, value }], secretHeaders
 stdio: { v: 1, transport: 'stdio', command, args, env, cwd or null, environment, secretFiles: [{ name, digest }] }
 ```
 
-The members are the route's own values (§5.4 and today's stdio route), without file paths. For stdio everything is included, because MCPack can't tell which argument or variable names the account. In build and wrap mode the binding is `null`.
+The members are the route's own values (§5.4 and today's stdio route), without file paths. One differs: each `digest` here is over the value MCPack uses, without the file's trailing line break, so adding or removing one ends nothing. For stdio everything is included, because MCPack can't tell which argument or variable names the account. In build and wrap mode the binding is `null`.
 
-**What carries it.** Every call hold, plan hold and plan stores it when it is created, as `binding: KeyedDigest | null`. A stored item without the member counts as `null`, so items an earlier development build made for a proxy end at the first 21B start. The records stay `v: 2`. `largestStoredHold` (`src/holds/admit.ts`) and the plan's size check include it at its longest. An item *matches* when its digest verifies with the same input under the key it names (`verifyKeyedDigest`, as `matchesContentHash`); one under a key this copy doesn't have doesn't match. **The binding never leaves the journal:** it isn't in evidence, a statement, an event or a view.
+**One binding for each content key.** At startup, before the credential's bytes are zeroed, MCPack computes the binding once for every content key it has loaded, active and retired. For each, the outer digest and every `digest` inside use that same key. With one binding only, a content-key change alone would make every item look changed (shown).
+
+**What carries it.** Every call hold, plan hold and plan stores it when it is created, as `binding: KeyedDigest | null`. A stored item without the member comes from an earlier development build. In build and wrap mode it counts as `null`. In proxy mode it never matches, and the pass ends it as `legacy`, not as `upstream_changed`, since no server changed. The records stay `v: 2`. `largestStoredHold` (`src/holds/admit.ts`) and the plan's size check include it at its longest. An item *matches* when its binding equals the one for the content key it names; one under a key this copy doesn't have doesn't match. **The binding never leaves the journal:** it isn't in evidence, a statement, an event or a view.
 
 **When a change is noticed: at startup only.** A copy reads its URL and its credential files once. Editing a file changes nothing until a restart, and a restart needs a new generation (§5.4).
 
-**The pass.** At each start with a journal, in both modes, after this copy's `writer` record is on disk and before anything is served. It is one pass with 21A's legacy pass (`src/holds/legacy.ts`), in the same place (`endLegacy`, `src/serve.ts:2576`), and uses its parts. It reads `hold/` and `plan/` fresh, and ends each item that doesn't match:
+**The pass.** At each start with a journal, in both modes, after this copy's `writer` record is on disk and before anything is served. It is one pass with 21A's legacy pass (`src/holds/legacy.ts`), in the same place (`endLegacy`, `src/serve.ts:2576`), and uses its parts. It reads `hold/` and `plan/` fresh, and ends each item that doesn't match and hasn't expired:
 
 | Item | Becomes | Evidence record | Event |
 |---|---|---|---|
 | A call hold, `pending` | `expired`, with `refusal: 'upstream_changed'`; its request is deleted and its dedupe entry freed | below | `hold.expired` |
-| A plan hold, `pending` | `expired`; its request is deleted | `expired`, `deny`, `plan.upstream_changed` | `hold.expired` |
+| A plan hold, `pending` | `expired`, with `refusal: 'upstream_changed'`; its request is deleted | `expired`, `deny`, `plan.upstream_changed` | `hold.expired` |
 | A plan, `pending` or `approved` | `closed` | `plan`, `deny`, `plan.upstream_changed` | None |
 | A call hold, `executing` or `uncertain` | Unchanged | None | None |
 
 - **One compare-and-set batch per item, with its evidence record in it.** A crash part-way leaves every item either untouched or ended with its record. The next start runs the pass again. There is no "done" marker to go wrong.
-- **A pass that can't end an item refuses the start,** as the legacy pass does, so no copy serves an approval it couldn't end.
-- **`v: 1` items** end as `legacy`, as today. The pass asks that first.
-- Usage windows and rolling caps are per person and target. They carry on, and are not reset.
+- **An item already past its `expiresAt` is left alone.** An expired plan can't be used, and nothing ever closes one (`src/plans/plan-store.ts`), so ending them would write a misleading record for each plan since the journal began and delay the start (shown: 1,000 took 4.9 s). The sweep ends an expired hold with its ordinary record.
+- **The person's limits are given back in the same batch,** so that "ask again" works at once: the plan's entry in `open`, and one entry each of `holds` (`releaseHold`) and `aboveCap` with the item's own instants, if they are there (`src/plans/admission.ts`). This is an exception to D-18-49, by which an expired hold keeps counting so that nobody can dodge the limit by asking again: here the operator's change ended it, and an agent can't cause one. The creation rate and the deployment-wide count aren't given back.
+- **An item whose record can't be made is ended without it.** That is a plan whose pseudonym is under a retired principal key (a principal-key change recomputes holds, not plans, and the journal refuses such a record), and a hold whose ID or pseudonym can't be read because an older request key isn't loaded. Its batch has no evidence record, no event and no limits given back: a plan becomes `closed`; a hold becomes `expired` with its request deleted and, for a call hold, its dedupe entry freed. They are counted in §7.6's fourth line. **Shown** with 21A's pass: without this rule, one such plan refuses every start, after the older copies have already stopped.
+- **Any other failure refuses the start** (a full disk, a failed journal, an item that keeps changing), so no copy serves an approval it couldn't end.
+- **A copy that reads a higher generation during the pass** ends nothing more and refuses its start: the pass's own batches aren't fenced, so it could otherwise end the newer generation's holds.
+- **`v: 1` items,** and a proxy's items without a binding, end as `legacy`. The pass asks that first. The rules for expired items, limits, missing records and higher generations apply to them too.
+- **Usage windows and rolling caps** are per person and target. They carry on, and are not reset.
 
 **Several copies.** This rests on 21A's generation fence (`docs/contracts.md` §13.5):
 
@@ -775,7 +792,7 @@ The members are the route's own values (§5.4 and today's stdio route), without 
 - **Running it again is refused** while the binding differs: the answer is `{ ok: true, status: 'uncertain', refusal: 'upstream_changed' }`, with a `dead_letter` record, outcome `deny`, rule `hold.upstream_changed`. If the operator goes back to the old server and credential (again a new generation), it can be run again.
 - **A proof verifier may now ask the wrong account.** `settle_not_done` with a proof asks the operator's own verifier code, which may look at the new account, find nothing, and confirm wrongly. `docs/approvals.md` says: after a change, check the old account, and settle with the override if in doubt.
 
-**With a content-key switch at the same start.** The switch closes every open hold and plan anyway (`src/journal/switch.ts`), today without a record of its own for each. Where the old content key is still loaded, the binding is computed under it, and an item that doesn't match is closed with this section's parts and record, as `legacyCloser` does for `v: 1` items. **Limit:** if the old key isn't loaded, MCPack can't tell whether the server changed, and the items close as today, without the record. `docs/manifest.md` advises changing keys and servers in two steps.
+**With a content-key switch at the same start.** The switch closes every open hold and plan anyway (`src/journal/switch.ts`), today without a record of its own for each. Where the old content key is still loaded, the binding is computed under it, and an item that doesn't match is closed with this section's parts and record, as `legacyCloser` does for `v: 1` items. **Limit:** if the old key isn't loaded, MCPack can't tell whether the server changed, and the items close as today, without the record. `docs/manifest.md` advises changing keys and servers in two steps, and `docs/journal.md` says which key changes cost a record.
 
 **The evidence record of an approval that ended because the server or credential changed.** One for each ended call hold:
 
@@ -787,7 +804,7 @@ The members are the route's own values (§5.4 and today's stdio route), without 
 | `decisionId` | A fresh `upc_` ID for each item, with `.expired` added |
 | `facts` | The hold's own facts, by the evidence profile, as on its `held` record. Nothing about the change |
 | `holdId`, `planId`, `principalKey`, `role`, `tool`, `argHash`, `policyHash` | The hold's own, as on an ordinary `expired` record |
-| `upstream` | The upstream's `id`, as on every record about a tool it serves (`withUpstreamEvidence`). Absent if the new server no longer lists the tool |
+| `upstream` | The upstream's `id`, as on every record about a tool it serves (`withUpstreamEvidence`). It is the current `id`: if that changed at the same start, the hold's own `held` record has the old one. Absent if the new server no longer lists the tool |
 
 **It names neither the old nor the new URL,** nor which setting changed. An ordinary expiry has `hold.expired` instead, so the two can't be confused. The entries for `docs/evidence-rules.md`:
 
@@ -797,10 +814,12 @@ The members are the route's own values (§5.4 and today's stdio route), without 
 **What people see:**
 
 - **The agent,** at its check-back: status `expired` with the new text `HOLD_TEXTS.upstream_changed`: `This call did not run. The tool server it was held for, or MCPack's access to it, has changed. Call the tool again to ask for a new approval.` With a plan that ended: today's `Refused: plan_handle is not valid for this caller. Call declare_intent to get a new plan.`
-- **The approver:** the hold leaves the list of waiting ones with a `hold.expired` event. `HoldView` gains `ended?: 'upstream_changed'`. A decision sent late is answered `already_decided`, as for any ended hold.
+- **The approver:** the hold leaves the list of waiting ones with a `hold.expired` event, and its view shows `refusal: 'upstream_changed'`. A decision sent late is answered `already_decided`, as for any ended hold.
 - **The operator:** one line at startup with the counts (§7.6).
 
 **The cost, accepted by the board:** a new key for the same account also ends approvals, because MCPack can't tell it from another account.
+
+**What the binding can't see:** an account changed behind the same URL and credential; and for stdio, an account named in a file the server reads itself, or chosen by the gate's own working directory when `cwd` isn't given. `docs/proxy.md` lists them.
 
 ### 5.6 Evidence and the URL
 
@@ -952,7 +971,7 @@ On stderr. The first four are printed at startup, when they apply:
 MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, or whether an agent can call it without the gate. See docs/enforce-mode.md.
 MCPack: upstream "<id>" didn't refuse a request <without a credential or with a wrong credential>: an agent that can reach it may be able to go around the gate. See docs/enforce-mode.md.
 MCPack: ended <n> call holds, <n> plan holds, <n> plans: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
-MCPack: the keys changed at the same start as the tool server; <n> holds and plans were closed without a record of their own.
+MCPack: <n> holds and plans were ended without a record of their own, because a deployment key has changed since they were made.
 ```
 
 The others when the state changes, and at most one line a minute for each kind:
@@ -1007,28 +1026,31 @@ Two servers, both over `node:https` on `127.0.0.1` with a port the system picks:
 | **HU-T3** | 1 | `NODE_DEBUG=https,tls,http` in a child process: the credential and the session ID aren't in stdout or stderr when the request is created and sent |
 | **HU-T4** | 1 | Proxy variables set, with a listening fake proxy: it gets no connection |
 | **HU-T5** | 1 | The connection, header, body and silence bounds of §2.6, at the limit and one past it |
-| **HU-O5** | 1 | The flag: a cancel and a connect-timer expiry just before and just after `secureConnect`; a throw from `end()`; a reset after receipt but before the write callback; a TLS alert that arrives after `secureConnect`; a body larger than the socket takes at once. No exchange ends as *not sent* once `sent` is set. Cancels go through `Client.callTool({ signal })`: before the write the server receives nothing, after it exactly one notice |
+| **HU-O5** | 1 | The flag: a cancel and a connect-timer expiry just before and just after `secureConnect`; a throw from `end()`; a reset after receipt but before the write callback; a TLS alert that arrives after `secureConnect`; a body larger than the socket takes at once. No exchange ends as *not sent* once `sent` is set. A throw in each of steps 1 to 4 ends the exchange and not the process |
 | **HU-W1** | 2 | Every row and rule of §3.3 as wire bytes: line endings, split characters, several `data` lines, an empty first event, other event types, content-type parameters, wrong and string IDs, batches, compression, 202 for notifications, exact request headers, 16 and 17 informational responses, a 101, and a `Set-Cookie` that isn't sent back |
+| **HU-W3** | 2 | Cancels through `Client.callTool({ signal })`, just before and just after the write: before it the server receives nothing, after it exactly one notice |
 | **HU-W2** | 2 | `ping` with the call's own ID; 17 requests on one stream; four replies in flight; a failed reply doesn't fail the call; 257 levels of nesting |
 | **HU-O2** | 2 | The rows of §3.1 that hang or send twice with the SDK's transport settle within a second here, with one send |
 | **HU-K2** | 2 | The search: values, keys, an answer that was an error, a dropped notification, 15 and 16 characters of session ID, a number, a picture and a schema untouched when nothing matches. `isError` follows the server's answer |
 | **HU-C1** | 3 | Every row of §1.3 gives its exact text, before any file is read or connection opened. A marker secret placed in the URL, a key, a header name, a header value or a throwing getter is in no refusal |
-| **HU-C2** | 3 | Every file reason of §1.4 and §1.5, in both modes. With the scheme `Bearer`: `Bearer abc` and `bearer abc` are refused, `Bearer9f` is sent. A file is opened once, without following links |
+| **HU-C2** | 3 | Every file reason of §1.4 and §1.5, in both modes. With the scheme `Bearer`: `Bearer abc` and `bearer abc` are refused, `Bearer9f` is accepted. A file is opened once, without following links |
 | **HU-C3** | 3 | PEM: text between blocks, a broken block before a good one, `TRUSTED CERTIFICATE`, private keys, a certificate that isn't a CA's, 16 and 17 certificates. What Node gets is what was counted |
-| **HU-R1** | 4 | A pending hold, a pending plan hold, a pending and an approved plan end at a start with another command, argument, variable or secret (stdio), each with its exact record, event and text. `executing` and `uncertain` holds don't change |
-| **HU-R2** | 4 | A crash between two items, and a failed commit: nothing is served, and the next start ends the rest once |
-| **HU-R3** | 4 | Two copies (`test/multi-copy/`): an old copy with a run in flight and a decision queued while the new generation starts. The run settles on the old route; the decision is `journal_unavailable`; no hold or plan of the old binding is left |
-| **HU-R4** | 4 | A dead letter after a change can be settled as done and as not done, not run again; after changing back, it can |
-| **HU-R5** | 4 | A hold with another binding put back into the journal behind the pass's back: the run and the plan check refuse it |
-| **HU-R6** | 4 | A content-key switch at the same start, with and without the old key. A build-mode and a wrap-mode deployment end nothing |
-| **HU-R7** | 4 | The hold and plan records at their longest still fit |
-| **HU-O4** | 5 | *Not sent* for each `sideEffects` value and each reason: a direct call and a run on approval; usage released, no dead letter, the exact records and texts, at once and after the result is dropped. A stdio upstream that stops keeps today's outcomes |
-| **HU-O6** | 5 | An earlier attempt: a `retryable` operation that ran and lost its reply, then a retry that isn't sent, stays `uncertain` and charged. A dead letter run again and not sent goes back to `uncertain`; the first execution keeps its charge and can be settled and run again; a late result and an operator's settlement arriving meanwhile |
-| **HU-O7** | 5 | A settlement the journal refuses: no text says that usage was given back |
-| **HU-O8** | 5 | HTTP statuses: the texts, `httpStatus` in the operator's view, and never `toolError` |
+| **HU-R1** | 4a | A pending hold, a pending plan hold, a pending and an approved plan end at a start with another command, argument, variable or secret (stdio), each with its exact record, event and text. `executing` and `uncertain` holds don't change. Expired plans and holds are neither ended nor counted. A changed trailing line break ends nothing |
+| **HU-R2** | 4a | A crash between two items, and a failed commit: nothing is served, and the next start ends the rest once |
+| **HU-R3** | 4a | Two copies (`test/multi-copy/`): an old copy with a run in flight and a decision queued while the new generation starts. The run settles on the old route; the decision is `journal_unavailable`; no hold or plan of the old binding is left. A slow copy that sees a still newer generation during its pass ends nothing more |
+| **HU-R4** | 4b | A dead letter after a change can be settled as done and as not done, not run again; after changing back, it can |
+| **HU-R5** | 4a | A hold with another binding put back into the journal behind the pass's back: the run and the plan check refuse it |
+| **HU-R6** | 4b | A content-key switch at the same start, with and without the old key. The same switch with an unchanged server gives no `upstream_changed` record, and a dead letter carried across it can be run again. A principal-key change at this start and at an earlier one, with an open and an expired plan; a request-key change with the old key not loaded: every case starts |
+| **HU-R8** | 4b | A person at each limit (open plans, waiting holds, above-cap requests) whose items the pass ends can ask again at once |
+| **HU-R7** | 4a | The hold and plan records at their longest still fit. A build-mode and a wrap-mode deployment end nothing; a proxy's items without a binding end as `legacy` |
+| **HU-O4** | 5b | *Not sent* for each `sideEffects` value and each reason: a direct call and a run on approval; usage released, no dead letter, the exact records and texts, at once and after the result is dropped. A stdio upstream that stops keeps today's outcomes |
+| **HU-O6** | 5b | An earlier attempt: a `retryable` operation that ran and lost its reply, then a retry that isn't sent, stays `uncertain` and charged. A dead letter run again and not sent goes back to `uncertain`; the first execution keeps its charge and can be settled and run again; a late result and an operator's settlement arriving meanwhile. The **same** operator runs it again after an unsent run, and the server receives exactly one call |
+| **HU-O7** | 5b | A settlement the journal refuses: no text says that usage was given back |
+| **HU-O8** | 5b | HTTP statuses: the texts, `httpStatus` in the operator's view, and never `toolError`. Analytics leave out unsent calls |
+| **HU-O9** | 5a | 128 calls of one plan and one cap that fail at the same instant all get their usage back, each with its `completed` record; the same with two copies, and for runs on approval. Over stdio with `sideEffects: 'none'` |
 | **HU-O1** | 6 | One test for each outcome through the whole gate, with a wrapped `Client`: the text the caller sees, and **at most one `tools/call` received** |
 | **HU-L1** | 6 | §2.7's texts for a failed first page and later page, a repeated cursor, equal and conflicting duplicates, the list bounds, the 30 s limit, a version refused, a credential in a tool's description |
-| **HU-F1** | 6 | Each row of §5.4's table: the fingerprint, and with PR 4 whether holds end. A second real copy with another URL is refused. The stdio route's fingerprint is unchanged, against a stored value |
+| **HU-F1** | 6 | Each row of §5.4's table: the fingerprint, and with PR 4a whether holds end. A second real copy with another URL is refused. The stdio route's fingerprint is unchanged, against a stored value |
 | **HU-M1** | 6 | `_meta` and progress over HTTP: 21A's cases, run against the HTTPS server |
 | **HU-V1** | 6 | The client offers 2025-06-18, and a server built on the SDK that closes its stream early still answers on it |
 | **HU-S1** | 7 | A 404 and a 400 on an open session: that call isn't repeated. The next call opens one session, and 20 calls that arrive together share it. A second 400 within a minute opens none |
@@ -1047,7 +1069,7 @@ Two servers, both over `node:https` on `127.0.0.1` with a port the system picks:
 | **TU-3** | 12 | A held refund, approved and run once, through the gate in enforce mode, with the tool server running as `mcpack-tool` |
 | **TU-4** | 12 | As `mcpack-agent`: a direct call without the credential gets 401. The agent's user opens the same port on `::1` while the server runs, and calls still work. With the server stopped, it opens the real port with its own certificate: the gate sends it nothing, and the call's record has `call.not_sent` |
 
-HU-O1, HU-O2, HU-O5, HU-W1, HU-M1 and HU-V1 also run in CI's SDK floor cell (2.4.0).
+HU-O1, HU-O2, HU-O5, HU-W1, HU-W3, HU-M1 and HU-V1 also run in CI's SDK floor cell (2.4.0).
 
 ### 8.3 Success criteria
 
@@ -1056,8 +1078,8 @@ HU-O1, HU-O2, HU-O5, HU-W1, HU-M1 and HU-V1 also run in CI's SDK floor cell (2.4
 | REQ-v2-http-upstreams | A proxy gate fronts a remote MCP server over HTTPS in watch and enforce mode | HU-X1 (watch), TU-3 (enforce) |
 | | The credential never reaches the agent, an evidence record or a log, within §4.3's stated limits | HU-K1, HU-K2, HU-T3, HU-C1 |
 | | The credential goes only to the configured server, over verified TLS, whatever the variables and options of §2.2 say | HU-T1, HU-T2, HU-T4 |
-| | No call is sent twice, and every call ends as not sent, answered or unknown | HU-O1 to HU-O6, HU-S1 |
-| | An approval never runs on another server or account after a change | HU-R1 to HU-R6, HU-F1 |
+| | No call is sent twice, and every call ends as not sent, answered or unknown | HU-O1 to HU-O6, HU-W3, HU-S1 |
+| | An approval never runs on another server or account after a change | HU-R1 to HU-R8, HU-F1 |
 | | The example and CI run it against a local HTTPS server, with no real credentials | HU-X1 |
 | | Pins can be made from a URL | HU-P1 |
 | REQ-v2-upstream-user | A documented deployment runs the tool server as its own OS user | §6.3 in `docs/enforce-mode.md`, built by the job's scripts |
@@ -1087,7 +1109,7 @@ The `e2e-example` job runs both forms on Linux and macOS. New self-test faults, 
 | 5 | A call runs twice | §3.5. **Limit:** a retry inside the server's own infrastructure |
 | 6 | A call that ran is reported as not sent | One flag, set before the first write (§2.1). It speaks for one attempt; an earlier attempt's uncertainty stays (§3.4) |
 | 7 | A call waits without end | The silence and size limits, and an outcome for every answer. **Limit:** a trickle of bytes to a tool without `handlerTimeoutMs` (§2.6) |
-| 8 | **An approval given for one account runs on another** | Holds and plans are bound to the server and the credential, ended at startup, and checked again before a run (§5.5). **Limits:** an account changed behind the same URL and credential; a proof verifier that asks the new account |
+| 8 | **An approval given for one account runs on another** | Holds and plans are bound to the server and the credential, ended at startup, and checked again before a run (§5.5). **Limits:** what the binding can't see (§5.5); a proof verifier that asks the new account |
 | 9 | The credential shows up in a log, an error or evidence | §4.2, and headers added late (§2.1). **Limit:** Node's own debugging output in watch mode |
 | 10 | The server repeats the credential or the session ID to the agent | The whole reply is withheld (§4.3). **Limit:** an encoded or split form |
 | 11 | The credential is put in the URL or a plain header, which the agent can read | Common names refused (§1.2). **Limit:** unusual names, or one in the path |
@@ -1106,16 +1128,18 @@ The `e2e-example` job runs both forms on Linux and macOS. New self-test faults, 
 
 ## 10. Build plan
 
-Twelve PRs, each with its docs and CHANGELOG lines, and with the signed passages of §0.2 that it changes. The sizes are estimates of source and tests, made against the stdio proxy (937 lines of source, 1,643 of tests). **`transport: 'http'` stays refused, with today's text, until PR 9:** outcomes, sessions, the binding and the enforce check are all in by then. PRs 6 to 8 reach the new code through an internal option that no public entry passes.
+Fourteen PRs, each with its docs and CHANGELOG lines, and with the signed passages of §0.2 that it changes. The sizes are estimates of source and tests, made against the stdio proxy (937 lines of source, 1,643 of tests). **`transport: 'http'` stays refused, with today's text, until PR 9:** outcomes, sessions, the binding and the enforce check are all in by then. PRs 6 to 8 reach the new code through an internal option that no public entry passes.
 
 | PR | What | Tests | Size | Needs |
 |---|---|---|---|---|
 | **1. The connection** | `UpstreamHttpTransport`: settings, the flag, cancelling, connection bounds, closing; the fault server and certificate helper | HU-T1 to HU-T5, HU-O5 | 950 | None |
-| **2. The wire format** | Request headers, answers, the event stream, requests from the server, nesting, the search | HU-W1, HU-W2, HU-O2, HU-K2 | 900 | 1 |
+| **2. The wire format** | Request headers, answers, the event stream, requests from the server, nesting, the search | HU-W1 to HU-W3, HU-O2, HU-K2 | 950 | 1 |
 | **3. Configuration and files** | The type, validation, plain and secret headers, credential files, PEM | HU-C1 to HU-C3 | 950 | None |
-| **4. Approvals bound to the server** | The binding, the pass, both checks, the key switch, texts, records and views, **for stdio at once** | HU-R1 to HU-R7 | 950 | None |
-| **5. "Not sent" and HTTP statuses** | The marks, both settlement paths, the deciding execution, texts, rule IDs. Tested with a fake backend | HU-O4, HU-O6 to HU-O8 | 900 | None |
-| **6. The backend over HTTP** | Connecting, the strict list, startup refusals, the route in `src/serve.ts`, fingerprint and binding | HU-O1, HU-L1, HU-F1, HU-M1, HU-V1 | 950 | 2 to 5 |
+| **4a. Approvals bound to the server** | The binding, the pass, both checks, texts, records and views, **for stdio at once** | HU-R1 to HU-R3, HU-R5, HU-R7 | 900 | None |
+| **4b. Key changes, limits, dead letters** | Items whose record can't be made, the key switch, limits given back, running again refused | HU-R4, HU-R6, HU-R8 | 550 | 4a |
+| **5a. Releases that meet** | Settlements that compete are all made. A repair of today's code, useful without 21B | HU-O9 | 350 | None |
+| **5b. "Not sent" and HTTP statuses** | The marks, both settlement paths, the deciding execution, texts, rule IDs, analytics. Tested with a fake backend | HU-O4, HU-O6 to HU-O8 | 950 | 5a |
+| **6. The backend over HTTP** | Connecting, the strict list, startup refusals, the route in `src/serve.ts`, fingerprint and binding | HU-O1, HU-L1, HU-F1, HU-M1, HU-V1 | 950 | 2, 3, 4b, 5b |
 | **7. Sessions** | §3.6 and `destroy()` | HU-S1 to HU-S4 | 700 | 6 |
 | **8. Enforce mode** | The `upstream` check, path sets, `--ca`, `declaredPrograms`' refusal, the login test, the address rule | HU-E1 to HU-E3 | 850 | 6 |
 | **9. Switched on** | `transport: 'http'` accepted, metrics, operator lines, `docs/proxy.md` | HU-K1, HU-O3 | 650 | 7, 8 |
@@ -1123,9 +1147,10 @@ Twelve PRs, each with its docs and CHANGELOG lines, and with the signed passages
 | **11. The example** | `https-upstream.mjs`, the `--upstream https` form, three faults, the CI steps | HU-X1 | 700 | 9 |
 | **12. The tool server's own user** | Account and layout in the `separate-user` scripts, `docs/enforce-mode.md`'s deployment, the stdio statement | TU-1 to TU-4 | 850 | 11 |
 
-- **PRs 1, 3, 4 and 5 don't depend on each other.** PR 4 closes today's gap for stdio servers, and can go first. If the board picks (b) in Decision 7, PR 4 covers call holds only and has nothing to end until PR 6.
+- **PRs 1, 3, 4a and 5a don't depend on each other.** PR 4a closes today's gap for stdio servers and PR 5a repairs today's releases, so these two can go first. PRs 4a and 4b are merged together or not at all: until 4b, a changed key can refuse every start. If the board picks (b) in Decision 7, 4a and 4b cover call holds only and have nothing to end until PR 6.
 - **A PR that passes 1,000 lines is split** before review, by its test IDs.
-- **Models.** PRs 1, 2, 4, 5, 7 and 8 are security, settlement or concurrency code, and suit Opus. PRs 3, 6, 9, 10, 11 and 12 have clear checks and suit Sonnet, with an Opus QA pass on 3, 6 and 12.
+- **Models.** PRs 1, 2, 4a, 4b, 5a, 5b, 7 and 8 are security, settlement or concurrency code, and suit Opus. PRs 3, 6, 9, 10, 11 and 12 have clear checks and suit Sonnet, with an Opus QA pass on 3, 6 and 12.
+- **Rough cost, at API prices:** $20 to $40 for each of the eight Opus PRs and $8 to $20 for each of the six Sonnet ones, with the engineer, QA and one fix round: about $210 to $440 in all. It rests on the recorded costs of recent PRs built the same way, and is an estimate, not a limit.
 - **At the end:** one full run on the SDK floor, and one manual check against a hosted MCP server with a test account, if the board wants it. It isn't required, and CI never does it.
 
 ---
@@ -1147,7 +1172,16 @@ All probes are throwaway scripts on loopback, on macOS with Node 22.23.3 unless 
 - `localhost` with another certificate on `::1`, on macOS.
 - The search on a 9.8 MiB reply: 30 ms. Memory wasn't measured.
 
-**Read in the code, not run:** everything in §3.4 and §5.5. No prototype of the settlement, the deciding execution, the binding or the pass exists. The claims about the generation fence rest on `src/evidence/buffer.ts`, `docs/contracts.md` §13.5 and 21A's own tests.
+**In the re-check of the serious fixes,** with the repository's own code in a scratch copy over a real journal, unless stated:
+
+- 21A's pass refused every start with a plan under a retired principal key, and with a waiting hold whose request key was gone.
+- Calls that failed together: with 16, all got their usage back; with 32, 64 and 128, exactly 16 did.
+- A second run-again by the same operator after an unsent one started nothing (in-memory store, with §3.4's rule patched in).
+- The binding under a changed content key didn't match with an unchanged server.
+- The pass over 1,000 expired plans took 4.9 s. A person whose above-cap plans were ended couldn't ask again.
+- The new members add 410 bytes to a stored hold at its longest, which still fits.
+
+**Read in the code, not run:** the rest of §3.4 and §5.5, the corrections made after that re-check included. No prototype of the settlement, the deciding execution, the binding or the pass exists. The claims about the generation fence rest on `src/evidence/buffer.ts`, `docs/contracts.md` §13.5 and 21A's own tests.
 
 **Not verified:**
 
