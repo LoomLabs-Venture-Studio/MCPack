@@ -2232,10 +2232,15 @@ function endedCounts(ended: EndedCounts): string {
 
 /** The pass (Gate.legacyPass) with its operator lines; a refusal fails startup (the copy never serves a hold it couldn't end). */
 async function endLegacy(assembled: Assembled, slot: JournalSlot): Promise<void> {
-  const report = await assembled.gate.legacyPass(() => {
-    // The refusal a start over the newer journal gets: this copy may no longer end anything.
+  // The refusal a start over the newer journal gets: this copy may no longer end anything.
+  const stopIfSuperseded = (): void => {
     const newer = slot.store?.supersededBy ?? null;
     if (newer !== null) throw new Error(lowerGenerationRefusal(assembled.manifest!.manifest.deployment.generation, newer));
+  };
+  const report = await assembled.gate.legacyPass(stopIfSuperseded).catch((error: unknown) => {
+    // The drain a newer generation starts closes the journal under the pass: the refusal names the generation all the same.
+    stopIfSuperseded();
+    throw error;
   });
   const say = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
   if (report.holds + report.planHolds + report.plans > 0) say(legacyPassLine(report));
