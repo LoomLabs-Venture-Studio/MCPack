@@ -498,12 +498,24 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **Enforce mode doesn't start on macOS.** macOS adds the variable `__CF_USER_TEXT_ENCODING` to Node's environment, and the `launcher` check refuses any name `launcher.env` doesn't list ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). Run enforce mode on Linux; watch mode works on macOS.
 - **Enforce mode on WSL is experimental, not verified on a real machine.** The `wsl` check and `windowsSideTrusted` work as described in [`docs/enforce-mode.md`](./docs/enforce-mode.md#platforms), but no real run on WSL has been done, and 2.0 doesn't require one.
 
-### Phase 21B (in progress)
+### Phase 21B (in progress): remote tool servers
+
+#### Added
+
+- **The configuration type exists and is still refused.** `HttpUpstreamConfig` is exported, and `MCPackProxyConfig.upstreams` widens to `readonly (UpstreamConfig | HttpUpstreamConfig)[]`: TypeScript code that reads `config.upstreams[0].command` must first check `transport`. `createMCPackProxy` still refuses `transport: 'http'` with `MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.`
+
+#### Changed
+
+- **A configuration that can't be read under `config.upstreams` says less.** A getter or Proxy trap that throws there is refused as `MCPack: config.upstreams[0] could not be read.` (or `config.upstreams`), without the deeper name and without the getter's error as `cause`: either may hold a credential.
 
 #### Fixed
 
 - **Calls that fail together all get their usage back.** A settlement changes the plan's and the windows' shared records by compare-and-set, and gave up after 16 tries. When many calls of one plan or cap failed at once (an upstream that died, for example), only 16 got their usage back; the rest kept it, got no final record, and couldn't be released by an operator. A settlement that loses to another one is now tried again until it commits. It ends early only when the journal refuses it for another reason or the gate is closing, and its usage then stays reserved, as after a crash. One copy settles calls that share a plan or a window one after another, and they share the journal's flushes. This covers direct calls, late results, an operator's release, runs on approval and dead-letter actions, in build, wrap and proxy mode. Records, rule IDs and texts are unchanged.
 - **A settlement another copy's write displaced after it was queued is made again.** A failed call's usage, or a late result, was queued without waiting for the disk, and was lost silently when another copy wrote to the same plan, window or operation first.
+
+#### Known limits
+
+- **A settlement that waits more than 2 s for the disk or the journal's lock can still be lost.** It stops waiting, and if another copy writes the same plan before its batch lands, the usage stays reserved without a final record. A few settlements can also stay reserved when a copy shuts down while another keeps writing the same plan. Usage is never given back twice. Planned with the next change to this code.
 
 ## [1.1.1] - 2026-12-06
 

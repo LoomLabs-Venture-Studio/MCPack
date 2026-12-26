@@ -296,6 +296,23 @@ const HANDSHAKE_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['src/proxy.ts', new Set(['PROXY_CLIENT_INFO'])],
 ]);
 
+/**
+ * String literals that match a needle but read nothing, by file, compared with
+ * the whole literal.
+ *
+ * - In `src/http-upstream.ts`: the fixed list of names an HTTP upstream's
+ *   configuration may not use in its URL or plain headers (21B contracts
+ *   §1.2). It is only compared with names the operator typed.
+ */
+const HANDSHAKE_STRINGS_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  [
+    'src/http-upstream.ts',
+    new Set([
+      'key apikey accesskey secretkey privatekey token apitoken accesstoken authtoken idtoken refreshtoken bearer bearertoken auth authorization secret clientsecret apisecret password passwd pwd pass credential credentials sig signature jwt pat cookie session sessionid',
+    ]),
+  ],
+]);
+
 /** Violations of IE-2 in one scan: identifiers and non-message strings only. */
 function handshakeViolations(path: string, scan: Scan): string[] {
   const out: string[] = [];
@@ -303,6 +320,7 @@ function handshakeViolations(path: string, scan: Scan): string[] {
   for (const token of scan.tokens) {
     if (token.message) continue;
     if (token.kind === 'identifier' && allowed?.has(token.text) === true) continue;
+    if (token.kind === 'string' && HANDSHAKE_STRINGS_ALLOWED.get(path)?.has(token.text) === true) continue;
     const folded = fold(token.text);
     const hit = HANDSHAKE_NEEDLES.find((needle) => folded.includes(needle));
     if (hit !== undefined) out.push(`${path}:${token.line}: ${token.kind} ${JSON.stringify(token.text)} reads handshake data (${hit})`);
@@ -554,6 +572,22 @@ describe('static guards over src/ and package.json', () => {
         'src/backend.ts:2: identifier "clientInfo" reads handshake data (clientinfo)',
       ]);
       expect(handshakeViolations('src/gate.ts', scanSource('src/gate.ts', sent))).toHaveLength(3);
+    });
+
+    it('IE-2 (scan) self-check: the credential-name list is allowed as a whole literal, in its file only', () => {
+      const [list] = HANDSHAKE_STRINGS_ALLOWED.get('src/http-upstream.ts')!;
+      const source = [
+        `const names = '${list}'.split(' ');`,
+        "const a = headers['sessionid'];",
+        "const b = headers['mcp-session-id'];",
+        'const c = ctx.sessionId;',
+      ].join('\n');
+      expect(handshakeViolations('src/http-upstream.ts', scanSource('src/http-upstream.ts', source))).toEqual([
+        'src/http-upstream.ts:2: string "sessionid" reads handshake data (sessionid)',
+        'src/http-upstream.ts:3: string "mcp-session-id" reads handshake data (sessionid)',
+        'src/http-upstream.ts:4: identifier "sessionId" reads handshake data (sessionid)',
+      ]);
+      expect(handshakeViolations('src/x.ts', scanSource('src/x.ts', source))).toHaveLength(4);
     });
 
     it('IE-2 (scan) self-check: keys built from literals and the SDK private client field are caught (W8-L3)', () => {

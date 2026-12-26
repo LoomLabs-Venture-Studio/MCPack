@@ -1,3 +1,4 @@
+import { execFileSync, spawn } from 'node:child_process';
 import { describe, it, expect, afterAll, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync, mkdirSync, readFileSync, lstatSync, existsSync, constants } from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -15,6 +16,7 @@ import {
   type KeyPurpose,
   type KeyRing,
 } from '../src/keys/index.js';
+import { readCheckedFile } from '../src/keys/file-provider.js';
 import { retiredRing } from '../src/keys/provider.js';
 import * as publicApi from '../src/index.js';
 import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
@@ -26,6 +28,21 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { startAssembled } from '../src/serve.js';
 import { assembleEnforcing } from './support/enforce.js';
+
+/** Runs once, right after the next `lstat`. */
+const swap = vi.hoisted(() => ({ afterLstat: undefined as (() => void) | undefined }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs')>();
+  const lstatSync = ((...args: Parameters<typeof real.lstatSync>) => {
+    const stats = real.lstatSync(...args);
+    const hook = swap.afterLstat;
+    swap.afterLstat = undefined;
+    hook?.();
+    return stats;
+  }) as typeof real.lstatSync;
+  return { ...real, lstatSync };
+});
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -310,6 +327,25 @@ describe('deployment keys (18-03)', () => {
 });
 
 // ─── EVD-3: the fifth purpose, principal (19-05) ───────────────────────────────
+
+describe('a checked file swapped for a FIFO between lstat and open', () => {
+  it.skipIf(process.platform === 'win32')('is refused by the descriptor’s own fstat, without waiting for a writer', () => {
+    const path = keyFile('{}');
+    swap.afterLstat = () => {
+      rmSync(path);
+      execFileSync('mkfifo', ['-m', '600', path]);
+    };
+    // A writer that comes later, so that a blocking open ends the test with a failure instead of hanging it.
+    const rescue = spawn('sh', ['-c', 'sleep 5; : > "$0"', path], { stdio: 'ignore' });
+    const started = performance.now();
+    try {
+      expect(readCheckedFile(path)).toEqual({ kind: 'type' });
+      expect(performance.now() - started).toBeLessThan(4_000);
+    } finally {
+      rescue.kill();
+    }
+  });
+});
 
 describe('EVD-3: the principal key (board Q6b; 19-FORMAT-DRAFT §4, §11.1)', () => {
   const REFUSAL = 'MCPack: config.keys needs a principal key (keys.principal): it keys the pseudonyms in evidence.';

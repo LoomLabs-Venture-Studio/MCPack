@@ -3,7 +3,7 @@ import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
 import type { Client } from '@modelcontextprotocol/client';
-import { deepenConfig, isConfigSnapshot } from './enforce/snapshot.js';
+import { deepenConfig, isConfigSnapshot, unnamed } from './enforce/snapshot.js';
 import { META_PROGRESS_TOKEN } from './meta/classify.js';
 import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from './meta/keys.js';
 import { filterResultMeta } from './meta/result.js';
@@ -186,7 +186,13 @@ export function snapshotConfig(config: unknown): Record<string, unknown> {
   assertConfigObject(config);
   if (isConfigSnapshot(config)) return config as Record<string, unknown>;
   const copy = Object.create(null) as Record<string, unknown>;
-  for (const key of ownKeysOnce(config, 'config')) copy[key] = readOnce(config, key, keyLabel('config', key));
+  for (const key of ownKeysOnce(config, 'config')) {
+    // A getter's error under `upstreams` may hold a credential (21B contracts §1.2): no `cause` for that key.
+    copy[key] =
+      key === 'upstreams'
+        ? unnamed('config.upstreams', () => (config as Record<string, unknown>)[key])
+        : readOnce(config, key, keyLabel('config', key));
+  }
   return deepenConfig(copy);
 }
 
