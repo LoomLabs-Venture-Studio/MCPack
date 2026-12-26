@@ -916,6 +916,7 @@ export function createGate(opts: GateOptions): Gate {
     now,
     requestKey,
     takeSeals: (count) => holdStore.takeSeals(count),
+    closing: () => closing !== 'open',
   });
   const planStore = createPlanStore({
     store,
