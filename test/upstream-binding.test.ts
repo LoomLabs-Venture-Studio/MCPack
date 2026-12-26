@@ -558,18 +558,22 @@ describe('HU-R6: a deployment key changed since the items were made', () => {
 
 describe('HU-R6: a content-key switch at the same start', () => {
   const C2: Start['keys'] = { content: ['c2', 'c1'] };
-  it('with the old key: what does not match ends with its record and its limits inside the switch, one line in all', async () => {
+  it.each<[string, Start['keys']]>([['', C2], [' and a new principal key', { ...C2, principal: ['p2', 'p1'] }]])('with the old key%s: what does not match ends with its record and its limits inside the switch, one line in all', async (_, keys) => {
     const { h, table } = await home();
     const first = await serve(h, table);
+    const brief = (await declare(first, 'refund', 1, 60)).plan_handle;
+    h.clock.t += 61_000;
     const ids = await one(first);
     await stop(first);
-    const g = await serve(h, table, { generation: 2, keys: C2!, ...OTHER });
+    const g = await serve(h, table, { generation: 2, keys: keys!, ...OTHER });
     const [{ evidence, events }, state] = [await journal(h), await disk(h)];
     expect(recordedOf(evidence, state, ids)).toEqual(['call', 'pendingPlan', 'plan', 'planHold']);
     for (const r of endedBy(evidence)) expect(r).toMatchObject({ outcome: 'deny', principalKey: expect.stringMatching(/^hmac-sha384:p1:/), decisionId: expect.stringMatching(/^upc_/) });
     expect(endedBy(evidence).find((r) => r['holdId'] === ids.call)).toMatchObject({ argHash: expect.stringMatching(/^hmac-sha384:c1:/), upstream: 'up' });
     expect(events.filter((e) => e['type'] === 'hold.expired').map((e) => e['holdId']).sort()).toEqual([ids.call, ids.planHold].sort());
     expect(statuses(state, ids)).toEqual({ plan: 'closed', pendingPlan: 'closed', planHold: 'expired', call: 'expired', running: 'uncertain', uncertain: 'uncertain' });
+    // One already expired closes with the switch, without a record.
+    expect(state.get(planKeyOf(C1, brief))!['status']).toBe('closed');
     expect(counted(state)).toEqual([0, 0, 0]);
     expect(lines(h)).toEqual([upstreamChangedLine({ holds: 1, planHolds: 1, plans: 2 })]);
     expect(JSON.parse(await g.agent('wire', { amount: 1 }))).toMatchObject({ status: 'held' });
