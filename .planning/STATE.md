@@ -3,7 +3,7 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 21A merged to main 2026-12-23 (PR #12, d19371b); Phase 21B (remote tool servers) contracts draft reviewed, waiting for the board's signature
+stopped_at: Phase 21A merged to main 2026-12-23 (PR #12, d19371b); Phase 21B (remote tool servers) contracts signed 2026-12-26, build starting with PR 5a
 last_updated: "2026-12-23T18:00:00.000Z"
 last_activity: 2026-12-23 -- Phase 21A merged to main (PR #12); PR #11 closed as carried by #12
 progress:
@@ -21,14 +21,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 21B — Remote tool servers (contracts draft waiting for the board's signature)
+**Current focus:** Phase 21B — Remote tool servers (contracts signed 2026-12-26; building)
 
 ## Current Position
 
 Phase: 21A of 16–22 (Separate-user enforcement, watch mode and `_meta`) — **complete, merged to `main` 2026-12-23** (PR #12, squash d19371b; PR #11 closed as carried by #12). CI on `main` after the merge: 16 of 16 jobs, first attempt (run 51272283869).
 Record: `phases/21-response-hook-and-watch-only-mode/21A-PHASE-GATE.md` (gate results, the live runs, the speed comparison, the board's answers, the 21B, 22 and 2.1 carry lists).
 **Open before the 2.0 release:** the judged latency runs (gated and durable, Node 22.23.3, idle machine; postponed by the board, 2026-12-22; the comparison on GitHub's runners showed no clear slowdown); `sameUserCheckReady`, off until they pass, then the board's explicit OK. The one-off `test/duties.test.ts` failure is explained and fixed: a flaw in the test (PR #15). Enforce mode on macOS is deferred (issue #13).
-**Next: Phase 21B, remote tool servers** (HTTP upstreams and a separate OS user for the tool server): contracts draft reviewed and corrected, waiting for the board's signature; no code before it. Then **Phase 21C** (the response hook, sessions, cross-tool rules, the agent-identity review, the ADR-004 freeze). The board split the former 21B on 2026-12-26; earlier records say "21B" for both. Carry list: `21A-PHASE-GATE.md` section 11 (item 1 is 21B, the rest 21C).
+**Next: Phase 21B, remote tool servers** (HTTP upstreams and a separate OS user for the tool server): contracts signed by the board on 2026-12-26 (`21B-CONTRACTS-DRAFT.md`); the build follows its §10, PR 5a first. Then **Phase 21C** (the response hook, sessions, cross-tool rules, the agent-identity review, the ADR-004 freeze). The board split the former 21B on 2026-12-26; earlier records say "21B" for both. Carry list: `21A-PHASE-GATE.md` section 11 (item 1 is 21B, the rest 21C).
 
 Phase: 20 of 16–22 (Adapter conformance and end-to-end example) — **complete, merged to `main` 2026-12-12** (PR #9, squash 18b0466; PR #8 closed as carried by #9). All 16 plans, the 3 fixes and the review fixes merged. The conformance suite `@llvs/mcpack/conformance`, the credential-free end-to-end example (`npm run example:e2e`, the `e2e-example` CI job on Linux and macOS) and ADR-004 v1 (`docs/contracts.md`) are on `main`. CI on the PR: all 14 jobs green (run 48942553614). Judged latency: every gated cell and three of four durable cells passed; the durable cell with a plan at N=32 failed its upper bound (disk-flush stalls), and the board accepted the run (2026-12-12): durable-path performance goes to a future phase.
 Record: `phases/20-adapter-conformance-and-e2e-example/20-PHASE-GATE.md` (SC1–SC3, the requirements, the D-20 decisions, the board's decisions, the independent review, the judged run, the Phase 21 and Phase 22 carry lists).

@@ -458,3 +458,15 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 ## Board decision: a changed server or credential cancels waiting approvals (2026-12-26)
 
 "cancel them". When the operator changes an upstream's URL or credential, holds that are waiting, or approved and not yet run, are ended and the agent must ask again. The cost, accepted: replacing a key for the same account means approving again. Details, and what the 21B draft still has to settle, are in `21B-REVIEW-RULINGS.md`.
+
+## Board decision: the 21B contracts are signed (2026-12-26)
+
+"sign, start". The board signed `21B-CONTRACTS-DRAFT.md` with the recommendation, option (a), in all seven decisions; its §13 lists what the signature covers. The board was told that some cancelled items get no evidence record of their own if MCPack's own keys changed too, that the last corrections had no second review, and the rough build cost ($210 to $440 across 14 PRs).
+
+1. A tool server on the same machine uses HTTPS too.
+2. Servers MCPack starts itself stay as they are in 2.0, and the docs say plainly that they can read MCPack's keys.
+3. A call that was certainly never sent is recorded as such and its usage given back; a used approval must be asked for again.
+4. A new connection for every call.
+5. A server on the same machine that accepts calls without the right login refuses startup; elsewhere it prints a warning.
+6. When the remote server ends the session, MCPack opens a new one if the tools are unchanged.
+7. "Cancel them" also covers agents' plans and servers MCPack starts itself.

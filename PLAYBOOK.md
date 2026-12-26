@@ -68,7 +68,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Board merged PR #12 into `main` (2026-12-23); post-ship docs (CLAUDE.md, PLAYBOOK, STATE, ROADMAP; the README was already current)
 **Next after 21A:** Phase 21B, then 21C, then Phase 22.
 
-### Sprint 6: Phase 21B (remote tool servers) — CONTRACTS DRAFT, WAITING FOR THE BOARD
+### Sprint 6: Phase 21B (remote tool servers) — CONTRACTS SIGNED, BUILDING
 **Priority:** P0
 **Decision (board, 2026-12-26):** the former 21B is split. 21B is HTTP upstreams and a separate OS user for the tool server; 21C is the response hook, sessions, cross-tool rules and the ADR-004 freeze. Both ship in 2.0.0.
 **Acceptance criteria for the draft (no product code in this step):**
@@ -77,7 +77,9 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] The board's decisions in one short list: plain words, options, a recommendation (seven)
 - [x] Independent review; its serious findings fixed in the draft (three reviews with 65 findings, then one re-check with 20; `21B-REVIEW-RULINGS.md`). The last corrections haven't been reviewed again
 - [x] A build plan in PRs of about 1,000 lines or less, with a cost estimate (14 PRs, about $210 to $440)
-- [ ] The board signs the draft
+- [x] The board signs the draft (2026-12-26: "sign, start", the recommendation in all seven decisions)
+
+**Build:** 14 PRs, in the order of the draft's §10. PR 5a goes first, then 4a and 4b, which merge together. Each PR's checks and cost go in its description and here.
 
 **Cost of the draft (2026-12-26, API prices):** agents $37.90: draft $7.34, Opus review $7.34, revision $11.34, re-check $11.88. The lead's sessions are extra. The revision and re-check came to $23.22, over the $14 to $21 estimate.
 **Found on the way:** when more than 16 calls sharing a plan or cap fail together, only 16 get their usage back (today's code, tools without side effects). Planned as PR 5a.

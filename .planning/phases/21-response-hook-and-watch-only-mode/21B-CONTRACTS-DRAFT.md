@@ -1,6 +1,6 @@
 # Phase 21B: Contracts draft: remote tool servers
 
-**Status:** DRAFT, revised 2026-12-26 after the first review round, and corrected the same day after one independent re-check of the serious fixes (`21B-REVIEW-RULINGS.md`). Those corrections haven't been reviewed again. Not signed. No 21B code is written before the board signs it.
+**Status:** SIGNED by the board on 2026-12-26, with option (a) in all seven decisions. Revised that day after the first review round, and corrected after one independent re-check of the serious fixes (`21B-REVIEW-RULINGS.md`). Those last corrections haven't been reviewed again; each build PR's tests and QA check them. A change to this text goes back to the board.
 **What this is:** every contract 21B adds before its code: proxy mode to a remote MCP server over HTTPS, a tool server that runs as its own OS user, and approvals that end when the server or its credential changes. Engineers build from this text. Where code and signed text disagree, the code changes, or the question goes back to the board.
 **Code baseline:** `36522ff` on `plan/21b-planning`; no source file has changed since. File and line references are to that code. "SDK" is the installed `@modelcontextprotocol/client` 2.6.0 (`dist/index.mjs`), compared with 2.4.0 where it matters.
 **Reads with:** `ROADMAP.md` (Phase 21B), `21-CONTEXT.md` (decisions of 2026-12-16, 2026-12-22 and 2026-12-26), `21A-CONTRACTS-DRAFT.md` (§1), `docs/proxy.md`, `docs/enforce-mode.md`, `docs/contracts.md`, `docs/evidence-rules.md`.
@@ -46,6 +46,8 @@ Everything behind the gate stays as it is: roles, plans, holds, evidence, tool p
 
 ## Decisions for the board
 
+**Answered (board, 2026-12-26): (a), the recommendation, in all seven.** The options stay below as the record.
+
 **Already decided, and not asked again:**
 
 - HTTPS only, with no redirects, and each call sent at most once (2026-12-16).
@@ -55,7 +57,7 @@ Everything behind the gate stays as it is: roles, plans, holds, evidence, tool p
 - **Changing a server's URL or credential ends every approval still waiting, and the agent asks again,** also when the new key is for the same account (2026-12-26).
 - From 21A: changing a credential needs a new configuration number and a restart. One upstream per gate. Enforce mode runs on Linux.
 
-**Seven decisions remain.** The rest of the draft is written as if every recommendation is accepted.
+**Seven decisions remained, and are answered above.** The rest of the draft is written with every recommendation accepted.
 
 ### Decision 1. Must a tool server on the same machine use HTTPS too?
 
@@ -1205,7 +1207,7 @@ In no fixed order, and none is promised.
 
 ---
 
-## 13. What the board signs
+## 13. What the board signed
 
 1. Decisions 1 to 7, and all ten amendments of §0.2.
 2. The configuration type and its refusals (§1), and the connection rules (§2).
