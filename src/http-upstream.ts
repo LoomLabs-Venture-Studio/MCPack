@@ -107,6 +107,16 @@ export interface HttpUpstreamFiles {
   readonly ca?: readonly string[];
 }
 
+/** A frozen copy without a prototype, so nothing put on `Object.prototype` reads as one of its members. */
+function bare<T extends object>(members: T): Readonly<T> {
+  return Object.freeze(Object.assign(Object.create(null) as T, members));
+}
+
+/** `key in value` for an own key only. */
+export function has<T extends object, K extends string>(value: T, key: K): value is Extract<T, Record<K, unknown>> {
+  return Object.hasOwn(value, key);
+}
+
 /** A value's kind for a refusal, never the value itself: arguments and names may carry secrets. */
 export function kindOf(value: unknown): string {
   if (value === null || value === undefined) return String(value);
@@ -207,17 +217,19 @@ function checkHeaderName(name: string, index: number, label: string, given: Set<
 
 function readSecretHeader(name: string, value: unknown, at: string): HttpUpstream['secretHeaders'][number] {
   const shape = `${at} must be { file, scheme? }.`;
+  // `readOnce` and `ownKeysOnce` add the prefix themselves.
+  const label = at.slice('MCPack: '.length);
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(shape);
-  const keys = ownKeysOnce(value, at);
+  const keys = ownKeysOnce(value, label);
   if (!keys.includes('file') || keys.some((key) => key !== 'file' && key !== 'scheme')) throw new Error(shape);
-  const path = readOnce(value, 'file', at);
+  const path = readOnce(value, 'file', label);
   if (!isPath(path)) throw new Error(`${at}: file must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.`);
-  const scheme = keys.includes('scheme') ? readOnce(value, 'scheme', at) : undefined;
-  if (scheme === undefined) return Object.freeze({ name, path });
+  const scheme = keys.includes('scheme') ? readOnce(value, 'scheme', label) : undefined;
+  if (scheme === undefined) return bare({ name, path });
   if (typeof scheme !== 'string' || !SCHEME.test(scheme)) {
     throw new Error(`${at}: scheme must be a letter followed by up to 31 letters, digits or "-", such as "Bearer".`);
   }
-  return Object.freeze({ name, path, scheme });
+  return bare({ name, path, scheme });
 }
 
 /**
@@ -247,7 +259,7 @@ export function readHttpUpstream(copy: Readonly<Record<string, unknown>>, label:
     if (typeof value !== 'string' || !HEADER_VALUE.test(value) || value.startsWith(' ') || value.endsWith(' ')) {
       throw new Error(`${at} must be 1 to 1,024 printable ASCII characters, without a space at either end.`);
     }
-    return Object.freeze({ name, value });
+    return bare({ name, value });
   });
   const secretHeaders = headerEntries(copy.secretHeaders, `${label}.secretHeaders`, SECRET_HEADERS_MAX).map(([name, value], i) => {
     checkHeaderName(name, i + 1, `${label}.secretHeaders`, given);
@@ -264,7 +276,7 @@ export function readHttpUpstream(copy: Readonly<Record<string, unknown>>, label:
   if (typeof idleTimeoutMs !== 'number' || !Number.isInteger(idleTimeoutMs) || idleTimeoutMs < IDLE_MIN_MS || idleTimeoutMs > IDLE_MAX_MS) {
     throw new Error(`MCPack: ${label}.idleTimeoutMs must be a whole number from 1000 to 3600000.`);
   }
-  return Object.freeze({
+  return bare({
     id,
     transport: 'http' as const,
     url,
@@ -290,12 +302,12 @@ function readSecretHeaderFile(path: string, scheme: string | undefined): { bytes
   } catch (error: unknown) {
     return { reason: `can't be read (${errorCode(error)})` };
   }
-  if (!('bytes' in read)) return { reason: checkedFileReason(read) };
+  if (!has(read, 'bytes')) return { reason: checkedFileReason(read) };
   const { bytes } = read;
   const judge = (): { value: string } | { reason: string } => {
     if (bytes.length > SECRET_MAX_BYTES) return { reason: 'is over 4,096 bytes' };
     const secret = secretValue(bytes);
-    if ('reason' in secret) return secret;
+    if (has(secret, 'reason')) return secret;
     const { value } = secret;
     if (Buffer.byteLength(value, 'utf8') < SECRET_MIN_BYTES) return { reason: 'is under 8 bytes' };
     if (!PRINTABLE.test(value)) return { reason: "holds a character a header can't carry" };
@@ -304,7 +316,7 @@ function readSecretHeaderFile(path: string, scheme: string | undefined): { bytes
     return secret;
   };
   const judged = judge();
-  if ('reason' in judged) {
+  if (has(judged, 'reason')) {
     bytes.fill(0);
     return judged;
   }
@@ -401,15 +413,15 @@ export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles
   try {
     for (const [index, header] of upstream.secretHeaders.entries()) {
       const read = readSecretHeaderFile(header.path, header.scheme);
-      if ('reason' in read) throw refuse(`secret file ${index + 1}`, header.path, read.reason);
-      reads.push(Object.freeze({ ...header, ...read }));
+      if (has(read, 'reason')) throw refuse(`secret file ${index + 1}`, header.path, read.reason);
+      reads.push(bare({ ...header, ...read }));
     }
     const { caFile } = upstream;
-    if (caFile === undefined) return Object.freeze({ secretHeaders: Object.freeze(reads) });
+    if (caFile === undefined) return bare({ secretHeaders: Object.freeze(reads) });
     const file = readCaBytes(caFile);
-    const parsed = 'reason' in file ? file : parseCaPem(file.bytes);
-    if ('reason' in parsed) throw refuse('the CA file', caFile, parsed.reason);
-    return Object.freeze({ secretHeaders: Object.freeze(reads), ca: Object.freeze(parsed.certificates) });
+    const parsed = has(file, 'reason') ? file : parseCaPem(file.bytes);
+    if (has(parsed, 'reason')) throw refuse('the CA file', caFile, parsed.reason);
+    return bare({ secretHeaders: Object.freeze(reads), ca: Object.freeze(parsed.certificates) });
   } catch (error: unknown) {
     for (const read of reads) read.bytes.fill(0);
     throw error;

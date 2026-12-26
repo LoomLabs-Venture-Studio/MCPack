@@ -125,7 +125,7 @@ function copyValue(
  * `read`, refused without saying more than `label`: neither a label built from the operator's keys nor a getter's own
  * error is passed on (21B contracts §1.2: either may hold a credential written in the wrong place).
  */
-function unnamed<T>(label: string, read: () => T): T {
+export function unnamed<T>(label: string, read: () => T): T {
   try {
     return read();
   } catch {

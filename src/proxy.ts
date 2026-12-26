@@ -2,7 +2,7 @@ import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce } from './
 import type { ClientBackend } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
-import { kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
+import { has, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
 import type { HttpUpstream } from './http-upstream.js';
 import { launchSensitive } from './enforce/names.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
@@ -536,10 +536,19 @@ export async function startProxy(config: MCPackProxyConfig, internal: ProxyInter
   const snapshot = snapshotForStartup(config, PROXY_CONFIG_KEYS);
   // An own property only, so nothing inherited switches it on.
   const http = Object.hasOwn(internal, 'httpUpstreams') && internal.httpUpstreams === true;
-  const upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams, { http });
+  let upstream: ProxyUpstream | HttpUpstream;
+  try {
+    upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams, { http });
+  } catch (error: unknown) {
+    // Only a failed read has a cause. Under the entry, its label and the getter's error may hold a credential
+    // (21B contracts §1.2): the snapshot keeps a `Map`, an `Error` and the like by reference.
+    if (error instanceof Error && Object.hasOwn(error, 'cause')) throw new Error('MCPack: config.upstreams[0] could not be read.');
+    throw error;
+  }
   // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
   checkAtStartup(snapshot, internal);
-  if ('transport' in upstream) {
+  // An own key only: nothing inherited turns a stdio upstream into an HTTP one.
+  if (has(upstream, 'transport')) {
     // The files are read where `secretFiles` are (contracts §1.4). There is nothing to hand them to yet.
     for (const read of readHttpUpstreamFiles(upstream).secretHeaders) read.bytes.fill(0);
     throw new Error("MCPack: internal: connecting to an HTTP upstream isn't built yet.");
