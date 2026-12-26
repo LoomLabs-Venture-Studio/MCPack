@@ -329,6 +329,7 @@ function readSecretHeaderFile(path: string, scheme: string | undefined): { bytes
  */
 function readCaBytes(path: string): { bytes: Buffer } | { reason: string } {
   let fd: number | undefined;
+  let buffer: Buffer | undefined;
   try {
     const before = lstatSync(path);
     if (before.isSymbolicLink()) return { reason: 'is a symbolic link' };
@@ -341,15 +342,19 @@ function readCaBytes(path: string): { bytes: Buffer } | { reason: string } {
       if ((stats.mode & 0o022) !== 0) return { reason: `is writable by group or others (mode ${(stats.mode & 0o777).toString(8)})` };
       if (stats.uid !== 0 && stats.uid !== process.getuid?.()) return { reason: 'is not owned by root or the user running MCPack' };
     }
-    const buffer = Buffer.alloc(CA_MAX_BYTES + 1);
+    buffer = Buffer.alloc(CA_MAX_BYTES + 1);
     let length = 0;
     for (;;) {
       const n = readSync(fd, buffer, length, buffer.length - length, null);
       length += n;
       if (n === 0 || length === buffer.length) break;
     }
-    return length > CA_MAX_BYTES ? { reason: 'is over 256 KiB' } : { bytes: buffer.subarray(0, length) };
+    if (length <= CA_MAX_BYTES) return { bytes: buffer.subarray(0, length) };
+    // The file may hold a private key by mistake, here as in every refusal.
+    buffer.fill(0);
+    return { reason: 'is over 256 KiB' };
   } catch (error: unknown) {
+    buffer?.fill(0);
     return { reason: isLinkRefusal(error) ? 'is a symbolic link' : `can't be read (${errorCode(error)})` };
   } finally {
     if (fd !== undefined) closeSync(fd);
@@ -366,8 +371,11 @@ const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
  * returned is MCPack's own re-encoding of each.
  */
 function parseCaPem(bytes: Buffer): { certificates: string[] } | { reason: string } {
-  const lines = bytes.toString('latin1').split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  const text = bytes.toString('latin1');
+  const lines = text.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
   if (lines.some((line) => !line.startsWith('#') && PRIVATE_KEY.test(line))) return { reason: 'holds a private key' };
+  // A CR without its LF ends a line for other readers: behind a `#` it would hide a certificate.
+  if (/\r(?!\n)/.test(text)) return { reason: 'holds something other than certificates' };
   const blocks: (string[] | undefined)[] = [];
   let body: string[] | undefined;
   for (const line of lines) {
@@ -420,7 +428,10 @@ export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles
     if (caFile === undefined) return bare({ secretHeaders: Object.freeze(reads) });
     const file = readCaBytes(caFile);
     const parsed = has(file, 'reason') ? file : parseCaPem(file.bytes);
-    if (has(parsed, 'reason')) throw refuse('the CA file', caFile, parsed.reason);
+    if (has(parsed, 'reason')) {
+      if (has(file, 'bytes')) file.bytes.fill(0);
+      throw refuse('the CA file', caFile, parsed.reason);
+    }
     return bare({ secretHeaders: Object.freeze(reads), ca: Object.freeze(parsed.certificates) });
   } catch (error: unknown) {
     for (const read of reads) read.bytes.fill(0);
