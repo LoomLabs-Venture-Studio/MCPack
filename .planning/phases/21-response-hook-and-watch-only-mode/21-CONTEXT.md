@@ -454,3 +454,7 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 ## Board decision: 21B is split into 21B and 21C (2026-12-26)
 
 "yes split it and start the remote tool server design". **21B** is remote tool servers: HTTP upstreams, and a tool server that runs as its own OS user. **21C** is everything else that was in 21B: the response hook, sessions, cross-tool rules, the four guarantees, the agent-identity review and the ADR-004 freeze (answers Q8 to Q11, Q13 and Q15 apply to 21C). Each part has its own contracts draft, which the board signs before any code. Both ship in 2.0.0. Why: the parts don't depend on each other; 21C has answers and an old draft while remote tool servers had no design; and a delay in cross-tool rules can't hold up remote tool servers. Records written before this date say "21B" for both.
+
+## Board decision: a changed server or credential cancels waiting approvals (2026-12-26)
+
+"cancel them". When the operator changes an upstream's URL or credential, holds that are waiting, or approved and not yet run, are ended and the agent must ask again. The cost, accepted: replacing a key for the same account means approving again. Details, and what the 21B draft still has to settle, are in `21B-REVIEW-RULINGS.md`.
