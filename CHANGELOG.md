@@ -503,6 +503,8 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 #### Added
 
 - **Approvals end when the tool server changes (proxy mode).** Every hold and plan is bound, by a keyed digest that stays in the journal, to the upstream's command, arguments, `cwd`, variables and secret values. At the first start with another one, each hold still waiting and each open plan ends before anything is served, with its record (`hold.upstream_changed`, `plan.upstream_changed`), its `hold.expired` event and one operator line. A run on approval, a re-dispatch and a call under a plan are refused for the same reason. Until now an approval given for one account could run on another. See [proxy mode](./docs/proxy.md#when-the-tool-server-or-its-credential-changes).
+- **What such a start ends stops counting toward its person's limits** (open plans, waiting holds, above-cap requests), in the same batch, so asking again works at once.
+- **A key changed since an approval was made doesn't stop the start.** An approval whose own record can no longer be made (an older principal or request key) is ended without it, and one operator line says how many. A content-key switch at the same start ends what was made for another tool server with its record, when the old content key is loaded. See [the journal](./docs/journal.md#which-key-changes-cost-a-record).
 
 #### Changed
 
@@ -518,6 +520,8 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 #### Known limits
 
 - **MCPack can't see every change of account** behind a stdio upstream: one named in a file the upstream reads itself, or chosen by the working directory when `cwd` isn't given, ends nothing.
+- **Changing a deployment key and the tool server at one start can cost records.** Change them in two steps, and keep the old keys in `retired` ([the manifest](./docs/manifest.md#changing-keys-and-the-tool-server)).
+- **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 
 ## [1.1.1] - 2026-12-06
 

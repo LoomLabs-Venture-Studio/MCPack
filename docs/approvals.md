@@ -35,7 +35,10 @@ An approval is for one tool server and one account. In proxy mode, when MCPack s
 
 - **The approver** sees the hold leave the waiting ones with a `hold.expired` event. Its view has the status `expired` and `refusal: 'upstream_changed'`, and a late decision is answered `already_decided`.
 - **The agent** gets, at its check-back: `This call did not run. The tool server it was held for, or MCPack's access to it, has changed. Call the tool again to ask for a new approval.` A plan that ended is refused as one that isn't valid, and the agent declares again.
-- **A run already going** settles as usual. A dead letter can still be settled, but not run again while the server differs (`refusal: 'upstream_changed'`).
+- **Asking again works at once.** What ended stops counting toward the person's open plans, waiting holds and above-cap requests of the day. The creation rate and the deployment-wide count stay. A hold that is denied, or expires by itself, still counts until its original end.
+- **A run already going** settles as usual.
+- **A dead letter can still be settled,** as done or not done, but not run again while the server differs. `redispatch` answers `{ ok: true, status: 'uncertain', refusal: 'upstream_changed' }`, with a `dead_letter` record that names `hold.upstream_changed`. Once the old server and credential are back, under a higher generation, it can be run again, unless it was made under a plan: that plan has ended too.
+- **After a key change,** an approval can end without its own record or event, and then still counts toward the limits ([which key changes](journal.md#which-key-changes-cost-a-record)).
 
 **When MCPack can't tell whether a hold or plan was recorded.** A call that would be held, or a `declare_intent`, whose commit didn't resolve (a durable-wait timeout, a journal failure) answers `UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run. (decision <id>)`. It gives no advice to retry, because the batch may still land as an ordinary hold or plan: look for the hold in the approver API before repeating a call. It writes no record of its own.
 
