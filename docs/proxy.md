@@ -85,6 +85,23 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 
 If the upstream exits after startup, MCPack doesn't restart it, and every call then fails until you restart the deployment. A call of a tool without a rulebook entry fails as `Tool "<name>" failed: …`. A call of a tool with one gets no answer: it is recorded as uncertain (`quota.uncertain_error`), its usage reserved for an operator to release, or as failed and released (`quota.failed_error`) for a tool without side effects. A run on approval that was going when the upstream exited becomes a dead letter with error class `lost_reply`. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again.
 
+## When the tool server or its credential changes
+
+Waiting approvals and open plans are bound to the upstream they were made for. At the first start with another **command, argument, `cwd`, listed variable (its name or its value, and `PATH`) or secret value**, MCPack ends them before it serves anything, and says how many:
+
+```
+MCPack: ended 2 call holds, 1 plan: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.
+```
+
+- **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed, and another `id`.
+- **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
+- **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
+- **Holds and plans of an earlier development build,** which don't say which upstream they were made for, end once with `hold.legacy` and `plan.legacy`.
+
+**What MCPack can't see.** An account changed behind the same command and secret; an account named in a file the upstream reads itself; and one chosen by the working directory when `cwd` isn't given. Such a change ends nothing: deny what is waiting yourself.
+
+What approvers and agents see is in [approvals](approvals.md#when-the-tool-server-changes).
+
 ## With a rulebook
 
 Proxy mode keeps plans, holds and approvals in [the journal](journal.md), as build and wrap mode do. A deployment with a rulebook or a `riskEngine` needs `journal.dir`, the deployment keys and a [manifest](manifest.md): the rulebook goes in the manifest (an inline `config.rulebook` is refused in enforce mode), and the manifest pins the upstream's tools under its `id`. When an upstream upgrade changes a tool's input schema or description, startup stops with the entry to review and paste ([tool pins](manifest.md#tool-pins)). Without `journal.dir`:

@@ -75,7 +75,7 @@ MCPack: manifest.deployment.generation must be a positive integer, raised with e
 
 The manifest hash is `sha384:` followed by the lowercase hex SHA-384 of the file's canonical JSON (keys sorted, no whitespace). Reformatting the file or reordering its keys doesn't change it; changing any value does, including the order of `tools`.
 
-The **policy hash** that plans, holds and evidence records carry stays the hash of the rulebook alone, so editing the tool list or the generation doesn't invalidate open plans. Like every digest in MCPack it is `sha384:` and 96 lowercase hex digits; a deployment with a risk engine and no rulebook uses the hash of `null`.
+The **policy hash** that plans, holds and evidence records carry stays the hash of the rulebook alone, so editing the tool list or the generation doesn't invalidate open plans. **Changing the tool server does:** in proxy mode, waiting approvals and open plans are bound to the upstream's command, arguments, variables and secrets, and end at the first start with another one ([proxy mode](proxy.md#when-the-tool-server-or-its-credential-changes)). Like every digest in MCPack it is `sha384:` and 96 lowercase hex digits; a deployment with a risk engine and no rulebook uses the hash of `null`.
 
 ## Tool pins
 

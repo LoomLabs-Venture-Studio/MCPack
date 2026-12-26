@@ -500,10 +500,24 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 
 ### Phase 21B (in progress)
 
+#### Added
+
+- **Approvals end when the tool server changes (proxy mode).** Every hold and plan is bound, by a keyed digest that stays in the journal, to the upstream's command, arguments, `cwd`, variables and secret values. At the first start with another one, each hold still waiting and each open plan ends before anything is served, with its record (`hold.upstream_changed`, `plan.upstream_changed`), its `hold.expired` event and one operator line. A run on approval, a re-dispatch and a call under a plan are refused for the same reason. Until now an approval given for one account could run on another. See [proxy mode](./docs/proxy.md#when-the-tool-server-or-its-credential-changes).
+
+#### Changed
+
+- **`HoldRefusal` gains `'upstream_changed'`,** and a plan hold's `HoldView` can have a `refusal`. Code that switches over every value needs the new one.
+- **A proxy's holds and plans from an earlier development build end once,** as `hold.legacy` and `plan.legacy`: they don't say which upstream they were made for. An item past its expiry is no longer ended by that pass; the sweep expires such a hold as any other.
+- **Stored holds and plans are larger,** by up to 154 and 186 bytes, so a plan or a hold at the 16,384-byte record limit is refused that much earlier. A tool at its largest with worst-escaped role names now starts with up to 3 `alsoApprovedBy` roles, not 4.
+
 #### Fixed
 
 - **Calls that fail together all get their usage back.** A settlement changes the plan's and the windows' shared records by compare-and-set, and gave up after 16 tries. When many calls of one plan or cap failed at once (an upstream that died, for example), only 16 got their usage back; the rest kept it, got no final record, and couldn't be released by an operator. A settlement that loses to another one is now tried again until it commits. It ends early only when the journal refuses it for another reason or the gate is closing, and its usage then stays reserved, as after a crash. One copy settles calls that share a plan or a window one after another, and they share the journal's flushes. This covers direct calls, late results, an operator's release, runs on approval and dead-letter actions, in build, wrap and proxy mode. Records, rule IDs and texts are unchanged.
 - **A settlement another copy's write displaced after it was queued is made again.** A failed call's usage, or a late result, was queued without waiting for the disk, and was lost silently when another copy wrote to the same plan, window or operation first.
+
+#### Known limits
+
+- **MCPack can't see every change of account** behind a stdio upstream: one named in a file the upstream reads itself, or chosen by the working directory when `cwd` isn't given, ends nothing.
 
 ## [1.1.1] - 2026-12-06
 

@@ -876,6 +876,13 @@ Stage 7 runs the built-in rule engine and then the configured `riskEngine`. Eith
 
 **Stored records are versioned.** Call holds, plan holds and plans written by 21A are `v: 2`. A `v: 1` record, written by an earlier development build of 2.0, can't say how many engines held it. So at the first start of a 21A build, before serving, such a call hold that is pending or approved is expired with **`hold.legacy`** (its sealed request deleted), a pending plan hold with **`plan.legacy`**, and a pending or approved plan is closed with `plan.legacy`. A hold already running or uncertain is left to settle. A plan the pass missed is refused `plan.legacy` at its call. A content-key switch at that start ends such items with the same records. A `v: 1` hold read after the pass grants its alternates only under the rule's own role, and a run of one that reaches the re-check ends `rules.other_hold`.
 
+**Bound to the tool server (21B).** In proxy mode every call hold, plan hold and plan also stores a `binding`: a keyed digest, under the content key, of what decides where a call goes and as whom. For a stdio upstream that is its command, arguments, `cwd`, forwarded variables and secret values. In build and wrap mode it is `null`. The records stay `v: 2`, and the binding never leaves the journal: it isn't in evidence, a statement, an event or a view.
+
+- **At each start with a journal, in both modes,** after the copy's `writer` record and before it serves, a pending call hold or plan hold whose binding isn't this copy's is expired (`hold.upstream_changed`, `plan.upstream_changed`), and a pending or approved plan closed (`plan.upstream_changed`), each with its record in the same batch. An item past its expiry is left alone, and a running or uncertain hold is left to settle. In proxy mode an item without a `binding`, from an earlier development build, ends as `hold.legacy` or `plan.legacy`.
+- **An ended hold keeps `refusal: 'upstream_changed'`,** a call hold and a plan hold alike, and its `HoldView` shows it. `HoldRefusal` has that value from 21B on.
+- **A second lock.** A run on approval or a re-dispatch compares the hold's binding just before its policy hash, and is refused `upstream_changed` (rule `hold.upstream_changed`) when they differ. A call under a plan with another binding is refused with the hint for an expired plan (rule `plan.upstream_changed`).
+- **A start that can't end an item is refused,** and so is one that reads a newer generation while it ends them.
+
 **Journal format 2.** Every batch a 21A copy writes is journal format 2; a build that doesn't know it refuses the file at start, naming the format, and its writes fail at the catch-up. 21A reads formats 1 and 2.
 
 ## 7. The approver API and listener
@@ -1505,6 +1512,7 @@ The operator's view (the reserves, the causes, the log line, `refusedD9`) is in 
 - **Rule IDs and fact names** are [DOCUMENTED] with one rule: 2.x may add them, never rename or remove them, and a reader must ignore ones it doesn't know.
 - **The catalogue** is [docs/evidence-rules.md](evidence-rules.md) ("Evidence vocabulary"): every rule ID core writes, with its phase or phases and its meaning; the templates that build some of them, such as `raw_scan.<reason>` and `hold.<outcome>`; the reserved prefixes and IDs (§3.4); and every built-in fact name. Four rule IDs were renamed before 2.0.0 freezes them; the catalogue lists the new names.
 - **Phase 21A's rule IDs** are in the catalogue and in the same freeze: `hold.approvers_incompatible`, `plan.approvers_incompatible`, `hold.too_many_rules`, `hold.request_too_large`, `rules.other_hold`, `hold.legacy`, `plan.legacy`, `plan.watch_only`, and the D9 causes `evidence.buffer_full`, `journal.disk_low`, `journal.failed`, `journal.durable_timeout` and `journal.superseded` on a call's `denied` record.
+- **Phase 21B's rule IDs** so far: `hold.upstream_changed` and `plan.upstream_changed`.
 - **Deployment text is outside it.** A rulebook's own rule IDs and a configured engine's rule IDs are deployment text. They appear as written, and they are not in the frozen list.
 - **The test that pins it.** `test/evidence-vocabulary.test.ts` collects every rule ID and template from `src/`, and fails:
   - when the catalogue lacks one;
