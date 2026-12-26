@@ -61,7 +61,7 @@ export async function startHttpsUpstream(options: ServerOptions, extra: Readonly
   server.on('connection', (socket: Socket) => {
     const { remotePort } = socket;
     sockets.set(remotePort, socket);
-    socket.on('close', () => sockets.delete(remotePort));
+    socket.on('close', () => sockets.get(remotePort) === socket && sockets.delete(remotePort)); // The port may be in use again.
     socket.on('error', () => {});
   });
   server.on('tlsClientError', () => {});
