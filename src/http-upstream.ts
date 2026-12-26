@@ -72,11 +72,8 @@ const RESERVED_PREFIXES: readonly string[] = ['Proxy-', 'Mcp-'];
 
 /** The plain names that are credential-like (§1.2). */
 const CREDENTIAL_NAMES: ReadonlySet<string> = new Set(
-  (
-    'key apikey accesskey secretkey privatekey token apitoken accesstoken authtoken idtoken refreshtoken bearer ' +
-    'bearertoken auth authorization secret clientsecret apisecret password passwd pwd pass credential credentials ' +
-    'sig signature jwt pat cookie session sessionid'
-  ).split(' '),
+  // One literal: the IE-2 guard (test/guards.test.ts) allows exactly this string.
+  'key apikey accesskey secretkey privatekey token apitoken accesstoken authtoken idtoken refreshtoken bearer bearertoken auth authorization secret clientsecret apisecret password passwd pwd pass credential credentials sig signature jwt pat cookie session sessionid'.split(' '),
 );
 /** `headers` also refuses a plain name with one of these endings. */
 const CREDENTIAL_ENDINGS: readonly string[] = ['key', 'token', 'secret', 'password', 'signature'];
@@ -384,6 +381,8 @@ function parseCaPem(bytes: Buffer): { certificates: string[] } | { reason: strin
     } catch {
       return unreadable;
     }
+    // The block holds its certificate and nothing behind it: a second one there would be dropped without a word.
+    if (!Buffer.from(block.join(''), 'base64').equals(certificate.raw)) return unreadable;
     if (!certificate.ca) return { reason: `holds a certificate that isn't a CA's (block ${index + 1})` };
     certificates.push(certificate.toString());
   }

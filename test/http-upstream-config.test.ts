@@ -314,6 +314,22 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
   });
 });
 
+describe('the configuration snapshot reads an upstreams array once', () => {
+  it('takes the copy made under an earlier key', () => {
+    let reads = 0;
+    const list = Object.defineProperty([] as unknown[], '0', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return entry();
+      },
+    });
+    const snapshot = snapshotConfig({ journal: { shared: list }, upstreams: list }) as { journal: { shared: unknown }; upstreams: unknown };
+    expect(reads).toBe(1);
+    expect(snapshot.upstreams).toBe(snapshot.journal.shared);
+  });
+});
+
 describe('HU-C2: the files (§1.4, §1.5)', () => {
   const secret = (path: string, scheme?: string): Record<string, unknown> => ({
     secretHeaders: { Authorization: { file: path, ...(scheme === undefined ? {} : { scheme }) } },
@@ -461,6 +477,18 @@ describe('HU-C3: the CA file (§1.5)', () => {
     const path = await file(content());
     const error = await refusal(() => readHttpUpstreamFiles(parsed({ caFile: path })));
     expect(error.message).toBe(`MCPack: upstream "remote": the CA file (${path}) ${reason}; see docs/proxy.md.`);
+  });
+
+  it.each<[string, (der: Buffer) => Buffer]>([
+    ['two certificates in one block', (der) => Buffer.concat([der, new X509Certificate(otherCa).raw])],
+    ['a certificate with a few bytes behind it', (der) => Buffer.concat([der, Buffer.from([1, 2, 3, 4])])],
+    // OpenSSL takes a SEQUENCE behind a certificate as trust data and reads the block without complaint.
+    ['a certificate with an empty sequence behind it', (der) => Buffer.concat([der, Buffer.from([0x30, 0x00])])],
+  ])('refuses %s', async (_name, pack) => {
+    const body = pack(new X509Certificate(ca).raw).toString('base64').replace(/.{64}/g, '$&\n');
+    const path = await file(`${otherCa}-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`);
+    const error = await refusal(() => readHttpUpstreamFiles(parsed({ caFile: path })));
+    expect(error.message).toBe(`MCPack: upstream "remote": the CA file (${path}) ${unreadable(2)}; see docs/proxy.md.`);
   });
 
   it('hands on its own re-encoding of each certificate, as many as it counted', async () => {

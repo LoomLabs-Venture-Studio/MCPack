@@ -138,6 +138,9 @@ function copyUpstreams(value: unknown, seen: Map<object, unknown>): unknown {
   const label = 'config.upstreams';
   if (!unnamed(label, () => Array.isArray(value))) return unnamed(label, () => copyValue(value, label, false, seen, 0));
   const list = value as unknown[];
+  // Already copied under an earlier key: not read again.
+  const known = seen.get(list);
+  if (known !== undefined) return known;
   const length = unnamed(label, () => list.length);
   const copy = new Array<unknown>(length);
   seen.set(list, copy);
