@@ -997,7 +997,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
         outcome: 'allow', planId, now, facts: watch?.wouldBe?.stage === 'arguments' ? null : factsOf(ring, call), ...args,
-        // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21B).
+        // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21C).
         ...(phase === 'authorized'
           ? {
               scores: call.scores,

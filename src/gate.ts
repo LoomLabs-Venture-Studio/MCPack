@@ -1117,7 +1117,7 @@ export function createGate(opts: GateOptions): Gate {
         : backend.call(call.tool, args, ctx, callerKeys));
       // The result's `_meta` (21A-24a; draft 3.7, A-15), filtered here, where every backend call passes (the live
       // dispatch, a call without a settler, the run on approval), before anything else reads the result; whether it is
-      // MCPack's own no-answer failure is read from the original first. Hook point (21B; draft 0.5 item 2): the
+      // MCPack's own no-answer failure is read from the original first. Hook point (21C; draft 0.5 item 2): the
       // response hook's projection and fingerprints read this filtered result.
       return filteredResult(result);
     } catch (error: unknown) {
