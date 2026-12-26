@@ -82,6 +82,8 @@ All ten met on 2026-12-09, pending the board's merge; test and doc references pe
 
 - [ ] **REQ-v2-response-hook**: Tool results pass to the engine's response detectors, which can only raise a score; a per-principal session drift score is kept.
 - [x] **REQ-v2-watch-mode**: Watch-only mode scores and records everything and blocks nothing on risk; identity and role checks still apply, and the call forwarded upstream is byte-identical to a run with the gate off.
+- [ ] **REQ-v2-http-upstreams**: Proxy mode fronts a remote MCP server at a fixed HTTPS URL, in watch and enforce mode; the credential never reaches the agent, an evidence record or a log.
+- [ ] **REQ-v2-upstream-user**: A tool server can run as its own OS user, which can't read the gate's keys or read or write its journal.
 - [ ] **REQ-v2-cross-tool-rules**: A mechanism for rules about data copied from one tool's result into another tool's arguments; specific detectors are adapters.
 - [ ] **REQ-v2-invariant-properties**: Property tests show four invariants: scores never decrease, floors hold, hard rules dominate, and a session's reach (tools and data classes touched) never shrinks.
 - [ ] **REQ-v2-adr004-freeze**: ADR-004 is frozen for 2.0.0 once the last hook (responses) is in.
@@ -306,11 +308,13 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 | REQ-v2-conformance-suite | Phase 20 | Met (board merge pending) |
 | REQ-v2-e2e-example | Phase 20 | Met (board merge pending) |
 | REQ-v2-adr004-v1 | Phase 20 | Met (board merge pending) |
-| REQ-v2-response-hook | Phase 21B | Pending |
+| REQ-v2-http-upstreams | Phase 21B | Pending |
+| REQ-v2-upstream-user | Phase 21B | Pending |
+| REQ-v2-response-hook | Phase 21C | Pending |
 | REQ-v2-watch-mode | Phase 21A | Met (merged 2026-12-23, PR #12) |
-| REQ-v2-cross-tool-rules | Phase 21B | Pending |
-| REQ-v2-invariant-properties | Phase 21B | Pending |
-| REQ-v2-adr004-freeze | Phase 21B | Pending |
+| REQ-v2-cross-tool-rules | Phase 21C | Pending |
+| REQ-v2-invariant-properties | Phase 21C | Pending |
+| REQ-v2-adr004-freeze | Phase 21C | Pending |
 | R-34 | Phase 21A | Met on Linux (merged 2026-12-23, PR #12); macOS deferred, issue #13 |
 | FU-14 | Phase 21A | Met (merged 2026-12-23, PR #12) |
 | FU-15 | Phase 21A | Met (merged 2026-12-23, PR #12) |

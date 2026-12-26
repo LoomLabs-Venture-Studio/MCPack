@@ -1133,7 +1133,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               }
               if (decision.outcome === 'hold') held ??= decision;
             }
-            // Hook point (21B): the response hook's scores join these on `completed`.
+            // Hook point (21C): the response hook's scores join these on `completed`.
             staged = withScores(staged, scored);
           }
           // Stage 8 runs after the turn: a hold reserves nothing.

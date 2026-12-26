@@ -59,7 +59,8 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (merged to `main` 2026-12-11, PR #4)
 - [x] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once (merged to `main` 2026-12-12, PR #9)
 - [x] **Phase 21A: Separate-user enforcement, watch mode and `_meta`** - Enforce mode only with a separate OS user (else watch, one mode per deployment); watch-only mode; `_meta` forwarded under rules (merged to `main` 2026-12-23, PR #12; the release guard's last switch waits for the judged latency runs)
-- [ ] **Phase 21B: Response hook, sessions and cross-tool rules** - Responses can only raise risk; per-person sessions; cross-tool data flow; the four guarantees; ADR-004 frozen for 2.0.0
+- [ ] **Phase 21B: Remote tool servers** - Proxy mode to a remote MCP server over HTTPS; a tool server that runs as its own OS user, without the gate's keys or journal
+- [ ] **Phase 21C: Response hook, sessions and cross-tool rules** - Responses can only raise risk; per-person sessions; cross-tool data flow; the four guarantees; ADR-004 frozen for 2.0.0
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
 
 ## Phase Details
@@ -329,25 +330,33 @@ Independent-review fixes (D-20-21), three rounds:
 **Carry from Phase 19** (the board's release-guard decision, 2026-12-10; `19-PHASE-GATE.md` "Release guard decision"): once the separate-OS-user start-up check of success criterion 2 is built and tested, set `package.json` `mcpack.sameUserCheckReady` to `true`, with the board's OK (after the macOS live run; the WSL run isn't required, board 2026-12-22), and change `test/release-guard.test.ts`'s case for the repository in the same commit. Until then the release guard refuses to publish.
 **Plans**: TBD
 
-### Phase 21B: Response hook, sessions and cross-tool rules
-**Goal**: Responses can raise the risk of a person's session, data copied between tools is caught, the four guarantees are proven, and ADR-004 is final for 2.0.0.
+### Phase 21B: Remote tool servers
+**Goal**: MCPack can stand in front of a remote MCP server over HTTPS, and a tool server can run as its own OS user, unable to reach the gate's keys or journal.
 **Depends on**: Phase 21A
-**Requirements**: REQ-v2-response-hook, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze
-**Board decisions**: answers Q8 to Q11 and Q13 (`21-CONTEXT.md`) apply here; its own contracts draft and review rounds. If its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the fallback (board's call then).
-**Agent identity review** (board, 2026-12-16): before ADR-004 is frozen, 21B's contracts draft answers whether `Principal` and the evidence records need an agent field, apart from the person (`userKey`) and quota (`quotaKey`) keys, for agents with their own identity (Anthropic's Workload Authorization Grant and agent identity tokens). Changes of shape land before the freeze; additions can wait for 2.x. Input: `.planning/AGENT-IDENTITY-SPIKE.md`.
+**Requirements**: REQ-v2-http-upstreams, REQ-v2-upstream-user
+**Split** (board, 2026-12-26): the former Phase 21B is now 21B (this) and 21C (the response hook, sessions, cross-tool rules and the freeze). Each has its own contracts draft, signed by the board before code. Both ship in 2.0.0. Records written before that date say "21B" for either part.
 **HTTP upstreams** (board, 2026-12-16): the lead item of 21B's contracts draft. Proxy mode connects to a remote MCP server at a fixed URL over the MCP HTTP transport (hosted servers, a server in a container or on another machine), not only to a local stdio program. The draft settles: HTTPS only and no redirects; the URL in root's config; the upstream credential (a token or API key sent in a header) held in the gate's private files, sent only to that URL, never logged and never seen by the agent; the `upstream` enforce check for a URL upstream (the URL and the credential file's owner and mode; no program checks); at-most-once runs against a server MCPack can't make deduplicate (a dropped connection is an uncertain run for the operator, as today); `mcpack manifest pins` from a URL; and a local HTTPS test server so the example and CI cover it without real credentials. OAuth sign-in flows with a consent screen are a later step. Deferred to 2.1 in Phase 18 (18-18); moved into 2.0 by the board.
 **A separate user for the tool server** (board, 2026-12-22): the tool server can run as its own OS user, without access to the gate's keys or journal. Today a stdio upstream is spawned as the gate's own user, so a compromised or misled tool server can reach both. The contracts draft settles it together with HTTP upstreams (a server started separately under its own user and reached by URL is one way) and says what a stdio upstream gets.
+**Success Criteria** (what must be TRUE):
+  1. A proxy deployment fronts a remote MCP server over HTTPS in watch and enforce mode, with the credential never reaching the agent, an evidence record, or a log; the example and CI run it against a local HTTPS test server.
+  2. A documented deployment runs the tool server as its own OS user, and a CI test shows that user can't read the gate's keys or read or write its journal.
+**Plans**: TBD
+
+### Phase 21C: Response hook, sessions and cross-tool rules
+**Goal**: Responses can raise the risk of a person's session, data copied between tools is caught, the four guarantees are proven, and ADR-004 is final for 2.0.0.
+**Depends on**: Phase 21B
+**Requirements**: REQ-v2-response-hook, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze
+**Board decisions**: answers Q8 to Q11 and Q13 (`21-CONTEXT.md`) apply here; its own contracts draft and review rounds. If its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the fallback (board's call then).
+**Agent identity review** (board, 2026-12-16): before ADR-004 is frozen, 21C's contracts draft answers whether `Principal` and the evidence records need an agent field, apart from the person (`userKey`) and quota (`quotaKey`) keys, for agents with their own identity (Anthropic's Workload Authorization Grant and agent identity tokens). Changes of shape land before the freeze; additions can wait for 2.x. Input: `.planning/AGENT-IDENTITY-SPIKE.md`.
 **Success Criteria** (what must be TRUE):
   1. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
   2. The cross-agent data-flow tests pass: grouped agents are caught, the ungrouped gap is shown and documented.
   3. ADR-004 is final for 2.0.0.
-  4. A proxy deployment fronts a remote MCP server over HTTPS in watch and enforce mode, with the credential never reaching the agent, an evidence record, or a log; the example and CI run it against a local HTTPS test server.
-  5. A documented deployment runs the tool server as its own OS user, and a CI test shows that user can't read the gate's keys or read or write its journal.
 **Plans**: TBD
 
 ### Phase 22: Hardening, docs and the 2.0.0 release
 **Goal**: The release is audited, documented and published.
-**Depends on**: Phase 21B
+**Depends on**: Phase 21C
 **Requirements**: REQ-v2-threat-audit, REQ-v2-perf-verify, REQ-v2-docs, REQ-v2-migration-guide, REQ-v2-core-zero-deps, REQ-v2-v11-maintenance, REQ-v2-publish
 **Success Criteria** (what must be TRUE):
   1. The threat model is updated from Phases 17–21 and the `/gsd-secure-phase` audit passes; the gate's inputs (tool calls, `declare_intent`, the approver API, raw ingress) are fuzzed.
@@ -420,7 +429,8 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 19. Sealed policy, shared journal and evidence | v2.0 | 18/18 | Complete; merged to `main` (PR #4) | 2026-12-11 |
 | 20. Adapter conformance and end-to-end example | v2.0 | 16/16 | Complete; merged to `main` (PR #9) | 2026-12-12 |
 | 21A. Separate-user enforcement, watch mode and `_meta` | v2.0 | 39/39 | Complete; merged to `main` (PR #12) | 2026-12-23 |
-| 21B. Response hook, sessions and cross-tool rules | v2.0 | 0/TBD | Not started | - |
+| 21B. Remote tool servers | v2.0 | 2/14 | Contracts signed, building | - |
+| 21C. Response hook, sessions and cross-tool rules | v2.0 | 0/TBD | Not started | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
 
 ## Backlog

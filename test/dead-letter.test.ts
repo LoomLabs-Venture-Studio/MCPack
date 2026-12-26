@@ -1042,9 +1042,15 @@ describe('re-dispatching a dead letter', () => {
     expect(await f.act(OPERATOR, holdId, { action: 'settle_done', attestation: 'c2lnbmVk' })).toEqual({ ok: true, status: 'completed' });
     expect((await f.fresh('dead_letter'))[0]!.approval!.attestation).toBe('c2lnbmVk');
 
-    // Every hold write conflicts: the action gives up.
+    // Another writer changes the hold just before every hold write, so each conflicts: the action gives up.
     let conflict = false;
-    const g = fixture({ wrap: (memory) => around(memory, async (batch) => (conflict && Object.keys(batch.put).some((k) => k.startsWith('hold/')) ? { ok: false, conflict: 'version:hold' } : undefined)) });
+    const g = fixture({
+      wrap: (memory) =>
+        around(memory, async (batch) => {
+          const hold = Object.keys(batch.put).find((k) => k.startsWith('hold/'));
+          if (conflict && hold !== undefined) await memory.commit({ put: { [hold]: (await memory.get(hold))!.value } });
+        }),
+    });
     const stuck = await g.deadLetter();
     conflict = true;
     await expect(g.act(OPERATOR, stuck.holdId, { action: 'settle_done' })).rejects.toThrow(/kept changing/);

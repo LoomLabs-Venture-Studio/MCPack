@@ -714,13 +714,15 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     }
     // An uncertain execution's operation is still reserved (they change together, and nothing but
     // this action releases a hold's operation). Done commits the reservation; not done releases it
-    // into the windows it was charged to, never the current one (red team RT-13).
+    // into the windows it was charged to, never the current one (red team RT-13). It is tried again only while the
+    // hold and its log are as this action was decided on; once either moved, the action is decided again.
+    const asDecided = async (of: string, expected: number): Promise<boolean> => ((await store.get(of, { fresh: true }))?.version ?? 0) === expected;
     const ok = await quotas.settleOperation({
       opKey: execution.opKey,
       now,
       change: (o) => ({ ...o, status: done ? 'completed' : 'released' }),
       usage: () => (done ? 'keep' : 'release'),
-      extra: async () => ((await store.get(key, { fresh: true }))?.version === version ? parts : undefined),
+      extra: async () => ((await asDecided(key, version)) && (await asDecided(actionKeyOf(key), log.version)) ? parts : undefined),
     });
     if (ok === 'unavailable') return JOURNAL_UNAVAILABLE;
     return ok ? { ok: true, status: next.status } : undefined;

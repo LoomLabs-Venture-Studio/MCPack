@@ -207,4 +207,4 @@ A failure goes to the board before the release: with the record file, the check 
 
 ## 5. The cross-agent part
 
-**This part comes with 21B** (the cross-agent rules of the second half of Phase 21). It will be added here: its servers, its checks, each with a gate-off control, and what to capture. Until then this page covers the `_meta` design only.
+**This part comes with 21C** (the cross-agent rules of the last part of Phase 21). It will be added here: its servers, its checks, each with a gate-off control, and what to capture. Until then this page covers the `_meta` design only.

@@ -450,3 +450,23 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 - [x] The startup refusal of capital letters in `allowedHosts` and `allowedOrigins` stays (decision 10 of 2026-12-19).
 - [x] README, `docs/docs.md`, `docs/enforce-mode.md`, `docs/enforce-live-run.md` (its pinned install), `packages/mcpack-oidc/README.md`, CLAUDE.md and the CHANGELOG's upgrade notes name `^2.4.0` as the requirement; install commands may recommend 2.6.0. Historical records under `.planning/` keep the version they were run on.
 - [x] The full suite, the rc18, rc19 and rc21a self-checks and `npm run example:e2e` pass on 2.6.0, and the suite on the 2.4.0 floor in CI. This lands before the macOS live run and the judged latency runs, so both measure what ships; the `a58cc87` comparison runs on its own lockfile (SDK 2.4.0), and the gate record says so.
+
+## Board decision: 21B is split into 21B and 21C (2026-12-26)
+
+"yes split it and start the remote tool server design". **21B** is remote tool servers: HTTP upstreams, and a tool server that runs as its own OS user. **21C** is everything else that was in 21B: the response hook, sessions, cross-tool rules, the four guarantees, the agent-identity review and the ADR-004 freeze (answers Q8 to Q11, Q13 and Q15 apply to 21C). Each part has its own contracts draft, which the board signs before any code. Both ship in 2.0.0. Why: the parts don't depend on each other; 21C has answers and an old draft while remote tool servers had no design; and a delay in cross-tool rules can't hold up remote tool servers. Records written before this date say "21B" for both.
+
+## Board decision: a changed server or credential cancels waiting approvals (2026-12-26)
+
+"cancel them". When the operator changes an upstream's URL or credential, holds that are waiting, or approved and not yet run, are ended and the agent must ask again. The cost, accepted: replacing a key for the same account means approving again. Details, and what the 21B draft still has to settle, are in `21B-REVIEW-RULINGS.md`.
+
+## Board decision: the 21B contracts are signed (2026-12-26)
+
+"sign, start". The board signed `21B-CONTRACTS-DRAFT.md` with the recommendation, option (a), in all seven decisions; its §13 lists what the signature covers. The board was told that some cancelled items get no evidence record of their own if MCPack's own keys changed too, that the last corrections had no second review, and the rough build cost ($210 to $440 across 14 PRs).
+
+1. A tool server on the same machine uses HTTPS too.
+2. Servers MCPack starts itself stay as they are in 2.0, and the docs say plainly that they can read MCPack's keys.
+3. A call that was certainly never sent is recorded as such and its usage given back; a used approval must be asked for again.
+4. A new connection for every call.
+5. A server on the same machine that accepts calls without the right login refuses startup; elsewhere it prints a warning.
+6. When the remote server ends the session, MCPack opens a new one if the tools are unchanged.
+7. "Cancel them" also covers agents' plans and servers MCPack starts itself.
