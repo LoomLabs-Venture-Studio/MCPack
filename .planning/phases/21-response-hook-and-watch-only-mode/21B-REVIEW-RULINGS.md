@@ -25,6 +25,8 @@ Three independent reviews of `21B-CONTRACTS-DRAFT.md` at `e2d9f99`: Opus ("sign 
 17. **Amendments:** list every signed passage that changes, the widened `upstreams` type included (O-S4, C27, G15).
 18. **Build plan** (O-M6, C27): `transport: 'http'` stays refused until outcomes, sessions and the enforce check are all in. Split PR 3. Re-estimate.
 19. **Tests** for each of the above (G21, C).
+20. **Scheme prefix and the pins command** (G18; added after the first version: the lead had missed them). A credential file is refused when it starts with its scheme, without regard to case, followed by one space (0x20): `bearer abc` is refused, `Bearer9f` is not. With `manifest pins --url`, `--timeout-ms` limits the whole run, not each request, and a malformed, reserved, duplicate or more-than-8 `--secret-header` exits 2. A test for each.
+21. **Where the `declared` detail can be seen** (G20; added after the first version: the lead had missed them). Confirm it in the code and state it exactly. Ruling 11's printed line must reach the operator at startup, and not only be in the detail. A test.
 
 ## For the board
 
@@ -49,4 +51,5 @@ Three independent reviews of `21B-CONTRACTS-DRAFT.md` at `e2d9f99`: Opus ("sign 
 - **The board's "approved and not yet run" doesn't exist as a state for a held call.** The approval and the start of the run are one journal batch, so a hold is either still waiting or already running (draft §5.5).
 - **Ruling 16, PEM parsing, matters more than it seemed.** Shown: after one unreadable block, Node silently ignores every certificate behind it.
 - **The own-record promise has one exception.** If the content key is switched at the same start as the server, and the old key isn't loaded, MCPack can't tell whether the server changed. Those approvals still end, as they do at any key switch today, without the new record (draft §5.5).
+- **Ruling 21: no operator sees the `declared` detail of an HTTP upstream.** The gate's startup line leaves it out, and `mcpack enforce check` doesn't run the `upstream` check: it prints `upstream not run here` (`src/enforce/cli.ts:71-75`). So the printed line of ruling 11 is the only thing that tells the operator, and the draft says who prints it and when (§5.1).
 - **Ruling 7's 400 case** still rests on public reports that a reviewer read. The SDK's own server answers 404 for an unknown session.

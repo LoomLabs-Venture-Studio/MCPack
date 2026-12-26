@@ -273,7 +273,7 @@ Each failure refuses startup with `MCPack: upstream "<id>": secret file <n> (<pa
 - `is under 8 bytes`: a tiny value is a mistake, and searching replies for it (§4.3) would withhold ordinary ones;
 - `holds a character a header can't carry`: only 0x20 to 0x7E are allowed;
 - `starts or ends with a space`;
-- `already starts with its scheme`: the content starts with the scheme and a space, without regard to case. `Bearer9f…` with the scheme `Bearer` is fine.
+- `already starts with its scheme`: the content starts with the entry's `scheme`, compared without regard to case, followed by a space (0x20). With the scheme `Bearer`, `bearer abc` is refused and `Bearer9f…` is not.
 
 ### 1.5 The CA file
 
@@ -657,8 +657,9 @@ The check runs before anything starts, so it doesn't use the network. For an HTT
 
 - **`upstreamCode` isn't required** when the only upstream is HTTP. If it is given, its paths are judged as today. `judgeUpstreams` (`src/enforce/checks/upstream.ts:483`) decides this before its test for a missing `upstreamCode` (line 488), which also catches watch mode.
 - **The status is `declared`, never `pass`,** in enforce mode and in watch mode's report: MCPack can't see what the server runs.
-- **The detail [DOCUMENTED]:** `upstream "<id>" is a server at <origin>; MCPack can't see what it runs`. `<origin>` is `https://host[:port]`, at most 128 characters. Without `secretHeaders` it ends with `; no credential is sent`. The startup line prints only `upstream declared` (`src/enforce/report.ts:64`), so the detail is on `EnforceCheckResult` alone.
-- **No statement in `config.enforce.declaration` covers this,** and none is added. `toolsCannotActAsGateUser` is about acting as the gate's OS user; it says nothing about code MCPack can't see or an agent that calls the server directly. A new statement would be copied from an example without a thought. Instead, every start in enforce mode with an HTTP upstream prints §7.6's first line.
+- **The detail [INTERNAL]:** `upstream "<id>" is a server at <origin>; MCPack can't see what it runs`. `<origin>` is `https://host[:port]`, at most 128 characters. Without `secretHeaders` it ends with `; no credential is sent`.
+- **No operator sees that detail,** so nothing may rely on it. The startup line of either mode prints only `upstream declared` (`checkItem`, `src/enforce/report.ts:64-65`). `mcpack enforce check` prints details for the checks it runs, but `upstream` isn't one of them: it prints `upstream not run here: …` (`src/enforce/cli.ts:71-75`). The detail stays on the internal `EnforceCheckResult`, for tests and for a later report.
+- **No statement in `config.enforce.declaration` covers this,** and none is added. `toolsCannotActAsGateUser` is about acting as the gate's OS user; it says nothing about code MCPack can't see or an agent that calls the server directly. A new statement would be copied from an example without a thought. Instead, **every copy prints §7.6's first line at every start in enforce mode** with an HTTP upstream. `startProxy` prints it itself, before the login test and so before any request, through the operator log (`evidenceIo.log`, by default `console.error`): on stderr, never on stdout, and also when the start is refused later. It is a line of its own, not part of the check's report.
 
 **What nothing here can judge**, listed in `docs/enforce-mode.md`: which code the server runs, who controls it and whether it changes; which user it runs as; whether the agent can reach it some other way (§5.3 finds some mistakes); and whether opening a session or listing tools has side effects, which 21A already forbids.
 
@@ -896,8 +897,9 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
 - `--secret-header Authorization:Token=/path` sends `Authorization: Token <content>`; without `:<scheme>` the file's content is sent as it is. `--bearer <file>` is short for `Authorization:Bearer`.
 - The URL, headers and files follow §1's rules, and the connection and the list §2's, through the same code as the gate. No login test runs.
 - Run it as the gate's user, because the credential file must belong to the user who reads it.
-- `--timeout-ms` (1 to 600,000, default 30,000) is the limit for the whole run and replaces §2.6's 30 s. For the first form it stays a limit per request.
-- `--url` can't be combined with `--tools`, `--env` or a command after `--`. The other new options need `--url`. The same header twice, a malformed option or a bad URL exits 2.
+- `--timeout-ms` (1 to 600,000, default 30,000) limits the whole run with `--url`, from the first connection through `initialize` to the last page of the list, not each request. It takes the place of §2.6's 30 s; the 10 s limit on each connection stays. For the first form it stays a limit per request, as today.
+- `--url` can't be combined with `--tools`, `--env` or a command after `--`. The other new options need `--url`.
+- **These exit 2, before any file is read:** a bad URL; a `--secret-header` that is malformed (no `=`, a bad name, scheme or path), names a reserved header or one already given (`--bearer` and `--header` count, letter case doesn't), or is one of more than 8, `--bearer` included; and a `--header` that breaks §1.2's rules or is one of more than 16. The message names the option and its number, never what was typed.
 - The exit codes are the existing ones: 2 for usage; 3 when the server answers something that can't be pinned (a JSON-RPC error, a malformed list, a repeated cursor, two definitions for one name, a list over its limits, or a repeated credential); 4 when a file can't be read or trusted, or for a connection, certificate, redirect, HTTP status or timeout problem. An HTTP status counts before the body is looked at. Messages are §1.4's, §1.5's and §2.7's texts without the `MCPack: ` prefix.
 - It opens a session, lists every page, ends the session, and calls no tool.
 
@@ -1006,7 +1008,7 @@ Two servers, both over `node:https` on `127.0.0.1` with a port the system picks:
 | **HU-O2** | 2 | The rows of §3.1 that hang or send twice with the SDK's transport settle within a second here, with one send |
 | **HU-K2** | 2 | The search: values, keys, an answer that was an error, a dropped notification, 15 and 16 characters of session ID, a number, a picture and a schema untouched when nothing matches. `isError` follows the server's answer |
 | **HU-C1** | 3 | Every row of §1.3 gives its exact text, before any file is read or connection opened. A marker secret placed in the URL, a key, a header name, a header value or a throwing getter is in no refusal |
-| **HU-C2** | 3 | Every file reason of §1.4 and §1.5, in both modes. A file is opened once, without following links |
+| **HU-C2** | 3 | Every file reason of §1.4 and §1.5, in both modes. With the scheme `Bearer`: `Bearer abc` and `bearer abc` are refused, `Bearer9f` is sent. A file is opened once, without following links |
 | **HU-C3** | 3 | PEM: text between blocks, a broken block before a good one, `TRUSTED CERTIFICATE`, private keys, a certificate that isn't a CA's, 16 and 17 certificates. What Node gets is what was counted |
 | **HU-R1** | 4 | A pending hold, a pending plan hold, a pending and an approved plan end at a start with another command, argument, variable or secret (stdio), each with its exact record, event and text. `executing` and `uncertain` holds don't change |
 | **HU-R2** | 4 | A crash between two items, and a failed commit: nothing is served, and the next start ends the rest once |
@@ -1028,12 +1030,12 @@ Two servers, both over `node:https` on `127.0.0.1` with a port the system picks:
 | **HU-S2** | 7 | Changed tools on the new session: every call is refused as *not sent* until a restart. A failed first page isn't a change |
 | **HU-S3** | 7 | `destroy()` with open calls on two sessions and an attempt in progress: one `DELETE`, nothing installed afterwards, within the bound |
 | **HU-S4** | 7 | Late 404s of an old session; a waiting call that times out while others go on |
-| **HU-E1** | 8 | The `upstream` check: `declared` in both modes, `upstreamCode` not needed, credential and CA files judged by `owner` and `mode`, a linked CA file refused by the check and by startup, `--ca` |
+| **HU-E1** | 8 | The `upstream` check: `declared` in both modes, `upstreamCode` not needed, credential and CA files judged by `owner` and `mode`, a linked CA file refused by the check and by startup, `--ca`. The startup report says only `upstream declared`; §7.6's first line is on stderr before the first request, also when the start then fails, and never on stdout |
 | **HU-E2** | 8 | The login test: a server without a login, one that accepts any token, one that wants only a plain header, 401 and 403; the two requests carry the plain headers and no real credential. On this machine it refuses; elsewhere it prints the line |
 | **HU-E3** | 8 | The address rule: loopback, mapped IPv6, a second address of the machine, and a name that points elsewhere at startup and at the machine later |
 | **HU-K1** | 9 | The credential and the session ID echoed in a result, an `isError` result, a JSON-RPC error, a tool description, progress, an object key and a 401 body. They are in none of: the agent's results, evidence, journal bytes, metrics, stdout or stderr |
 | **HU-O3** | 9 | A seeded run of 1,000 calls with random faults and cancels. The server's list and the evidence agree: no call was received twice, and no call recorded with `call.not_sent` on `completed` was received |
-| **HU-P1** | 10 | `manifest pins --url`: each option rule, schemes, each exit code, the total limit, and the same output as the stdio form for the same tools |
+| **HU-P1** | 10 | `manifest pins --url`: each option rule and scheme; exit 2 for a malformed, reserved, duplicate and ninth `--secret-header`, with nothing sent and nothing typed repeated; every other exit code; a server whose pages are each within `--timeout-ms` but together over it exits 4; the same output as the stdio form for the same tools |
 | **HU-X1** | 11 | The example over HTTPS, and its self-test faults (§8.4) |
 | **TU-1** | 12 | In the `separate-user` job, as `mcpack-tool`, each attempt fails: read `keys.json`, the credential file, the manifest and a journal file; append to the journal; create, rename or delete a file in its directory; list the private directory; open the gate's `/proc/<pid>/environ`, `mem` and `fd` |
 | **TU-2** | 12 | The same attempts by the gate's own user succeed where they should, so TU-1 can't pass because a path is wrong |
