@@ -19,7 +19,10 @@
  *    `uncertain` record and `hold.uncertain` event in the same batch
  *    (20-FIX-1; {@link runCloser}); a pending plan hold `expired`; a plan
  *    `closed`. A stopped switch is continued by the next start, and closing
- *    an item twice is a no-op: only live items are closed.
+ *    an item twice is a no-op: only live items are closed. An unexpired item
+ *    made for another tool server or credential, or by an earlier build, ends
+ *    with the startup pass's record instead ({@link itemCloser}; 21B draft
+ *    §5.5), where its old content key is loaded.
  * 3. **Announcing**, in one batch under the old setting: the `carried` list
  *    (dead letters and uncertain tombstones, by hold key, RT-16; and for a
  *    content-key change, every running usage window, rolling cap and
@@ -45,12 +48,12 @@ import { open, sealAd } from '../crypto/seal.js';
 import type { SealedBlob } from '../crypto/seal.js';
 import { createHoldStore, DEAD_LETTER_RETENTION_MS, holdKeyOf, requestKeyOf, storedPrincipalFields } from '../holds/hold-store.js';
 import type { CallHoldRecord, HoldStore } from '../holds/hold-store.js';
-import { legacyDecisionId, legacyHoldParts, legacyPlanHoldParts, legacyPlanParts } from '../holds/legacy.js';
-import type { LegacyParts } from '../holds/legacy.js';
+import { endReason, itemEnd, kindOf, limitParts, NONE_ENDED } from '../holds/legacy.js';
+import type { EndedCounts, ItemEnd, LimitReturn, StoredItem } from '../holds/legacy.js';
 import { retiredRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
+import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { principalDigest } from '../plans/plan-store.js';
-import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { withRecords } from '../state/records.js';
 import type { HashSetting, StateStore, Versioned } from '../state/store.js';
 import { CARRIED_KEY, evidenceTagMismatch, sameSetting, zeroDigest } from './chain.js';
@@ -146,10 +149,14 @@ export interface SwitchReport {
    */
   readonly unrecorded?: number;
   /**
-   * Holds and plans written before 21A (`v: 1`) closed without their `hold.legacy` or `plan.legacy` record (21A-16b;
-   * {@link legacyCloser}): the same causes as `unrecorded`. Closed all the same.
+   * Holds and plans of an earlier build closed without their `hold.legacy` or `plan.legacy` record (21A-16b;
+   * {@link itemCloser}): the same causes as `unrecorded`. Closed all the same.
    */
   readonly legacyUnrecorded?: number;
+  /** What it ended because the tool server or its credential changed, with a record (21B draft §5.5), when there was any. */
+  readonly changed?: EndedCounts;
+  /** What it ended for that reason without a record, since a principal or request key changed after the item was made. */
+  readonly changedUnrecorded?: number;
 }
 
 /** Options of {@link runStartupSwitch}. @since v2.0 (Phase 19) */
@@ -174,6 +181,8 @@ export interface StartupSwitchOptions {
   readonly records?: StateStore;
   /** A tool's dead-letter retention in ms (the rulebook's, `deadLetterRetentionMs`); default 7 days. */
   readonly deadLetterMs?: (tool: string) => number;
+  /** This copy's upstream (21B draft §5.5); default none: only a `v: 1` item ends with a record. */
+  readonly binding?: UpstreamBinding | undefined;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -221,14 +230,17 @@ interface Closing {
 }
 
 /**
- * One item's part of a closing batch: the versions it expects and what it puts, and its `weight`, its share of the
- * batch's item budget. A recorded run writes two records of up to 16 KiB (the hold and its evidence record), so it
- * weighs 2, and a batch stays within RT-22's bound of {@link CLOSE_BATCH_ITEMS} records of 16 KiB.
+ * One item's part of a closing batch: the versions it expects and what it puts, what it gives back to its person (added
+ * when the batch is made, since two items may be of one person), and its `weight`, its share of the batch's item budget. A
+ * recorded run writes two records of up to 16 KiB (the hold and its evidence record), so it weighs 2, and an item that
+ * gives something back 3 (the admission record too): a batch stays within RT-22's bound of {@link CLOSE_BATCH_ITEMS}
+ * records of 16 KiB.
  */
 interface ClosingChange {
   readonly expect: Readonly<Record<string, number>>;
   readonly put: Readonly<Record<string, unknown>>;
   readonly weight: number;
+  readonly returns?: readonly LimitReturn[];
 }
 
 const closingChange = (key: string, version: number, put: Readonly<Record<string, unknown>>): ClosingChange => ({ expect: { [key]: version }, put, weight: 1 });
@@ -304,59 +316,64 @@ function runCloser(
   };
 }
 
+/** What {@link itemCloser} counted. */
+interface ItemCloser {
+  /** The item's end with the startup pass's own parts, or undefined: the switch closes it as before, without a record. */
+  readonly close: (key: string, version: number, value: Readonly<Record<string, unknown>>) => Promise<ClosingChange | undefined>;
+  readonly report: () => Pick<SwitchReport, 'legacyUnrecorded' | 'changed' | 'changedUnrecorded'>;
+}
+
 /**
- * Ending a `v: 1` item with the legacy pass's own parts (contracts draft 4, "Inside a content-key switch"; A-26): the
- * `expired` record with `hold.legacy` or `plan.legacy` and its `hold.expired` event, or the `plan` record with
- * `plan.legacy`, built under the setting still active here, as {@link runCloser} builds a closed run's record. Each
- * gives undefined when the record can't be made (no keys, the old content key not loaded, a hold ID that doesn't open
- * or names another hold, a record that wouldn't fit the old setting); the caller then closes the item as before and
- * counts it in {@link SwitchReport.legacyUnrecorded}.
+ * Ending an item the startup pass would end ({@link endReason}) with the pass's own parts ({@link itemEnd}), built under the
+ * setting still active here, as {@link runCloser} builds a closed run's record; its person's limits are given back in the
+ * same batch.
+ *
+ * - **An earlier build's item** (contracts draft 4, "Inside a content-key switch"; A-26). When its record can't be made (no
+ *   keys, the old content key not loaded, a hold ID that doesn't open or names another hold, a record that wouldn't fit the
+ *   old setting), the caller closes it as before; it is counted in {@link SwitchReport.legacyUnrecorded}.
+ * - **An item made for another tool server or credential** (21B draft §5.5), where the old content key is loaded. Without
+ *   that key nothing says whether the server changed, so the item closes as before. One whose record can't be made ends as in
+ *   the pass; any other failure refuses the start.
  */
-function legacyCloser(
-  from: HashSetting,
-  now: number,
-  store: StateStore,
-  options: StartupSwitchOptions,
-): {
-  readonly hold: (key: string, version: number, hold: Readonly<Record<string, unknown>>) => Promise<ClosingChange | undefined>;
-  readonly planHold: (key: string, version: number, hold: Readonly<Record<string, unknown>>) => Promise<ClosingChange | undefined>;
-  readonly plan: (key: string, version: number, plan: Readonly<Record<string, unknown>>) => Promise<ClosingChange | undefined>;
-} {
+function itemCloser(from: HashSetting, now: number, store: StateStore, options: StartupSwitchOptions): ItemCloser {
   const old = oldHolds(from, now, store, options);
-  /** The parts as a closing change, or undefined when a record wouldn't fit the old setting. */
-  const change = (parts: LegacyParts): ClosingChange | undefined => {
-    if (parts.evidence.some((r) => evidenceTagMismatch(r as unknown as Readonly<Record<string, unknown>>, from) !== null)) return undefined;
-    const batch = withRecords({ expect: parts.expect, put: parts.put }, { evidence: parts.evidence, events: parts.events });
-    return { expect: batch.expect ?? {}, put: batch.put, weight: 2 };
+  let legacyUnrecorded = 0;
+  let changed = NONE_ENDED;
+  let changedUnrecorded = 0;
+  const change = (end: ItemEnd): ClosingChange => {
+    const batch = withRecords({ expect: end.expect, put: end.put }, end);
+    return { expect: batch.expect ?? {}, put: batch.put, weight: 1 + (end.recorded ? 1 : 0) + (end.returns.length > 0 ? 1 : 0), returns: end.returns };
   };
-  /** Whether the record's hold ID opens and names this key (as {@link runCloser} checks it). */
-  const named = (key: string, record: { readonly sealedId?: SealedBlob; readonly contentHash: string }): boolean =>
-    old !== undefined && holdKeyOf(old.content, old.holds.holdIdOf(key, record)) === key;
-  const attempt = async (build: () => Promise<LegacyParts> | LegacyParts): Promise<ClosingChange | undefined> => {
+  /** An earlier build's item, or undefined when its record can't be made. */
+  const legacy = async (build: () => Promise<ItemEnd>, key: string, record: StoredItem): Promise<ClosingChange | undefined> => {
     try {
-      return change(await build());
+      // A plan's record needs no key. A hold's ID must open and name this key (as {@link runCloser} checks it).
+      if ('kind' in record && (old === undefined || holdKeyOf(old.content, old.holds.holdIdOf(key, record)) !== key)) return undefined;
+      const end = await build();
+      const fits = end.evidence.every((r) => evidenceTagMismatch(r as unknown as Readonly<Record<string, unknown>>, from) === null);
+      return end.recorded && fits ? change(end) : undefined;
     } catch {
       return undefined;
     }
   };
   return {
-    hold: async (key, version, value) => {
-      const record = value as unknown as CallHoldRecord;
-      if (old === undefined) return undefined;
-      return attempt(async () => {
-        if (!named(key, record)) throw new Error('hold ID');
-        return legacyHoldParts(old.holds, store, key, version, record, now, legacyDecisionId());
-      });
+    async close(key, version, value) {
+      const record = value as unknown as StoredItem;
+      const reason = endReason(record, now, options.binding);
+      if (reason === undefined || (reason === 'upstream_changed' && old === undefined)) return undefined;
+      const build = (): Promise<ItemEnd> => itemEnd({ store, holds: old?.holds, principalKeyId: from.principalKeyId }, key, version, record, reason, now);
+      if (reason === 'legacy') {
+        const closing = await legacy(build, key, record);
+        if (closing === undefined) legacyUnrecorded += 1;
+        return closing;
+      }
+      const end = await build();
+      const kind = kindOf(record);
+      if (end.recorded) changed = { ...changed, [kind]: changed[kind] + 1 };
+      else changedUnrecorded += 1;
+      return change(end);
     },
-    planHold: async (key, version, value) => {
-      const record = value as unknown as PlanHoldRecord;
-      if (old === undefined) return undefined;
-      return attempt(() => {
-        if (!named(key, record)) throw new Error('hold ID');
-        return legacyPlanHoldParts(old.holds, key, version, record, now, legacyDecisionId());
-      });
-    },
-    plan: async (key, version, value) => attempt(() => legacyPlanParts(key, version, value as unknown as PlanRecord, now, legacyDecisionId())),
+    report: () => ({ legacyUnrecorded, ...(changed === NONE_ENDED ? {} : { changed }), ...(changedUnrecorded === 0 ? {} : { changedUnrecorded }) }),
   };
 }
 
@@ -391,7 +408,7 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
   let closingBatches = 0;
   let listed = 0;
   let unrecorded = 0;
-  let legacyUnrecorded = 0;
+  let ended: ReturnType<ItemCloser['report']> = { legacyUnrecorded: 0 };
   const current = (await store.get(CARRIED_KEY))?.value;
   const carried: Record<string, HashSetting> =
     isObject(current) && isObject(current['items']) ? { ...(current['items'] as Record<string, HashSetting>) } : {};
@@ -400,8 +417,9 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     const commitTo = options.records ?? store;
     // The carried list this switch will write, measured before the first closing batch (21A-18): a list one record can't
     // hold stops the start with nothing closed, where the encoder would throw at every start after the closing batches
-    // had closed the old key's holds and plans. The closing batches change no record the list names but a running
-    // call's hold, which becomes a dead letter (`uncertain`), so it is counted as one now.
+    // had closed the old key's holds and plans. The closing batches change two records the list names: a running call's
+    // hold, which becomes a dead letter (`uncertain`), so it is counted as one now, and the admission record an ended
+    // item's limits go back to, which can only drop off the list.
     const holdEntries = await scan('hold/');
     const willCarry: Record<string, HashSetting> = { ...carried };
     for (const [key, entry] of holdEntries) {
@@ -420,7 +438,7 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     const frameBytes = carriedFrameBytes(willCarry, from.alg);
     if (frameBytes > MAX_FRAME_BYTES) throw new Error(carriedTooLargeMessage(Object.keys(willCarry).length, frameBytes));
     const closeRun = runCloser(from, now, commitTo, options);
-    const endLegacy = legacyCloser(from, now, commitTo, options);
+    const closer = itemCloser(from, now, commitTo, options);
     const closings: ClosingChange[] = [];
     for (const [key, entry] of holdEntries) {
       const hold = entry.value;
@@ -428,18 +446,15 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
       const status = hold['status'];
       if (hold['kind'] === 'plan') {
         if (status === 'pending') {
-          // A `v: 1` plan hold ends with the pass's own record (21A-16b); one that can't be recorded closes as before.
-          const recorded = hold['v'] === 1 ? await endLegacy.planHold(key, entry.version, hold) : undefined;
-          if (hold['v'] === 1 && recorded === undefined) legacyUnrecorded += 1;
-          closings.push(recorded ?? closingChange(key, entry.version, { [key]: { ...hold, status: 'expired' } }));
+          // One the startup pass would end is ended as the pass does (21A-16b; 21B draft §5.5); any other closes as before.
+          closings.push((await closer.close(key, entry.version, hold)) ?? closingChange(key, entry.version, { [key]: { ...hold, status: 'expired' } }));
         }
       } else if (status === 'pending' || status === 'approved') {
-        const recorded = hold['v'] === 1 ? await endLegacy.hold(key, entry.version, hold) : undefined;
-        if (recorded !== undefined) {
-          closings.push(recorded);
+        const closing = await closer.close(key, entry.version, hold);
+        if (closing !== undefined) {
+          closings.push(closing);
           continue;
         }
-        if (hold['v'] === 1) legacyUnrecorded += 1;
         const put: Record<string, unknown> = { [key]: { ...hold, status: 'closed', finishedAt: now }, [requestKeyOf(key)]: null };
         const dedupeKey = hold['dedupeKey'];
         if (typeof dedupeKey === 'string') put[dedupeKey] = null;
@@ -460,10 +475,9 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     for (const [key, entry] of await scan('plan/')) {
       const plan = entry.value;
       if (!isObject(plan) || plan['status'] === 'closed') continue;
-      const recorded = plan['v'] === 1 ? await endLegacy.plan(key, entry.version, plan) : undefined;
-      if (plan['v'] === 1 && recorded === undefined) legacyUnrecorded += 1;
-      closings.push(recorded ?? closingChange(key, entry.version, { [key]: { ...plan, status: 'closed' } }));
+      closings.push((await closer.close(key, entry.version, plan)) ?? closingChange(key, entry.version, { [key]: { ...plan, status: 'closed' } }));
     }
+    ended = closer.report();
     // Bounded batches (RT-22), each a compare-and-set on what it closes, by weight (ClosingChange).
     const batches: ClosingChange[][] = [];
     let room = 0;
@@ -483,7 +497,8 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
         Object.assign(expect, c.expect);
         Object.assign(put, c.put);
       }
-      const result = await commitTo.commit({ expect, put });
+      const limits = await limitParts(commitTo, part.flatMap((c) => c.returns ?? []));
+      const result = await commitTo.commit({ expect: { ...expect, ...limits.expect }, put: { ...put, ...limits.put } });
       if (!result.ok) throw new Error(`MCPack: the switch couldn't close the old holds and plans (${result.conflict}); start again.`);
       closed += part.length;
       closingBatches += 1;
@@ -536,7 +551,7 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     }
   }
   await store.announceSwitch({ carried: closesItems ? sortedRecord(carried) : null });
-  return { from, to, closed, closingBatches, carried: listed, recomputed, notRecomputed, unrecorded, legacyUnrecorded };
+  return { from, to, closed, closingBatches, carried: listed, recomputed, notRecomputed, unrecorded, ...ended };
 }
 
 /**

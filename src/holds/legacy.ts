@@ -8,6 +8,13 @@
  * 'upstream_changed'`. In proxy mode, one without a binding ends as `legacy`, since no server changed. In every case an
  * item past its `expiresAt` is left alone: nobody can use it, and the sweep ends an expired hold with its own record.
  *
+ * **Its person's limits** are given back in the same batch ({@link limitParts}), so asking again works at once.
+ *
+ * **A record that can't be made** ({@link canRecord}): after a principal or a request key changed, an item may name a key
+ * the journal no longer takes or this copy doesn't have. It is ended all the same, with no record, no event and no limits
+ * given back, and counted ({@link LegacyReport.unrecorded}): refusing would refuse every start. That is asked of the item
+ * and the keys, before anything is built; any other failure still refuses the start.
+ *
  * **Several copies.** Once this copy's `writer` record is on disk, no copy of an older generation can create or approve
  * a hold or a plan (the generation fence), so one pass sees them all. A copy that reads a still newer generation during
  * its pass ends nothing more ({@link LegacyPassOptions.stopIfSuperseded}). A hold whose batch was already waiting for the
@@ -32,14 +39,19 @@
  * A hold already `executing` or `uncertain` is left to settle (in both cases), since a run may
  * have happened; every other status is final. One compare-and-set batch per
  * record, so every copy may run it and each record ends once. A content-key
- * switch due at the same start builds the same parts inside its closing
- * batches ({@link legacyHoldParts}, {@link legacyPlanParts}), so it never
- * closes a `v: 1` item without the record.
+ * switch due at the same start asks the same question ({@link endReason}) and
+ * builds the same end ({@link itemEnd}) inside its closing batches
+ * (`src/journal/switch.ts`).
  *
  * @since v2.0 (Phase 21)
  */
 import { randomBytes } from 'node:crypto';
+import { SealOpenError } from '../crypto/seal.js';
+import { parseKeyedDigest } from '../journal/format.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
+import { giveBack, USER_ADMISSION_PREFIX, WATCH_USER_ADMISSION_PREFIX } from '../plans/admission.js';
+import type { AdmissionReturn, UserAdmission } from '../plans/admission.js';
+import { admissionKeyOfPerson } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { buildCallerEvidence, withRecords } from '../state/records.js';
 import type { EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
@@ -48,33 +60,39 @@ import type { CallHoldRecord, EndReason, HoldStore } from './hold-store.js';
 /** Compare-and-set tries for one record: another copy or an approver changing it meanwhile re-reads it. */
 const ATTEMPTS = 8;
 
-/** What the pass ended for one reason, by kind. @since v2.0 (Phase 21) */
+/** What was ended with a record for one reason, by kind. @since v2.0 (Phase 21) */
 export interface EndedCounts {
   readonly holds: number;
   readonly planHolds: number;
   readonly plans: number;
 }
 
-/** What the pass ended: what an earlier build wrote and, when there was any, what was made for another tool server or credential. @since v2.0 (Phase 21) */
-export interface LegacyReport extends EndedCounts {
-  readonly changed?: EndedCounts;
-}
-
-/** A fresh decision ID for one record's end. */
-export const legacyDecisionId = (): string => `lgc_${randomBytes(16).toString('base64url')}`;
-const changedDecisionId = (): string => `upc_${randomBytes(16).toString('base64url')}`;
-
-/** A record the pass reads: `hold/` holds call holds and plan holds, `plan/` plans. */
-type Item = CallHoldRecord | PlanHoldRecord | PlanRecord;
-
-/** An item's kind, as {@link EndedCounts} counts it. */
-const countOf = (key: string, record: Item): keyof EndedCounts => (key.startsWith('plan/') ? 'plans' : (record as PlanHoldRecord).kind === 'plan' ? 'planHolds' : 'holds');
+/** Nothing ended. */
+export const NONE_ENDED: EndedCounts = Object.freeze({ holds: 0, planHolds: 0, plans: 0 });
 
 /**
- * Why the pass ends a stored item, or undefined when it leaves it: nobody can use it any more (decided, running,
+ * What the pass ended: what an earlier build wrote and, when there was any, what was made for another tool server or
+ * credential, and how many of either kind it ended without a record of their own ({@link canRecord}), counted only there.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface LegacyReport extends EndedCounts {
+  readonly changed?: EndedCounts;
+  readonly unrecorded?: number;
+}
+
+/** A record the pass reads: `hold/` holds call holds and plan holds, `plan/` plans. */
+export type StoredItem = CallHoldRecord | PlanHoldRecord | PlanRecord;
+
+/** An item's kind, as {@link EndedCounts} counts it. */
+export const kindOf = (record: StoredItem): keyof EndedCounts => (!('kind' in record) ? 'plans' : record.kind === 'plan' ? 'planHolds' : 'holds');
+
+/**
+ * Why a startup ends a stored item, or undefined when it leaves it: nobody can use it any more (decided, running,
  * uncertain, final or past its expiry), or it is this copy's own. An earlier build's item is asked first.
  */
-function endOf(kind: keyof EndedCounts, record: Item, now: number, binding: UpstreamBinding | undefined): EndReason | undefined {
+export function endReason(record: StoredItem, now: number, binding: UpstreamBinding | undefined): EndReason | undefined {
+  const kind = kindOf(record);
   // 'approved' is still usable for a plan; for a call hold only a `v: 1` record could say it.
   const live = record.status === 'pending' || (record.status === 'approved' && (kind === 'plans' || (kind === 'holds' && record.v === 1)));
   if (!live || now >= record.expiresAt) return undefined;
@@ -83,72 +101,133 @@ function endOf(kind: keyof EndedCounts, record: Item, now: number, binding: Upst
   return compared === 'same' ? undefined : compared === 'unbound' ? 'legacy' : 'upstream_changed';
 }
 
-/** The parts of one record's end, ready for `withRecords`. */
-export interface LegacyParts {
+/** What an item's end is built from. */
+export interface EndSource {
+  readonly store: Pick<StateStore, 'get'>;
+  /** Not needed for a plan. */
+  readonly holds: HoldStore | undefined;
+  /** The principal key the journal takes pseudonyms under now. */
+  readonly principalKeyId: string;
+}
+
+/**
+ * Whether an item's own record can be made (21B draft §5.5), asked of its cause alone:
+ *
+ * - **Its pseudonym.** The journal takes one only under its active principal key. A plan keeps the key it was made under,
+ *   and so does a hold whose request a principal-key change couldn't open.
+ * - **A hold's ID,** which its record and event name, is sealed under a request key. A call hold says which bytes that key
+ *   had; a plan hold doesn't, so when it names a loaded key, only opening the ID tells whether it is still the same key.
+ */
+function canRecord(from: EndSource, key: string, record: StoredItem): boolean {
+  const pseudonym = parseKeyedDigest(record.principalKey);
+  if (pseudonym !== null && pseudonym.keyId !== from.principalKeyId) return false;
+  if (!('kind' in record) || record.sealedId === undefined) return true;
+  const sealedUnder = from.holds!.requestKey().byId(record.sealedId.split(':')[1]!);
+  if (sealedUnder === undefined) return false;
+  if (record.kind === 'call') return record.sealKeyId !== sealedUnder.id || record.sealKeyCheck === sealedUnder.checkValue;
+  try {
+    from.holds!.holdIdOf(key, record);
+    return true;
+  } catch (error) {
+    if (error instanceof SealOpenError) return false;
+    throw error;
+  }
+}
+
+/** What an item gives back, and the admission record that counted it. */
+export interface LimitReturn extends AdmissionReturn {
+  readonly from: string;
+}
+
+/**
+ * What an ended item gives back: a plan its open entry, a waiting hold its pending entry, and the above-cap request, if it
+ * was one, once: by the plan hold while it waits, by the plan once that hold is approved. A `v: 1` call hold already
+ * approved stopped counting then (D-18-49).
+ */
+function returnsOf(key: string, record: StoredItem): readonly LimitReturn[] {
+  if (!('kind' in record)) {
+    const from = admissionKeyOfPerson(record.userKey, record.watch === undefined ? USER_ADMISSION_PREFIX : WATCH_USER_ADMISSION_PREFIX);
+    return [{ from, planKey: key, ...(record.status === 'approved' && record.holdKey !== undefined ? { aboveCapAt: record.createdAt } : {}) }];
+  }
+  if (record.status !== 'pending') return [];
+  const from = admissionKeyOfPerson(record.userKey);
+  return [record.kind === 'plan' ? { from, until: record.countsUntil, aboveCapAt: record.createdAt } : { from, until: record.expiresAt }];
+}
+
+/** The batch parts that give `returns` back, each admission record read fresh and written once; none when nothing is there. */
+export async function limitParts(store: Pick<StateStore, 'get'>, returns: readonly LimitReturn[]): Promise<{ readonly expect: Record<string, number>; readonly put: Record<string, unknown> }> {
+  const expect: Record<string, number> = {};
+  const put: Record<string, unknown> = {};
+  for (const item of returns) {
+    const { from } = item;
+    const found = Object.hasOwn(put, from) ? { version: expect[from]!, value: put[from] as UserAdmission } : await store.get<UserAdmission>(from, { fresh: true });
+    const next = found === undefined ? undefined : giveBack(found.value, item);
+    if (found === undefined || next === found.value) continue;
+    expect[from] = found.version;
+    put[from] = next;
+  }
+  return { expect, put };
+}
+
+/** One item's end, ready for `withRecords`, with what it gives back ({@link limitParts}) for the same batch. */
+export interface ItemEnd {
+  readonly kind: keyof EndedCounts;
+  /** False when its record can't be made: `evidence`, `events` and `returns` are then empty. */
+  readonly recorded: boolean;
   readonly expect: Readonly<Record<string, number>>;
   readonly put: Readonly<Record<string, unknown>>;
   readonly evidence: readonly EvidenceRecord[];
   readonly events: readonly HoldEvent[];
+  readonly returns: readonly LimitReturn[];
 }
 
 /**
- * A plan closed with its record: the plan `closed`, one `plan` evidence
- * record (outcome `deny`, `plan.legacy` or `plan.upstream_changed`, the plan's
- * ID and policy hash, the caller's stored pseudonym and role).
+ * One item's end for `reason`: a plan `closed`, with one `plan` record (outcome `deny`, the plan's ID and policy hash, the
+ * caller's stored pseudonym and role); a hold `expired` with the sweep's parts, a call hold's dedupe entry freed while it
+ * still points at the hold (read fresh).
  */
-export function legacyPlanParts(key: string, version: number, record: PlanRecord, now: number, decisionId: string, reason: EndReason = 'legacy'): LegacyParts {
-  return {
-    expect: { [key]: version },
-    put: { [key]: { ...record, status: 'closed' } },
-    evidence: [
-      buildCallerEvidence({
-        ts: now,
-        phase: 'plan',
-        decisionId: `${decisionId}.plan`,
-        principalKey: record.principalKey,
-        role: record.role,
-        tool: 'declare_intent',
-        argHash: null,
-        outcome: 'deny',
-        rulesFired: [reason === 'legacy' ? 'plan.legacy' : 'plan.upstream_changed'],
-        planId: record.id,
-        holdId: null,
-        policyHash: record.policyHash,
-        facts: null,
-      }),
-    ],
-    events: [],
-  };
-}
-
-/**
- * A call hold expired, with the sweep's parts and its dedupe entry
- * freed while it still points at the hold. Reads the dedupe entry fresh.
- */
-export async function legacyHoldParts(
-  holds: HoldStore,
-  store: Pick<StateStore, 'get'>,
-  key: string,
-  version: number,
-  record: CallHoldRecord,
-  now: number,
-  decisionId: string,
-  reason: EndReason = 'legacy',
-): Promise<LegacyParts> {
-  const parts = holds.expireParts(holds.holdIdOf(key, record), { key, version, record }, now, decisionId, reason);
-  const expect: Record<string, number> = { ...parts.expect };
-  const put: Record<string, unknown> = { ...parts.put };
-  const dedupe = await store.get<{ readonly holdKey?: string }>(record.dedupeKey, { fresh: true });
-  if (dedupe?.value.holdKey === key) {
-    put[record.dedupeKey] = null;
-    expect[record.dedupeKey] = dedupe.version;
+export async function itemEnd(from: EndSource, key: string, version: number, record: StoredItem, reason: EndReason, now: number): Promise<ItemEnd> {
+  const kind = kindOf(record);
+  const decisionId = `${reason === 'legacy' ? 'lgc' : 'upc'}_${randomBytes(16).toString('base64url')}`;
+  const recorded = canRecord(from, key, record);
+  const end = (parts: Pick<ItemEnd, 'expect' | 'put'> & Partial<ItemEnd>): ItemEnd =>
+    recorded ? { kind, recorded, evidence: [], events: [], returns: returnsOf(key, record), ...parts } : { kind, recorded, expect: parts.expect, put: parts.put, evidence: [], events: [], returns: [] };
+  if (!('kind' in record)) {
+    return end({
+      expect: { [key]: version },
+      put: { [key]: { ...record, status: 'closed' } },
+      evidence: [
+        buildCallerEvidence({
+          ts: now,
+          phase: 'plan',
+          decisionId: `${decisionId}.plan`,
+          principalKey: record.principalKey,
+          role: record.role,
+          tool: 'declare_intent',
+          argHash: null,
+          outcome: 'deny',
+          rulesFired: [reason === 'legacy' ? 'plan.legacy' : 'plan.upstream_changed'],
+          planId: record.id,
+          holdId: null,
+          policyHash: record.policyHash,
+          facts: null,
+        }),
+      ],
+    });
   }
-  return { expect, put, evidence: [parts.evidence], events: [parts.event] };
-}
-
-/** A plan hold expired with the sweep's plan-hold parts and the rule `plan.legacy` or `plan.upstream_changed`. */
-export function legacyPlanHoldParts(holds: HoldStore, key: string, version: number, record: PlanHoldRecord, now: number, decisionId: string, reason: EndReason = 'legacy'): LegacyParts {
-  return holds.planExpireParts(holds.holdIdOf(key, record), { key, version, record }, now, decisionId, reason);
+  const holds = from.holds!;
+  // Without a record nothing names the hold, whose ID may be what can't be read.
+  const holdId = recorded ? holds.holdIdOf(key, record) : '';
+  if (record.kind === 'plan') return end(holds.planExpireParts(holdId, { key, version, record }, now, decisionId, reason));
+  const { expect, put, evidence, event } = holds.expireParts(holdId, { key, version, record }, now, decisionId, reason);
+  const dedupe = await from.store.get<{ readonly holdKey?: string }>(record.dedupeKey, { fresh: true });
+  const freed = dedupe?.value.holdKey === key;
+  return end({
+    expect: freed ? { ...expect, [record.dedupeKey]: dedupe.version } : expect,
+    put: freed ? { ...put, [record.dedupeKey]: null } : put,
+    evidence: [evidence],
+    events: [event],
+  });
 }
 
 /** What {@link runLegacyPass} reads and writes through. */
@@ -168,66 +247,52 @@ export interface LegacyPassOptions {
 }
 
 /**
- * The pass: scan `hold/` and `plan/` fresh and end each record {@link endOf}
- * names, one compare-and-set batch each, its evidence record in it: a crash
- * leaves every item untouched or ended, and the next start ends the rest. A
- * record another copy ended first (or an approver decided) is read again and
- * judged as it is now. Resolves with what this copy ended; throws when a batch
- * is refused for any other reason (D9, a failed journal), a record can't be
- * built or a newer generation started, so a copy never serves with a hold or
- * plan it could not end.
+ * The pass: scan `hold/` and `plan/` fresh and end each record {@link endReason}
+ * names, one compare-and-set batch each, its evidence record and its person's
+ * limits in it: a crash leaves every item untouched or ended whole, and the
+ * next start ends the rest. A record another copy ended first (or an approver
+ * decided) is read again and judged as it is now. Resolves with what this copy
+ * ended; throws when a batch is refused for any other reason (D9, a failed
+ * journal), an end can't be built or a newer generation started, so a copy
+ * never serves with a hold or plan it could not end.
  */
 export async function runLegacyPass(options: LegacyPassOptions): Promise<LegacyReport> {
   const { store, holds, now, binding } = options;
   const stopIfSuperseded = options.stopIfSuperseded ?? ((): void => undefined);
-  const none: EndedCounts = { holds: 0, planHolds: 0, plans: 0 };
-  const ended: Record<EndReason, EndedCounts> = { legacy: none, upstream_changed: none };
-  /** One item's end, or undefined when it isn't one to end any more. */
-  const partsOf = (key: string, version: number, record: Item): { readonly reason: EndReason; readonly kind: keyof EndedCounts; readonly parts: LegacyParts | Promise<LegacyParts> } | undefined => {
-    const at = now();
-    const kind = countOf(key, record);
-    const reason = endOf(kind, record, at, binding);
-    if (reason === undefined) return undefined;
-    const id = reason === 'legacy' ? legacyDecisionId() : changedDecisionId();
-    const parts =
-      kind === 'plans'
-        ? legacyPlanParts(key, version, record as PlanRecord, at, id, reason)
-        : kind === 'planHolds'
-          ? legacyPlanHoldParts(holds, key, version, record as PlanHoldRecord, at, id, reason)
-          : legacyHoldParts(holds, store, key, version, record as CallHoldRecord, at, id, reason);
-    return { reason, kind, parts };
-  };
+  const ended: Record<EndReason, EndedCounts> = { legacy: NONE_ENDED, upstream_changed: NONE_ENDED };
+  let unrecorded = 0;
   /** One record: read it fresh, build its end if it is still one to end, commit; again on a conflict. */
   const end = async (key: string): Promise<void> => {
     for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
-      const found = await store.get<Item>(key, { fresh: true });
-      const ending = found === undefined ? undefined : partsOf(key, found.version, found.value);
-      if (ending === undefined) return;
-      const { expect, put, evidence, events } = await ending.parts;
+      const found = await store.get<StoredItem>(key, { fresh: true });
+      const at = now();
+      const reason = found === undefined ? undefined : endReason(found.value, at, binding);
+      if (found === undefined || reason === undefined) return;
+      const { kind, recorded, returns, ...parts } = await itemEnd({ store, holds, principalKeyId: holds.principalKey().active.id }, key, found.version, found.value, reason, at);
+      const limits = await limitParts(store, returns);
       stopIfSuperseded();
-      const result = await store.commit(withRecords({ expect, put }, { evidence, events }));
+      const result = await store.commit(withRecords({ expect: { ...parts.expect, ...limits.expect }, put: { ...parts.put, ...limits.put } }, parts));
       if (result.ok) {
-        const counts = ended[ending.reason];
-        ended[ending.reason] = { ...counts, [ending.kind]: counts[ending.kind] + 1 };
+        if (recorded) ended[reason] = { ...ended[reason], [kind]: ended[reason][kind] + 1 };
+        else unrecorded += 1;
         return;
       }
       stopIfSuperseded();
       // Another copy (or an approver) changed one of the records meanwhile: read it again.
-      if (!result.conflict.startsWith('version:')) throw new Error(`MCPack: couldn't end a hold or plan ${WHOSE[ending.reason]} (${result.conflict}); start again.`);
+      if (!result.conflict.startsWith('version:')) throw new Error(`MCPack: couldn't end a hold or plan ${WHOSE[reason]} (${result.conflict}); start again.`);
     }
     throw new Error("MCPack: couldn't end a hold or plan from before this start: it kept changing; start again.");
   };
   const todo: string[] = [];
   for (const prefix of ['hold/', 'plan/']) {
     for await (const [key, entry] of store.scan(prefix, { fresh: true })) {
-      const record = entry.value as Item;
-      if (endOf(countOf(key, record), record, now(), binding) !== undefined) todo.push(key);
+      if (endReason(entry.value as StoredItem, now(), binding) !== undefined) todo.push(key);
     }
   }
   for (const key of todo) await end(key);
   stopIfSuperseded();
   const { legacy, upstream_changed: changed } = ended;
-  return Object.freeze({ ...legacy, ...(changed === none ? {} : { changed }) });
+  return Object.freeze({ ...legacy, ...(changed === NONE_ENDED ? {} : { changed }), ...(unrecorded === 0 ? {} : { unrecorded }) });
 }
 
 /** Whose item a refusal is about. */

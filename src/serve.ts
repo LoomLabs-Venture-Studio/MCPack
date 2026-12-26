@@ -2159,6 +2159,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       // the evidence profile, as the sweep's copy_died records are, and kept for its tool's dead-letter retention.
       records: withEvidenceProfile(HOLD_EVENT_SLOTS.get(assembled.gate)!.store, assembled.evidenceProfile),
       deadLetterMs: (tool) => deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
+      binding: CONTENT_KEY_SLOTS.get(assembled.gate)?.binding,
       ...(io.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: io.beforeClosingBatch }),
       ...(io.switchBatchItems === undefined ? {} : { batchItems: io.switchBatchItems }),
     });
@@ -2166,6 +2167,8 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     // 20-FIX-1: evidence that couldn't be written is visible to an operator.
     if ((slot.switchReport.unrecorded ?? 0) > 0) say(unrecordedSwitchWarning(slot.switchReport));
     if ((slot.switchReport.legacyUnrecorded ?? 0) > 0) say(legacyUnrecordedSwitchWarning(slot.switchReport));
+    // 21B draft §5.5: what it ended for another tool server or credential; the pass after it then finds nothing.
+    sayChanged(say, slot.switchReport.changed, slot.switchReport.changedUnrecorded);
     if (anchor === undefined) say(unanchoredSwitchWarning(slot.switchReport));
   }
   const opened = store;
@@ -2224,6 +2227,22 @@ export function upstreamChangedLine(ended: EndedCounts): string {
   return `MCPack: ended ${endedCounts(ended)}: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
 }
 
+/**
+ * The operator line when a start ended holds or plans whose own record couldn't be made (21B draft §5.5, §7.6)
+ * **[DOCUMENTED]**: how many, in no other line's counts, and never which key.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function endedUnrecordedLine(count: number): string {
+  return `MCPack: ${count} holds and plans were ended without a record of their own, because a deployment key has changed since they were made.`;
+}
+
+/** {@link upstreamChangedLine} and {@link endedUnrecordedLine}, each only when it applies. */
+function sayChanged(say: (line: string) => void, changed: EndedCounts | undefined, unrecorded = 0): void {
+  if (changed !== undefined) say(upstreamChangedLine(changed));
+  if (unrecorded > 0) say(endedUnrecordedLine(unrecorded));
+}
+
 /** What a pass ended, for an operator line: a kind with none is left out, and one of a kind is singular. */
 function endedCounts(ended: EndedCounts): string {
   const count = (n: number, one: string): string => (n === 0 ? '' : `${n} ${one}${n === 1 ? '' : 's'}`);
@@ -2244,7 +2263,7 @@ async function endLegacy(assembled: Assembled, slot: JournalSlot): Promise<void>
   });
   const say = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
   if (report.holds + report.planHolds + report.plans > 0) say(legacyPassLine(report));
-  if (report.changed !== undefined) say(upstreamChangedLine(report.changed));
+  sayChanged(say, report.changed, report.unrecorded);
 }
 
 // ─── A clock reset (19-14) ──────────────────────────────────────────────────────
