@@ -17,9 +17,9 @@
  *
  * **Several copies.** Once this copy's `writer` record is on disk, no copy of an older generation can create or approve
  * a hold or a plan (the generation fence), so one pass sees them all. A copy that reads a still newer generation during
- * its pass ends nothing more ({@link LegacyPassOptions.stopIfSuperseded}). A hold whose batch was already waiting for the
- * write lock when the newer generation's record landed can still end, since the holds' batches aren't fenced; that only
- * refuses an approval, never allows one.
+ * its pass ends nothing more ({@link LegacyPassOptions.stopIfSuperseded}). A hold, or a plan ended without a
+ * record, whose batch was already waiting for the write lock when the newer generation's record landed can still end,
+ * since those batches aren't fenced; that only refuses an approval, never allows one.
  *
  * **Written before 21A.**
  * A `v: 1` record can't say how many engines held it, whether its alternates
@@ -241,7 +241,7 @@ export interface LegacyPassOptions {
   readonly binding?: UpstreamBinding | undefined;
   /**
    * Throws the start's refusal once this copy has read a higher configuration generation. Asked after every read and
-   * every commit, since the holds' batches aren't fenced: past it, an item may be the newer generation's. Default never.
+   * every commit, since not every batch is fenced: past it, an item may be the newer generation's. Default never.
    */
   readonly stopIfSuperseded?: (() => void) | undefined;
 }

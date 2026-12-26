@@ -520,7 +520,7 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 #### Known limits
 
 - **MCPack can't see every change of account** behind a stdio upstream: one named in a file the upstream reads itself, or chosen by the working directory when `cwd` isn't given, ends nothing.
-- **Changing a deployment key and the tool server at one start can cost records.** Change them in two steps, and keep the old keys in `retired` ([the manifest](./docs/manifest.md#changing-keys-and-the-tool-server)).
+- **Changing a deployment key and the tool server at one start can cost records.** Change them in two steps, the tool server first, and keep the old keys in `retired` ([the manifest](./docs/manifest.md#changing-keys-and-the-tool-server)).
 - **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 
 ## [1.1.1] - 2026-12-06
