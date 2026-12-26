@@ -4,10 +4,11 @@
  * made at run time with `openssl`; none is committed.
  */
 import { execFileSync } from 'node:child_process';
-import { constants } from 'node:fs';
+import { chmodSync, constants } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import { X509Certificate } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -24,6 +25,10 @@ const seams = vi.hoisted(() => ({
   opened: [] as { path: string; flags: number }[],
   uid: undefined as number | undefined,
   skipCheck: false,
+  /** Descriptors opened and not yet closed. */
+  unclosed: new Set<number>(),
+  /** Runs once, right after the next `lstat`. */
+  afterLstat: undefined as (() => void) | undefined,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -33,9 +38,21 @@ vi.mock('node:fs', async (importOriginal) => {
     ...real,
     openSync: (path: string, flags: number) => {
       seams.opened.push({ path, flags });
-      return real.openSync(path, flags);
+      const fd = real.openSync(path, flags);
+      seams.unclosed.add(fd);
+      return fd;
     },
-    lstatSync: (path: string) => owned(real.lstatSync(path)),
+    closeSync: (fd: number) => {
+      seams.unclosed.delete(fd);
+      real.closeSync(fd);
+    },
+    lstatSync: (path: string) => {
+      const stats = owned(real.lstatSync(path));
+      const hook = seams.afterLstat;
+      seams.afterLstat = undefined;
+      hook?.();
+      return stats;
+    },
     fstatSync: (fd: number) => owned(real.fstatSync(fd)),
   };
 });
@@ -85,6 +102,8 @@ afterEach(() => {
   seams.opened.length = 0;
   seams.uid = undefined;
   seams.skipCheck = false;
+  seams.unclosed.clear();
+  seams.afterLstat = undefined;
 });
 
 async function file(content: string | Uint8Array, mode = 0o600): Promise<string> {
@@ -305,12 +324,112 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
     ['a proxy trap', [entry({ headers: trap })], `MCPack: ${L} could not be read.`],
     ['the entry', thrower('0', [] as unknown as Record<string, unknown>), `MCPack: ${L} could not be read.`],
     ['an object for upstreams', thrower(MARKER), 'MCPack: config.upstreams could not be read.'],
-  ])('the configuration snapshot says nothing of a throwing getter: %s', async (_name, upstreams, text) => {
-    if (Array.isArray(upstreams) && upstreams.length === 0) upstreams.length = 1;
+    [
+      'a revoked proxy',
+      (() => {
+        const { proxy, revoke } = Proxy.revocable([], {});
+        revoke();
+        return proxy;
+      })(),
+      'MCPack: config.upstreams could not be read.',
+    ],
+    [
+      'the length of an array',
+      new Proxy([entry()], {
+        get: (target, key) => {
+          if (key === 'length') throw new Error(MARKER);
+          return Reflect.get(target, key) as unknown;
+        },
+      }),
+      'MCPack: config.upstreams could not be read.',
+    ],
+    [
+      'the keys of an array',
+      new Proxy([entry()], {
+        ownKeys: () => {
+          throw new Error(MARKER);
+        },
+      }),
+      'MCPack: config.upstreams could not be read.',
+    ],
+  ])('the configuration snapshot says nothing of a throwing getter: %s', async (name, upstreams, text) => {
+    // A getter at index 0 of an empty array doesn't raise its length.
+    if (name === 'the entry') (upstreams as unknown[]).length = 1;
     const error = await refusal(() => snapshotConfig({ upstreams }));
     expect(error.message).toBe(text);
     expect(error.cause).toBeUndefined();
     expect(inspect(error)).not.toContain(MARKER);
+  });
+});
+
+describe('nothing under config.upstreams repeats a getter’s label or error (§1.2)', () => {
+  const thrower = <T extends object>(key: string, base: T): T =>
+    Object.defineProperty(base, key, {
+      enumerable: true,
+      get: () => {
+        throw new Error(MARKER);
+      },
+    });
+  const asMap = <T extends object>(members: T): T => Object.assign(new Map(), members) as unknown as T;
+
+  async function unreadable(run: Promise<unknown>, at: string): Promise<void> {
+    const error = await refusal(run);
+    expect(error.message).toBe(`MCPack: ${at} could not be read.`);
+    expect(error.cause).toBeUndefined();
+    expect(inspect(error)).not.toContain(MARKER);
+  }
+
+  it('a getter on config.upstreams itself', async () => {
+    const config = thrower('upstreams', { allowAll: true }) as unknown as MCPackProxyConfig;
+    await unreadable(createMCPackProxy(config), 'config.upstreams');
+  });
+
+  // The snapshot keeps a Map or an Error by reference, so these are read after it.
+  it.each<[string, () => unknown]>([
+    ['a Map entry', () => thrower(MARKER, asMap(entry()))],
+    ['an Error entry', () => thrower('url', Object.assign(new Error('x'), { id: 'remote', transport: 'http' }))],
+    ['Map headers', () => entry({ headers: thrower(MARKER, new Map()) })],
+    ['a Map secret header', () => entry({ secretHeaders: { Authorization: thrower('file', new Map()) } })],
+  ])('%s', async (_name, upstream) => {
+    await unreadable(start(upstream()), L);
+  });
+});
+
+describe('nothing on Object.prototype reaches an upstream', () => {
+  async function polluted(members: Record<string, unknown>, run: () => unknown): Promise<void> {
+    for (const [key, value] of Object.entries(members)) Object.defineProperty(Object.prototype, key, { value, configurable: true });
+    try {
+      await run();
+    } finally {
+      for (const key of Object.keys(members)) Reflect.deleteProperty(Object.prototype, key);
+    }
+  }
+
+  it('a public stdio start behaves as without it and opens no file', async () => {
+    const trap = await file(TOKEN);
+    const fixture = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
+    const upstreams = [{ id: 'local', transport: 'stdio' as const, command: process.execPath, args: [fixture, `--log=${join(dir, 'up.log')}`] }];
+    const inherited = { transport: 'http', secretHeaders: [{ name: 'A', path: trap }], caFile: trap, scheme: 'Bearer' };
+    await polluted(inherited, async () => {
+      const server = await createMCPackProxy({ allowAll: true, upstreams });
+      await server.handle.destroy();
+    });
+    expect(seams.opened.map((open) => open.path)).not.toContain(trap);
+  });
+
+  it('an entry without caFile and scheme gets neither', async () => {
+    const token = await file(TOKEN);
+    const upstream = parsed({ secretHeaders: { Authorization: { file: token } } });
+    await polluted({ caFile: '/inherited', scheme: 'Inherited' }, () => {
+      const read = readHttpUpstreamFiles(upstream);
+      expect([upstream.caFile, upstream.secretHeaders[0]!.scheme, read.ca, read.secretHeaders[0]!.scheme]).toEqual([
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ]);
+    });
+    expect(seams.opened.map((open) => open.path)).toEqual([token]);
   });
 });
 
@@ -451,6 +570,78 @@ describe('HU-C2: the files (§1.4, §1.5)', () => {
   });
 });
 
+describe('the reserved headers (§1.2), as the signed list has them', () => {
+  const names =
+    'Host Accept Accept-Encoding Connection Content-Encoding Content-Length Content-Type Expect Keep-Alive Last-Event-ID TE Trailer Transfer-Encoding Upgrade User-Agent'.split(' ');
+  const rows: [string, string][] = [
+    ...names.map((name): [string, string] => [name, name]),
+    ...['Proxy-', 'Mcp-'].map((prefix): [string, string] => [`${prefix}x`, `a header that starts with ${prefix}`]),
+  ];
+
+  it.each(rows)('%s can be set in neither option', async (name, shown) => {
+    for (const [option, header] of [
+      ['headers', 'v'],
+      ['secretHeaders', { file: '/f' }],
+    ] as const) {
+      expect((await refusal(() => parsed({ [option]: { [name.toUpperCase()]: header } }))).message).toBe(
+        `MCPack: ${L}.${option} can't set ${shown}: MCPack or HTTP itself sets it.`,
+      );
+    }
+  });
+});
+
+describe('the files: hardening', () => {
+  const reading = (caFile: string): (() => unknown) => () => readHttpUpstreamFiles(parsed({ caFile }));
+
+  it('judges the CA file by the descriptor, not by the earlier lstat', async () => {
+    const caFile = await file(ca, 0o644);
+    seams.afterLstat = () => chmodSync(caFile, 0o666);
+    expect((await refusal(reading(caFile))).message).toContain('is writable by group or others (mode 666)');
+  });
+
+  it('closes what it opens, whether the file is accepted or refused', async () => {
+    readHttpUpstreamFiles(parsed({ caFile: await file(ca) }));
+    await refusal(reading(await file(ca, 0o622)));
+    await refusal(reading(await file(leaf)));
+    expect(seams.opened).toHaveLength(3);
+    expect(seams.unclosed.size).toBe(0);
+  });
+
+  it('reads no file when the separate-user check refuses', async () => {
+    const token = await file(TOKEN);
+    const caFile = await file(ca);
+    const upstream = entry({ secretHeaders: { Authorization: { file: token } }, caFile });
+    const error = await refusal(start(upstream, { enforce: enforceFixture() }));
+    expect(error.message).not.toBe(NOT_BUILT);
+    const opened = seams.opened.map((open) => open.path);
+    expect(opened).not.toContain(token);
+    expect(opened).not.toContain(caFile);
+  });
+
+  it.each<[string, () => string, (path: string) => Record<string, unknown>]>([
+    ['a secret file', () => 'short', (path) => ({ secretHeaders: { Authorization: { file: path } } })],
+    ['a CA file with a private key', () => privateKey, (path) => ({ caFile: path })],
+    ['a CA file over 256 KiB', () => 'k'.repeat(256 * 1_024 + 1), (path) => ({ caFile: path })],
+  ])('zeroes the bytes of %s it refuses', async (_name, content, extra) => {
+    const text = content();
+    const upstream = parsed(extra(await file(text)));
+    const fill = vi.spyOn(Buffer.prototype, 'fill');
+    await refusal(() => readHttpUpstreamFiles(upstream));
+    const zeroed = (fill.mock.contexts as Buffer[]).filter((buffer) => buffer.every((byte) => byte === 0)).map((buffer) => buffer.length);
+    fill.mockRestore();
+    expect(zeroed.some((length) => length >= text.length)).toBe(true);
+  });
+
+  it('escapes the path in a refusal', async () => {
+    const path = join(dir, 'no\n\u202esuch');
+    for (const extra of [{ caFile: path }, { secretHeaders: { Authorization: { file: path } } }]) {
+      const { message } = await refusal(() => readHttpUpstreamFiles(parsed(extra)));
+      expect(message).toContain('such');
+      expect(message).not.toMatch(/[\n\u202e]/);
+    }
+  });
+});
+
 describe('HU-C3: the CA file (§1.5)', () => {
   const read = async (content: string): Promise<readonly string[]> => readHttpUpstreamFiles(parsed({ caFile: await file(content) })).ca!;
   const broken = '-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n';
@@ -461,6 +652,8 @@ describe('HU-C3: the CA file (§1.5)', () => {
     ['text between blocks', () => `${ca}hello\n${otherCa}`, OTHER],
     ['text after the last block', () => `${ca}hello`, OTHER],
     ['a byte-order mark', () => `\ufeff${ca}`, OTHER],
+    ['a CR that hides a certificate behind a comment', () => `${ca}# old\r${otherCa}`, OTHER],
+    ['a CR at the end of the file', () => `${ca}# end\r`, OTHER],
     ['TRUSTED CERTIFICATE', () => trusted, OTHER],
     ['a public key block', () => `${ca}-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n`, OTHER],
     ['a private key', () => `${ca}${privateKey}`, 'holds a private key'],
