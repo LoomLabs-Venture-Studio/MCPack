@@ -86,6 +86,7 @@ import {
   userAdmissionKeyOf,
 } from '../plans/plan-store.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
+import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { genericRefusal, unavailable } from '../pipeline/refusals.js';
 import { commitUnresolved, neverWrittenRule, rejectionConflict } from '../evidence/buffer.js';
 import type { StagedCall } from '../pipeline/stages.js';
@@ -168,6 +169,8 @@ export interface HoldAdmissionOptions {
    * guard. Optional; the rulebook's and the hold's own roles always count.
    */
   readonly roles?: readonly string[];
+  /** The upstream every new hold is bound to (21B draft §5.5), read on every use. Default none (`null`). */
+  binding?(): UpstreamBinding;
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
@@ -348,6 +351,7 @@ function largestStoredHold(tool: string, role: string, alsoApprovedBy: readonly 
     executions: [],
     sealedId,
     dedupeKey: `hold-dedupe/${LONGEST_KEYED}`,
+    binding: LONGEST_KEYED,
     sealKeyId: 'k'.repeat(32),
     sealKeyCheck: 'A'.repeat(22),
     resultSeals: PERSISTED_LIMITS.attempts,
@@ -748,6 +752,7 @@ export function createHoldAdmission(
         executions: [],
         sealedId,
         dedupeKey,
+        binding: opts.binding?.().current ?? null,
         sealKeyId: seals.keyId,
         sealKeyCheck: seals.checkValue,
         resultSeals: seals.remaining,

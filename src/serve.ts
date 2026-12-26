@@ -50,8 +50,8 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { configFingerprint } from './manifest/fingerprint.js';
-import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput } from './manifest/fingerprint.js';
+import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
+import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, UpstreamBinding } from './manifest/fingerprint.js';
 import {
   RULEBOOK_BESIDE_MANIFEST,
   UNSEALED_RISK_ENGINE,
@@ -72,7 +72,7 @@ import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { deadLetterRetentionMs } from './holds/hold-store.js';
 import { holdFitBytes } from './holds/admit.js';
-import type { LegacyReport } from './holds/legacy.js';
+import type { EndedCounts, LegacyReport } from './holds/legacy.js';
 import { APPROVER_SOCKET_UNDER_TMPDIR, currentEnvironment, journalApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty, startWatchApproverListener, WATCH_LISTENER_LINE } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
@@ -93,7 +93,7 @@ import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
-import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, SwitchNeededError } from './journal/file-store.js';
+import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, lowerGenerationRefusal, SwitchNeededError } from './journal/file-store.js';
 import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
 import { createCompactionDuty } from './journal/compaction.js';
 import type { CompactionDuty } from './journal/compaction.js';
@@ -908,6 +908,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     // The MRTR hold prompt and its requestState key (18-17).
     holdPrompt,
     requestStateKey: () => contentKeySlot.requestState,
+    // What its holds and plans are bound to (21B draft §5.5), made with the fingerprint.
+    upstreamBinding: () => contentKeySlot.binding,
     engine,
     roles,
     roleOf,
@@ -1434,8 +1436,8 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** The key rings the gate reads after startup: content, request, requestState (18-17) and principal (19-05). */
-type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing; principal?: LoadedKeyRing };
+/** What the gate reads after startup: the key rings (content, request, requestState of 18-17, principal of 19-05) and the upstream binding (21B draft §5.5). */
+type KeySlot = { binding?: UpstreamBinding; ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing; principal?: LoadedKeyRing };
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
@@ -2209,20 +2211,35 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
  * @since v2.0 (Phase 21)
  */
 export function legacyPassLine(report: LegacyReport): string {
-  const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
-  const ended = [
-    report.holds > 0 ? count(report.holds, 'call hold', 'call holds') : '',
-    report.planHolds > 0 ? count(report.planHolds, 'plan hold', 'plan holds') : '',
-    report.plans > 0 ? count(report.plans, 'plan', 'plans') : '',
-  ].filter(Boolean);
-  return `MCPack: ended ${ended.join(', ')} written before this version (hold.legacy, plan.legacy): none can be approved or used now; the agent asks again.`;
+  return `MCPack: ended ${endedCounts(report)} written before this version (hold.legacy, plan.legacy): none can be approved or used now; the agent asks again.`;
 }
 
-/** The pass (Gate.legacyPass) with its operator line; a refusal fails startup (the copy never serves a hold it couldn't end). */
-async function endLegacy(assembled: Assembled): Promise<void> {
-  const report = await assembled.gate.legacyPass();
-  if (report.holds + report.planHolds + report.plans === 0) return;
-  (EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line)))(legacyPassLine(report));
+/**
+ * The operator line when a start ended holds or plans made for another tool server or credential (21B draft §5.5, §7.6)
+ * **[DOCUMENTED]**: counts only, never what changed.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function upstreamChangedLine(ended: EndedCounts): string {
+  return `MCPack: ended ${endedCounts(ended)}: the tool server's address or credential changed (hold.upstream_changed, plan.upstream_changed). None can be approved or used now; the agent asks again.`;
+}
+
+/** What a pass ended, for an operator line: a kind with none is left out, and one of a kind is singular. */
+function endedCounts(ended: EndedCounts): string {
+  const count = (n: number, one: string): string => (n === 0 ? '' : `${n} ${one}${n === 1 ? '' : 's'}`);
+  return [count(ended.holds, 'call hold'), count(ended.planHolds, 'plan hold'), count(ended.plans, 'plan')].filter(Boolean).join(', ');
+}
+
+/** The pass (Gate.legacyPass) with its operator lines; a refusal fails startup (the copy never serves a hold it couldn't end). */
+async function endLegacy(assembled: Assembled, slot: JournalSlot): Promise<void> {
+  const report = await assembled.gate.legacyPass(() => {
+    // The refusal a start over the newer journal gets: this copy may no longer end anything.
+    const newer = slot.store?.supersededBy ?? null;
+    if (newer !== null) throw new Error(lowerGenerationRefusal(assembled.manifest!.manifest.deployment.generation, newer));
+  });
+  const say = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
+  if (report.holds + report.planHolds + report.plans > 0) say(legacyPassLine(report));
+  if (report.changed !== undefined) say(upstreamChangedLine(report.changed));
 }
 
 // ─── A clock reset (19-14) ──────────────────────────────────────────────────────
@@ -2555,10 +2572,13 @@ export async function startAssembled(
     ...(secretFiles === undefined ? {} : { secretFiles }),
   };
   const fingerprint = configFingerprint(assembled, keys, fingerprintOptions);
+  // 21B draft §5.5: from the same values, before they are dropped and the secret files' bytes zeroed.
+  const binding = upstreamBinding(assembled.toolSource, keys, fingerprintOptions);
   FORWARDED_ENVS.delete(assembled.gate);
   SECRET_FILES.delete(assembled.gate);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
+    slot.binding = binding;
     slot.ring = keys.content;
     slot.request = keys.request;
     slot.requestState = keys.requestState;
@@ -2572,8 +2592,9 @@ export async function startAssembled(
       await openJournal(assembled, journal, journalSlot, keys, fingerprint);
       // 19-14 (FU-07): an operator's clock reset request, processed before anything reads the time or serves.
       await applyClockReset(assembled, journal, journalSlot);
-      // 21A-16b (contracts draft 4, A-26): what an older version wrote is ended, with its records, before anything is served.
-      await endLegacy(assembled);
+      // 21A-16b (contracts draft 4, A-26) and 21B draft §5.5: what an older version wrote, and what was made for another tool
+      // server or credential, is ended, with its records, before anything is served.
+      await endLegacy(assembled, journalSlot);
     } catch (error: unknown) {
       await assembled.handle.destroy({ timeoutMs: 0 });
       throw error;

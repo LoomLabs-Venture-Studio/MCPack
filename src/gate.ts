@@ -33,6 +33,8 @@ import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
 import type { LegacyReport } from './holds/legacy.js';
+import { NO_UPSTREAM_BINDING } from './manifest/fingerprint.js';
+import type { UpstreamBinding } from './manifest/fingerprint.js';
 import type { SweepReport } from './holds/hold-store.js';
 import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState, servedRevision } from './holds/mrtr.js';
 import type { HoldPromptCall, ServedProtocol } from './holds/mrtr.js';
@@ -254,6 +256,11 @@ export interface GateOptions {
    */
   readonly requestKey?: (() => LoadedKeyRing | undefined) | undefined;
   /**
+   * Internal (21B draft §5.5): the upstream this gate's holds and plans are bound to, read on every use, as it is made
+   * once the keys load. Undefined (or a getter answering undefined): none, as in build and wrap mode.
+   */
+  readonly upstreamBinding?: (() => UpstreamBinding | undefined) | undefined;
+  /**
    * Internal: how often the hold sweep runs (expire pending holds, delete
    * results past retention and tombstones past their end, operation records
    * past their retention and spent usage windows), in ms; default 60,000; 0
@@ -433,12 +440,14 @@ export interface Gate {
    */
   expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
   /**
-   * Internal (21A-16b; contracts draft 4, A-26): the first 21A start's pass, run once the journal is open and before
-   * serving. Ends every `v: 1` call hold `pending` or `approved` (`hold.legacy`), `v: 1` plan hold `pending` and `v: 1`
+   * Internal (21A-16b; contracts draft 4, A-26; 21B draft §5.5): the startup pass ({@link runLegacyPass}), run once the
+   * journal is open and before serving. Ends every hold and plan made for another tool server or credential
+   * (`hold.upstream_changed`, `plan.upstream_changed`), and every `v: 1` call hold `pending` or `approved` (`hold.legacy`), `v: 1` plan hold `pending` and `v: 1`
    * plan not closed (`plan.legacy`), each with its record, one batch each; holds `executing` or `uncertain` are left to
-   * settle. Rejects when a batch is refused for a reason other than another copy having ended the record.
+   * settle. Rejects when a batch is refused for a reason other than another copy having ended the record, and with what
+   * `stopIfSuperseded` throws once this copy has read a higher configuration generation.
    */
-  legacyPass(): Promise<LegacyReport>;
+  legacyPass(stopIfSuperseded?: () => void): Promise<LegacyReport>;
   /**
    * Internal (19-14; CTO decision 2): the open plans (approved or pending)
    * and pending holds created after `at` and still unexpired then. After a
@@ -902,6 +911,7 @@ export function createGate(opts: GateOptions): Gate {
   const deadLetterMs = (tool: string): number =>
     deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
   const holdStore = createHoldStore({ store, contentKey, principalKey, requestKey, now, deadLetterMs });
+  const binding = (): UpstreamBinding => opts.upstreamBinding?.() ?? NO_UPSTREAM_BINDING;
   // What hold statements and signed actions name (18-11).
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
@@ -916,6 +926,7 @@ export function createGate(opts: GateOptions): Gate {
     now,
     requestKey,
     takeSeals: (count) => holdStore.takeSeals(count),
+    binding,
     closing: () => closing !== 'open',
   });
   const planStore = createPlanStore({
@@ -931,6 +942,7 @@ export function createGate(opts: GateOptions): Gate {
     isVisible,
     toolNames,
     unusedBurst: opts.unusedBurst,
+    binding,
     now,
     clockRefuses,
     // `declare_intent` asks the journal's question first, as a call does (draft 2.3 row 0).
@@ -943,6 +955,7 @@ export function createGate(opts: GateOptions): Gate {
     approverResource: resource,
     evidenceProfile: profile,
     roles: roles === undefined ? [] : Object.keys(roles),
+    binding,
   };
   const admitHold = createHoldAdmission(holdStore, holdAdmission);
   const checkBack = createCheckBack(holdStore);
@@ -1223,6 +1236,7 @@ export function createGate(opts: GateOptions): Gate {
     plans: opts.plans ?? planStore,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    binding,
     mode: opts.mode ?? 'enforce',
     riskEngine: opts.riskEngine,
     engineOptions,
@@ -1584,7 +1598,7 @@ export function createGate(opts: GateOptions): Gate {
       countSweep(report);
       return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
     },
-    legacyPass: () => runLegacyPass({ store, holds: holdStore, now }),
+    legacyPass: (stopIfSuperseded) => runLegacyPass({ store, holds: holdStore, now, binding: binding(), stopIfSuperseded }),
     async openCreatedAfter(at) {
       const after = (record: { readonly createdAt?: unknown; readonly expiresAt?: unknown }): boolean =>
         typeof record.createdAt === 'number' && record.createdAt > at && typeof record.expiresAt === 'number' && record.expiresAt > at;
