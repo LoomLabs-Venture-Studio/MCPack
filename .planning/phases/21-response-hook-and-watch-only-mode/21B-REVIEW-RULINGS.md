@@ -41,3 +41,12 @@ Three independent reviews of `21B-CONTRACTS-DRAFT.md` at `e2d9f99`: Opus ("sign 
 - **C5 and part of C19, refusing to start under debugging or key-logging options.** In enforce mode the environment is fixed. In watch mode, say that Node's own debugging output can show replies.
 - **C's reading of Decision 1 as reopening "HTTPS only".** It asks about the same machine, where the board hadn't been told the cost. It stays, shorter.
 - **G6's gzip support.** `Accept-Encoding: identity` is enough for 2.0; a server that compresses anyway gives *unknown*, and the docs say so.
+
+## What the revision found
+
+- **Ruling 1, applied differently for a re-run dead letter.** Each execution of a hold has its own operation and its own charges (`src/approvals/run.ts`, `checkAndStart`). So when an operator's re-run isn't sent, that execution's own charge is released, and the earlier execution keeps its charge and its uncertainty. Keeping both would leave a charge that nobody could explain or needs to settle. The hold goes back to being a dead letter (draft §3.4).
+- **Ruling 8 made the list of refusal statuses unnecessary.** With every HTTP refusal settled as a call without an answer, one rule covers every status but 200, and the status appears in the text.
+- **The board's "approved and not yet run" doesn't exist as a state for a held call.** The approval and the start of the run are one journal batch, so a hold is either still waiting or already running (draft §5.5).
+- **Ruling 16, PEM parsing, matters more than it seemed.** Shown: after one unreadable block, Node silently ignores every certificate behind it.
+- **The own-record promise has one exception.** If the content key is switched at the same start as the server, and the old key isn't loaded, MCPack can't tell whether the server changed. Those approvals still end, as they do at any key switch today, without the new record (draft §5.5).
+- **Ruling 7's 400 case** still rests on public reports that a reviewer read. The SDK's own server answers 404 for an unknown session.
