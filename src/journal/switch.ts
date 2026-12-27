@@ -13,11 +13,13 @@
  * 2. **Closing** ({@link runStartupSwitch}), only when the method or the
  *    content key changes: every live hold and plan made under the old setting
  *    is closed in bounded batches ({@link CLOSE_BATCH_ITEMS}; RT-22). A
- *    pending call hold becomes `closed` and its sealed request is deleted;
+ *    pending call hold becomes `closed` and a pending plan hold `expired`, each
+ *    with its sealed request deleted and an ordinary expiry's final times, so
+ *    the sweep removes it ({@link holdCloser});
  *    an executing one becomes `uncertain` (its call may have run) as the
  *    sweep's `copy_died` makes it, with the error class `switch`, its
  *    `uncertain` record and `hold.uncertain` event in the same batch
- *    (20-FIX-1; {@link runCloser}); a pending plan hold `expired`; a plan
+ *    (20-FIX-1; {@link runCloser}); a plan
  *    `closed`. A stopped switch is continued by the next start, and closing
  *    an item twice is a no-op: only live items are closed. An unexpired item
  *    made for another tool server or credential, or by an earlier build, ends
@@ -34,7 +36,9 @@
  *
  * A principal-key change alone closes nothing and lists nothing: stored
  * pseudonyms stay verifiable under the retired principal key, which stays
- * loaded verify-only (ADR-004 decision 9, QA LOW-7; CP-6).
+ * loaded verify-only (ADR-004 decision 9, QA LOW-7; CP-6). Holds get their
+ * pseudonym recomputed, except a finished one an earlier content-key change
+ * left behind ({@link leftBehind}).
  *
  * Switches are one-way: a weaker method or a retired key ID refuses startup
  * (the file store's `switchRefusal`; CP-4).
@@ -46,7 +50,17 @@ import { canonicalise } from '../canonical.js';
 import type { Principal } from '../contracts.js';
 import { open, sealAd } from '../crypto/seal.js';
 import type { SealedBlob } from '../crypto/seal.js';
-import { createHoldStore, DEAD_LETTER_RETENTION_MS, holdKeyOf, requestKeyOf, storedPrincipalFields } from '../holds/hold-store.js';
+import {
+  createHoldStore,
+  DEAD_LETTER_RETENTION_MS,
+  finalTimes,
+  holdKeyOf,
+  planHoldFinalTimes,
+  requestKeyOf,
+  RESULT_RETENTION_MS,
+  storedPrincipalFields,
+  TOMBSTONE_MARGIN_MS,
+} from '../holds/hold-store.js';
 import type { CallHoldRecord, HoldStore } from '../holds/hold-store.js';
 import { endReason, itemEnd, kindOf, limitParts, NONE_ENDED } from '../holds/legacy.js';
 import type { EndedCounts, ItemEnd, LimitReturn, StoredItem } from '../holds/legacy.js';
@@ -139,7 +153,7 @@ export interface SwitchReport {
   readonly closingBatches: number;
   /** Items newly on the carried list. */
   readonly carried: number;
-  /** Holds whose pseudonym a principal-key change recomputed, and those it couldn't (no sealed request left). */
+  /** Holds whose pseudonym a principal-key change recomputed, and those it couldn't (no sealed request left, or {@link leftBehind}). */
   readonly recomputed?: number;
   readonly notRecomputed?: number;
   /**
@@ -377,6 +391,38 @@ function itemCloser(from: HashSetting, now: number, store: StateStore, options: 
   };
 }
 
+/**
+ * A waiting hold closed without a record: a call hold `closed`, a plan hold `expired`. Its sealed request is deleted and it
+ * gets the final times an ordinary expiry gives, so the sweep removes it; a call hold's dedupe entry is freed while it still
+ * points at the hold (read fresh), as in {@link itemEnd}: it may be another hold's by now, made after this one expired.
+ */
+async function holdCloser(store: StateStore, key: string, version: number, hold: Readonly<Record<string, unknown>>, now: number): Promise<ClosingChange> {
+  const expiresAt = typeof hold['expiresAt'] === 'number' ? hold['expiresAt'] : now;
+  if (hold['kind'] === 'plan') {
+    const times = planHoldFinalTimes({ expiresAt }, now, RESULT_RETENTION_MS, TOMBSTONE_MARGIN_MS);
+    return closingChange(key, version, { [key]: { ...hold, status: 'expired', ...times }, [requestKeyOf(key)]: null });
+  }
+  const planExpiresAt = typeof hold['planExpiresAt'] === 'number' ? hold['planExpiresAt'] : null;
+  const times = finalTimes({ planExpiresAt, expiresAt }, now, RESULT_RETENTION_MS, TOMBSTONE_MARGIN_MS);
+  const closing = closingChange(key, version, { [key]: { ...hold, status: 'closed', ...times }, [requestKeyOf(key)]: null });
+  const dedupeKey = hold['dedupeKey'];
+  const dedupe = typeof dedupeKey === 'string' ? await store.get<{ readonly holdKey?: string }>(dedupeKey, { fresh: true }) : undefined;
+  if (dedupe === undefined || dedupe.value.holdKey !== key) return closing;
+  return { ...closing, expect: { ...closing.expect, [dedupeKey as string]: dedupe.version }, put: { ...closing.put, [dedupeKey as string]: null } };
+}
+
+/**
+ * Whether a hold is final and only left over from an earlier content key or method: nobody can decide, run or settle it,
+ * and the journal takes no write of it any more (its content hash isn't under `from`, the setting still active, and it isn't
+ * on the carried list). Until 21B the switch left a closed plan hold's sealed request behind, so a later principal-key
+ * change tried to rewrite it and refused every start. An `approved` plan hold is final; a call hold's (`v: 1`) is not.
+ */
+function leftBehind(key: string, hold: Readonly<Record<string, unknown>>, from: HashSetting, carried: Readonly<Record<string, HashSetting>>): boolean {
+  const status = hold['status'];
+  const live = status === 'pending' || status === 'executing' || status === 'uncertain' || (status === 'approved' && hold['kind'] !== 'plan');
+  return !live && !stateFits(key, hold, from) && !Object.hasOwn(carried, key);
+}
+
 /** A running call closed without its record: the hold `uncertain`, a dead letter until `deadLetterUntil`, and its latest execution too while it is running. */
 function uncertainRun(hold: Readonly<Record<string, unknown>>, deadLetterUntil: number): Record<string, unknown> {
   const executions = Array.isArray(hold['executions']) ? (hold['executions'] as unknown[]) : [];
@@ -447,18 +493,10 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
       if (hold['kind'] === 'plan') {
         if (status === 'pending') {
           // One the startup pass would end is ended as the pass does (21A-16b; 21B draft §5.5); any other closes as before.
-          closings.push((await closer.close(key, entry.version, hold)) ?? closingChange(key, entry.version, { [key]: { ...hold, status: 'expired' } }));
+          closings.push((await closer.close(key, entry.version, hold)) ?? (await holdCloser(commitTo, key, entry.version, hold, now)));
         }
       } else if (status === 'pending' || status === 'approved') {
-        const closing = await closer.close(key, entry.version, hold);
-        if (closing !== undefined) {
-          closings.push(closing);
-          continue;
-        }
-        const put: Record<string, unknown> = { [key]: { ...hold, status: 'closed', finishedAt: now }, [requestKeyOf(key)]: null };
-        const dedupeKey = hold['dedupeKey'];
-        if (typeof dedupeKey === 'string') put[dedupeKey] = null;
-        closings.push(closingChange(key, entry.version, put));
+        closings.push((await closer.close(key, entry.version, hold)) ?? (await holdCloser(commitTo, key, entry.version, hold, now)));
       } else if (status === 'executing') {
         // Its call may have run: a dead letter, carried, never closed (ADR-003 §5.4, §5.10), with its record (20-FIX-1).
         const recorded = await closeRun(key, hold);
@@ -530,7 +568,7 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     for (const [key, entry] of await scan('hold/')) {
       const hold = entry.value as Record<string, unknown>;
       if (!isObject(hold) || typeof hold['principalKey'] !== 'string' || hold['principalKey'].startsWith(`hmac-sha384:${to.principalKeyId}:`)) continue;
-      const caller = await callerOf(store, request, key, hold);
+      const caller = leftBehind(key, hold, from, carried) ? undefined : await callerOf(store, request, key, hold);
       if (caller === undefined) {
         notRecomputed += 1;
         continue;

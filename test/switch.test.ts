@@ -1151,6 +1151,39 @@ describe('switch: edges', () => {
     await sw.close();
   });
 
+  const RETIRING: readonly [string, Partial<HashSetting>][] = [['a retired content key', { contentKeyId: 'c2' }], ['the hash method before', { alg: 'sha512' }]];
+  describe.each(RETIRING)('a principal-key switch over a hold under %s, its request still there', (_, retiring) => it.each<[string, Fields, boolean]>([
+    ['a waiting call hold', {}, false],
+    ['a dead letter that is not on the carried list', { status: 'uncertain' }, false],
+    ['an approved v: 1 call hold', { status: 'approved' }, false],
+    ['an expired plan hold', { kind: 'plan', status: 'expired' }, true],
+    ['an approved plan hold', { kind: 'plan', status: 'approved' }, true],
+    ['a closed call hold', { status: 'closed' }, true],
+  ])('%s', async (_, change, starts) => {
+    const h = await home();
+    const table = lockTable();
+    const first = await servedHolding(h, table, 1, 'c1', async () => 'done');
+    await first.gate.callTool(first.stdioPrincipal, 'refund', { invoice: 'inv_1' }, signal());
+    const files = first.journal!.store()!;
+    for await (const [at, found] of files.scan('hold/')) {
+      expect(await files.commit({ expect: { [at]: found.version }, put: { [at]: { ...(found.value as Fields), ...change } } })).toMatchObject({ ok: true });
+    }
+    await stop(first);
+    // A change that closed nothing.
+    const identity = { generation: 2, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' } as const;
+    const c2 = storeOf(h, { ...S384, ...retiring }, { identity });
+    await c2.open({ switching: true });
+    await c2.announceSwitch({ carried: null });
+    await c2.writeWriterRecord();
+    await c2.close();
+    const sw = storeOf(h, { ...S384, ...retiring, principalKeyId: 'p2' }, { identity });
+    await sw.open({ switching: true });
+    const switched = runStartupSwitch(sw, { now: () => T0, keys: { content: ring(C2, [C1]), principal: ring(P2, [P1]), request: ring(R1) } });
+    if (starts) expect(await switched).toMatchObject({ recomputed: 0, notRecomputed: 1 });
+    else await expect(switched).rejects.toThrow("couldn't recompute the holds' pseudonyms (record_invalid)");
+    await sw.close();
+  }));
+
   it('admission counters carried across a content-key switch: the person\'s pending holds still count, so a rotation never frees an admission limit', async () => {
     const h = await home();
     const limited = (pendingHolds: number): Rulebook =>

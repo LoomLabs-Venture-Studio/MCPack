@@ -189,6 +189,7 @@ MCPack: config.roleMapping is code, so the manifest must name its version in hoo
 Both need a higher `deployment.generation`, and both can end waiting approvals and open plans. **Change them in two steps, the tool server first:** one start with the new tool server or credential, which ends what is waiting, each with its own evidence record; then one start with the new keys, keeping the old ones in each ring's `retired` list.
 
 - **Keys first, or both at once,** and an approval made before a change of the principal key, or of a request key you no longer load, may end without its own record ([which key changes cost a record](journal.md#which-key-changes-cost-a-record)).
+- **A new content key closes every waiting approval and open plan by itself,** with no record of their own unless the tool server changed at the same start. Decide what is waiting first.
 - **Both at once, without the old content key,** and MCPack can't tell which approvals were made for another tool server: the content-key switch closes them all with no record of their own.
 
 ## The workflow

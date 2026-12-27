@@ -53,7 +53,9 @@ const route = (change: Partial<Omit<Route, 'secrets'>> = {}, secret = 'mk.leak.s
   ...change,
 });
 
-const KEYS = { ...Object.fromEntries(['r1', 'r2', 's1', 'c1', 'c2', 'w1', 'p1', 'p2'].map((id) => [id, key(id)])), 'r1 replaced': key('r1') } as Record<string, LoadedKey>;
+const KEYS = { ...Object.fromEntries(['s1', 'w1', ...['r', 'c', 'p'].flatMap((of) => [1, 2, 3, 4, 5, 6, 7].map((n) => `${of}${n}`))].map((id) => [id, key(id)])), 'r1 replaced': key('r1') } as Record<string, LoadedKey>;
+/** An amount every tool answers at once, whatever {@link Start.answers} says. */
+const ANSWERED = 9;
 const HOLD = { effect: 'pay', hold: { approvalThreshold: 0, approverRole: 'approver' }, sideEffects: 'once', deadLetter: { role: 'approver' } };
 const RULEBOOK = {
   version: 1,
@@ -91,6 +93,8 @@ interface Start {
   readonly keys?: Partial<Record<'request' | 'content' | 'principal', readonly string[]>>;
   /** PR 4b: a person's limits at 3 open plans, 3 waiting holds and 2 above-cap requests; for dead letters, `wire` times out at once and has an override role. */
   readonly small?: boolean;
+  /** Limits a walk over many starts doesn't reach. */
+  readonly roomy?: boolean;
   /** HU-R7's sizes: a content key ID of 32 characters, tools that only need a plan with targets, and `wire`'s alternates. */
   readonly large?: { readonly names: readonly string[]; readonly alternates: readonly string[] };
 }
@@ -104,9 +108,9 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
   const extra = large?.names ?? [];
   const tools = ['refund', 'wire', 'sync', ...extra].map((name) => ({
     name, description: name, inputSchema: { type: 'object', properties: { amount: { type: 'integer', minimum: 0 }, ...(extra.includes(name) ? { id: { type: 'string', maxLength: 128 } } : {}) }, required: ['amount'] },
-    handler: async () => {
+    handler: async (args: unknown) => {
       calls.push(name);
-      return start.answers === true ? 'done' : new Promise<string>(() => undefined);
+      return start.answers === true || (args as Fields)['amount'] === ANSWERED ? 'done' : new Promise<string>(() => undefined);
     },
   })) as BuildToolDefinition[];
   const file = join(h.root, `manifest-${generation}.json`);
@@ -114,7 +118,8 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
   const rulebook = {
     ...RULEBOOK,
     ...(start.small === true ? { admission: { openPlans: 3, pendingHolds: 3, perMinute: 600, burst: 100, deploymentWide: 1000 } } : {}),
-    planCaps: { '*': { ...(start.small === true ? { aboveCapPerDay: 2 } : {}), tools: { ...RULEBOOK.planCaps['*'].tools, ...Object.fromEntries(extra.map((name) => [name, { calls: 5 }])) }, maxExpiresInSeconds: 86_400 } },
+    ...(start.roomy === true ? { admission: { openPlans: 50, pendingHolds: 50, perMinute: 600, burst: 100, deploymentWide: 1000 } } : {}),
+    planCaps: { '*': { ...(start.small === true ? { aboveCapPerDay: 2 } : start.roomy === true ? { aboveCapPerDay: 100 } : {}), tools: { ...RULEBOOK.planCaps['*'].tools, ...Object.fromEntries(extra.map((name) => [name, { calls: 5 }])) }, maxExpiresInSeconds: 86_400 } },
     tools: {
       ...RULEBOOK.tools, ...Object.fromEntries(extra.map((name) => [name, { needsPlan: true, target: { arg: '/id', canonicalise: [], pattern: '^.+$' } }])),
       refund: { ...RULEBOOK.tools.refund, ...dead },
@@ -778,4 +783,92 @@ describe('HU-R8: what the pass ends stops counting toward its person', () => {
     await serve(h, table, { watch: true, generation: 2, ...OTHER });
     expect(await open()).toEqual([0]);
   });
+});
+
+/** A small seeded generator (mulberry32), so a failing walk can be run again. */
+const seeded = (seed: number) => (): number => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+};
+
+describe('HU-R6: no order of key changes leaves a deployment that cannot start', () => {
+  /** One of each kind and state: {@link one}'s live, running and uncertain items, a completed and a denied one and, `approving`, an approved plan hold. */
+  async function everything(g: Served, approving: boolean): Promise<void> {
+    await one(g);
+    const [denied, approved, done] = [(await declare(g, 'refund', 51)).hold_id!, (await declare(g, 'refund', 52)).hold_id!, await held(g, 'wire', { amount: ANSWERED })];
+    const view = await g.handle.approvals.get(separateApprover(), denied);
+    expect(await g.handle.approvals.decide(separateApprover(), denied, { decision: 'deny', statementDigest: view!.statementDigest })).toMatchObject({ ok: true });
+    if (approving) expect(await approve(g, approved)).toMatchObject({ ok: true });
+    expect(await approve(g, done)).toMatchObject({ ok: true });
+    await wait(async () => (await holdOf(g, done)).status === 'completed');
+  }
+  const HOUR = 3_600_000;
+  const sweep = (h: JournalHome, g: Served) =>
+    createHoldStore({ store: g.journal!.store()!, contentKey: () => g.keys!.content, principalKey: () => g.keys!.principal, requestKey: () => g.keys!.request, now: () => h.clock.t }).sweep();
+  const compact = (g: Served) => g.journal!.store()!.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
+
+  it.each([['kept', ['c2', 'c1']], ['dropped', ['c2']]])('what a content-key change closes, the old key %s, loses its request, and a principal-key change after it starts; the sweep removes it once its time is up', async (_, content) => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const holds = [(await declare(first, 'refund', 50)).hold_id!, await held(first, 'wire', { amount: 1 })].map((id) => holdKeyOf(C1, id));
+    await stop(first);
+    await stop(await serve(h, table, { generation: 2, keys: { content } }));
+    const state = await disk(h);
+    const times = { finishedAt: expect.any(Number), tombstoneUntil: expect.any(Number) };
+    expect(holds.map((at) => state.get(at))).toEqual([expect.objectContaining({ status: 'expired', ...times }), expect.objectContaining({ status: 'closed', ...times })]);
+    expect(holds.filter((at) => state.has(requestKeyOf(at)))).toEqual([]);
+    const g = await serve(h, table, { generation: 3, keys: { content, principal: ['p2', 'p1'] } });
+    h.clock.t += 60 * HOUR;
+    await sweep(h, g);
+    expect([...(await disk(h)).keys()].filter((at) => holds.includes(at))).toEqual([]);
+  });
+
+  it('a journal where an earlier build left a closed plan hold with its request starts again', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const at = holdKeyOf(C1, (await declare(first, 'refund', 50)).hold_id!);
+    // As that build's switch left it: only the status changed.
+    await rewrite(first, at, (hold) => ({ ...hold, status: 'expired' }));
+    await stop(first);
+    await stop(await serve(h, table, { generation: 2, keys: { content: ['c2', 'c1'] } }));
+    expect((await disk(h)).has(requestKeyOf(at))).toBe(true);
+    await serve(h, table, { generation: 3, keys: { content: ['c2', 'c1'], principal: ['p2', 'p1'] } });
+    expect((await disk(h)).get(at)).toMatchObject({ status: 'expired', principalKey: expect.stringMatching(/^hmac-sha384:p1:/) });
+  });
+
+  it('content, principal and request keys changed in a seeded random order over several starts, old keys kept or dropped, the server the same or another, with items of every kind and age', async () => {
+    const seen = new Set<string>();
+    const walk = async (seed: number): Promise<void> => {
+      const random = seeded(seed);
+      const pick = <T,>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!;
+      const { h, table } = await home();
+      const keys = { content: ['c1'], principal: ['p1'], request: ['r1'] };
+      const next = { content: 2, principal: 2, request: 2 };
+      const trail: string[] = [];
+      // Compaction refuses an approved plan hold from before a content-key change (a gap of its own), so a walk has one or the other.
+      const compacts = seed % 2 === 0;
+      let start: Start = {};
+      for (let generation = 1; generation <= 6; generation += 1) {
+        const g = await serve(h, table, { ...start, roomy: true, generation, keys: { ...keys } }).catch((error: unknown) => {
+          throw new Error(`walk ${seed}, after ${trail.join('; ')}: ${(error as Error).message}`);
+        });
+        if (random() < 0.7) await everything(g, !compacts);
+        if (random() < 0.3) await sweep(h, g);
+        if (compacts && random() < 0.4) trail.push(`compacted: ${JSON.stringify(await compact(g))}`);
+        await stop(g);
+        const changed = pick([['content'], ['principal'], ['content'], ['principal'], ['request'], ['content', 'principal'], ['content', 'request'], ['content', 'principal', 'request']] as const);
+        const keep = random() < 0.6;
+        for (const purpose of changed) keys[purpose] = [`${purpose[0]}${next[purpose]++}`, ...(keep ? keys[purpose] : [])];
+        start = random() < 0.4 ? OTHER : {};
+        const later = pick([0, 0, 2 * HOUR, 60 * HOUR, 24 * 9 * HOUR]);
+        h.clock.t += later;
+        seen.add(changed.join('+'));
+        trail.push(`${changed.join('+')} (old ${keep ? 'kept' : 'dropped'}${start === OTHER ? ', another server' : ''}, ${later / HOUR} h later)`);
+      }
+    };
+    await Promise.all(Array.from({ length: 24 }, (_, i) => walk(i + 1)));
+    expect(seen.size).toBe(6);
+  }, 60_000);
 });
