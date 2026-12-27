@@ -88,8 +88,10 @@ export class UpstreamUnknownError extends Error {
 }
 
 function errorCode(error: unknown): string | undefined {
-  const code: unknown = (error as { code?: unknown } | null | undefined)?.code;
-  return typeof code === 'string' && ERROR_CODE.test(code) ? code : undefined;
+  const given: unknown = (error as { code?: unknown } | null | undefined)?.code;
+  // OpenSSL 3.5 has codes with a slash: `ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE`.
+  const code = typeof given === 'string' ? given.replaceAll('/', '_') : '';
+  return ERROR_CODE.test(code) ? code : undefined;
 }
 
 // ─── Exchange ──────────────────────────────────────────────────────────────────

@@ -310,6 +310,17 @@ describe('HU-O5: the flag', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("a code of Node's or OpenSSL's is kept, with `_` for a slash; any other is left out", async () => {
+    const { url } = await serve(certificates.good, {}, { ciphers: 'AES128-SHA', maxVersion: 'TLSv1.2' });
+    const { transport } = await open(url);
+    expect(await outcome(transport.send(call('ok')))).toMatch(/^unreachable ERR_SSL_\w+_ALERT_HANDSHAKE_FAILURE$/);
+    const codes = { 'ERR_SSL_SSL/TLS_ALERT': ' ERR_SSL_SSL_TLS_ALERT', '/ERR': '', 'ERR\\X': '', 'ERR X': '', 'ERR_X\n': '', err_x: '', 'ERR-X': '', ['E'.repeat(65)]: '' };
+    for (const [code, kept] of Object.entries(codes)) {
+      onSocket((socket) => socket.once('connect', () => socket.destroy(Object.assign(new Error('MARKER'), { code }))));
+      expect(await outcome(transport.send(call('ok'))), code).toBe(`unreachable${kept}`);
+    }
+  });
+
   it('a reset after receipt but before the write callback: unknown', async () => {
     const upstream = await serve();
     const { transport } = await open(upstream.url);
