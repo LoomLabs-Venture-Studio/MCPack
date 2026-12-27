@@ -303,6 +303,9 @@ const HANDSHAKE_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
  * - In `src/http-upstream.ts`: the fixed list of names an HTTP upstream's
  *   configuration may not use in its URL or plain headers (21B contracts
  *   §1.2). It is only compared with names the operator typed.
+ * - In `src/transport/upstream-secrets.ts`: the header with the session ID a
+ *   remote tool server gives MCPack, which sends it back to that server only
+ *   (21B contracts §3.6). It says nothing about MCPack's own callers.
  */
 const HANDSHAKE_STRINGS_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   [
@@ -311,6 +314,7 @@ const HANDSHAKE_STRINGS_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new 
       'key apikey accesskey secretkey privatekey token apitoken accesstoken authtoken idtoken refreshtoken bearer bearertoken auth authorization secret clientsecret apisecret password passwd pwd pass credential credentials sig signature jwt pat cookie session sessionid',
     ]),
   ],
+  ['src/transport/upstream-secrets.ts', new Set(['Mcp-Session-Id'])],
 ]);
 
 /** Violations of IE-2 in one scan: identifiers and non-message strings only. */
