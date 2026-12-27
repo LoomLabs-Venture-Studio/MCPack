@@ -16,7 +16,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
 import type { Fault } from './support/https-upstream.js';
 import type { ChildInput, ChildResult } from './support/upstream-http-child.js';
-import { call, cancel, certificates, cleanups, errors, initialize, open, outcome, secretHeaders, serve, turn, until, withSession } from './support/upstream-http-kit.js';
+import { call, cancel, certificates, cleanups, errors, initialize, open, outcome, secretHeaders, serve, settled, until, withSession } from './support/upstream-http-kit.js';
 
 async function listen(onSocket: (socket: Socket) => void): Promise<number> {
   const server = createTcpServer(onSocket);
@@ -26,12 +26,6 @@ async function listen(onSocket: (socket: Socket) => void): Promise<number> {
 }
 
 const fakeTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-/** What it settled with, or `pending` if it still hasn't after some turns of the event loop. */
-async function settled(sending: Promise<string>): Promise<string> {
-  for (let turns = 0; turns < 20; turns++) await turn();
-  return Promise.race([sending, Promise.resolve('pending')]);
-}
 
 const CHILD = fileURLToPath(new URL('./support/upstream-http-child.ts', import.meta.url));
 

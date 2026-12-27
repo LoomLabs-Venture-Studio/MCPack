@@ -41,7 +41,7 @@ import { UPSTREAM_MAX_MESSAGE_BYTES } from './upstream-stdio.js';
 
 /** Name lookup, TCP and TLS together. */
 export const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
-/** A cancel notice or a reply to the server in total, its connection included; also the body of any 2xx to a message without an answer. */
+/** A cancel notice or a reply to the server in total, its connection included; also the body of a 2xx to a message without an answer. */
 export const UPSTREAM_NOTICE_MS = 2_000;
 /** How much of that body is read. */
 export const UPSTREAM_NOTICE_BODY_BYTES = 64 * 1024;
@@ -102,11 +102,7 @@ export class UpstreamNotSentError extends Error {
   }
 }
 
-/**
- * Why an answer that arrived can't be used, where the caller must know: the
- * answer to anything but a `tools/call` repeated a credential or the session
- * ID, or `initialize` gave a session ID that MCPack refuses.
- */
+/** The answer to anything but a `tools/call` repeated a credential or the session ID; `initialize` gave a session ID that MCPack refuses. */
 export type AnswerProblem = 'withheld' | 'bad_session';
 
 /** The server may have the message, and gave no usable answer. `status` is the HTTP status it answered with instead, if it did. */
@@ -180,6 +176,8 @@ class Exchange {
 
   /** Ends it without an answer, and closes the connection. */
   fail(error?: unknown, reason: NotSentReason = 'unreachable'): void {
+    // One that has ended may still be held. What it may receive is bounded all the same.
+    if (this.ended) return this.release();
     if (this.accepted) return this.end();
     this.end(this.sent ? new UpstreamUnknownError() : new UpstreamNotSentError(reason, errorCode(error)));
   }

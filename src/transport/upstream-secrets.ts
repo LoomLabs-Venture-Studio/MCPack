@@ -61,9 +61,9 @@ export class UpstreamSecrets {
       } else if (Array.isArray(value)) {
         for (const item of value) open.push(item);
       } else if (typeof value === 'object' && value !== null) {
-        for (const [key, member] of Object.entries(value)) {
+        for (const key of Object.keys(value)) {
           if (this.#isIn(key)) return true;
-          open.push(member);
+          open.push((value as Record<string, unknown>)[key]);
         }
       }
     }

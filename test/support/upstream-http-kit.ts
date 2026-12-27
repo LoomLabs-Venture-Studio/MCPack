@@ -76,3 +76,9 @@ export async function until(condition: () => boolean): Promise<void> {
     await turn();
   }
 }
+
+/** What it settled with, or `pending` if it still hasn't after some turns of the event loop. */
+export async function settled(sending: Promise<string>): Promise<string> {
+  for (let turns = 0; turns < 20; turns++) await turn();
+  return Promise.race([sending, Promise.resolve('pending')]);
+}

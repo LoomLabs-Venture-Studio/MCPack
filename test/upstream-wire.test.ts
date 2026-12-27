@@ -4,6 +4,9 @@
  * where it matters, through the SDK's own `Client`: HU-W1 to HU-W3, HU-O2 and
  * HU-K2.
  */
+import { ClientRequest } from 'node:http';
+import type { ServerResponse } from 'node:http';
+import type { TLSSocket } from 'node:tls';
 import { inspect } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import type { JSONRPCMessage } from '@modelcontextprotocol/server';
@@ -12,7 +15,7 @@ import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../src/transport/upstream-http.js';
 import { WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { Fault } from './support/https-upstream.js';
-import { call, certificates, cleanups, errors, initialize, open, outcome, secretHeaders, serve, turn, until, withSession } from './support/upstream-http-kit.js';
+import { call, cancel, certificates, cleanups, errors, initialize, open, outcome, secretHeaders, serve, settled, turn, until, withSession } from './support/upstream-http-kit.js';
 
 type Body = string | Buffer;
 const JSON_TYPE = 'Content-Type: application/json\r\n';
@@ -54,8 +57,13 @@ async function connect(faults: Record<string, Fault>, options: Partial<UpstreamH
 describe('HU-W1: what is sent', () => {
   it('exactly these headers; the session ID and the version once they are known; no cookie', async () => {
     const init: Fault = ({ response, answer }) => void response.setHeader('Mcp-Session-Id', 'MARKER-session').setHeader('Set-Cookie', 'a=b').end(answer);
-    const { client, upstream } = await connect({ initialize: init }, { headers: [{ name: 'X-Plain', value: 'plain' }] });
+    const set = vi.spyOn(ClientRequest.prototype, 'setHeader');
+    const last: unknown[] = [];
+    const allowPeer = (): boolean => last.push(set.mock.calls.at(-1)?.[0]) > 0;
+    const { client, upstream } = await connect({ initialize: init }, { headers: [{ name: 'X-Plain', value: 'plain' }], allowPeer });
     await client.callTool({ name: 'ok', arguments: { text: 'é🎉' } });
+    // Until the server's certificate has been checked, no header is added to the one that Node gives a request.
+    expect(last).toEqual(['Host', 'Host', 'Host']);
     const session = { 'MCP-Protocol-Version': '2025-06-18', 'Mcp-Session-Id': 'MARKER-session' };
     expect(upstream.received).toHaveLength(3);
     for (const [index, { raw, body }] of upstream.received.entries()) {
@@ -98,16 +106,16 @@ describe('HU-W1: what is sent', () => {
 describe('HU-W1: an event stream', () => {
   const rows: Array<[string, (answer: string) => Body]> = [
     ['LF', (answer) => `data: ${answer}\n\n`],
-    ['CRLF', (answer) => `event: message\r\ndata: ${answer}\r\n\r\n`],
+    ['CRLF', (answer) => `event: x\r\ndata: {\r\n\r\ndata: ${answer}\r\n\r\n`],
     ['CR', (answer) => `event: message\rdata: ${answer}\r\r`],
     ['mixed line endings', (answer) => `: a\r\n\n\r\rdata: ${answer}\n\r`],
-    ['a byte-order mark', (answer) => `\ufeffdata: ${answer}\n\n`],
+    ['a byte-order mark, at the start only', (answer) => `\ufeffdata: {\ndata: ${answer.slice(1)}\n\ufeffdata: x\n\n`],
     ['several data lines', (answer) => `data: ${answer.replaceAll(',', '\ndata:,\ndata\ndata: ')}\n\n`],
     ['no space after the colon', (answer) => `event:message\ndata:${answer}\n\n`],
     ['an empty first event', (answer) => `id: 1\nretry: 5\ndata:\n\ndata\n\ndata: ${answer}\n\n`],
     ['comments and unknown fields', (answer) => `:\n: data: x\nx\nx: y\nData: x\ndatas: x\n data: x\ndata: ${answer}\n:é\n\n`],
     // One space is left out, and no more.
-    ['other event types', (answer) => `event: other\ndata: {\n\nevent:  message\ndata: {\n\nevent: x\n\nevent: x\nevent: message\ndata: ${answer}\n\n`],
+    ['other event types', (answer) => `event: other\ndata: {\n\nevent:  message\ndata: {\n\nevent: x\nevent: message\n\nevent: x\n\ndata: ${answer}\n\n`],
   ];
   it.each(rows)('%s, whole and byte by byte', async (_name, body) => {
     const text = 'dóne 🎉 \u2028\u0085 done';
@@ -199,8 +207,8 @@ describe('HU-W1: an answer that MCPack takes, or not', () => {
     await until(() => upstream.open() === 0);
   });
 
-  it('a 101: unknown', async () => {
-    expect((await play(({ tls }) => void tls.write('HTTP/1.1 101 X\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n'))).result).toBe('unknown');
+  it.each(['Upgrade: x\r\nConnection: Upgrade\r\n', ''])('a 101 with %j: unknown', async (head) => {
+    expect((await play(({ tls }) => void tls.write(`HTTP/1.1 101 X\r\n${head}\r\n`))).result).toMatch(/^unknown/);
   });
 });
 
@@ -222,36 +230,45 @@ describe('HU-W1: a message without an answer', () => {
     expect(await (await notify(fault)).sending).toBe(expected);
   });
 
-  it('at most 64 KiB of the body is read, for at most 2 s', async () => {
-    let written = 0;
-    const endless: Fault = ({ response }) => {
-      const more = (): unknown => response.write(Buffer.alloc(1_024), (error) => error ?? ((written += 1_024), setImmediate(more)));
-      more();
-    };
-    const { upstream, sending } = await notify(endless);
-    expect(await sending).toBe('answered');
-    await until(() => upstream.open() === 0);
-    expect(written).toBeGreaterThan(48 * 1_024);
+  it('at most 64 KiB of the body is read, for at most 2 s, however it drips', async () => {
+    let [response, client]: [ServerResponse?, TLSSocket?] = [];
+    const upstream = await serve(certificates.good, { [initialized.method]: (sent) => void (response = sent.response).write('x') });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    let client: { bytesRead: number } | undefined;
-    const slow = await serve(certificates.good, { [initialized.method]: ({ response }) => void response.write('x') });
-    const { transport } = await open(slow.url, { allowPeer: (socket) => ((client = socket), true) });
-    const waiting = outcome(transport.send(initialized));
-    await until(() => (client?.bytesRead ?? 0) > 0 && vi.getTimerCount() === 1);
-    for (let turns = 0; turns < 20; turns++) await turn();
-    vi.advanceTimersByTime(1_999);
-    expect(await Promise.race([waiting, turn()])).toBeUndefined();
-    vi.advanceTimersByTime(1);
-    expect(await waiting).toBe('answered');
+    const { transport } = await open(upstream.url, { allowPeer: (socket) => ((client = socket), true) });
+    /** Writes more of the body, waits until it has arrived, and gives what the sending has come to. */
+    const arrive = async (body: string, sending: Promise<string>): Promise<string> => {
+      const before = client!.bytesRead;
+      response!.write(body);
+      await until(() => client!.bytesRead >= before + body.length);
+      return settled(sending);
+    };
+    for (const rest of ['x'.repeat(65_534), 'x']) {
+      response = undefined;
+      const sending = outcome(transport.send(initialized));
+      await until(() => response !== undefined && client!.bytesRead > 0);
+      expect(await settled(sending)).toBe('pending');
+      vi.advanceTimersByTime(1_999);
+      expect(await arrive(rest, sending)).toBe('pending');
+      if (rest === 'x') vi.advanceTimersByTime(1);
+      else void response!.write('x');
+      expect(await sending).toBe('answered');
+    }
   });
 });
 
 describe("HU-W2: the server's own messages on a call's stream", () => {
   it("a ping with the call's own ID, and a request that MCPack refuses, are answered on the session; the call goes on", async () => {
     const sampling = { jsonrpc: '2.0', id: 's', method: 'sampling/createMessage', params: { messages: [], maxTokens: 1 } };
-    const { client, upstream } = await connect({ ...withSession('MARKER-session'), asks: events(ping(1), ping('1'), sampling) });
-    expect(await client.callTool({ name: 'asks' })).toMatchObject({ content: [{ text: 'done' }] });
+    let finish = (): unknown => undefined;
+    const asks: Fault = (sent) => {
+      finish = () => sent.tls.end(event(sent.answer));
+      bytes(STREAM_TYPE, () => [ping(1), ping('1'), sampling].map(event).join(''), false, true)(sent);
+    };
+    const { client, upstream } = await connect({ ...withSession('MARKER-session'), asks });
+    const calling = client.callTool({ name: 'asks' });
     await until(() => upstream.messages(undefined).length === 3);
+    finish();
+    expect(await calling).toMatchObject({ content: [{ text: 'done' }] });
     const replies = new Map(upstream.messages(undefined).map((reply) => [reply.id as unknown, reply]));
     expect([replies.get(1), replies.get('1'), replies.get('s')]).toMatchObject([{ result: {} }, { result: {} }, { error: { code: -32601 } }]);
     for (const { headers } of upstream.received.slice(1)) expect(headers).toMatchObject({ 'mcp-session-id': 'MARKER-session', 'mcp-protocol-version': '2025-06-18' });
@@ -267,18 +284,24 @@ describe("HU-W2: the server's own messages on a call's stream", () => {
     const silent = await serve(certificates.good, { reply: () => {} });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const { transport } = await open(silent.url);
-    const over: number[] = [];
-    const replies = Array.from({ length: 14 }, async (_, id) => transport.send({ jsonrpc: '2.0', id, result: {} }).then(() => over.push(id)));
-    for (const round of [4, 8]) {
-      await until(() => silent.messages(undefined).length === round);
-      for (let turns = 0; turns < 20; turns++) await turn();
-      expect(silent.received).toHaveLength(round);
-      vi.advanceTimersByTime(1_999);
-      for (let turns = 0; turns < 20; turns++) await turn();
-      expect(over).toHaveLength(round - 4);
-      vi.advanceTimersByTime(1);
-    }
-    await until(() => silent.messages(undefined).length === 12);
+    const reply = (id: number): Promise<string> => transport.send({ jsonrpc: '2.0', id, result: {} }).then(() => 'over');
+    const received = async (count: number): Promise<void> => {
+      await until(() => silent.received.length === count && silent.messages(undefined).length === count);
+      await settled(replies.at(-1)!);
+      expect(silent.received).toHaveLength(count);
+    };
+    const replies = [1, 2, 3, 4, 5, 6].map(reply);
+    await received(4);
+    vi.advanceTimersByTime(1_999);
+    expect(await settled(replies[0]!)).toBe('pending');
+    await received(4);
+    vi.advanceTimersByTime(1);
+    await received(6);
+    // Two are under way, so two of these go at once.
+    replies.push(...[7, 8, 9, 10, 11, 12, 13].map(reply));
+    await received(8);
+    vi.advanceTimersByTime(2_000);
+    await received(12);
     await transport.close();
     await Promise.all(replies);
     expect(silent.received).toHaveLength(12);
@@ -324,6 +347,23 @@ describe("HU-W3: cancelling through the SDK's client", () => {
     expect(upstream.messages('notifications/cancelled')).toMatchObject(Array(received).fill({ params: { requestId: 1 } }));
     for (const { headers } of upstream.received.slice(1)) expect(headers).toMatchObject({ 'mcp-session-id': 'MARKER-session' });
   });
+});
+
+it.each([
+  ['informational responses', '', 'HTTP/1.1 103 X\r\n\r\n'],
+  ['a body', `HTTP/1.1 200 OK\r\n${STREAM_TYPE}\r\n${event(note())}`, ':'.repeat(9_999)],
+])("HU-W3: a cancelled call's connection is closed before its notice is over if the server floods it with %s", async (_name, first, text) => {
+  let server: TLSSocket | undefined;
+  const upstream = await serve(certificates.good, { flood: ({ tls }) => void (server = tls).write(first), 'notifications/cancelled': () => {} });
+  const { transport, answers } = await open(upstream.url);
+  const sending = outcome(transport.send(call('flood')));
+  await until(() => server !== undefined && answers.length === (first === '' ? 0 : 1));
+  const notice = transport.send(cancel()).then(() => 'over');
+  expect(await sending).toBe('unknown');
+  const more = (): unknown => server!.write(text.repeat(100), (error) => error ?? setImmediate(more));
+  more();
+  await until(() => server!.destroyed);
+  expect(await Promise.race([notice, turn()])).toBeUndefined();
 });
 
 describe("HU-O2: where the SDK's own transport waits or sends twice, a call settles within a second, sent once", () => {
