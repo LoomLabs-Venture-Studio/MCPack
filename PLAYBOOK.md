@@ -83,6 +83,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 **Decision (board, 2026-12-27): work fans out for the rest of 2.0** (21B, 21C and Phase 22), to finish sooner. As many agents run at once as there is work that can go on in parallel; there is no fixed limit.
 - **Order:** only work that doesn't depend on unfinished work starts. In 21B, PR 6 comes first, then 7 and 8, then 9, then 10 and 11, then 12. No 21C code before the board signs its draft.
+- **The right agent for each job** (board, 2026-12-27): choose the agent and its model for the best output first, then for token cost. Opus for design, security, settlement and concurrency code, hard bugs, and QA of such code; Sonnet for building against clear checks, tests, docs and routine re-checks; Haiku for mechanical work. When two would do the job equally well, take the cheaper; when unsure, go one step up, because redoing work costs more than the difference. Each brief names the model and why.
 - **Unchanged:** one agent, one job; the lead's review, the full test run, QA and CI before every merge; an estimate before each batch of agents and the actual cost at each PR; the board signs the 21C draft, gives its OK for `sameUserCheckReady` and approves the release.
 - **Tests:** engineers and QA run only the tests their change needs. Full runs go one at a time on the lead's machine, because suites that judge time fail falsely beside each other.
 - **Plans:** 21C and Phase 22 are split into PRs that can be built side by side wherever the design allows.
@@ -105,7 +106,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 **Order from here (2026-12-27, replaces the one above):**
 1. A test on `main` that runs out of time on slow CI runners (`test/upstream-wire.test.ts`, HU-K2, the search for the longest session ID), in its own small PR ($1 to $3). Then #27, with `main` merged in.
-2. At the same time, one agent each (about $75 to $130 with item 1): PR 5c; PR 6; the 21C contracts draft; the damaged last batch of a large compaction snapshot (below, "Carried from QA"); the Phase 22 plan, so that its independent parts can start early.
+2. At the same time, one agent each (about $75 to $130 with item 1): PR 5c (Opus); PR 6 (Sonnet, with Opus QA); the 21C contracts draft (Opus); the damaged last batch of a large compaction snapshot (Opus; below, "Carried from QA"); the Phase 22 plan (Opus), so that its independent parts can start early. Item 1's test fix is Sonnet's.
 3. After that, each piece starts as soon as nothing blocks it.
 
 **PR 5c, acceptance criteria** (settlements that the disk or another copy holds up; all but the third box's text are on `main` since before 21B):
