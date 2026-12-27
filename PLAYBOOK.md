@@ -79,7 +79,14 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] A build plan in PRs of about 1,000 lines or less, with a cost estimate (14 PRs, about $210 to $440)
 - [x] The board signs the draft (2026-12-26: "sign, start", the recommendation in all seven decisions)
 
-**Build:** 14 PRs, in the order of the draft's §10. PR 5a goes first, then 4a and 4b, which merge together. Each PR's checks and cost go in its description and here. The board allowed two agents at a time for this build, on PRs that don't depend on each other (2026-12-26).
+**Build:** 14 PRs, in the order of the draft's §10. PR 5a goes first, then 4a and 4b, which merge together. Each PR's checks and cost go in its description and here. The board allowed two agents at a time for this build, on PRs that don't depend on each other (2026-12-26); the next decision replaces that limit.
+
+**Decision (board, 2026-12-27): work fans out for the rest of 2.0** (21B, 21C and Phase 22), to finish sooner. As many agents run at once as there is work that can go on in parallel; there is no fixed limit.
+- **Order:** only work that doesn't depend on unfinished work starts. In 21B, PR 6 comes first, then 7 and 8, then 9, then 10 and 11, then 12. No 21C code before the board signs its draft.
+- **Unchanged:** one agent, one job; the lead's review, the full test run, QA and CI before every merge; an estimate before each batch of agents and the actual cost at each PR; the board signs the 21C draft, gives its OK for `sameUserCheckReady` and approves the release.
+- **Tests:** engineers and QA run only the tests their change needs. Full runs go one at a time on the lead's machine, because suites that judge time fail falsely beside each other.
+- **Plans:** 21C and Phase 22 are split into PRs that can be built side by side wherever the design allows.
+- **Expected:** about 22 to 40 running hours to a releasable 2.0, against 35 to 60 with two agents. The cost is about the same, with perhaps 10 to 20% more for updating open PRs after each merge. These are estimates; the 21C build and Phase 22 aren't planned yet.
 
 | PR | Result | What checked it | Agents' cost |
 |---|---|---|---|
@@ -95,6 +102,11 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 | **5c** | Next. Not one of the 14: older settlement faults that QA found, split off from 5b so that it kept one goal | Criteria below | Estimate $15 to $30 |
 
 **Order from here (board, 2026-12-26):** the re-check of PR 2's two fixes (done); then PR 5c and PR 6 side by side; then the 21C contracts draft (estimate about $38 in agents, signed by the board before any code), while the 21B build goes on. The board also allowed the one sentence in `CLAUDE.md` about CI's durable speed test to follow the new rule once #27 merges.
+
+**Order from here (2026-12-27, replaces the one above):**
+1. A test on `main` that runs out of time on slow CI runners (`test/upstream-wire.test.ts`, HU-K2, the search for the longest session ID), in its own small PR ($1 to $3). Then #27, with `main` merged in.
+2. At the same time, one agent each (about $75 to $130 with item 1): PR 5c; PR 6; the 21C contracts draft; the damaged last batch of a large compaction snapshot (below, "Carried from QA"); the Phase 22 plan, so that its independent parts can start early.
+3. After that, each piece starts as soon as nothing blocks it.
 
 **PR 5c, acceptance criteria** (settlements that the disk or another copy holds up; all but the third box's text are on `main` since before 21B):
 - [ ] A settlement that stops at `durable_timeout` and then loses to another copy is tried again until it is written, or the journal refuses it for another reason, or the gate closes. Usage is never given back or charged twice, also when the first batch lands late.
