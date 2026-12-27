@@ -88,6 +88,16 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 | 1 (#21) | Merged 2026-12-27; about 1,110 lines | CI 16 of 16; the lead's review and full local run; Opus QA, nothing serious | $24.13 (engineer $16.88, QA $3.97, fixes $3.28) |
 | 4a (#20) and 4b (#22) | Merged together | The lead's review and full local run; one Opus QA pass over both, one serious bug found that was on `main` too (a content-key change, then a principal-key change, stopped every start), fixed in 4b and re-checked once; CI on the joined branch | $58.38 (engineers $22.68 and $16.74, QA $11.57, fixes $6.17, re-check $1.22) |
 
+**Two more board decisions (2026-12-26, "ok on 1 and 2"):**
+1. **CI's durable speed test allows for the disk as it was during the run.** Today the allowance is 2 × `fsync_p99` from an idle disk before and after the session, so the job fails on unchanged code when the runner's disk slows in between. It changes D-19-08 for the `ci` profile only; the judged run on the board's machine (`board`) keeps it. Its own PR, estimated at $3 to $5. Acceptance criteria:
+   - [ ] Each durable cell's limit is its ceiling (50 or 150 ms, unchanged) plus 2 × the disk's p99 during that cell's own runs.
+   - [ ] **Only the disk widens it.** The journal's `flushP99Ms` runs from taking the lock to releasing it, so it holds MCPack's own work too and can't be used as it is. Two tests: a delay in `fsync` alone passes; the same delay in MCPack's own code under the lock fails.
+   - [ ] The job fails when flushes per call rise above a fixed limit for each cell, taken from recorded runs (0.031 at 32 calls at once). A test doubles them.
+   - [ ] The log has one line for each cell with every repetition's figures (today it shows 1 of 15).
+   - [ ] `board` limits, verdicts and self-tests are unchanged; the self-test that stubs `fsync` still fails under `board`.
+   - [ ] The comments in `ci.yml` and `latency-gated.ts`, and ADR-002's item 28, say the new rule.
+2. **A busy-server test before 2.0,** in Phase 22 (`ROADMAP.md`, success criterion 5), once remote tool servers work. A rough guess is $10 to $20.
+
 **The lead's rulings on PR 1:** a TLS failure before a certificate is judged is `unreachable`; a throw in steps 1 to 4 of §2.1 is `untrusted`, and a cancel or close before sending `unreachable`; the 10 s limit has no Node code, so §2.7 prints `error`; a 200 without a usable answer carries no status. Four of §2.2's settings reach every request in one prepared TLS context (re-reading the CA list blocked the process for 3 to 12 ms a call); what is trusted is unchanged.
 **The lead's rulings on PRs 4a and 4b:** the pass's hold batches stay unfenced, so one hold already waiting for the lock can still end (it only refuses an approval); a dead letter made under a plan stays `plan_expired` after going back to the old server.
 
