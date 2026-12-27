@@ -294,6 +294,8 @@ function worstHold(record: CallHoldRecord, role: string): CallHoldRecord {
       outcome: 'settled_not_done' as const,
       errorClass: 'handler_timeout' as const,
       finishedAt: Number.MAX_SAFE_INTEGER,
+      notSent: true as const,
+      httpStatus: 599,
       opKey: `op/${MAX_KEYED}`,
     })),
     decided: { decision: 'approve', approverKey: MAX_KEYED, approverRole: role, at: Number.MAX_SAFE_INTEGER },

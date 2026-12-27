@@ -227,6 +227,9 @@ interface ExecutionRecord0 {
   readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
   readonly errorClass?: root.ExecutionErrorClass;
   readonly finishedAt?: number;
+  /** Both added in 21B (A-21B-4). */
+  readonly notSent?: true;
+  readonly httpStatus?: number;
   readonly contradicted?: true;
 }
 

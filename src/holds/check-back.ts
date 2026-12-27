@@ -17,7 +17,7 @@
  * |---|---|
  * | `pending` | `HeldResult` again (`expired` once past its expiry, before the sweep) |
  * | `executing` | `HeldResult` with the fixed "approved and running" text |
- * | `completed`, `failed` | the stored result, its `_meta` filtered (contracts draft 3.7), while kept; then `HoldStatusResult` from the tombstone |
+ * | `completed`, `failed` | the stored result, its `_meta` filtered (contracts draft 3.7), while kept; then `HoldStatusResult` from the tombstone (a `failed` hold that was never sent has its own text) |
  * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text (an `expired` hold a changed tool server ended has its own) |
  * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" and "tool server changed" texts |
  *
@@ -32,7 +32,7 @@ import { genericRefusal, PLAN_HINT_TEXTS } from '../pipeline/refusals.js';
 import { principalDigest } from '../plans/plan-store.js';
 import type { PlanHint } from '../pipeline/refusals.js';
 import { heldResult } from './admit.js';
-import { matchesContentHash } from './hold-store.js';
+import { matchesContentHash, neverSent } from './hold-store.js';
 import type { HoldRefusal, HoldStore, ReadHold } from './hold-store.js';
 
 /**
@@ -45,6 +45,8 @@ export const HOLD_TEXTS = Object.freeze({
     'HELD: This call was approved and is running. Check back shortly: call the same tool again with only the hold_id argument. That never runs the call a second time.',
   completed: 'This call ran. Its result is no longer kept.',
   failed: 'This call ran and returned an error. Its result is no longer kept.',
+  not_sent:
+    'This call was approved but never sent to the tool server, so it did not run. Its usage was given back. Call the tool again to ask for a new approval.',
   uncertain:
     'The outcome of this call is unknown. MCPack will not run it again by itself; an operator may settle it or run it again.',
   not_done: 'An operator found that this call did not take effect. Call the tool again to ask for a new approval.',
@@ -136,7 +138,8 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
         const stored = kept ? await holds.readResult(id, hold) : undefined;
         // Filtered at delivery (21A-24a; contracts draft 3.7): a result sealed before Phase 21 was stored as the tool
         // answered it.
-        return stored === undefined ? holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.status]) : filterResultMeta(stored);
+        if (stored !== undefined) return filterResultMeta(stored);
+        return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[neverSent(record) ? 'not_sent' : record.status]);
       }
       case 'refused': {
         if (record.refusal === 'rules_changed' || record.refusal === 'upstream_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS[record.refusal]);
