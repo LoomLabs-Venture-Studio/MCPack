@@ -1,8 +1,9 @@
 /**
  * A hand-written MCP server over HTTPS that misbehaves on request (21B
  * contracts §8.1), on `127.0.0.1` with a port the system picks. It answers
- * `initialize` and `tools/list`, plays the fault a tool is named after, and
- * records every request it receives, so a test can count sends.
+ * `initialize` and `tools/list`, plays the fault that a tool, another method
+ * or `reply` is the name of, and records every request it receives, so a test
+ * can count sends.
  */
 import type { IncomingHttpHeaders, ServerResponse } from 'node:http';
 import { createServer } from 'node:https';
@@ -10,15 +11,16 @@ import type { ServerOptions } from 'node:https';
 import type { AddressInfo, Socket } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 
-type Message = { method: string; id?: number; params?: Record<string, unknown> };
+type Message = { method?: string; id?: number; params?: Record<string, unknown> };
 
-/** Plays one `tools/call` whose body has arrived whole. `answer` is the right answer's text. */
+/** Plays the answer to one message that has arrived whole. `answer` is the right answer's text. */
 export type Fault = (call: { response: ServerResponse; tls: TLSSocket; tcp: Socket; answer: string }) => void;
 
 const SERVER_TEXT = 'MARKER-server-text'; // No error of MCPack's may repeat it.
 
 const FAULTS: Readonly<Record<string, Fault>> = {
   ok: ({ response, answer }) => response.end(answer),
+  accept: ({ response }) => response.writeHead(202).end(),
   silent: () => {},
   reset: ({ tcp }) => tcp.resetAndDestroy(),
   cut: ({ response, tcp, answer }) => {
@@ -34,28 +36,28 @@ const FAULTS: Readonly<Record<string, Fault>> = {
 export async function startHttpsUpstream(options: ServerOptions, extra: Readonly<Record<string, Fault>> = {}) {
   const faults: Readonly<Record<string, Fault>> = { ...FAULTS, ...extra };
   /** Every request whose headers have arrived; `body` grows as the rest does. */
-  const received: Array<{ headers: IncomingHttpHeaders; body: string }> = [];
+  const received: Array<{ headers: IncomingHttpHeaders; raw: string[]; body: string }> = [];
   const whole: Message[] = [];
   const sockets = new Map<number | undefined, Socket>();
   const server = createServer(options, (request, response) => {
-    const record = { headers: request.headers, body: '' };
+    const record = { headers: request.headers, raw: request.rawHeaders, body: '' };
     received.push(record);
     request.on('error', () => {});
     request.on('data', (chunk: Buffer) => (record.body += chunk.toString('latin1')));
     request.on('end', () => {
       const message = JSON.parse(record.body) as Message;
       whole.push(message);
-      const answer = (result: unknown): string => JSON.stringify({ jsonrpc: '2.0', id: message.id, result });
+      const { id, method = 'reply', params } = message;
+      const results: Record<string, unknown> = {
+        initialize: { protocolVersion: params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'faults', version: '1' } },
+        'tools/list': { tools: Object.keys(faults).map((name) => ({ name, inputSchema: { type: 'object' } })) },
+        'tools/call': { content: [{ type: 'text', text: 'done' }] },
+      };
+      const answer = JSON.stringify({ jsonrpc: '2.0', id, result: results[method] });
+      const tls = request.socket as TLSSocket;
+      const play = faults[method === 'tools/call' ? String(params?.name) : method] ?? faults[method in results ? 'ok' : 'accept']!;
       response.setHeader('Content-Type', 'application/json');
-      if (message.id === undefined) response.writeHead(202).end();
-      else if (message.method === 'initialize') {
-        response.end(answer({ protocolVersion: message.params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'faults', version: '1' } }));
-      } else if (message.method === 'tools/list') {
-        response.end(answer({ tools: Object.keys(faults).map((name) => ({ name, inputSchema: { type: 'object' } })) }));
-      } else {
-        const tls = request.socket as TLSSocket;
-        faults[String(message.params?.name)]!({ response, tls, tcp: sockets.get(tls.remotePort)!, answer: answer({ content: [{ type: 'text', text: 'done' }] }) });
-      }
+      play({ response, tls, tcp: sockets.get(tls.remotePort)!, answer });
     });
   });
   server.on('connection', (socket: Socket) => {
@@ -72,8 +74,10 @@ export async function startHttpsUpstream(options: ServerOptions, extra: Readonly
     port,
     server,
     received,
-    /** The messages with this method, of the requests received whole. */
-    messages: (method: string) => whole.filter((message) => message.method === method),
+    /** How many connections are open. */
+    open: () => sockets.size,
+    /** The messages with this method (none: MCPack's replies), of the requests received whole. */
+    messages: (method?: string) => whole.filter((message) => message.method === method),
     close: () =>
       new Promise<void>((resolve) => {
         server.close(() => resolve());

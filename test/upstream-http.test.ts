@@ -11,40 +11,12 @@ import type { AddressInfo, Socket } from 'node:net';
 import { join } from 'node:path';
 import type { TLSSocket } from 'node:tls';
 import { fileURLToPath } from 'node:url';
-import { inspect } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
-import type { JSONRPCMessage } from '@modelcontextprotocol/server';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { UpstreamHttpTransport, UpstreamNotSentError, UpstreamUnknownError } from '../src/transport/upstream-http.js';
-import type { UpstreamHttpOptions } from '../src/transport/upstream-http.js';
-import { makeCertificates } from './support/certificates.js';
-import { startHttpsUpstream } from './support/https-upstream.js';
+import { describe, expect, it, vi } from 'vitest';
+import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
 import type { Fault } from './support/https-upstream.js';
 import type { ChildInput, ChildResult } from './support/upstream-http-child.js';
-
-const certificates = makeCertificates();
-const secretHeaders = Object.entries({ Authorization: 'Bearer MARKER-credential', 'Mcp-Session-Id': 'MARKER-session' }).map(([name, value]) => ({ name, value }));
-const cleanups: Array<() => unknown> = [];
-const errors: unknown[] = [];
-
-afterEach(async () => {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  // Whatever a test provoked, no error repeats a header, the server's text or Node's own error.
-  for (const error of errors.splice(0)) {
-    expect(error instanceof UpstreamNotSentError || error instanceof UpstreamUnknownError).toBe(true);
-    expect(inspect(error, { depth: 9, showHidden: true })).not.toContain('MARKER');
-    expect(error).not.toHaveProperty('cause');
-  }
-});
-afterAll(() => certificates.remove());
-
-async function serve(identity = certificates.good, faults: Record<string, Fault> = {}, tls: object = {}) {
-  const upstream = await startHttpsUpstream({ ...identity, ...tls }, faults);
-  cleanups.push(() => upstream.close());
-  return upstream;
-}
+import { call, cancel, certificates, cleanups, errors, initialize, open, outcome, secretHeaders, serve, settled, until, withSession } from './support/upstream-http-kit.js';
 
 async function listen(onSocket: (socket: Socket) => void): Promise<number> {
   const server = createTcpServer(onSocket);
@@ -53,45 +25,7 @@ async function listen(onSocket: (socket: Socket) => void): Promise<number> {
   return (server.address() as AddressInfo).port;
 }
 
-/** A started transport that trusts the test CA. `answers` is what it handed on. */
-async function open(url: string, options: Partial<UpstreamHttpOptions> = {}): Promise<{ transport: UpstreamHttpTransport; answers: JSONRPCMessage[] }> {
-  const defaults = { headers: [{ name: 'X-Plain', value: 'MARKER-plain' }], secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000 };
-  const transport = new UpstreamHttpTransport({ url, ...defaults, ...options });
-  const answers: JSONRPCMessage[] = [];
-  transport.onmessage = (message) => void answers.push(message);
-  cleanups.push(() => transport.close());
-  await transport.start();
-  return { transport, answers };
-}
-
-const call = (name: string, id = 1, extra: object = {}): JSONRPCMessage => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, ...extra } });
-const cancel = (requestId = 1): JSONRPCMessage => ({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId } });
-
-/** `answered`, `unknown` with the status if there was one, or the reason and code of a *not sent*. */
-const outcome = (sending: Promise<void>): Promise<string> =>
-  sending.then(() => 'answered', (error: unknown) => {
-    errors.push(error);
-    const words = error instanceof UpstreamNotSentError ? [error.reason, error.code] : ['unknown', (error as UpstreamUnknownError).status];
-    return words.filter((word) => word !== undefined).join(' ');
-  });
-
-const turn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 const fakeTimers = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-/** Waits on real I/O, also while the timers are fake. */
-async function until(condition: () => boolean): Promise<void> {
-  const limit = performance.now() + 4_000;
-  while (!condition()) {
-    if (performance.now() > limit) throw new Error('the condition never held');
-    await turn();
-  }
-}
-
-/** What it settled with, or `pending` if it still hasn't after some turns of the event loop. */
-async function settled(sending: Promise<string>): Promise<string> {
-  for (let turns = 0; turns < 20; turns++) await turn();
-  return Promise.race([sending, Promise.resolve('pending')]);
-}
 
 const CHILD = fileURLToPath(new URL('./support/upstream-http-child.ts', import.meta.url));
 
@@ -137,7 +71,7 @@ describe('HU-T1: no variable or Node option changes the settings', () => {
     ['--max-http-header-size=99999', {}, 'longHeader', 'unknown', true],
   ])('%s: MCPack keeps its own setting', async (option, tls, tool, expected, control, env) => {
     const withHeader = (value: string): Fault => ({ tls: socket, answer }) => {
-      socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${answer.length}\r\nX: ${value}\r\nConnection: close\r\n\r\n${answer}`);
+      socket.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${answer.length}\r\nX: ${value}\r\nConnection: close\r\n\r\n${answer}`);
     };
     const { url } = await serve(certificates.good, { badHeader: withHeader('a\x01b'), longHeader: withHeader('x'.repeat(20_000)) }, tls);
     const transport = { url, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 5_000 };
@@ -179,11 +113,11 @@ it.each(['TLSv1.2', 'TLSv1.3'] as const)('HU-T2: over %s, connections share one 
 });
 
 it('HU-T3: under NODE_DEBUG neither the credential nor the session ID is printed', async () => {
-  const upstream = await serve();
+  const upstream = await serve(certificates.good, withSession('MARKER-session'));
   const transport = { url: upstream.url, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 5_000 };
-  const result = await child({ transport, tool: 'ok', control: { header: 'CONTROL', ca: certificates.ca } }, { NODE_DEBUG: 'https,tls,http' });
+  const result = await child({ transport, initialize, tool: 'ok', control: { header: 'CONTROL', ca: certificates.ca } }, { NODE_DEBUG: 'https,tls,http' });
   expect(result).toMatchObject({ outcome: 'answered', control: true });
-  expect(upstream.received[0]!.headers).toMatchObject({ authorization: 'Bearer MARKER-credential', 'mcp-session-id': 'MARKER-session' });
+  expect(upstream.received[1]!.headers).toMatchObject({ authorization: 'Bearer MARKER-credential', 'mcp-session-id': 'MARKER-session' });
   // Node does print a header that a request is created with.
   expect(result.output).toContain('CONTROL');
   expect(result.output).not.toContain('MARKER');
@@ -226,7 +160,7 @@ describe('HU-T5: the bounds of one connection', () => {
     const { transport } = await open(upstream.url, { idleTimeoutMs: 1_000, allowPeer: (socket) => ((client = socket), true) });
     const sending = outcome(transport.send(call('drip')));
     await until(() => server !== undefined);
-    for (const piece of ['HTTP/1.1 200 OK\r\nContent-', 'Length: 99\r\n\r\n{', ' ']) {
+    for (const piece of ['HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-', 'Length: 99\r\n\r\n{', ' ']) {
       vi.advanceTimersByTime(999);
       expect(await settled(sending)).toBe('pending');
       const before = client!.bytesRead;
