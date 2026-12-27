@@ -51,6 +51,9 @@ export const UPSTREAM_MAX_INFORMATIONAL = 16;
 export const UPSTREAM_MAX_REQUESTS = 16;
 /** MCPack's replies to them that are under way at one time; the rest wait. */
 export const UPSTREAM_MAX_REPLIES = 4;
+/** How many wait, and the length of their JSON together: each repeats an ID that the server chose. One over either is dropped. */
+export const UPSTREAM_MAX_WAITING_REPLIES = 64;
+export const UPSTREAM_MAX_WAITING_LENGTH = 1024 * 1024;
 /** Forward-secret AEAD suites only. */
 const CIPHERS =
   'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:' +
@@ -344,9 +347,10 @@ export class UpstreamHttpTransport implements Transport {
   private readonly calls = new Map<RequestId, Exchange>();
   /** Every exchange whose connection hasn't closed. */
   private readonly open = new Set<Exchange>();
-  /** How many replies to the server are under way, and what starts each that waits for its turn. */
+  /** How many replies to the server are under way, and those that wait for their turn, with the length of their JSON. */
   private replying = 0;
-  private readonly waiting: Array<() => void> = [];
+  private readonly waiting: Array<{ readonly message: JSONRPCMessage; readonly length: number }> = [];
+  private waitingLength = 0;
   private started = false;
   private closing: Promise<void> | undefined;
 
@@ -394,6 +398,8 @@ export class UpstreamHttpTransport implements Transport {
   /**
    * Resolves once a request's answer has been given to `onmessage`, or the
    * server has accepted anything else; rejects with one of this file's errors.
+   * A reply to the server that has to wait resolves without waiting: until then
+   * the SDK's client keeps the server's whole request.
    */
   async send(message: JSONRPCMessage): Promise<void> {
     if ('method' in message && message.method === 'notifications/cancelled') return this.cancel(message);
@@ -417,6 +423,7 @@ export class UpstreamHttpTransport implements Transport {
   }
 
   private async stop(): Promise<void> {
+    this.waiting.length = 0;
     const open = [...this.open];
     for (const exchange of open) exchange.fail();
     // One that had already ended may still be held for its cancel notice.
@@ -445,15 +452,24 @@ export class UpstreamHttpTransport implements Transport {
     call.release();
   }
 
-  /** A reply to a request from the server, when it is its turn. */
+  /** Sends a reply to a request from the server, or lets it wait, or drops it. */
   private async reply(message: JSONRPCMessage): Promise<void> {
-    if (this.replying < UPSTREAM_MAX_REPLIES) this.replying++;
-    else await new Promise<void>((resolve) => this.waiting.push(resolve));
-    if (this.closing === undefined) await this.notify(message);
-    // The next one takes this one's place.
+    if (this.replying === UPSTREAM_MAX_REPLIES) {
+      if (this.waiting.length === UPSTREAM_MAX_WAITING_REPLIES) return;
+      const { length } = JSON.stringify(message);
+      if (this.waitingLength + length > UPSTREAM_MAX_WAITING_LENGTH) return;
+      this.waiting.push({ message, length });
+      this.waitingLength += length;
+      return;
+    }
+    this.replying++;
+    await this.notify(message);
+    this.replying--;
     const next = this.waiting.shift();
-    if (next === undefined) this.replying--;
-    else next();
+    if (next === undefined) return;
+    this.waitingLength -= next.length;
+    // It takes this one's place, and `send` doesn't wait for it.
+    void this.reply(next.message);
   }
 
   /** Sends a message whose failure changes nothing, within {@link UPSTREAM_NOTICE_MS}. */

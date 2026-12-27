@@ -11,7 +11,7 @@ import { inspect } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import { describe, expect, it, vi } from 'vitest';
-import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
+import { UPSTREAM_MAX_WAITING_LENGTH, UPSTREAM_MAX_WAITING_REPLIES, UpstreamHttpTransport } from '../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../src/transport/upstream-http.js';
 import { UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { Fault } from './support/https-upstream.js';
@@ -306,6 +306,36 @@ describe("HU-W2: the server's own messages on a call's stream", () => {
     await Promise.all(replies);
     expect(silent.received).toHaveLength(12);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('64 replies wait, of 1 MiB together; one over either is dropped, and none that waits keeps its sender waiting', async () => {
+    expect([UPSTREAM_MAX_WAITING_REPLIES, UPSTREAM_MAX_WAITING_LENGTH]).toEqual([64, 1_048_576]);
+    const silent = await serve(certificates.good, { reply: () => {} });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { transport } = await open(silent.url);
+    const reply = (id: string): Promise<string> => transport.send({ jsonrpc: '2.0', id, result: {} }).then(() => 'over');
+    const names = (letter: string, count: number): string[] => Array.from({ length: count }, (_, index) => `${letter}${10 + index}`);
+    /** An ID that makes the reply's JSON this long. */
+    const long = (name: string, length: number): string => name.padEnd(length - '{"jsonrpc":"2.0","id":"","result":{}}'.length, 'x');
+    /** The first four are under way and don't count, however long they are; the others wait or are dropped. */
+    const play = async (under: string[], waiting: string[], dropped: string[]): Promise<void> => {
+      const before = silent.messages(undefined).length;
+      const first = under.map(reply);
+      for (const id of [...waiting, ...dropped]) expect(await settled(reply(id))).toBe('over');
+      expect(await settled(first[0]!)).toBe('pending');
+      const all = [...under, ...waiting];
+      for (let count = 4; count < all.length + 4; count += 4) {
+        await until(() => silent.messages(undefined).length === before + Math.min(count, all.length));
+        vi.advanceTimersByTime(2_000);
+        expect(await settled(first[0]!)).toBe('over');
+      }
+      expect(silent.messages(undefined).slice(before).map(({ id }) => id).sort()).toEqual(all.sort());
+    };
+    await play(names('a', 4), names('b', 64), names('c', 2));
+    const [mib, half] = [UPSTREAM_MAX_WAITING_LENGTH, UPSTREAM_MAX_WAITING_LENGTH / 2];
+    await play(names('d', 4).map((name) => long(name, mib)), [long('e', half), long('f', half)], ['g', long('h', mib * 2)]);
+    // What has gone no longer counts.
+    await play(names('i', 4), [long('j', mib)], ['k']);
   });
 
   it("a reply that fails doesn't fail the call", async () => {
