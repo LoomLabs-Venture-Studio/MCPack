@@ -362,7 +362,12 @@ export type HoldRefusal =
   | 'policy_changed'
   | 'tool_not_available'
   | 'over_limits'
-  | 'rules_changed';
+  | 'rules_changed'
+  /** The tool server the hold was made for, or MCPack's access to it, has changed (21B draft §5.5). Also on an `expired` hold. */
+  | 'upstream_changed';
+
+/** Why a startup ends a hold or plan nobody decided (`./legacy.ts`). @since v2.0 (Phase 21) */
+export type EndReason = 'legacy' | 'upstream_changed';
 
 /**
  * A stored call hold (ADR-004 `Hold`, kind `call`). The raw hold ID is kept
@@ -416,6 +421,11 @@ export interface CallHoldRecord {
   readonly sealedId: SealedBlob;
   /** The dedupe index entry pointing at this hold while it is pending. */
   readonly dedupeKey: string;
+  /**
+   * The tool server the call was held for (21B draft §5.5; `UpstreamBinding`): null in build and wrap mode, absent on a
+   * hold an earlier development build wrote. It never leaves the journal.
+   */
+  readonly binding?: KeyedDigest | null;
   /** Result seals accounted for at creation under `sealKeyId`, not yet used. */
   readonly sealKeyId: string;
   /**
@@ -656,19 +666,20 @@ export interface HoldStore {
     readonly decisionId: string;
   }): Promise<boolean>;
   /**
-   * The batch parts that move a pending (or, for the legacy pass, approved) hold to `expired`. The `expired` record
-   * names `hold.expired` (the sweep's and a late decision's), or `hold.legacy` with `legacy` (the first 21A start's
-   * pass, {@link ../holds/legacy.js}).
+   * The batch parts that move a pending (or, for the startup pass, approved) hold to `expired`. The `expired` record
+   * names `hold.expired` (the sweep's and a late decision's), or, with `reason` (the startup pass,
+   * {@link ../holds/legacy.js}), `hold.legacy` or `hold.upstream_changed`; the latter is kept as the hold's `refusal`.
    */
-  expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string, legacy?: boolean): ExpireParts;
+  expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string, reason?: EndReason): ExpireParts;
   /**
    * The batch parts that end a pending plan hold as `expired` (review round
    * 1): the record final with its tombstone end, its sealed request deleted,
    * the `expired` evidence record, and a `hold.expired` event carrying every
    * approver role (D-18-42). It keeps counting toward the person's pending
-   * holds until its original end (D-18-49).
+   * holds until its original end (D-18-49). With `reason` (the startup pass), the record names `plan.legacy` or
+   * `plan.upstream_changed`; the latter is kept as the hold's `refusal`.
    */
-  planExpireParts(holdId: string, hold: ReadPlanHold, now: number, decisionId: string, legacy?: boolean): BatchParts;
+  planExpireParts(holdId: string, hold: ReadPlanHold, now: number, decisionId: string, reason?: EndReason): BatchParts;
   /** A plan hold's final-state times ({@link planHoldFinalTimes}) under this store's margins. */
   planFinalTimes(record: Pick<PlanHoldRecord, 'expiresAt'>, finishedAt: number): { readonly finishedAt: number; readonly tombstoneUntil: number };
   /**
@@ -1108,9 +1119,12 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
 
   const planFinalTimes: HoldStore['planFinalTimes'] = (record, finishedAt) => planHoldFinalTimes(record, finishedAt, retention, margin);
 
-  const planExpireParts: HoldStore['planExpireParts'] = (holdId, hold, now, decisionId, legacy = false) => {
+  /** What an ended hold keeps of the reason: only a changed upstream is shown to people (its text and its view). */
+  const refusalOf = (reason: EndReason | undefined): { readonly refusal?: 'upstream_changed' } => (reason === 'upstream_changed' ? { refusal: reason } : {});
+
+  const planExpireParts: HoldStore['planExpireParts'] = (holdId, hold, now, decisionId, reason) => {
     const { key, version, record } = hold;
-    const next: PlanHoldRecord = { ...record, status: 'expired', ...planFinalTimes(record, now) };
+    const next: PlanHoldRecord = { ...record, status: 'expired', ...refusalOf(reason), ...planFinalTimes(record, now) };
     return {
       expect: { [key]: version },
       put: { [key]: next, [requestKeyOf(key)]: null },
@@ -1124,7 +1138,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           tool: record.tool,
           argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
           outcome: 'deny',
-          rulesFired: [legacy ? 'plan.legacy' : 'hold.expired'],
+          rulesFired: [reason === undefined ? 'hold.expired' : reason === 'legacy' ? 'plan.legacy' : 'plan.upstream_changed'],
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,
@@ -1140,13 +1154,14 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     };
   };
 
-  const expireParts: HoldStore['expireParts'] = (holdId, hold, now, decisionId, legacy = false) => {
+  const expireParts: HoldStore['expireParts'] = (holdId, hold, now, decisionId, reason) => {
     const { key, version, record } = hold;
-    const next: CallHoldRecord = { ...record, status: 'expired', ...finalTimes(record, now, retention, margin) };
+    const next: CallHoldRecord = { ...record, status: 'expired', ...refusalOf(reason), ...finalTimes(record, now, retention, margin) };
+    const rule = reason === undefined ? 'hold.expired' : reason === 'legacy' ? 'hold.legacy' : 'hold.upstream_changed';
     return {
       expect: { [key]: version },
       put: { [key]: next, [requestKeyOf(key)]: null },
-      evidence: evidenceFor(holdId, record, 'expired', decisionId, now, legacy ? 'hold.legacy' : 'hold.expired'),
+      evidence: evidenceFor(holdId, record, 'expired', decisionId, now, rule),
       event: buildHoldEvent({
         eventId: eventId(),
         type: 'hold.expired',

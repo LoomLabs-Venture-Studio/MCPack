@@ -2477,19 +2477,19 @@ describe('the startup proof of the stored hold (draft 5.3 "Hold limits" 4; vecto
   };
   const alts = (n: number): string[] => Array.from({ length: n }, (_, i) => alternate(i));
 
-  it('HS: a tool of 128 control characters under worst-escaped roles starts with 0 to 4 alternates and 5 refuses startup with the fixed text and the figure', () => {
-    // 14,822 with none, 386 for the first alternate and 387 for each after (a comma): 16,369 with 4, 16,756 with 5.
-    expect([0, 1, 2, 3, 4, 5].map((n) => holdFitBytes(TOOL, [WORST], alts(n)))).toEqual([14_822, 15_208, 15_595, 15_982, 16_369, 16_756]);
-    for (const n of [0, 1, 4]) start(alts(n)).handle.destroy();
-    expect(() => start(alts(5))).toThrow(
-      `MCPack: config.rulebook.tools[${JSON.stringify(TOOL)}]: a hold of this tool might not fit the journal's record limit (16756 bytes at its largest); shorten its role names or list fewer alsoApprovedBy roles.`,
+  it('HS: a tool of 128 control characters under worst-escaped roles starts with 0 to 3 alternates and 4 refuse startup with the fixed text and the figure', () => {
+    // 14,976 with none (154 of them the upstream binding, 21B), 386 for the first alternate and 387 for each after (a comma): 16,136 with 3, 16,523 with 4.
+    expect([0, 1, 2, 3, 4, 5].map((n) => holdFitBytes(TOOL, [WORST], alts(n)))).toEqual([14_976, 15_362, 15_749, 16_136, 16_523, 16_910]);
+    for (const n of [0, 1, 3]) start(alts(n)).handle.destroy();
+    expect(() => start(alts(4))).toThrow(
+      `MCPack: config.rulebook.tools[${JSON.stringify(TOOL)}]: a hold of this tool might not fit the journal's record limit (16523 bytes at its largest); shorten its role names or list fewer alsoApprovedBy roles.`,
     );
   });
 
   it('HS: 16,384 bytes at the largest starts, 16,385 refuses (the limit is inclusive)', () => {
-    // Five alternates, the fifth shortened to the byte: a plain name of 12 characters makes 16,384, one of 13 makes 16,385.
-    const exact = [...alts(4), 'p'.repeat(12)];
-    const over = [...alts(4), 'p'.repeat(13)];
+    // Four alternates, the fourth cut to the byte: 37 control characters and 23 plain ones make 16,384, 24 plain ones 16,385.
+    const exact = [...alts(3), `${worstText(37)}${'p'.repeat(23)}`];
+    const over = [...alts(3), `${worstText(37)}${'p'.repeat(24)}`];
     expect(holdFitBytes(TOOL, [WORST], exact)).toBe(PERSISTED_LIMITS.recordBytes);
     expect(holdFitBytes(TOOL, [WORST], over)).toBe(PERSISTED_LIMITS.recordBytes + 1);
     start(exact).handle.destroy();

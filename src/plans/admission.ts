@@ -349,7 +349,7 @@ export function admit(
  * and pruned). A denied or expired hold is never released: it keeps counting
  * until its original end (a plan hold at least
  * {@link PLAN_HOLD_MIN_COUNT_MS}), so refused requests can't be churned to
- * dodge the limit.
+ * dodge the limit. The one exception is {@link giveBack}.
  *
  * @since v2.0 (Phase 18)
  */
@@ -357,6 +357,32 @@ export function releaseHold(user: UserAdmission, until: number): UserAdmission {
   const at = user.holds.indexOf(until);
   if (at === -1) return user;
   return { ...user, holds: [...user.holds.slice(0, at), ...user.holds.slice(at + 1)] };
+}
+
+/** What one item that a startup ended gives its person back ({@link giveBack}). @since v2.0 (Phase 21) */
+export interface AdmissionReturn {
+  /** A plan's store key: its entry in `open`. */
+  readonly planKey?: string;
+  /** The instant a waiting hold was counting until: one entry in `holds`. */
+  readonly until?: number;
+  /** When an above-cap request was made: one entry in `aboveCap`. */
+  readonly aboveCapAt?: number;
+}
+
+/**
+ * The exception to D-18-49 (21B draft §5.5): an item ended because the operator's change made it unusable stops counting
+ * at once, so its person can ask again; an agent can't cause one. The record without the item's own entries, one of each
+ * at most; unchanged (the same object) when none is there, already past and pruned. The creation rate, the unused plans
+ * and the deployment-wide count stay as they are.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function giveBack(user: UserAdmission, item: AdmissionReturn): UserAdmission {
+  const open = user.open.filter((entry) => entry.key !== item.planKey);
+  const { holds } = item.until === undefined ? user : releaseHold(user, item.until);
+  const at = item.aboveCapAt === undefined ? -1 : user.aboveCap.indexOf(item.aboveCapAt);
+  if (open.length === user.open.length && holds === user.holds && at === -1) return user;
+  return { ...user, open, holds, aboveCap: user.aboveCap.filter((_, i) => i !== at) };
 }
 
 /**

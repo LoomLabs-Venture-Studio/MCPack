@@ -18,8 +18,8 @@
  * | `pending` | `HeldResult` again (`expired` once past its expiry, before the sweep) |
  * | `executing` | `HeldResult` with the fixed "approved and running" text |
  * | `completed`, `failed` | the stored result, its `_meta` filtered (contracts draft 3.7), while kept; then `HoldStatusResult` from the tombstone |
- * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text |
- * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" text |
+ * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text (an `expired` hold a changed tool server ended has its own) |
+ * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" and "tool server changed" texts |
  *
  * Past its tombstone's end the hold ID is unknown.
  *
@@ -51,6 +51,8 @@ export const HOLD_TEXTS = Object.freeze({
   denied: 'This call was not approved. It did not run.',
   expired: 'This hold has expired and the call did not run. Call the tool again to ask for a new approval.',
   rules_changed: 'The rules changed after this call was approved, so it did not run.',
+  upstream_changed:
+    "This call did not run. The tool server it was held for, or MCPack's access to it, has changed. Call the tool again to ask for a new approval.",
 });
 
 /** The plan hint a refused hold's reason maps to (ADR-003 §5.5). */
@@ -137,7 +139,7 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
         return stored === undefined ? holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.status]) : filterResultMeta(stored);
       }
       case 'refused': {
-        if (record.refusal === 'rules_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS.rules_changed);
+        if (record.refusal === 'rules_changed' || record.refusal === 'upstream_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS[record.refusal]);
         // A secret limit refused the run: no hint that would reveal it (D-18-41).
         const hint = record.refusal === undefined || record.genericAnswer === true ? undefined : REFUSAL_HINTS[record.refusal];
         if (hint === undefined) return genericRefusal(decisionId);
@@ -149,7 +151,7 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
         return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.status]);
       case 'expired':
       case 'closed':
-        return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS.expired);
+        return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[record.refusal === 'upstream_changed' ? record.refusal : 'expired']);
       /* v8 ignore next 2 -- 'approved' is a plan hold's status, and plan holds never reach here */
       default:
         return genericRefusal(decisionId);

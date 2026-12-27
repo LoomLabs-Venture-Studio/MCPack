@@ -29,6 +29,17 @@ More than one rule can hold one call (the rulebook's thresholds and conditions, 
 - On approval the gate re-checks the call against exactly what was approved. If the rules now hold it for other rules (from another engine, or for another approver role), the run is refused with `rules.other_hold`, and the approver decides again on a new call.
 - **A hold made by an earlier development build** can't be compared, so it is ended at the first start of a build that has these rules (`hold.legacy`; a plan, `plan.legacy`), and the agent asks again.
 
+## When the tool server changes
+
+An approval is for one tool server and one account. In proxy mode, when MCPack starts with another command, argument, variable or secret for its upstream, every hold still waiting and every open plan ends before anything is served ([what counts, and what MCPack can't see](proxy.md#when-the-tool-server-or-its-credential-changes)):
+
+- **The approver** sees the hold leave the waiting ones with a `hold.expired` event. Its view has the status `expired` and `refusal: 'upstream_changed'`, and a late decision is answered `already_decided`.
+- **The agent** gets, at its check-back: `This call did not run. The tool server it was held for, or MCPack's access to it, has changed. Call the tool again to ask for a new approval.` A plan that ended is refused as one that isn't valid, and the agent declares again.
+- **Asking again works at once.** What ended stops counting toward the person's open plans, waiting holds and above-cap requests of the day. The creation rate and the deployment-wide count stay. A hold that is denied, or expires by itself, still counts until its original end.
+- **A run already going** settles as usual.
+- **A dead letter can still be settled,** as done or not done, but not run again while the server differs. `redispatch` answers `{ ok: true, status: 'uncertain', refusal: 'upstream_changed' }`, with a `dead_letter` record that names `hold.upstream_changed`. Once the old server and credential are back, under a higher generation, it can be run again, unless it was made under a plan: that plan has ended too.
+- **After a key change,** an approval can end without its own record or event, and then still counts toward the limits ([which key changes](journal.md#which-key-changes-cost-a-record)).
+
 **When MCPack can't tell whether a hold or plan was recorded.** A call that would be held, or a `declare_intent`, whose commit didn't resolve (a durable-wait timeout, a journal failure) answers `UNAVAILABLE: The server couldn't confirm whether this call was recorded. If it was, it may still be held for approval and run. (decision <id>)`. It gives no advice to retry, because the batch may still land as an ordinary hold or plan: look for the hold in the approver API before repeating a call. It writes no record of its own.
 
 ## The approver API
@@ -129,7 +140,7 @@ A refusal's body is `{ "ok": false, "reason": "…" }`; the listener's own refus
 | Field | What it is |
 |---|---|
 | `holdId`, `kind` (`call` or `plan`), `tool` | Which hold; `declare_intent` for a plan hold |
-| `status`, `decided`, `refusal` | Where it stands; the latest decision; why an approved run was refused |
+| `status`, `decided`, `refusal` | Where it stands; the latest decision; why an approved run was refused, or `upstream_changed` on a hold a changed tool server ended |
 | `statement`, `statementDigest` | What the approver reviews and may sign, and the digest a decision must carry. `statement.facts` are the facts the gate computed; `statement.expiresAt` is the hold's expiry |
 | `requestDisplay` | Exactly what will run, as JSON text with invisible characters made visible. **Render this.** |
 | `request`, `requestSalt` | The same request, exact, for recomputing `statement.requestDigest`. **Never render it.** |
@@ -233,6 +244,7 @@ rulebook: {
 - **`settle_done`**: the call did take effect; an optional `resultRef` (an upstream ID) is recorded.
 - **`settle_not_done`** with a `proofRef` the tool's `ProofVerifier` confirms: the call had no effect; its reservation is released.
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
+- **After the tool server or its credential changed,** a `ProofVerifier` may look at the new account, find nothing and confirm wrongly. Check the old account, and settle with the override if in doubt.
 - **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold.
 
 Each action carries the hold's `statementDigest` and the execution it acts on: a digest that no longer matches is refused (`stale_statement`), and so is an execution that is no longer the one to act on (`stale_execution`). The `DeadLetterView` (the request, the caller, the execution history and the idempotency key) is served only to the tool's dead-letter roles, in their tenant.
@@ -265,7 +277,7 @@ holdEvents: {
 | `hold.decided` | Approved or denied, or a dead letter re-dispatched (`executing`) |
 | `hold.completed` | Completed, failed or refused, or a dead letter settled |
 | `hold.uncertain` | The run's outcome is unknown: now a dead letter. At most once per execution: a tool error that arrives afterwards for the same execution adds an evidence record (`hold.after_uncertain`), not a second event |
-| `hold.expired` | Expired or closed undecided |
+| `hold.expired` | Expired or closed undecided, or ended because the tool server changed |
 
 An event carries only `v`, `eventId`, `type`, `holdId`, `kind`, `status`, `approverRole` (plus `approverRoles` for a plan hold), `seq` and `at`: no arguments, facts, identities or results. A receiver that needs more asks the approver API with its own token. **An event never authorises anything**: no MCPack endpoint accepts one, and a forged one could at most prompt a screen to refresh.
 

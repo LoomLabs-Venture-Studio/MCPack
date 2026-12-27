@@ -78,6 +78,7 @@ import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
 import { fittingArgHash, stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
+import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
 import { filterResultMeta } from '../meta/result.js';
 import { CARRIED_KEY } from '../journal/chain.js';
@@ -314,6 +315,8 @@ export interface QuotaOptions {
   requestKey?(): LoadedKeyRing;
   /** Seals for kept results (the gate passes the hold store's). Default: a counter of the quotas' own on the store. */
   takeSeals?(count: number): Promise<SealBlock>;
+  /** This copy's upstream (21B draft §5.5): a retry never runs under a plan declared for another one. Default none. */
+  binding?(): UpstreamBinding;
   /** Whether the gate is shutting down: a settlement that keeps losing is then given up. Default: never. */
   closing?(): boolean;
 }
@@ -1349,6 +1352,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         if (call.now >= plan.expiresAt) return refused('plan.expired');
         // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26).
         if (plan.v === 1) return refused('plan.legacy');
+        // Nor one declared for another tool server or credential (21B draft §5.5), as stage 6 refuses it.
+        if ((opts.binding?.().compare(plan.binding) ?? 'same') !== 'same') return refused('plan.upstream_changed');
         // A plan a watch copy approved is never used by an enforcing one (21A-19; contracts draft 2.3).
         if (plan.watch !== undefined) return refused('plan.watch_only');
         // The claim commits only against the plan as checked.
