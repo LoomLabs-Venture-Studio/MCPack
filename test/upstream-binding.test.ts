@@ -38,10 +38,15 @@ import { separateApprover, separateApproverMapping } from './support/separate-ap
 type Fields = Record<string, unknown>;
 type Route = NonNullable<AssembleInput['upstream']>;
 
-/** Every value of the route carries `mk-`, so a leak of any of them is found by that marker (AC6). */
-const route = (change: Partial<Omit<Route, 'secrets'>> = {}, secret = 'mk-secret', path = '/mk-path/token'): Route => ({
-  id: 'up', command: '/mk-command', args: ['--account', 'mk-arg'], env: ['MK_NAME'], forwardedEnv: { PATH: '/usr/bin', MK_NAME: 'mk-value' },
-  secrets: [{ name: 'MK_TOKEN', path, bytes: Buffer.from(secret, 'utf8') }],
+/**
+ * What every value and every variable's name in the route carries, so a leak of any of them is found (AC6). Nothing MCPack
+ * makes up can hold one by chance: a `.` is in no base64, base64url or hex text and JSON doesn't escape it, and a name,
+ * which can't have one, is long.
+ */
+const MARKERS = ['mk.leak.', 'MK_LEAKED_VARIABLE_'] as const;
+const route = (change: Partial<Omit<Route, 'secrets'>> = {}, secret = 'mk.leak.secret', path = '/mk.leak.path/token'): Route => ({
+  id: 'up', command: '/mk.leak.command', args: ['--account', 'mk.leak.arg'], env: ['MK_LEAKED_VARIABLE_NAME'], forwardedEnv: { PATH: '/usr/bin', MK_LEAKED_VARIABLE_NAME: 'mk.leak.value' },
+  secrets: [{ name: 'MK_LEAKED_VARIABLE_TOKEN', path, bytes: Buffer.from(secret, 'utf8') }],
   ...change,
 });
 
@@ -135,20 +140,26 @@ const wait = async (until: () => Promise<boolean>): Promise<void> => {
   while (!(await until())) await new Promise((resolve) => setTimeout(resolve, 5));
 };
 
-/** The journal's evidence and events, in order. */
-async function journal(h: JournalHome): Promise<{ evidence: Fields[]; events: Fields[] }> {
+/** The journal's evidence, events and state records, in order. */
+async function journal(h: JournalHome): Promise<{ evidence: Fields[]; events: Fields[]; state: Fields[] }> {
   const evidence: Fields[] = [];
   const events: Fields[] = [];
+  const state: Fields[] = [];
   await inspectJournal(join(h.dir, 'journal'), createFileOps(), {
     onBatch: (batch) => {
       for (const r of batch.records) {
         if (r.kind === 'evidence') evidence.push(r.record as unknown as Fields);
         else if (r.kind === 'event') events.push(r.event as unknown as Fields);
+        else if (r.kind === 'state') state.push(r as unknown as Fields);
       }
     },
   });
-  return { evidence, events };
+  return { evidence, events, state };
 }
+/** Every place in `texts` (its name, its text) that holds one of `marks`, with the characters around it: a real leak and a chance match read differently. */
+const leaks = (texts: readonly (readonly [string, string])[], marks: readonly string[]): string[] =>
+  texts.flatMap(([where, text]) =>
+    marks.filter((mark) => text.includes(mark)).map((mark) => `${where}: ...${text.slice(Math.max(0, text.indexOf(mark) - 40), text.indexOf(mark) + mark.length + 40)}...`));
 const endedBy = (records: readonly Fields[], suffix = '.upstream_changed'): Fields[] => records.filter((r) => (r['rulesFired'] as string[] | undefined)?.some((id) => id.endsWith(suffix)));
 
 const holdOf = async (g: Served, holdId: string): Promise<CallHoldRecord> =>
@@ -198,7 +209,7 @@ describe('HU-R1: a start with another tool server or credential ends what was ma
     await stop(first);
     const past = await journal(h);
 
-    const g = await serve(h, table, { generation: 2, upstream: route({}, 'mk-other') });
+    const g = await serve(h, table, { generation: 2, upstream: route({}, 'mk.leak.other') });
     const now = await journal(h);
     const ended = endedBy(now.evidence);
     expect(ended).toHaveLength(4);
@@ -248,20 +259,26 @@ describe('HU-R1: a start with another tool server or credential ends what was ma
     expect(bindings[0]).not.toBe(bindings[1]);
     await g.handle.destroy();
     const after = await journal(h);
-    const shown = JSON.stringify([after, views, back, refused, h.logs]) + readdirSync(join(h.dir, 'evidence')).map((f) => readFileSync(join(h.dir, 'evidence', f), 'utf8')).join('');
+    const named = (what: string, list: readonly unknown[], of: (item: Fields) => unknown): [string, string][] => list.map((item, i) => [`${what} ${i} (${String(of(item as Fields))})`, JSON.stringify(item)]);
+    const shown: [string, string][] = [
+      ...named('evidence record', after.evidence, (r) => `${String(r['phase'])}, ${String(r['rulesFired'])}`), ...named('event', after.events, (e) => e['type']), ...named('view', views, (v) => `${String(v['kind'])}, ${String(v['status'])}`),
+      ['the check-back', back], ['the plan refusal', refused], ...h.logs.map((line, i): [string, string] => [`operator line ${i}`, line]),
+      ...readdirSync(join(h.dir, 'evidence')).flatMap((f) => readFileSync(join(h.dir, 'evidence', f), 'utf8').split('\n').map((line, i): [string, string] => [`sink file ${f}, line ${i + 1}`, line])),
+    ];
     const stored = readFileSync(join(h.dir, 'journal'), 'latin1');
-    expect(shown).toContain('hold.upstream_changed');
-    for (const hex of bindings) expect([shown.includes(hex), stored.includes(hex)]).toEqual([false, true]);
-    expect([shown.includes('mk-'), stored.includes('mk-')]).toEqual([false, false]);
+    expect(leaks(shown, ['hold.upstream_changed']).length).toBeGreaterThan(0);
+    expect(leaks(shown, [...bindings, ...MARKERS])).toEqual([]);
+    expect(leaks([...named('journal state', after.state, (r) => r['key']), ['the journal file', stored]], MARKERS)).toEqual([]);
+    for (const hex of bindings) expect(stored).toContain(hex);
   });
 
   it.each<[string, Route | undefined, boolean]>([
-    ['another command', route({ command: '/mk-command2' }), true],
-    ['another argument', route({ args: ['--account', 'mk-arg2'] }), true],
-    ["another value of a listed variable", route({ forwardedEnv: { PATH: '/usr/bin', MK_NAME: 'mk-value2' } }), true],
-    ['another secret value', route({}, 'mk-secret2'), true],
-    ['a trailing line break in the secret file', route({}, 'mk-secret\n'), false],
-    ['the same secret in another file', route({}, 'mk-secret\r\n', '/mk-path/other'), false],
+    ['another command', route({ command: '/mk.leak.command2' }), true],
+    ['another argument', route({ args: ['--account', 'mk.leak.arg2'] }), true],
+    ["another value of a listed variable", route({ forwardedEnv: { PATH: '/usr/bin', MK_LEAKED_VARIABLE_NAME: 'mk.leak.value2' } }), true],
+    ['another secret value', route({}, 'mk.leak.secret2'), true],
+    ['a trailing line break in the secret file', route({}, 'mk.leak.secret\n'), false],
+    ['the same secret in another file', route({}, 'mk.leak.secret\r\n', '/mk.leak.path/other'), false],
     ['an unchanged restart', undefined, false],
   ])('%s', async (_, changed, ends) => {
     const { h, table } = await home();
@@ -296,7 +313,7 @@ describe('HU-R2: a pass that stops part-way', () => {
     const fs = faultFs().before('write', (_fd, buffer) => {
       if (Buffer.from(buffer as Uint8Array).includes('.upstream_changed') && (batches += 1) >= at) throw sysError('EIO', 'write');
     });
-    const changed = { generation: 2, upstream: route({}, 'mk-other') };
+    const changed = { generation: 2, upstream: route({}, 'mk.leak.other') };
     await expect(serve(h, table, { ...changed, raw: fs.raw })).rejects.toThrow(/MCPack: /);
     expect(endedBy((await journal(h)).evidence)).toHaveLength(at - 1);
     expect(h.logs.filter((l) => l.includes('ended'))).toEqual([]);
