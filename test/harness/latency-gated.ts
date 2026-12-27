@@ -41,7 +41,8 @@
  * session's fsync_p99 ({@link durableLimit}); the profiles themselves are
  * unchanged. Under `ci` (board, 2026-12-26) the F of a cell is the disk's
  * p99 during that cell's own runs, `fsync` time only ({@link cellDiskP99}),
- * and flushes per call have a limit ({@link CI_FLUSHES_PER_CALL}). A durable verdict counts only from a full run with at least
+ * and flushes and journal `fsync`s per call have a limit
+ * ({@link CI_FLUSHES_PER_CALL}). A durable verdict counts only from a full run with at least
  * 1,000 fsync samples per reference ({@link durableJudgeability}, LD-2).
  *
  * @since v2.0 (Phase 18, plan 18-19)
@@ -457,9 +458,9 @@ export const DURABLE_PROFILE_ABOUT: Readonly<Record<LimitsProfile, string>> = Ob
   ci: "the ceilings on GitHub's runners (D-18-48) plus 2 × the disk's fsync p99 during each cell's own runs (board, 2026-12-26)",
 });
 export const DURABLE_CI_LIMITS_DECISION =
-  'board, 2026-12-26: under ci only, D-19-08’s 2 × fsync_p99 is the disk’s p99 during the cell’s own runs, and flushes per call are limited';
+  'board, 2026-12-26: under ci only, D-19-08’s 2 × fsync_p99 is the disk’s p99 during the cell’s own runs, and flushes and journal fsyncs per call are limited';
 /**
- * The `ci` profile’s flushes-per-call limit by N: 1.5 × what six CI runs record
+ * The `ci` profile’s limit by N on flushes per call, and on journal `fsync`s per call: 1.5 × what six CI runs record
  * (1.0 at N=1, 0.031–0.032 at N=32), so normal variation passes and a doubling fails.
  */
 export const CI_FLUSHES_PER_CALL: Readonly<Record<number, number>> = Object.freeze({ 1: 1.5, 32: 0.046 });
@@ -469,6 +470,8 @@ export interface DurableRunFigures {
   /** The p99 of the run's journal `fsync`s on the disk (`timedFsyncRawFs`), never the journal's `flushP99Ms`. */
   readonly diskFsyncP99Ms?: number | undefined;
   readonly flushesPerCall: number | null;
+  /** The journal's `fsync`s per call: a second one for each flush shows here and not in the flushes. */
+  readonly fsyncsPerCall?: number | null | undefined;
 }
 export type CellRuns = (variant: DurableVariant, conc: number) => readonly DurableRunFigures[];
 
@@ -478,6 +481,10 @@ function cellMedian(values: readonly (number | null | undefined)[], what: string
   }
   return sessionFsyncP99(values.map((x) => ({ p99Ms: x! })));
 }
+
+/** The `--stub-delay-ms` self-test's stubs: under `ci` a slow `fsync` is allowed for, so it slows MCPack's own write. */
+export const selfTestStubs = (profile: LimitsProfile, stubMs: number): { readonly fsyncStubMs: number; readonly writeStubMs?: number } =>
+  profile === 'ci' ? { fsyncStubMs: 0, ...(stubMs > 0 ? { writeStubMs: stubMs } : {}) } : { fsyncStubMs: stubMs };
 
 /** A cell's disk figure: the median of its repetitions' disk p99s (as the session takes its references'). */
 export const cellDiskP99 = (runs: readonly DurableRunFigures[]): number =>
@@ -531,8 +538,9 @@ export interface DurableVerdict extends GatedVerdict {
   readonly fsyncP99Ms: number;
   readonly status: DurableStatus;
   readonly note: string | null;
-  /** `ci` only: the median of the repetitions' flushes per call, and its limit. */
+  /** `ci` only: the medians of the repetitions' flushes and journal `fsync`s per call, and the limit of each. */
   readonly flushesPerCall?: number;
+  readonly fsyncsPerCall?: number;
   readonly flushesLimit?: number;
 }
 
@@ -624,8 +632,10 @@ export interface DurableJudgement {
  *
  * Under `board`, F is the session's `fsyncP99Ms` for every cell and `cellRuns`
  * is not read. Under `ci` (board, 2026-12-26) `cellRuns` is required: each
- * cell's F is {@link cellDiskP99} of its own runs, and a cell whose flushes
- * per call are over {@link CI_FLUSHES_PER_CALL} is a FAIL.
+ * cell's F is {@link cellDiskP99} of its own runs, and in a judged run a cell
+ * whose flushes or journal `fsync`s per call are over {@link CI_FLUSHES_PER_CALL}
+ * is a FAIL. A run that isn't judged only reports them (one short repetition
+ * is too noisy to fail on).
  */
 export function judgeDurable(
   profile: LimitsProfile,
@@ -646,10 +656,16 @@ export function judgeDurable(
         const v = durableVerdict(profile, variant, c, F, p99s('B1', c), p99s(variant, c), judgeability);
         if (runs === null) return v;
         const flushesPerCall = cellMedian(runs.map((r) => r.flushesPerCall), 'a cell’s flushes per call');
+        const fsyncsPerCall = cellMedian(runs.map((r) => r.fsyncsPerCall), 'a cell’s fsyncs per call');
         const flushesLimit = CI_FLUSHES_PER_CALL[c]!;
-        if (flushesPerCall <= flushesLimit) return { ...v, flushesPerCall, flushesLimit };
-        const why = `${flushesPerCall} flushes a call, over the limit of ${flushesLimit}`;
-        return { ...v, flushesPerCall, flushesLimit, status: 'FAIL', note: v.note === null ? why : `${v.note}; ${why}` };
+        const counted = { ...v, flushesPerCall, fsyncsPerCall, flushesLimit };
+        const over = [
+          ...(flushesPerCall <= flushesLimit ? [] : [`${flushesPerCall} flushes a call`]),
+          ...(fsyncsPerCall <= flushesLimit ? [] : [`${fsyncsPerCall} fsyncs a call`]),
+        ];
+        if (!judgeability.judged || over.length === 0) return counted;
+        const why = `${over.join(' and ')}, over the limit of ${flushesLimit}`;
+        return { ...counted, status: 'FAIL', note: v.note === null ? why : `${v.note}; ${why}` };
       }
       // Never judged, so only reported: with no finished run to take the disk from, the session's F.
       const F = runs === null || runs.length === 0 ? fsyncP99Ms : cellDiskP99(runs);
@@ -684,7 +700,8 @@ export function cellLine(cell: string, limitMs: number, reps: readonly CellRep[]
   const all = (of: (r: CellRep) => number | null | undefined) => reps.map((r) => String(of(r))).join(' ');
   return (
     `cell ${cell} (limit ${limitMs} ms), reps ${all((r) => r.rep)} | p99 ${all((r) => r.p99)} | B1′ p99 ${all((r) => r.baselineP99)} | ` +
-    `disk fsync p99 ${all((r) => r.diskFsyncP99Ms)} | journal flush p99 ${all((r) => r.flushP99Ms)} | flushes a call ${all((r) => r.flushesPerCall)}`
+    `disk fsync p99 ${all((r) => r.diskFsyncP99Ms)} | journal flush p99 ${all((r) => r.flushP99Ms)} | flushes a call ${all((r) => r.flushesPerCall)} | ` +
+    `fsyncs a call ${all((r) => r.fsyncsPerCall)}`
   );
 }
 

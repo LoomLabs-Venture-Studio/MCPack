@@ -36,6 +36,7 @@ import {
   PROTOCOL,
   buildVariant,
   closedLoop,
+  diskFsyncFigures,
   makeDurableNoPlan,
   needsIdentity,
   percentile,
@@ -208,6 +209,8 @@ export interface DurableChildResult extends ChildResult {
   readonly statProbe?: StatProbeResult;
   /** With `timeDisk`: the p99 of the run's journal `fsync`s on the disk (warm-up included). */
   readonly diskFsyncP99Ms?: number;
+  /** With `timeDisk`: how many journal `fsync`s were timed. */
+  readonly diskFsyncs?: number;
 }
 
 /**
@@ -280,15 +283,7 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
     const drift = clock();
     const eldMaxMs = loopDelay();
     const journal = harness.journalMetrics();
-    let diskFsyncP99Ms: number | undefined;
-    if (spec.durable.timeDisk === true) {
-      // Nearly every flush ends in one fsync of the journal file: far fewer timed means the timing missed the file.
-      if (diskMs.length === 0 || diskMs.length * 2 < (journal?.flushes ?? 0)) {
-        throw new Error(`latency-v2-run: timed ${diskMs.length} journal fsyncs for ${journal?.flushes ?? 0} flushes`);
-      }
-      diskMs.sort((a, b) => a - b);
-      diskFsyncP99Ms = Math.round(diskMs[Math.min(diskMs.length - 1, Math.floor(0.99 * diskMs.length))]! * 10_000) / 10_000;
-    }
+    const disk = spec.durable.timeDisk === true ? diskFsyncFigures(diskMs, journal?.flushes ?? 0) : undefined;
     return {
       workload: spec.workload as ChildResult['workload'],
       layer: spec.layer,
@@ -302,7 +297,7 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
       eldMaxMs,
       drift,
       journal,
-      ...(diskFsyncP99Ms === undefined ? {} : { diskFsyncP99Ms }),
+      ...(disk === undefined ? {} : { diskFsyncP99Ms: disk.p99Ms, diskFsyncs: disk.fsyncs }),
       ...(statProbe === undefined ? {} : { statProbe }),
     };
   } catch (error: unknown) {

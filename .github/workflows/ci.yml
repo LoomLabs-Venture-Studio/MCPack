@@ -145,8 +145,8 @@ jobs:
   # the runner's disk, never tmpfs), with `--limits ci`: fails when the CI's
   # upper bound exceeds a ceiling plus 2 × the disk's fsync p99 during that
   # cell's own runs (board, 2026-12-26: only `fsync` time counts, so MCPack's
-  # own work can't widen the limit), or when flushes per call pass their limit
-  # (1.5 at N=1, 0.046 at N=32). The log has each cell's figures. Reported, never
+  # own work can't widen the limit), or when flushes or journal fsyncs per call
+  # pass their limit (1.5 at N=1, 0.046 at N=32). The log has each cell's figures. Reported, never
   # judged (D-19-45): the two-copy cell (two copies on one journal, with
   # T-M9's lock-wait and handoff lines) and the one-busy-one-idle cell. The
   # self-test (a slow fsync past the board limits, or slow MCPack code past

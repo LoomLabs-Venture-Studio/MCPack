@@ -25,7 +25,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { freemem, loadavg, totalmem } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { Server, createMcpHandler } from '@modelcontextprotocol/server';
 import type { Client } from '@modelcontextprotocol/client';
@@ -41,6 +41,7 @@ import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
 import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
 import { nodeRawFs } from '../../src/journal/fileops.js';
+import { SNAPSHOT_TEMP_FILE } from '../../src/journal/compaction.js';
 import { JOURNAL_FILE } from '../../src/journal/file-store.js';
 import type { RawFs } from '../../src/journal/fileops.js';
 import type { DeploymentKeysConfig, KeyPurpose } from '../../src/keys/provider.js';
@@ -314,6 +315,12 @@ export function writeBenchManifest(
   return { file, hash: loadManifest(file).hash };
 }
 
+/** True for each path the journal's file is opened under: a compaction writes the new one under a temporary name, then renames it. */
+function journalPaths(journalPath: string): (path: string) => boolean {
+  const compacting = join(dirname(journalPath), SNAPSHOT_TEMP_FILE);
+  return (path) => path === journalPath || path === compacting;
+}
+
 /**
  * LD-4's stub: a `RawFs` whose `fsync` of the journal file `journalPath`
  * resolves `delayMs` (rounded up to a whole ms) after the real one. Every
@@ -327,11 +334,12 @@ export function slowFsyncRawFs(delayMs: number, journalPath: string, opts: { rea
   const wait = Math.ceil(delayMs);
   const real = opts.realFsync !== false;
   const journalFds = new Set<number>();
+  const isJournal = journalPaths(journalPath);
   return {
     ...nodeRawFs,
     open: async (path: string, flags: Parameters<RawFs['open']>[1], mode?: number) => {
       const fd = await nodeRawFs.open(path, flags, mode);
-      if (path === journalPath) journalFds.add(fd);
+      if (isJournal(path)) journalFds.add(fd);
       return fd;
     },
     close: async (fd: number) => {
@@ -350,15 +358,18 @@ export function slowFsyncRawFs(delayMs: number, journalPath: string, opts: { rea
  * is given to `record` as the ms the event loop sat idle while it ran. Time the
  * main thread spends in JavaScript is never counted, so slower MCPack code
  * can't widen its limit; a loop busy during an `fsync` only lowers the figure.
+ * Known and accepted: all time inside `nodeRawFs.fsync` counts as disk, so other
+ * file work queued in the thread pool can widen the figure.
  * Wrap it around the stubs, so a slow disk they imitate counts as disk.
  */
 export function timedFsyncRawFs(inner: RawFs, journalPath: string, record: (ms: number) => void): RawFs {
   const journalFds = new Set<number>();
+  const isJournal = journalPaths(journalPath);
   return {
     ...inner,
     open: async (path: string, flags: Parameters<RawFs['open']>[1], mode?: number) => {
       const fd = await inner.open(path, flags, mode);
-      if (path === journalPath) journalFds.add(fd);
+      if (isJournal(path)) journalFds.add(fd);
       return fd;
     },
     close: async (fd: number) => {
@@ -381,11 +392,12 @@ export function timedFsyncRawFs(inner: RawFs, journalPath: string, record: (ms: 
 export function slowWriteRawFs(delayMs: number, journalPath: string, inner: RawFs = nodeRawFs): RawFs {
   if (!(Number.isFinite(delayMs) && delayMs > 0)) throw new Error(`latency-v2: the write stub needs a delay above 0 ms, got ${delayMs}`);
   const journalFds = new Set<number>();
+  const isJournal = journalPaths(journalPath);
   return {
     ...inner,
     open: async (path: string, flags: Parameters<RawFs['open']>[1], mode?: number) => {
       const fd = await inner.open(path, flags, mode);
-      if (path === journalPath) journalFds.add(fd);
+      if (isJournal(path)) journalFds.add(fd);
       return fd;
     },
     close: async (fd: number) => {
@@ -400,6 +412,17 @@ export function slowWriteRawFs(delayMs: number, journalPath: string, inner: RawF
       return inner.write(fd, buffer, offset, length, position);
     },
   };
+}
+
+/**
+ * A durable run's disk figures from its timed journal `fsync`s. No margin: in one copy with no refusal every
+ * counted flush ends in an `fsync` of the journal, so fewer timed than flushes means the timing missed the file.
+ */
+export function diskFsyncFigures(samples: readonly number[], flushes: number): { readonly p99Ms: number; readonly fsyncs: number } {
+  if (samples.length === 0 || samples.length < flushes) {
+    throw new Error(`latency-v2-run: timed ${samples.length} journal fsyncs for ${flushes} flushes`);
+  }
+  return { p99Ms: Math.round(percentile(samples, 99) * 10_000) / 10_000, fsyncs: samples.length };
 }
 
 /** Where one durable deployment keeps its journal, and the seams a run may set. */

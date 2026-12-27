@@ -45,6 +45,7 @@ import {
   judgeDurable,
   makeGatedDurable,
   readEnvironmentRefusal,
+  selfTestStubs,
   stubDelayBeyondLimit,
 } from './harness/latency-gated.js';
 import type { DurableRunFigures, LimitsProfile } from './harness/latency-gated.js';
@@ -60,7 +61,8 @@ import {
 } from './harness/latency-copies.js';
 import type { CopiesAnalysis, CopyResult } from './harness/latency-copies.js';
 import { REFERENCE_SAMPLES, sessionFsyncP99 } from './harness/fsync-reference.js';
-import { ENDPOINT, ENVIRONMENT_EXIT_CODE, closedLoop, makeBare, makeDurableNoPlan, r3, slowFsyncRawFs, timedFsyncRawFs } from './harness/latency-variants.js';
+import { SNAPSHOT_TEMP_FILE } from '../src/journal/compaction.js';
+import { ENDPOINT, ENVIRONMENT_EXIT_CODE, closedLoop, diskFsyncFigures, makeBare, makeDurableNoPlan, r3, slowFsyncRawFs, slowWriteRawFs, timedFsyncRawFs } from './harness/latency-variants.js';
 import type { DurableVariant } from './harness/latency-variants.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -201,10 +203,14 @@ describe('LD-1: durable limits (Q4 (a)) and the verdict', () => {
 
 /** Each repetition's disk p99 and flushes per call, by cell. */
 const cellRunsOf =
-  (disk: (variant: DurableVariant, conc: number, rep: number) => number | undefined = () => 0.5, flushes = (conc: number): number => (conc === 1 ? 1 : 0.031)) =>
+  (
+    disk: (variant: DurableVariant, conc: number, rep: number) => number | undefined = () => 0.5,
+    flushes = (conc: number): number => (conc === 1 ? 1 : 0.031),
+    fsyncs = flushes,
+  ) =>
   (variant: DurableVariant, conc: number): DurableRunFigures[] =>
     // The journal's flush time is there too, as on a real run; it must never be the allowance.
-    Array.from({ length: REPS }, (_, rep) => ({ diskFsyncP99Ms: disk(variant, conc, rep), flushP99Ms: 500, flushesPerCall: flushes(conc) }));
+    Array.from({ length: REPS }, (_, rep) => ({ diskFsyncP99Ms: disk(variant, conc, rep), flushP99Ms: 500, flushesPerCall: flushes(conc), fsyncsPerCall: fsyncs(conc) }));
 
 describe('LD-1: under ci the allowance is the disk’s during each cell’s own runs (board, 2026-12-26)', () => {
   /** G0′d at N=32 adds 80 ms: past 50 ms plus 2 × a quiet disk, within 50 ms plus 2 × a 20 ms one. */
@@ -241,10 +247,40 @@ describe('LD-1: under ci the allowance is the disk’s during each cell’s own 
       const j = judgeDurable('ci', 0.5, fine, FULL, false, new Map(), doubled);
       expect(j.exitCode).toBe(1);
       for (const v of [...j.verdicts.G0d, ...j.verdicts.Gpd]) expect(v.status).toBe(v.conc === conc ? 'FAIL' : 'PASS');
-      expect(j.verdicts.G0d.find((v) => v.conc === conc)!.note).toMatch(/flushes a call, over the limit/);
+      expect(j.verdicts.G0d.find((v) => v.conc === conc)!.note).toMatch(/flushes a call and .*, over the limit of/);
       // board has no such limit.
       expect(judgeDurable('board', 0.5, fine, FULL, false, new Map(), doubled).exitCode).toBe(0);
     }
+  });
+
+  it('LD-1: the limits are 1.5 and 0.046 a call, for flushes and for fsyncs; at the limit passes, above it fails', () => {
+    const fine = runsWith({ G0d: { 1: 0.5, 32: 1 }, Gpd: { 1: 1, 32: 5 } });
+    const at = (n1: number, n32: number) => (c: number) => (c === 1 ? n1 : n32);
+    const judge = (flushes: (c: number) => number, fsyncs: (c: number) => number) =>
+      judgeDurable('ci', 0.5, fine, FULL, false, new Map(), cellRunsOf(undefined, flushes, fsyncs));
+    const usual = at(1, 0.031);
+    expect(judge(at(1.5, 0.046), at(1.5, 0.046)).exitCode).toBe(0);
+    for (const over of [at(1.501, 0.031), at(1, 0.047)]) {
+      expect(judge(over, usual).exitCode).toBe(1);
+      // A second fsync for each flush shows in the fsyncs alone.
+      expect(judge(usual, over).exitCode).toBe(1);
+    }
+    expect(judge(usual, at(2, 0.031)).verdicts.G0d[0]).toMatchObject({ status: 'FAIL', note: '2 fsyncs a call, over the limit of 1.5' });
+  });
+
+  it('LD-1: a run that is not judged reports flushes and fsyncs per call and never fails on them', () => {
+    const fine = runsWith({ G0d: { 1: 0.5, 32: 1 }, Gpd: { 1: 1, 32: 5 } });
+    const quick = durableJudgeability({ quick: true, references: [{ n: 200 }, { n: 200 }] });
+    const j = judgeDurable('ci', 0.5, fine, quick, true, new Map(), cellRunsOf(undefined, () => 9));
+    expect(j.exitCode).toBe(0);
+    for (const v of [...j.verdicts.G0d, ...j.verdicts.Gpd]) expect(v).toMatchObject({ status: 'not judged', flushesPerCall: 9, fsyncsPerCall: 9 });
+  });
+
+  it('LD-1: a run’s disk figure is the p99 of its timed fsyncs, and every flush must have been timed', () => {
+    const samples = Array.from({ length: 200 }, (_, i) => 200 - i);
+    expect(diskFsyncFigures(samples, 200)).toEqual({ p99Ms: 199, fsyncs: 200 });
+    expect(() => diskFsyncFigures(samples, 201)).toThrow('timed 200 journal fsyncs for 201 flushes');
+    expect(() => diskFsyncFigures([], 0)).toThrow(/timed 0 journal fsyncs/);
   });
 
   it('LD-1: board takes the session’s F and never reads the cells’ runs', () => {
@@ -273,9 +309,9 @@ describe('LD-1: under ci the allowance is the disk’s during each cell’s own 
   });
 
   it('LD-1: the cell’s line has every repetition’s figures', () => {
-    const reps = [0, 1].map((rep) => ({ rep, p99: 10 + rep, baselineP99: 1 + rep, diskFsyncP99Ms: 3 + rep, flushP99Ms: 5 + rep, flushesPerCall: 0.031 }));
+    const reps = [0, 1].map((rep) => ({ rep, p99: 10 + rep, baselineP99: 1 + rep, diskFsyncP99Ms: 3 + rep, flushP99Ms: 5 + rep, flushesPerCall: 0.031, fsyncsPerCall: 0.032 }));
     expect(cellLine('G0′d N=32', 57, reps)).toBe(
-      'cell G0′d N=32 (limit 57 ms), reps 0 1 | p99 10 11 | B1′ p99 1 2 | disk fsync p99 3 4 | journal flush p99 5 6 | flushes a call 0.031 0.031',
+      'cell G0′d N=32 (limit 57 ms), reps 0 1 | p99 10 11 | B1′ p99 1 2 | disk fsync p99 3 4 | journal flush p99 5 6 | flushes a call 0.031 0.031 | fsyncs a call 0.032 0.032',
     );
   });
 });
@@ -302,6 +338,32 @@ describe('LD-1: the disk’s time is the fsync alone', () => {
     expect(samples).toHaveLength(1);
     return samples[0]!;
   };
+
+  it('LD-1: the journal’s fsyncs count under every name its file is opened under, a compaction’s too', async () => {
+    let next = 0;
+    const inner = { ...slowFsyncRawFs(1, '/none'), open: async () => ++next, close: async () => {}, fsync: async () => {} };
+    const samples: number[] = [];
+    const raw = timedFsyncRawFs(inner, '/dir/journal', (x) => samples.push(x));
+    for (const path of ['/dir/journal', join('/dir', SNAPSHOT_TEMP_FILE), '/dir/journal.kept', '/dir']) await raw.fsync(await raw.open(path, 'r'));
+    expect(samples).toHaveLength(2);
+  });
+
+  it('LD-1: the stubs slow a compaction’s new file too', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcpack-ld1-'));
+    try {
+      const journal = join(dir, 'journal');
+      for (const raw of [slowFsyncRawFs(40, journal, { realFsync: false }), slowWriteRawFs(40, journal)]) {
+        const fd = await raw.open(join(dir, SNAPSHOT_TEMP_FILE), 'w');
+        const t0 = performance.now();
+        await raw.write(fd, Buffer.from('x'), 0, 1, 0);
+        await raw.fsync(fd);
+        expect(performance.now() - t0).toBeGreaterThan(30);
+        await raw.close(fd);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('LD-1: an idle wait counts; JavaScript on the main thread meanwhile does not', async () => {
     expect(await timed(40, () => {})).toBeGreaterThan(30);
@@ -624,11 +686,23 @@ describe('LD-1: the ci run of the harness', () => {
     expect(lines.map((l) => l.slice(5, l.indexOf(' (limit')))).toEqual(['G0′d N=1', 'G0′d N=32', 'Gp′d N=1', 'Gp′d N=32']);
     const figure = (line: string, name: string) => new RegExp(`\\| ${name} ([\\d. ]+?)( \\||$)`).exec(line)?.[1];
     for (const line of lines) expect(figure(line, 'disk fsync p99'), line).toBeDefined();
+    // One caller at a time: every call needs a flush of its own, and every flush an fsync.
+    for (const line of lines.filter((l) => l.includes(' N=1 '))) {
+      const flushes = Number(figure(line, 'flushes a call'));
+      expect(flushes, line).toBeGreaterThanOrEqual(0.9);
+      expect(Number(figure(line, 'fsyncs a call')), line).toBeGreaterThanOrEqual(flushes);
+    }
     expect(lines.some((l) => figure(l, 'disk fsync p99') !== figure(l, 'journal flush p99'))).toBe(true);
   }, 1_800_000);
 });
 
 describe('LD-4: self-test', () => {
+  it('LD-4: the harness’s stub slows the fsync under board and MCPack’s write under ci', () => {
+    expect(selfTestStubs('board', 7)).toEqual({ fsyncStubMs: 7 });
+    expect(selfTestStubs('ci', 7)).toEqual({ fsyncStubMs: 0, writeStubMs: 7 });
+    expect(selfTestStubs('ci', 0)).toEqual({ fsyncStubMs: 0 });
+  });
+
   it('LD-4: the stub’s delay is the run’s limit plus the given ms', () => {
     expect(stubDelayBeyondLimit('board', 'G0d', 1, 0.2, 3)).toBeCloseTo(1 + 0.4 + 3, 9);
     expect(stubDelayBeyondLimit('board', 'Gpd', 32, 8, 3)).toBe(20 + 16 + 3);

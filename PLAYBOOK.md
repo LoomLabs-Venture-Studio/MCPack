@@ -94,7 +94,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 1. **CI's durable speed test allows for the disk as it was during the run.** Today the allowance is 2 × `fsync_p99` from an idle disk before and after the session, so the job fails on unchanged code when the runner's disk slows in between. It changes D-19-08 for the `ci` profile only; the judged run on the board's machine (`board`) keeps it. Its own PR, estimated at $3 to $5. Acceptance criteria:
    - [x] Each durable cell's limit is its ceiling (50 or 150 ms, unchanged) plus 2 × the disk's p99 during that cell's own runs.
    - [x] **Only the disk widens it.** The journal's `flushP99Ms` runs from taking the lock to releasing it, so it holds MCPack's own work too and can't be used as it is. Two tests: a delay in `fsync` alone passes; the same delay in MCPack's own code under the lock fails.
-   - [x] The job fails when flushes per call rise above a fixed limit for each cell, taken from recorded runs (0.031 at 32 calls at once). A test doubles them.
+   - [x] A full run of the job fails when flushes or journal `fsync`s per call rise above a fixed limit for each cell, taken from recorded runs (0.031 flushes at 32 calls at once). A test doubles them. A run that can't be judged only reports them.
    - [x] The log has one line for each cell with every repetition's figures (today they are spread over the progress lines).
    - [x] `board` limits, verdicts and self-tests are unchanged; the self-test that stubs `fsync` still fails under `board`.
    - [x] The comments in `ci.yml` and `latency-gated.ts`, and ADR-002's item 28, say the new rule.
