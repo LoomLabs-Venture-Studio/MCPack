@@ -443,7 +443,8 @@ export interface Gate {
    * Internal (21A-16b; contracts draft 4, A-26; 21B draft §5.5): the startup pass ({@link runLegacyPass}), run once the
    * journal is open and before serving. Ends every hold and plan made for another tool server or credential
    * (`hold.upstream_changed`, `plan.upstream_changed`), and every `v: 1` call hold `pending` or `approved` (`hold.legacy`), `v: 1` plan hold `pending` and `v: 1`
-   * plan not closed (`plan.legacy`), each with its record, one batch each; holds `executing` or `uncertain` are left to
+   * plan not closed (`plan.legacy`), each with its record and its person's limits given back, one batch each; one whose
+   * record can't be made, since a key changed, ends without either. Holds `executing` or `uncertain` are left to
    * settle. Rejects when a batch is refused for a reason other than another copy having ended the record, and with what
    * `stopIfSuperseded` throws once this copy has read a higher configuration generation.
    */

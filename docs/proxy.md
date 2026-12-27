@@ -94,6 +94,7 @@ MCPack: ended 2 call holds, 1 plan: the tool server's address or credential chan
 ```
 
 - **What ends nothing:** an unchanged restart, a secret file at another path with the same content, a trailing line break added to one or removed, and another `id`.
+- **Reordering the names in `env` counts as a change,** though the upstream gets the same variables: keep the order.
 - **A new key for the same account ends them too,** and so does an upgrade that changes the command line: MCPack can't tell either from another account. Decide what is waiting first.
 - **The change is noticed at startup only.** MCPack reads the files and variables once, and a start with other values needs a higher `deployment.generation`.
 - **Holds and plans of an earlier development build,** which don't say which upstream they were made for, end once with `hold.legacy` and `plan.legacy`.

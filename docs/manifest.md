@@ -184,6 +184,14 @@ A missing one stops startup:
 MCPack: config.roleMapping is code, so the manifest must name its version in hooks.roleMapping.
 ```
 
+## Changing keys and the tool server
+
+Both need a higher `deployment.generation`, and both can end waiting approvals and open plans. **Change them in two steps, the tool server first:** one start with the new tool server or credential, which ends what is waiting, each with its own evidence record; then one start with the new keys, keeping the old ones in each ring's `retired` list.
+
+- **Keys first, or both at once,** and an approval made before a change of the principal key, or of a request key you no longer load, may end without its own record ([which key changes cost a record](journal.md#which-key-changes-cost-a-record)).
+- **A new content key closes every waiting approval and open plan by itself,** with no record of their own unless the tool server changed at the same start. Decide what is waiting first.
+- **Both at once, without the old content key,** and MCPack can't tell which approvals were made for another tool server: the content-key switch closes them all with no record of their own.
+
 ## The workflow
 
 1. **Write the manifest.** Move your rulebook from `config.rulebook` into `"rulebook"`, set the deployment ID and generation, add a `hooks` version for each code hook, and fill `"tools"` with the entries [`mcpack manifest pins` or `manifestToolPins`](#generating-the-pins) give you, after reviewing the tools they pin (or start with `"tools": []` and take them from the refusal in step 4).

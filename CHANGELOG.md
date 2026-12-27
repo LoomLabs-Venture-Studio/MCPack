@@ -504,6 +504,8 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 
 - **The configuration type exists and is still refused.** `HttpUpstreamConfig` is exported, and `MCPackProxyConfig.upstreams` widens to `readonly (UpstreamConfig | HttpUpstreamConfig)[]`: TypeScript code that reads `config.upstreams[0].command` must first check `transport`. `createMCPackProxy` still refuses `transport: 'http'` with `MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.`
 - **Approvals end when the tool server changes (proxy mode).** Every hold and plan is bound, by a keyed digest that stays in the journal, to the upstream's command, arguments, `cwd`, variables and secret values. At the first start with another one, each hold still waiting and each open plan ends before anything is served, with its record (`hold.upstream_changed`, `plan.upstream_changed`), its `hold.expired` event and one operator line. A run on approval, a re-dispatch and a call under a plan are refused for the same reason. Until now an approval given for one account could run on another. See [proxy mode](./docs/proxy.md#when-the-tool-server-or-its-credential-changes).
+- **What such a start ends stops counting toward its person's limits** (open plans, waiting holds, above-cap requests), in the same batch, so asking again works at once.
+- **A key changed since an approval was made doesn't stop the start.** An approval whose own record can no longer be made (an older principal or request key) is ended without it, and one operator line says how many. A content-key switch at the same start ends what was made for another tool server with its record, when the old content key is loaded. See [the journal](./docs/journal.md#which-key-changes-cost-a-record).
 
 #### Changed
 
@@ -514,12 +516,15 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 
 #### Fixed
 
+- **A content-key change followed by a principal-key change no longer stops every start.** The first change closed a waiting plan approval but kept its stored request, and the second tried to rewrite that approval under the retired key and refused each start (`the switch couldn't recompute the holds' pseudonyms (record_invalid); start again.`). A content-key change now deletes the request, and the sweep removes the closed approval. A journal that already holds one starts again.
 - **Calls that fail together all get their usage back.** A settlement changes the plan's and the windows' shared records by compare-and-set, and gave up after 16 tries. When many calls of one plan or cap failed at once (an upstream that died, for example), only 16 got their usage back; the rest kept it, got no final record, and couldn't be released by an operator. A settlement that loses to another one is now tried again until it commits. It ends early only when the journal refuses it for another reason or the gate is closing, and its usage then stays reserved, as after a crash. One copy settles calls that share a plan or a window one after another, and they share the journal's flushes. This covers direct calls, late results, an operator's release, runs on approval and dead-letter actions, in build, wrap and proxy mode. Records, rule IDs and texts are unchanged.
 - **A settlement another copy's write displaced after it was queued is made again.** A failed call's usage, or a late result, was queued without waiting for the disk, and was lost silently when another copy wrote to the same plan, window or operation first.
 
 #### Known limits
 
 - **MCPack can't see every change of account** behind a stdio upstream: one named in a file the upstream reads itself, or chosen by the working directory when `cwd` isn't given, ends nothing.
+- **Changing a deployment key and the tool server at one start can cost records.** Change them in two steps, the tool server first, and keep the old keys in `retired` ([the manifest](./docs/manifest.md#changing-keys-and-the-tool-server)).
+- **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 - **A settlement that waits more than 2 s for the disk or the journal's lock can still be lost.** It stops waiting, and if another copy writes the same plan before its batch lands, the usage stays reserved without a final record. A few settlements can also stay reserved when a copy shuts down while another keeps writing the same plan. Usage is never given back twice. Planned with the next change to this code.
 
 ## [1.1.1] - 2026-12-06

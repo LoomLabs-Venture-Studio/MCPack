@@ -3,7 +3,7 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 21A merged to main 2026-12-23 (PR #12, d19371b); Phase 21B (remote tool servers) contracts signed 2026-12-26, PRs 5a and 3 of 14 built
+stopped_at: Phase 21A merged to main 2026-12-23 (PR #12, d19371b); Phase 21B (remote tool servers) contracts signed 2026-12-26, PRs 5a, 3, 1, 4a and 4b of 14 built
 last_updated: "2026-12-23T18:00:00.000Z"
 last_activity: 2026-12-23 -- Phase 21A merged to main (PR #12); PR #11 closed as carried by #12
 progress:
@@ -71,7 +71,7 @@ Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-
 
 - **LIVE TEST AFTER THE PHASES (board, 2026-12-13):** once Phase 21's `_meta` design is built (Q7: progress relay, tracing keys, per-tool allow-list in enforce, pass-through in watch, reserved keys stripped, results cleaned), test it live with real clients (Claude Code, Claude Desktop and others) after the 2.0 phases are finished, before the release.
 
-- **TO CHECK LATER AND RETEST (board, 2026-12-13): CI's durable latency step is flaky on GitHub's runners.** The Phase 20 merge's run (48996579163) failed `latency` on a 3.4 s runner flush (32 calls refused by the 2 s durable wait) and passed on rerun; PR #10 (docs only) failed the same job on a durable cell's upper bound (G0′d N=32, 60.8 against 51.7 ms). Retest on `main` several times to measure the failure rate, then decide the fix with the board. Details: `20-PHASE-GATE.md`, Phase 22 carry list item 18. 2026-12-26: PR #17 (documents and comments) failed the same cell once, 136.7 against 52.7 ms, and read 41.5 ms on the next run; slow-disk warnings don't explain it (34 on the failing run, 44 on the passing one).
+- **TO CHECK LATER AND RETEST (board, 2026-12-13): CI's durable latency step is flaky on GitHub's runners.** The Phase 20 merge's run (48996579163) failed `latency` on a 3.4 s runner flush (32 calls refused by the 2 s durable wait) and passed on rerun; PR #10 (docs only) failed the same job on a durable cell's upper bound (G0′d N=32, 60.8 against 51.7 ms). Retest on `main` several times to measure the failure rate, then decide the fix with the board. Details: `20-PHASE-GATE.md`, Phase 22 carry list item 18. 2026-12-26: PR #17 (documents and comments) failed the same cell once, 136.7 against 52.7 ms, and read 41.5 ms on the next run; at first slow-disk warnings didn't seem to explain it, but seven runs do: with 0 to 2 warnings the cell read 11 to 15 ms (three passes), with 25 to 44 it read 41, 84, 84 and 137 ms (one pass, three fails), while the in-memory figures stayed the same. The runner's disk decides.
 
 - Phase 22 carry (21A round 4, board 2026-12-15): a content-key switch whose carried list doesn't fit one journal record (more than 95 usage windows or 90 admission records) is refused at startup in 21A; partitioning the carried list, the snapshot restating `mcpack/carried` past 4 MiB of state, and whether a switch should carry creation-rate debt alone (today it doesn't) come here (`21A-CONTRACTS-DRAFT.md` §2.3, §15).
 
