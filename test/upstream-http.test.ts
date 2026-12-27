@@ -310,6 +310,21 @@ describe('HU-O5: the flag', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('only `true` from allowPeer lets the message go', async () => {
+    const upstream = await serve();
+    for (const given of [Promise.resolve(true), 1, 'true', {}]) {
+      const { transport } = await open(upstream.url, { allowPeer: () => given as boolean });
+      expect(await outcome(transport.send(call('ok')))).toBe('untrusted');
+    }
+    expect(upstream.received).toEqual([]);
+  });
+
+  it('an onmessage that throws: unknown', async () => {
+    const { transport } = await open((await serve()).url);
+    transport.onmessage = throws;
+    expect(await outcome(transport.send(call('ok')))).toBe('unknown');
+  });
+
   it("a code of Node's or OpenSSL's is kept, with `_` for a slash; any other is left out", async () => {
     const { url } = await serve(certificates.good, {}, { ciphers: 'AES128-SHA', maxVersion: 'TLSv1.2' });
     const { transport } = await open(url);
@@ -356,13 +371,15 @@ describe('HU-O5: the flag', () => {
   });
 
   it('an answer that is no answer: unknown, sent once', async () => {
-    const upstream = await serve();
+    // Node ends a 101 with the request's `close` event alone.
+    const switching: Fault = ({ tls }) => void tls.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n');
+    const upstream = await serve(certificates.good, { switching });
     const { transport, answers } = await open(upstream.url);
-    const expected = { unavailable: 'unknown 503', redirect: 'unknown 307', cut: 'unknown', garbage: 'unknown', wrongId: 'unknown' };
+    const expected = { switching: 'unknown', unavailable: 'unknown 503', redirect: 'unknown 307', cut: 'unknown', garbage: 'unknown', wrongId: 'unknown' };
     const outcomes = await Promise.all(Object.keys(expected).map(async (name, id) => [name, await outcome(transport.send(call(name, id)))]));
     expect(Object.fromEntries(outcomes)).toEqual(expected);
     expect(answers).toEqual([]);
-    expect(upstream.received).toHaveLength(5);
+    expect(upstream.received).toHaveLength(6);
   });
 
   it('a cancel notice gets 2 s in total, and then the call\'s own connection is closed', async () => {
@@ -443,6 +460,8 @@ it('close() ends open exchanges and leaves no socket or timer: the process exits
   const result = await child({ transport: { url, ca: [certificates.ca], idleTimeoutMs: 300_000 }, tool: 'ok', left: ['silent', 'silent'] });
   expect(result).toMatchObject({ outcome: 'answered', left: ['unknown', 'unknown'], open: [] });
   const { transport } = await open(url);
-  await transport.close();
+  const onclose = (transport.onclose = vi.fn());
+  await Promise.all([transport.close(), transport.close()]);
+  expect(onclose).toHaveBeenCalledTimes(1);
   expect(await outcome(transport.send(call('ok')))).toBe('unreachable');
 });
