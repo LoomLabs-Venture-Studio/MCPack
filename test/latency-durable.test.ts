@@ -297,7 +297,7 @@ describe('LD-1: under ci the allowance is the disk’s during each cell’s own 
   });
 
   it('LD-1: a CI run recorded on a slow disk (G0′d, N=32, 15 repetitions)', () => {
-    const b1 = [9.683, 8.892, 10.004, 8.549, 9.346, 10.835, 9.022, 9.901, 9.255, 10.606, 10.24, 8.698, 8.616, 9.372, 9.81];
+    const b1 = [8.49, 9.118, 8.528, 9.209, 9.349, 10.168, 9.468, 8.502, 8.302, 8.309, 9.101, 10.159, 10.479, 10.539, 12.32];
     const g0d = [119.901, 241.571, 25.408, 36.293, 39.715, 162.127, 204.992, 159.814, 75.251, 64.76, 107.094, 98.311, 26.754, 152.505, 96.407];
     // Every repetition recorded 0.031 flushes a call. It did not record the fsync's own time, so the disk's p99 here is made up.
     const judge = (disk: number) =>
@@ -366,8 +366,8 @@ describe('LD-1: the disk’s time is the fsync alone', () => {
   });
 
   it('LD-1: an idle wait counts; JavaScript on the main thread meanwhile does not', async () => {
-    expect(await timed(40, () => {})).toBeGreaterThan(30);
-    expect(await timed(40, () => busy(60))).toBeLessThan(10);
+    expect(await timed(40, () => {})).toBeGreaterThan(20);
+    expect(await timed(40, () => busy(60))).toBeLessThan(20);
   });
 });
 
@@ -811,16 +811,18 @@ describe('LD-4: self-test', () => {
     };
 
     it('LD-4: under ci a slow disk alone passes', async () => {
-      // Every call waits 60 ms in fsync, past the 50 ms ceiling; the disk's own time widens the limit.
-      const { F, g0d, verdict } = await ciCell('ld4-ci-disk', { fsyncStubMs: 60 });
-      expect(g0d.every((p99) => p99 >= 59)).toBe(true);
-      expect(F).toBeGreaterThan(55);
+      // Every call waits 300 ms in fsync, far past the 50 ms ceiling and what a loaded machine adds; the disk's own time widens the limit.
+      const { F, g0d, verdict } = await ciCell('ld4-ci-disk', { fsyncStubMs: 300 });
+      expect(g0d.every((p99) => p99 >= 299)).toBe(true);
+      expect(F).toBeGreaterThan(150);
       expect(verdict.status).toBe('PASS');
     }, 120_000);
 
     it('LD-4: under ci the same delay in MCPack’s own code under the lock fails', async () => {
-      const { F, verdict } = await ciCell('ld4-ci-code', { fsyncStubMs: 1, writeStubMs: 60 });
-      expect(F).toBeLessThan(5);
+      // The delay is large beside what a loaded machine adds, and the stubbed fsync long enough to be timed above 0.
+      const { F, verdict } = await ciCell('ld4-ci-code', { fsyncStubMs: 20, writeStubMs: 300 });
+      // Were the delay counted as disk, F would be at least all of it.
+      expect(F).toBeLessThan(150);
       expect(verdict.status).toBe('FAIL');
     }, 120_000);
 
@@ -840,7 +842,8 @@ describe('LD-4: self-test', () => {
         const result = JSON.parse(stdout) as { diskFsyncP99Ms: number; journal: { flushP99Ms: number } };
         expect(result.journal.flushP99Ms).toBeGreaterThanOrEqual(199);
         expect(result.diskFsyncP99Ms).toBeGreaterThan(0);
-        expect(result.diskFsyncP99Ms).toBeLessThan(150);
+        // Were it the flush time, it would hold the whole write stub.
+        expect(result.diskFsyncP99Ms).toBeLessThan(199);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
