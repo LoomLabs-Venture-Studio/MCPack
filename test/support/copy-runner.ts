@@ -159,7 +159,8 @@ export interface CopyTweak {
   /**
    * 21B PR 4a: the startup pass that ends another upstream's items, stopped part-way. `killAt`: `SIGKILL` as its n-th
    * batch is about to be written. `holdAfter`: after its n-th batch (its lock released) the copy writes the file
-   * `paused` under the root and does nothing until the file `go` is there.
+   * `paused` under the root and does nothing until the file `go` is there; what drains it once a newer generation
+   * started then takes 2 s to close its journal, so only the pass's own checks can stop the pass before that.
    */
   readonly pass?: { readonly killAt?: number; readonly holdAfter?: number };
 }
@@ -440,7 +441,9 @@ try {
       },
     },
   );
-  started = await startAssembled(assembled);
+  const { handle } = assembled;
+  const slowly = (o) => new Promise((resolve) => setTimeout(resolve, 2000)).then(() => handle.destroy(o));
+  started = await startAssembled(tweak.pass?.holdAfter === undefined ? assembled : { ...assembled, handle: { ...handle, destroy: slowly } });
 } catch (error) {
   process.stderr.write(String(error?.message ?? error) + '\n');
   process.exit(1);

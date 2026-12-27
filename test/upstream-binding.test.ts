@@ -14,7 +14,7 @@ import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { holdFitBytes } from '../src/holds/admit.js';
 import { createHoldStore, holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
-import { runLegacyPass } from '../src/holds/legacy.js';
+import { endReason, runLegacyPass } from '../src/holds/legacy.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { keyCheckValue } from '../src/keys/provider.js';
@@ -631,6 +631,37 @@ describe('HU-R6: a content-key switch at the same start', () => {
     expect(statuses(state, ids)).toMatchObject({ plan: 'closed', pendingPlan: 'closed', planHold: 'expired', call: 'expired' });
     expect(counted(state)).toEqual([2, 0, 0]);
     expect(lines(h)).toEqual([upstreamChangedLine({ holds: 1, planHolds: 1, plans: 0 }), endedUnrecordedLine(2)]);
+  });
+});
+
+describe('HU-R6: the edges of what ends an item', () => {
+  it.each<[string, Fields]>([['a call hold', { kind: 'call' }], ['a plan hold', { kind: 'plan' }], ['a plan', {}]])('%s is left alone from the millisecond it expires', (_, item) => {
+    const at = (now: number): unknown => endReason({ v: 1, status: 'pending', expiresAt: 1000, ...item } as unknown as CallHoldRecord, now, undefined);
+    expect([at(999), at(1000)]).toEqual(['legacy', undefined]);
+  });
+
+  it.each<[string, Start]>([['the pass', OTHER], ['a content-key switch', { keys: { content: ['c2', 'c1'] } }], ['a switch with another server', { keys: { content: ['c2', 'c1'] }, ...OTHER }]])("%s frees a call hold's dedupe entry only while it points at that hold", async (_, start) => {
+    const { h, table } = await home();
+    const first = await serve(h, table);
+    const [own, others] = await Promise.all([1, 2].map(async (amount) => holdOf(first, await held(first, 'wire', { amount }))));
+    await rewrite(first, others!.dedupeKey, (entry) => ({ ...entry, holdKey: 'hold/another' }));
+    await stop(first);
+    await serve(h, table, { generation: 2, ...start });
+    const state = await disk(h);
+    expect([state.get(own!.dedupeKey), state.get(others!.dedupeKey)]).toEqual([undefined, expect.objectContaining({ holdKey: 'hold/another' })]);
+  });
+
+  it('a switch counts an item that ends with a record and gives something back as three: 42 to a batch of 128', async () => {
+    const { h, table } = await home();
+    const first = await serve(h, table, { roomy: true });
+    for (let amount = 100; amount < 143; amount += 1) await held(first, 'wire', { amount });
+    await stop(first);
+    await serve(h, table, { roomy: true, generation: 2, keys: { content: ['c2', 'c1'] }, ...OTHER });
+    const sizes: number[] = [];
+    await inspectJournal(join(h.dir, 'journal'), createFileOps(), {
+      onBatch: (batch) => void sizes.push(endedBy(batch.records.flatMap((r) => (r.kind === 'evidence' ? [r.record as unknown as Fields] : []))).length),
+    });
+    expect(sizes.filter((n) => n > 0)).toEqual([42, 1]);
   });
 });
 
