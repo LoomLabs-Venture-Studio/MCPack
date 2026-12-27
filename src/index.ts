@@ -36,6 +36,7 @@ export type {
   // Phase 18 — proxy mode (18-18; D-18-09, D-18-30)
   MCPackProxyConfig,
   UpstreamConfig,
+  HttpUpstreamConfig,
   // Phase 19 — the sealed manifest (19-06; 19-FORMAT-DRAFT §5, §6.1)
   ManifestConfig,
   // Phase 19 — the durable journal (19-07; 19-FORMAT-DRAFT §6.1)

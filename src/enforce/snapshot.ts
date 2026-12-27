@@ -122,6 +122,37 @@ function copyValue(
 }
 
 /**
+ * `read`, refused without saying more than `label`: neither a label built from the operator's keys nor a getter's own
+ * error is passed on (21B contracts §1.2: either may hold a credential written in the wrong place).
+ */
+export function unnamed<T>(label: string, read: () => T): T {
+  try {
+    return read();
+  } catch {
+    throw new Error(`MCPack: ${label} could not be read.`);
+  }
+}
+
+/** `config.upstreams` copied as {@link copyValue} copies it, with every refusal stopping at its entry. */
+function copyUpstreams(value: unknown, seen: Map<object, unknown>): unknown {
+  const label = 'config.upstreams';
+  if (!unnamed(label, () => Array.isArray(value))) return unnamed(label, () => copyValue(value, label, false, seen, 0));
+  const list = value as unknown[];
+  // Already copied under an earlier key: not read again.
+  const known = seen.get(list);
+  if (known !== undefined) return known;
+  const length = unnamed(label, () => list.length);
+  const copy = new Array<unknown>(length);
+  seen.set(list, copy);
+  for (const key of unnamed(label, () => Object.keys(list))) {
+    if (!INDEX.test(key) || Number(key) >= length) continue;
+    const at = `${label}[${key}]`;
+    copy[Number(key)] = unnamed(at, () => copyValue(list[Number(key)], at, false, seen, 1));
+  }
+  return Object.freeze(copy);
+}
+
+/**
  * Replace each data value of the top-level copy `top` by its deep copy, in place, and register `top` as a snapshot.
  * `top` is the null-prototype copy `snapshotConfig` made: its own values were read once already. `snapshotConfig` calls it once, on its own fresh copy. Unknown top-level keys are left alone: the unknown-key check refuses them next.
  *
@@ -138,7 +169,10 @@ export function deepenConfig(top: Record<string, unknown>): Record<string, unkno
       keyFilePath = fileKeyProviderPath(value);
       continue;
     }
-    top[key] = copyValue(value, keyLabel('config', key), key === 'keys', seen, 0, BEHAVIOUR_MEMBERS[key]);
+    top[key] =
+      key === 'upstreams'
+        ? copyUpstreams(value, seen)
+        : copyValue(value, keyLabel('config', key), key === 'keys', seen, 0, BEHAVIOUR_MEMBERS[key]);
   }
   SNAPSHOTS.add(top);
   FACTS.set(top, Object.freeze({ ...(keyFilePath === undefined ? {} : { keyFilePath }) }));

@@ -143,7 +143,8 @@ export function readCheckedFile(path: string, options: { readonly maxBytes?: num
   if (before !== undefined) return before;
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    // O_NONBLOCK: a FIFO swapped in after the lstat must not hang startup; the `fstat` below refuses it.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   } catch (error: unknown) {
     if (isLinkRefusal(error)) return { kind: 'symlink' };
     throw error;
