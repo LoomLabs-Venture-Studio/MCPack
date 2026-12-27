@@ -32,7 +32,8 @@
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `whenActive`
  * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
- * `floodStart`, `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
+ * `floodStart`, `floodCount` (the flood's calls not refused, so far),
+ * `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
  * the journal file waits, inside a flush and holding the write lock; answers
  * once it does) and `releaseFsync`; and for the clock tests (19-14): `setClock` (the
  * copy's system clock: an offset from the real one, or pinned at a time),
@@ -588,6 +589,7 @@ const ops = {
     flood = state;
     return true;
   },
+  floodCount: async () => (flood === null ? 0 : flood.calls - flood.refused),
   floodStop: async () => {
     if (flood === null) return null;
     flood.running = false;
