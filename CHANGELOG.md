@@ -498,14 +498,16 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **Enforce mode doesn't start on macOS.** macOS adds the variable `__CF_USER_TEXT_ENCODING` to Node's environment, and the `launcher` check refuses any name `launcher.env` doesn't list ([issue #13](https://github.com/LoomLabs-Venture-Studio/MCPack/issues/13)). Run enforce mode on Linux; watch mode works on macOS.
 - **Enforce mode on WSL is experimental, not verified on a real machine.** The `wsl` check and `windowsSideTrusted` work as described in [`docs/enforce-mode.md`](./docs/enforce-mode.md#platforms), but no real run on WSL has been done, and 2.0 doesn't require one.
 
-### Phase 21B (in progress)
+### Phase 21B (in progress): remote tool servers
 
 #### Added
 
+- **The configuration type exists and is still refused.** `HttpUpstreamConfig` is exported, and `MCPackProxyConfig.upstreams` widens to `readonly (UpstreamConfig | HttpUpstreamConfig)[]`: TypeScript code that reads `config.upstreams[0].command` must first check `transport`. `createMCPackProxy` still refuses `transport: 'http'` with `MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.`
 - **Approvals end when the tool server changes (proxy mode).** Every hold and plan is bound, by a keyed digest that stays in the journal, to the upstream's command, arguments, `cwd`, variables and secret values. At the first start with another one, each hold still waiting and each open plan ends before anything is served, with its record (`hold.upstream_changed`, `plan.upstream_changed`), its `hold.expired` event and one operator line. A run on approval, a re-dispatch and a call under a plan are refused for the same reason. Until now an approval given for one account could run on another. See [proxy mode](./docs/proxy.md#when-the-tool-server-or-its-credential-changes).
 
 #### Changed
 
+- **A configuration that can't be read under `config.upstreams` says less.** A getter or Proxy trap that throws there is refused as `MCPack: config.upstreams[0] could not be read.` (or `config.upstreams`), without the deeper name and without the getter's error as `cause`: either may hold a credential.
 - **`HoldRefusal` gains `'upstream_changed'`,** and a plan hold's `HoldView` can have a `refusal`. Code that switches over every value needs the new one.
 - **A proxy's holds and plans from an earlier development build end once,** as `hold.legacy` and `plan.legacy`: they don't say which upstream they were made for. An item past its expiry is no longer ended by that pass; the sweep expires such a hold as any other.
 - **Stored holds and plans are larger,** by up to 154 and 186 bytes, so a plan or a hold at the 16,384-byte record limit is refused that much earlier. A tool at its largest with worst-escaped role names now starts with up to 3 `alsoApprovedBy` roles, not 4.
@@ -518,6 +520,7 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 #### Known limits
 
 - **MCPack can't see every change of account** behind a stdio upstream: one named in a file the upstream reads itself, or chosen by the working directory when `cwd` isn't given, ends nothing.
+- **A settlement that waits more than 2 s for the disk or the journal's lock can still be lost.** It stops waiting, and if another copy writes the same plan before its batch lands, the usage stays reserved without a final record. A few settlements can also stay reserved when a copy shuts down while another keeps writing the same plan. Usage is never given back twice. Planned with the next change to this code.
 
 ## [1.1.1] - 2026-12-06
 

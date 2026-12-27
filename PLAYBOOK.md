@@ -79,7 +79,18 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] A build plan in PRs of about 1,000 lines or less, with a cost estimate (14 PRs, about $210 to $440)
 - [x] The board signs the draft (2026-12-26: "sign, start", the recommendation in all seven decisions)
 
-**Build:** 14 PRs, in the order of the draft's §10. PR 5a goes first, then 4a and 4b, which merge together. Each PR's checks and cost go in its description and here.
+**Build:** 14 PRs, in the order of the draft's §10. PR 5a goes first, then 4a and 4b, which merge together. Each PR's checks and cost go in its description and here. The board allowed two agents at a time for this build, on PRs that don't depend on each other (2026-12-26).
+
+| PR | Result | What checked it | Agents' cost |
+|---|---|---|---|
+| 5a (#18) | Merged 2026-12-26 | CI 16 of 16; the lead's review and full local run; Opus QA, nothing serious | $27.38 (engineer $12.61, QA $14.77) |
+| 3 (#19) | About 1,330 lines, over the 1,000 aim: more than half is tests, most of the growth from QA's list | The lead's review and full local run; Opus QA, two serious findings, both fixed and re-checked once | $8.64 (engineer $2.08, QA $4.20, fixes $1.36, re-check $1.00) |
+
+**Carried from QA (2026-12-26):**
+- **PR 5b:** a settlement that stops at `durable_timeout` and then loses to another copy isn't tried again (`src/pipeline/reserve.ts`, `src/journal/file-store.ts`); `destroy()` doesn't wait for a settlement still being retried, though time is left; tests for turns not taken, `createTurns` with later callers, the wait between tries, and a success starting its own flush.
+- **PR 6:** a `Map`, `Headers` or class instance given as `headers` or `secretHeaders` counts as not given, so a credential can be dropped without a word. Must be refused before PR 9. With it: own-property checks for stdio's file reads (`src/proxy.ts`: an inherited `bytes`, `reason` or `cwd` is used), and a guarded read of the entry's `id` in `src/enforce/config.ts`. Both are older than 21B and need a changed `Object.prototype` or a deliberately odd object.
+- **File store:** a success's `completed` record is lost if another copy compacts the journal in the moment before it is flushed.
+- **For the board, no hurry:** §1.2's rules accept `https:host`, a percent-encoded host, `?github_token=` and header names with `_` for `-`. Tightening them changes signed text.
 
 **Cost of the draft (2026-12-26, API prices):** agents $37.90: draft $7.34, Opus review $7.34, revision $11.34, re-check $11.88. The lead's sessions are extra. The revision and re-check came to $23.22, over the $14 to $21 estimate.
 **Found on the way:** when more than 16 calls sharing a plan or cap fail together, only 16 get their usage back (today's code, tools without side effects). Planned as PR 5a.
