@@ -176,6 +176,7 @@ describe('HU-W1: an answer that MCPack takes, or not', () => {
   it.each([
     ['Content-Type: Application/JSON ; Profile=x; Charset="UTF-8"', 'answered'],
     ['Content-Type: application/json; charset=latin1', 'unknown'],
+    ['Content-Type: application/json; charset="latin1"', 'unknown'],
     ['Content-Type: application/json; charset=utf-8; charset=utf-16', 'unknown'],
     ['Content-Type: application/jsonp', 'unknown'],
     ['Content-Type: text/html', 'unknown'],
@@ -396,6 +397,18 @@ it.each([
   expect(await Promise.race([notice, turn()])).toBeUndefined();
 });
 
+it('HU-W3: once calls have ended, however they did, the transport keeps none of them', async () => {
+  const upstream = await serve(certificates.good, { asks: events(ping(7), ping(8)), reply: ({ response }) => response.writeHead(500).end() });
+  const { transport } = await open(upstream.url);
+  const kept = (): number[] => ['calls', 'open', 'waiting'].map((name) => { const held = Reflect.get(transport, name) as { size?: number; length?: number }; return (held.size ?? held.length)!; });
+  const sending = ['ok', 'unavailable', 'reset', 'asks', 'silent'].map((name, id) => outcome(transport.send(call(name, id))));
+  expect(kept()).toEqual([5, 5, 0]);
+  await until(() => upstream.messages('tools/call').length === 5);
+  await transport.send(cancel(4));
+  expect(await Promise.all(sending)).toEqual(['answered', 'unknown 503', 'unknown', 'answered', 'unknown']);
+  await until(() => kept().every((count) => count === 0));
+});
+
 describe("HU-O2: where the SDK's own transport waits or sends twice, a call settles within a second, sent once", () => {
   const refuse = (status: number): Fault => ({ response }) => response.writeHead(status, { Location: '/other' }).end('Bearer MARKER-credential');
   const rows: Array<[string, Fault, number?]> = [
@@ -454,6 +467,14 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
     expect([result, count]).toEqual(['answered', 1]);
     expect(answers).toEqual([{ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: WITHHELD_TEXT }], ...(isError ? { isError } : {}) } }]);
     expect(WITHHELD_TEXT).toBe('The tool answered, but its reply contained a credential that belongs to MCPack, so the reply is withheld. Do not call the tool again to see it; tell the operator.');
+  });
+
+  it('each of several credentials is searched for', async () => {
+    const both = [...secretHeaders, { name: 'X-Other', value: 'MARKER-other' }];
+    for (const { value } of both) {
+      const { answers } = await play(bytes(STREAM_TYPE, withResult(text(`x${value}x`))), { secretHeaders: both });
+      expect(answers).toMatchObject([{ result: { content: [{ text: WITHHELD_TEXT }] } }]);
+    }
   });
 
   it('a notification or a request is dropped, and the request still counts toward the 16', async () => {

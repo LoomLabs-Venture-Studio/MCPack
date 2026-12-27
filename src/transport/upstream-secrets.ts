@@ -4,6 +4,10 @@
  * holds them, adds them to a request, and searches the server's messages for
  * them. They are in `#` fields, so printing it never shows them.
  *
+ * The search finds the exact value inside one string or object key. It doesn't
+ * find one that the server encodes, splits or reverses, one printed as a JSON
+ * number, or the decoded name and password of a `Basic` credential.
+ *
  * @since v2.0 (Phase 21)
  */
 import type { ClientRequest } from 'node:http';
