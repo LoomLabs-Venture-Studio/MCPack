@@ -92,6 +92,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 | 5b (#25) | Merged 2026-12-27; about 800 lines | CI 16 of 16; the lead's review and full local run; Opus QA, "merge", nothing serious | $22.64 (engineer $9.65, QA $12.99) |
 | **5c** | Next. Not one of the 14: older settlement faults that QA found, split off from 5b so that it kept one goal | Criteria below | Estimate $15 to $30 |
 
+**Order from here (board, 2026-12-26):** the re-check of PR 2's two fixes; then PR 5c and PR 6 side by side; then the 21C contracts draft (estimate about $38 in agents, signed by the board before any code), while the 21B build goes on. The board also allowed the one sentence in `CLAUDE.md` about CI's durable speed test to follow the new rule once #27 merges.
+
 **PR 5c, acceptance criteria** (settlements that the disk or another copy holds up; all but the third box's text are on `main` since before 21B):
 - [ ] A settlement that stops at `durable_timeout` and then loses to another copy is tried again until it is written, or the journal refuses it for another reason, or the gate closes. Usage is never given back or charged twice, also when the first batch lands late.
 - [ ] `destroy()` waits, within its `timeoutMs`, for a settlement that is still being retried.
