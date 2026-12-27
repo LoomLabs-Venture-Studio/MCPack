@@ -17,6 +17,8 @@
  * - reports only its own errors: a fixed text with at most Node's error code
  *   or the HTTP status.
  *
+ * Node 22.23.3's own client refuses a valid certificate for the literal address `::1` (22.13.0 takes it): *not sent*.
+ *
  * Nothing public reaches this file yet: `transport: 'http'` is still refused.
  *
  * @since v2.0 (Phase 21)
