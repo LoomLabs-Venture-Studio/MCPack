@@ -57,9 +57,10 @@
  * minus what it drops:
  * - closed plans, unless a dead letter refers to one (18-CARRY C7; RT-15);
  * - hold records made under a setting no longer active that are final and
- *   not carried (closed at a switch, or old tombstones no lookup can reach),
- *   with their grants, actions, dedupe entries and the operation records of
- *   their runs (ADR-004 decision 9; the 19-15 fix);
+ *   not carried (closed at a switch, approved plan holds, whose plans the
+ *   switch closed, or old tombstones: no lookup can reach any of them), with
+ *   their grants, actions, dedupe entries and the operation records of their
+ *   runs (ADR-004 decision 9; the 19-15 fix);
  * - old-key usage windows that are spent, with their carried entries (Q5);
  * - operation records past their retention (`keepUntil`), which the sweep
  *   deletes too (the 19-15 fix; ADR-001 §4.6);
@@ -415,15 +416,16 @@ export interface Snapshot {
 
 const CURSOR_PREFIX = 'outbox-cursor/';
 
-/** A hold record's status, plan, dedupe entry and its executions' operation records, or undefined for a value that isn't one. */
+/** Whether a hold record is live, its status, plan, dedupe entry and its executions' operation records, or undefined for a value that isn't one. */
 function holdOf(
   value: unknown,
-): { readonly status: string; readonly planId: string | null; readonly dedupeKey?: string; readonly executions: readonly string[] } | undefined {
+): { readonly live: boolean; readonly status: string; readonly planId: string | null; readonly dedupeKey?: string; readonly executions: readonly string[] } | undefined {
   if (!isObject(value) || typeof value['status'] !== 'string') return undefined;
   const executions = Array.isArray(value['executions'])
     ? value['executions'].flatMap((e) => (isObject(e) && typeof e['opKey'] === 'string' ? [e['opKey']] : []))
     : [];
   return {
+    live: value['kind'] === 'plan' ? value['status'] === 'pending' : LIVE_HOLD.has(value['status']),
     status: value['status'],
     planId: typeof value['planId'] === 'string' ? value['planId'] : null,
     ...(typeof value['dedupeKey'] === 'string' ? { dedupeKey: value['dedupeKey'] } : {}),
@@ -431,7 +433,10 @@ function holdOf(
   };
 }
 
-/** Hold statuses that can still change, or carry a dead letter (ADR-003 §5.10). */
+/**
+ * Call hold statuses that can still change, or carry a dead letter (ADR-003 §5.10). A plan hold is decided once and
+ * never runs: only a pending one is live, and an approved one is as final as a denied one.
+ */
 const LIVE_HOLD: ReadonlySet<string> = new Set(['pending', 'approved', 'executing', 'uncertain']);
 
 /** A window record (rolling cap, usage) has no bucket left in its window at `now`. */
@@ -474,8 +479,9 @@ export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snaps
       if (isObject(value) && value['status'] === 'closed' && !deadLetterPlans.has(String(value['id']))) drop.add(key);
     } else if (key.startsWith('hold/')) {
       const hold = holdOf(value);
-      // Made under a setting no longer active, final, and not carried: closed at a switch, or a tombstone no lookup reaches.
-      if (hold !== undefined && !LIVE_HOLD.has(hold.status) && !carried.has(key) && !stateFits(key, value, setting)) {
+      // Made under a setting no longer active, final, and not carried: closed at a switch, a plan hold approved before it,
+      // or a tombstone no lookup reaches. A live one is kept, and refused at the seal: every switch closes or carries it.
+      if (hold !== undefined && !hold.live && !carried.has(key) && !stateFits(key, value, setting)) {
         const d = key.slice('hold/'.length);
         drop.add(key);
         for (const other of [`hold-request/${d}`, `hold-result/${d}`, `hold-action/${d}`]) drop.add(other);
