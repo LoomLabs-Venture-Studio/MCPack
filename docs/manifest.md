@@ -75,7 +75,7 @@ MCPack: manifest.deployment.generation must be a positive integer, raised with e
 
 The manifest hash is `sha384:` followed by the lowercase hex SHA-384 of the file's canonical JSON (keys sorted, no whitespace). Reformatting the file or reordering its keys doesn't change it; changing any value does, including the order of `tools`.
 
-The **policy hash** that plans, holds and evidence records carry stays the hash of the rulebook alone, so editing the tool list or the generation doesn't invalidate open plans. Like every digest in MCPack it is `sha384:` and 96 lowercase hex digits; a deployment with a risk engine and no rulebook uses the hash of `null`.
+The **policy hash** that plans, holds and evidence records carry stays the hash of the rulebook alone, so editing the tool list or the generation doesn't invalidate open plans. **Changing the tool server does:** in proxy mode, waiting approvals and open plans are bound to the upstream's command, arguments, variables and secrets, and end at the first start with another one ([proxy mode](proxy.md#when-the-tool-server-or-its-credential-changes)). Like every digest in MCPack it is `sha384:` and 96 lowercase hex digits; a deployment with a risk engine and no rulebook uses the hash of `null`.
 
 ## Tool pins
 
@@ -183,6 +183,14 @@ A missing one stops startup:
 ```
 MCPack: config.roleMapping is code, so the manifest must name its version in hooks.roleMapping.
 ```
+
+## Changing keys and the tool server
+
+Both need a higher `deployment.generation`, and both can end waiting approvals and open plans. **Change them in two steps, the tool server first:** one start with the new tool server or credential, which ends what is waiting, each with its own evidence record; then one start with the new keys, keeping the old ones in each ring's `retired` list.
+
+- **Keys first, or both at once,** and an approval made before a change of the principal key, or of a request key you no longer load, may end without its own record ([which key changes cost a record](journal.md#which-key-changes-cost-a-record)).
+- **A new content key closes every waiting approval and open plan by itself,** with no record of their own unless the tool server changed at the same start. Decide what is waiting first.
+- **Both at once, without the old content key,** and MCPack can't tell which approvals were made for another tool server: the content-key switch closes them all with no record of their own.
 
 ## The workflow
 

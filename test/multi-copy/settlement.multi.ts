@@ -86,13 +86,21 @@ it('two copies that keep writing one plan both get their failed calls settled wh
   const n = 32;
   const t = await readsInFlight(n);
   const flood = { tool: 'read', args: { amount: 0, plan_handle: t.plan_handle }, concurrency: 4 };
+  // Waits until each copy's flood has had more calls go through (not refused) than it has now.
+  const written = () => Promise.all(t.copies.map((c) => c.request<number>('floodCount')));
+  const bothWriteOn = async () => {
+    const from = await written();
+    await vi.waitFor(async () => (await written()).forEach((count, i) => expect(count).toBeGreaterThan(from[i]! + 4)), { timeout: 30_000, interval: 20 });
+  };
   await Promise.all(t.copies.map((c) => c.request('floodStart', flood)));
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  // More than the flood's four calls in flight: each copy is writing before anything fails.
+  await bothWriteOn();
   await t.fail();
   await vi.waitFor(async () => expect(await t.left()).toMatchObject({ failed: 2 * n, decisions: 2 * n }), { timeout: 30_000, interval: 100 });
+  // The flood never paused, and both copies still write once the last settlement is in.
+  await bothWriteOn();
   const floods = await Promise.all(t.copies.map((c) => c.request<{ calls: number; refused: number }>('floodStop')));
-  // Both copies were writing all along; what is left is exactly the reads that succeeded.
-  for (const f of floods) expect(f.calls).toBeGreaterThan(20);
+  // What is left is exactly the reads that succeeded.
   const calls = floods.reduce((sum, f) => sum + f.calls - f.refused, 0);
   await vi.waitFor(async () => expect(await t.left()).toMatchObject({ plan: [{ calls, measure: 0 }], cap: [{ calls, measure: 0 }], unsettled: 0 }), { timeout: 30_000, interval: 100 });
   process.stdout.write(`21B-5a: ${floods.map((f) => `${f.calls} calls (${f.refused} refused)`).join(' and ')} while ${2 * n} settlements were made\n`);

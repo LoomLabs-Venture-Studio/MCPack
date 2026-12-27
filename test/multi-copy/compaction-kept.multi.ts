@@ -17,10 +17,12 @@
  * then delete it.
  *
  * The children are bare copies (`dist/`: build first): a file store, the
- * duties at shortened timings (100 ms heartbeat, 1 s liveness, 200 ms retry),
+ * duties at shortened timings (100 ms heartbeat, 5 s liveness, 200 ms retry; a
+ * shorter liveness lets a busy machine stall a live holder past it, and the
+ * duty changes hands before the test stops A),
  * the compaction duty with a size trigger the test arms and disarms, and a
  * one-shot drain to a reference file sink on request. Runs through
- * `npm run test:multi` (60 s per test; this one takes about 2 s). Waits are
+ * `npm run test:multi` (60 s per test; this one takes about 7 s). Waits are
  * on outcomes (an event, a status), never on a time.
  */
 import { spawn } from 'node:child_process';
@@ -307,7 +309,7 @@ describe('the kept file across copies (I-1)', () => {
         setting: { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'p1' },
         identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
         policyHash: `sha384:${'4b'.repeat(48)}`,
-        duties: { heartbeatMs: 100, livenessMs: 1_000, retryMs: 200 },
+        duties: { heartbeatMs: 100, livenessMs: 5_000, retryMs: 200 },
       };
       const start = async (name: string, stallSettle: boolean): Promise<Copy> => {
         const cfgFile = join(root, `${name}.json`);

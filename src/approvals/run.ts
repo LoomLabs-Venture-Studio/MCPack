@@ -94,6 +94,7 @@ import { open } from '../crypto/seal.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
+import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
 import type { BatchParts, CallHoldRecord, EngineRun, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
@@ -141,6 +142,8 @@ export interface RunnerOptions {
   readonly plans: PlanLookup;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
+  /** This copy's upstream (21B draft §5.5), read on every use: a hold made for another one never runs. Default none. */
+  binding?(): UpstreamBinding;
   /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
   readonly mode?: GateMode | undefined;
   readonly riskEngine?: RiskEngine | undefined;
@@ -582,6 +585,11 @@ export function createRunner(opts: RunnerOptions): Runner {
       const status = await input.status.ask(stored.principal, { tool: record.tool, role: stored.role ?? undefined });
       if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_unavailable' };
       if (status === 'inactive') return { kind: 'final', refusal: 'caller_inactive', rule: 'caller.inactive' };
+
+      // The second lock behind the startup pass (21B draft §5.5): the approval was for another tool server or credential.
+      if ((opts.binding?.().compare(record.binding) ?? 'same') !== 'same') {
+        return { kind: 'final', refusal: 'upstream_changed', rule: 'hold.upstream_changed' };
+      }
 
       // Check 4's policy, and check 5's visibility under the current role mapping.
       if (record.policyHash !== policyHash) return { kind: 'final', refusal: 'policy_changed', rule: 'plan.policy_changed' };

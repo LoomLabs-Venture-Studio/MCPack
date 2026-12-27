@@ -84,7 +84,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
 | `plan.handle_not_string` | `denied` | The tool needs a plan, and the call's `plan_handle` isn't a string. |
 | `plan.invalid_request` | `plan` (deny) | The `declare_intent` arguments aren't a valid plan request. |
-| `plan.legacy` | `expired`, `plan` (deny); `denied` | A plan, or a plan hold, written by an earlier development build of 2.0 was still live at the first start of a build with this rule, so it was ended (a plan hold expired, a plan closed). A call naming such a plan the start missed is refused with this rule, and the agent declares again. |
+| `plan.legacy` | `expired`, `plan` (deny); `denied` | A plan, or a plan hold, written by an earlier development build of 2.0 (a `v: 1` record or, in proxy mode, one that doesn't say which tool server it was made for) was still live at the first start of a build with this rule, so it was ended (a plan hold expired, a plan closed). A call naming such a plan the start missed is refused with this rule, and the agent declares again. |
 | `plan.no_approver` | `plan` (deny) | The risk engine held the plan, but no approver role is known: the engine named none, and there is no rulebook. |
 | `plan.no_cap` | `plan` (hold) | A tool in the plan needs a plan, but neither the caller's role nor `'*'` has a cap for it. |
 | `plan.no_measure` | `plan` (deny) | The plan sets `max_measure` for a tool whose rule has no measure. |
@@ -113,6 +113,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.tool_not_visible` | `plan` (deny) | The plan names a tool the caller's role can't see, or one MCPack doesn't serve. |
 | `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle. |
 | `plan.unused_burst` | `plan` (allow) | An alert, in the same batch as the declare's own record: the person had let the burst count of approved plans expire unused (10 in an hour by default). The declare goes on, and the count starts again. |
+| `plan.upstream_changed` | `expired`, `plan` (deny); `denied` | The same as `hold.upstream_changed`, for a plan hold or a plan. A call naming such a plan is refused, and the agent declares again. |
 | `plan.watch_only` | `denied`; `completed`, `dead_letter` (deny) | An enforcing deployment found a plan that a watch copy approved, which no person did. The plan is refused as an expired one and nothing runs: the agent declares again. Also on a run on approval and on a retried uncertain call. |
 
 ### `hold.*`: held calls
@@ -135,7 +136,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.facts_unshowable` | `denied` | The call would be held, but its target can't be read, or its facts are over 1 KiB, so an approver couldn't see them. |
 | `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Its usage is released; there is no dead letter. |
 | `hold.handler_timeout` | `uncertain` | A run on approval didn't answer within its handler timeout. It becomes a dead letter. With `hold.uncertain`. |
-| `hold.legacy` | `expired` | A call hold written by an earlier development build of 2.0 (a `v: 1` record) was still pending or approved at the first start of a build with this rule, so it was expired: MCPack can't tell how many engines held it. Its stored request is deleted. A hold already running or uncertain is left to settle. |
+| `hold.legacy` | `expired` | A call hold written by an earlier development build of 2.0 was still pending or approved at the first start of a build with this rule, so it was expired: MCPack can't tell how many engines held it (a `v: 1` record) or, in proxy mode, which tool server it was made for. Its stored request is deleted. A hold already running or uncertain is left to settle. |
 | `hold.lost_reply` | `uncertain` | A run on approval failed without an answer: in wrap and proxy mode, the connection to the tool was lost mid-call. It becomes a dead letter. With `hold.uncertain`. A build-mode handler that throws gives a tool error instead (`hold.tool_error`), unless what it throws is the gate's own abort reason: that is no answer. |
 | `hold.no_approver` | `denied` | The call would be held, but neither the engine nor the tool's rule names an approver role. |
 | `hold.over_limits` | `completed`, `dead_letter` (deny) | A run on approval was refused: the plan's limits are spent, or a rolling cap has no room. With the rule that decided it. |
@@ -156,6 +157,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.tool_error` | `uncertain`, `completed` | A run on approval of a tool with side effects returned an error: an error result, a build-mode handler's own throw, or a JSON-RPC error from the wrapped server or upstream. The error is kept for the operator, and the run becomes a dead letter. |
 | `hold.tool_not_available` | `completed`, `dead_letter` (deny) | A run on approval was refused: under the current role mapping, the caller's role no longer sees the tool. With `role.not_visible`. |
 | `hold.uncertain` | `uncertain`, `completed` | A run on approval's outcome is unknown, and it becomes a dead letter. With its cause: `hold.handler_timeout`, `hold.lost_reply`, `hold.copy_died`, `hold.switch` or `hold.tool_error`. On a `completed` record: a tool error after an operator's settlement. |
+| `hold.upstream_changed` | `expired`; `completed`, `dead_letter` (deny) | A held call was still waiting when MCPack started with another address or credential for its tool server (for a stdio upstream: another command, argument, variable or secret), so it was ended; the agent asks again. On a run on approval or a run-again: refused for the same reason. The record doesn't say what changed. |
 
 ### `approval.*`: approvers' decisions
 
@@ -320,7 +322,7 @@ Some IDs are built from a fixed head and a value the code fixes. Each value give
 | `target.<reason>` | `empty`, `missing`, `no_capture`, `not_array`, `not_scalar`, `parts`, `pattern`, `too_long`, `too_many` | stage 5 and the usage read, from the target reader |
 | `quota.failed_<cause>` | `timeout`, `error` | a direct call's failed run |
 | `quota.uncertain_<cause>` | `timeout`, `error` | a direct call's uncertain run |
-| `hold.<refusal>` | `request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available`, `over_limits`, `rules_changed` | a refused run on approval |
+| `hold.<refusal>` | `request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available`, `over_limits`, `rules_changed`, `upstream_changed` | a refused run on approval |
 | `hold.<errorClass>` | `handler_timeout`, `lost_reply`, `copy_died`, `switch`, `tool_error` | an uncertain run |
 | `hold.<outcome>` | `completed`, `failed`, `uncertain` | a run's result |
 | `hold.<status>` | `completed`, `failed` | a run's result, recorded directly |

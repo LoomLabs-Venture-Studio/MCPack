@@ -47,7 +47,7 @@ import { canonicalise } from '../canonical.js';
 import { DEFAULT_HASH_ALG, keyedDigest } from '../crypto/digest.js';
 import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
 import type { IdentitySnapshot } from '../identity/config.js';
-import { keyCheckValue } from '../keys/provider.js';
+import { keyCheckValue, retiredRing } from '../keys/provider.js';
 import type { DeploymentKeys, LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import type { Assembled } from '../serve.js';
 import { sha384Hex } from './manifest.js';
@@ -67,6 +67,9 @@ const ROUTE_LABEL = 'mcpack-fingerprint-route-v1';
 
 /** The domain label of a secret file's keyed digest (21A-13a reads the files; draft §1.3). @since v2.0 (Phase 21) */
 export const SECRET_FILE_LABEL = 'mcpack-secret-file-v1';
+
+/** The domain label of the upstream binding ({@link upstreamBinding}; 21B draft §5.5). @since v2.0 (Phase 21) */
+export const UPSTREAM_BINDING_LABEL = 'mcpack-upstream-binding-v1';
 
 /**
  * What the fingerprint reads from an assembly.
@@ -255,6 +258,77 @@ function routeRef(
 ): KeyedDigest | { readonly upstream: string } {
   if (keys === undefined) return { upstream: source.upstream };
   return keyedDigest(keys.content, ROUTE_LABEL, Buffer.from(canonicalise(routeConfig(source, keys, options)), 'utf8'));
+}
+
+/**
+ * What decides where a call goes and as whom, bound to every call hold, plan hold and plan (21B draft §5.5; A-21B-7):
+ * an approval given for one tool server or account never acts on another. Kept in the journal's records only: never in
+ * evidence, a statement, an event, a view, a refusal or a log line.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface UpstreamBinding {
+  /** What a new hold or plan stores: the binding under the active content key; null in build and wrap mode. */
+  readonly current: KeyedDigest | null;
+  /**
+   * A stored item's binding against this copy's. `same`: it is this copy's under the content key it names. `unbound`
+   * (proxy mode only): the item has no binding, so an earlier development build wrote it. `changed`: anything else, a
+   * binding under a key this copy doesn't have included. Only `same` may be used.
+   */
+  compare(stored: KeyedDigest | null | undefined): 'same' | 'changed' | 'unbound';
+}
+
+/** Build and wrap mode, and a deployment without keys: no upstream of its own to bind to. An item without the member counts as `null`. */
+export const NO_UPSTREAM_BINDING: UpstreamBinding = Object.freeze({
+  current: null,
+  compare: (stored: KeyedDigest | null | undefined) => ((stored ?? null) === null ? 'same' : 'changed'),
+});
+
+/** The value a secret file gives the upstream, as `src/proxy.ts` reads it: the bytes without their one trailing `\n` or `\r\n`. A view, not a copy. */
+function secretValueBytes(bytes: Uint8Array): Uint8Array {
+  if (bytes.at(-1) !== 0x0a) return bytes;
+  return bytes.subarray(0, bytes.length - (bytes.at(-2) === 0x0d ? 2 : 1));
+}
+
+/**
+ * The settings the binding covers, one form per transport: the route's own values without file paths, each secret as a
+ * digest, under `ring`'s active key, of the value MCPack uses. For stdio everything counts, because MCPack can't tell
+ * which argument or variable names the account.
+ */
+function bindingInput(route: NonNullable<ToolSource['route']>, ring: LoadedKeyRing, options: FingerprintOptions): unknown {
+  return {
+    v: 1,
+    transport: 'stdio',
+    command: route.command,
+    args: route.args,
+    env: route.env,
+    cwd: route.cwd ?? null,
+    environment: options.forwardedEnv ?? {},
+    secretFiles: (options.secretFiles ?? [])
+      .map((file) => ({ name: file.name, digest: keyedDigest(ring, SECRET_FILE_LABEL, secretValueBytes(file.bytes)) }))
+      .sort((a, b) => (a.name < b.name ? -1 : 1)),
+  };
+}
+
+/**
+ * This copy's binding, made once at startup, when the keys are loaded and before the secret files' bytes are zeroed:
+ * one keyed digest for every loaded content key, active and retired, the digests inside each under that same key. So a
+ * content-key change alone changes no item's binding.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function upstreamBinding(source: ToolSource, keys: DeploymentKeys, options: FingerprintOptions): UpstreamBinding {
+  const { route } = source;
+  if (route === undefined) return NO_UPSTREAM_BINDING;
+  const under = (ring: LoadedKeyRing): KeyedDigest =>
+    keyedDigest(ring, UPSTREAM_BINDING_LABEL, Buffer.from(canonicalise(bindingInput(route, ring, options)), 'utf8'));
+  const current = under(keys.content);
+  // A keyed digest names its key, so one set holds the binding of every loaded content key.
+  const mine: ReadonlySet<string> = new Set([current, ...keys.content.retired.map((key) => under(retiredRing(keys.content, key.id)!))]);
+  return Object.freeze({
+    current,
+    compare: (stored: KeyedDigest | null | undefined) => (stored === undefined ? 'unbound' : stored !== null && mine.has(stored) ? 'same' : 'changed'),
+  });
 }
 
 /**

@@ -32,7 +32,8 @@
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `whenActive`
  * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
- * `floodStart`, `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
+ * `floodStart`, `floodCount` (the flood's calls not refused, so far),
+ * `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
  * the journal file waits, inside a flush and holding the write lock; answers
  * once it does) and `releaseFsync`; and for the clock tests (19-14): `setClock` (the
  * copy's system clock: an offset from the real one, or pinned at a time),
@@ -156,6 +157,13 @@ export interface CopyTweak {
    * are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
    */
   readonly contentKey?: 'c2';
+  /**
+   * 21B PR 4a: the startup pass that ends another upstream's items, stopped part-way. `killAt`: `SIGKILL` as its n-th
+   * batch is about to be written. `holdAfter`: after its n-th batch (its lock released) the copy writes the file
+   * `paused` under the root and does nothing until the file `go` is there; what drains it once a newer generation
+   * started then takes 2 s to close its journal, so only the pass's own checks can stop the pass before that.
+   */
+  readonly pass?: { readonly killAt?: number; readonly holdAfter?: number };
 }
 
 /** @since v2.0 (Phase 19) */
@@ -198,7 +206,7 @@ export interface CopyDeployment {
 }
 
 const COPY_CHILD = String.raw`
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
@@ -233,8 +241,18 @@ const journalFile = '/' + cfg.journalDir.split('/').pop() + '/journal';
 const journalFds = new Set();
 let fsyncHold = null;
 let heldFsync = null;
+// 21B PR 4a: the startup pass's batches written so far, told by the rule their records name (tweak.pass).
+let passBatches = 0;
+let passHeld = false;
 const raw = Object.freeze({
   ...nodeRawFs,
+  write: (fd, buffer, offset, length, position) => {
+    if (tweak.pass !== undefined && journalFds.has(fd) && Buffer.from(buffer).includes('.upstream_changed')) {
+      passBatches += 1;
+      if (passBatches === tweak.pass.killAt) process.kill(process.pid, 'SIGKILL');
+    }
+    return nodeRawFs.write(fd, buffer, offset, length, position);
+  },
   open: async (path, flags, mode) => {
     const fd = await nodeRawFs.open(path, flags, mode);
     if (path.endsWith(journalFile)) journalFds.add(fd);
@@ -338,6 +356,12 @@ setInterval(() => {
 const flushStamps = (w, a, r, kind) => {
   stamps.push([origin + w, origin + a, origin + r, kind === 'exclusive' ? 1 : 0]);
   if (stamps.length > 200000) stamps.shift();
+  // tweak.pass.holdAfter: this thread stops; the lock worker's doesn't, so the write lock is let go.
+  if (!passHeld && passBatches > 0 && passBatches === tweak.pass?.holdAfter) {
+    passHeld = true;
+    writeFileSync(cfg.root + '/paused', '');
+    while (!existsSync(cfg.root + '/go')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  }
 };
 // 19-12: hold-event subscribers that log what they receive, one file per subscriber.
 const subscriberOf = ({ name, roles }) => ({
@@ -418,7 +442,9 @@ try {
       },
     },
   );
-  started = await startAssembled(assembled);
+  const { handle } = assembled;
+  const slowly = (o) => new Promise((resolve) => setTimeout(resolve, 2000)).then(() => handle.destroy(o));
+  started = await startAssembled(tweak.pass?.holdAfter === undefined ? assembled : { ...assembled, handle: { ...handle, destroy: slowly } });
 } catch (error) {
   process.stderr.write(String(error?.message ?? error) + '\n');
   process.exit(1);
@@ -563,6 +589,7 @@ const ops = {
     flood = state;
     return true;
   },
+  floodCount: async () => (flood === null ? 0 : flood.calls - flood.refused),
   floodStop: async () => {
     if (flood === null) return null;
     flood.running = false;

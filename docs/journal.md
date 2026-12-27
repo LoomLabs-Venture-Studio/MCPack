@@ -342,6 +342,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
 | A switch without checkpoints | `MCPack: warning: the journal switched from … to …, but the evidence sink keeps no checkpoints, so the switch isn't anchored outside the journal.` |
 | A switch that closed running holds without their record | `MCPack: warning: the hash or key switch closed 2 running holds without an evidence record (the old content key "c1" isn't loaded, or the record couldn't be built).` (the holds are dead letters all the same) |
+| Holds and plans ended without their record | `MCPack: 2 holds and plans were ended without a record of their own, because a deployment key has changed since they were made.` ([which key changes](#which-key-changes-cost-a-record)) |
 | A checkpoint older than the snapshot, unverified | `MCPack: the checkpoint store's latest checkpoint is seq 1200, before the journal's first record (seq 1342, a compaction snapshot), and its journal.kept file is missing and no alarm_gap record names seq 1201–1341, so the journal can't be compared with it. …` |
 | A checkpoint older than a kept file that starts after it | The same refusal, naming the kept file: `… and its journal.kept file starts after it too (at seq 1342, a snapshot) and no alarm_gap record in it names seq 1201–1341, so the journal can't be compared with it. …` (or `… and it holds more than one alarm_gap record`, or `… and its alarm_gap record names another stretch than seq 1201–1341`) |
 | A checkpoint right before a kept file's snapshot, which that snapshot doesn't continue | The same refusal: `… and its journal.kept file starts right after it (at seq 1342, a snapshot) and that snapshot doesn't link to it, so the journal can't be compared with it. …` (or `… and that snapshot's evidence chain doesn't link to it`, or `… and that snapshot restates another hash setting`) |
@@ -393,13 +394,33 @@ Every record is at most 16 KiB. `handle.metrics().records` reports the p99 recor
 Changing the active content key, the principal key or the hash method is a **switch**, which the journal records. (In 2.0 the hash method is SHA-384 and can't be configured, so in practice a switch is a key rotation.) It happens at startup, with every other copy of the deployment stopped:
 
 1. A copy whose keys differ from the journal's asks for the presence lock exclusively. While other copies run it retries for 10 s, reading the journal's setting again each time (another copy starting with the same new keys may switch first, and then this one starts normally), and then refuses to start.
-2. For a content-key or method change, it closes every live hold and plan made under the old key: a pending hold is closed and its stored request deleted; a hold whose call was running becomes a dead letter, as when the copy running it dies: an `uncertain` evidence record with the rule `hold.switch`, and a `hold.uncertain` event; a plan is closed (the agent declares a new one). If that record can't be made (the old content key isn't loaded, or the record couldn't be built), the hold is still a dead letter, without its record and event, and the start logs `MCPack: warning: the hash or key switch closed 1 running hold without an evidence record (…)` to stderr. This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
+2. For a content-key or method change, it closes every live hold and plan made under the old key (one made for another tool server ends with a record: [below](#which-key-changes-cost-a-record)): a pending hold is closed and its stored request deleted, and the sweep removes the hold itself as it does an expired one; a hold whose call was running becomes a dead letter, as when the copy running it dies: an `uncertain` evidence record with the rule `hold.switch`, and a `hold.uncertain` event; a plan is closed (the agent declares a new one). If that record can't be made (the old content key isn't loaded, or the record couldn't be built), the hold is still a dead letter, without its record and event, and the start logs `MCPack: warning: the hash or key switch closed 1 running hold without an evidence record (…)` to stderr. This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
 3. Dead letters, and every running rolling cap, usage window and admission counter, are **carried**: they keep their old-key names, and the retired key reads them until their windows end, so a rotation never resets a limit (board decision Q5 (a)). Keep the old content key in the key file's `retired` list until the longest window has ended and every dead letter is settled.
    The carried list is one journal record, so it has a size limit: with short key IDs it holds about 95 usage windows or 90 admission counters (fewer with longer key IDs). The switch measures the list before it closes anything, and if it doesn't fit the start stops with `the content-key switch would carry <n> items … The switch changed nothing`. Keep the current content key in that case: waiting doesn't help, since a person's counters are carried while any of their lists holds an entry, and a later release lifts the limit.
    After a switch a person's carried counters still count against the admission limits and the creation rate, and the bucket the new key's record keeps is the lowest of the two. A compaction drops a counter the carried list doesn't name.
 4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
 
-A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request, and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup.
+A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request (a finished hold without one, or one an earlier content-key change left behind, keeps its old pseudonym), and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup. Otherwise the content, principal and request keys can change in any order, together or one start after another.
+
+### Which key changes cost a record
+
+In proxy mode, a start with [another tool server or credential](proxy.md#when-the-tool-server-or-its-credential-changes) ends every waiting hold and open plan, each with its own evidence record. After some key changes that record can't be made. The item is ended all the same, since a start that refused would refuse every time. It then has no record and no `hold.expired` event, and still counts toward its person's limits as an expired one does.
+
+| Changed since the item was made | A waiting hold | An open plan |
+|---|---|---|
+| The principal key | Ends with its record: the switch gave it the new pseudonym. Without one if its stored request couldn't be opened then | Ends without its record |
+| A request key, the old one in `retired` | Ends with its record | Ends with its record |
+| A request key, the old one not loaded, or other bytes under the same ID | Ends without its record: its ID can't be read | Ends with its record |
+| The content key, at this same start, the old one in `retired` | Ends with its record, inside the switch | Ends with its record, inside the switch |
+| The content key, at this same start, the old one not loaded | Closed by the switch without a record, whether or not the server changed | The same |
+
+The same holds for what [an earlier development build](contracts.md#6-holds-approvals-and-dead-letters) wrote. The start says how many ended without a record (the last row isn't counted, since the switch closes those whatever the server):
+
+```
+MCPack: 2 holds and plans were ended without a record of their own, because a deployment key has changed since they were made.
+```
+
+So keep replaced keys in `retired`, and [change keys and the tool server in two steps](manifest.md#changing-keys-and-the-tool-server).
 
 ## Recovering a damaged journal
 

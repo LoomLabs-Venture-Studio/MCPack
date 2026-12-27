@@ -807,19 +807,19 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     };
   };
 
-  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,601 bytes of JSON is held and one of 9,602 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
+  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,586 bytes of JSON is held and one of 9,587 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
     const outcome = async (bytes: number) => {
       const g = await startGate(await journalHome(), { keys: longKeys(), ...withApprovers(approvers(bytes)) });
       return { g, outcome: await attempt(g, ALICE, 'x') };
     };
-    const over = await outcome(9_602);
+    const over = await outcome(9_587);
     try {
       expect(over.outcome).toEqual({ refused: expect.arrayContaining(['record_too_large']) });
       writerRefusedNothing(over.g);
     } finally {
       await over.g.close();
     }
-    const { g, outcome: held } = await outcome(9_601);
+    const { g, outcome: held } = await outcome(9_586);
     try {
       expect(held).toEqual({ held: expect.any(String) });
       await approveAll(g, [(held as { held: string }).held]);
@@ -1156,15 +1156,16 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: 1 });
   });
 
-  it('the boundary, byte by byte: with six 128-byte targets a tool, a goal of up to 145 characters is approved and one of 146 or more refused record_too_large at admission, with nothing written; the store refuses nothing; the largest plan, at its largest, is exactly a record the store takes', async () => {
+  it('the boundary, byte by byte: with five 128-byte targets and one of 109 a tool, a goal of up to 149 characters is approved and one of 150 or more refused record_too_large at admission, with nothing written; the store refuses nothing; the largest plan, at its largest, is exactly a record the store takes', async () => {
     const f = bigPlans();
     let refused = 0;
     let handle = '';
     let owner = testPrincipal();
-    for (let goal = 125; goal <= 165; goal += 1) {
+    const targets = Object.fromEntries(Object.entries(targetsOf(6)).map(([name, list]) => [name, list.map((t, j) => (j === 5 ? t.slice(0, 109) : t))]));
+    for (let goal = 129; goal <= 169; goal += 1) {
       const plans = await count(f.memory, 'plan/');
-      const reply = await f.declare({ goal: 'g'.repeat(goal), targets: targetsOf(6) });
-      if (goal <= 145) {
+      const reply = await f.declare({ goal: 'g'.repeat(goal), targets });
+      if (goal <= 149) {
         expect(statusOf(reply)).toBe('approved');
         expect(await count(f.memory, 'plan/')).toBe(plans + 1);
         handle = (JSON.parse(textOf(reply)) as { plan_handle: string }).plan_handle;
@@ -1176,14 +1177,14 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
       }
       expect(f.refusedByStore).toEqual([]);
     }
-    expect(refused).toBe(165 - 145);
+    expect(refused).toBe(169 - 149);
     expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: refused });
-    // The 145-character plan is used: a call of every tool charges it, and the store takes each change.
+    // The 149-character plan is used: a call of every tool charges it, and the store takes each change.
     for (const [i, name] of NAMES_128.entries()) {
-      expect(textOf(await f.call(owner, name, { id: `${i % 6}${'x'.repeat(127)}`, plan_handle: handle }))).toBe('ran');
+      expect(textOf(await f.call(owner, name, { id: targets[name]![i % 6]!, plan_handle: handle }))).toBe('ran');
     }
     expect(f.refusedByStore).toEqual([]);
-    // At its largest (every tool's usage at 16 digits), it is exactly recordBytes, and the store takes it.
+    // At its largest (every tool's usage at 16 digits, the longest upstream binding, 21B), it is exactly recordBytes, and the store takes it.
     let largest: { key: string; version: number; value: Record<string, unknown> } | undefined;
     for await (const [key, entry] of f.memory.scan('plan/')) {
       if (largest === undefined || JSON.stringify(entry.value).length > JSON.stringify(largest.value).length) {
@@ -1193,6 +1194,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     const widest = {
       ...largest!.value,
       used: Object.fromEntries(NAMES_128.map((name) => [name, { calls: Number.MAX_SAFE_INTEGER, measure: Number.MAX_SAFE_INTEGER }])),
+      binding: `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`,
     };
     expect(Buffer.byteLength(JSON.stringify([largest!.key, widest]), 'utf8')).toBe(PERSISTED_LIMITS.recordBytes);
     expect(await f.memory.commit({ expect: { [largest!.key]: largest!.version }, put: { [largest!.key]: widest } })).toEqual({ ok: true });

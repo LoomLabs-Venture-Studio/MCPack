@@ -43,12 +43,13 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { SealedBlob } from '../crypto/seal.js';
 import { callerKeysOf, requestKeyOf } from '../holds/hold-store.js';
-import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
+import type { CallerKeys, HoldRefusal, RecordedDecision } from '../holds/hold-store.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { ephemeralKeyRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
+import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { onceFor } from '../pipeline/stages.js';
 import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/stages.js';
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
@@ -140,6 +141,8 @@ export interface PlanRecord {
   readonly expiresAt: number;
   readonly goal: string;
   readonly holdKey?: string;
+  /** The tool server the plan was declared for (21B draft §5.5): null in build and wrap mode, absent on a plan an earlier development build wrote. It never leaves the journal. */
+  readonly binding?: KeyedDigest | null;
   /**
    * Written by a watch copy only (21A-19; contracts draft 2.3): what enforce mode would have done with the request,
    * `'deny'` or `'hold'`, or null for a plan it would have approved. A watch copy's stage 6 reads it; an enforce copy
@@ -219,6 +222,10 @@ export interface PlanHoldRecord {
    * sealing (unit tests).
    */
   readonly sealedId?: SealedBlob;
+  /** As {@link PlanRecord.binding}. */
+  readonly binding?: KeyedDigest | null;
+  /** Why it is `expired`, when a changed tool server ended it (21B draft §5.5). */
+  readonly refusal?: HoldRefusal;
 }
 
 /**
@@ -303,6 +310,8 @@ export interface PlanStoreOptions {
   isVisible(tool: string, role: string | undefined): boolean;
   readonly toolNames: ReadonlySet<string>;
   readonly unusedBurst?: UnusedBurstSetting | undefined;
+  /** The upstream every new plan and plan hold is bound to, and stage 6 compares a plan with (21B draft §5.5), read on every use. Default none (`null`). */
+  binding?(): UpstreamBinding;
   /** Gate time; default `Date.now`. */
   now?(): number;
   /**
@@ -635,6 +644,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (!watching && record.watch !== undefined) return { ok: false, hint: 'expired', rule: 'plan.watch_only' };
     // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26): refused as an expired one.
     if (record.v === 1) return { ok: false, hint: 'expired', rule: 'plan.legacy' };
+    // The second lock behind the startup pass (21B draft §5.5): a plan for another tool server or credential is never used.
+    if ((opts.binding?.().compare(record.binding) ?? 'same') !== 'same') return { ok: false, hint: 'expired', rule: 'plan.upstream_changed' };
     if (!record.tools.includes(query.tool)) return { ok: false, hint: 'not_in_plan', rule: 'plan.tool_not_in_plan' };
     const named = Object.hasOwn(record.targets, query.tool) ? record.targets[query.tool] : undefined;
     const rule = ruleOf(query.tool);
@@ -942,6 +953,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       expiresAt: planned.expiresAt,
       goal: request.goal,
       ...(holdKey === undefined ? {} : { holdKey }),
+      binding: opts.binding?.().current ?? null,
       ...(watching ? { watch: { wouldBe: would?.outcome ?? null } } : {}),
     };
     // Draft §7 (20-RV-5): the plan's own records, measured as the writer measures them, with their keys, and refused
@@ -1023,6 +1035,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         callerKeys,
         statementDigest,
         ...(sealedId === undefined ? {} : { sealedId }),
+        binding: plan.binding ?? null,
         decisions: [],
         createdAt: now,
         expiresAt: planned.expiresAt,
@@ -1179,17 +1192,19 @@ const MAX_KEYED: KeyedDigest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}
  * widest, calls and measure as safe integers of 16 digits. Nothing else in
  * a plan changes after it is written: a decision on its hold, the hold's
  * expiry and a key switch change only its status, and a call only its usage.
+ * Its binding counts at its longest, whatever the mode (21B draft §5.5).
  */
 function worstPlan(plan: PlanRecord): PlanRecord {
   const used: Record<string, Required<Limits>> = {};
   for (const tool of plan.tools) used[tool] = { calls: Number.MAX_SAFE_INTEGER, measure: Number.MAX_SAFE_INTEGER };
-  return { ...plan, status: 'approved', used };
+  return { ...plan, status: 'approved', used, binding: MAX_KEYED };
 }
 
 /**
  * The largest record a plan hold can become (20-RV-2): final (`approved`,
  * the longest status), a decision by each required role (one each, rule
- * AR), and its final times. Its other fields never change.
+ * AR), its final times and the refusal a changed tool server leaves, its
+ * binding at its longest (21B draft §5.5). Its other fields never change.
  */
 function worstPlanHold(record: PlanHoldRecord): PlanHoldRecord {
   return {
@@ -1197,6 +1212,8 @@ function worstPlanHold(record: PlanHoldRecord): PlanHoldRecord {
     status: 'approved',
     decisions: record.approverRoles.map((approverRole) => ({ decision: 'approve' as const, approverKey: MAX_KEYED, approverRole, at: Number.MAX_SAFE_INTEGER })),
     countsUntil: Number.MAX_SAFE_INTEGER,
+    binding: MAX_KEYED,
+    refusal: 'upstream_changed',
     finishedAt: Number.MAX_SAFE_INTEGER,
     tombstoneUntil: Number.MAX_SAFE_INTEGER,
   };

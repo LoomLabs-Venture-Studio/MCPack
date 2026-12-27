@@ -302,6 +302,7 @@ export async function readHoldView(
     ...(plan === undefined ? {} : { plan }),
     selfApproval,
     ...(decided === undefined ? {} : { decided }),
+    ...(record.refusal === undefined ? {} : { refusal: record.refusal }),
   });
 }
 
