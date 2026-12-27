@@ -337,7 +337,28 @@ export interface StoredExecution {
   readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
   readonly errorClass?: ExecutionErrorClass;
   readonly finishedAt?: number;
+  /** An HTTP upstream's run that never left the gate (21B contracts draft 3.4), always `failed`; absent on every other run and on older records. */
+  readonly notSent?: true;
+  /** The HTTP status the tool server answered with instead of a result. */
+  readonly httpStatus?: number;
   readonly opKey: string;
+}
+
+/**
+ * The index of the execution a hold follows: its last one that wasn't *not sent* (21B contracts draft 3.4). A run that
+ * never left the gate says nothing about an earlier one, which then decides again. -1 when there is none.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function decidingIndex(executions: readonly Pick<StoredExecution, 'notSent'>[]): number {
+  let at = executions.length - 1;
+  while (at >= 0 && executions[at]!.notSent === true) at -= 1;
+  return at;
+}
+
+/** Whether an approved call was run and never sent: its hold is `failed`, and nothing ran. */
+export function neverSent(record: Pick<CallHoldRecord, 'executions'>): boolean {
+  return record.executions.length > 0 && decidingIndex(record.executions) === -1;
 }
 
 /**
@@ -746,7 +767,15 @@ export interface SweepOptions {
  *
  * Only the latest execution changes the hold's status and deletes its stored
  * request; a late result of an earlier one settles that execution alone
- * (red team RT-21).
+ * (red team RT-21). "Latest" leaves out executions that were never sent
+ * ({@link decidingIndex}).
+ *
+ * **A run that was never sent** ({@link ExecutionSettlement.notSent}; 21B
+ * contracts draft 3.4) is `failed` with `notSent`, and the hold follows the
+ * execution before it that decides: `uncertain` again, with the same
+ * `deadLetterUntil`, request and stored tool error; or final, as that
+ * execution was settled or finished meanwhile, its request and stored tool
+ * error deleted. With none, the hold is `failed` and keeps the run's text.
  *
  * **At most one `hold.uncertain` event per execution** (contracts draft
  * §4.3, [PUBLIC, STABLE]; 19-FIX-duties I-2). An execution is marked
@@ -791,6 +820,9 @@ export interface ExecutionSettlement {
    * After an operator's settlement such a settlement writes nothing (§4.3 (b)).
    */
   readonly noAnswer?: boolean;
+  /** The run never left the gate (`outcome` is `failed`); `result` is then MCPack's text for a hold that was never sent. */
+  readonly notSent?: true;
+  readonly httpStatus?: number;
   readonly now: number;
   /** Dead-letter retention for an uncertain outcome (default: the store's `deadLetterMs` for the tool, else 7 days). */
   readonly deadLetterMs?: number;
@@ -872,6 +904,10 @@ export function finalTimes(
 }
 
 const eventId = (): string => `evt_${randomBytes(16).toString('base64url')}`;
+
+/** What a hold becomes when a run of this outcome decides it. Never `running` here: a hold is run again only once its deciding run is `uncertain`. */
+const statusAfter = (outcome: StoredExecution['outcome']): 'completed' | 'failed' | 'uncertain' | 'not_done' =>
+  outcome === 'settled_done' ? 'completed' : outcome === 'settled_not_done' ? 'not_done' : outcome === 'running' ? 'uncertain' : outcome;
 
 /**
  * Build the hold store.
@@ -1003,7 +1039,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     const at = record.executions.findIndex((e) => e.id === executionId);
     const execution = record.executions[at];
     if (execution === undefined) return undefined;
-    const latest = at === record.executions.length - 1;
+    const latest = at === decidingIndex(record.executions);
     const errorRule = input.errorClass === undefined ? [] : [`hold.${input.errorClass}`];
     // By origin (§5.4): the tool answered with an error, never a failure MCPack made itself (`noAnswer`).
     const toolError = input.noAnswer !== true && input.result?.isError === true;
@@ -1057,39 +1093,51 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       outcome,
       ...(input.errorClass === undefined ? {} : { errorClass: input.errorClass }),
       ...(outcome === 'uncertain' ? {} : { finishedAt: now }),
+      ...(input.notSent === true ? { notSent: true as const } : {}),
+      ...(input.httpStatus === undefined ? {} : { httpStatus: input.httpStatus }),
     };
     const executions = record.executions.map((e, i) => (i === at ? settled : e));
     let next: CallHoldRecord = { ...record, executions };
     const put: Record<string, unknown> = {};
     const events: HoldEvent[] = [];
     if (latest) {
-      if (outcome === 'uncertain') {
+      // Never sent: the hold goes back to the run before it that decides, if there is one (21B draft 3.4).
+      const earlierRun = input.notSent === true ? executions[decidingIndex(executions)] : undefined;
+      const status = earlierRun === undefined ? outcome : statusAfter(earlierRun.outcome);
+      if (earlierRun !== undefined && status === 'uncertain') {
+        // A dead letter again, exactly as that run left it: its retention, its request and its stored tool error.
+        next = { ...next, status };
+      } else if (status === 'uncertain') {
         // A dead letter: the sealed request stays for the operator (ADR-003 §5.10).
         const keep = input.deadLetterMs ?? opts.deadLetterMs?.(record.tool) ?? DEAD_LETTER_RETENTION_MS;
         next = { ...next, status: 'uncertain', deadLetterUntil: now + keep };
       } else {
-        next = { ...next, status: outcome, ...finalTimes(record, now, retention, margin) };
+        next = { ...next, status, ...finalTimes(record, now, retention, margin) };
         put[requestKeyOf(key)] = null;
+        if (earlierRun !== undefined) put[resultKeyOf(key)] = null;
       }
       // The result write is the latest execution's alone, so an earlier one's never overwrites it (§4.3). A
       // contradicted success (§4.3 (b)) finalises the hold again just above, so its result gets a fresh resultUntil
       // and the sweep deletes it on time; once the hold is past its tombstone there is no hold to write to.
-      if (input.result !== undefined) {
+      if (input.result !== undefined && earlierRun === undefined) {
         const sealed = await sealResult(holdId, record, input.result);
         next = { ...next, resultSeals: sealed.resultSeals };
         put[resultKeyOf(key)] = sealed.stored;
       }
-      events.push(
-        buildHoldEvent({
-          eventId: eventId(),
-          type: outcome === 'uncertain' ? 'hold.uncertain' : 'hold.completed',
-          holdId,
-          kind: 'call',
-          status: outcome,
-          approverRole: record.approverRole,
-          at: now,
-        }),
-      );
+      // At most one hold.uncertain event per execution: a run already marked `copy_died` has raised its own.
+      if (status !== 'uncertain' || execution.outcome === 'running') {
+        events.push(
+          buildHoldEvent({
+            eventId: eventId(),
+            type: status === 'uncertain' ? 'hold.uncertain' : 'hold.completed',
+            holdId,
+            kind: 'call',
+            status,
+            approverRole: record.approverRole,
+            at: now,
+          }),
+        );
+      }
     }
     put[key] = next;
     const phase = outcome === 'uncertain' ? 'uncertain' : 'completed';
@@ -1106,6 +1154,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           `hold.${outcome}`,
           [
             ...errorRule,
+            ...(input.notSent === true ? ['call.not_sent'] : []),
             // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
             ...(contradicted ? ['settlement.contradicted'] : []),
             ...earlier,
@@ -1303,7 +1352,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           if (await commit(withRecords({ expect, put }, { evidence: [parts.evidence], events: [parts.event] }))) expired += 1;
           return;
         }
-        const latest = record.executions[record.executions.length - 1];
+        const latest = record.executions[decidingIndex(record.executions)];
         if (record.status === 'executing' && latest?.outcome === 'running') {
           // The executing copy marks its run uncertain at the handler timeout; past the
           // deadline, that copy died: the sweep marks it, and never runs it again (ADR-003 §5.4).

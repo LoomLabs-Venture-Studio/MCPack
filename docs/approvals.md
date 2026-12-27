@@ -226,7 +226,7 @@ The approver API is a thin HTTP adapter over the in-process approval queue, `han
 
 ## Dead letters and the override role
 
-A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it:
+A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. (A first run that was never sent is no dead letter: the hold is `failed`, and the agent is told that nothing was sent and that the approval is used up, so it must ask again.) Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it:
 
 ```ts
 rulebook: {
@@ -246,6 +246,8 @@ rulebook: {
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
 - **After the tool server or its credential changed,** a `ProofVerifier` may look at the new account, find nothing and confirm wrongly. Check the old account, and settle with the override if in doubt.
 - **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold.
+- **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify an HTTP tool server, the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.
+- **`httpStatus` on an execution** is the HTTP status the tool server answered with instead of a result. It doesn't prove that nothing happened: a gateway can send one after the work was done.
 
 Each action carries the hold's `statementDigest` and the execution it acts on: a digest that no longer matches is refused (`stale_statement`), and so is an execution that is no longer the one to act on (`stale_execution`). The `DeadLetterView` (the request, the caller, the execution history and the idempotency key) is served only to the tool's dead-letter roles, in their tenant.
 

@@ -131,10 +131,10 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.completed` | `completed` | A run on approval returned a result that isn't an error. |
 | `hold.copy_died` | `uncertain` | A run was still running past its deadline (its handler timeout plus 5 s): the copy running it died. It becomes a dead letter. With `hold.uncertain`. |
 | `hold.deployment_limit` | `denied` | The call would be held, but the deployment's live holds and plans are at their limit (10,000 by default). |
-| `hold.earlier_execution` | `completed`, `uncertain` | With a late result: the execution that answered isn't the hold's latest, because an operator ran the hold again since. |
+| `hold.earlier_execution` | `completed`, `uncertain` | With a late result: the execution that answered isn't the hold's latest, because an operator ran the hold again since. A run that was never sent doesn't count as the latest. |
 | `hold.expired` | `expired` | A pending hold passed its expiry undecided. Its stored request is deleted. |
 | `hold.facts_unshowable` | `denied` | The call would be held, but its target can't be read, or its facts are over 1 KiB, so an approver couldn't see them. |
-| `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Its usage is released; there is no dead letter. |
+| `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Or a run on approval was never sent, whatever the tool's side effects; with `call.not_sent`. Its usage is released; there is no dead letter for that run. |
 | `hold.handler_timeout` | `uncertain` | A run on approval didn't answer within its handler timeout. It becomes a dead letter. With `hold.uncertain`. |
 | `hold.legacy` | `expired` | A call hold written by an earlier development build of 2.0 was still pending or approved at the first start of a build with this rule, so it was expired: MCPack can't tell how many engines held it (a `v: 1` record) or, in proxy mode, which tool server it was made for. Its stored request is deleted. A hold already running or uncertain is left to settle. |
 | `hold.lost_reply` | `uncertain` | A run on approval failed without an answer: in wrap and proxy mode, the connection to the tool was lost mid-call. It becomes a dead letter. With `hold.uncertain`. A build-mode handler that throws gives a tool error instead (`hold.tool_error`), unless what it throws is the gate's own abort reason: that is no answer. |
@@ -207,7 +207,7 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 | `dead_letter.self_approval` | `dead_letter` | The operator is the caller. This applies to every action, settling included. |
 | `dead_letter.settled_done` | `dead_letter` | An operator settled the execution as done. Its reservation is charged. |
 | `dead_letter.settled_not_done` | `dead_letter` | An operator settled the execution as not done, with `dead_letter.proof_verified` or `dead_letter.override`. Its reservation is released. |
-| `dead_letter.stale_execution` | `dead_letter` | The execution is unknown or still running; for a run-again, it isn't the hold's latest. |
+| `dead_letter.stale_execution` | `dead_letter` | The execution is unknown or still running; for a run-again, it isn't the hold's latest (a run that was never sent doesn't count). |
 | `dead_letter.stale_statement` | `dead_letter` | The action's `statementDigest` isn't the hold's. |
 | `dead_letter.tenant` | `dead_letter` | The operator's tenant is missing, or isn't the caller's. |
 | `dead_letter.unknown_hold` | `dead_letter` | No dead letter has this hold ID, or it is past its tombstone. |
@@ -278,6 +278,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 | `quota.contention` | `denied` | The reservation lost to other writes 64 times in a row. Nothing was reserved. |
 | `quota.failed` | `completed` (deny) | A direct call of a tool without side effects returned an error. Its usage is released. |
 | `quota.failed_error` | `completed` (deny) | A direct call of a tool without side effects failed without an answer, for example because its caller cancelled it before the tool answered, or the connection to the tool was lost (wrap and proxy mode). Its usage is released. |
+| `quota.failed_not_sent` | `completed` (deny) | A direct call was never sent. Its usage is released, also for a tool with side effects. With `call.not_sent`. |
 | `quota.failed_timeout` | `completed` (deny) | A direct call of a tool without side effects didn't answer within its handler timeout. Its usage is released. |
 | `quota.operation_exists` | `denied` | A retry: an operation is already stored under this operation ID. |
 | `quota.operation_in_flight` | `denied` | A retry: the operation under this ID is still running. |
@@ -295,10 +296,11 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 | `quota.uncertain_error` | `uncertain` | A direct call of a tool with side effects failed without an answer, so it may have run. Its usage stays reserved. For example, its caller cancelled it and the tool gave no answer of its own (wrap and proxy mode, or a build-mode handler that threw the gate's abort reason), or the connection to the tool was lost (wrap and proxy mode). |
 | `quota.uncertain_timeout` | `uncertain` | A direct call of a tool with side effects didn't answer within its handler timeout, so it may have run. Its usage stays reserved, and the caller is told the outcome is unknown. |
 
-### `call_tool.*`, `caller.*`, `clock.*` and `settlement.*`
+### `call.*`, `call_tool.*`, `caller.*`, `clock.*` and `settlement.*`
 
 | Rule ID | Records | Meaning |
 |---|---|---|
+| `call.not_sent` | `completed`; `uncertain` | The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it. On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. HTTP upstreams only. |
 | `call_tool.shape` | `denied` | A `call_tool` call's arguments aren't a string `name` and, optionally, an object `arguments`. The record names the tool `call_tool`. |
 | `caller.check_unavailable` | `approval`, `dead_letter` | A run on approval wasn't started: the caller-status hook threw, answered neither true nor false, or didn't answer in time (5 s by default). The hold stays as it was. |
 | `caller.inactive` | `completed`, `dead_letter` (deny) | A run on approval was refused: the caller-status hook says the caller is no longer active. With `hold.caller_inactive`. |
@@ -320,7 +322,7 @@ Some IDs are built from a fixed head and a value the code fixes. Each value give
 | `raw_scan.<reason>` | `duplicate_key`, `forbidden_key`, `too_deep`, `lone_surrogate`, `hook` | the gate, from the transports' scan |
 | `args.<reason>` | `false_schema`, `forbidden_key`, `missing_required`, `not_const`, `not_finite`, `not_in_enum`, `not_object`, `out_of_range`, `pattern`, `too_deep`, `too_long`, `unknown_key`, `unsafe_integer`, `wrong_type` | stage 5, from the strict argument parser |
 | `target.<reason>` | `empty`, `missing`, `no_capture`, `not_array`, `not_scalar`, `parts`, `pattern`, `too_long`, `too_many` | stage 5 and the usage read, from the target reader |
-| `quota.failed_<cause>` | `timeout`, `error` | a direct call's failed run |
+| `quota.failed_<cause>` | `timeout`, `error`, `not_sent` | a direct call's failed run |
 | `quota.uncertain_<cause>` | `timeout`, `error` | a direct call's uncertain run |
 | `hold.<refusal>` | `request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available`, `over_limits`, `rules_changed`, `upstream_changed` | a refused run on approval |
 | `hold.<errorClass>` | `handler_timeout`, `lost_reply`, `copy_died`, `switch`, `tool_error` | an uncertain run |

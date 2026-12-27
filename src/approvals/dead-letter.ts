@@ -24,7 +24,8 @@
  *   new execution and the same idempotency key, through the run on approval's
  *   checks 2 to 7 (`src/approvals/run.ts`), with the plan's expiry alone as
  *   the start batch's `notAfter`. It must name the latest execution, which
- *   must be uncertain; at most `PERSISTED_LIMITS.attempts` executions
+ *   must be uncertain (one that was never sent doesn't count as the latest:
+ *   `decidingIndex`, 21B); at most `PERSISTED_LIMITS.attempts` executions
  *   (`attempt_limit`); not after the retention ended (`request_deleted`). A
  *   check that fails refuses the action with its reason (`ok: true`,
  *   `refusal`) and the hold stays uncertain; the earlier execution keeps its
@@ -41,7 +42,8 @@
  * named execution (`stale_execution` when the action may not act on it,
  * `already_decided` when it is settled or finished). The first action wins by
  * compare-and-set on the hold; the same action repeated by the same operator
- * gets the current status. The action carries no request: any other key,
+ * gets the current status, except a re-dispatch whose run was never sent: it
+ * starts a new run. The action carries no request: any other key,
  * arguments included, is a `TypeError`.
  *
  * **Records.** Every action, accepted or refused, writes a `dead_letter`
@@ -68,7 +70,7 @@ import { DEFAULT_HASH_ALG } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { escapeForDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
-import { actionKeyOf, finalTimes, requestKeyOf, resultKeyOf, fittingArgHash } from '../holds/hold-store.js';
+import { actionKeyOf, decidingIndex, finalTimes, requestKeyOf, resultKeyOf, fittingArgHash } from '../holds/hold-store.js';
 import type {
   BatchParts,
   CallHoldRecord,
@@ -119,6 +121,10 @@ export interface ExecutionRecord {
   /** Present when the outcome is or was `uncertain`. */
   readonly errorClass?: ExecutionErrorClass;
   readonly finishedAt?: number;
+  /** The run never left the gate, so it can't have happened: MCPack couldn't reach or verify the tool server. HTTP upstreams only. */
+  readonly notSent?: true;
+  /** The HTTP status the tool server answered with instead of a result; the run may have happened. HTTP upstreams only. */
+  readonly httpStatus?: number;
   /**
    * An operator settled it as not done, and then its late success arrived: it
    * was charged again (`settlement.contradicted` in evidence; ADR-003 §5.4).
@@ -176,7 +182,7 @@ export interface DeadLetterView {
  */
 export interface DeadLetterAction {
   readonly action: 'settle_done' | 'settle_not_done' | 'redispatch';
-  /** The execution acted on; a re-dispatch must name the latest one, which must be `uncertain`. */
+  /** The execution acted on; a re-dispatch must name the latest one that wasn't `notSent`, which must be `uncertain`. */
   readonly executionId: string;
   /** Must equal the hold's current statement digest. */
   readonly statementDigest: Digest;
@@ -395,6 +401,8 @@ function publicExecution(execution: StoredExecution, contradicted: boolean): Exe
     outcome: execution.outcome,
     ...(execution.errorClass === undefined ? {} : { errorClass: execution.errorClass }),
     ...(execution.finishedAt === undefined ? {} : { finishedAt: execution.finishedAt }),
+    ...(execution.notSent === undefined ? {} : { notSent: execution.notSent }),
+    ...(execution.httpStatus === undefined ? {} : { httpStatus: execution.httpStatus }),
     ...(contradicted ? { contradicted: true as const } : {}),
   });
 }
@@ -644,7 +652,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const at = record.executions.findIndex((e) => e.id === action.executionId);
     const execution = record.executions[at];
     // Unknown, or (for a re-dispatch) not the latest: not one it may act on.
-    if (execution === undefined || (action.action === 'redispatch' && at !== record.executions.length - 1)) return 'stale_execution';
+    if (execution === undefined || (action.action === 'redispatch' && at !== decidingIndex(record.executions))) return 'stale_execution';
     if (execution.outcome === 'uncertain') return undefined;
     return execution.outcome === 'running' ? 'stale_execution' : 'already_decided';
   };
@@ -677,7 +685,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const done = ctx.action.action === 'settle_done';
     const at = record.executions.findIndex((e) => e.id === ctx.action.executionId);
     const execution = record.executions[at]!;
-    const latest = at === record.executions.length - 1;
+    const latest = at === decidingIndex(record.executions);
     let next: CallHoldRecord = {
       ...record,
       executions: record.executions.map((e, i) => (i === at ? { ...e, outcome: done ? 'settled_done' : 'settled_not_done', finishedAt: now } : e)),
@@ -755,11 +763,14 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       const badAttestation = attestationRefusal(action.attestation);
       if (badAttestation !== undefined) return refused(badAttestation, `dead_letter.${badAttestation}`, ctx);
 
-      // The first action wins; the same action by the same operator gets the current status.
+      // The first action wins; the same action by the same operator gets the current status. A re-dispatch whose run was
+      // never sent did nothing, so it is no repeat: the next one starts a new run (21B draft 3.4).
       const log = await readLog(read.key);
       const operatorKey = approverKeyOf(holds.principalKey(), operator);
       const repeat = log.log.actions.find(
-        (a) => a.action === action.action && a.executionId === action.executionId && a.operatorKey === operatorKey && a.operatorRole === actor.role,
+        (a) =>
+          a.action === action.action && a.executionId === action.executionId && a.operatorKey === operatorKey && a.operatorRole === actor.role &&
+          !record.executions.some((e) => e.id === a.newExecutionId && e.notSent === true),
       );
       if (repeat !== undefined) {
         return { ok: true, status: record.status, ...(repeat.newExecutionId === undefined ? {} : { newExecutionId: repeat.newExecutionId }) };
