@@ -807,19 +807,19 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     };
   };
 
-  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,586 bytes of JSON is held and one of 9,587 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
+  it('the hold record counts its key: with 32-character key IDs, an alsoApprovedBy of 9,330 bytes of JSON is held and one of 9,331 is refused at admission; the largest record the held one can become, with room for two roles that JSON escapes, is within recordBytes', async () => {
     const outcome = async (bytes: number) => {
       const g = await startGate(await journalHome(), { keys: longKeys(), ...withApprovers(approvers(bytes)) });
       return { g, outcome: await attempt(g, ALICE, 'x') };
     };
-    const over = await outcome(9_587);
+    const over = await outcome(9_331);
     try {
       expect(over.outcome).toEqual({ refused: expect.arrayContaining(['record_too_large']) });
       writerRefusedNothing(over.g);
     } finally {
       await over.g.close();
     }
-    const { g, outcome: held } = await outcome(9_586);
+    const { g, outcome: held } = await outcome(9_330);
     try {
       expect(held).toEqual({ held: expect.any(String) });
       await approveAll(g, [(held as { held: string }).held]);
@@ -830,10 +830,10 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
       expect(holds).toHaveLength(1);
       const [holdKey, record] = holds[0]!;
       expect(holdKey).toHaveLength(146);
-      // What this hold can become at most: eight executions with the longest outcome and error class, every final
+      // What this hold can become at most: eight executions with the longest outcome, error class and marks (21B), every final
       // field, the longest status and refusal, its own times (real ones, not the estimate's 16-digit ones).
       const at = record.createdAt;
-      const execution = { ...record.executions[0]!, outcome: 'settled_not_done' as const, errorClass: 'handler_timeout' as const, finishedAt: at };
+      const execution = { ...record.executions[0]!, outcome: 'settled_not_done' as const, errorClass: 'handler_timeout' as const, finishedAt: at, notSent: true as const, httpStatus: 599 };
       const largestReal = {
         ...record,
         status: 'uncertain',

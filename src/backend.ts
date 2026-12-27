@@ -8,6 +8,8 @@ import { META_PROGRESS_TOKEN } from './meta/classify.js';
 import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from './meta/keys.js';
 import { filterResultMeta } from './meta/result.js';
 import { describeValue } from './roles.js';
+import { UpstreamNotSentError, UpstreamUnknownError } from './transport/upstream-http.js';
+import type { NotSentReason } from './transport/upstream-http.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
@@ -338,19 +340,77 @@ export function isNoAnswer(result: CallToolResult): boolean {
   return NO_ANSWER.has(result);
 }
 
+/** Which of an HTTP upstream's failures were never sent, and the HTTP status others came with. Every one is in {@link NO_ANSWER} too. */
+const NOT_SENT = new WeakMap<CallToolResult, NotSentReason>();
+const HTTP_STATUS = new WeakMap<CallToolResult, number>();
+
+/**
+ * Why this attempt never left the gate, for a failure an HTTP upstream's transport made before it wrote a byte (21B
+ * contracts draft 3.4); undefined for any other result. Never set once the gate's own signal has aborted, and never by
+ * stdio or wrap mode. It says nothing about an earlier attempt of the same operation.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function isNotSent(result: CallToolResult): NotSentReason | undefined {
+  return NOT_SENT.get(result);
+}
+
+/** The HTTP status the tool server answered with instead of a result, if it did. The call may have run (21B contracts draft 3.3). */
+export function httpStatusOf(result: CallToolResult): number | undefined {
+  return HTTP_STATUS.get(result);
+}
+
+/** The words for each reason (21B contracts draft 3.4), fixed: nothing the server sent is in them. */
+export const NOT_SENT_WORDS: Readonly<Record<NotSentReason, string>> = Object.freeze({
+  unreachable: 'the tool server could not be reached',
+  untrusted: 'MCPack could not verify the tool server',
+  session: 'the tool server did not open a new session',
+  tools_changed: "the tool server's tools have changed, and its operator must review them",
+});
+
+/** The words for a call the server answered with an HTTP status. */
+export const httpStatusWords = (status: number): string => `the tool server answered HTTP ${status} instead of a result`;
+
+/**
+ * The marked failure for a rejection of the HTTP upstream's transport, or undefined for any other error. After the gate's
+ * own abort a call that wasn't sent is an ordinary one without an answer: the gate settles it without the transport.
+ */
+function httpUpstreamFailure(name: string, error: unknown, aborted: boolean): CallToolResult | undefined {
+  let reason: NotSentReason | undefined;
+  let status: number | undefined;
+  try {
+    if (error instanceof UpstreamNotSentError) reason = aborted ? undefined : error.reason;
+    else if (error instanceof UpstreamUnknownError) status = error.status;
+    else return undefined;
+  } catch {
+    // Not the transport's: a value that can't be read.
+    return undefined;
+  }
+  const what = status === undefined ? 'no answer from the tool server' : httpStatusWords(status);
+  const failure = toolFailure(name, { message: reason === undefined ? `${what}; the call may have run.` : `${NOT_SENT_WORDS[reason]}; nothing was sent.` });
+  NO_ANSWER.add(failure);
+  if (reason !== undefined) NOT_SENT.set(failure, reason);
+  if (status !== undefined) HTTP_STATUS.set(failure, status);
+  return failure;
+}
+
 /**
  * A backend's result as it goes back (contracts draft 3.7, A-15): its `_meta` filtered ({@link filterResultMeta}), the
  * same object when nothing is removed. Provenance first: whether it is a failure a backend made itself
  * ({@link isNoAnswer}) is read from the original before it is filtered, since the mark is kept by object identity, and
- * a filtered copy of one keeps the mark. Nothing here marks any other result: a tool's text that looks like a gate
+ * a filtered copy of one keeps the mark, with {@link isNotSent} and {@link httpStatusOf}. Nothing here marks any other result: a tool's text that looks like a gate
  * failure is still the tool's answer.
  *
  * @since v2.0 (Phase 21)
  */
 export function filteredResult(result: CallToolResult): CallToolResult {
   const noAnswer = NO_ANSWER.has(result);
+  const reason = NOT_SENT.get(result);
+  const status = HTTP_STATUS.get(result);
   const filtered = filterResultMeta(result);
   if (noAnswer) NO_ANSWER.add(filtered);
+  if (reason !== undefined) NOT_SENT.set(filtered, reason);
+  if (status !== undefined) HTTP_STATUS.set(filtered, status);
   return filtered;
 }
 
@@ -638,7 +698,9 @@ export async function loadClientClass(importClient: (() => Promise<unknown>) | u
  *    any other rejection becomes `Tool "<name>" failed: <message>`. That
  *    failure is marked as no answer ({@link isNoAnswer}) unless the rejection
  *    carries the upstream's own answer, a JSON-RPC error or a result it sent
- *    that isn't valid, and the gate's signal hadn't aborted.
+ *    that isn't valid, and the gate's signal hadn't aborted. An HTTP
+ *    upstream's failure has MCPack's own words, and is also marked with why
+ *    it wasn't sent ({@link isNotSent}) or its status ({@link httpStatusOf}).
  *
  * Any failure during setup closes `inner` (and so its transport). The
  * backend's `close` closes `inner`.
@@ -696,6 +758,8 @@ export async function connectClientBackend(
           );
         } catch (error: unknown) {
           if (isInvalidResultRejection(error)) return invalidResult(name);
+          const unanswered = httpUpstreamFailure(name, error, ctx.signal.aborted);
+          if (unanswered !== undefined) return unanswered;
           const failure = toolFailure(name, error);
           // A failure the client made itself is no answer from the tool: the gate aborted the call (its handler timeout,
           // or the caller's cancellation; 20-FIX-2), or the connection was lost, wasn't there or failed to send

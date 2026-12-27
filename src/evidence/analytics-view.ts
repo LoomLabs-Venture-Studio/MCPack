@@ -26,6 +26,8 @@
  *   out: a check-back (`hold.check_back`, a question about a held call;
  *   nothing ran), a malformed `call_tool` (`call_tool.shape`, no tool named)
  *   and a raw-scan refusal (`tool: null`, refused before it parsed);
+ * - a `completed` record of a call that was never sent (`call.not_sent`) is
+ *   left out too: the tool server never saw it;
  * - nothing else is an event: `authorized`, `held`, `uncertain`, `expired`,
  *   `approval` and `dead_letter` records (an approval attempt on an unknown
  *   hold records `tool: ''` there), `plan` records (a refused
@@ -93,6 +95,7 @@ export function usageEventOfFields(fields: UsageFields): UsageEvent | undefined 
   const { tool } = fields;
   if (typeof tool !== 'string') return undefined;
   if (fields.phase === 'completed') {
+    if (fields.rulesFired.includes('call.not_sent')) return undefined;
     return fields.outcome === 'allow' ? { type: 'call', tool, role: fields.role ?? '', ts: fields.ts } : undefined;
   }
   if (fields.phase !== 'denied') return undefined;

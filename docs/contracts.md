@@ -818,7 +818,16 @@ A run's tool may answer after its execution was marked `uncertain` (its own hand
 **What is no answer.** A handler timeout and a lost reply are not results, and the rules below drop them. MCPack's own failures are never recorded as the tool's answer:
 - **Its own abort.** At a handler timeout, wrap and proxy mode cancel the request upstream. In build mode, a handler that throws exactly `ctx.signal.reason`, the gate's own abort, gives no answer; an error of its own is still its answer.
 - **A lost connection** (wrap and proxy mode): the wrapped server closes, the proxy upstream exits, or a call is made after the connection is gone. A run on approval that loses its connection before its timeout becomes a dead letter with `errorClass` `lost_reply` and nothing stored; a `sideEffects: 'none'` tool's run fails.
+- **An HTTP status** (HTTP upstreams): the tool server answered the call with an HTTP refusal, or with nothing usable. MCPack can't prove that nothing happened, so it is a lost reply too, for every status. The execution's `httpStatus` keeps the status for the operator; the server's text is dropped.
+- **Never sent** (HTTP upstreams): MCPack couldn't reach or verify the tool server, or couldn't open a session with it, so the call never left the gate. That is certain, and settled on its own (below).
 - **What the upstream sent itself is its answer,** as a build-mode handler's own throw is: a JSON-RPC error, an `isError` result, or a result that isn't valid.
+
+**A run that was never sent.** Its execution is `failed` with `notSent: true`, whatever the tool's `sideEffects`, and its own usage is released in the same batch; there is no dead letter for it. The hold follows its **deciding execution**, the last one without `notSent`. "The hold's latest execution" means that one everywhere below, and for `redispatch`.
+- **None** (this was the first run): the hold becomes `failed`, its request is deleted, and the check-back says that nothing was sent and the approval is used up. One `hold.completed` event.
+- **`uncertain`** (an operator had run a dead letter again): the hold is `uncertain` again, with the same `deadLetterUntil`, request and stored tool error. The earlier execution keeps its charges and can be acted on again, by the same operator too. One `hold.uncertain` event.
+- **Settled or finished meanwhile:** the hold becomes what that execution gives (`completed`, `not_done` or `failed`), its request and stored tool error are deleted, and one `hold.completed` event is raised.
+- **Its record** is `completed` with `hold.failed` and `call.not_sent`. It counts toward the hold's 8 executions.
+- **A call the gate itself cancelled or timed out is never settled this way,** even if it was still connecting.
 
 **A known limit: no late answer in wrap or proxy mode.** The SDK cancels the request at the handler timeout and drops any later answer, so such an execution stays `uncertain` (`handler_timeout`) for an operator to settle. A late answer after the run's own timeout comes only in build mode.
 
@@ -1276,7 +1285,13 @@ Records are in `evidenceSeq` order, which is the order the gate decided things. 
 
 The rules for those late results are §6.3.
 
-**A direct call with no answer.** A direct call of a tool with a rulebook entry that ends with no answer of the tool's own (§6.3, "What is no answer") is never recorded as answered. A tool with side effects gets an `uncertain` record, its usage stays reserved, and a retry of the operation gets the uncertain answer and runs nothing: `quota.uncertain_timeout` at its handler timeout, and `quota.uncertain_error` for a lost connection or a caller's cancellation the tool didn't answer (in wrap and proxy mode, or a build-mode handler rethrowing the abort). A `sideEffects: 'none'` tool's call is denied on its `completed` record and its usage released (`quota.failed_timeout`, `quota.failed_error`). A cancellation before dispatch is recorded the same way, because MCPack can't tell it from a request in flight.
+**A direct call with no answer.** A direct call of a tool with a rulebook entry that ends with no answer of the tool's own (§6.3, "What is no answer") is never recorded as answered. A tool with side effects gets an `uncertain` record, its usage stays reserved, and a retry of the operation gets the uncertain answer and runs nothing: `quota.uncertain_timeout` at its handler timeout, and `quota.uncertain_error` for a lost connection or a caller's cancellation the tool didn't answer (in wrap and proxy mode, or a build-mode handler rethrowing the abort). A `sideEffects: 'none'` tool's call is denied on its `completed` record and its usage released (`quota.failed_timeout`, `quota.failed_error`). A call an HTTP upstream answered with an HTTP status is recorded the same way. A cancellation before dispatch is recorded the same way, because MCPack can't tell it from a request in flight.
+
+**A call that was never sent** (HTTP upstreams; §6.3). `call.not_sent` among a record's rules is what says so, and MCPack writes it for no other reason. None of these records has `toolError`.
+- **A direct call with a rulebook entry:** `completed`, `deny`, with `quota.failed_not_sent` and `call.not_sent`. Its usage is released, whatever the tool's `sideEffects`.
+- **A later attempt of an uncertain operation:** `uncertain`, `allow`, with `quota.uncertain_error` and `call.not_sent`. An earlier attempt may have been sent, so the usage stays reserved.
+- **A run on approval:** `completed`, `allow`, with `hold.failed` and `call.not_sent`.
+- **A tool without a rulebook entry, and every tool in watch mode:** `completed`, `allow`, with `call.not_sent`.
 
 `principalKey` is the HMAC of the caller's quota key (§2.2) under the principal key.
 

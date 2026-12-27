@@ -21,7 +21,10 @@
  *   within the tool's `handlerTimeoutMs`, or a thrown error: `uncertain`, still
  *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. So is
  *   MCPack's own abort failure when the caller cancels (20-FIX-2,
- *   `isNoAnswer`): a failure without an answer, never the tool's result. A
+ *   `isNoAnswer`): a failure without an answer, never the tool's result. An
+ *   HTTP upstream's call that was never sent (21B, `isNotSent`) is `failed` and
+ *   released whatever the tool's `sideEffects`, unless an earlier attempt of the
+ *   operation may have been sent: then it stays `uncertain` and charged. A
  *   tool error result of a `sideEffects: 'none'` tool is `failed` and
  *   released too. A result that arrives after the timeout settles the
  *   operation as `completed`; the settlements of one operation run in order,
@@ -68,7 +71,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { isNoAnswer } from '../backend.js';
+import { httpStatusOf, httpStatusWords, isNoAnswer, isNotSent, NOT_SENT_WORDS } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
@@ -958,6 +961,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
    * The settle function of a committed reservation (or a reconcile claim)
    * for one operation. Its settlements run one at a time, in order, so a
    * late result never reads the record before the timeout's own write.
+   * `attempt` is the operation record's: 1 when no earlier attempt can have
+   * been sent.
    */
   const settler = (
     ring: LoadedKeyRing,
@@ -966,6 +971,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     argHash: KeyedDigest,
     planId: string | null,
     sideEffects: NormalisedToolRule['sideEffects'],
+    attempt: number,
   ): Reserved['settle'] => {
     const note =
       (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[], toolError = false) =>
@@ -1033,27 +1039,37 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         return settlement.result;
       }
       // No answer in time, a thrown error, or MCPack's own abort failure.
+      const unanswered = settlement.kind === 'result' ? settlement.result : undefined;
+      const reason = unanswered === undefined ? undefined : isNotSent(unanswered);
+      const status = unanswered === undefined ? undefined : httpStatusOf(unanswered);
+      const unsent = reason === undefined ? undefined : ['call.not_sent'];
       const rule = settlement.kind === 'timeout' ? 'timeout' : 'error';
-      if (sideEffects === 'none') {
-        await update(
+      // Never sent, and no earlier attempt was (21B draft 3.4): it can't have run, whatever the tool's side effects.
+      const neverSent = reason !== undefined && attempt === 1;
+      if (neverSent || sideEffects === 'none') {
+        const cause = neverSent ? 'not_sent' : rule;
+        const released = await update(
           opKey,
           (op) => (mine(op) ? { ...op, status: 'failed', result: null, keepUntil: settled } : undefined),
           () => 'release',
-          note('completed', 'deny', `quota.failed_${rule}`, now),
+          note('completed', 'deny', `quota.failed_${cause}`, now, unsent),
           now,
           undefined,
           settledAway,
         );
-        return fixed(QUOTA_TEXTS.failed, call.decisionId);
+        // The usage is given back only by that commit, so only then does the text say so.
+        if (neverSent) return fixed(`Not run: ${NOT_SENT_WORDS[reason]}. Nothing was sent${released === undefined ? '' : ', and its usage was given back'}.`, call.decisionId);
+        return fixed(status === undefined ? QUOTA_TEXTS.failed : `Failed: ${httpStatusWords(status)}.`, call.decisionId);
       }
       await update(
         opKey,
         (op) => (mine(op) ? { ...op, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS } : undefined),
         () => 'keep',
-        note('uncertain', 'allow', `quota.uncertain_${rule}`, now),
+        note('uncertain', 'allow', `quota.uncertain_${rule}`, now, unsent),
         now,
       );
-      return fixed(QUOTA_TEXTS.uncertain, call.decisionId);
+      if (status === undefined) return fixed(QUOTA_TEXTS.uncertain, call.decisionId);
+      return fixed(`Outcome unknown: ${httpStatusWords(status)}. The call may have run, and its usage stays reserved.`, call.decisionId);
     };
 
     // settleOne never rejects (update and kept catch), so the chain never breaks.
@@ -1087,7 +1103,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // 2026-12-19): the one stage 6 found usable, set on the call once the plan check and the rolling caps passed. A
     // tool without a rulebook entry never has one, so an enforce call on this path still names none.
     const planId = call.plan?.id ?? null;
-    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean }): EvidenceRecord =>
+    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean; readonly rule?: string }): EvidenceRecord =>
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
         outcome: 'allow', planId, now, facts: watch?.wouldBe?.stage === 'arguments' ? null : factsOf(ring, call), ...args,
@@ -1117,7 +1133,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       settle: async (settlement) => {
         // The tool's own error answer sets the flag; a thrown dispatch has no answer (§5.4).
         const toolError = settlement.kind === 'result' && settlement.result.isError === true && !isNoAnswer(settlement.result);
-        await store.commit(withRecords({ put: {} }, { evidence: [record('completed', clock(), toolError ? { toolError } : {})] }), { durable: false }).catch(() => undefined);
+        const unsent = settlement.kind === 'result' && isNotSent(settlement.result) !== undefined;
+        const completed = record('completed', clock(), { ...(toolError ? { toolError } : {}), ...(unsent ? { rule: 'call.not_sent' } : {}) });
+        await store.commit(withRecords({ put: {} }, { evidence: [completed] }), { durable: false }).catch(() => undefined);
         if (settlement.kind === 'error') throw settlement.error;
         // No handler timeout, so no 'timeout' and no 'late' settlement.
         return settlement.kind === 'timeout' ? undefined : settlement.result;
@@ -1302,7 +1320,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return {
       kind: 'reserved',
       timeoutMs: rule?.handlerTimeoutMs,
-      settle: settler(ring, call, opKey, argHash, op.planId, rule?.sideEffects ?? 'once'),
+      settle: settler(ring, call, opKey, argHash, op.planId, rule?.sideEffects ?? 'once', op.attempt),
       ...(queuedOnly ? { durable: committed.durable.then((result) => landedAs(result, opKey)) } : {}),
     };
   };
@@ -1393,7 +1411,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         return {
           kind: 'reserved',
           timeoutMs: rule.handlerTimeoutMs,
-          settle: settler(ring, call, opKey, argHash, op.planId, rule.sideEffects),
+          settle: settler(ring, call, opKey, argHash, op.planId, rule.sideEffects, claimed.attempt),
         };
       }
       if (committed.conflict === 'notAfter') return refused('plan.expired_at_commit');
