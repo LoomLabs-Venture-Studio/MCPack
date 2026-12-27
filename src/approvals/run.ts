@@ -70,6 +70,7 @@
  * | a result | `completed`, stored | `completed`, stored |
  * | a tool error result | `failed`, stored, usage released | `uncertain` (`tool_error`), stored for the operator, a dead letter |
  * | no answer in the handler timeout | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`handler_timeout`), still reserved, a dead letter |
+ * | never sent: an HTTP upstream's call that didn't leave the gate (21B, `isNotSent`) | `failed` with `notSent`, usage released; the hold follows the run before it | the same: no dead letter for this run |
  * | no answer at all: the connection to the tool lost mid-call, or another failure MCPack made itself (20-FIX-3, `isNoAnswer`) | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`lost_reply`), still reserved, a dead letter |
  *
  * A result that comes after the timeout settles that execution through the
@@ -86,7 +87,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { isNoAnswer } from '../backend.js';
+import { httpStatusOf, isNoAnswer, isNotSent, NOT_SENT_WORDS } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import type { GateMode, Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
@@ -482,6 +483,8 @@ export function createRunner(opts: RunnerOptions): Runner {
     // A failure MCPack made itself (isNoAnswer: the connection lost mid-call) is no answer from the tool, never its
     // error: a lost reply (20-FIX-3).
     const answered = (settlement.kind === 'result' || settlement.kind === 'late') && !isNoAnswer(settlement.result);
+    const reason = settlement.kind === 'result' ? isNotSent(settlement.result) : undefined;
+    const httpStatus = settlement.kind === 'result' ? httpStatusOf(settlement.result) : undefined;
     if (answered) {
       result = settlement.result;
       if (result.isError !== true) outcome = 'completed';
@@ -492,6 +495,13 @@ export function createRunner(opts: RunnerOptions): Runner {
         outcome = 'uncertain';
         errorClass = 'tool_error';
       }
+    } else if (reason !== undefined) {
+      // Never sent (21B draft 3.4): this execution can't have run, whatever the tool's side effects. The text is stored
+      // only for a hold with no other run, in the batch that gives the usage back.
+      outcome = 'failed';
+      usage = 'release';
+      const text = `Not run: ${NOT_SENT_WORDS[reason]}. Nothing was sent, and its usage was given back. This approval is used up: call the tool again to ask for a new one.`;
+      result = { content: [{ type: 'text', text: `${text} (decision ${run.decisionId})` }], isError: true };
     } else if (none) {
       // A read that never answered changed nothing: failed, released, never a dead letter (GN-4).
       outcome = 'failed';
@@ -536,6 +546,8 @@ export function createRunner(opts: RunnerOptions): Runner {
           decisionId: run.decisionId,
           late,
           ...(answered ? {} : { noAnswer: true }),
+          ...(reason === undefined ? {} : { notSent: true as const }),
+          ...(httpStatus === undefined ? {} : { httpStatus }),
           now,
         }),
     });

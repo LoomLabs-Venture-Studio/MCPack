@@ -1,6 +1,6 @@
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
-import { filteredResult, toolFailure } from './backend.js';
+import { filteredResult, isNotSent, toolFailure } from './backend.js';
 import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
 import type { CallToolArguments, GateMode, Principal } from './contracts.js';
@@ -1220,7 +1220,8 @@ export function createGate(opts: GateOptions): Gate {
       // answers every backend failure as the tool's own, so the answer always comes.
       return answer.then((result) => {
         engine.analyticsView.note({
-          phase: 'completed', outcome: 'allow', tool: toolRefOf(contentKey(), call.tool).tool, role: call.role ?? null, ts: now(), rulesFired: [],
+          phase: 'completed', outcome: 'allow', tool: toolRefOf(contentKey(), call.tool).tool, role: call.role ?? null, ts: now(),
+          rulesFired: isNotSent(result) === undefined ? [] : ['call.not_sent'],
         });
         return result;
       });

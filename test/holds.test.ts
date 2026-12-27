@@ -2477,19 +2477,20 @@ describe('the startup proof of the stored hold (draft 5.3 "Hold limits" 4; vecto
   };
   const alts = (n: number): string[] => Array.from({ length: n }, (_, i) => alternate(i));
 
-  it('HS: a tool of 128 control characters under worst-escaped roles starts with 0 to 3 alternates and 4 refuse startup with the fixed text and the figure', () => {
-    // 14,976 with none (154 of them the upstream binding, 21B), 386 for the first alternate and 387 for each after (a comma): 16,136 with 3, 16,523 with 4.
-    expect([0, 1, 2, 3, 4, 5].map((n) => holdFitBytes(TOOL, [WORST], alts(n)))).toEqual([14_976, 15_362, 15_749, 16_136, 16_523, 16_910]);
-    for (const n of [0, 1, 3]) start(alts(n)).handle.destroy();
-    expect(() => start(alts(4))).toThrow(
-      `MCPack: config.rulebook.tools[${JSON.stringify(TOOL)}]: a hold of this tool might not fit the journal's record limit (16523 bytes at its largest); shorten its role names or list fewer alsoApprovedBy roles.`,
+  it('HS: a tool of 128 control characters under worst-escaped roles starts with 0 to 2 alternates and 3 refuse startup with the fixed text and the figure', () => {
+    // 15,232 with none (154 of them the upstream binding and 256 the two marks on eight executions, 21B), 386 for the first
+    // alternate and 387 for each after (a comma): 16,005 with 2, 16,392 with 3.
+    expect([0, 1, 2, 3, 4, 5].map((n) => holdFitBytes(TOOL, [WORST], alts(n)))).toEqual([15_232, 15_618, 16_005, 16_392, 16_779, 17_166]);
+    for (const n of [0, 1, 2]) start(alts(n)).handle.destroy();
+    expect(() => start(alts(3))).toThrow(
+      `MCPack: config.rulebook.tools[${JSON.stringify(TOOL)}]: a hold of this tool might not fit the journal's record limit (16392 bytes at its largest); shorten its role names or list fewer alsoApprovedBy roles.`,
     );
   });
 
   it('HS: 16,384 bytes at the largest starts, 16,385 refuses (the limit is inclusive)', () => {
-    // Four alternates, the fourth cut to the byte: 37 control characters and 23 plain ones make 16,384, 24 plain ones 16,385.
-    const exact = [...alts(3), `${worstText(37)}${'p'.repeat(23)}`];
-    const over = [...alts(3), `${worstText(37)}${'p'.repeat(24)}`];
+    // Four alternates, the last two shorter: 61 plain characters in the fourth make 16,384, 62 make 16,385.
+    const exact = [...alts(2), worstText(50), `${worstText(2)}${'p'.repeat(61)}`];
+    const over = [...alts(2), worstText(50), `${worstText(2)}${'p'.repeat(62)}`];
     expect(holdFitBytes(TOOL, [WORST], exact)).toBe(PERSISTED_LIMITS.recordBytes);
     expect(holdFitBytes(TOOL, [WORST], over)).toBe(PERSISTED_LIMITS.recordBytes + 1);
     start(exact).handle.destroy();
@@ -2520,7 +2521,7 @@ describe('the startup proof of the stored hold (draft 5.3 "Hold limits" 4; vecto
     await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan });
     const [[key, record]] = await callHolds(f);
     const at = record.createdAt;
-    const execution = { id: 'x'.repeat(64), attempt: 1, startedAt: at, reservedAt: at, deadline: at, outcome: 'settled_not_done' as const, errorClass: 'handler_timeout' as const, finishedAt: at, opKey: `op/hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}` };
+    const execution = { id: 'x'.repeat(64), attempt: 1, startedAt: at, reservedAt: at, deadline: at, outcome: 'settled_not_done' as const, errorClass: 'handler_timeout' as const, finishedAt: at, notSent: true as const, httpStatus: 599, opKey: `op/hmac-sha384:${'k'.repeat(32)}:${'0'.repeat(96)}` };
     const largest = {
       ...record,
       status: 'uncertain',
