@@ -68,7 +68,7 @@ The empty-string role `""` represents "undefined role" — a caller that has no 
 
 | Event | Source | Scope |
 |---|---|---|
-| `call` | a `completed` evidence record with outcome `allow` | every copy of the deployment (see below) |
+| `call` | a `completed` evidence record with outcome `allow` and without `call.not_sent` | every copy of the deployment (see below) |
 | `denial` | a `denied` evidence record that names a tool (exceptions below) | every copy of the deployment (see below) |
 | `search`, `miss` | the engine, at `search_tools` | the copy that served the search |
 
@@ -95,7 +95,7 @@ One per **completed allowed call**: a `completed` evidence record with outcome `
 
 In [watch mode](watch-mode.md) a forwarded call is a `call` event whatever its `wouldBe` says: analytics counts what happened, and `wouldBe` is in the evidence record. Refusals are `denial` events as in enforce mode.
 
-A call is an allowed, completed call whether or not the tool reported an error, with or without a journal. **This reverses 1.1's WR-02 behaviour: a handler that returns `{ isError: true }` now counts as a call**, and so does one that throws (1.1 counted only results without `isError`). A `completed` record now carries `toolError: true` when the tool's own result was an error ([evidence](evidence.md#what-20-added-to-a-calls-record)), but analytics doesn't read it: it can't tell a tool's error from its success. WR-02's other rule is unchanged: a call that answers `isError` doesn't mark its tool's schema delivered in a session. A call of a tool with `sideEffects: 'none'` that fails is recorded as failed (outcome `deny`) and is no call; neither is a call that never completed (refused, held and not yet run, or uncertain).
+A call is an allowed, completed call whether or not the tool reported an error, with or without a journal. **This reverses 1.1's WR-02 behaviour: a handler that returns `{ isError: true }` now counts as a call**, and so does one that throws (1.1 counted only results without `isError`). A `completed` record now carries `toolError: true` when the tool's own result was an error ([evidence](evidence.md#what-20-added-to-a-calls-record)), but analytics doesn't read it: it can't tell a tool's error from its success. WR-02's other rule is unchanged: a call that answers `isError` doesn't mark its tool's schema delivered in a session. A call of a tool with `sideEffects: 'none'` that fails is recorded as failed (outcome `deny`) and is no call; neither is a call that never completed (refused, held and not yet run, or uncertain). A call that was never sent to an HTTP tool server (`call.not_sent` on its record) is no call either, though its record is `completed` with outcome `allow` for a tool without a rulebook entry, in watch mode and on approval.
 
 ### `denial` events
 
