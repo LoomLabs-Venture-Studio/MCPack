@@ -105,6 +105,33 @@ describe('compaction after a content-key change', () => {
     expect((await g.call(ALICE, 'issue_refund', { invoice_id: 'inv-1', amount: 5, plan_handle: await g.planHandle() })).isError).not.toBe(true);
     await g.close();
   });
+
+  it('a snapshot of several batches lists what a switch carried in its first batch, so a dead letter and a running cap survive it, and a restart', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: keysOf(['c1']) });
+    expect((await g.call(ALICE, 'deploy', { service: 'api' })).isError).not.toBe(true);
+    const letter = await g.deadLetter();
+    await g.close();
+    g = await startGate(h, { keys: keysOf(['c2', 'c1']) });
+    // Over 4 MiB of state in key order before the carried list, as many held calls' sealed requests are.
+    for (let i = 0; i < 6; i += 1) {
+      const put = Object.fromEntries(Array.from({ length: 60 }, (_, n) => [`hold-request/${i}-${n}`, { pad: 'x'.repeat(14_000) }]));
+      expect(await g.store.commit({ put })).toEqual({ ok: true });
+    }
+    const before = await disk(h);
+    expect(await compact(g)).toMatchObject({ done: true });
+    const after = await disk(h);
+    expect(after.state.get(CARRIED_KEY)).toEqual(before.state.get(CARRIED_KEY));
+    // The one plan is closed, and stays for its dead letter.
+    expect(kept(after.state)).toEqual(kept(before.state));
+    await g.close();
+    await verifies(h);
+    g = await startGate(h, { keys: keysOf(['c2', 'c1']) });
+    expect(await g.act(OPS, letter, { action: 'settle_done', resultRef: 'ref-1' } as never, ring(key('c1')))).toMatchObject({ ok: true });
+    for (let i = 0; i < 4; i += 1) expect((await g.call(ALICE, 'deploy', { service: 'api' })).isError).not.toBe(true);
+    expect((await g.call(ALICE, 'deploy', { service: 'api' })).isError).toBe(true);
+    await g.close();
+  });
 });
 
 describe('such a compaction, interrupted or beside a second copy', () => {
@@ -213,6 +240,21 @@ describe('the snapshot, rule by rule', () => {
       expect(outcome(`${prefix}${keyed(id)}`, running)).toBe(admission ? 'dropped' : 'refused');
       if (!admission) expect(outcome(`${prefix}${keyed(id)}`, { windowSeconds: 60, buckets: [[at - HOUR, 1, 0]] }, id)).toBe('dropped');
     }
+  });
+
+  it('the carried list keeps its place in key order while it falls in the first batch, and otherwise comes right after the restatement; an empty list never moves', () => {
+    const order = (records: ReturnType<typeof seal>['batches'][number]['records']) => records.flatMap((r) => (r.kind === 'state' ? [r.key] : []));
+    const sorted = (names: readonly string[]) => [...names].sort();
+    const requests = (n: number): [string, unknown][] => Array.from({ length: n }, (_, i) => [`hold-request/${String(i).padStart(4, '0')}`, 'x'.repeat(14_000)]);
+    const letter: [string, unknown] = ['hold/x', hold('call', 'uncertain', 'c1')];
+    const small = seal(build([letter, ...requests(10)], { 'hold/x': under('c1') }).records).batches;
+    expect([small.length, order(small[0]!.records)]).toEqual([1, sorted(order(small[0]!.records))]);
+    const large = seal(build([letter, ...requests(600)], { 'hold/x': under('c1') }).records).batches;
+    const all = large.flatMap((b) => order(b.records));
+    expect(large.length).toBeGreaterThan(2);
+    expect([all[0], all.slice(1)]).toEqual([CARRIED_KEY, sorted(all.slice(1))]);
+    const empty = seal(build(requests(600), {}).records).batches.flatMap((b) => order(b.records));
+    expect(empty).toEqual(sorted(empty));
   });
 });
 

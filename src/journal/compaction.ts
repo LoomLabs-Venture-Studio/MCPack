@@ -17,7 +17,9 @@
  * 1. Its first record is a `checkpoint` restatement linking to the replaced
  *    head (`prev`, `evidencePrev`), whose `nextHash` restates the active
  *    setting. Then every state key in key order, then the hold events some
- *    configured subscriber hasn't acknowledged.
+ *    configured subscriber hasn't acknowledged. When the first batch would
+ *    fill up before the carried list, the list comes right after the
+ *    restatement instead ({@link sealSnapshot}).
  * 2. It is written to {@link SNAPSHOT_TEMP_FILE} and `fsync`ed; the journal is
  *    hard-linked to {@link KEPT_FILE}; the snapshot is renamed over the
  *    journal; the directory is `fsync`ed. (A crash between the link and the
@@ -656,6 +658,13 @@ function stateFrame(record: { readonly seq: number; readonly prev: string; reado
  * frame parts; every other record is prepared here. The result is byte for
  * byte the same either way (`test/compaction.test.ts`, option B).
  *
+ * **The carried list goes in the first batch.** The chain lets only the batch
+ * that opens a file restate items under earlier settings, and excuses an old
+ * tag only once its item is listed (RT-16). In key order the list may fall in
+ * a later batch (over 4 MiB of holds and requests before it): then it goes
+ * right after the restatement. Every other snapshot stays in key order, so one
+ * an earlier build wrote is still rebuilt as it is ({@link checkBeforeJournal}).
+ *
  * @since v2.0 (Phase 19)
  */
 export function sealSnapshot(
@@ -674,6 +683,7 @@ export function sealSnapshot(
   /** The draft's parts of each record in `group` that used them (null for one prepared here). */
   let parts: (PreparedState | null)[] = [];
   let groupBytes = 0;
+  const carriedAt = records.findIndex((r) => r.kind === 'state' && r.key === CARRIED_KEY && carriedIds(r.value).size > 0);
   const flush = (): void => {
     if (group.length === 0) return;
     const first = chain.headSeq === 0;
@@ -690,7 +700,7 @@ export function sealSnapshot(
     parts = [];
     groupBytes = 0;
   };
-  for (const record of records) {
+  for (const [i, record] of records.entries()) {
     const drafted = record.kind === 'state' ? draft?.get(record.key) : undefined;
     let prepared: PreparedRecord;
     let bodyBytes: number;
@@ -705,6 +715,10 @@ export function sealSnapshot(
     }
     const bytes = frameBound(bodyBytes + 64);
     if (group.length > 0 && (group.length + 1 > MAX_RECORDS || groupBytes + bytes > MAX_PAYLOAD_BYTES)) {
+      if (batches.length === 0 && carriedAt >= i) {
+        const moved = [records[0]!, records[carriedAt]!, ...records.slice(1, carriedAt), ...records.slice(carriedAt + 1)];
+        return sealSnapshot(moved, head, setting, time, writer, draft);
+      }
       const last = parts.pop()!;
       flush();
       parts.push(last);
