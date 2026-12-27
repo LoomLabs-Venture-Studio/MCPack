@@ -14,6 +14,9 @@
  *   before the write, alone decides between *not sent*
  *   ({@link UpstreamNotSentError}) and *unknown* ({@link UpstreamUnknownError});
  * - follows no redirect, repeats no request and reuses no connection;
+ * - checks every message from the server before the SDK's client sees it
+ *   (`upstream-messages.ts`), and withholds one that repeats a credential or
+ *   the session ID (`upstream-secrets.ts`);
  * - reports only its own errors: a fixed text with at most Node's error code
  *   or the HTTP status.
  *
@@ -28,28 +31,44 @@ import { Agent, request as httpsRequest } from 'node:https';
 import type { RequestOptions } from 'node:https';
 import { createSecureContext, rootCertificates } from 'node:tls';
 import type { ConnectionOptions, TLSSocket } from 'node:tls';
-import { parseJSONRPCMessage } from '@modelcontextprotocol/server';
-import type { JSONRPCMessage, RequestId, Transport } from '@modelcontextprotocol/server';
-import { decodeUtf8Strict } from './ingress.js';
+import type { JSONRPCMessage, JSONRPCRequest, RequestId, Transport } from '@modelcontextprotocol/server';
+import { bodyReader, forClient, readMessage } from './upstream-messages.js';
+import { SESSION_HEADER, UpstreamSecrets, withheldAnswer } from './upstream-secrets.js';
+import type { UpstreamSecretHeader } from './upstream-secrets.js';
 import { UPSTREAM_MAX_MESSAGE_BYTES } from './upstream-stdio.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
 /** Name lookup, TCP and TLS together. */
 export const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
-/** A cancel notice in total, its connection included. */
-export const UPSTREAM_CANCEL_NOTICE_MS = 2_000;
+/** A cancel notice or a reply to the server in total, its connection included; also the body of any 2xx to a message without an answer. */
+export const UPSTREAM_NOTICE_MS = 2_000;
+/** How much of that body is read. */
+export const UPSTREAM_NOTICE_BODY_BYTES = 64 * 1024;
+/** Informational (1xx) responses to one message. */
+export const UPSTREAM_MAX_INFORMATIONAL = 16;
+/** Requests from the server on one call's event stream. */
+export const UPSTREAM_MAX_REQUESTS = 16;
+/** MCPack's replies to them that are under way at one time; the rest wait. */
+export const UPSTREAM_MAX_REPLIES = 4;
 /** Forward-secret AEAD suites only. */
 const CIPHERS =
   'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:' +
   'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:' +
   'ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256';
+/** Sent with every message; Node adds `Content-Length`, `Host` and `Connection`. */
+const OWN_HEADERS: readonly UpstreamHeader[] = [
+  { name: 'Content-Type', value: 'application/json' },
+  { name: 'Accept', value: 'application/json, text/event-stream' },
+  { name: 'Accept-Encoding', value: 'identity' },
+  { name: 'User-Agent', value: 'mcpack' },
+];
 /** The shape of Node's and OpenSSL's error codes. */
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{0,63}$/;
 
 // ─── Options and errors ────────────────────────────────────────────────────────
 
-/** One header. A secret one's value includes its scheme. */
+/** One header that isn't a secret. */
 export interface UpstreamHeader {
   readonly name: string;
   readonly value: string;
@@ -59,13 +78,15 @@ export interface UpstreamHeader {
 export interface UpstreamHttpOptions {
   readonly url: string;
   readonly headers?: readonly UpstreamHeader[];
-  readonly secretHeaders?: readonly UpstreamHeader[];
+  readonly secretHeaders?: readonly UpstreamSecretHeader[];
   /** The CA certificates to trust, as PEM; the list built into Node when absent. */
   readonly ca?: readonly string[];
   /** How long an exchange that was sent may go without receiving a byte. */
   readonly idleTimeoutMs: number;
   /** Asked once a connection's certificate is trusted. Anything but `true`, a throw included, ends the exchange as *not sent*. */
   readonly allowPeer?: (socket: TLSSocket) => boolean;
+  /** Told of each message from the server that repeated a credential or the session ID, and was withheld. */
+  readonly onWithheld?: () => void;
   /** Default {@link UPSTREAM_CONNECT_TIMEOUT_MS}. */
   readonly connectTimeoutMs?: number;
 }
@@ -81,9 +102,16 @@ export class UpstreamNotSentError extends Error {
   }
 }
 
+/**
+ * Why an answer that arrived can't be used, where the caller must know: the
+ * answer to anything but a `tools/call` repeated a credential or the session
+ * ID, or `initialize` gave a session ID that MCPack refuses.
+ */
+export type AnswerProblem = 'withheld' | 'bad_session';
+
 /** The server may have the message, and gave no usable answer. `status` is the HTTP status it answered with instead, if it did. */
 export class UpstreamUnknownError extends Error {
-  constructor(readonly status?: number) {
+  constructor(readonly status?: number, readonly problem?: AnswerProblem) {
     super(`MCPack: the upstream gave no usable answer${status === undefined ? '' : ` (HTTP ${status})`}; it may have the message.`);
     this.name = 'UpstreamUnknownError';
   }
@@ -98,65 +126,43 @@ function errorCode(error: unknown): string | undefined {
 
 // ─── Exchange ──────────────────────────────────────────────────────────────────
 
-/** Finds one request's answer in the body of a 200 response, whose end is `end()`. A throw means that the body can't be used. */
-interface AnswerReader {
-  read(chunk: Buffer): JSONRPCMessage | undefined;
-  end(): JSONRPCMessage | undefined;
-}
-
-/** A body that is one JSON-RPC message. The rest of the wire format takes this class's place. */
-class JsonAnswerReader implements AnswerReader {
-  private bytes: Buffer = Buffer.alloc(0);
-  private size = 0;
-
-  constructor(private readonly id: RequestId) {}
-
-  /** Copies the chunk: a body in one-byte chunks must not cost a `Buffer` for each. */
-  read(chunk: Buffer): undefined {
-    const needed = this.size + chunk.length;
-    if (needed > this.bytes.length) {
-      const grown = Buffer.alloc(Math.max(needed, this.bytes.length * 2, 16 * 1024));
-      this.bytes.copy(grown, 0, 0, this.size);
-      this.bytes = grown;
-    }
-    chunk.copy(this.bytes, this.size);
-    this.size = needed;
-  }
-
-  end(): JSONRPCMessage | undefined {
-    const message = parseJSONRPCMessage(JSON.parse(decodeUtf8Strict(this.bytes.subarray(0, this.size)) ?? ''));
-    return !('method' in message) && message.id === this.id ? message : undefined;
-  }
-}
-
 /** What every exchange of one transport shares. */
-interface ExchangeSettings extends Pick<UpstreamHttpOptions, 'allowPeer' | 'idleTimeoutMs'> {
+interface ExchangeSettings extends Pick<UpstreamHttpOptions, 'allowPeer' | 'idleTimeoutMs' | 'onWithheld'> {
   readonly url: URL;
   readonly request: RequestOptions & Pick<ConnectionOptions, 'ALPNProtocols' | 'secureContext'>;
-  readonly headers: readonly UpstreamHeader[];
+  /** The configured ones and MCPack's own, but for the secret ones. */
+  readonly headers: UpstreamHeader[];
+  readonly secrets: UpstreamSecrets;
   readonly connectTimeoutMs: number;
-  readonly deliver: (answer: JSONRPCMessage) => void;
+  readonly deliver: (message: JSONRPCMessage) => void;
 }
 
 /** One message on a connection of its own. The first event that ends it wins; later ones do nothing. */
 class Exchange {
-  /** Resolves once the answer was delivered (without a reader: on any 2xx); rejects with one of this file's errors. */
+  /** Resolves once the answer was delivered (to anything but a request: on any 2xx); rejects with one of this file's errors. */
   readonly done: Promise<void>;
   /** Resolves once the connection has closed. */
   readonly closed: Promise<void>;
   private settle!: (error?: Error) => void;
-  private request: ClientRequest | undefined;
+  readonly #settings: ExchangeSettings;
+  /** It holds the secret headers once they are added: private, so printing an exchange doesn't show them. */
+  #request: ClientRequest | undefined;
   private body = '';
   private ended = false;
   /** Set just before the first write and never reset: from then on the server may have the message. */
   private sent = false;
   /** Keeps the connection open after the end, until {@link release}. */
   private held = false;
+  /** The server has taken a message that has no answer. Nothing can go wrong any more. */
+  private accepted = false;
+  /** How many requests the server sent on this one's event stream. */
+  private asked = 0;
   private readonly connectTimer: NodeJS.Timeout;
   private idleTimer: NodeJS.Timeout | undefined;
 
-  /** `reader` is absent for a message that has no answer. */
-  constructor(private readonly settings: ExchangeSettings, message: JSONRPCMessage, private readonly reader?: AnswerReader) {
+  /** `question` is the message if it has an answer. */
+  constructor(settings: ExchangeSettings, message: JSONRPCMessage, private readonly question?: JSONRPCRequest) {
+    this.#settings = settings;
     this.done = new Promise((resolve, reject) => {
       this.settle = (error) => (error === undefined ? resolve() : reject(error));
     });
@@ -164,7 +170,7 @@ class Exchange {
     this.closed = new Promise((resolve) => {
       try {
         this.body = JSON.stringify(message);
-        this.request = this.connect(resolve);
+        this.#request = this.connect(resolve);
       } catch (error: unknown) {
         this.fail(error);
         resolve();
@@ -174,6 +180,7 @@ class Exchange {
 
   /** Ends it without an answer, and closes the connection. */
   fail(error?: unknown, reason: NotSentReason = 'unreachable'): void {
+    if (this.accepted) return this.end();
     this.end(this.sent ? new UpstreamUnknownError() : new UpstreamNotSentError(reason, errorCode(error)));
   }
 
@@ -188,7 +195,7 @@ class Exchange {
   /** Closes the connection. */
   release(): void {
     try {
-      this.request?.destroy();
+      this.#request?.destroy();
     } catch {
       // Nothing may be thrown out of a listener, where it would stop the process.
     }
@@ -200,7 +207,7 @@ class Exchange {
     clearTimeout(this.connectTimer);
     clearTimeout(this.idleTimer);
     try {
-      if (answer !== undefined) this.settings.deliver(answer);
+      if (answer !== undefined) this.#settings.deliver(answer);
       this.settle(error);
     } catch {
       this.settle(new UpstreamUnknownError());
@@ -210,7 +217,7 @@ class Exchange {
 
   /** Starts connecting, without any configured header: Node prints those under `NODE_DEBUG`, and `Expect` would make it send early. */
   private connect(closed: () => void): ClientRequest {
-    const request = httpsRequest(this.settings.url, this.settings.request);
+    const request = httpsRequest(this.#settings.url, this.#settings.request);
     request.on('error', (error) => {
       // Node sets `authorizationError` when it refuses the certificate, and only then.
       const refused = Boolean((request.socket as TLSSocket | null)?.authorizationError);
@@ -223,8 +230,12 @@ class Exchange {
     request.once('socket', (socket) => {
       socket.once('secureConnect', () => this.onSecure(request, socket as TLSSocket));
       socket.on('data', () => {
-        if (!this.ended) this.idleTimer?.refresh();
+        if (!this.ended && !this.accepted) this.idleTimer?.refresh();
       });
+    });
+    let informational = 0;
+    request.on('information', () => {
+      if (++informational > UPSTREAM_MAX_INFORMATIONAL) this.fail();
     });
     request.on('response', (response) => this.onResponse(response));
     return request;
@@ -237,9 +248,10 @@ class Exchange {
   private onSecure(request: ClientRequest, socket: TLSSocket): void {
     try {
       if (this.ended) return void socket.destroy();
-      const { allowPeer, headers } = this.settings;
+      const { allowPeer, headers, secrets } = this.#settings;
       if (!socket.authorized || (allowPeer !== undefined && allowPeer(socket) !== true)) return this.fail(undefined, 'untrusted');
       for (const { name, value } of headers) request.setHeader(name, value);
+      secrets.addTo(request);
       clearTimeout(this.connectTimer);
     } catch {
       return this.fail(undefined, 'untrusted');
@@ -248,7 +260,7 @@ class Exchange {
     if (this.ended) return;
     this.sent = true;
     try {
-      this.idleTimer = setTimeout(() => this.fail(), this.settings.idleTimeoutMs);
+      this.idleTimer = setTimeout(() => this.fail(), this.#settings.idleTimeoutMs);
       request.end(this.body);
     } catch {
       this.fail();
@@ -260,30 +272,64 @@ class Exchange {
     response.on('error', () => this.fail());
     if (this.ended) return;
     const status = response.statusCode ?? 0;
-    const { reader } = this;
-    if (reader === undefined && status >= 200 && status < 300) return this.end();
-    if (reader === undefined || status !== 200) return this.end(new UpstreamUnknownError(status));
+    const { question } = this;
+    if (question === undefined ? status < 200 || status > 299 : status !== 200) return this.end(new UpstreamUnknownError(status));
+    if (question === undefined) return this.onAccepted(response);
+    if (question.method === 'initialize') {
+      const id = response.headers[SESSION_HEADER.toLowerCase()];
+      if (id !== undefined && !this.#settings.secrets.keepSession(id)) return this.end(new UpstreamUnknownError(undefined, 'bad_session'));
+    }
+    const reader = bodyReader(response.headers);
+    if (reader === undefined) return this.fail();
     let size = 0;
     response.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > UPSTREAM_MAX_MESSAGE_BYTES) this.fail();
-      else this.take(() => reader.read(chunk));
+      else this.take(question, () => reader.read(chunk));
     });
     response.on('end', () => {
-      this.take(() => reader.end());
+      this.take(question, () => reader.end());
       this.fail();
     });
   }
 
-  /** Runs one step of the reader; an answer ends the exchange. */
-  private take(step: () => JSONRPCMessage | undefined): void {
+  /** Any 2xx is success, whatever its body does. A little of it is read, so that a server that sends one isn't cut off. */
+  private onAccepted(response: IncomingMessage): void {
+    this.accepted = true;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.end(), UPSTREAM_NOTICE_MS);
+    let size = 0;
+    response.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size >= UPSTREAM_NOTICE_BODY_BYTES) this.end();
+    });
+    response.on('end', () => this.end());
+  }
+
+  /** Runs one step of reading the body. Nothing that follows the answer, or another end, is looked at. */
+  private take(question: JSONRPCRequest, step: () => Iterable<Buffer>): void {
     if (this.ended) return;
     try {
-      const answer = step();
-      if (answer !== undefined) this.end(undefined, answer);
+      for (const bytes of step()) {
+        this.onMessage(question, bytes);
+        if (this.ended) return;
+      }
     } catch {
       this.fail();
     }
+  }
+
+  private onMessage(question: JSONRPCRequest, bytes: Buffer): void {
+    const { deliver, onWithheld, secrets } = this.#settings;
+    const message = readMessage(bytes, question.id);
+    if (message.kind === 'request' && ++this.asked > UPSTREAM_MAX_REQUESTS) return this.fail();
+    const withheld = secrets.areIn(message.raw);
+    if (withheld) onWithheld?.();
+    if (message.kind !== 'answer') {
+      if (!withheld) deliver(forClient(message));
+    } else if (!withheld) this.end(undefined, forClient(message));
+    else if (question.method === 'tools/call') this.end(undefined, withheldAnswer(question.id, message.raw));
+    else this.end(new UpstreamUnknownError(undefined, 'withheld'));
   }
 }
 
@@ -294,21 +340,24 @@ export class UpstreamHttpTransport implements Transport {
   onclose?: Transport['onclose'];
   onerror?: Transport['onerror'];
 
-  private readonly agent = new Agent({ keepAlive: false, maxCachedSessions: 0, proxyEnv: undefined });
-  private readonly settings: ExchangeSettings;
+  readonly #agent = new Agent({ keepAlive: false, maxCachedSessions: 0, proxyEnv: undefined });
+  readonly #settings: ExchangeSettings;
   /** The requests that wait for an answer, by ID, for a cancel notice to find. */
   private readonly calls = new Map<RequestId, Exchange>();
   /** Every exchange whose connection hasn't closed. */
   private readonly open = new Set<Exchange>();
+  /** How many replies to the server are under way, and what starts each that waits for its turn. */
+  private replying = 0;
+  private readonly waiting: Array<() => void> = [];
   private started = false;
   private closing: Promise<void> | undefined;
 
   constructor(options: UpstreamHttpOptions) {
-    this.settings = {
+    this.#settings = {
       url: new URL(options.url),
       request: {
         method: 'POST',
-        agent: this.agent,
+        agent: this.#agent,
         // One context for every connection, because reading the CA list blocks the process for 3 to 12 ms. Node takes
         // these four settings from it, and would ignore them beside it; it takes all the others from each request.
         // No session is resumed: Node gives a connection only a session that the agent kept, and this one keeps none.
@@ -323,11 +372,13 @@ export class UpstreamHttpTransport implements Transport {
         insecureHTTPParser: false,
         maxHeaderSize: 16_384,
       },
-      headers: [...(options.headers ?? []), ...(options.secretHeaders ?? []), { name: 'Content-Type', value: 'application/json' }],
+      headers: [...(options.headers ?? []), ...OWN_HEADERS],
+      secrets: new UpstreamSecrets(options.secretHeaders ?? []),
       allowPeer: options.allowPeer,
+      onWithheld: options.onWithheld,
       connectTimeoutMs: options.connectTimeoutMs ?? UPSTREAM_CONNECT_TIMEOUT_MS,
       idleTimeoutMs: options.idleTimeoutMs,
-      deliver: (answer) => this.onmessage?.(answer),
+      deliver: (message) => this.onmessage?.(message),
     };
   }
 
@@ -337,6 +388,11 @@ export class UpstreamHttpTransport implements Transport {
     this.started = true;
   }
 
+  /** The SDK's client calls it once `initialize` has settled the version: every later request names it. */
+  setProtocolVersion(version: string): void {
+    this.#settings.headers.push({ name: 'MCP-Protocol-Version', value: version });
+  }
+
   /**
    * Resolves once a request's answer has been given to `onmessage`, or the
    * server has accepted anything else; rejects with one of this file's errors.
@@ -344,9 +400,10 @@ export class UpstreamHttpTransport implements Transport {
   async send(message: JSONRPCMessage): Promise<void> {
     if ('method' in message && message.method === 'notifications/cancelled') return this.cancel(message);
     if (!this.started || this.closing !== undefined) throw new UpstreamNotSentError('unreachable');
-    if (!('method' in message && 'id' in message)) return this.exchange(message).done;
+    if (!('method' in message)) return this.reply(message);
+    if (!('id' in message)) return this.exchange(message).done;
     const { id } = message;
-    const call = this.exchange(message, new JsonAnswerReader(id));
+    const call = this.exchange(message, message);
     this.calls.set(id, call);
     try {
       await call.done;
@@ -366,13 +423,13 @@ export class UpstreamHttpTransport implements Transport {
     for (const exchange of open) exchange.fail();
     // One that had already ended may still be held for its cancel notice.
     for (const exchange of open) exchange.release();
-    this.agent.destroy();
+    this.#agent.destroy();
     await Promise.all(open.map((exchange) => exchange.closed));
     this.onclose?.();
   }
 
-  private exchange(message: JSONRPCMessage, reader?: AnswerReader): Exchange {
-    const exchange = new Exchange(this.settings, message, reader);
+  private exchange(message: JSONRPCMessage, request?: JSONRPCRequest): Exchange {
+    const exchange = new Exchange(this.#settings, message, request);
     this.open.add(exchange);
     void exchange.closed.then(() => this.open.delete(exchange));
     return exchange;
@@ -386,10 +443,26 @@ export class UpstreamHttpTransport implements Transport {
   private async cancel(notice: JSONRPCMessage & { params?: { requestId?: unknown } }): Promise<void> {
     const call = this.calls.get(notice.params?.requestId as RequestId);
     if (call === undefined || !call.giveUp()) return;
-    const sending = this.exchange(notice);
-    const limit = setTimeout(() => sending.fail(), UPSTREAM_CANCEL_NOTICE_MS);
+    await this.notify(notice);
+    call.release();
+  }
+
+  /** A reply to a request from the server, when it is its turn. */
+  private async reply(message: JSONRPCMessage): Promise<void> {
+    if (this.replying < UPSTREAM_MAX_REPLIES) this.replying++;
+    else await new Promise<void>((resolve) => this.waiting.push(resolve));
+    if (this.closing === undefined) await this.notify(message);
+    // The next one takes this one's place.
+    const next = this.waiting.shift();
+    if (next === undefined) this.replying--;
+    else next();
+  }
+
+  /** Sends a message whose failure changes nothing, within {@link UPSTREAM_NOTICE_MS}. */
+  private async notify(message: JSONRPCMessage): Promise<void> {
+    const sending = this.exchange(message);
+    const limit = setTimeout(() => sending.fail(), UPSTREAM_NOTICE_MS);
     await sending.done.catch(() => {});
     clearTimeout(limit);
-    call.release();
   }
 }

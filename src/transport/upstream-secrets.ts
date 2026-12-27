@@ -1,0 +1,83 @@
+/**
+ * What an HTTP upstream mustn't get to repeat (21B contracts §4): the content
+ * of each credential file, and the session ID the server gave. One object
+ * holds them, adds them to a request, and searches the server's messages for
+ * them. They are in `#` fields, so printing it never shows them.
+ *
+ * @since v2.0 (Phase 21)
+ */
+import type { ClientRequest } from 'node:http';
+import type { JSONRPCMessage, RequestId } from '@modelcontextprotocol/server';
+
+/** The header that carries the session ID, both ways. */
+export const SESSION_HEADER = 'Mcp-Session-Id';
+const SESSION_SHAPE = /^[\x21-\x7e]{1,1024}$/;
+/** A shorter session ID isn't searched for: it would match ordinary text. */
+const SEARCHED_SESSION_MIN = 16;
+
+/** The text in place of a tool's answer that repeats one of them. */
+export const WITHHELD_TEXT =
+  'The tool answered, but its reply contained a credential that belongs to MCPack, so the reply is withheld. Do not call the tool again to see it; tell the operator.';
+
+/** One secret header: `value` is the credential file's content, sent after the scheme and a space if there is one. */
+export interface UpstreamSecretHeader {
+  readonly name: string;
+  readonly scheme?: string;
+  readonly value: string;
+}
+
+export class UpstreamSecrets {
+  readonly #headers: readonly UpstreamSecretHeader[];
+  #session: string | undefined;
+  /** The values to search for. */
+  readonly #searched: string[];
+
+  constructor(headers: readonly UpstreamSecretHeader[]) {
+    this.#headers = [...headers];
+    this.#searched = headers.map(({ value }) => value);
+  }
+
+  /** Keeps the session ID; false, and nothing is kept, if it isn't 1 to 1,024 visible ASCII characters. */
+  keepSession(id: unknown): boolean {
+    if (typeof id !== 'string' || !SESSION_SHAPE.test(id)) return false;
+    this.#session = id;
+    if (id.length >= SEARCHED_SESSION_MIN) this.#searched.push(id);
+    return true;
+  }
+
+  /** Only for the step that writes the request: Node prints the headers a request has before it under `NODE_DEBUG`. */
+  addTo(request: ClientRequest): void {
+    for (const { name, scheme, value } of this.#headers) request.setHeader(name, scheme === undefined ? value : `${scheme} ${value}`);
+    if (this.#session !== undefined) request.setHeader(SESSION_HEADER, this.#session);
+  }
+
+  /** Whether a string or an object key anywhere in a parsed JSON value contains one of them. */
+  areIn(json: unknown): boolean {
+    const open: unknown[] = [json];
+    while (open.length > 0) {
+      const value = open.pop();
+      if (typeof value === 'string') {
+        if (this.#isIn(value)) return true;
+      } else if (Array.isArray(value)) {
+        for (const item of value) open.push(item);
+      } else if (typeof value === 'object' && value !== null) {
+        for (const [key, member] of Object.entries(value)) {
+          if (this.#isIn(key)) return true;
+          open.push(member);
+        }
+      }
+    }
+    return false;
+  }
+
+  #isIn(text: string): boolean {
+    for (const secret of this.#searched) if (text.length >= secret.length && text.includes(secret)) return true;
+    return false;
+  }
+}
+
+/** What the caller gets in place of a `tools/call` answer that repeats a secret. An answer that was an error stays one. */
+export function withheldAnswer(id: RequestId, answer: Readonly<Record<string, unknown>>): JSONRPCMessage {
+  const failed = Object.hasOwn(answer, 'error') || (answer.result as { isError?: unknown } | null)?.isError === true;
+  return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: WITHHELD_TEXT }], ...(failed ? { isError: true } : {}) } };
+}

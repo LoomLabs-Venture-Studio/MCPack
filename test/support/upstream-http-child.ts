@@ -4,11 +4,14 @@
  * `node --import tsx upstream-http-child.ts '<ChildInput>'`
  */
 import { request } from 'node:https';
+import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import { UpstreamHttpTransport } from '../../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../../src/transport/upstream-http.js';
 
 export interface ChildInput {
   readonly transport: UpstreamHttpOptions;
+  /** Sent and awaited before anything else. */
+  readonly initialize?: JSONRPCMessage;
   /** Called and awaited first. */
   readonly tool: string;
   /** Called next, and still open when the transport is closed. */
@@ -28,6 +31,7 @@ export interface ChildResult {
 const input = JSON.parse(process.argv[2]!) as ChildInput;
 const transport = new UpstreamHttpTransport(input.transport);
 await transport.start();
+if (input.initialize !== undefined) await transport.send(input.initialize);
 let id = 0;
 const message = (name: string) => ({ jsonrpc: '2.0' as const, id: ++id, method: 'tools/call', params: { name } });
 const run = (name: string): Promise<string> =>
