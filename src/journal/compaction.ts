@@ -17,7 +17,9 @@
  * 1. Its first record is a `checkpoint` restatement linking to the replaced
  *    head (`prev`, `evidencePrev`), whose `nextHash` restates the active
  *    setting. Then every state key in key order, then the hold events some
- *    configured subscriber hasn't acknowledged.
+ *    configured subscriber hasn't acknowledged. When the first batch would
+ *    fill up before the carried list, the list comes right after the
+ *    restatement instead ({@link sealSnapshot}).
  * 2. It is written to {@link SNAPSHOT_TEMP_FILE} and `fsync`ed; the journal is
  *    hard-linked to {@link KEPT_FILE}; the snapshot is renamed over the
  *    journal; the directory is `fsync`ed. (A crash between the link and the
@@ -57,9 +59,10 @@
  * minus what it drops:
  * - closed plans, unless a dead letter refers to one (18-CARRY C7; RT-15);
  * - hold records made under a setting no longer active that are final and
- *   not carried (closed at a switch, or old tombstones no lookup can reach),
- *   with their grants, actions, dedupe entries and the operation records of
- *   their runs (ADR-004 decision 9; the 19-15 fix);
+ *   not carried (closed at a switch, approved plan holds, whose plans the
+ *   switch closed, or old tombstones: no lookup can reach any of them), with
+ *   their grants, actions, dedupe entries and the operation records of their
+ *   runs (ADR-004 decision 9; the 19-15 fix);
  * - old-key usage windows that are spent, with their carried entries (Q5);
  * - operation records past their retention (`keepUntil`), which the sweep
  *   deletes too (the 19-15 fix; ADR-001 §4.6);
@@ -92,6 +95,7 @@
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
+import { constants } from 'node:os';
 import { join } from 'node:path';
 import { canonicalise } from '../canonical.js';
 import type { Digest, HashAlg } from '../crypto/digest.js';
@@ -100,10 +104,11 @@ import { ANCHOR_KEY, readAnchorRecord, readLatestCheckpoint } from '../evidence/
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
 import { buildGateEvidence, evidenceKey } from '../state/records.js';
 import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
-import { CARRIED_KEY, digestOf, JournalChain, prepareRecord, recordBody, tagFits } from './chain.js';
+import { CARRIED_KEY, digestOf, JournalChain, JournalChainError, prepareRecord, recordBody, tagFits } from './chain.js';
 import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, UnchainedRecord } from './chain.js';
 import { refusedOnFence } from './duties.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
+import { JournalFailedError } from './fileops.js';
 import type { FileOps } from './fileops.js';
 import { encodeBatch, encodeRecord, JournalLimitError, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
@@ -162,6 +167,9 @@ export const COMPACTION_FREE_MARGIN_BYTES = 128 * 1024 * 1024;
 
 /** While low free space keeps skipping compaction, its warning repeats at most this often (gate time). @since v2.0 (Phase 19) */
 export const LOW_DISK_WARNING_MS = 60 * 60 * 1000;
+
+/** While compaction keeps failing, its warning repeats at most this often (gate time). @since v2.0 (Phase 21B) */
+export const FAILED_WARNING_MS = 60 * 60 * 1000;
 
 /** State keys whose deletion leaves sealed data in the journal's bytes (ADR-003 §5.3): requests, results, kept results. */
 export const SEALED_PREFIXES: readonly string[] = Object.freeze(['hold-request/', 'hold-result/', 'op/']);
@@ -415,15 +423,16 @@ export interface Snapshot {
 
 const CURSOR_PREFIX = 'outbox-cursor/';
 
-/** A hold record's status, plan, dedupe entry and its executions' operation records, or undefined for a value that isn't one. */
+/** Whether a hold record is live, its status, plan, dedupe entry and its executions' operation records, or undefined for a value that isn't one. */
 function holdOf(
   value: unknown,
-): { readonly status: string; readonly planId: string | null; readonly dedupeKey?: string; readonly executions: readonly string[] } | undefined {
+): { readonly live: boolean; readonly status: string; readonly planId: string | null; readonly dedupeKey?: string; readonly executions: readonly string[] } | undefined {
   if (!isObject(value) || typeof value['status'] !== 'string') return undefined;
   const executions = Array.isArray(value['executions'])
     ? value['executions'].flatMap((e) => (isObject(e) && typeof e['opKey'] === 'string' ? [e['opKey']] : []))
     : [];
   return {
+    live: value['kind'] === 'plan' ? value['status'] === 'pending' : LIVE_HOLD.has(value['status']),
     status: value['status'],
     planId: typeof value['planId'] === 'string' ? value['planId'] : null,
     ...(typeof value['dedupeKey'] === 'string' ? { dedupeKey: value['dedupeKey'] } : {}),
@@ -431,7 +440,10 @@ function holdOf(
   };
 }
 
-/** Hold statuses that can still change, or carry a dead letter (ADR-003 §5.10). */
+/**
+ * Call hold statuses that can still change, or carry a dead letter (ADR-003 §5.10). A plan hold is decided once and
+ * never runs: only a pending one is live, and an approved one is as final as a denied one.
+ */
 const LIVE_HOLD: ReadonlySet<string> = new Set(['pending', 'approved', 'executing', 'uncertain']);
 
 /** A window record (rolling cap, usage) has no bucket left in its window at `now`. */
@@ -474,8 +486,9 @@ export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snaps
       if (isObject(value) && value['status'] === 'closed' && !deadLetterPlans.has(String(value['id']))) drop.add(key);
     } else if (key.startsWith('hold/')) {
       const hold = holdOf(value);
-      // Made under a setting no longer active, final, and not carried: closed at a switch, or a tombstone no lookup reaches.
-      if (hold !== undefined && !LIVE_HOLD.has(hold.status) && !carried.has(key) && !stateFits(key, value, setting)) {
+      // Made under a setting no longer active, final, and not carried: closed at a switch, a plan hold approved before it,
+      // or a tombstone no lookup reaches. A live one is kept, and refused at the seal: every switch closes or carries it.
+      if (hold !== undefined && !hold.live && !carried.has(key) && !stateFits(key, value, setting)) {
         const d = key.slice('hold/'.length);
         drop.add(key);
         for (const other of [`hold-request/${d}`, `hold-result/${d}`, `hold-action/${d}`]) drop.add(other);
@@ -650,6 +663,13 @@ function stateFrame(record: { readonly seq: number; readonly prev: string; reado
  * frame parts; every other record is prepared here. The result is byte for
  * byte the same either way (`test/compaction.test.ts`, option B).
  *
+ * **The carried list goes in the first batch.** The chain lets only the batch
+ * that opens a file restate items under earlier settings, and excuses an old
+ * tag only once its item is listed (RT-16). In key order the list may fall in
+ * a later batch (over 4 MiB of holds and requests before it): then it goes
+ * right after the restatement. Every other snapshot stays in key order, so one
+ * an earlier build wrote is still rebuilt as it is ({@link checkBeforeJournal}).
+ *
  * @since v2.0 (Phase 19)
  */
 export function sealSnapshot(
@@ -668,6 +688,7 @@ export function sealSnapshot(
   /** The draft's parts of each record in `group` that used them (null for one prepared here). */
   let parts: (PreparedState | null)[] = [];
   let groupBytes = 0;
+  const carriedAt = records.findIndex((r) => r.kind === 'state' && r.key === CARRIED_KEY && carriedIds(r.value).size > 0);
   const flush = (): void => {
     if (group.length === 0) return;
     const first = chain.headSeq === 0;
@@ -684,7 +705,7 @@ export function sealSnapshot(
     parts = [];
     groupBytes = 0;
   };
-  for (const record of records) {
+  for (const [i, record] of records.entries()) {
     const drafted = record.kind === 'state' ? draft?.get(record.key) : undefined;
     let prepared: PreparedRecord;
     let bodyBytes: number;
@@ -699,6 +720,10 @@ export function sealSnapshot(
     }
     const bytes = frameBound(bodyBytes + 64);
     if (group.length > 0 && (group.length + 1 > MAX_RECORDS || groupBytes + bytes > MAX_PAYLOAD_BYTES)) {
+      if (batches.length === 0 && carriedAt >= i) {
+        const moved = [records[0]!, records[carriedAt]!, ...records.slice(1, carriedAt), ...records.slice(carriedAt + 1)];
+        return sealSnapshot(moved, head, setting, time, writer, draft);
+      }
       const last = parts.pop()!;
       flush();
       parts.push(last);
@@ -1088,6 +1113,35 @@ export function compactionLowDiskLine(freeBytes: number, journalBytes: number): 
   );
 }
 
+/**
+ * Why a compaction failed, for the operator: the chain rule that refused the
+ * snapshot, a file error's code, or `internal error`. Always one of a fixed
+ * set of names, never the error's own text, which can name a path or a record.
+ */
+function failureReason(error: unknown): string {
+  if (error instanceof JournalChainError) return `chain rule ${error.problem.kind}`;
+  const code = error instanceof JournalFailedError ? error.failure.code : isObject(error) ? error['code'] : undefined;
+  return typeof code === 'string' && Object.hasOwn(constants.errno, code) ? code : 'internal error';
+}
+
+/**
+ * The operator line when a due compaction failed **[DOCUMENTED]**. Logged at
+ * the first failure, then at most once every {@link FAILED_WARNING_MS} while
+ * it lasts (until 21B a failing compaction said nothing, so one that failed
+ * at every attempt went unnoticed); {@link COMPACTED_AGAIN_LINE} ends it.
+ *
+ * @since v2.0 (Phase 21B)
+ */
+export function compactionFailedLine(error: unknown): string {
+  return (
+    `MCPack: warning: the journal couldn't be compacted (${failureReason(error)}). It keeps growing, and deleted data stays in the file ` +
+    `until a compaction succeeds; MCPack keeps trying. See docs/journal.md (compaction).`
+  );
+}
+
+/** The operator line when a compaction succeeds after {@link compactionFailedLine} **[DOCUMENTED]**. @since v2.0 (Phase 21B) */
+export const COMPACTED_AGAIN_LINE = 'MCPack: the journal is compacted again.';
+
 /** The `mcpack/sink` position's evidenceSeq (19-09), 0 for none. */
 function sinkEvidenceSeq(value: unknown): number {
   return isObject(value) && isCount(value['evidenceSeq']) ? value['evidenceSeq'] : 0;
@@ -1115,6 +1169,8 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
   let warned = false;
   /** When the low-disk warning was last logged (gate time), or null when compaction last found room. */
   let lowDiskWarnedAt: number | null = null;
+  /** When the failed-compaction warning was last logged (gate time), or null once this copy compacted after it. */
+  let failedWarnedAt: number | null = null;
 
   /** The checkpoint store's latest seq (null: none), or undefined when it doesn't answer in time. */
   const latestSeq = async (): Promise<number | null | undefined> => {
@@ -1217,6 +1273,20 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     warned = false;
     const status = store.compactionStatus();
     if (compactionDue(status, options.gateNow(), options.sizeTrigger) === null) return;
+    try {
+      await compactNow(held, fence, status);
+    } catch (error: unknown) {
+      // Stopped, or the duty lost, while it ran: not a failure to report.
+      if (duty !== held) return;
+      const now = options.gateNow();
+      if (failedWarnedAt !== null && now - failedWarnedAt < FAILED_WARNING_MS) return;
+      log(compactionFailedLine(error));
+      failedWarnedAt = now;
+    }
+  };
+
+  /** A due compaction: skipped without room, else made. Throws when it fails; one another copy made first, or a lost duty, is an outcome. */
+  const compactNow = async (held: DutyHandle, fence: Readonly<Record<string, number>>, status: CompactionStatus): Promise<void> => {
     // Room for the snapshot (at most the journal's size) beyond D9's reserve. Without it the compaction is skipped,
     // which the operator hears about: once when it starts, then at most hourly while it lasts.
     const free = await store.freeBytes();
@@ -1241,6 +1311,10 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     });
     // Refused on the fence under the write lock: reported, as a refused commit is (carry 28).
     if (!outcome.done && outcome.reason === 'lost_duty') held.fenceRefused(fence);
+    if (outcome.done && failedWarnedAt !== null) {
+      log(COMPACTED_AGAIN_LINE);
+      failedWarnedAt = null;
+    }
   };
 
   const runTick = (): Promise<void> => {

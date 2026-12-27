@@ -20,7 +20,7 @@ import { SealCounter, SealLimitError, sealCounterKey } from '../src/crypto/seal.
 import { appendVerdict, checkpointDigest, readStartupAnchor } from '../src/evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
 import { holdKeyOf, requestKeyOf, stateSealCounterStore } from '../src/holds/hold-store.js';
-import { CARRIED_KEY, JournalChain, prepareRecord } from '../src/journal/chain.js';
+import { CARRIED_KEY, JournalChain, JournalChainError, prepareRecord } from '../src/journal/chain.js';
 import { batchChecksum } from '../src/journal/checksum.js';
 import { createFileDurably } from '../src/journal/dir.js';
 import { JournalWriter } from '../src/journal/writer.js';
@@ -34,11 +34,14 @@ import {
   checkBeforeJournal,
   COMPACT_AT_BYTES,
   compactionDue,
+  COMPACTED_AGAIN_LINE,
+  compactionFailedLine,
   compactionLowDiskLine,
   COMPACTION_INTERVAL_MS,
   COMPACTION_KEY,
   createCompactionDuty,
   draftSnapshot,
+  FAILED_WARNING_MS,
   KEPT_FILE,
   keptFileDeadline,
   keptFileNotDeletedLine,
@@ -59,12 +62,12 @@ import {
   WRITERS_KEY,
   WritersTally,
 } from '../src/journal/compaction.js';
-import type { CompactingStore, CompactionDuty, CompactionStatus, SizeTrigger } from '../src/journal/compaction.js';
+import type { CompactingStore, CompactionDuty, CompactionStatus, CompactOptions, CompactOutcome, SizeTrigger } from '../src/journal/compaction.js';
 import { dutyKey } from '../src/journal/duties.js';
 import type { DutyHandle } from '../src/journal/duties.js';
 import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
-import { createFileOps } from '../src/journal/fileops.js';
+import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { runStartupSwitch } from '../src/journal/switch.js';
 import type { JournalRecord } from '../src/journal/format.js';
@@ -2276,6 +2279,115 @@ describe('item 5: the size trigger compares the journal with its snapshot', () =
     expect(lines()).toHaveLength(3);
     expect(store.journalMetrics().compactions).toBe(1);
     await store.close();
+  });
+
+  /** A duty over `store` whose compactions `compact` stands in for, a day after the last one, and the lines it logs. */
+  async function failing(compact: (real: FileStateStore, o: CompactOptions) => Promise<CompactOutcome>, extra: Parameters<typeof storeOf>[1] = {}) {
+    const h = await home();
+    const store = storeOf(h, extra);
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    const stand: CompactingStore = {
+      catchUp: () => store.catchUp(), get: (k, o) => store.get(k, o), commit: (b) => store.commit(b), compactionStatus: () => store.compactionStatus(),
+      compact: (o) => compact(store, o), deleteKeptFile: (seq) => store.deleteKeptFile(seq), freeBytes: () => store.freeBytes(),
+    };
+    const lines: string[] = [];
+    const duty = createCompactionDuty({ store: stand, deployment: DEPLOYMENT, subscribers: () => [], gateNow: () => store.clock.now(), policyHash: POLICY, timers: false, log: (line) => lines.push(line) });
+    duty.start({ ...handle(), fenceRefused: () => undefined } as DutyHandle);
+    dayLater(h);
+    return { h, store, duty, lines };
+  }
+
+  it('a compaction that fails is logged at the first failure, then at most once an hour of gate time while it lasts; the first that succeeds says so once, and the next failure is logged at once', async () => {
+    let error: Error | null = Object.assign(new Error('mk.leak'), { code: 'EACCES' });
+    const { h, store, duty, lines } = await failing(async (real, o) => {
+      if (error !== null) throw error;
+      return real.compact(o);
+    });
+    const failed = compactionFailedLine(error);
+    await duty.tick();
+    expect(lines).toEqual([failed]);
+    h.clock.t += 5_000;
+    await duty.tick();
+    h.clock.t += FAILED_WARNING_MS - 5_001;
+    await duty.tick();
+    expect(lines).toEqual([failed]);
+    h.clock.t += 1;
+    await duty.tick();
+    expect(lines).toEqual([failed, failed]);
+    const again = error;
+    error = null;
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(1);
+    expect(lines).toEqual([failed, failed, COMPACTED_AGAIN_LINE]);
+    // A day on: a compaction with no failure before it says nothing, and a new failure is said at once.
+    for (const [n, next] of [[2, null], [2, again]] as const) {
+      error = next;
+      expect(await store.commit({ put: { 'test/more': n } })).toEqual({ ok: true });
+      await sinkAcked(store);
+      dayLater(h);
+      await duty.tick();
+      expect(store.journalMetrics().compactions).toBe(n);
+    }
+    expect(lines).toEqual([failed, failed, COMPACTED_AGAIN_LINE, failed]);
+    await store.close();
+  });
+
+  it('over the real store: a kept file that can\'t be linked is logged with its code, and the next look compacts', async () => {
+    const fault = faultFs();
+    const { store, duty, lines } = await failing((real, o) => real.compact(o), { fileOps: createFileOps(fault.raw) });
+    fault.fail('link', 'EACCES');
+    await duty.tick();
+    expect(lines).toEqual([expect.stringMatching(/^MCPack: warning: the journal couldn't be compacted \(EACCES\)\. /)]);
+    await duty.tick();
+    expect([store.journalMetrics().compactions, lines.length, lines[1]]).toEqual([1, 2, COMPACTED_AGAIN_LINE]);
+    await store.close();
+  });
+
+  it.each(['lost_duty', 'nothing', 'kept_waiting', 'unavailable'] as const)('a compaction that ends as %s is no failure: no line, before or after one', async (reason) => {
+    let outcome: CompactOutcome | null = { done: false, reason };
+    const { store, duty, lines } = await failing(async () => {
+      if (outcome === null) throw new Error('mk.leak');
+      return outcome;
+    });
+    await duty.tick();
+    expect(lines).toEqual([]);
+    outcome = null;
+    await duty.tick();
+    outcome = { done: false, reason };
+    await duty.tick();
+    expect(lines).toEqual([compactionFailedLine(undefined)]);
+    await store.close();
+  });
+
+  it('a compaction that fails while the duty stops (lost, or a shutdown) logs nothing', async () => {
+    let fail: ((error: Error) => void) | undefined;
+    const { store, duty, lines } = await failing(() => new Promise((_, reject) => void (fail = reject)));
+    const tick = duty.tick();
+    await vi.waitFor(() => expect(fail).toBeDefined());
+    const stopped = duty.stop('lost');
+    fail!(new Error('mk.leak'));
+    await Promise.all([tick, stopped]);
+    expect(lines).toEqual([]);
+    await store.close();
+  });
+
+  it('the failed-compaction lines [DOCUMENTED]: the reason is a chain rule, a file error\'s code or "internal error", never a key, an ID, a path or stored data', () => {
+    const mark = 'mk.leak';
+    const line = (why: string): string =>
+      `MCPack: warning: the journal couldn't be compacted (${why}). It keeps growing, and deleted data stays in the file until a compaction succeeds; MCPack keeps trying. See docs/journal.md (compaction).`;
+    const failure = (code: string) => new JournalFailedError({ op: 'fsync', code, message: `${mark} /${mark}/journal` });
+    const cases: [unknown, string][] = [
+      [new JournalChainError({ kind: 'tag', seq: 4_242, detail: `has a hash tag at seq 4242 (${mark})` }), 'chain rule tag'],
+      [new JournalChainError({ kind: 'carried', seq: 4_242, detail: mark }), 'chain rule carried'],
+      [Object.assign(new Error(`ENOSPC: ${mark}, open '/${mark}/journal.compact.tmp'`), { code: 'ENOSPC', path: `/${mark}` }), 'ENOSPC'],
+      [failure('EIO'), 'EIO'],
+      ...[failure(mark), Object.assign(new Error(mark), { code: mark, name: mark }), Object.assign(new Error(mark), { code: 5 }), new Error(mark), mark, undefined].map((e): [unknown, string] => [e, 'internal error']),
+    ];
+    for (const [error, why] of cases) expect(compactionFailedLine(error)).toBe(line(why));
+    expect(cases.map(([error]) => compactionFailedLine(error)).join('\n')).not.toMatch(/mk\.leak|4242/);
+    expect(COMPACTED_AGAIN_LINE).toBe('MCPack: the journal is compacted again.');
   });
 
   it('the low-disk line [DOCUMENTED]: free space, the journal\'s size, the 128 MiB compaction needs beyond it, the 64 MiB under which calls are refused, what to do, and how often it repeats', () => {
