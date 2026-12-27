@@ -459,7 +459,7 @@ export const DURABLE_PROFILE_ABOUT: Readonly<Record<LimitsProfile, string>> = Ob
 export const DURABLE_CI_LIMITS_DECISION =
   'board, 2026-12-26: under ci only, D-19-08’s 2 × fsync_p99 is the disk’s p99 during the cell’s own runs, and flushes per call are limited';
 /**
- * The `ci` profile’s flushes-per-call limit by N: 1.5 × what five CI runs record
+ * The `ci` profile’s flushes-per-call limit by N: 1.5 × what six CI runs record
  * (1.0 at N=1, 0.031–0.032 at N=32), so normal variation passes and a doubling fails.
  */
 export const CI_FLUSHES_PER_CALL: Readonly<Record<number, number>> = Object.freeze({ 1: 1.5, 32: 0.046 });
