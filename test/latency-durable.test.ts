@@ -260,6 +260,18 @@ describe('LD-1: under ci the allowance is the disk’s during each cell’s own 
     expect(j.verdicts.G0d[1]).not.toHaveProperty('flushesPerCall');
   });
 
+  it('LD-1: a CI run recorded on a slow disk (G0′d, N=32, 15 repetitions)', () => {
+    const b1 = [9.683, 8.892, 10.004, 8.549, 9.346, 10.835, 9.022, 9.901, 9.255, 10.606, 10.24, 8.698, 8.616, 9.372, 9.81];
+    const g0d = [119.901, 241.571, 25.408, 36.293, 39.715, 162.127, 204.992, 159.814, 75.251, 64.76, 107.094, 98.311, 26.754, 152.505, 96.407];
+    // Every repetition recorded 0.031 flushes a call. It did not record the fsync's own time, so the disk's p99 here is made up.
+    const judge = (disk: number) =>
+      judgeDurable('ci', 9.2184, (v, c) => (c === 32 && v === 'G0d' ? g0d : b1), FULL, false, new Map(), cellRunsOf(() => disk, (c) => (c === 1 ? 1 : 0.031)))
+        .verdicts.G0d[1]!;
+    // The allowance it was judged with, 2 x the idle disk's 9.2 ms, fails it; its p99s need a disk p99 past 40 ms.
+    expect(judge(9.2184).status).toBe('FAIL');
+    expect(judge(45).status).toBe('PASS');
+  });
+
   it('LD-1: the cell’s line has every repetition’s figures', () => {
     const reps = [0, 1].map((rep) => ({ rep, p99: 10 + rep, baselineP99: 1 + rep, diskFsyncP99Ms: 3 + rep, flushP99Ms: 5 + rep, flushesPerCall: 0.031 }));
     expect(cellLine('G0′d N=32', 57, reps)).toBe(
