@@ -95,6 +95,7 @@
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
+import { constants } from 'node:os';
 import { join } from 'node:path';
 import { canonicalise } from '../canonical.js';
 import type { Digest, HashAlg } from '../crypto/digest.js';
@@ -103,10 +104,11 @@ import { ANCHOR_KEY, readAnchorRecord, readLatestCheckpoint } from '../evidence/
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
 import { buildGateEvidence, evidenceKey } from '../state/records.js';
 import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
-import { CARRIED_KEY, digestOf, JournalChain, prepareRecord, recordBody, tagFits } from './chain.js';
+import { CARRIED_KEY, digestOf, JournalChain, JournalChainError, prepareRecord, recordBody, tagFits } from './chain.js';
 import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, UnchainedRecord } from './chain.js';
 import { refusedOnFence } from './duties.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
+import { JournalFailedError } from './fileops.js';
 import type { FileOps } from './fileops.js';
 import { encodeBatch, encodeRecord, JournalLimitError, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
@@ -165,6 +167,9 @@ export const COMPACTION_FREE_MARGIN_BYTES = 128 * 1024 * 1024;
 
 /** While low free space keeps skipping compaction, its warning repeats at most this often (gate time). @since v2.0 (Phase 19) */
 export const LOW_DISK_WARNING_MS = 60 * 60 * 1000;
+
+/** While compaction keeps failing, its warning repeats at most this often (gate time). @since v2.0 (Phase 21B) */
+export const FAILED_WARNING_MS = 60 * 60 * 1000;
 
 /** State keys whose deletion leaves sealed data in the journal's bytes (ADR-003 §5.3): requests, results, kept results. */
 export const SEALED_PREFIXES: readonly string[] = Object.freeze(['hold-request/', 'hold-result/', 'op/']);
@@ -1108,6 +1113,35 @@ export function compactionLowDiskLine(freeBytes: number, journalBytes: number): 
   );
 }
 
+/**
+ * Why a compaction failed, for the operator: the chain rule that refused the
+ * snapshot, a file error's code, or `internal error`. Always one of a fixed
+ * set of names, never the error's own text, which can name a path or a record.
+ */
+function failureReason(error: unknown): string {
+  if (error instanceof JournalChainError) return `chain rule ${error.problem.kind}`;
+  const code = error instanceof JournalFailedError ? error.failure.code : isObject(error) ? error['code'] : undefined;
+  return typeof code === 'string' && Object.hasOwn(constants.errno, code) ? code : 'internal error';
+}
+
+/**
+ * The operator line when a due compaction failed **[DOCUMENTED]**. Logged at
+ * the first failure, then at most once every {@link FAILED_WARNING_MS} while
+ * it lasts (until 21B a failing compaction said nothing, so one that failed
+ * at every attempt went unnoticed); {@link COMPACTED_AGAIN_LINE} ends it.
+ *
+ * @since v2.0 (Phase 21B)
+ */
+export function compactionFailedLine(error: unknown): string {
+  return (
+    `MCPack: warning: the journal couldn't be compacted (${failureReason(error)}). It keeps growing, and deleted data stays in the file ` +
+    `until a compaction succeeds; MCPack keeps trying. See docs/journal.md (compaction).`
+  );
+}
+
+/** The operator line when a compaction succeeds after {@link compactionFailedLine} **[DOCUMENTED]**. @since v2.0 (Phase 21B) */
+export const COMPACTED_AGAIN_LINE = 'MCPack: the journal is compacted again.';
+
 /** The `mcpack/sink` position's evidenceSeq (19-09), 0 for none. */
 function sinkEvidenceSeq(value: unknown): number {
   return isObject(value) && isCount(value['evidenceSeq']) ? value['evidenceSeq'] : 0;
@@ -1135,6 +1169,8 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
   let warned = false;
   /** When the low-disk warning was last logged (gate time), or null when compaction last found room. */
   let lowDiskWarnedAt: number | null = null;
+  /** When the failed-compaction warning was last logged (gate time), or null once this copy compacted after it. */
+  let failedWarnedAt: number | null = null;
 
   /** The checkpoint store's latest seq (null: none), or undefined when it doesn't answer in time. */
   const latestSeq = async (): Promise<number | null | undefined> => {
@@ -1237,6 +1273,20 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     warned = false;
     const status = store.compactionStatus();
     if (compactionDue(status, options.gateNow(), options.sizeTrigger) === null) return;
+    try {
+      await compactNow(held, fence, status);
+    } catch (error: unknown) {
+      // Stopped, or the duty lost, while it ran: not a failure to report.
+      if (duty !== held) return;
+      const now = options.gateNow();
+      if (failedWarnedAt !== null && now - failedWarnedAt < FAILED_WARNING_MS) return;
+      log(compactionFailedLine(error));
+      failedWarnedAt = now;
+    }
+  };
+
+  /** A due compaction: skipped without room, else made. Throws when it fails; one another copy made first, or a lost duty, is an outcome. */
+  const compactNow = async (held: DutyHandle, fence: Readonly<Record<string, number>>, status: CompactionStatus): Promise<void> => {
     // Room for the snapshot (at most the journal's size) beyond D9's reserve. Without it the compaction is skipped,
     // which the operator hears about: once when it starts, then at most hourly while it lasts.
     const free = await store.freeBytes();
@@ -1261,6 +1311,10 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     });
     // Refused on the fence under the write lock: reported, as a refused commit is (carry 28).
     if (!outcome.done && outcome.reason === 'lost_duty') held.fenceRefused(fence);
+    if (outcome.done && failedWarnedAt !== null) {
+      log(COMPACTED_AGAIN_LINE);
+      failedWarnedAt = null;
+    }
   };
 
   const runTick = (): Promise<void> => {
