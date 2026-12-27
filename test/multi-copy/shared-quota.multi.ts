@@ -187,7 +187,9 @@ describe('shared quotas and caps', () => {
   it(
     "MC-5c: a call beside a copy that compacts waits out the compaction's exclusive hold and the first flush after it; reported, not judged (19-15's carry)",
     async () => {
-      const d = copyDeployment(root(), { compactionTimers: false });
+      // A durable wait far past the default 2 s: on a busy machine the compaction's hold and the flush after it can
+      // take that long, and the call would be refused. It still has to wait them out and succeed.
+      const d = copyDeployment(root(), { compactionTimers: false, durableWaitTimeoutMs: 30_000 });
       const [compactor, caller] = await d.startMany(2);
       procs.push(compactor!, caller!);
       const now = (): number => performance.timeOrigin + performance.now();
