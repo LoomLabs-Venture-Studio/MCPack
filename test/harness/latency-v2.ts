@@ -123,7 +123,12 @@
  * run, alternating order, 15 paired repetitions, full-length runs, by the
  * board method. Each limit is the profile's Phase 18 limit for G0′ or Gp′
  * plus 2 × the session's fsync_p99 (`--limits board`, the default: the
- * judged limits on the board's machine; `ci`: the runners' ceilings). F is
+ * judged limits on the board's machine; `ci`: the runners' ceilings). Under
+ * `ci` (board, 2026-12-26) F is instead the disk's during each cell's own
+ * runs: the median of their p99s of the journal's `fsync` alone (the event
+ * loop's idle time while it runs, so MCPack's own work never counts). A cell
+ * over its flushes-per-call limit fails too, and the log has a line per cell
+ * with every repetition's figures. Otherwise F is
  * the median of two fsync references (fsync-reference.ts, at least 1,000
  * samples each in a full run), one before and one after the session, in the
  * session's directory: a fresh folder under `--dir D` (default the OS temp
@@ -139,7 +144,8 @@
  * and N counts the journal's `stat` calls by caller: 19-08's miss catch-up
  * (reported, never paired). Every run records its clock drift (18-20).
  * `--no-copies` skips both copies cells; `--stub-beyond-limit-ms N` makes
- * every journal `fsync` of G0′d wait that run's limit plus N ms (the
+ * every journal `fsync` of G0′d wait that run's limit plus N ms (under `ci`,
+ * every journal write keeps the main thread busy that long instead; the
  * self-test, LD-4, CTO decision 3: G0′d only; Gp′d runs unstubbed, its stub
  * wiring and verdict path being the same code, checked in process by LD-4;
  * a stub run skips the miss catch-up probe). Durable mode writes no report
@@ -200,7 +206,9 @@ import type { PairedSummary } from './stats.js';
 import {
   DEFAULT_LIMITS_PROFILE,
   DURABLE_CONC,
+  DURABLE_CI_LIMITS_DECISION,
   DURABLE_LIMITS_DECISION,
+  cellLine,
   DURABLE_PROFILE_ABOUT,
   DURABLE_VARIANTS,
   GATED_CONC,
@@ -210,7 +218,6 @@ import {
   LIMITS_PROFILE_ABOUT,
   durableCellKey,
   durableJudgeability,
-  durableLimit,
   environmentLine,
   gatedLimit,
   gatedPlan,
@@ -1036,6 +1043,9 @@ interface DurableRun {
   readonly eldMaxMs: number | null;
   readonly driftPpm: number;
   readonly fsyncStubMs: number;
+  /** `ci` only: the write stub (self-test) and the run's disk fsync p99. */
+  readonly writeStubMs?: number;
+  readonly diskFsyncP99Ms?: number;
   readonly journal: JournalSummary | null;
   readonly flushesPerCall: number | null;
 }
@@ -1152,7 +1162,12 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         : 'skipped (--no-copies)',
       fsyncReferenceSamples: samples,
       directory: { filesystem: directory.name, statfsType: directory.type, path: 'not recorded' },
-      ...(STUB_BEYOND_LIMIT_MS > 0 ? { stubBeyondLimitMs: STUB_BEYOND_LIMIT_MS, stubNote: 'self-test (LD-4): every journal fsync of G0′d waits its run’s limit plus this (Gp′d runs unstubbed); not a measurement of MCPack' } : {}),
+      ...(STUB_BEYOND_LIMIT_MS > 0
+        ? {
+            stubBeyondLimitMs: STUB_BEYOND_LIMIT_MS,
+            stubNote: `self-test (LD-4): every journal ${LIMITS_PROFILE === 'ci' ? 'write of G0′d keeps the main thread busy' : 'fsync of G0′d waits'} its run’s limit plus this (Gp′d runs unstubbed); not a measurement of MCPack`,
+          }
+        : {}),
       plannedRuns: plan.length + probeRuns,
       ...(LIMITS_PROFILE === 'board' && !QUICK && process.version !== BOARD_NODE
         ? { nodeNote: `the board method runs Node ${BOARD_NODE}; this run used ${process.version}` }
@@ -1199,7 +1214,11 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       const runDir = join(sessionDir, `run-${seq}`);
       mkdirSync(runDir, { mode: 0o700 });
       try {
-        const fsyncStubMs = statProbe ? 0 : stubFor(key.variant, key.conc);
+        // Under ci a slow fsync is allowed for, so the self-test stub slows MCPack's own write instead.
+        const stubMs = statProbe ? 0 : stubFor(key.variant, key.conc);
+        const ci = LIMITS_PROFILE === 'ci';
+        const fsyncStubMs = ci ? 0 : stubMs;
+        const writeStubMs = ci && stubMs > 0 ? stubMs : undefined;
         const spec: DurableRunSpec = {
           workload: key.variant === 'Gpd' ? 'Wg' : 'W1',
           layer: 'L1',
@@ -1209,12 +1228,12 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
           warm: WARM,
           measured: MEASURED,
           identity: identityFor(),
-          durable: { dir: runDir, fsyncStubMs, statProbe },
+          durable: { dir: runDir, fsyncStubMs, statProbe, ...(ci ? { timeDisk: true } : {}), ...(writeStubMs === undefined ? {} : { writeStubMs }) },
         };
         const asRun = spec as unknown as RunSpec;
         let r: RunRecord;
         try {
-          r = await runChild(asRun, seq, execArgv, CHILD_PATH, { ...keep, timeoutMs: durableTimeoutMs(fsyncStubMs), environment: true });
+          r = await runChild(asRun, seq, execArgv, CHILD_PATH, { ...keep, timeoutMs: durableTimeoutMs(stubMs), environment: true });
         } catch (error: unknown) {
           if (error instanceof EnvironmentRefusalError) return { run: null, refusal: error.refusal };
           throw error;
@@ -1229,6 +1248,8 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
             variant: key.variant,
             driftPpm: drift.ppm,
             fsyncStubMs,
+            ...(writeStubMs === undefined ? {} : { writeStubMs }),
+            ...(ci ? { diskFsyncP99Ms: finite(fields.diskFsyncP99Ms, `${label} diskFsyncP99Ms`) } : {}),
             journal,
             flushesPerCall: r3(journal.flushes / (WARM + MEASURED)),
           },
@@ -1286,7 +1307,9 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
             `${run.throughputPerSec}/s (process ${run.processWallMs} ms)` +
             (run.journal === null ? '' : `, ${run.flushesPerCall} flushes a call, flush p99 ${run.journal.flushP99Ms} ms`) +
             eldNote(run) +
-            (run.fsyncStubMs > 0 ? ` [stub ${run.fsyncStubMs} ms per fsync]` : ''),
+            (run.diskFsyncP99Ms === undefined ? '' : `, disk fsync p99 ${run.diskFsyncP99Ms} ms`) +
+            (run.fsyncStubMs > 0 ? ` [stub ${run.fsyncStubMs} ms per fsync]` : '') +
+            (run.writeStubMs === undefined ? '' : ` [stub ${run.writeStubMs} ms per write]`),
         );
         continue;
       }
@@ -1367,7 +1390,10 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       const line = environmentLine(`${DURABLE_LABEL[r.variant]} N=${r.conc}`, r.rep, r.refusal);
       invalid.set(key, invalid.has(key) ? `${invalid.get(key)!}; ${line}` : line);
     }
-    const judgement = judgeDurable(LIMITS_PROFILE, fsyncP99Ms, p99s, judgeability, QUICK, invalid);
+    const runsOf = (variant: 'B1' | DurableVariant, conc: number) => runs.filter((r) => r.variant === variant && r.conc === conc).sort((a, b) => a.rep - b.rep);
+    const judgement = judgeDurable(LIMITS_PROFILE, fsyncP99Ms, p99s, judgeability, QUICK, invalid, runsOf);
+    const ciProfile = LIMITS_PROFILE === 'ci';
+    const cellOfVerdict = (variant: DurableVariant, conc: number): DurableCell => judgement.verdicts[variant].find((v) => v.conc === conc)!;
     const twoCopy: TwoCopyCell[] = COPIES
       ? DURABLE_CONC.map((conc) =>
           twoCopyCell({
@@ -1376,7 +1402,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
             oneCopy: invalid.has(durableCellKey('G0d', conc)) ? null : p99s('G0d', conc),
             b1: p99s('B1', conc),
             fsyncP99Ms,
-            oneCopyLineMs: durableLimit(LIMITS_PROFILE, 'G0d', conc, fsyncP99Ms),
+            oneCopyLineMs: cellOfVerdict('G0d', conc).limitMs,
             reps: REPS,
           }),
         )
@@ -1396,6 +1422,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       fsyncP99Ms: v.fsyncP99Ms,
       blocking: true,
       verdict: v.status,
+      ...(v.flushesPerCall === undefined ? {} : { flushesPerCall: v.flushesPerCall, flushesPerCallLimit: v.flushesLimit }),
       ...(v.note === null ? {} : { note: v.note }),
           };
     const describeCopies = (c: TwoCopyCell) => ({
@@ -1450,7 +1477,8 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       ...(['B1', ...DURABLE_VARIANTS] as const).flatMap((v) => DURABLE_CONC.map((c) => [`${v}@${c}`, cellOf(v, c)] as const)),
       ...twoCopy.map((c) => [`two-copy@${c.conc}`, { pooledP99Median: r3(median(c.pairs.map((p) => p.twoCopyP99))) }] as const),
     ]);
-    const limitsMs = (variant: DurableVariant) => Object.fromEntries(DURABLE_CONC.map((c) => [`N=${c}`, r3(durableLimit(LIMITS_PROFILE, variant, c, fsyncP99Ms))]));
+    const limitsMs = (variant: DurableVariant) => Object.fromEntries(judgement.verdicts[variant].map((v) => [`N=${v.conc}`, r3(v.limitMs)]));
+    const allowance = ciProfile ? 'the disk’s fsync p99 during the cell’s own runs' : 'the session\'s fsync_p99';
     const out = {
       quick: QUICK,
       mode: 'durable',
@@ -1458,12 +1486,13 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       protocol: PROTOCOL,
       rule:
         'PASS only if the upper bound of the exact Wilcoxon 95% CI of the Hodges–Lehmann paired p99 difference (variant − B1′, W1/Wg, L1) ' +
-        `is within the ${LIMITS_PROFILE} durable limit: the Phase 18 limit of G0′ (for G0′d) or Gp′ (for Gp′d) at that N plus 2 × the session's fsync_p99; ` +
+        `is within the ${LIMITS_PROFILE} durable limit: the Phase 18 limit of G0′ (for G0′d) or Gp′ (for Gp′d) at that N plus 2 × ${allowance}; ` +
+        (ciProfile ? 'a cell over its flushes-per-call limit fails too; ' : '') +
         'G0′d and Gp′d both block (a FAIL of either exits 1). The copies cells are reported, never judged (D-19-45)',
       limits: {
         profile: LIMITS_PROFILE,
         about: DURABLE_PROFILE_ABOUT[LIMITS_PROFILE],
-        decision: DURABLE_LIMITS_DECISION,
+        decision: ciProfile ? `${DURABLE_LIMITS_DECISION}; ${DURABLE_CI_LIMITS_DECISION}` : DURABLE_LIMITS_DECISION,
         fsyncP99Ms,
         G0d_ms: limitsMs('G0d'),
         Gpd_ms: limitsMs('Gpd'),
@@ -1511,11 +1540,11 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         judgement.verdicts[variant].map((v) => {
           if (isInvalidCell(v)) {
             const why = v.note.replaceAll('invalid: environment: ', '');
-            return `| ${DURABLE_LABEL[variant]} | ${LIMITS_PROFILE} | N=${v.conc} | ${fsyncP99Ms} | ${r3(v.limitMs)} | none | none | invalid: environment (${why}) |`;
+            return `| ${DURABLE_LABEL[variant]} | ${LIMITS_PROFILE} | N=${v.conc} | ${v.fsyncP99Ms} | ${r3(v.limitMs)} | none | none | invalid: environment (${why}) |`;
           }
           const ci = v.summary.ci.bounded ? `${r3(v.summary.ci.lower!)}–${r3(v.summary.ci.upper!)}` : `unbounded (n=${v.summary.n})`;
           const verdict = v.status === 'not judged' ? `not judged: ${v.note ?? ''}` : v.status;
-          return `| ${DURABLE_LABEL[variant]} | ${LIMITS_PROFILE} | N=${v.conc} | ${fsyncP99Ms} | ${r3(v.limitMs)} | ${r3(v.summary.hodgesLehmann)} | ${ci} | ${verdict} |`;
+          return `| ${DURABLE_LABEL[variant]} | ${LIMITS_PROFILE} | N=${v.conc} | ${v.fsyncP99Ms} | ${r3(v.limitMs)} | ${r3(v.summary.hodgesLehmann)} | ${ci} | ${verdict} |`;
         }),
       ),
     ];
@@ -1549,17 +1578,25 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
 
     // ── Summary lines ──
     const verdictLine = (variant: DurableVariant, vs: readonly DurableCell[]): string =>
-      `durable ${DURABLE_LABEL[variant]} − B1′ (blocking, ${LIMITS_PROFILE} limits + 2 × fsync_p99 ${fsyncP99Ms} ms): ` +
+      `durable ${DURABLE_LABEL[variant]} − B1′ (blocking, ${LIMITS_PROFILE} limits + 2 × ${ciProfile ? 'each cell’s disk fsync p99' : `fsync_p99 ${fsyncP99Ms} ms`}): ` +
       vs
         .map((v) => {
           if (isInvalidCell(v)) return `N=${v.conc}: invalid: environment (limit ${r3(v.limitMs)} ms)`;
           const ci = v.summary.ci.bounded ? `95% CI ${r3(v.summary.ci.lower!)}–${r3(v.summary.ci.upper!)}` : `95% CI unbounded at n=${v.summary.n}`;
-          return `N=${v.conc}: HL ${r3(v.summary.hodgesLehmann)} ms (${ci}; limit ${r3(v.limitMs)} ms) ${v.status}`;
+          const flushes = v.flushesPerCall === undefined ? '' : `; ${v.flushesPerCall} flushes a call, limit ${v.flushesLimit}`;
+          return `N=${v.conc}: HL ${r3(v.summary.hodgesLehmann)} ms (${ci}; limit ${r3(v.limitMs)} ms${flushes}) ${v.status}`;
         })
         .join('; ');
     console.log(`client transport: ${CLIENT_TRANSPORT}`);
     console.log(verdictLine('G0d', judgement.verdicts.G0d));
     console.log(verdictLine('Gpd', judgement.verdicts.Gpd));
+    for (const variant of ciProfile ? DURABLE_VARIANTS : []) {
+      for (const v of judgement.verdicts[variant]) {
+        const baseline = new Map(runsOf('B1', v.conc).map((r) => [r.rep, r.p99]));
+        const reps = runsOf(variant, v.conc).map((r) => ({ ...r, baselineP99: baseline.get(r.rep)!, flushP99Ms: r.journal!.flushP99Ms }));
+        console.log(cellLine(`${DURABLE_LABEL[variant]} N=${v.conc}`, r3(v.limitMs), reps));
+      }
+    }
     // Option B: one line per refused judged run; a FAIL elsewhere still exits 1, invalid cells alone exit ENVIRONMENT_EXIT_CODE.
     for (const r of refusals) console.log(environmentLine(`${DURABLE_LABEL[r.variant]} N=${r.conc}`, r.rep, r.refusal));
     if (!judgeability.judged) console.log(`not judged: ${judgeability.reasons.join('; ')}`);

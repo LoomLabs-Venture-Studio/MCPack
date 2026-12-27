@@ -30,6 +30,8 @@ import type { IssuerServer } from './support/identity-kit.js';
 import {
   BOARD_LIMITS,
   CI_LIMITS,
+  cellDiskP99,
+  cellLine,
   DURABLE_BASE,
   DURABLE_CONC,
   JUDGED_FSYNC_SAMPLES,
@@ -45,7 +47,7 @@ import {
   readEnvironmentRefusal,
   stubDelayBeyondLimit,
 } from './harness/latency-gated.js';
-import type { LimitsProfile } from './harness/latency-gated.js';
+import type { DurableRunFigures, LimitsProfile } from './harness/latency-gated.js';
 import {
   BUSY_IDLE_REPS,
   analyseCopies,
@@ -58,7 +60,7 @@ import {
 } from './harness/latency-copies.js';
 import type { CopiesAnalysis, CopyResult } from './harness/latency-copies.js';
 import { REFERENCE_SAMPLES, sessionFsyncP99 } from './harness/fsync-reference.js';
-import { ENDPOINT, ENVIRONMENT_EXIT_CODE, closedLoop, makeBare, makeDurableNoPlan, r3 } from './harness/latency-variants.js';
+import { ENDPOINT, ENVIRONMENT_EXIT_CODE, closedLoop, makeBare, makeDurableNoPlan, r3, slowFsyncRawFs, timedFsyncRawFs } from './harness/latency-variants.js';
 import type { DurableVariant } from './harness/latency-variants.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -139,6 +141,7 @@ describe('LD-1: durable limits (Q4 (a)) and the verdict', () => {
       board: { G0d: { 1: 1, 32: 2 }, Gpd: { 1: 1.5, 32: 20 } },
       ci: { G0d: { 1: 50, 32: 50 }, Gpd: { 1: 150, 32: 150 } },
     };
+    // durableLimit is the arithmetic both profiles share; which F the ci profile gives it is below.
     for (const F of [0.188, 7.793, 30]) {
       for (const profile of ['board', 'ci'] as const) {
         for (const variant of ['G0d', 'Gpd'] as const) {
@@ -183,7 +186,7 @@ describe('LD-1: durable limits (Q4 (a)) and the verdict', () => {
       [32, 3, 'PASS'],
     ]);
     expect(board.exitCode).toBe(1);
-    expect(judgeDurable('ci', 0.5, gpdFails, FULL, false).exitCode).toBe(0);
+    expect(judgeDurable('ci', 0.5, gpdFails, FULL, false, new Map(), cellRunsOf()).exitCode).toBe(0);
     // G0′d alone past its limit fails too.
     expect(judgeDurable('board', 0.5, runsWith({ G0d: { 1: 2.5, 32: 1 }, Gpd: { 1: 1, 32: 5 } }), FULL, false).exitCode).toBe(1);
   });
@@ -193,6 +196,104 @@ describe('LD-1: durable limits (Q4 (a)) and the verdict', () => {
     expect(sessionFsyncP99([{ p99Ms: 9 }, { p99Ms: 1 }, { p99Ms: 4 }])).toBe(4);
     expect(() => sessionFsyncP99([])).toThrow(/at least one reference/);
     expect(() => sessionFsyncP99([{ p99Ms: 0 }])).toThrow(/finite number above 0/);
+  });
+});
+
+/** Each repetition's disk p99 and flushes per call, by cell. */
+const cellRunsOf =
+  (disk: (variant: DurableVariant, conc: number, rep: number) => number | undefined = () => 0.5, flushes = (conc: number): number => (conc === 1 ? 1 : 0.031)) =>
+  (variant: DurableVariant, conc: number): DurableRunFigures[] =>
+    // The journal's flush time is there too, as on a real run; it must never be the allowance.
+    Array.from({ length: REPS }, (_, rep) => ({ diskFsyncP99Ms: disk(variant, conc, rep), flushP99Ms: 500, flushesPerCall: flushes(conc) }));
+
+describe('LD-1: under ci the allowance is the disk’s during each cell’s own runs (board, 2026-12-26)', () => {
+  /** G0′d at N=32 adds 80 ms: past 50 ms plus 2 × a quiet disk, within 50 ms plus 2 × a 20 ms one. */
+  const slow = runsWith({ G0d: { 1: 1, 32: 80 }, Gpd: { 1: 1, 32: 5 } });
+  const slowDisk = cellRunsOf((variant, conc, rep) => (variant === 'G0d' && conc === 32 ? 20 + rep * 0.01 : 0.5));
+
+  it('LD-1: each cell has its own F, the median of its repetitions’ disk p99s', () => {
+    const j = judgeDurable('ci', 0.5, slow, FULL, false, new Map(), slowDisk);
+    expect(j.verdicts.G0d.map((v) => [v.conc, r3(v.limitMs), v.status])).toEqual([
+      [1, 51, 'PASS'],
+      [32, 90.14, 'PASS'],
+    ]);
+    expect(j.verdicts.Gpd.map((v) => r3(v.limitMs))).toEqual([151, 151]);
+    expect(j.exitCode).toBe(0);
+    // The same runs on a quiet disk fail, whatever the session's reference says.
+    expect(judgeDurable('ci', 20, slow, FULL, false, new Map(), cellRunsOf()).exitCode).toBe(1);
+  });
+
+  it('LD-1: a missing or unusable disk figure fails loudly', () => {
+    for (const bad of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const runs = cellRunsOf((_v, _c, rep) => (rep === 3 ? bad : 1));
+      expect(() => judgeDurable('ci', 0.5, slow, FULL, false, new Map(), runs)).toThrow(/disk fsync p99 needs a finite number above 0/);
+    }
+    expect(() => judgeDurable('ci', 0.5, slow, FULL, false)).toThrow(/needs each cell’s own runs/);
+    expect(() => judgeDurable('ci', 0.5, slow, FULL, false, new Map(), () => [])).toThrow(/finite number above 0/);
+  });
+
+  it('LD-1: flushes per call doubled fail the cell, though its latency is within the limit', () => {
+    const fine = runsWith({ G0d: { 1: 0.5, 32: 1 }, Gpd: { 1: 1, 32: 5 } });
+    // The most the recorded runs show passes.
+    expect(judgeDurable('ci', 0.5, fine, FULL, false, new Map(), cellRunsOf(undefined, (c) => (c === 1 ? 1 : 0.032))).exitCode).toBe(0);
+    for (const conc of [1, 32]) {
+      const doubled = cellRunsOf(undefined, (c) => (c === 1 ? 1 : 0.031) * (c === conc ? 2 : 1));
+      const j = judgeDurable('ci', 0.5, fine, FULL, false, new Map(), doubled);
+      expect(j.exitCode).toBe(1);
+      for (const v of [...j.verdicts.G0d, ...j.verdicts.Gpd]) expect(v.status).toBe(v.conc === conc ? 'FAIL' : 'PASS');
+      expect(j.verdicts.G0d.find((v) => v.conc === conc)!.note).toMatch(/flushes a call, over the limit/);
+      // board has no such limit.
+      expect(judgeDurable('board', 0.5, fine, FULL, false, new Map(), doubled).exitCode).toBe(0);
+    }
+  });
+
+  it('LD-1: board takes the session’s F and never reads the cells’ runs', () => {
+    const unread = (): never => {
+      throw new Error('read');
+    };
+    const j = judgeDurable('board', 0.5, slow, FULL, false, new Map(), unread);
+    expect(j).toStrictEqual(judgeDurable('board', 0.5, slow, FULL, false));
+    expect(j.verdicts.G0d.map((v) => [v.limitMs, v.status])).toEqual([
+      [2, 'PASS'],
+      [3, 'FAIL'],
+    ]);
+    expect(j.verdicts.G0d[1]).not.toHaveProperty('flushesPerCall');
+  });
+
+  it('LD-1: the cell’s line has every repetition’s figures', () => {
+    const reps = [0, 1].map((rep) => ({ rep, p99: 10 + rep, baselineP99: 1 + rep, diskFsyncP99Ms: 3 + rep, flushP99Ms: 5 + rep, flushesPerCall: 0.031 }));
+    expect(cellLine('G0′d N=32', 57, reps)).toBe(
+      'cell G0′d N=32 (limit 57 ms), reps 0 1 | p99 10 11 | B1′ p99 1 2 | disk fsync p99 3 4 | journal flush p99 5 6 | flushes a call 0.031 0.031',
+    );
+  });
+});
+
+describe('LD-1: the disk’s time is the fsync alone', () => {
+  const busy = (ms: number): void => {
+    const until = performance.now() + ms;
+    while (performance.now() < until);
+  };
+  /** A RawFs that touches no disk: fsync is a `ms` timer, during which `meanwhile` runs on the main thread. */
+  const timed = async (ms: number, meanwhile: () => void): Promise<number> => {
+    const samples: number[] = [];
+    const inner = {
+      ...slowFsyncRawFs(1, '/none'),
+      open: async () => 7,
+      close: async () => {},
+      fsync: () => new Promise<void>((done) => (setImmediate(meanwhile), setTimeout(done, ms))),
+    };
+    const raw = timedFsyncRawFs(inner, '/journal', (x) => samples.push(x));
+    await raw.fsync(await raw.open('/journal', 'r'));
+    // Another file's fsync is not the journal's.
+    await raw.close(7);
+    await raw.fsync(7);
+    expect(samples).toHaveLength(1);
+    return samples[0]!;
+  };
+
+  it('LD-1: an idle wait counts; JavaScript on the main thread meanwhile does not', async () => {
+    expect(await timed(40, () => {})).toBeGreaterThan(30);
+    expect(await timed(40, () => busy(60))).toBeLessThan(10);
   });
 });
 
@@ -501,6 +602,20 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
   });
 });
 
+describe('LD-1: the ci run of the harness', () => {
+  it('LD-1: a quick ci run logs each cell’s figures, with the disk’s time apart from the flush time', async (ctx) => {
+    const run = await harness(['--durable', '--quick', '--limits', 'ci', '--no-copies']);
+    const skip = environmentSkip(run);
+    if (skip !== undefined) return ctx.skip(skip);
+    expect(run.status, diagnosis(run)).toBe(0);
+    const lines = run.stdout.split('\n').filter((l) => l.startsWith('cell '));
+    expect(lines.map((l) => l.slice(5, l.indexOf(' (limit')))).toEqual(['G0′d N=1', 'G0′d N=32', 'Gp′d N=1', 'Gp′d N=32']);
+    const figure = (line: string, name: string) => new RegExp(`\\| ${name} ([\\d. ]+?)( \\||$)`).exec(line)?.[1];
+    for (const line of lines) expect(figure(line, 'disk fsync p99'), line).toBeDefined();
+    expect(lines.some((l) => figure(l, 'disk fsync p99') !== figure(l, 'journal flush p99'))).toBe(true);
+  }, 1_800_000);
+});
+
 describe('LD-4: self-test', () => {
   it('LD-4: the stub’s delay is the run’s limit plus the given ms', () => {
     expect(stubDelayBeyondLimit('board', 'G0d', 1, 0.2, 3)).toBeCloseTo(1 + 0.4 + 3, 9);
@@ -579,6 +694,70 @@ describe('LD-4: self-test', () => {
       expect(v.status).toBe('FAIL');
       expect(v.note).toMatch(/not judged .*past the limit/);
       expect(durableExitCode([v], quick, true)).toBe(1);
+    }, 120_000);
+
+    /** G0′d under ci at N=1 against B1′, with a stubbed journal and the given stubs, judged from its own disk figures. */
+    const ciCell = async (name: string, stubs: { fsyncStubMs: number; writeStubMs?: number }) => {
+      const id = await identity(name);
+      const b1: number[] = [];
+      const g0d: number[] = [];
+      const disk: number[] = [];
+      for (let rep = 0; rep < 6; rep++) {
+        const bare = await makeBare('L1');
+        try {
+          b1.push((await closedLoop((i) => bare.call(i), 1, 2, 10)).p99);
+        } finally {
+          await bare.close();
+        }
+        const dir = join(root, `${name}-${rep}`);
+        mkdirSync(dir);
+        const samples: number[] = [];
+        const g = await makeDurableNoPlan(id, { dir, ...stubs, stubbedJournal: true, onDiskFsync: (ms) => void samples.push(ms) });
+        try {
+          g0d.push((await closedLoop((i) => g.call(i), 1, 2, 10)).p99);
+        } finally {
+          await g.close();
+        }
+        disk.push(Math.max(...samples));
+      }
+      const F = cellDiskP99(disk.map((diskFsyncP99Ms) => ({ diskFsyncP99Ms, flushesPerCall: 1 })));
+      return { F, g0d, verdict: durableVerdict('ci', 'G0d', 1, F, b1, g0d, FULL) };
+    };
+
+    it('LD-4: under ci a slow disk alone passes', async () => {
+      // Every call waits 60 ms in fsync, past the 50 ms ceiling; the disk's own time widens the limit.
+      const { F, g0d, verdict } = await ciCell('ld4-ci-disk', { fsyncStubMs: 60 });
+      expect(g0d.every((p99) => p99 >= 59)).toBe(true);
+      expect(F).toBeGreaterThan(55);
+      expect(verdict.status).toBe('PASS');
+    }, 120_000);
+
+    it('LD-4: under ci the same delay in MCPack’s own code under the lock fails', async () => {
+      const { F, verdict } = await ciCell('ld4-ci-code', { fsyncStubMs: 1, writeStubMs: 60 });
+      expect(F).toBeLessThan(5);
+      expect(verdict.status).toBe('FAIL');
+    }, 120_000);
+
+    it('LD-4: a durable run’s disk figure is its fsync time, not the journal’s flush time', async () => {
+      const { issuerUrl, token } = await identity('ld4-child');
+      const dir = mkdtempSync(join(tmpdir(), 'mcpack-ld4-child-'));
+      try {
+        const spec = { workload: 'W1', layer: 'L1', variant: 'G0d', conc: 1, rep: 0, warm: 2, measured: 10, identity: { issuerUrl, token } };
+        const child = spawn('npx', ['--no-install', 'tsx', 'test/harness/latency-v2-run.ts'], { cwd: ROOT });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
+        child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+        child.stdin.end(JSON.stringify({ ...spec, durable: { dir, fsyncStubMs: 0, writeStubMs: 200, statProbe: false, timeDisk: true } }));
+        const status = await new Promise((done) => child.on('close', done));
+        expect(status, stderr).toBe(0);
+        const result = JSON.parse(stdout) as { diskFsyncP99Ms: number; journal: { flushP99Ms: number } };
+        expect(result.journal.flushP99Ms).toBeGreaterThanOrEqual(199);
+        expect(result.diskFsyncP99Ms).toBeGreaterThan(0);
+        expect(result.diskFsyncP99Ms).toBeLessThan(150);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }, 120_000);
 
     it('LD-4: with every journal fsync 25 ms slower, every Gp′d call takes at least that long, through the journal', async () => {

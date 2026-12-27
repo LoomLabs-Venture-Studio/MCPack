@@ -206,6 +206,8 @@ export interface DurableChildResult extends ChildResult {
   readonly drift: RunClock;
   readonly journal: JournalSnapshot;
   readonly statProbe?: StatProbeResult;
+  /** With `timeDisk`: the p99 of the run's journal `fsync`s on the disk (warm-up included). */
+  readonly diskFsyncP99Ms?: number;
 }
 
 /**
@@ -228,7 +230,14 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
     if (released - acquired > longest.flushMs) longest.flushMs = released - acquired;
     if (acquired - waitStart > longest.lockWaitMs) longest.lockWaitMs = acquired - waitStart;
   };
-  const setup = { dir: spec.durable.dir, flushStamps, ...(spec.durable.fsyncStubMs > 0 ? { fsyncStubMs: spec.durable.fsyncStubMs } : {}) };
+  const diskMs: number[] = [];
+  const setup = {
+    dir: spec.durable.dir,
+    flushStamps,
+    ...(spec.durable.fsyncStubMs > 0 ? { fsyncStubMs: spec.durable.fsyncStubMs } : {}),
+    ...(spec.durable.writeStubMs === undefined ? {} : { writeStubMs: spec.durable.writeStubMs }),
+    ...(spec.durable.timeDisk === true ? { onDiskFsync: (ms: number) => void diskMs.push(ms) } : {}),
+  };
   let harness: DurableHarness;
   if (spec.variant === 'G0d') {
     if (spec.workload !== 'W1') throw new Error('latency-v2-run: G0′d runs W1 only');
@@ -270,6 +279,16 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
     }
     const drift = clock();
     const eldMaxMs = loopDelay();
+    const journal = harness.journalMetrics();
+    let diskFsyncP99Ms: number | undefined;
+    if (spec.durable.timeDisk === true) {
+      // Nearly every flush ends in one fsync of the journal file: far fewer timed means the timing missed the file.
+      if (diskMs.length === 0 || diskMs.length * 2 < (journal?.flushes ?? 0)) {
+        throw new Error(`latency-v2-run: timed ${diskMs.length} journal fsyncs for ${journal?.flushes ?? 0} flushes`);
+      }
+      diskMs.sort((a, b) => a - b);
+      diskFsyncP99Ms = Math.round(diskMs[Math.min(diskMs.length - 1, Math.floor(0.99 * diskMs.length))]! * 10_000) / 10_000;
+    }
     return {
       workload: spec.workload as ChildResult['workload'],
       layer: spec.layer,
@@ -282,7 +301,8 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
       jwksFetches: identity.verifier.fetchCounts().jwks,
       eldMaxMs,
       drift,
-      journal: harness.journalMetrics(),
+      journal,
+      ...(diskFsyncP99Ms === undefined ? {} : { diskFsyncP99Ms }),
       ...(statProbe === undefined ? {} : { statProbe }),
     };
   } catch (error: unknown) {

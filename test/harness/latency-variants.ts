@@ -345,12 +345,73 @@ export function slowFsyncRawFs(delayMs: number, journalPath: string, opts: { rea
   };
 }
 
+/**
+ * The disk's own time (the `ci` allowance): each `fsync` of the journal file
+ * is given to `record` as the ms the event loop sat idle while it ran. Time the
+ * main thread spends in JavaScript is never counted, so slower MCPack code
+ * can't widen its limit; a loop busy during an `fsync` only lowers the figure.
+ * Wrap it around the stubs, so a slow disk they imitate counts as disk.
+ */
+export function timedFsyncRawFs(inner: RawFs, journalPath: string, record: (ms: number) => void): RawFs {
+  const journalFds = new Set<number>();
+  return {
+    ...inner,
+    open: async (path: string, flags: Parameters<RawFs['open']>[1], mode?: number) => {
+      const fd = await inner.open(path, flags, mode);
+      if (path === journalPath) journalFds.add(fd);
+      return fd;
+    },
+    close: async (fd: number) => {
+      journalFds.delete(fd);
+      await inner.close(fd);
+    },
+    fsync: async (fd: number) => {
+      const before = performance.eventLoopUtilization();
+      await inner.fsync(fd);
+      if (journalFds.has(fd)) record(performance.eventLoopUtilization(before).idle);
+    },
+  };
+}
+
+/**
+ * The `ci` self-test's stub: each write to the journal file first keeps the
+ * main thread busy for `delayMs`, as slower MCPack code under the write lock
+ * would. The `fsync` is untouched.
+ */
+export function slowWriteRawFs(delayMs: number, journalPath: string, inner: RawFs = nodeRawFs): RawFs {
+  if (!(Number.isFinite(delayMs) && delayMs > 0)) throw new Error(`latency-v2: the write stub needs a delay above 0 ms, got ${delayMs}`);
+  const journalFds = new Set<number>();
+  return {
+    ...inner,
+    open: async (path: string, flags: Parameters<RawFs['open']>[1], mode?: number) => {
+      const fd = await inner.open(path, flags, mode);
+      if (path === journalPath) journalFds.add(fd);
+      return fd;
+    },
+    close: async (fd: number) => {
+      journalFds.delete(fd);
+      await inner.close(fd);
+    },
+    write: (fd, buffer, offset, length, position) => {
+      if (journalFds.has(fd)) {
+        const until = performance.now() + delayMs;
+        while (performance.now() < until);
+      }
+      return inner.write(fd, buffer, offset, length, position);
+    },
+  };
+}
+
 /** Where one durable deployment keeps its journal, and the seams a run may set. */
 export interface DurableSetup {
   /** The run's directory (absolute; never reported): the journal is its `journal` folder. */
   readonly dir: string;
   /** LD-4 only: each journal `fsync` waits this many ms more ({@link slowFsyncRawFs}). 0 or absent: the real path. */
   readonly fsyncStubMs?: number;
+  /** The `ci` self-test only: each journal write keeps the main thread busy this long ({@link slowWriteRawFs}). */
+  readonly writeStubMs?: number;
+  /** The `ci` profile only: each journal `fsync`'s time on the disk ({@link timedFsyncRawFs}). */
+  readonly onDiskFsync?: (ms: number) => void;
   /** Each flush's moments (`JournalIo.flushStamps`): the copies cells only, never a judged run. */
   readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
   /** Shared by copies of one deployment; default fresh random keys. */
@@ -374,8 +435,12 @@ export function durableDeployment(
   const manifest = setup.manifest ?? writeBenchManifest(setup.dir, deploymentId, tools, rulebook);
   const stub = setup.fsyncStubMs ?? 0;
   const stubbed = setup.stubbedJournal === true;
+  const journalFile = join(setup.dir, JOURNAL_DIR_NAME, JOURNAL_FILE);
+  let raw: RawFs | undefined = stub > 0 ? slowFsyncRawFs(stub, journalFile, { realFsync: !stubbed }) : undefined;
+  if ((setup.writeStubMs ?? 0) > 0) raw = slowWriteRawFs(setup.writeStubMs!, journalFile, raw);
+  if (setup.onDiskFsync !== undefined) raw = timedFsyncRawFs(raw ?? nodeRawFs, journalFile, setup.onDiskFsync);
   const io: JournalIo = {
-    ...(stub > 0 ? { raw: slowFsyncRawFs(stub, join(setup.dir, JOURNAL_DIR_NAME, JOURNAL_FILE), { realFsync: !stubbed }) } : {}),
+    ...(raw === undefined ? {} : { raw }),
     ...(stubbed ? { allowTmpfsForTests: true } : {}),
     ...(setup.flushStamps === undefined ? {} : { flushStamps: setup.flushStamps }),
   };
@@ -614,6 +679,10 @@ export interface DurableRunSpec {
     readonly dir: string;
     /** LD-4's stub: ms added to every journal `fsync` (0: the real path). */
     readonly fsyncStubMs: number;
+    /** The `ci` self-test's stub: ms every journal write keeps the main thread busy (absent: none). */
+    readonly writeStubMs?: number;
+    /** The `ci` profile: time each journal `fsync` on the disk (absent: not timed). */
+    readonly timeDisk?: boolean;
     /** The miss catch-up probe (reported, never paired): count and time the journal's `stat` calls by caller. */
     readonly statProbe: boolean;
   };
