@@ -13,7 +13,7 @@ import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import { describe, expect, it, vi } from 'vitest';
 import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../src/transport/upstream-http.js';
-import { WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
+import { UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { Fault } from './support/https-upstream.js';
 import { call, cancel, certificates, cleanups, errors, initialize, open, outcome, secretHeaders, serve, settled, turn, until, withSession } from './support/upstream-http-kit.js';
 
@@ -451,6 +451,43 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
     // One digit more, and it is searched for: in a string, not in a number.
     expect(await ask(withResult(text('', { structuredContent: { x: 1234567890123456 } })), `${id}6`)).toMatchObject({ count: 0 });
     expect(await ask(withResult(text(`${id}6`)), `${id}6`)).toMatchObject({ count: 1 });
+  });
+
+  it('a value is found exactly where it is, also in a text made of its own pieces', () => {
+    let state = 1;
+    const below = (limit: number): number => ((state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0) >>> 8) % limit;
+    const letters = (count: number): string => Array.from({ length: count }, () => 'ab'[below(2)]).join('');
+    const found = [0, 0];
+    for (let round = 0; round < 20_000; round++) {
+      // A repeated piece, with one letter drawn again: such a value starts again inside itself.
+      const plain = letters(1 + below(6)).repeat(40).slice(0, 17 + below(24));
+      const at = below(plain.length);
+      const value = plain.slice(0, at) + letters(1) + plain.slice(at + 1);
+      let searched = round % 4 === 0 ? '\u0100' : '';
+      while (searched.length < 60) searched += below(2) === 0 ? value.slice(0, below(value.length)) : value.slice(1 + below(value.length));
+      const finds = new UpstreamSecrets([{ name: 'x', value }]).areIn([searched]);
+      if (finds !== searched.includes(value)) expect.fail(`${value} in ${searched}: ${finds}`);
+      found[Number(finds)]!++;
+    }
+    expect(Math.min(...found)).toBeGreaterThan(5_000);
+  });
+
+  // Judged against a short value that takes the same steps, so a slow machine changes both. `includes` took 500 times as long.
+  it('the longest session ID takes no longer to search for than a short one, however both and the text repeat themselves', () => {
+    const as = (count: number): string => 'a'.repeat(count);
+    const near = `b${as(1_022)}`;
+    const rows = [[`ab${as(30)}`, as(2 ** 21)], [`ab${as(1_022)}`, as(2 ** 21)], [`${as(512)}b${as(511)}`, as(2 ** 21)], [`b${as(1_023)}`, near.repeat(2 ** 11)]] as const;
+    const best = rows.map(() => Infinity);
+    for (let round = 0; round < 5; round++) {
+      for (const [index, [id, searched]] of rows.entries()) {
+        const secrets = new UpstreamSecrets([]);
+        expect(secrets.keepSession(id)).toBe(true);
+        const start = performance.now();
+        expect(secrets.areIn(searched)).toBe(false);
+        best[index] = Math.min(best[index]!, performance.now() - start);
+      }
+    }
+    expect(Math.max(...best)).toBeLessThan(best[0]! * 10);
   });
 
   it('printing the transport shows neither, also during a call', async () => {

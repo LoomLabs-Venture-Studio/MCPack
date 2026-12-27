@@ -14,6 +14,8 @@ export const SESSION_HEADER = 'Mcp-Session-Id';
 const SESSION_SHAPE = /^[\x21-\x7e]{1,1024}$/;
 /** A shorter session ID isn't searched for: it would match ordinary text. */
 const SEARCHED_SESSION_MIN = 16;
+/** How many characters at the end of a value are searched for first. */
+const TAIL = 16;
 
 /** The text in place of a tool's answer that repeats one of them. */
 export const WITHHELD_TEXT =
@@ -26,22 +28,50 @@ export interface UpstreamSecretHeader {
   readonly value: string;
 }
 
+/**
+ * A search for one value that takes time linear in the text, whatever both are: the server picks the text and the session
+ * ID. `includes` alone doesn't: for a value of more than 250 characters, V8 can take the two lengths multiplied.
+ */
+function searchFor(value: string): (text: string) => boolean {
+  // The end, because credentials of one kind often start alike.
+  const tail = value.slice(-TAIL);
+  /** For the first 1, 2, … characters of the value: how many of them, but not all, it both starts and ends with. */
+  const repeated = new Uint32Array(value.length);
+  for (let at = 1, same = 0; at < value.length; at++) {
+    while (same > 0 && value[at] !== value[same]) same = repeated[same - 1]!;
+    if (value[at] === value[same]) same++;
+    repeated[at] = same;
+  }
+  return (text) => {
+    // Ordinary texts end here. For a value this short, `includes` is linear too.
+    if (text.length < value.length || !text.includes(tail)) return false;
+    // Knuth, Morris and Pratt's search: it never goes back in the text. `same` characters before `at` start the value.
+    for (let at = 0, same = 0; at < text.length; at++) {
+      const code = text.charCodeAt(at);
+      while (same > 0 && code !== value.charCodeAt(same)) same = repeated[same - 1]!;
+      if (code === value.charCodeAt(same)) same++;
+      if (same === value.length) return true;
+    }
+    return false;
+  };
+}
+
 export class UpstreamSecrets {
   readonly #headers: readonly UpstreamSecretHeader[];
   #session: string | undefined;
-  /** The values to search for. */
-  readonly #searched: string[];
+  /** One search for each value. */
+  readonly #searches: Array<(text: string) => boolean>;
 
   constructor(headers: readonly UpstreamSecretHeader[]) {
     this.#headers = [...headers];
-    this.#searched = headers.map(({ value }) => value);
+    this.#searches = headers.map(({ value }) => searchFor(value));
   }
 
   /** Keeps the session ID; false, and nothing is kept, if it isn't 1 to 1,024 visible ASCII characters. */
   keepSession(id: unknown): boolean {
     if (typeof id !== 'string' || !SESSION_SHAPE.test(id)) return false;
     this.#session = id;
-    if (id.length >= SEARCHED_SESSION_MIN) this.#searched.push(id);
+    if (id.length >= SEARCHED_SESSION_MIN) this.#searches.push(searchFor(id));
     return true;
   }
 
@@ -71,8 +101,7 @@ export class UpstreamSecrets {
   }
 
   #isIn(text: string): boolean {
-    for (const secret of this.#searched) if (text.length >= secret.length && text.includes(secret)) return true;
-    return false;
+    return this.#searches.some((finds) => finds(text));
   }
 }
 
