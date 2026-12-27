@@ -128,18 +128,20 @@ describe('HU-T1: no variable or Node option changes the settings', () => {
   });
 
   // With a trusted server: what MCPack makes of its answer, and whether Node's defaults take it.
-  it.each<[string, object, string, string, boolean]>([
+  it.each<[string, object, string, string, boolean, Record<string, string>?]>([
     ['--tls-cipher-list=AES128-SHA', { ciphers: 'AES128-SHA', maxVersion: 'TLSv1.2' }, 'ok', 'unreachable', true],
     ['--tls-max-v1.2', { minVersion: 'TLSv1.3' }, 'ok', 'answered', false],
+    // OpenSSL's own level rules TLS 1.1 out too, unless its configuration lowers it.
+    ['--tls-min-v1.0', { minVersion: 'TLSv1', maxVersion: 'TLSv1.1', ciphers: 'ALL:@SECLEVEL=0' }, 'ok', 'unreachable ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION', true, { OPENSSL_CONF: conf }],
     ['--insecure-http-parser', {}, 'badHeader', 'unknown', true],
     ['--max-http-header-size=99999', {}, 'longHeader', 'unknown', true],
-  ])('%s: MCPack keeps its own setting', async (option, tls, tool, expected, control) => {
+  ])('%s: MCPack keeps its own setting', async (option, tls, tool, expected, control, env) => {
     const withHeader = (value: string): Fault => ({ tls: socket, answer }) => {
       socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${answer.length}\r\nX: ${value}\r\nConnection: close\r\n\r\n${answer}`);
     };
     const { url } = await serve(certificates.good, { badHeader: withHeader('a\x01b'), longHeader: withHeader('x'.repeat(20_000)) }, tls);
     const transport = { url, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 5_000 };
-    const result = await child({ transport, tool, control: { header: 'x', ca: certificates.ca } }, {}, [option]);
+    const result = await child({ transport, tool, control: { header: 'x', ca: certificates.ca } }, env, [option]);
     expect(result).toMatchObject({ outcome: expect.stringContaining(expected), control });
   });
 });
@@ -154,6 +156,26 @@ it.each([
   const { transport } = await open(upstream.url);
   expect(await outcome(transport.send(call('ok')))).toBe(`untrusted ${code}`);
   expect(upstream.received).toEqual([]);
+});
+
+it.each(['TLSv1.2', 'TLSv1.3'] as const)('HU-T2: over %s, connections share one TLS context and no session: each checks the certificate it is given', async (version) => {
+  const upstream = await serve(certificates.good, {}, { minVersion: version, maxVersion: version });
+  const seen: unknown[] = [];
+  upstream.server.on('secureConnection', (socket) => seen.push([socket.alpnProtocol, socket.isSessionReused()]));
+  const create = vi.spyOn(Agent.prototype, 'createConnection');
+  let tickets = 0;
+  const { transport } = await open(upstream.url, { allowPeer: (socket) => (socket.on('session', () => tickets++), true) });
+  const send = () => outcome(transport.send(call('ok')));
+  expect([await send(), await send()]).toEqual(['answered', 'answered']);
+  expect(seen).toEqual([['http/1.1', false], ['http/1.1', false]]);
+  expect(tickets).toBeGreaterThanOrEqual(2);
+  for (const [kind, expected] of [['untrusted', 'untrusted UNABLE_TO_VERIFY_LEAF_SIGNATURE'], ['misnamed', 'untrusted ERR_TLS_CERT_ALTNAME_INVALID'], ['good', 'answered']] as const) {
+    upstream.server.setSecureContext({ ...certificates[kind], minVersion: version, maxVersion: version });
+    expect(await send()).toBe(expected);
+  }
+  expect(upstream.received).toHaveLength(3);
+  const contexts = new Set(create.mock.calls.map(([options]) => (options as unknown as { secureContext?: object }).secureContext));
+  expect([...contexts]).toEqual([expect.any(Object)]);
 });
 
 it('HU-T3: under NODE_DEBUG neither the credential nor the session ID is printed', async () => {

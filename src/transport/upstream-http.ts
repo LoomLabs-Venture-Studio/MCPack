@@ -24,7 +24,7 @@
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { Agent, request as httpsRequest } from 'node:https';
 import type { RequestOptions } from 'node:https';
-import { rootCertificates } from 'node:tls';
+import { createSecureContext, rootCertificates } from 'node:tls';
 import type { ConnectionOptions, TLSSocket } from 'node:tls';
 import { parseJSONRPCMessage } from '@modelcontextprotocol/server';
 import type { JSONRPCMessage, RequestId, Transport } from '@modelcontextprotocol/server';
@@ -128,7 +128,7 @@ class JsonAnswerReader implements AnswerReader {
 /** What every exchange of one transport shares. */
 interface ExchangeSettings extends Pick<UpstreamHttpOptions, 'allowPeer' | 'idleTimeoutMs'> {
   readonly url: URL;
-  readonly request: RequestOptions & Pick<ConnectionOptions, 'ALPNProtocols'>;
+  readonly request: RequestOptions & Pick<ConnectionOptions, 'ALPNProtocols' | 'secureContext'>;
   readonly headers: readonly UpstreamHeader[];
   readonly connectTimeoutMs: number;
   readonly deliver: (answer: JSONRPCMessage) => void;
@@ -305,11 +305,16 @@ export class UpstreamHttpTransport implements Transport {
       request: {
         method: 'POST',
         agent: this.agent,
+        // One context for every connection, because reading the CA list blocks the process for 3 to 12 ms. Node takes
+        // these four settings from it, and would ignore them beside it; it takes all the others from each request.
+        // No session is resumed: Node gives a connection only a session that the agent kept, and this one keeps none.
+        secureContext: createSecureContext({
+          ca: [...(options.ca ?? rootCertificates)],
+          minVersion: 'TLSv1.2',
+          maxVersion: 'TLSv1.3',
+          ciphers: CIPHERS,
+        }),
         rejectUnauthorized: true,
-        ca: [...(options.ca ?? rootCertificates)],
-        minVersion: 'TLSv1.2',
-        maxVersion: 'TLSv1.3',
-        ciphers: CIPHERS,
         ALPNProtocols: ['http/1.1'],
         insecureHTTPParser: false,
         maxHeaderSize: 16_384,
