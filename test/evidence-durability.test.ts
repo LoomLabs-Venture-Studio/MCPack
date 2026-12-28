@@ -3,7 +3,7 @@
  * still lose, and the file sink acknowledges none its own files may still lose. The disk is the model of
  * `support/power-cut.ts`, which drops what wasn't fsynced; every copy here is one view of it.
  */
-import { mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,7 @@ import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainOptions, EvidenceDrain } from '../src/evidence/drain.js';
 import { createFileEvidenceSink } from '../src/evidence/file-sink.js';
+import type { FileSinkIo } from '../src/evidence/file-sink.js';
 import type { EvidenceSink } from '../src/evidence/sink.js';
 import { KEPT_FILE } from '../src/journal/compaction.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -196,5 +197,60 @@ describe('the drain sends only what is on disk in the journal', () => {
     await expectDurable(d);
     a.kill();
     await expectDurable(d);
+  });
+});
+
+/** The sink alone, over its own model. */
+async function sinkAlone(): Promise<{ readonly dir: string; readonly disk: PowerCut; readonly view: DiskView; readonly sink: EvidenceSink; again(io?: FileSinkIo): EvidenceSink }> {
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'mcpack-durable-sink-')));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'sink');
+  mkdirSync(dir, { mode: 0o700 });
+  const disk = new PowerCut([dir]);
+  const view = disk.view();
+  const again = (io = view.io): EvidenceSink => {
+    const sink = createFileEvidenceSink({ dir }, io);
+    cleanups.push(() => sink.close());
+    return sink;
+  };
+  return { dir, disk, view, sink: again(), again };
+}
+const span = (from: number, to: number): EvidenceRecord[] =>
+  Array.from({ length: to - from + 1 }, (_, i) => ({ evidenceSeq: from + i, hash: `h${from + i}`, evidencePrev: `h${from + i - 1}`, pad: 'p'.repeat(200) }) as unknown as EvidenceRecord);
+const onDisk = (disk: PowerCut, dir: string): number[] => [...disk.cut().get(dir)!].sort().flatMap(([, bytes]) => linesOf(bytes)).map((r) => r.evidenceSeq);
+const inFiles = (dir: string): number[] => readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort().flatMap((name) => linesOf(readFileSync(join(dir, name)))).map((r) => r.evidenceSeq);
+
+describe('the file sink acknowledges only what it flushed', () => {
+  it('a write whose fsync failed is written and flushed again before the retry is acknowledged', async () => {
+    const { dir, disk, view, sink } = await sinkAlone();
+    await sink.write(span(1, 3), signal());
+    view.failSync('.jsonl');
+    await expect(sink.write(span(4, 6), signal())).rejects.toThrow('EIO');
+    expect(onDisk(disk, dir)).toEqual([1, 2, 3]);
+    expect(await sink.write(span(4, 6), signal())).toEqual({ ackedThroughSeq: 6 });
+    expect(onDisk(disk, dir)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it('new records go to the file the directory has, when the newest file is replaced while a replay is read', async () => {
+    const { dir, view, sink, again } = await sinkAlone();
+    await sink.write(span(1, 10), signal());
+    const name = readdirSync(dir)[0]!;
+    let armed = true;
+    const swapping = again({
+      ...view.io,
+      open: async (path, flags, mode) => {
+        if (armed && flags === 'r') {
+          armed = false;
+          copyFileSync(join(dir, name), join(dir, 'copy'));
+          renameSync(join(dir, 'copy'), join(dir, name));
+        }
+        return view.io.open(path, flags, mode);
+      },
+    });
+    const through = await swapping.write(span(8, 14), signal()).then((a) => a.ackedThroughSeq, () => 0);
+    expect(armed).toBe(false);
+    expect(inFiles(dir).at(-1)).toBeGreaterThanOrEqual(through);
+    expect(await swapping.write(span(8, 14), signal())).toEqual({ ackedThroughSeq: 14 });
+    expect(inFiles(dir)).toEqual(span(1, 14).map((r) => r.evidenceSeq));
   });
 });

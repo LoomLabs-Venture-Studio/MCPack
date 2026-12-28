@@ -12,6 +12,14 @@
  *   continued, and one that takes no bytes fails the write, so nothing short is acknowledged) and the file
  *   fsynced (and the directory, when a file was created) before `write`
  *   resolves; a file is fsynced before the next one is started.
+ * - **A replay is flushed before it is acknowledged** (22). The lines may be
+ *   there because a write's `fsync` failed, or its process died before it. So
+ *   unless this instance itself flushed all of the newest file, it writes the
+ *   replayed lines again in place, the same bytes, then flushes the file and
+ *   the directory. The flush alone isn't enough: after a failed `fsync`
+ *   the kernel may have dropped the bytes, and the next one succeeds without
+ *   them. An older file was flushed before the one after it was started. The
+ *   checkpoint file does the same for a checkpoint it already holds.
  * - **Idempotent by `evidenceSeq`,** against what its files hold now
  *   (§9.4 rule 3). It skips records at or below the highest the files hold,
  *   once it knows they are the records it holds (next item), so a replay
@@ -181,6 +189,11 @@ function recordNotHeld(dir: string, evidenceSeq: number): string {
     'If old evidence files were moved away, put the one with that record back until the sink has caught up. ' +
     `If ${WENT_BACK}, see docs/evidence.md, "Accepting the loss".`
   );
+}
+
+/** The newest file isn't the one the batch went to any more: a plain failure, so the drain sends the batch again. */
+function fileReplaced(name: string): Error {
+  return new Error(`MCPack: the evidence file ${name} was moved or replaced while the sink wrote a batch, so nothing of it was acknowledged.`);
 }
 
 /** The file name for a file starting at `evidenceSeq`. @since v2.0 (Phase 19) */
@@ -445,8 +458,11 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   let held = 0;
   /** That record's `hash`; undefined when it wasn't read (nothing held, or an empty newest file). */
   let heldHash: string | undefined;
-  /** The newest file, open for appending: its name, its size as this instance last read or wrote it, and its identity. */
-  let current: { handle: FileHandle; name: string; bytes: number; dev: bigint; ino: bigint } | undefined;
+  /**
+   * The newest file, open for appending: its name, its size as this instance last read or wrote it, its identity, and
+   * whether this instance flushed every byte of it, and its name.
+   */
+  let current: { handle: FileHandle; name: string; bytes: number; dev: bigint; ino: bigint; flushed: boolean } | undefined;
   let opening: Promise<void> | undefined;
   /** One write at a time (the drain never overlaps them; a direct caller might). */
   let queue: Promise<unknown> = Promise.resolve();
@@ -459,7 +475,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     const handle = await openChecked(join(dir, name), 'a', 0o600);
     try {
       const { dev, ino } = await handle.stat({ bigint: true });
-      return { handle, name, bytes, dev, ino };
+      return { handle, name, bytes, dev, ino, flushed: false };
     } catch (error: unknown) {
       await handle.close().catch(() => undefined);
       throw error;
@@ -641,6 +657,33 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     throw new EvidenceNumberError(recordNotHeld(resolvedDir, missing!.evidenceSeq));
   };
 
+  /** Write the bytes of `path` between a line and `to` again, unchanged, and flush them and the directory (module comment). */
+  const flushAgain = async (path: string, to: number, lineOf: (handle: FileHandle) => Promise<number>): Promise<void> => {
+    const handle = await openChecked(path, 'r+');
+    try {
+      const window = Buffer.alloc(TAIL_BYTES);
+      for (let at = await lineOf(handle); at < to; ) {
+        const { bytesRead } = await handle.read(window, 0, Math.min(TAIL_BYTES, to - at), at);
+        const { bytesWritten } = bytesRead === 0 ? { bytesWritten: 0 } : await handle.write(window, 0, bytesRead, at);
+        if (bytesWritten === 0) throw new Error(`MCPack: ${escapeForDisplay(path)} couldn't be written again to flush it.`);
+        at += bytesWritten;
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await syncDir(io, dir);
+  };
+
+  /** Throws when the name no longer leads to the file that is open: what is written there isn't in the directory. */
+  const checkInPlace = async ({ name, dev, ino }: NonNullable<typeof current>): Promise<void> => {
+    const found = await fsp.lstat(join(dir, name), { bigint: true }).catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (found?.dev !== dev || found.ino !== ino) throw fileReplaced(name);
+  };
+
   const writeBatch = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     await refresh();
     await ready();
@@ -648,8 +691,17 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     let last = held;
     let lastHash = heldHash;
     let text = '';
-    let created = false;
+    // A file with no line yet is as good as new: whoever made it may have died before its name was flushed.
+    let created = current?.bytes === 0;
     try {
+      // An empty batch is answered with what is held: all of the file, then.
+      const first = batch[0]?.evidenceSeq ?? 0;
+      if (current !== undefined && !current.flushed && first <= held) {
+        await flushAgain(join(dir, current.name), current.bytes, (handle) => lineBefore(handle, first));
+        current.flushed = true;
+      }
+      // Reading and flushing a replay takes milliseconds, and the operator may have put another file there meanwhile.
+      if (current !== undefined) await checkInPlace(current);
       for (const record of batch) {
         const seq = record.evidenceSeq;
         if (seq <= last) continue;
@@ -679,6 +731,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       if (text !== '') await writeAll(current!.handle, text);
       await current!.handle.sync();
       if (created) await syncDir(io, dir);
+      await checkInPlace(current!);
+      current!.flushed ||= created;
     } catch (error: unknown) {
       // Reopen next time: the newest file's torn tail is cut then.
       await closeCurrent();
@@ -774,7 +828,12 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     // from the same latest the chain rule judges against, before anything is written.
     if (found !== null && found.latest !== null && cp.deployment !== found.latest.deployment) throw new Error(OTHER_DEPLOYMENT);
     const verdict = appendVerdict(found?.latest ?? null, cp);
-    if (verdict === 'equal') return { ok: true };
+    if (verdict === 'equal') {
+      // It may be there from an append whose fsync failed.
+      const { end } = found!;
+      await flushAgain(checkpointsPath, end, async () => Math.max(0, end - TAIL_BYTES));
+      return { ok: true };
+    }
     if (verdict === 'conflict') return { ok: false, reason: 'conflict' };
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
     if (found !== null && found.end < found.size) {

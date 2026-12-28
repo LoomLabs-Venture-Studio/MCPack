@@ -478,9 +478,10 @@ describe('fileEvidenceSink (§6.3)', () => {
     await other.close();
     await reopen();
     opened.length = 0;
-    // Read again: 3 is held, and 2 (read once more, to compare); 4 starts the next file (maxFileBytes kept), through the same I/O.
+    // Read again: 3 is held, and 2 (read once more, to compare), both flushed again (Phase 22: file and directory); 4
+    // starts the next file (maxFileBytes kept), through the same I/O.
     expect(await sink.write([fakeRecord(2), fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
-    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `a ${evidenceFileName(4)}`, 'r ']);
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `r+ ${evidenceFileName(1)}`, 'r ', `a ${evidenceFileName(4)}`, 'r ']);
     await reopen();
     await sink.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
