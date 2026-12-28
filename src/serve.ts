@@ -2047,7 +2047,9 @@ async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Pro
  * dead-letter action (`journal_unavailable`). It logs §11.2's line, finishes
  * the tool calls it already dispatched and every run on approval's outcome,
  * flushes and closes the journal, and exits ({@link SUPERSEDED_EXIT_CODE}):
- * two rulebooks must not decide side by side.
+ * two rulebooks must not decide side by side. A tool past its handler timeout
+ * has its outcome (`uncertain`), so it holds the exit back only for the bound
+ * its late answer gets (22-15).
  */
 function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, generation: number): void {
   if (slot.draining !== undefined) return;
@@ -2060,10 +2062,12 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
   log(drainingLine(generation, assembled.manifest?.manifest.deployment.generation ?? 0, dispatched.count));
   const done = (async (): Promise<void> => {
     try {
-      while (dispatched.count > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
-      // Every outcome is on disk before the exit, within a bound: a settlement the journal's lock holds back for good must
-      // not keep this copy running (21B, PR 5c). It is then left as after a crash.
-      await within(performance.now() + DEFAULT_DESTROY_TIMEOUT_MS + journal.config.durableWaitTimeoutMs, Promise.all([assembled.gate.runsIdle(), assembled.gate.settlementsIdle()]));
+      // Every call and run has an outcome first: its tool's answer, or its handler timeout.
+      while (assembled.gate.undecided() > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
+      // Every outcome is on disk before the exit, a late answer's too, within a bound: a settlement the journal's lock
+      // holds back for good (21B, PR 5c) or a tool that never answers (22-15) must not keep this copy running. What is
+      // left then is as after a crash; a call past its handler timeout is `uncertain`.
+      await within(performance.now() + DEFAULT_DESTROY_TIMEOUT_MS + journal.config.durableWaitTimeoutMs, Promise.all([assembled.gate.runsIdle(), assembled.gate.outcomesIdle()]));
       // 20-11a (draft §5.1 "Other callers"): it has given up every duty, the drain's included, so there is no final
       // drain to send and no duty stop to wait for. 20-RV-4: the resignation is awaited first, within the journal's
       // bound (a duty stop still running then, such as a sink write that ignores its abort, isn't waited for longer).

@@ -508,6 +508,17 @@ export interface Gate {
   workIdle(): Promise<void>;
   /** Internal (21B, PR 5c; §5.1 step 8): resolves once no settlement of a call or a run is still being written or tried again. */
   settlementsIdle(): Promise<void>;
+  /**
+   * Internal (22-15): the calls and runs dispatched that have no outcome yet: the tool hasn't answered and its handler
+   * timeout hasn't passed. One without a handler timeout (a watch copy's call, a tool without a rulebook entry) counts
+   * until its tool answers.
+   */
+  undecided(): number;
+  /**
+   * Internal (22-15): resolves once every call and run dispatched has its tool's answer, a late one included, and every
+   * settlement is written or given up. Never, while a tool doesn't answer: its waiter sets a bound.
+   */
+  outcomesIdle(): Promise<void>;
 }
 
 /**
@@ -777,6 +788,10 @@ export function createGate(opts: GateOptions): Gate {
   const work = createWorkCount();
   /** The settlements among it: shutdown's step 8 waits for these alone. */
   const settlements = createWorkCount();
+  /** What a copy replaced by a newer configuration finishes (22-15): each dispatched call and run until its tool's answer is settled, and every settlement. */
+  const outcomes = createWorkCount();
+  /** Those of them with no outcome yet. */
+  const undecided = createWorkCount();
   /** Calls in hold admission (stage 8), and the rule of the refusal admission recorded for each. */
   const admitting = new Map<string, string | undefined>();
   // Board Q1 (b), D-19-04: only a deployment with no rulebook and no risk engine (and no journal, which
@@ -941,8 +956,10 @@ export function createGate(opts: GateOptions): Gate {
     track: (settling) => {
       work.enter();
       settlements.enter();
+      outcomes.enter();
       void settling.then(() => {
         settlements.leave();
+        outcomes.leave();
         work.leave();
       });
     },
@@ -1187,9 +1204,15 @@ export function createGate(opts: GateOptions): Gate {
   const queue = createReservationQueue();
   // §15.1 step 2 (20-RV-2): a reserved call's or run's answer is work in flight from its dispatch until its records are
   // committed, so a result that comes after the handler timeout is written before the final drain fixes its target.
-  const trackAnswer = (answered: Promise<void>): void => {
+  const trackAnswer = (answered: Promise<void>, decided: Promise<void>): void => {
     work.enter();
-    void answered.then(work.leave);
+    outcomes.enter();
+    void answered.then(() => {
+      outcomes.leave();
+      work.leave();
+    });
+    undecided.enter();
+    void decided.then(undecided.leave);
   };
   const pipeline = createPipeline({
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
@@ -1696,5 +1719,7 @@ export function createGate(opts: GateOptions): Gate {
       } while (work.count > 0);
     },
     settlementsIdle: () => settlements.idle(),
+    undecided: () => undecided.count,
+    outcomesIdle: () => outcomes.idle(),
   };
 }

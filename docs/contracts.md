@@ -2345,7 +2345,7 @@ Then the promise resolves.
 
 **Other callers.**
 - **Startup failures.** A key load that fails, a journal that doesn't open, and evidence that doesn't start each call `destroy({ timeoutMs: 0 })`.
-- **The generation drain** (a copy superseded by a newer configuration) keeps its own waits for calls and runs in flight. It then awaits `destroy({ timeoutMs: 0 })`. A superseded copy has already given up every duty, the drain's included, so it has no final drain to send and no duty stop to wait for.
+- **The generation drain** (a copy superseded by a newer configuration) keeps its own waits for calls and runs in flight. It waits for each call and run until its tool answered or its handler timeout passed, then at most 5,000 ms plus `durableWaitTimeoutMs` for late answers and for records still being written (2026-12-28; PR #49). It then awaits `destroy({ timeoutMs: 0 })`. A superseded copy has already given up every duty, the drain's included, so it has no final drain to send and no duty stop to wait for.
 - **Callers that ignore the promise** get the steps in order within the bound. A process that exits right after `destroy()` loses the later steps.
 
 ### 15.2 Tool pins: `mcpack manifest pins` and `manifestToolPins` **[PUBLIC, STABLE]**
