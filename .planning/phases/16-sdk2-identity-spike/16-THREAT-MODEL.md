@@ -1,6 +1,6 @@
 # Phase 16: Threat model for the gate, `declare_intent`, approvals and the evidence path
 
-**Status:** Accepted by the board on 2026-12-05 as the basis for Phase 17 (Phase 16, question 11). Phase 22 revisits and audits it. Its history:
+**Status:** Accepted by the board on 2026-12-05 as the basis for Phase 17 (Phase 16, question 11). Phase 22 revisits and audits it: **what covers each threat today, and the threats added since, is in [`22-SECURITY.md`](../22-hardening-docs-and-release/22-SECURITY.md)**; the Evidence column below is as of 2026-12-05. Its history:
 - First written before ADR-003 and ADR-004 (commit `0ec2b11`); both ADRs cite the IDs below.
 - **Revised 2026-12-01 after QA review** (`spike` QA findings F-1 to F-16 and L-1 to L-15):
   - evidence labels corrected to match what was actually executed

@@ -38,7 +38,9 @@
  * once it does) and `releaseFsync`; and for the clock tests (19-14): `setClock` (the
  * copy's system clock: an offset from the real one, or pinned at a time),
  * `clock` (the gate's time and `metrics().clock`) and `plan` (a plan record's
- * version, status and expiry). A copy's system clock is injected
+ * version, status and expiry); and for 22-15: `compact`'s `killAt` (`SIGKILL` just before the copy's n-th change to
+ * the disk once the snapshot is drafted) and `checkpoints` (the kept file waits for the checkpoint store too, as the
+ * duty's does, so a copy can start after it), and `destroy` (the handle's, answering how long it took). A copy's system clock is injected
  * ({@link StartOptions.wallOffsetMs}); the real one is never changed. Kill
  * points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
@@ -244,7 +246,16 @@ let heldFsync = null;
 // 21B PR 4a: the startup pass's batches written so far, told by the rule their records name (tweak.pass).
 let passBatches = 0;
 let passHeld = false;
-const raw = Object.freeze({
+// 22-15 ('compact' with killAt): the changes to the disk made since the snapshot was drafted, and the one to die before.
+let changes = [];
+let killAt = null;
+const changing = (fs) => Object.fromEntries(['write', 'fsync', 'link', 'rename', 'unlink'].map((name) => [name, (...args) => {
+  changes.push(name);
+  if (changes.length !== killAt) return fs[name](...args);
+  process.kill(process.pid, 'SIGKILL');
+  return new Promise(() => {});
+}]));
+const seamed = {
   ...nodeRawFs,
   write: (fd, buffer, offset, length, position) => {
     if (tweak.pass !== undefined && journalFds.has(fd) && Buffer.from(buffer).includes('.upstream_changed')) {
@@ -271,7 +282,8 @@ const raw = Object.freeze({
     }
     return nodeRawFs.fsync(fd);
   },
-});
+};
+const raw = Object.freeze({ ...seamed, ...changing(seamed) });
 
 let arm = null;
 let release = null;
@@ -617,18 +629,26 @@ const ops = {
   // 19-15 (T-M4): compact now, as the compaction duty would once a trigger is due (no checkpoint store wait).
   // 19-15 option B: with waitRecords, the draft is followed by a wait until other copies appended that many records
   // (the delta folded in under the lock); answers the heads at the draft and under the lock.
-  compact: async ({ waitRecords } = {}) => {
+  compact: async ({ waitRecords, killAt: at, checkpoints = false } = {}) => {
     let draftHead = null;
     const afterDraft = async () => {
       draftHead = store.headSeq;
+      changes = [];
+      killAt = at ?? null;
       const end = Date.now() + 15000;
       while (store.headSeq < draftHead + (waitRecords ?? 0) && Date.now() < end) {
         await store.catchUp();
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
     };
-    const out = await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {}, afterDraft });
-    return { ...out, draftHead };
+    const out = await store.compact({ eventsFloor: 0, checkpoints, anchoredSeq: null, fence: {}, afterDraft });
+    killAt = null;
+    return { ...out, draftHead, changes };
+  },
+  destroy: async ({ timeoutMs }) => {
+    const from = performance.now();
+    await started.handle.destroy({ timeoutMs });
+    return performance.now() - from;
   },
   journalHead: async () => { await store.catchUp(); return { headSeq: store.headSeq, state: store.journalMetrics().state }; },
   close: async () => {
@@ -885,17 +905,21 @@ export async function startLockHelper(root: string, launch?: (script: string, di
  *
  * `proc` is any child with a pid and a `signal` (a {@link CopyProcess}, or a test's own bare copy); `at` is the
  * deployment's root (where the helper's script goes) and journal directory.
+ * `before` runs while the helper holds the lock and the copy still runs: what
+ * the copy queues then is still queued when it stops (22-15).
  *
  * @since v2.0 (Phase 21)
  */
 export async function stopOutsideWriteLock(
   proc: Pick<CopyProcess, 'pid' | 'signal'>,
   at: { readonly root: string; readonly journalDir: string },
+  before?: () => Promise<unknown>,
 ): Promise<void> {
   const lock = await startLockHelper(at.root);
   try {
     await lock.request('open', { dir: at.journalDir });
     await lock.request('hold', { dir: at.journalDir, name: 'write', mode: 'exclusive' });
+    await before?.();
     proc.signal('SIGSTOP');
     // kill(2) returns before every thread has stopped: the lock is let go only once they have.
     while (!stopped(proc.pid)) await new Promise((resolve) => setTimeout(resolve, 1));

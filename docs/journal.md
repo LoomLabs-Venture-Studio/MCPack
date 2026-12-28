@@ -154,7 +154,7 @@ A refused copy appends nothing to the journal.
 
 Every batch a 2.0 build writes is journal format 2 (only the header's version number differs). 2.0 reads formats 1 and 2, so a journal an earlier build wrote carries on. **Code from before this change reads format 1 only:** it refuses a format-2 journal at startup, as damage, with the file untouched (never accept the truncation it offers: it would cut every new batch), and fails at its next write. **Stop every older copy before the first new copy starts.** A copy left running keeps serving what it read until that write.
 
-There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 2 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.` and write nothing.
+There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 2 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.` and write nothing. A copy that is already running stops when it reads such a batch ([a newer version beside an older one](#a-newer-version-beside-an-older-one)).
 
 ### Where the journal can live in enforce mode
 
@@ -183,6 +183,7 @@ Copies on several machines, for example behind a load balancer, would each keep 
 - **Conflicts are decided again, never charged twice.** When two copies change the same plan or quota at once, the copy that writes second finds its batch out of date at its flush; those calls go through the plan checks, rules, hold admission and reservation again on the new state. `metrics().journal.conflicts.crossCopy` counts them.
 - **Fairness.** A busy copy that writes batch after batch gives the lock up for 0.2 ms after a flush when another copy has written in the last 5 seconds, so an occasional copy isn't kept waiting. A copy alone never waits.
 - **Gate time** is shared too: see [the gate's clock](#the-gates-clock).
+- **A copy that is paused or stuck while it holds the write lock stops the whole deployment.** No other copy takes the lock over. Until that copy goes on or its process ends, every copy refuses gated calls, plans and approvals once their wait runs out (`durableWaitTimeoutMs`), and a new copy doesn't start. Find the process (`ps` shows a stopped one as `T`), then let it go on (`kill -CONT`) or end it (`kill -9`; a plain `kill` doesn't reach a stopped process): the system then frees the lock and the other copies go on by themselves. Look again at any hold approved meanwhile: it can end `uncertain` without having run.
 
 ### Single duties
 
@@ -230,17 +231,37 @@ MCPack: generation 8 started; this copy (generation 7) stops taking new calls, f
 
 It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
 
-**A tool that never answers keeps a superseded copy from exiting.** The copy waits for every tool call it dispatched, with no limit, even after the call's timeout was recorded. It refuses new calls all the while. Stop the process to end it.
+**A tool that never answers delays the exit, for a limited time.** The copy waits until every call and run it started has an outcome: the tool's answer, or its timeout (`handlerTimeoutMs`, 30 s by default). A tool that still hasn't answered then has 5 s plus `durableWaitTimeoutMs` more, so that a late answer is recorded; after that the copy exits. The call stays as its timeout recorded it: `uncertain` and charged, or, for a tool with `sideEffects: 'none'`, failed and given back (its late answer changes nothing, but the copy waits the same time). An answer after the exit is not recorded.
+
+**A call without a timeout is waited for with no limit:** any call in watch mode, and a call of a tool without a rulebook entry. The copy refuses new calls all the while. Stop the process to end it.
 
 ### When a copy stops writing
 
-A copy that finds, while catching up, that the journal is damaged, shorter than it was, written under its own writer number by someone else, switched to another hash setting while it runs, or unreadable, stops writing at once. It keeps the write lock, so no copy writes past the problem, refuses gated calls and logs once:
+A copy that finds, while catching up, that the journal is damaged, shorter than it was, written under its own writer number by someone else, switched to another hash setting while it runs, written in a newer journal format, or unreadable, stops writing at once. It keeps the write lock, so no copy writes past the problem, refuses gated calls and logs once:
 
 ```
 MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …
 ```
 
-Stop every copy and start again: recovery checks the journal before anything is served, and repairs it or refuses with both ways to recover ([below](#recovering-a-damaged-journal)). A journal replaced by compaction is not a problem: copies reload it.
+Stop every copy and start again: recovery checks the journal before anything is served, and repairs it or refuses with both ways to recover ([below](#recovering-a-damaged-journal)). A journal replaced by compaction is not a problem: copies reload it. Neither is a newer journal format: the next section says what to do then.
+
+### A newer version beside an older one
+
+A later MCPack may write a newer journal format, which this version can't read. **Stop every older copy before the first newer one starts.** If a newer copy starts beside an older one anyway:
+
+1. **The older copy stops at its next read of the journal.** A call that reads the journal brings that on at once; an idle copy reads it at least about every 5 seconds. It logs why, once:
+
+   ```
+   MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.
+   ```
+
+   It writes nothing after that and changes nothing in the file. It refuses gated calls, with the line every such stop gives while calls arrive: `MCPack: evidence can't be written (journal failed); gated calls are refused.` A call it had in flight can't record how it ended, as after a crash.
+2. **The newer copy is held up too.** The older copy keeps the write lock, and it doesn't exit as it would for [a newer configuration](#a-newer-configuration), even when the newer copy has a higher generation: it can't read that. Until it is stopped, the newer copy refuses gated calls (`MCPack: evidence can't be written (disk too slow); gated calls are refused.`), and a copy started meanwhile refuses with `MCPack: the journal's write lock stayed busy for 10 s at startup: …`.
+3. **Stop every older copy.** The newer copy then serves again without a restart. Starting the older version again doesn't help: it refuses with the same newer-version text. Upgrade it.
+
+The journal isn't damaged, so there is nothing to repair and nothing to cut. To go back to the older version, see [the format, and older copies](#the-format-and-older-copies).
+
+A batch another copy is still writing, the torn end a killed copy left, and a compaction don't stop a copy this way: only a whole batch header, with a valid checksum, that names a newer format does.
 
 ### What a second busy copy costs
 
@@ -369,7 +390,7 @@ Comparing the file with its own snapshot means a large live state can't make com
 
 **How long the write lock is held.** One compaction holds the write lock while it seals and writes the snapshot, so every copy's writes wait for a time that grows with the live state, with the number of records as well as their bytes. On a fast desktop CPU that is about 5.9 ms plus 10.7 ms per MiB of small (about 690-byte) window records. It reaches `durableWaitTimeoutMs`'s 2 s default near 186 MiB of such live state there, and earlier on slower CPUs. Calls that wait through it get the generic refusal.
 
-Compaction writes a **snapshot**: every key of the live state (plans, holds and their tombstones, quotas and rolling caps, reservations, seal counters, duty records, the sink's position), without what is no longer needed (closed plans no dead letter refers to, hold events every configured subscriber acknowledged, holds from before a change of content key or hash method that the switch closed or that were already finished (an approved plan request is finished: the switch closed its plan), with the records of their runs, operation records past their retention). It starts with a `checkpoint` record that continues both hash chains from the end of the replaced journal, so the chain verifies across it. The snapshot is written to `journal.compact.tmp`, flushed, and renamed over `journal`; the replaced file stays as `journal.kept`. Every other copy notices the new file and reloads it before its next write.
+Compaction writes a **snapshot**: every key of the live state (plans, holds and their tombstones, quotas and rolling caps, reservations, seal counters, duty records, the sink's position), without what is no longer needed (closed plans no dead letter refers to, hold events every configured subscriber acknowledged, holds from before a change of content key or hash method that the switch closed or that were already finished (an approved plan request is finished: the switch closed its plan), with the records of their runs, operation records past their retention). It starts with a `checkpoint` record that continues both hash chains from the end of the replaced journal, so the chain verifies across it. The snapshot is written to `journal.compact.tmp`, flushed, and renamed over `journal`; the replaced file stays as `journal.kept`. Every other copy notices the new file and reloads it before its next write. A finished call's record that such a copy still had queued is written on the new file.
 
 **The kept file** is deleted once it is no longer needed:
 
