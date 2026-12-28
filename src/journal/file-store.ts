@@ -28,7 +28,7 @@
  * validated against the copy's view, its queued batches included, then
  * queued; `queued` settles there, `durable` once it is on disk. `commit`
  * keeps its contract by waiting for `durable` (`durable: false` resolves at
- * `queued`), and calls `onQueued` on the way, which is how the pipeline ends
+ * `queued`, and `onLate` or `onLost` says how it ended), and calls `onQueued` on the way, which is how the pipeline ends
  * a person's turn at the queue through the store wrappers.
  *
  * **`notAfter`** is checked against the gate clock ({@link createGateClock})

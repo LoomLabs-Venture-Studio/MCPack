@@ -553,6 +553,11 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 
 - **The journal is refused on Docker Desktop's shared folders.** A folder of your computer mounted into a container (`fakeowner`) passed the filesystem check, and locks there got stuck. Startup now refuses it like a network filesystem. Put `journal.dir` in a folder on a named volume. See [the journal](./docs/journal.md#refused-filesystems).
 
+#### Fixed
+
+- **A successful call's final record is no longer lost when another copy compacts the journal.** The caller is answered once the `completed` record is queued, and the record is written with the copy's next flush. When another copy compacted the journal in between, the record was dropped without a word: the evidence never said how the call ended, and its operation stayed `reserved` for seven days. The record is now written on the new file, once. `destroy()` and a copy that a newer configuration replaces wait for it within their limits, as for any settlement.
+- **A tool that never answers no longer keeps a replaced copy running.** A copy that a newer configuration replaced waited for every tool call it had started, with no limit, even after the call's timeout was recorded. A tool past its `handlerTimeoutMs` now has 5 s plus `durableWaitTimeoutMs` for a late answer, and then the copy exits. A call without a timeout (watch mode, or a tool without a rulebook entry) is still waited for ([a newer configuration](./docs/journal.md#a-newer-configuration)).
+
 ## [1.1.2] - 2026-12-27
 
 Security patch. Update from 1.1.1 or earlier. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no dependencies changed.
