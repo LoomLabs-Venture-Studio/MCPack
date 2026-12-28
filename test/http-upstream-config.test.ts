@@ -64,7 +64,8 @@ vi.mock('../src/enforce/check.js', async (importOriginal) => {
 
 const MARKER = 'Zq9SECRETmarker';
 const TOKEN = 'token-0123456789';
-const NOT_BUILT = "MCPack: internal: connecting to an HTTP upstream isn't built yet.";
+/** Nothing listens on port 1, so a start that read its files ends here, and no test reaches the network. */
+const UNREACHED = 'MCPack: upstream "remote" could not be reached (ECONNREFUSED); nothing was sent to it.';
 const L = 'config.upstreams[0]';
 
 let dir: string;
@@ -116,7 +117,7 @@ async function file(content: string | Uint8Array, mode = 0o600): Promise<string>
 const entry = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
   id: 'remote',
   transport: 'http',
-  url: 'https://tools.example.com/mcp',
+  url: 'https://127.0.0.1:1/mcp',
   ...extra,
 });
 
@@ -141,7 +142,7 @@ describe('the type and the public entries (AC1, AC2)', () => {
   const full: HttpUpstreamConfig = {
     id: 'remote',
     transport: 'http',
-    url: 'https://tools.example.com/mcp',
+    url: 'https://127.0.0.1:1/mcp',
     headers: { 'X-Org-Id': '42' },
     secretHeaders: { Authorization: { scheme: 'Bearer', file: '/nonexistent/token' } },
     caFile: '/nonexistent/ca.pem',
@@ -476,7 +477,7 @@ describe('HU-C2: the files (§1.4, §1.5)', () => {
     const badCa = await file(leaf);
     expect((await refusal(start(entry({ caFile: badCa }), extra()))).message).toBe(caText(badCa, "holds a certificate that isn't a CA's (block 1)"));
     const good = await file(`${TOKEN}\n`);
-    expect((await refusal(start(entry({ ...secret(good), caFile: await file(ca) }), extra()))).message).toBe(NOT_BUILT);
+    expect((await refusal(start(entry({ ...secret(good), caFile: await file(ca) }), extra()))).message).toBe(UNREACHED);
   });
 
   it('gives the value without its line break, keeps the bytes, and opens each file once without following links', async () => {
@@ -612,7 +613,7 @@ describe('the files: hardening', () => {
     const caFile = await file(ca);
     const upstream = entry({ secretHeaders: { Authorization: { file: token } }, caFile });
     const error = await refusal(start(upstream, { enforce: enforceFixture() }));
-    expect(error.message).not.toBe(NOT_BUILT);
+    expect(error.message).not.toBe(UNREACHED);
     const opened = seams.opened.map((open) => open.path);
     expect(opened).not.toContain(token);
     expect(opened).not.toContain(caFile);

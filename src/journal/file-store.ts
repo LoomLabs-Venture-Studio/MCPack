@@ -39,7 +39,7 @@
  * **The durable wait** (D-19-11): a durable batch not on disk within
  * `durableWaitTimeoutMs` (lock wait, write and `fsync`) answers
  * `durable_timeout`. It stays queued; if it lands later, `onLate` runs and
- * what it reserved stays charged.
+ * what it reserved stays charged; if it fails later, `onLost` runs.
  *
  * **Opening** (ADR-001 §4.5; D-19-18): under the write lock, recovery (19-04)
  * reads the journal, observing every batch header time on the gate clock
@@ -770,6 +770,7 @@ interface QueuedBatch {
   readonly durable: boolean;
   readonly queuedAt: number;
   readonly onLate: (() => void) | undefined;
+  readonly onLost: ((conflict: string) => void) | undefined;
   /** Settled for the caller: written, failed or timed out. */
   settled: boolean;
   timedOut: boolean;
@@ -1078,7 +1079,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (failure.crossCopy === true) metrics.conflicts.crossCopy += 1;
       else countConflict(failure.conflict);
     }
-    if (batch.settled) return;
+    if (batch.settled) {
+      if (batch.timedOut) batch.onLost?.(failure.kind === 'conflict' ? failure.conflict : 'journal_failed');
+      return;
+    }
     batch.settled = true;
     if (failure.kind === 'conflict') batch.resolve(conflict(failure.conflict));
     else batch.reject(failure.error);
@@ -1182,6 +1186,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       durable: opts.durable !== false,
       queuedAt: timer(),
       onLate: opts.onLate,
+      onLost: opts.onLost,
       settled: false,
       timedOut: false,
       timer: undefined,
