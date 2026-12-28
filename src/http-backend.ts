@@ -191,8 +191,15 @@ export async function createHttpBackend(
     scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
   }));
   const shared = new UpstreamShared(files.ca);
-  /** One session's own transport and client. `connectError` also gets whether `initialize` was answered. */
-  const connect = (connectError: (error: unknown, answered: boolean) => Error, listTools: (client: Client) => Promise<ToolDefinition[]>) => {
+  /**
+   * One session's own transport and client. `connectError` also gets whether `initialize` was answered. Only the first
+   * session has a `subject`: what the server offers besides tools is said once.
+   */
+  const connect = (
+    connectError: (error: unknown, answered: boolean) => Error,
+    listTools: (client: Client) => Promise<ToolDefinition[]>,
+    subject?: string,
+  ) => {
     const transport = new UpstreamHttpTransport({
       url: upstream.url,
       headers: upstream.headers,
@@ -202,6 +209,7 @@ export async function createHttpBackend(
     });
     const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
     const connecting = connectClientBackend(inner, transport, {
+      ...(subject === undefined ? {} : { subject }),
       noTools: `MCPack: no tools found on upstream ${q(id)}.`,
       defaultServerInfo: opts.identity,
       connectError: (error) => connectError(error, inner.getServerVersion() !== undefined),
@@ -213,6 +221,7 @@ export async function createHttpBackend(
     // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.
     (error, answered) => handshakeFailure(id, secretHeaders.length > 0, answered && error instanceof UpstreamNotSentError ? new UpstreamUnknownError() : error),
     (client) => strictToolList(client, id, pageFailure),
+    `upstream ${q(id)}`,
   );
   const built = await inTime(
     first.connecting,

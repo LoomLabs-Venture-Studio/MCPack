@@ -68,8 +68,8 @@ const listOf =
  * A server that gives the session IDs `sid(1)`, `sid(2)` and so on. A call on a session in `refuses` gets that status; one of
  * `held` waits in `waiting`; a session's tool list is `lists[n]` if there is one.
  */
-async function sessions(options: { ids?: (n: number) => string | undefined; faults?: Record<string, Fault> } = {}) {
-  const { ids = sid, faults = {} } = options;
+async function sessions(options: { ids?: (n: number) => string | undefined; offers?: object; faults?: Record<string, Fault> } = {}) {
+  const { ids = sid, offers = {}, faults = {} } = options;
   let opened = 0;
   const refuses = new Map<string | undefined, number>();
   const lists: Record<number, Fault> = {};
@@ -83,7 +83,7 @@ async function sessions(options: { ids?: (n: number) => string | undefined; faul
     initialize: ({ response, answer }) => {
       const id = ids(++opened);
       if (id !== undefined) response.setHeader('Mcp-Session-Id', id);
-      response.end(answer);
+      response.end(answer.replace('{"tools":{}}', JSON.stringify({ tools: {}, ...offers })));
     },
     'tools/list': (sent) => (lists[opened] ?? listOf(TOOLS))(sent),
     ok: guarded(({ response, answer }) => void response.end(answer)),
@@ -247,6 +247,15 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     await end(server, gate, code);
     server.refuses.clear();
     expect([await gate.call('ok'), server.opened()]).toEqual(['done', 1]);
+  });
+
+  it('what the server offers besides tools is said once, at startup, and not again for a later session', async () => {
+    const server = await sessions({ offers: { resources: {}, prompts: {} } });
+    const gate = await backend(server.upstream.url);
+    const line = 'MCPack: upstream "remote" also offers resources and prompts; MCPack serves only its tools.';
+    expect(printed).toEqual([line]);
+    await end(server, gate);
+    expect([await gate.call('ok'), server.opened(), printed]).toEqual(['done', 2, [line]]);
   });
 
   it('a server that gives no session ID has nothing to end, and gets no DELETE', async () => {

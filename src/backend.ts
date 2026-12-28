@@ -669,6 +669,23 @@ export async function loadClientClass(importClient: (() => Promise<unknown>) | u
 }
 
 /**
+ * What the server offers besides tools and MCPack doesn't pass on, by its declared capabilities and whether it sent
+ * instructions. Fixed words only: nothing the server wrote is repeated.
+ */
+function unservedOffers(inner: Client): string[] {
+  // Optional calls: a client stand-in may lack them.
+  const offered = inner.getServerCapabilities?.() ?? {};
+  const words: string[] = (['resources', 'prompts', 'completions', 'logging'] as const).filter((key) => offered[key] !== undefined);
+  if (inner.getInstructions?.()) words.push('instructions');
+  return words;
+}
+
+/** `a`, `a and b`, `a, b and c`. */
+function joinWords(words: readonly string[]): string {
+  return words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words.at(-1)}`;
+}
+
+/**
  * The client half that wrap mode and proxy mode (18-18) share: connect
  * `inner` over `transport`, snapshot the server's tools and forward allowed
  * calls through it.
@@ -703,6 +720,9 @@ export async function loadClientClass(importClient: (() => Promise<unknown>) | u
  *    upstream's failure has MCPack's own words, and is also marked with why
  *    it wasn't sent ({@link isNotSent}) or its status ({@link httpStatusOf}).
  *
+ * A server that offers more than tools (resources, prompts, completions, logging, instructions) is named once on
+ * stderr, after setup, if it has a `subject`: MCPack serves only the tools.
+ *
  * Any failure during setup closes `inner` (and so its transport). The
  * backend's `close` closes `inner`.
  *
@@ -713,6 +733,11 @@ export async function connectClientBackend(
   transport: Transport,
   opts: {
     readonly fallbackTools?: readonly ToolDefinition[] | undefined;
+    /**
+     * What the startup line calls the server: `the wrapped server`, or `upstream "<id>"`. None, and no line, for a later
+     * session of an HTTP upstream: the line is for startup only.
+     */
+    readonly subject?: string;
     readonly noTools: string;
     readonly defaultServerInfo: { readonly name: string; readonly version: string };
     readonly connectError?: (error: unknown) => Error;
@@ -774,6 +799,10 @@ export async function connectClientBackend(
       },
       close: () => inner.close(),
     };
+    const unserved = opts.subject === undefined ? [] : unservedOffers(inner);
+    if (unserved.length > 0) {
+      console.error(`MCPack: ${opts.subject} also offers ${joinWords(unserved)}; MCPack serves only its tools.`);
+    }
     return { backend, toolDefinitions, serverInfo };
   } catch (error: unknown) {
     await inner.close().catch(() => undefined);
