@@ -842,6 +842,7 @@ export async function createWrapBackend(
   const inner = new ClientClass({ ...WRAP_CLIENT_INFO });
   return connectClientBackend(inner, toGate, {
     fallbackTools: opts.fallbackTools,
+    subject: 'the wrapped server',
     noTools: WRAP_NO_TOOLS,
     defaultServerInfo: WRAP_CLIENT_INFO,
   });

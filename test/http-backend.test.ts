@@ -578,7 +578,7 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     const options = { secretFiles: [{ name: 'X-Two', path: '/two', bytes: two }, { name: 'Authorization', path: '/one', bytes: one }], upstreamCa: caBytes };
     const assembled = {
       config: {},
-      identity: { issuers: new Map(), resources: {}, allowStaticOverHttp: false, authorizationServers: [] },
+      identity: { issuers: new Map(), resources: {}, authorizationServers: [] },
       toolSource: { upstream: 'remote', route },
     } as unknown as Parameters<typeof fingerprintInput>[0];
     const digest = (label: string, bytes: Uint8Array) => keyedDigest(KEYS.content as never, label, bytes);
@@ -611,7 +611,7 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     const assembled = {
       config: {},
       roles: undefined,
-      identity: { issuers: new Map(), resources: {}, allowStaticOverHttp: false, authorizationServers: [] },
+      identity: { issuers: new Map(), resources: {}, authorizationServers: [] },
       manifest: undefined,
       policyHash: undefined,
       developer: undefined,

@@ -3108,7 +3108,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
 
   const serveStdio = async (opts?: StdioServeOptions): Promise<{ close(): Promise<void> }> => {
     const streams = readOptions(opts, STDIO_SERVE_KEYS, 'serveStdio options');
-    assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', allowStaticOverHttp: identity.allowStaticOverHttp });
+    assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp' });
     const principal = assembled.stdioPrincipal;
     if (principal === undefined) {
       throw new Error(
@@ -3163,7 +3163,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     const resource = identity.resources.mcp;
     if (identity.verifier === undefined || resource === undefined) {
       if (runtime.staticPrincipal !== undefined) {
-        assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: identity.allowStaticOverHttp });
+        assertStaticAllowed({ transport: 'http', endpoint: 'mcp' });
       }
       throw new Error('MCPack: HTTP serving needs identity.verifier and identity.resources.mcp.');
     }
