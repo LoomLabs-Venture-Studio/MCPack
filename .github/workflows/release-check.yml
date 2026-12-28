@@ -37,9 +37,20 @@ jobs:
         run: npm ci
 
       # The adapter has no lockfile; installed as ci.yml's embeddings job does it.
+      #
+      # onnxruntime-node's install script downloads from a server outside npm,
+      # which can time out. A failed install is tried again, three times at most.
       - name: Install the embeddings adapter's dependencies
         working-directory: packages/mcpack-embeddings
-        run: npm install --no-audit --no-fund --legacy-peer-deps
+        run: |
+          for attempt in 1 2 3; do
+            if npm install --no-audit --no-fund --legacy-peer-deps; then
+              exit 0
+            fi
+            echo "npm install failed (attempt $attempt of 3)"
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
+          done
+          exit 1
 
       - uses: actions/setup-python@v5
         with:

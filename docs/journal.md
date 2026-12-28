@@ -183,6 +183,7 @@ Copies on several machines, for example behind a load balancer, would each keep 
 - **Conflicts are decided again, never charged twice.** When two copies change the same plan or quota at once, the copy that writes second finds its batch out of date at its flush; those calls go through the plan checks, rules, hold admission and reservation again on the new state. `metrics().journal.conflicts.crossCopy` counts them.
 - **Fairness.** A busy copy that writes batch after batch gives the lock up for 0.2 ms after a flush when another copy has written in the last 5 seconds, so an occasional copy isn't kept waiting. A copy alone never waits.
 - **Gate time** is shared too: see [the gate's clock](#the-gates-clock).
+- **A copy that is paused or stuck while it holds the write lock stops the whole deployment.** No other copy takes the lock over. Until that copy goes on or its process ends, every copy refuses gated calls, plans and approvals once their wait runs out (`durableWaitTimeoutMs`), and a new copy doesn't start. Find the process (`ps` shows a stopped one as `T`), then let it go on (`kill -CONT`) or end it (`kill -9`; a plain `kill` doesn't reach a stopped process): the system then frees the lock and the other copies go on by themselves. Look again at any hold approved meanwhile: it can end `uncertain` without having run.
 
 ### Single duties
 
