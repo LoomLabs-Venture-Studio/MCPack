@@ -461,7 +461,7 @@ MCPack: the journal is damaged and the gate won't start.
     mcpack journal accept-truncation /var/lib/mcpack/payments --after-seq 2039 --discard-digest sha384:6c0e…
 ```
 
-A torn last batch (a crash in the middle of a write) is not damage: the next start copies it to `quarantine/torn-<first seq>-<unix ms>.bin`, cuts it off and records a `gap` record, without asking. A batch of the compaction snapshot the journal opens with is never a torn one ([below](#when-the-compaction-snapshot-is-damaged)).
+A torn last batch (a crash in the middle of a write) is not damage: the next start copies it to `quarantine/torn-<first seq>-<unix ms>.bin`, cuts it off and records a `gap` record, without asking. The journal holds some text as callers sent it (a plan's goal, `_meta` names, the arguments under the `raw` evidence profile); nothing such a text says changes whether a batch counts as torn or where the cut is made. A batch of the compaction snapshot the journal opens with is never a torn one ([below](#when-the-compaction-snapshot-is-damaged)).
 
 **Look first.** `mcpack journal verify <dir>` prints the same damage, then every discarded batch with the IDs it recorded: the decision IDs of calls and approvals, the hold IDs and the quota keys. It only reads, so it is safe while copies run.
 
