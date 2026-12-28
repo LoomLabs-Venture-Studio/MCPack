@@ -5,9 +5,7 @@ All notable changes to `@llvs/mcpack` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.2] - PUBLISH-DATE
-
-<!-- Replace PUBLISH-DATE with the day of publishing. -->
+## [1.1.2] - 2026-12-27
 
 Security patch. Update from 1.1.1 or earlier. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no dependencies changed.
 
