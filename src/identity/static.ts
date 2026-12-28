@@ -74,16 +74,13 @@ export function staticConfigFromDefaultRole(role: string | undefined): StaticPri
 
 /**
  * Refuse a static principal where D-17-18 forbids it: at the approver
- * endpoint on any transport, and over HTTP in every mode, with or without
- * `allowStaticOverHttp` (21A-09a; A-13). Only an own `allowStaticOverHttp`
- * that is exactly `true` is named in the refusal.
+ * endpoint on any transport, and over HTTP in every mode (21A-09a; A-13).
  *
  * @since v2.0 (Phase 17)
  */
 export function assertStaticAllowed(input: {
   transport: 'stdio' | 'http';
   endpoint: 'mcp' | 'approver';
-  allowStaticOverHttp: boolean;
 }): void {
   const transport = own(input, 'transport');
   const endpoint = own(input, 'endpoint');
@@ -100,11 +97,9 @@ export function assertStaticAllowed(input: {
     );
   }
   if (transport === 'http') {
-    // Refused in every mode, gated or not (21A-09a; draft §2.9, A-13). `allowStaticOverHttp` opens nothing; a caller
-    // who set it is told so.
-    const flag = own(input, 'allowStaticOverHttp') === true ? ', even with identity.allowStaticOverHttp: true' : '';
+    // Refused in every mode, gated or not (21A-09a; draft §2.9, A-13).
     throw new Error(
-      `MCPack: the static principal is never run over HTTP, in any mode${flag}. ` +
+      'MCPack: the static principal is never run over HTTP, in any mode. ' +
         'Configure identity.verifier so HTTP callers present verified tokens.',
     );
   }

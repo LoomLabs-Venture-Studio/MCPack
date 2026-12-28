@@ -224,7 +224,6 @@ function identityConfig(identity: IdentitySnapshot): unknown {
     verifier: identity.verifier === undefined ? null : 'code',
     resolver: identity.resolver === undefined ? null : 'code',
     static: identity.static === undefined ? null : { ...identity.static },
-    allowStaticOverHttp: identity.allowStaticOverHttp,
     authorizationServers: identity.authorizationServers,
   };
 }

@@ -157,6 +157,7 @@ export async function createHttpBackend(
   });
   const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
   const connecting = connectClientBackend(inner, transport, {
+    subject: `upstream ${q(id)}`,
     noTools: `MCPack: no tools found on upstream ${q(id)}.`,
     defaultServerInfo: opts.identity,
     // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.

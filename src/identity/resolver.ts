@@ -113,7 +113,7 @@ export function createIdentityRuntime(
     if (principal.kind === 'static') {
       // D-17-18: never at the approver endpoint, never over HTTP in enforce mode.
       try {
-        assertStaticAllowed({ transport, endpoint, allowStaticOverHttp: identity.allowStaticOverHttp });
+        assertStaticAllowed({ transport, endpoint });
       } catch {
         return null;
       }

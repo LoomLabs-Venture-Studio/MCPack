@@ -42,6 +42,16 @@
  *    compaction's and stays. The check reads the journal, not anything the
  *    copy remembers, so a settle in another copy or after a restart deletes
  *    the file as the compacting copy would.
+ *
+ *    **Never on a guess** (2026-12-27). A kept file found by startup, by a
+ *    settle or by the next compaction is deleted only on a fact read from the
+ *    two files ({@link keptFileStanding}): it is the journal this one's
+ *    snapshot replaced and the record says nothing waits for it, or the
+ *    journal holds everything in it. Any other one stays, with an operator
+ *    line, and the next compaction gives it another name. One whose evidence
+ *    the drain went past without sending (it was away or damaged then) is
+ *    such a file too, whatever the sink acknowledged after it; and an I/O
+ *    error on it decides nothing ({@link KeptFileUnreadableError}).
  * 4. **The raw-data deadline wins** (§8 decision 9): once the deleted sealed
  *    data it holds is {@link RAW_DATA_DEADLINE_MS} old, a kept file whose
  *    evidence the sink has is deleted even while the checkpoint store is
@@ -110,7 +120,20 @@ import { refusedOnFence } from './duties.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps } from './fileops.js';
-import { encodeBatch, encodeRecord, JournalLimitError, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
+import {
+  BATCH_MAGIC,
+  decodeHeader,
+  decodePayload,
+  decodeRecord,
+  encodeBatch,
+  encodeRecord,
+  HEADER_BYTES,
+  JournalLimitError,
+  MAX_FRAME_BYTES,
+  MAX_PAYLOAD_BYTES,
+  MAX_RECORDS,
+  parseKeyedDigest,
+} from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import { inspectJournal } from './recover.js';
 import { frameBound } from './writer.js';
@@ -980,6 +1003,268 @@ export async function checkBeforeJournal(
   return beforeKept ? 'kept_file_after_alarm_gap' : atKept ? 'kept_file_linked' : 'kept_file';
 }
 
+// ─── The kept file: what may delete it (2026-12-27) ─────────────────────────────
+
+/** The drain's position (`SINK_POSITION_KEY` in `src/evidence/drain.ts`, which imports this module's side of the journal). */
+const SINK_KEY = 'mcpack/sink';
+
+/** A journal's first record when it opens with a compaction snapshot: the restatement's links. @since v2.0 (Phase 22) */
+export interface OpeningRestatement {
+  readonly seq: number;
+  readonly prev: string;
+  readonly evidenceSeq: number;
+  readonly ts: number;
+}
+
+/**
+ * What is known of a `journal.kept` found beside a journal **[INTERNAL]**:
+ * - `waiting`, `settled`: it is the journal this one's snapshot replaced, and
+ *   the compaction record says it waits, or that nothing waits for it (the
+ *   sink has its evidence);
+ * - `unrecorded`: it is that journal, but the compaction record is lost with
+ *   the end of the snapshot (a truncation an operator accepted), so nothing
+ *   says whether its evidence was sent;
+ * - `in_journal`: the journal holds the record it ends with, so, by the hash
+ *   chain, every record in it (a journal restored from it);
+ * - `unknown`: none of these (left by another history of this journal, as
+ *   after an older backup is restored, or damaged at its end), or the drain
+ *   went past evidence it holds without sending it (the file was away or
+ *   damaged then: `skipped` in the drain's stored position).
+ *
+ * Only `settled` and `in_journal` allow its deletion. A file that can't be
+ * read has no standing: {@link KeptFileUnreadableError}.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export type KeptFileStanding = 'waiting' | 'settled' | 'unrecorded' | 'in_journal' | 'unknown';
+
+/** The error's code when it is one of the system's error names, else `internal error`: never its text, which can name a path. */
+function errorName(error: unknown): string {
+  const code = error instanceof JournalFailedError ? error.failure.code : isObject(error) ? error['code'] : undefined;
+  return typeof code === 'string' && Object.hasOwn(constants.errno, code) ? code : 'internal error';
+}
+
+/**
+ * The refusal when a kept file is there but can't be read **[DOCUMENTED]**.
+ * An I/O error can pass, and it says nothing about the file's evidence, so
+ * nothing is decided on it: startup is refused whatever the compaction record
+ * says, and `mcpack journal verify` prints the same.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function keptFileUnreadableMessage(code: string): string {
+  return (
+    `MCPack: ${KEPT_FILE} (the journal from before the last compaction) is there but can't be read (${code}), so it isn't known whether its evidence ` +
+    `was sent, and the gate won't start. Make it readable and start again, or, to go on without the evidence in it, move it out of the journal ` +
+    `directory and keep it. See docs/journal.md (When journal.kept can't be read).`
+  );
+}
+
+/** Reading the kept file failed with an I/O error ({@link keptFileUnreadableMessage}); `code` is the error's. @since v2.0 (Phase 22) */
+export class KeptFileUnreadableError extends Error {
+  readonly code: string;
+
+  constructor(cause: unknown) {
+    const code = errorName(cause);
+    super(keptFileUnreadableMessage(code), { cause });
+    this.name = 'KeptFileUnreadableError';
+    this.code = code;
+  }
+}
+
+/** Runs `read` on the kept file open for reading; an I/O error is a {@link KeptFileUnreadableError}. */
+async function withKeptFile<T>(path: string, fileOps: FileOps, read: (fd: number, size: number) => Promise<T>): Promise<T> {
+  let fd: number | undefined;
+  try {
+    fd = await fileOps.open(path, 'r');
+    return await read(fd, (await fileOps.stat(path)).size);
+  } catch (error: unknown) {
+    throw error instanceof KeptFileUnreadableError ? error : new KeptFileUnreadableError(error);
+  } finally {
+    if (fd !== undefined) await fileOps.close(fd).catch(() => undefined);
+  }
+}
+
+/** The end of a file searched first for its last batch; a batch is at most {@link MAX_PAYLOAD_BYTES} and its header. */
+const TAIL_BYTES = 64 * 1024;
+
+/**
+ * The last record of the kept file at `path`, read from the file's end: its
+ * batch must end where the file does and pass its checksums. Null for
+ * anything else; {@link KeptFileUnreadableError} when it can't be read.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function lastKeptRecord(path: string, fileOps: FileOps): Promise<{ readonly seq: number; readonly hash: string } | null> {
+  return withKeptFile(path, fileOps, async (fd, size) => {
+    for (const most of [TAIL_BYTES, HEADER_BYTES + MAX_PAYLOAD_BYTES]) {
+      const tail = Buffer.alloc(Math.min(size, most));
+      await fileOps.readAt(fd, tail, size - tail.length);
+      for (let end = tail.length; end > 0; ) {
+        const at = tail.subarray(0, end).lastIndexOf(BATCH_MAGIC);
+        if (at < 0) break;
+        end = at + BATCH_MAGIC.length - 1;
+        const decoded = decodeHeader(tail.subarray(at, at + HEADER_BYTES));
+        if (!decoded.ok || at + HEADER_BYTES + decoded.header.payloadBytes !== tail.length) continue;
+        const payload = decodePayload(decoded.header, tail.subarray(at + HEADER_BYTES));
+        const last = payload.ok ? decodeRecord(payload.frames[payload.frames.length - 1]!) : undefined;
+        if (last?.ok !== true) return null;
+        return last.record.kind === 'evidence' ? last.record.record : last.record;
+      }
+    }
+    return null;
+  });
+}
+
+/** The `evidenceSeq` the kept file at `path` starts with; 0 when its first batch is damaged, so nothing counts as before it. */
+function firstKeptEvidence(path: string, fileOps: FileOps): Promise<number> {
+  return withKeptFile(path, fileOps, async (fd) => {
+    const head = Buffer.alloc(HEADER_BYTES);
+    await fileOps.readAt(fd, head, 0);
+    const decoded = decodeHeader(head);
+    if (!decoded.ok) return 0;
+    const bytes = Buffer.alloc(decoded.header.payloadBytes);
+    await fileOps.readAt(fd, bytes, HEADER_BYTES);
+    const payload = decodePayload(decoded.header, bytes);
+    const first = payload.ok ? decodeRecord(payload.frames[0]!) : undefined;
+    return first?.ok === true && first.record.kind === 'evidence' ? first.record.record.evidenceSeq : 0;
+  });
+}
+
+/** Whether a journal that opens with `opening` continues the one that ends with `last`: the same record, by its hash. @since v2.0 (Phase 22) */
+export function continues(opening: OpeningRestatement | null, last: { readonly seq: number; readonly hash: string } | null): opening is OpeningRestatement {
+  return opening !== null && last !== null && opening.seq === last.seq + 1 && opening.prev === last.hash;
+}
+
+/**
+ * What is known of the kept file at `path` ({@link KeptFileStanding}), from
+ * the file and the journal alone: nothing a copy remembers. The caller holds
+ * the write lock and has caught up.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export async function keptFileStanding(input: {
+  readonly path: string;
+  readonly fileOps: FileOps;
+  /** The journal's first record; null when it doesn't open with a snapshot. */
+  readonly opening: OpeningRestatement | null;
+  /** The journal's {@link COMPACTION_KEY} record. */
+  readonly record: CompactionRecord | undefined;
+  /** The highest `evidenceSeq` the drain went past without sending it (`skipped` in its stored position); 0 for none. */
+  readonly skippedThrough: number;
+  /** The hash of the journal's record at a seq; null when the file doesn't hold it. */
+  readonly hashAt: (seq: number) => Promise<string | null>;
+}): Promise<KeptFileStanding> {
+  const { opening, record, skippedThrough } = input;
+  const last = await lastKeptRecord(input.path, input.fileOps);
+  if (last === null) return 'unknown';
+  if (continues(opening, last)) {
+    // What was skipped before this file began isn't in it.
+    if (skippedThrough > 0 && skippedThrough >= (await firstKeptEvidence(input.path, input.fileOps))) return 'unknown';
+    if (record === undefined) return 'unrecorded';
+    return record.kept === null ? 'settled' : 'waiting';
+  }
+  return (await input.hashAt(last.seq)) === last.hash ? 'in_journal' : 'unknown';
+}
+
+/**
+ * The state records a journal lost with its compaction record, for the first
+ * start after the truncation that cut them, when the kept file is the replaced
+ * journal (`unrecorded`):
+ * - the compaction record, waiting for the kept file: from then on it is
+ *   settled, or waits, as after any compaction. `throughSeq` and `eventsFloor`
+ *   went with the snapshot's end, and nothing reads them from here; it doesn't
+ *   wait for the checkpoint store, as a snapshot that isn't whole can't be
+ *   rebuilt from the file;
+ * - the sink's position as the kept file last recorded it (the snapshot's keys
+ *   are in order, so the truncation cut it too), so the drain sends the rest
+ *   from that file. In a file damaged inside, the last one before the damage:
+ *   the sink acknowledged at least that. None when it has none: a position is
+ *   never made up, and the drain starts at the first evidence record there is
+ *   (`src/evidence/drain.ts`).
+ *
+ * @since v2.0 (Phase 22)
+ */
+export async function lostCompactionState(input: {
+  readonly path: string;
+  readonly fileOps: FileOps;
+  readonly opening: OpeningRestatement;
+}): Promise<readonly (UnchainedRecord & { readonly kind: 'state' })[]> {
+  const { opening } = input;
+  let sent: unknown = null;
+  await inspectJournal(input.path, input.fileOps, {
+    chainOptions: JOURNAL_CHAIN_OPTIONS,
+    onBatch: ({ records }) => {
+      for (const r of records) if (r.kind === 'state' && r.key === SINK_KEY) sent = r.value;
+    },
+  }).catch((error: unknown) => {
+    throw new KeptFileUnreadableError(error);
+  });
+  const kept: KeptFileState = {
+    restatementSeq: opening.seq,
+    evidenceSeq: opening.evidenceSeq,
+    replacedHeadSeq: opening.seq - 1,
+    deadline: keptFileDeadline(opening.ts, null),
+    anchoredSeq: null,
+    checkpoints: false,
+  };
+  const value: CompactionRecord = { v: 0, at: opening.ts, restatementSeq: opening.seq, throughSeq: opening.seq, eventsFloor: 0, kept };
+  return [{ kind: 'state', key: COMPACTION_KEY, value }, ...(sent === null ? [] : [{ kind: 'state' as const, key: SINK_KEY, value: sent }])];
+}
+
+/**
+ * The refusal when the journal is empty or missing but a kept file is there
+ * (§11.1 style) **[DOCUMENTED]**: not a first start, whatever the journal's
+ * size says. Startup throws it and changes nothing; `mcpack journal verify`
+ * prints it.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function journalLostMessage(missing: boolean): string {
+  return (
+    `MCPack: the journal is ${missing ? 'missing' : 'empty'}, but its ${KEPT_FILE} (the journal from before the last compaction) is there, so this ` +
+    `isn't a first start and the gate won't start: a new history would forget every plan, hold and quota, and the evidence in ${KEPT_FILE} may not ` +
+    `have been sent. Nothing was changed. Stop every copy, then restore ${KEPT_FILE} or a backup, or, if the loss is accepted, move the journal ` +
+    `directory away to start a new history. See docs/journal.md (When the journal is empty or missing).`
+  );
+}
+
+/**
+ * The operator line of the start that finds the compaction record lost beside
+ * its kept file ({@link lostCompactionState}) **[DOCUMENTED]**: once, as that
+ * start writes the record again.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export const KEPT_FILE_UNRECORDED_LINE =
+  `MCPack: warning: the journal lost the record of its last compaction (an accepted truncation), so it isn't known whether the evidence in ${KEPT_FILE} ` +
+  'was sent. The file stays until the evidence sink has all of it: what the sink had not acknowledged by that compaction is sent from it, as far as ' +
+  'it can be read. ' +
+  'See docs/journal.md (A kept file whose evidence may not be sent).';
+
+/**
+ * The operator line of every start that finds a kept file whose evidence may
+ * not be sent (`unknown`) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export const KEPT_FILE_UNKNOWN_LINE =
+  `MCPack: warning: it isn't known whether the evidence in ${KEPT_FILE} was sent: the file isn't the journal that this one's last compaction replaced, ` +
+  `or it is damaged, or it was away or damaged when its evidence was due. It stays; the next compaction renames it ${KEPT_FILE}-<unix ms>. See docs/journal.md (A kept file whose evidence may not be sent).`;
+
+/**
+ * The operator line when a compaction gives such a kept file another name
+ * **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function keptFileSetAsideLine(name: string): string {
+  return (
+    `MCPack: warning: compaction renamed ${KEPT_FILE} to ${name}, as it isn't known whether its evidence was sent. MCPack neither reads nor ` +
+    'deletes that file, deleted data in it included: check it, then move it away. See docs/journal.md (A kept file whose evidence may not be sent).'
+  );
+}
+
 // ─── The duty ───────────────────────────────────────────────────────────────────
 
 /** What the compaction duty needs of the file store. @since v2.0 (Phase 19) */
@@ -996,9 +1281,10 @@ export interface CompactingStore {
    * `expectedRestatementSeq` (and `fsync` the directory), once its record says
    * nothing waits for it (I-1, module comment): under the write lock, after
    * catching up, and only while {@link COMPACTION_KEY} still names that
-   * compaction with `kept: null`. Resolves false when there is no file, or
-   * when the record names another compaction or still waits (the file is
-   * left).
+   * compaction with `kept: null` and the file is that compaction's
+   * ({@link keptFileStanding}). Resolves false when there is no file, or
+   * when the record names another compaction or still waits, or the file is
+   * another one (it is left).
    */
   deleteKeptFile(expectedRestatementSeq: number): Promise<boolean>;
   /** Free bytes on the journal's filesystem. */
@@ -1087,7 +1373,7 @@ export function keptPastDeadlineLine(acked: number, needed: number): string {
  * @since v2.0 (Phase 19)
  */
 export function keptFileNotDeletedLine(error: unknown): string {
-  const why = error instanceof Error ? error.message : String(error);
+  const why = error instanceof KeptFileUnreadableError ? error.code : error instanceof Error ? error.message : String(error);
   return (
     `MCPack: warning: compaction couldn't delete its kept file (${KEPT_FILE}), which nothing waits for (${why}). ` +
     `The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.`
@@ -1120,8 +1406,7 @@ export function compactionLowDiskLine(freeBytes: number, journalBytes: number): 
  */
 function failureReason(error: unknown): string {
   if (error instanceof JournalChainError) return `chain rule ${error.problem.kind}`;
-  const code = error instanceof JournalFailedError ? error.failure.code : isObject(error) ? error['code'] : undefined;
-  return typeof code === 'string' && Object.hasOwn(constants.errno, code) ? code : 'internal error';
+  return errorName(error);
 }
 
 /**

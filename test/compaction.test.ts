@@ -44,6 +44,7 @@ import {
   FAILED_WARNING_MS,
   KEPT_FILE,
   keptFileDeadline,
+  keptFileUnreadableMessage,
   keptFileNotDeletedLine,
   LOW_DISK_WARNING_MS,
   keptFileRefusal,
@@ -362,6 +363,7 @@ describe('compaction: the kept file', () => {
     const r = records[0]!;
     if (r.kind !== 'evidence') throw new Error('no restatement');
     cps.held.push({ v: 0, deployment: DEPLOYMENT, seq: r.record.seq, head: r.record.hash, evidenceSeq: r.record.evidenceSeq, evidenceHead: r.record.hash, policyHash: POLICY, setting: SETTING, ts: T0, prev: null } as unknown as Checkpoint);
+    const replaced = readFileSync(keptPath(h));
     await duty.tick();
     expect(existsSync(keptPath(h))).toBe(false);
     expect(readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.kept).toBeNull();
@@ -377,11 +379,12 @@ describe('compaction: the kept file', () => {
     expect((await again.get('k'))?.value).toBe(2);
     await again.close();
     // A kept file no record waits for (a crash after its record was cleared) is removed at startup too.
-    writeFileSync(keptPath(h), 'stale');
+    writeFileSync(keptPath(h), replaced);
     const third = storeOf(h);
     await third.open();
     expect(existsSync(keptPath(h))).toBe(false);
     await third.close();
+    expect(h.logs).toEqual([]);
   });
 
   it('CP-2: the drain reads evidence the sink hasn\'t acknowledged from the kept file, and the kept file stays until the sink has it', async () => {
@@ -650,8 +653,8 @@ describe('I-1: the kept file is deleted only by the compaction it belongs to', (
     heldAtUnlink = [];
     expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true, keptFile: false });
     expect(existsSync(keptPath(h))).toBe(false);
-    // Both of compaction's removals of the kept name (a stale one before the link, then its own after the rename) hold the lock.
-    expect(heldAtUnlink).toEqual(['exclusive', 'exclusive']);
+    // Compaction's own removal, after the rename, holds the lock.
+    expect(heldAtUnlink).toEqual(['exclusive']);
     await store.close();
   });
 
@@ -663,8 +666,8 @@ describe('I-1: the kept file is deleted only by the compaction it belongs to', (
     const resumed = deferred();
     let unlinks: number | null = null;
     fault.before('unlink', async (path) => {
-      // The second removal of the kept name in A's compaction: its own, after the rename.
-      if (path === keptPath(h) && unlinks !== null && ++unlinks === 2) {
+      // The removal of the kept name in A's compaction: its own, after the rename.
+      if (path === keptPath(h) && unlinks !== null && ++unlinks === 1) {
         reached.resolve();
         await resumed.promise;
       }
@@ -709,7 +712,7 @@ describe('I-1: the kept file is deleted only by the compaction it belongs to', (
     const fault = faultFs();
     let unlinks: number | null = null;
     fault.before('unlink', (path) => {
-      if (path === keptPath(h) && unlinks !== null && ++unlinks === 2) throw sysError('EIO', 'unlink');
+      if (path === keptPath(h) && unlinks !== null && ++unlinks === 1) throw sysError('EIO', 'unlink');
     });
     const store = storeOf(h, { fileOps: createFileOps(fault.raw) });
     await store.open();
@@ -1819,7 +1822,7 @@ describe('compaction: edges', () => {
     await store.close();
   });
 
-  it('readAfter below the current file: a kept file that doesn\'t end right before it, or can\'t be opened, is skipped; a limit stops inside the kept file', async () => {
+  it('readAfter below the current file: a kept file that isn\'t the one it continues is skipped, one that can\'t be read is an error; a limit stops inside the kept file', async () => {
     const h = await home();
     const store = storeOf(h);
     await store.open();
@@ -1829,11 +1832,13 @@ describe('compaction: edges', () => {
     expect(existsSync(keptPath(h))).toBe(true);
     expect(await store.readAfter(0, { limit: 1 })).toHaveLength(1);
     expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { seq: 1 } });
-    // Unreadable: skipped.
-    chmodSync(keptPath(h), 0o000);
-    expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement' } });
-    chmodSync(keptPath(h), 0o600);
-    // Not ending right before the snapshot: skipped.
+    // An I/O error (root reads any file): never taken for a file that isn't there.
+    if (process.getuid?.() !== 0) {
+      chmodSync(keptPath(h), 0o000);
+      await expect(store.readAfter(0, { limit: 1 })).rejects.toThrow(keptFileUnreadableMessage('EACCES'));
+      chmodSync(keptPath(h), 0o600);
+    }
+    // Not the journal the snapshot continues: skipped.
     writeFileSync(keptPath(h), 'not a journal');
     expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement' } });
     await store.close();

@@ -310,10 +310,14 @@ export class EvidenceBuffer {
     this.#head = evidenceSeq;
   }
 
-  /** Count from after `evidenceSeq`: the drain calls it before anything is measured, when the position was lost. */
-  startAfter(evidenceSeq: number): void {
-    this.#acked = evidenceSeq;
-    this.#head = evidenceSeq;
+  /** The evidence through `evidenceSeq` can't be read any more: it takes no room, and counting goes on after it. */
+  skip(evidenceSeq: number): void {
+    // With nothing waiting, the count just starts later: a journal can start millions of records in.
+    if (this.#acked === this.#head) this.#acked = this.#head = Math.max(this.#head, evidenceSeq);
+    while (this.#head < evidenceSeq) {
+      this.#sizes.push(0);
+      this.#head += 1;
+    }
   }
 
   /** The sink's acknowledgement through `evidenceSeq` is recorded: those records leave the buffer. Never moves back. */
@@ -369,7 +373,7 @@ export class EvidenceBuffer {
     return undefined;
   }
 
-  /** One of the drain's operator lines, on the same log as D9's. The drain says each once. */
+  /** One of the drain's operator lines, on the same log as D9's. */
   say(line: string): void {
     this.#log(line);
   }

@@ -127,10 +127,19 @@ import {
   buildSnapshot,
   checkBeforeJournal,
   COMPACTION_KEY,
+  continues,
   JOURNAL_CHAIN_OPTIONS,
+  journalLostMessage,
   KEPT_FILE,
+  KEPT_FILE_UNKNOWN_LINE,
+  KEPT_FILE_UNRECORDED_LINE,
   keptFileDeadline,
   keptFileNotDeletedLine,
+  keptFileSetAsideLine,
+  keptFileStanding,
+  KeptFileUnreadableError,
+  lastKeptRecord,
+  lostCompactionState,
   readCompactionRecord,
   readRetiredRecord,
   readWritersRecord,
@@ -142,7 +151,7 @@ import {
   WRITERS_KEY,
   WritersTally,
 } from './compaction.js';
-import type { CompactionStatus, CompactOptions, CompactOutcome, RetiredRecord, SnapshotDraft, SnapshotOnDisk } from './compaction.js';
+import type { CompactionStatus, CompactOptions, CompactOutcome, KeptFileStanding, OpeningRestatement, RetiredRecord, SnapshotDraft, SnapshotOnDisk } from './compaction.js';
 import { createFileDurably, linkDurably, renameDurably } from './dir.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps, JournalFailure } from './fileops.js';
@@ -394,8 +403,11 @@ export interface FileStateStore extends StateStore {
   /** Validate and queue; `queued` and `durable` settle as {@link TwoPhaseCommit} says. */
   commitQueued(batch: CommitBatch, opts?: CommitOptions): TwoPhaseCommit;
   scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
-  /** Durable records after `seq`, in order, at most `limit` (default 1,024), with their chain fields (D-19-16). */
-  readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
+  /**
+   * Durable records after `seq`, in order, at most `limit` (default 1,024), with their chain fields (D-19-16). With
+   * `fresh`, what an earlier read found out about `journal.kept` isn't used: the file is looked at again.
+   */
+  readAfter(seq: number, opts?: { readonly limit?: number; readonly fresh?: boolean }): Promise<readonly JournalRecord[]>;
   /** This copy's writer number once open, else null. */
   readonly writerNumber: number | null;
   /** The last durable seq this copy knows: its own batches and those it caught up on. */
@@ -421,8 +433,8 @@ export interface FileStateStore extends StateStore {
    * Delete the kept file of the compaction whose restatement is at
    * `expectedRestatementSeq`, and `fsync` the directory: under the write lock,
    * after catching up, and only while `mcpack/compaction` still names that
-   * compaction with `kept: null` (I-1, `compaction.ts`). False when there was
-   * none, or when the file is left for a newer compaction.
+   * compaction with `kept: null` (I-1, `compaction.ts`) and the file is that
+   * compaction's. False when there was none, or when the file is left.
    */
   deleteKeptFile(expectedRestatementSeq: number): Promise<boolean>;
   /** Free bytes on the journal's filesystem. */
@@ -894,18 +906,24 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return expected === entry.version || (entry.alias !== undefined && expected === entry.alias);
   };
 
-  /** Reads one batch's frames from disk (the journal, or `from`: the kept file); its checksums are checked again. */
-  const readFrames = async (offset: number, from?: number): Promise<readonly Uint8Array[]> => {
-    const at = from ?? cursor!.fd;
+  /** Reads one batch's frames from disk, its checksums checked again; or what doesn't decode. */
+  const framesAt = async (from: number, offset: number): Promise<readonly Uint8Array[] | 'header' | 'payload'> => {
     const head = new Uint8Array(HEADER_BYTES);
-    await fileOps.readAt(at, head, offset);
+    await fileOps.readAt(from, head, offset);
     const decoded = decodeHeader(head);
-    if (!decoded.ok) throw new Error(`MCPack: internal: no batch header at byte ${offset} of the journal.`);
+    if (!decoded.ok) return 'header';
     const payload = new Uint8Array(decoded.header.payloadBytes);
-    await fileOps.readAt(at, payload, offset + HEADER_BYTES);
+    await fileOps.readAt(from, payload, offset + HEADER_BYTES);
     const frames = decodePayload(decoded.header, payload);
-    if (!frames.ok) throw new Error(`MCPack: internal: the batch at byte ${offset} of the journal doesn't decode.`);
-    return frames.frames;
+    return frames.ok ? frames.frames : 'payload';
+  };
+
+  /** One batch's frames from the journal. */
+  const readFrames = async (offset: number): Promise<readonly Uint8Array[]> => {
+    const frames = await framesAt(cursor!.fd, offset);
+    if (frames === 'header') throw new Error(`MCPack: internal: no batch header at byte ${offset} of the journal.`);
+    if (frames === 'payload') throw new Error(`MCPack: internal: the batch at byte ${offset} of the journal doesn't decode.`);
+    return frames;
   };
 
   const readRecord = async (offset: number, index: number): Promise<JournalRecord> => {
@@ -1364,12 +1382,20 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     }
   };
 
+  /**
+   * The journal files this copy has followed, and whether it is moving to another one now (a compaction, a reload):
+   * `batches` and the descriptor are then not of one file, and {@link readAfter} waits.
+   */
+  let files = 0;
+  let movingFile = false;
   /** The head this copy had read when compaction replaced the file (19-15): the new file must continue it. */
   let replacedFrom: { readonly seq: number; readonly hash: string | null } | null = null;
 
   /** Compaction replaced the file (19-15): the view is rebuilt from the new file's start; every queued `expect` is checked again. */
   const replaced = (): void => {
     replacedFrom = { seq: cursor!.chain.headSeq, hash: cursor!.chain.head };
+    files += 1;
+    movingFile = true;
     view.clear();
     evidence.clear();
     outbox.clear();
@@ -1426,6 +1452,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const settle = (): void => {
     const keys = touched;
     touched = null;
+    movingFile = false;
     const now = cursor!.chain.setting;
     if (now !== null && !sameSetting(now, activeSetting)) {
       throw failedWith('SETTING_CHANGED', `the journal's hash setting changed under this copy to ${now.alg} with "${now.contentKeyId}" and "${now.principalKeyId}".`);
@@ -1587,6 +1614,60 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   const keptPath = join(options.dir, KEPT_FILE);
 
+  /** The journal's first record when it opens with a compaction snapshot, else null. */
+  const openingRestatement = async (): Promise<OpeningRestatement | null> => {
+    const first = await readRecord(batches[0]!.offset, 0);
+    return first.kind === 'evidence' && first.record.seq > 1 ? (first.record as unknown as OpeningRestatement) : null;
+  };
+
+  /** The evidence the drain went past without sending it, as recorded with its position (`src/evidence/drain.ts`). */
+  const skippedThrough = (): number => {
+    const value = view.get('mcpack/sink')?.value;
+    return sinkEvidenceSeq(isObject(value) ? value['skipped'] : undefined);
+  };
+
+  /** What is known of the kept file (`compaction.ts`), or null without one; under the write lock, after catching up. */
+  const keptStanding = async (): Promise<KeptFileStanding | null> => {
+    if ((await inodeOf(keptPath)) === null) return null;
+    const hashAt = async (seq: number): Promise<string | null> => {
+      const batch = batches.find((b) => b.firstSeq <= seq && seq < b.firstSeq + b.count);
+      if (batch === undefined) return null;
+      const record = await readRecord(batch.offset, seq - batch.firstSeq);
+      return record.kind === 'evidence' ? record.record.hash : record.hash;
+    };
+    const record = readCompactionRecord(view.get(COMPACTION_KEY)?.value);
+    return keptFileStanding({ path: keptPath, fileOps, opening: await openingRestatement(), record, skippedThrough: skippedThrough(), hashAt });
+  };
+
+  /**
+   * Startup's look at the kept file: deleted when that is known to lose nothing (`compaction.ts`; a crash after its
+   * record was cleared, a journal restored from it), else left, with one line. Resolves with the state records an
+   * accepted truncation cut with the compaction record, for the startup batch.
+   */
+  const startupKept = async (): Promise<readonly UnchainedRecord[]> => {
+    const standing = batches.length === 0 ? null : await keptStanding();
+    if (standing === 'settled' || standing === 'in_journal') await removeDurably(keptPath);
+    if (standing === 'unknown') log(KEPT_FILE_UNKNOWN_LINE);
+    if (standing !== 'unrecorded') return [];
+    const lost = await lostCompactionState({ path: keptPath, fileOps, opening: (await openingRestatement())! });
+    log(KEPT_FILE_UNRECORDED_LINE);
+    return lost.filter((record) => !view.has(record.key));
+  };
+
+  /** Frees the kept name for a compaction: what is there is deleted as startup does, else renamed, never lost (`compaction.ts`). */
+  const freeKeptName = async (): Promise<void> => {
+    const standing = await keptStanding();
+    if (standing === null) return;
+    if (standing === 'settled' || standing === 'in_journal') {
+      await removeDurably(keptPath);
+      return;
+    }
+    let ms = (options.wallNow ?? Date.now)();
+    while ((await inodeOf(`${keptPath}-${ms}`)) !== null) ms += 1;
+    await renameDurably(fileOps, keptPath, `${keptPath}-${ms}`);
+    log(keptFileSetAsideLine(`${KEPT_FILE}-${ms}`));
+  };
+
   /** This copy's `writer` record (§2.3; ADR-001 §4.7 item 10). */
   const writerRecordNow = (now: number): UnchainedRecord => ({
     kind: 'writer',
@@ -1608,12 +1689,18 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     let failedOpen = true;
     try {
       await lockForStartup();
+      let bytes: number | null = null;
       try {
-        await fileOps.stat(path);
+        bytes = (await fileOps.stat(path)).size;
       } catch (err) {
         if (errorCode(err) !== 'ENOENT') throw err;
-        await fileOps.close(await createFileDurably(fileOps, path));
       }
+      // An empty journal beside a kept file was lost, not never written: refused before anything is changed.
+      const keptThere = (await inodeOf(keptPath)) !== null;
+      if ((bytes ?? 0) === 0 && keptThere) throw new Error(journalLostMessage(bytes === null));
+      // One that can't be read refuses every start, before anything is changed: an I/O error decides nothing.
+      if (keptThere) await lastKeptRecord(keptPath, fileOps);
+      if (bytes === null) await fileOps.close(await createFileDurably(fileOps, path));
       // 19-15, under the write lock (no compaction runs): a snapshot a crash left unrenamed, and a kept name a crash
       // left on the journal itself (between compaction's link and its rename, ADR-001 §4.6 step 2).
       await removeDurably(join(options.dir, SNAPSHOT_TEMP_FILE));
@@ -1673,8 +1760,6 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       }
       collecting = null;
       options.startupCheck?.verify({ status: result.status, headSeq: result.headSeq, evidenceSeq: result.evidenceSeq, ...(beforeJournal ? { beforeJournal } : {}) });
-      // A kept file no compaction waits for any more (a crash after its record was cleared): removed.
-      if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept == null) await removeDurably(keptPath);
 
       writerNumber = Math.max(result.maxWriter ?? 0, writers.maxWriter) + 1;
       if (writerNumber > MAX_WRITER) throw new Error('MCPack: the journal has run out of writer numbers; compact or restore it.');
@@ -1682,6 +1767,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       // Under the write lock nothing replaces the file, so the path's identity is the descriptor's.
       const id = stat(path);
       cursor = { fd, identity: { dev: id.dev, ino: id.ino }, offset: result.bytes, chain: result.chain };
+      const lost = await startupKept();
       writer = new JournalWriter({
         fileOps,
         cursor,
@@ -1714,7 +1800,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         },
       });
 
-      // The startup batch: the first checkpoint, a gap, this copy's writer record.
+      // The startup batch: the first checkpoint, a gap, what a truncation cut with the compaction record, this copy's writer record.
       const now = clock.now();
       const records: UnchainedRecord[] = [];
       if (result.status === 'empty') {
@@ -1724,6 +1810,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (gap !== null) {
         records.push({ kind: 'evidence', record: buildGateEvidence({ ts: now, decisionId: `gap_${randomId()}`, policyHash: options.policyHash, ...gap }) });
       }
+      records.push(...lost);
       // A startup switch writes its writer record last, once its announcement is acknowledged (ADR-004 decision 9).
       if (!switchPending) records.push(writerRecordNow(now));
       let startupFailure: EntryFailure | undefined;
@@ -1798,44 +1885,61 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   // ─── Compaction (19-15) ───────────────────────────────────────────────────
 
-  /** The kept file's batches, indexed once per file (inode and size; `readAfter` below the current file: the drain). */
-  let keptIndex: { readonly ino: number; readonly size: number; readonly batches: readonly BatchLocation[]; readonly lastSeq: number } | null = null;
+  /** The kept file's batches (`readAfter` below the current file: the drain), indexed once for the files they were judged by. */
+  let keptIndex: { readonly judged: string; readonly batches: readonly BatchLocation[] } | null = null;
   const closeKeptReader = (): void => {
     keptIndex = null;
   };
 
-  /** Indexes the kept file's batch headers, when there is one that ends right before the current file. */
-  const keptBatches = async (): Promise<{ readonly fd: number; readonly batches: readonly BatchLocation[] } | null> => {
-    if (fileFirstSeq === null) return null;
-    let fd: number;
-    let ino: number;
-    let size: number;
+  /**
+   * What a verdict on the kept file rests on: the file this copy follows, whether it is moving to another, and the
+   * files at both names now. A compaction puts another file at both, this copy's own before it follows the new one.
+   */
+  const keptJudgedBy = async (): Promise<string> => {
+    const journal = await inodeOf(path);
+    const { ino, size } = await fileOps.stat(keptPath);
+    return [files, movingFile, journal, ino, size].join(' ');
+  };
+
+  /**
+   * The kept file's batches, by their headers up to the first one that is damaged, when there is one and it is the
+   * journal this file's snapshot replaced (by the hash of its last record: another history's evidence is never sent
+   * under this one's numbers). Null otherwise; a {@link KeptFileUnreadableError} when it can't be read. A verdict
+   * reached while the files were replaced is of neither pair, so it is dropped: `'moved'`, and the caller reads again.
+   * With `fresh`, an earlier verdict isn't used either.
+   */
+  const keptBatches = async (fresh: boolean): Promise<{ readonly fd: number; readonly batches: readonly BatchLocation[] } | 'moved' | null> => {
+    if (fresh) keptIndex = null;
+    let fd: number | undefined;
     try {
-      ({ ino, size } = await fileOps.stat(keptPath));
+      const judged = await keptJudgedBy();
       fd = await fileOps.open(keptPath, 'r');
-    } catch {
-      return null;
-    }
-    if (keptIndex === null || keptIndex.ino !== ino || keptIndex.size !== size) {
-      const found: BatchLocation[] = [];
-      const head = new Uint8Array(HEADER_BYTES);
-      let at = 0;
-      let lastSeq = 0;
-      for (;;) {
-        if ((await fileOps.readAt(fd, head, at)) < HEADER_BYTES) break;
-        const decoded = decodeHeader(head);
-        if (!decoded.ok) break;
-        found.push({ offset: at, firstSeq: decoded.header.firstSeq, count: decoded.header.count });
-        lastSeq = decoded.header.firstSeq + decoded.header.count - 1;
-        at += HEADER_BYTES + decoded.header.payloadBytes;
+      let index = keptIndex;
+      if (index?.judged !== judged) {
+        const found: BatchLocation[] = [];
+        const ours = continues(await openingRestatement(), await lastKeptRecord(keptPath, fileOps));
+        const head = new Uint8Array(HEADER_BYTES);
+        for (let at = 0; ours; ) {
+          if ((await fileOps.readAt(fd, head, at)) < HEADER_BYTES) break;
+          const decoded = decodeHeader(head);
+          if (!decoded.ok) break;
+          found.push({ offset: at, firstSeq: decoded.header.firstSeq, count: decoded.header.count });
+          at += HEADER_BYTES + decoded.header.payloadBytes;
+        }
+        index = { judged, batches: found };
       }
-      keptIndex = { ino, size, batches: found, lastSeq };
-    }
-    if (keptIndex.lastSeq !== fileFirstSeq - 1) {
+      const moved = (await keptJudgedBy()) !== judged;
+      if (!moved) {
+        keptIndex = index;
+        if (index.batches.length > 0) return { fd, batches: index.batches };
+      }
       await fileOps.close(fd).catch(() => undefined);
-      return null;
+      return moved ? 'moved' : null;
+    } catch (error: unknown) {
+      if (fd !== undefined) await fileOps.close(fd).catch(() => undefined);
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error instanceof KeptFileUnreadableError ? error : new KeptFileUnreadableError(error);
     }
-    return { fd, batches: keptIndex.batches };
   };
 
   const sinkEvidenceSeq = (value: unknown): number => {
@@ -1857,7 +1961,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept != null) return { done: false, reason: 'kept_waiting' };
     const chain = cursor!.chain;
     if (chain.head === null || chain.evidenceHead === null || recordsSinceSnapshot === 0) return { done: false, reason: 'nothing' };
-    await removeDurably(keptPath);
+    await freeKeptName();
     const head = { seq: chain.headSeq, hash: chain.head, evidenceSeq: chain.evidenceSeq, evidenceHash: chain.evidenceHead };
     const at = clock.now();
     // The kept file waits for the checkpoint store, and for the sink to have every evidence record it holds.
@@ -1910,6 +2014,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     // The copy follows the new file (§4.6 step 3): its descriptor, identity, length and chain.
     const oldFd = cursor!.fd;
     const id = stat(path);
+    files += 1;
+    movingFile = true;
     cursor!.fd = newFd;
     cursor!.identity = { dev: id.dev, ino: id.ino };
     cursor!.offset = offset;
@@ -1949,6 +2055,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       outbox.clear();
       for (const { seq, event } of restatedEvents) outbox.set(`${OUTBOX_PREFIX}${String(event['eventId'])}`, { version: seq, value: { ...event, seq: 0 } });
       batches.splice(0, batches.length, ...locations);
+      movingFile = false;
       headSeq = sealed.chain.headSeq;
       fileStartedAt = at;
       fileFirstSeq = head.seq + 1;
@@ -2075,25 +2182,27 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     }
   }
 
-  const readAfter = async (seq: number, opts: { readonly limit?: number } = {}): Promise<readonly JournalRecord[]> => {
-    ensureOpen();
-    const limit = opts.limit ?? 1024;
+  /** One page of {@link readAfter}, from the files as they are now; null when they were replaced meanwhile. */
+  const readPage = async (seq: number, limit: number, fresh: boolean): Promise<readonly JournalRecord[] | null> => {
     const out: JournalRecord[] = [];
     // 19-15: records before the current file (a snapshot) are in the kept file while it waits; the drain reads its
     // unsent evidence there. Opened for this read only, so a deleted kept file's bytes aren't held open.
     if (fileFirstSeq !== null && seq < fileFirstSeq - 1) {
-      const kept = await keptBatches();
+      const kept = await keptBatches(fresh);
+      if (kept === 'moved') return null;
       if (kept !== null) {
         try {
           for (const b of kept.batches) {
             if (b.firstSeq + b.count - 1 <= seq) continue;
-            for (const frame of await readFrames(b.offset, kept.fd)) {
-              const record = trustedRecord(frame);
-              if (record === undefined) throw new Error('MCPack: internal: a kept journal record no longer decodes.');
-              if (seqOf(record) > seq && out.length < limit) out.push(record);
-            }
+            // A damaged batch is passed over: the drain sees the evidence missing by its numbers, and says so.
+            const frames = await framesAt(kept.fd, b.offset);
+            const records = typeof frames === 'string' ? [] : frames.map(trustedRecord);
+            if (records.includes(undefined)) continue;
+            for (const record of records as JournalRecord[]) if (seqOf(record) > seq && out.length < limit) out.push(record);
             if (out.length >= limit) return out;
           }
+        } catch (error: unknown) {
+          throw new KeptFileUnreadableError(error);
         } finally {
           await fileOps.close(kept.fd).catch(() => undefined);
         }
@@ -2116,6 +2225,24 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       }
     }
     return out;
+  };
+
+  /** A page read while the journal's file was replaced is read again: what it lacks would look like evidence that is gone. */
+  const readAfter = async (seq: number, opts: { readonly limit?: number; readonly fresh?: boolean } = {}): Promise<readonly JournalRecord[]> => {
+    for (;;) {
+      ensureOpen();
+      const file = files;
+      if (!movingFile) {
+        const page = await readPage(seq, opts.limit ?? 1024, opts.fresh === true).catch((error: unknown) => {
+          if (file === files) throw error;
+          return null;
+        });
+        if (page !== null && file === files) return page;
+      } else if (writer!.failure !== null) {
+        throw writer!.failure.error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
   };
 
   const close = async (closeOptions: { readonly timeoutMs?: number } = {}): Promise<void> => {
@@ -2204,6 +2331,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       const removed = await writer!.exclusive(async () => {
         const current = readCompactionRecord(view.get(COMPACTION_KEY)?.value);
         if (current?.restatementSeq !== expectedRestatementSeq || current.kept !== null) return false;
+        const standing = await keptStanding();
+        if (standing !== 'settled' && standing !== 'in_journal') return false;
         closeKeptReader();
         return removeDurably(keptPath);
       });
