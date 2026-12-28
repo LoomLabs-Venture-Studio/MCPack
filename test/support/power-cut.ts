@@ -5,9 +5,13 @@
  * - A file's bytes are on the disk once an fsync that began after they were written succeeded; a name (a create, link,
  *   rename or unlink) once an fsync of its directory did. {@link PowerCut.cut} is all of that at one moment, and
  *   {@link PowerCut.restore} writes it out as a directory to start from. The strictest cut: nothing else survives.
- * - A failed fsync drops the bytes it was to write, as Linux does: the file still reads as written, a later fsync
- *   doesn't write them, and says so only through a descriptor that was open when it failed. Only bytes written again
- *   can reach the disk after that.
+ * - A failed fsync drops the bytes it was to write, as Linux does: the file still reads as written, and a later fsync
+ *   doesn't write them. Each descriptor that was open is told once: of two fsyncs that run on one, one succeeds, and
+ *   here it answers first.
+ * - A block that was new to the disk then stays lost (seen on ext4, which leaves it "unwritten"): whatever is written
+ *   over it, and however often that is flushed, it reads as zeros after the cut. New blocks can reach the disk: those
+ *   appended after the file was cut back to before the lost ones, or another file's. A block that the disk already had
+ *   keeps its old bytes, and takes new ones.
  *
  * Each {@link PowerCut.view} is one process: its fsyncs can be held or made to fail, and `kill` stops it where it is.
  */
@@ -20,10 +24,15 @@ import { nodeRawFs } from '../../src/journal/fileops.js';
 import type { RawFs } from '../../src/journal/fileops.js';
 import { sysError } from './fault-fs.js';
 
+/** Smaller than a real one, so that nearly every line of a file reaches a new block. */
+const BLOCK = 64;
+
 interface Inode {
   live: Buffer;
   disk: Buffer;
   dirty: [number, number][];
+  /** The blocks a failed fsync lost for good. */
+  lost: Set<number>;
   /** How often an fsync of it failed. */
   errors: number;
 }
@@ -38,10 +47,12 @@ export interface DiskView {
   readonly synced: string[];
   /** Descriptors closed while an fsync ran on them: their number may be another file's by the time it does. */
   readonly closedUnderSync: string[];
-  /** Every later fsync of a path that ends with `suffix` waits; `reached` resolves once one does. */
-  hold(suffix: string): { readonly reached: Promise<void>; release(): void };
-  /** The next fsync of a path that ends with `suffix` fails with EIO. */
-  failSync(suffix: string): void;
+  /** Every later fsync of a path that ends with `suffix` waits; `reached` resolves once one does, `waiting` says how many. */
+  hold(suffix: string): { readonly reached: Promise<void>; readonly waiting: number; release(): void };
+  /** The next fsync of a path that ends with `path`, or matches it, fails with EIO; `dies`: and the process ends before it hears so. */
+  failSync(path: string | RegExp, dies?: boolean): void;
+  /** Resolves once the process ended, and what it had in flight. */
+  readonly ended: Promise<void>;
   /** Every call from now on fails and changes nothing, a held fsync included; resolves once those in flight ended, as a process ends. */
   kill(): Promise<void>;
 }
@@ -59,7 +70,7 @@ export class PowerCut {
     let inode = created ? undefined : this.#inodes.get(ino);
     if (inode === undefined) {
       const live = readFileSync(path);
-      inode = { live, disk: created ? Buffer.alloc(0) : live, dirty: [], errors: 0 };
+      inode = { live, disk: created ? Buffer.alloc(0) : live, dirty: [], lost: new Set(), errors: 0 };
       this.#inodes.set(ino, inode);
     }
     return inode;
@@ -87,13 +98,23 @@ export class PowerCut {
     let die!: (error: Error) => void;
     const killed = new Promise<never>((_, reject) => (die = reject));
     killed.catch(() => undefined);
+    let end!: () => void;
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    const kill = async (): Promise<void> => {
+      dead = true;
+      die(new Error('the process was killed'));
+      await Promise.all(inFlight);
+      end();
+      for (const { close } of open.values()) void close().catch(() => undefined);
+      open.clear();
+    };
     const holds: { suffix: string; reached: () => void; gate: Promise<void> }[] = [];
-    const failing: string[] = [];
+    const failing: { readonly which: string | RegExp; readonly dies: boolean }[] = [];
     const synced: string[] = [];
     const closedUnderSync: string[] = [];
     const syncing: number[] = [];
     const inFlight = new Set<Promise<void>>();
-    const open = new Map<number, { readonly path: string; readonly inode: Inode | null; seen: number; readonly close: () => Promise<void> }>();
+    const open = new Map<number, { path: string; readonly inode: Inode | null; seen: number; readonly close: () => Promise<void> }>();
 
     const alive = async <T>(run: () => Promise<T>): Promise<T> => {
       if (dead) return killed;
@@ -120,10 +141,21 @@ export class PowerCut {
       const inode = open.get(fd)!.inode!;
       inode.live = inode.live.subarray(0, length);
       for (const range of inode.dirty) range.splice(0, 2, Math.min(range[0], length), Math.min(range[1], length));
+      for (const block of inode.lost) if (block * BLOCK >= length) inode.lost.delete(block);
+    };
+    /** The kernel couldn't write these ranges: every fsync that runs or comes finds nothing of them to write. */
+    const lose = (inode: Inode, ranges: readonly [number, number][]): void => {
+      for (const range of ranges) {
+        for (let at = range[0] - (range[0] % BLOCK); at < range[1]; at += BLOCK) if (at >= inode.disk.length) inode.lost.add(at / BLOCK);
+        range.splice(0, 2, 0, 0);
+      }
     };
     const sync = async (fd: number): Promise<void> => {
       syncing.push(fd);
       await syncNow(fd).finally(() => syncing.splice(syncing.indexOf(fd), 1));
+    };
+    const turns = async (n: number): Promise<void> => {
+      for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve));
     };
     const syncNow = async (fd: number): Promise<void> => {
       const file = open.get(fd)!;
@@ -135,18 +167,24 @@ export class PowerCut {
         hold.reached();
         await Promise.race([hold.gate, killed]);
       }
-      await new Promise((resolve) => setImmediate(resolve));
+      await turns(1);
       // The process is gone; its writes are still in the page cache, for another one's fsync.
       if (dead) return killed;
       if (inode !== null) inode.dirty = inode.dirty.filter((range) => !dirty.includes(range));
-      const at = failing.findIndex((suffix) => path.endsWith(suffix));
+      const at = failing.findIndex(({ which }) => (typeof which === 'string' ? path.endsWith(which) : which.test(path)));
       if (at >= 0) {
-        failing.splice(at, 1);
-        if (inode !== null) file.seen = inode.errors += 1;
-        throw sysError('EIO', 'fsync');
+        const { dies } = failing.splice(at, 1)[0]!;
+        if (dies) void kill();
+        if (inode === null) throw sysError('EIO', 'fsync');
+        lose(inode, dirty);
+        inode.errors += 1;
+        // Those that run beside it may ask for the error first.
+        await turns(2);
       }
       if (inode !== null && inode.errors > file.seen) {
         file.seen = inode.errors;
+        // The last to answer.
+        await turns(5);
         throw sysError('EIO', 'fsync');
       }
       if (inode === null) this.#names.set(path, names!);
@@ -154,7 +192,11 @@ export class PowerCut {
         // Another fsync may have ended meanwhile with more of the file; a truncation shrinks it.
         const disk = Buffer.alloc(Math.min(Math.max(live.length, inode.disk.length), inode.live.length));
         inode.disk.copy(disk);
-        for (const [from, to] of dirty) live.copy(disk, from, from, to);
+        for (const [from, to] of dirty) {
+          for (let at = from; at < to; at += BLOCK - (at % BLOCK)) {
+            if (!inode.lost.has(Math.floor(at / BLOCK))) live.copy(disk, at, at, Math.min(to, at + BLOCK - (at % BLOCK)));
+          }
+        }
         inode.disk = disk;
       }
       synced.push(path);
@@ -194,6 +236,12 @@ export class PowerCut {
     const io: FileSinkIo = {
       mkdir: (path, options) => alive(() => fsp.mkdir(path, options)),
       readdir: (path) => alive(() => fsp.readdir(path)),
+      rename: (from, to) =>
+        alive(async () => {
+          await fsp.rename(from, to);
+          for (const file of open.values()) if (file.path === from) file.path = to;
+        }),
+      unlink: (path) => alive(() => fsp.unlink(path)),
       open: (path, flags, mode) =>
         alive(async () => {
           const existed = exists(path);
@@ -205,7 +253,7 @@ export class PowerCut {
               alive(async () => {
                 const bytes = typeof data === 'string' ? Buffer.from(data, 'utf8') : data.subarray(offset, offset + (length ?? data.length - offset));
                 const result = await handle.write(bytes, 0, bytes.length, position ?? null);
-                wrote(fd, bytes.subarray(0, result.bytesWritten), flags === 'a' ? null : (position ?? null));
+                wrote(fd, bytes.subarray(0, result.bytesWritten), flags.startsWith('a') ? null : (position ?? null));
                 return result;
               }),
             sync: () => alive(() => sync(fd)),
@@ -227,24 +275,23 @@ export class PowerCut {
         let reached!: () => void;
         let release!: () => void;
         const waiting = new Promise<void>((resolve) => (reached = resolve));
-        const hold = { suffix, reached, gate: new Promise<void>((resolve) => (release = resolve)) };
+        let arrived = 0;
+        const hold = { suffix, reached: () => ((arrived += 1), reached()), gate: new Promise<void>((resolve) => (release = resolve)) };
         holds.push(hold);
         return {
           reached: waiting,
+          get waiting() {
+            return arrived;
+          },
           release: () => {
             if (holds.includes(hold)) holds.splice(holds.indexOf(hold), 1);
             release();
           },
         };
       },
-      failSync: (suffix) => void failing.push(suffix),
-      async kill() {
-        dead = true;
-        die(new Error('the process was killed'));
-        await Promise.all(inFlight);
-        for (const { close } of open.values()) void close().catch(() => undefined);
-        open.clear();
-      },
+      failSync: (which, dies = false) => void failing.push({ which, dies }),
+      ended,
+      kill,
     };
   }
 }

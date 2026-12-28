@@ -466,7 +466,7 @@ describe('fileEvidenceSink (§6.3)', () => {
     const io: FileSinkIo = {
       mkdir: (path, options) => fsp.mkdir(path, options),
       readdir: (path) => fsp.readdir(path),
-      open: (path, flags, mode) => (opened.push(`${flags} ${path.slice(dir.length + 1)}`), fsp.open(path, flags, mode)),
+      open: (path, flags, mode) => (opened.push(`${flags} ${path.slice(dir.length + 1).replace(/copy-[0-9a-f]{12}/, 'copy')}`), fsp.open(path, flags, mode)),
     };
     const line = Buffer.byteLength(`${JSON.stringify(fakeRecord(1))}\n`);
     const sink = createFileEvidenceSink({ dir, maxFileBytes: 3 * line }, io);
@@ -478,10 +478,10 @@ describe('fileEvidenceSink (§6.3)', () => {
     await other.close();
     await reopen();
     opened.length = 0;
-    // Read again: 3 is held, and 2 (read once more, to compare), both flushed again (Phase 22: file and directory); 4
-    // starts the next file (maxFileBytes kept), through the same I/O.
+    // Read again: 3 is held, and 2 (read once more, to compare); the file, which another process wrote to, is copied, and
+    // both read there again (Phase 22); 4 starts the next file (maxFileBytes kept), through the same I/O.
     expect(await sink.write([fakeRecord(2), fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
-    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `r+ ${evidenceFileName(1)}`, 'r ', `a ${evidenceFileName(4)}`, 'r ']);
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, 'ax copy.tmp', 'r copy.tmp', 'r ', `a ${evidenceFileName(4)}`, 'r ']);
     await reopen();
     await sink.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);

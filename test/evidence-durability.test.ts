@@ -3,22 +3,26 @@
  * still lose, and the file sink acknowledges none its own files may still lose. The disk is the model of
  * `support/power-cut.ts`, which drops what wasn't fsynced; every copy here is one view of it.
  */
-import { copyFileSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, copyFileSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainOptions, EvidenceDrain } from '../src/evidence/drain.js';
+import { checkpointDigest, parseCheckpointsFile } from '../src/evidence/checkpoint.js';
+import { readFileSinkRecords } from '../src/evidence/file-sink-reader.js';
 import { CHECKPOINTS_FILE, createFileEvidenceSink, evidenceFileName } from '../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
-import type { Checkpoint, EvidenceSink } from '../src/evidence/sink.js';
+import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { KEPT_FILE } from '../src/journal/compaction.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps, nodeRawFs } from '../src/journal/fileops.js';
+import type { RawFs } from '../src/journal/fileops.js';
 import type { LockName, LockProvider } from '../src/journal/locks.js';
 import { recover } from '../src/journal/recover.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
@@ -76,10 +80,10 @@ interface Deployment {
   /** What reached a sink's `write`, and the highest number a sink acknowledged. */
   readonly sent: EvidenceRecord[];
   acked: number;
-  start(): Promise<Copy>;
+  start(over?: Partial<RawFs>): Promise<Copy>;
 }
 
-async function deployment(): Promise<Deployment> {
+async function deployment(maxFileBytes?: number): Promise<Deployment> {
   const root = realpathSync(await mkdtemp(join(tmpdir(), 'mcpack-durable-')));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const dir = await prepareJournalDir(join(root, 'journal'), { fileOps: quick() });
@@ -95,13 +99,13 @@ async function deployment(): Promise<Deployment> {
     disk,
     sent: [],
     acked: 0,
-    async start() {
+    async start(over = {}) {
       const view = disk.view();
       const locks = locksOf(view);
       const logs: string[] = [];
       const store = createFileStateStore({
         dir,
-        fileOps: createFileOps(view.raw),
+        fileOps: createFileOps({ ...view.raw, ...over }),
         locks,
         setting: { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'p1' },
         identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
@@ -111,7 +115,7 @@ async function deployment(): Promise<Deployment> {
       });
       await store.open();
       let dead = false;
-      const file = createFileEvidenceSink({ dir: sinkDir }, view.io);
+      const file = createFileEvidenceSink({ dir: sinkDir, ...(maxFileBytes === undefined ? {} : { maxFileBytes }) }, view.io);
       const sink: EvidenceSink = {
         ...file,
         async write(batch, abort) {
@@ -143,10 +147,15 @@ async function deployment(): Promise<Deployment> {
         async kill() {
           dead = true;
           await view.kill();
-          locks.close();
-          void drain?.stop({ deadline: performance.now() });
+          await view.ended;
         },
       };
+      // However it ended.
+      void view.ended.then(() => {
+        dead = true;
+        locks.close();
+        void drain?.stop({ deadline: performance.now() });
+      });
       cleanups.push(async () => {
         if (dead) return;
         await drain?.stop({ deadline: performance.now() + 5_000 });
@@ -194,6 +203,8 @@ async function expectDurable(d: Deployment, image = d.disk.cut(), acked = d.acke
 
 /** A file system whose fsyncs cost nothing, for what a test only sets up or reads. */
 const quick = () => createFileOps({ ...nodeRawFs, fsync: async () => undefined });
+/** A file the sink copies the newest one to. */
+const COPY = /\/copy-[0-9a-f]{12}\.tmp$/;
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 const acknowledged = (d: Deployment, evidenceSeq: number): Promise<void> => vi.waitFor(() => expect(d.acked).toBeGreaterThanOrEqual(evidenceSeq), { timeout: 30_000, interval: 5 });
@@ -401,7 +412,7 @@ function randomFrom(seed: number): () => number {
 async function randomLife(seed: number): Promise<Record<string, number>> {
   const random = randomFrom(seed);
   const upTo = (n: number): number => Math.floor(random() * n);
-  const d = await deployment();
+  const d = await deployment(random() < 0.5 ? 500 + upTo(2_000) : undefined);
   const live = [await d.start(), await d.start()];
   cleanups.push(() => Promise.all(live.map((copy) => copy.kill())));
   const timings = { flushIntervalMs: upTo(3) * 4, delayMs: 1, pollMs: 2 };
@@ -421,7 +432,10 @@ async function randomLife(seed: number): Promise<Record<string, number>> {
     ['hold', 3, () => (held === undefined ? void (held = pick().disk.hold(d.file)) : undefined)],
     ['release', 2, () => (held?.release(), (held = undefined))],
     ['compact', 2, () => void compact(pick()).catch(() => undefined)],
-    ['sinkFails', 1, () => drainer.disk.failSync('.jsonl')],
+    // The file's fsync, a copy's or the directory's; more than one fails what takes the batch back too.
+    ['sinkFails', 2, () => {
+      for (let n = 1 + upTo(3); n > 0; n -= 1) drainer.disk.failSync(['.jsonl', '.jsonl', COPY, d.sinkDir][upTo(4)]!);
+    }],
     ['journalFails', 0.3, () => {
       journalFailed = true;
       pick().disk.failSync(d.file);
@@ -453,6 +467,21 @@ async function randomLife(seed: number): Promise<Record<string, number>> {
     did[name] = (did[name] ?? 0) + 1;
     await run();
   }
+  // One life in four ends with the case that has a file copied: the sink's process dies of a failed fsync, another goes on.
+  if (seed % 4 === 0 && !journalFailed) {
+    held?.release();
+    if (live.length === 0) live.push(await d.start());
+    if (!live.includes(drainer)) await drainOn(live[0]!);
+    drainer.disk.failSync('.jsonl', true);
+    const writer = await d.start();
+    await writer.write();
+    await drainer.store.catchUp();
+    await drainer.disk.ended;
+    live.splice(live.indexOf(drainer), 1, writer);
+    const { target, acked } = await (await writer.drain(timings)).finish({ deadline: performance.now() + 60_000 });
+    expect(acked).toBe(target);
+    did['recovered'] = 1;
+  }
   const [image, acked, sent] = [d.disk.cut(), d.acked, [...d.sent]];
   expect(live.flatMap((copy) => copy.disk.closedUnderSync)).toEqual([]);
   await Promise.all(live.map((copy) => copy.kill()));
@@ -472,21 +501,22 @@ describe('after a power cut at any moment', () => {
       for (const life of lives) for (const [name, n] of Object.entries(life.status === 'fulfilled' ? life.value : {})) all[name] = (all[name] ?? 0) + n;
     }
     if (process.env['MCPACK_DURABLE_CASES'] !== undefined) console.log(JSON.stringify(all));
-    if (CASES >= 1_000) expect(all).toMatchObject({ kill: expect.any(Number), compact: expect.any(Number), sinkFails: expect.any(Number), handOver: expect.any(Number) });
-    expect(all['acked']).toBeGreaterThan(CASES);
+    // Counts of steps, which the seeds alone decide. How much was acknowledged depends on the machine, except where a life waits for it.
+    if (CASES >= 1_000) for (const step of ['kill', 'compact', 'sinkFails', 'handOver']) expect(all[step]).toBeGreaterThan(100);
+    if (CASES >= 1_000) expect(all['recovered']).toBeGreaterThan(CASES / 10);
   });
 });
 
 /** The sink alone, over its own model. */
-async function sinkAlone(): Promise<{ readonly dir: string; readonly disk: PowerCut; readonly view: DiskView; readonly sink: EvidenceSink; again(io?: FileSinkIo): EvidenceSink }> {
+async function sinkAlone(): Promise<{ readonly dir: string; readonly disk: PowerCut; readonly view: DiskView; readonly sink: EvidenceSink; again(io?: FileSinkIo, maxFileBytes?: number): EvidenceSink }> {
   const root = realpathSync(await mkdtemp(join(tmpdir(), 'mcpack-durable-sink-')));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const dir = join(root, 'sink');
   mkdirSync(dir, { mode: 0o700 });
   const disk = new PowerCut([dir]);
   const view = disk.view();
-  const again = (io = view.io): EvidenceSink => {
-    const sink = createFileEvidenceSink({ dir }, io);
+  const again = (io = view.io, maxFileBytes?: number): EvidenceSink => {
+    const sink = createFileEvidenceSink({ dir, ...(maxFileBytes === undefined ? {} : { maxFileBytes }) }, io);
     cleanups.push(() => sink.close());
     return sink;
   };
@@ -497,41 +527,199 @@ const span = (from: number, to: number): EvidenceRecord[] =>
 const onDisk = (disk: PowerCut, dir: string): number[] => [...disk.cut().get(dir)!].sort().flatMap(([, bytes]) => linesOf(bytes)).map((r) => r.evidenceSeq);
 const inFiles = (dir: string): number[] => readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort().flatMap((name) => linesOf(readFileSync(join(dir, name)))).map((r) => r.evidenceSeq);
 
+const numbers = (from: number, to: number): number[] => span(from, to).map((r) => r.evidenceSeq);
+const contents = (dir: string): Record<string, string> => Object.fromEntries(readdirSync(dir).map((name) => [name, readFileSync(join(dir, name), 'utf8')]));
+/** `io`, each file it opens passed through `change`. */
+const changing = (io: FileSinkIo, change: (handle: FileHandle, path: string, flags: string) => Partial<Record<keyof FileHandle, unknown>> | undefined | Promise<undefined>): FileSinkIo => ({
+  ...io,
+  open: async (path, flags, mode) => {
+    const handle = await io.open(path, flags, mode);
+    const seam = (await change(handle, path, flags)) ?? {};
+    return new Proxy(handle, { get: (target, name) => seam[name as keyof FileHandle] ?? Reflect.get(target, name, target) });
+  },
+});
+
 describe('the file sink acknowledges only what it flushed', () => {
-  it('a write whose fsync failed is written and flushed again before the retry is acknowledged', async () => {
+  it('a batch that fails is taken back, from every file it went to; sent again, it goes to new blocks', async () => {
+    const [one, three, five] = [1, 3, 5].map(evidenceFileName);
+    // Two records a file, or all in one; '' is the directory.
+    for (const [failing, maxFileBytes] of [[one, undefined], [three, 700], [five, 700], ['', 700]] as const) {
+      const { dir, disk, view, again } = await sinkAlone();
+      const sink = again(view.io, maxFileBytes);
+      await sink.write(span(1, 3), signal());
+      const before = contents(dir);
+      view.failSync(failing === '' ? dir : failing!);
+      await expect(sink.write(span(4, 9), signal())).rejects.toThrow('EIO');
+      expect(contents(dir)).toEqual(before);
+      expect(await sink.write(span(4, 9), signal())).toEqual({ ackedThroughSeq: 9 });
+      expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 9), numbers(1, 9)]);
+    }
+  });
+
+  it('the power may go at any flush while a batch is taken back: no file is left behind a gap', async () => {
+    for (const flushes of [0, 1, 2]) {
+      const { dir, disk, view, again } = await sinkAlone();
+      let armed = false;
+      let after = -1;
+      const sink = again(
+        changing(view.io, (handle, path) => ({
+          sync: async () => {
+            if (armed && after < 0 && path === dir) {
+              // Another process flushes the directory just before: the new files' names are on disk.
+              const names = await disk.view().io.open(dir, 'r');
+              await names.sync();
+              view.failSync(dir);
+            }
+            if (armed && (path === dir || after >= 0) && after++ === flushes) void view.kill();
+            return handle.sync();
+          },
+        })),
+        700,
+      );
+      await sink.write(span(1, 3), signal());
+      armed = true;
+      await expect(sink.write(span(4, 9), signal())).rejects.toThrow();
+      const to = PowerCut.restore(disk.cut(), dir, `${dir}-after`);
+      const next = createFileEvidenceSink({ dir: to, maxFileBytes: 700 }, new PowerCut([to]).view().io);
+      expect(await next.write(span(4, 9), signal())).toEqual({ ackedThroughSeq: 9 });
+      expect(inFiles(to)).toEqual(numbers(1, 9));
+      await next.close?.();
+    }
+  });
+
+  it('while a failed batch is not taken back, nothing is read, skipped or acknowledged', async () => {
+    const { dir, disk, view, again } = await sinkAlone();
+    const opened: string[] = [];
+    const sink = again({ ...view.io, open: (path, flags, mode) => (opened.push(path), view.io.open(path, flags, mode)) });
+    await sink.write(span(1, 3), signal());
+    // The batch's own, the one that takes it back, and that one tried again.
+    for (let i = 0; i < 3; i += 1) view.failSync('.jsonl');
+    await expect(sink.write(span(4, 6), signal())).rejects.toThrow('EIO');
+    opened.length = 0;
+    await expect(sink.write(span(2, 3), signal())).rejects.toThrow('EIO');
+    expect(opened).toEqual([]);
+    expect(await sink.write(span(4, 6), signal())).toEqual({ ackedThroughSeq: 6 });
+    expect(onDisk(disk, dir)).toEqual(numbers(1, 6));
+  });
+
+  it("lines behind which another process wrote are not cut: a replay of them is acknowledged from a copy", async () => {
     const { dir, disk, view, sink } = await sinkAlone();
     await sink.write(span(1, 3), signal());
+    const held = view.hold('.jsonl');
     view.failSync('.jsonl');
-    await expect(sink.write(span(4, 6), signal())).rejects.toThrow('EIO');
-    expect(onDisk(disk, dir)).toEqual([1, 2, 3]);
-    expect(await sink.write(span(4, 6), signal())).toEqual({ ackedThroughSeq: 6 });
-    expect(onDisk(disk, dir)).toEqual([1, 2, 3, 4, 5, 6]);
+    const writing = sink.write(span(4, 6), signal());
+    await held.reached;
+    appendFileSync(join(dir, evidenceFileName(1)), `${JSON.stringify(span(7, 7)[0])}
+`);
+    held.release();
+    await expect(writing).rejects.toThrow('EIO');
+    expect(inFiles(dir)).toEqual(numbers(1, 7));
+    expect(await sink.write(span(4, 8), signal())).toEqual({ ackedThroughSeq: 8 });
+    expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 8), numbers(1, 8)]);
   });
 
-  it('an append that was flushed says nothing of the lines before it: a replay of those is flushed too', async () => {
+  it('a replay found in the file of a process that died is acknowledged from a copy, made once: its fsync may have failed', async () => {
     const { dir, disk, view, sink, again } = await sinkAlone();
-    view.failSync('.jsonl');
-    await expect(sink.write(span(1, 3), signal())).rejects.toThrow('EIO');
-    const next = again(disk.view().io);
-    await next.write(span(4, 6), signal());
-    // The first of them shares a line with the bytes the disk lost.
-    expect(onDisk(disk, dir)).toEqual([5, 6]);
-    expect(await next.write(span(1, 6), signal())).toEqual({ ackedThroughSeq: 6 });
-    expect(onDisk(disk, dir)).toEqual([1, 2, 3, 4, 5, 6]);
+    const file = join(dir, evidenceFileName(1));
+    await sink.write(span(1, 3), signal());
+    view.failSync('.jsonl', true);
+    await expect(sink.write(span(4, 6), signal())).rejects.toThrow();
+    expect([inFiles(dir), onDisk(disk, dir)]).toEqual([numbers(1, 6), numbers(1, 3)]);
+    const { ino } = statSync(file);
+    const view2 = disk.view();
+    const next = again(view2.io);
+    // The copy's own fsync, then the directory's.
+    for (const failing of [COPY, dir]) {
+      view2.failSync(failing);
+      await expect(next.write(span(4, 8), signal())).rejects.toThrow('EIO');
+      expect(readdirSync(dir)).toEqual([evidenceFileName(1)]);
+    }
+    expect(await next.write(span(4, 8), signal())).toEqual({ ackedThroughSeq: 8 });
+    expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 8), numbers(1, 8)]);
+    expect([statSync(file).mode & 0o777, statSync(file).ino === ino]).toEqual([0o600, false]);
+    const synced = view2.synced.length;
+    expect(await next.write(span(1, 8), signal())).toEqual({ ackedThroughSeq: 8 });
+    expect(view2.synced.length).toBe(synced);
   });
 
-  it('a replay whose own flush fails is not acknowledged; the next one is; the one after costs no fsync', async () => {
-    const { dir, disk, view, sink } = await sinkAlone();
-    for (let i = 0; i < 3; i += 1) {
-      view.failSync('.jsonl');
-      await expect(sink.write(span(1, 3), signal())).rejects.toThrow('EIO');
+  it('a copy that has not all the records found, or that the disk has no room for, takes no place; the batch is tried again', async () => {
+    const { dir, view, sink, again } = await sinkAlone();
+    await sink.write(span(1, 5), signal());
+    const before = contents(dir);
+    let fault: 'dropped' | 'full' | undefined;
+    // The kernel dropped a record after it was compared: the file reads as zeros there from now on.
+    const next = again(
+      changing(view.io, (handle, path, flags) => {
+        if (fault === 'full' && flags === 'ax') return { write: () => Promise.reject(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' })) };
+        if (fault !== 'dropped' || flags !== 'ax') return undefined;
+        return { write: (bytes: Uint8Array, offset: number, length: number) => handle.write(Buffer.from(bytes).fill(0, 900, 920), offset, length) };
+      }),
+    );
+    for (const [now, message] of [['dropped', 'changed while the sink copied it'], ['full', 'ENOSPC']] as const) {
+      fault = now;
+      await expect(next.write(span(3, 7), signal())).rejects.toThrow(message);
+      expect(contents(dir)).toEqual(before);
     }
-    expect(onDisk(disk, dir)).toEqual([]);
-    expect(await sink.write(span(1, 3), signal())).toEqual({ ackedThroughSeq: 3 });
-    expect(onDisk(disk, dir)).toEqual([1, 2, 3]);
-    const synced = view.synced.length;
-    expect(await sink.write(span(2, 3), signal())).toEqual({ ackedThroughSeq: 3 });
-    expect(view.synced.length).toBe(synced);
+    fault = undefined;
+    expect(await next.write(span(3, 7), signal())).toEqual({ ackedThroughSeq: 7 });
+    expect(inFiles(dir)).toEqual(numbers(1, 7));
+  });
+
+  it('a copy that takes longer than the call has goes on at the next one', async () => {
+    const { dir, disk, sink, again } = await sinkAlone();
+    // 2.7 MB: a copy reads and writes 1 MiB at a time.
+    const large = span(1, 45).map((r) => ({ ...r, pad: 'p'.repeat(60_000) }));
+    await sink.write(large, signal());
+    const { size } = statSync(join(dir, evidenceFileName(1)));
+    let copied = 0;
+    let timeout = new AbortController();
+    const next = again(
+      changing(disk.view().io, (handle, _, flags) =>
+        flags !== 'ax' ? undefined : {
+          write: async (bytes: Uint8Array, offset: number, length: number) => {
+            copied += length;
+            timeout.abort(new Error('timed out'));
+            return handle.write(bytes, offset, length);
+          },
+        }),
+    );
+    for (let i = 0; i < 3; i += 1) {
+      await expect(next.write(large.slice(40), timeout.signal)).rejects.toThrow('timed out');
+      timeout = new AbortController();
+    }
+    expect(await next.write(large.slice(40), signal())).toEqual({ ackedThroughSeq: 45 });
+    expect([copied, readdirSync(dir), onDisk(disk, dir)]).toEqual([size, [evidenceFileName(1)], numbers(1, 45)]);
+  });
+
+  it('a copy takes no place once another process wrote to the file, or the drain gave the write up', async () => {
+    for (const what of ['wrote', 'gave up'] as const) {
+      const { dir, disk, sink, again } = await sinkAlone();
+      const file = join(dir, evidenceFileName(1));
+      await sink.write(span(1, 3), signal());
+      const { ino } = statSync(file);
+      const view = disk.view();
+      const held = view.hold('.tmp');
+      const drain = new AbortController();
+      const writing = again(view.io).write(span(2, 3), drain.signal);
+      await held.reached;
+      if (what === 'wrote') appendFileSync(file, `${JSON.stringify(span(4, 4)[0])}\n`);
+      else drain.abort(new Error('gave up'));
+      held.release();
+      await expect(writing).rejects.toThrow(what === 'wrote' ? 'was moved or replaced' : 'gave up');
+      expect([statSync(file).ino, inFiles(dir)]).toEqual([ino, numbers(1, what === 'wrote' ? 4 : 3)]);
+    }
+  });
+
+  it('a copy that a crash left is no evidence, and is removed at the next open', async () => {
+    const { dir, disk, sink, again } = await sinkAlone();
+    await sink.write(span(1, 3), signal());
+    const dying = disk.view();
+    dying.failSync(COPY, true);
+    await expect(again(dying.io).write(span(2, 3), signal())).rejects.toThrow();
+    expect(readdirSync(dir).map((name) => COPY.test(`/${name}`)).sort()).toEqual([false, true]);
+    expect((await readFileSinkRecords(dir)).length).toBe(3);
+    expect(await again(disk.view().io).write(span(4, 4), signal())).toEqual({ ackedThroughSeq: 4 });
+    expect(readdirSync(dir)).toEqual([evidenceFileName(1)]);
   });
 
   it('what a process that died left is flushed with its name by the next one: whole lines, or a file with none yet', async () => {
@@ -547,14 +735,41 @@ describe('the file sink acknowledges only what it flushed', () => {
     }
   });
 
-  it('a checkpoint whose fsync failed is flushed before the retry is answered', async () => {
-    const { dir, disk, view, sink } = await sinkAlone();
-    const setting = { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'p1' } as const;
-    const cp: Checkpoint = { v: 0, deployment: 'd', seq: 1, head: POLICY, evidenceSeq: 1, evidenceHead: POLICY, policyHash: POLICY, setting, ts: T0, prev: null };
-    view.failSync(CHECKPOINTS_FILE);
-    await expect(sink.checkpoints!.append(cp, signal())).rejects.toThrow('EIO');
-    expect(await sink.checkpoints!.append(cp, signal())).toEqual({ ok: true });
-    expect(disk.cut().get(dir)!.get(CHECKPOINTS_FILE)?.toString('utf8')).toBe(readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8'));
+  it('a file replaced while a batch finishes it, or before the next one is there, is noticed', async () => {
+    for (const when of ['fsync', 'open'] as const) {
+      const { dir, disk, view, again } = await sinkAlone();
+      const [third, fifth] = [evidenceFileName(3), evidenceFileName(5)];
+      const replace = (): void => renameSync(`${dir}.old`, join(dir, third));
+      let armed = false;
+      const opened: string[] = [];
+      const io: FileSinkIo = {
+        ...view.io,
+        open: (path, flags, mode) => {
+          opened.push(path);
+          if (armed && when === 'open' && path.endsWith(fifth)) {
+            armed = false;
+            replace();
+          }
+          return view.io.open(path, flags, mode);
+        },
+      };
+      const sink = again(io, 700);
+      await sink.write(span(1, 3), signal());
+      copyFileSync(join(dir, third), `${dir}.old`);
+      armed = true;
+      const held = when === 'fsync' ? view.hold(third) : undefined;
+      const writing = sink.write(span(4, 9), signal());
+      if (held !== undefined) {
+        await held.reached;
+        replace();
+        held.release();
+      }
+      await expect(writing).rejects.toThrow('was moved or replaced');
+      expect(opened.includes(join(dir, fifth))).toBe(when === 'open');
+      expect(inFiles(dir)).toEqual(numbers(1, 3));
+      expect(await sink.write(span(4, 9), signal())).toEqual({ ackedThroughSeq: 9 });
+      expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 9), numbers(1, 9)]);
+    }
   });
 
   it('records whose file is moved away while they are flushed are not acknowledged', async () => {
@@ -594,5 +809,82 @@ describe('the file sink acknowledges only what it flushed', () => {
     expect(inFiles(dir)).toEqual(span(1, 14).map((r) => r.evidenceSeq));
     // Nothing went to the file that was taken away.
     expect(linesOf(readFileSync(`${dir}.old`)).map((r) => r.evidenceSeq)).toEqual(span(1, 10).map((r) => r.evidenceSeq));
+  });
+});
+
+describe('the checkpoint file answers only with what is on disk', () => {
+  const setting = { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'p1' } as const;
+  const cpAt = (seq: number, prev: Checkpoint | null): Checkpoint => ({
+    v: 0, deployment: 'd', seq, head: POLICY, evidenceSeq: seq, evidenceHead: POLICY, policyHash: POLICY, setting, ts: T0, prev: prev === null ? null : checkpointDigest(prev),
+  });
+  const first = cpAt(1, null);
+  /** The seqs of the file after a cut; the file reads the same now. */
+  const held = (disk: PowerCut, dir: string): number[] => {
+    const text = disk.cut().get(dir)!.get(CHECKPOINTS_FILE)?.toString('utf8') ?? '';
+    expect(text).toBe(readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8'));
+    const parsed = parseCheckpointsFile(text);
+    expect(parsed).not.toHaveProperty('problem', expect.any(String));
+    return (parsed as { checkpoints: readonly Checkpoint[] }).checkpoints.map((cp) => cp.seq);
+  };
+
+  it('the line of an append that failed is cut before anything is read or appended: the same one, a newer one, latest', async () => {
+    const second = cpAt(2, first);
+    for (const next of [second, cpAt(3, first)]) {
+      for (const cutFails of [false, true]) {
+        const { dir, disk, view, again } = await sinkAlone();
+        let failing = cutFails;
+        const io = changing(view.io, (handle) => ({
+          truncate: async (length: number) => {
+            if (!failing) return handle.truncate(length);
+            failing = false;
+            throw new Error('EIO');
+          },
+        }));
+        const store = again(io).checkpoints!;
+        await store.append(first, signal());
+        view.failSync(CHECKPOINTS_FILE);
+        await expect(store.append(second, signal())).rejects.toThrow('EIO');
+        expect(await store.latest(signal())).toEqual(first);
+        expect(await store.append(next, signal())).toEqual({ ok: true });
+        expect(held(disk, dir)).toEqual([1, next.seq]);
+      }
+    }
+  });
+
+  it('the directory is flushed until that succeeded once', async () => {
+    const { dir, disk, view, sink } = await sinkAlone();
+    const store = sink.checkpoints!;
+    view.failSync(dir);
+    await expect(store.append(first, signal())).rejects.toThrow('EIO');
+    const newer = cpAt(2, null);
+    expect(await store.append(newer, signal())).toEqual({ ok: true });
+    expect(held(disk, dir)).toEqual([2]);
+    const synced = view.synced.length;
+    await store.append(cpAt(3, newer), signal());
+    expect(view.synced.slice(synced)).toEqual([join(dir, CHECKPOINTS_FILE)]);
+  });
+
+  it('what a process that died before its fsync left is flushed with its name before the first answer; when that fails, there is none', async () => {
+    for (const ask of ['latest', 'append'] as const) {
+      const { dir, disk, view, sink, again } = await sinkAlone();
+      const gone = view.hold(CHECKPOINTS_FILE);
+      sink.checkpoints!.append(first, signal()).catch(() => undefined);
+      await gone.reached;
+      await view.kill();
+      expect(disk.cut().get(dir)!.size).toBe(0);
+      const answer = (store: CheckpointStore): Promise<unknown> => (ask === 'latest' ? store.latest(signal()) : store.append(first, signal()));
+      const next = disk.view();
+      const store = again(next.io).checkpoints!;
+      expect(await answer(store)).toEqual(ask === 'latest' ? first : { ok: true });
+      expect(held(disk, dir)).toEqual([1]);
+      const synced = next.synced.length;
+      await answer(store);
+      expect(next.synced.length).toBe(synced);
+      const failing = disk.view();
+      const other = again(failing.io).checkpoints!;
+      failing.failSync(CHECKPOINTS_FILE);
+      await expect(answer(other)).rejects.toThrow('EIO');
+      await expect(answer(other)).rejects.toThrow('may not be on disk');
+    }
   });
 });
