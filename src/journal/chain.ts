@@ -693,7 +693,8 @@ export class JournalChain {
     const range = open.throughSeq === null ? `seq ${open.fromSeq} on; the record naming its last seq can't be read` : seqRange(open.fromSeq, open.throughSeq);
     return (
       `the compaction snapshot the journal opens with (${range}) isn't whole: its records after seq ${this.headSeq}, ` +
-      "and the plans, holds, quotas and finished runs in them, can't be read"
+      "and the plans, holds, quotas and finished runs in them, can't be read; if there is a journal.kept, restore it first " +
+      '(docs/journal.md, When the compaction snapshot is damaged)'
     );
   }
 

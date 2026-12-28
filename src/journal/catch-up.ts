@@ -170,24 +170,44 @@ function asCatchUpError(error: unknown): unknown {
   return error;
 }
 
+/** How often {@link openCurrent} opens a file that is replaced under it before it gives up. */
+const OPEN_TRIES = 10;
+
+/**
+ * Opens the journal path and checks that what it opened is the file `stat`
+ * describes. Without the lock another compaction may have replaced the file
+ * since: then the one now there is read, to its own size. Every descriptor
+ * that isn't returned is closed.
+ */
+async function openCurrent(options: CatchUpOptions, stat: ReturnType<JournalStat>): Promise<{ readonly fd: number; readonly stat: ReturnType<JournalStat> }> {
+  let wanted = stat;
+  for (let tries = 0; tries < OPEN_TRIES; tries += 1) {
+    const fd = await options.fileOps.open(options.path, 'r+');
+    let kept = false;
+    try {
+      const now = (options.stat ?? nodeJournalStat)(options.path);
+      kept = sameFile(now, wanted);
+      if (kept) return { fd, stat: wanted };
+      wanted = now;
+    } finally {
+      if (!kept) await options.fileOps.close(fd).catch(() => undefined);
+    }
+  }
+  throw new Error(`MCPack: the journal file was replaced each time catch-up opened it (${OPEN_TRIES} tries).`);
+}
+
 /**
  * The file was replaced (module comment): open the new one, rebuild from its
  * start (under the lock, `recover` may repair its tail), then close the old
- * descriptor. `stat` is the new file's (read once, before opening).
+ * descriptor. `first` is the new file's `stat` (read once, before opening).
  */
 async function reopen(
   cursor: JournalCursor,
   options: CatchUpOptions,
-  stat: ReturnType<JournalStat>,
+  first: ReturnType<JournalStat>,
   repair: boolean,
 ): Promise<CatchUpResult> {
-  const fd = await options.fileOps.open(options.path, 'r+');
-  // Without the lock another compaction may have replaced the file since `stat`: read the one now there, to its own size.
-  const now = (options.stat ?? nodeJournalStat)(options.path);
-  if (!sameFile(now, stat)) {
-    await options.fileOps.close(fd).catch(() => undefined);
-    return reopen(cursor, options, now, repair);
-  }
+  const { fd, stat } = await openCurrent(options, first);
   const tally = counting(options.onBatch);
   options.onReplaced();
   let offset: number;

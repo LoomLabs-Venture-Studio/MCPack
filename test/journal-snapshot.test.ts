@@ -59,7 +59,7 @@ afterAll(() => {
 });
 
 const ops = createFileOps();
-const NOT_WHOLE = /the compaction snapshot the journal opens with \(seq \d+(–\d+| on; the record naming its last seq can't be read)\) isn't whole: its records after seq \d+, and the plans, holds, quotas and finished runs in them, can't be read/;
+const NOT_WHOLE = /the compaction snapshot the journal opens with \(seq \d+(–\d+| on; the record naming its last seq can't be read)\) isn't whole: its records after seq \d+, and the plans, holds, quotas and finished runs in them, can't be read; if there is a journal\.kept, restore it first \(docs\/journal\.md, When the compaction snapshot is damaged\)/;
 
 let count = 0;
 /** A fresh journal directory holding `bytes`. */
@@ -103,7 +103,8 @@ describe('a snapshot that lost its end, built by hand', () => {
         afterSeq: batch.firstSeq - 1,
         description:
           `the batch after seq ${batch.firstSeq - 1} is missing: the compaction snapshot the journal opens with (${range}) isn't whole: ` +
-          `its records after seq ${batch.firstSeq - 1}, and the plans, holds, quotas and finished runs in them, can't be read`,
+          `its records after seq ${batch.firstSeq - 1}, and the plans, holds, quotas and finished runs in them, can't be read; `
+          + 'if there is a journal.kept, restore it first (docs/journal.md, When the compaction snapshot is damaged)',
       });
       expect(at.discard.batches).toEqual([]);
       for (const length of [1, HEADER_BYTES, HEADER_BYTES + 1, batch.length - 1]) await refused(cut(bytes, batch.offset + length));
@@ -151,8 +152,8 @@ describe('a snapshot that lost its end, built by hand', () => {
     expect(await inspectJournal(path, ops)).toMatchObject({ damage: null, tornTail: null, headSeq: 106 });
   });
 
-  it('a snapshot whose compaction record names another snapshot, or an end before the record itself, never becomes whole', async () => {
-    for (const record of [compactionRecord(99, 101), compactionRecord(100, 100)]) {
+  it('a snapshot whose compaction record names another snapshot, an end before the record itself, or an end that is no number, never becomes whole', async () => {
+    for (const record of [compactionRecord(99, 101), compactionRecord(100, 100), compactionRecord(100, '101' as unknown as number)]) {
       const b = new JournalBuilder();
       b.add([restatement(), record], { start: { seq: 100, prev: digestTag('sha384', 'aa'), evidenceSeq: 40, evidencePrev: digestTag('sha384', 'bb') } });
       expect((await refused(b.bytes())).damage.kind).toBe('snapshot_incomplete');
@@ -231,6 +232,24 @@ describe('a copy that reloads the journal after a compaction', () => {
     const { cursor, options } = await behind(path, { fileOps: createFileOps(fault.raw) });
     expect(await catchUpFresh(cursor, options)).toEqual({ batches: 4, replaced: true, gap: null });
     expect(cursor).toMatchObject({ offset: small.size, identity: { ino: statSync(path).ino } });
+    await ops.close(cursor.fd);
+  });
+
+  it.each([
+    ['the second stat throws', (_: number): never => { throw sysError('EIO', 'stat'); }, /EIO/, 1],
+    ['the file is replaced each time it is looked at', (n: number) => ({ dev: 1, ino: n, size: 0 }), /replaced each time catch-up opened it \(10 tries\)/, 10],
+  ] as const)('%s: it gives up with an error and closes every file it opened', async (_, later, message, opened) => {
+    const { path } = dirWith(smallSnapshot(0).bytes());
+    const fault = faultFs();
+    let opens = 0;
+    let closes = 0;
+    fault.before('open', () => void (opens += 1));
+    fault.before('close', () => void (closes += 1));
+    let looks = 0;
+    const stat = () => (++looks === 1 ? { dev: 1, ino: 1_000, size: 0 } : later(looks));
+    const { cursor, options } = await behind(path, { fileOps: createFileOps(fault.raw), stat });
+    await expect(catchUpFresh(cursor, options)).rejects.toThrow(message);
+    expect([opens, closes]).toEqual([opened, opened]);
     await ops.close(cursor.fd);
   });
 });

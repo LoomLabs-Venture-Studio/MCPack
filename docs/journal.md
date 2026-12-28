@@ -469,6 +469,8 @@ Copy both values from the refusal (or from `verify`). The command recomputes the
 1. copies every byte after the cut point to `quarantine/accepted-<after seq>-<unix ms>.bin` and `fsync`s it;
 2. writes a `gap` evidence record at the cut point (`cause: 'accepted_truncation'`, `lastGoodSeq`, `discardedBytes`, `discarded: { fromSeq, throughSeq }` and `quarantineFile`), `fsync`s it, and only then cuts the file after it. An interruption between the two leaves a journal the next start refuses again (run the new refusal's command) or, when what is left to cut can only be a torn batch, one whose leftover bytes that start quarantines; never one that looks clean without its gap record.
 
+**The sink may not store what follows.** After an accepted truncation, new records reuse the `evidenceSeq` numbers of the cut ones. `fileEvidenceSink` takes a number it already holds as a record it has: it acknowledges the new record without storing it, the `accepted_truncation` gap record included. Those records are in the journal, not in the sink.
+
 The gap record's batch carries writer number 0 and the gate's time (the system clock, never below the time the journal holds: its highest batch time, or a clock reset's time after one). Its `policyHash` is the last one recorded before the cut.
 
 **Writer 0 is reserved for offline operator tools.** Every batch the gate writes carries the writer number of the copy that wrote it, and a `writer` record names that copy; copies number themselves from 1. Batches the `mcpack` command writes carry 0, with no `writer` record, so a reader can tell them apart from any copy's.
@@ -481,7 +483,7 @@ A [compacted](#compaction) journal opens with a snapshot of the whole live state
 
 ```
 MCPack: the journal is damaged and the gate won't start.
-  Damage: journal, byte offset 4190211: the batch after seq 18640 is missing: the compaction snapshot the journal opens with (seq 18225–19120) isn't whole: its records after seq 18640, and the plans, holds, quotas and finished runs in them, can't be read.
+  Damage: journal, byte offset 4190211: the batch after seq 18640 is missing: the compaction snapshot the journal opens with (seq 18225–19120) isn't whole: its records after seq 18640, and the plans, holds, quotas and finished runs in them, can't be read; if there is a journal.kept, restore it first (docs/journal.md, When the compaction snapshot is damaged).
 ```
 
 The discard list can't name what those records held, so it may be empty although state is lost. A refused start changes nothing, `journal.kept` included. Before anything else, stop every copy and copy the whole journal directory somewhere safe. Then:
@@ -495,9 +497,21 @@ The discard list can't name what those records held, so it may be empty although
    mcpack journal restore /var/lib/mcpack/payments --from /var/lib/mcpack/recovery
    ```
 
-   What was recorded after the compaction is gone, as after restoring any backup.
-2. **Otherwise restore a backup** ([Option 1](#option-1-restore-a-backup)).
-3. **Only without either, accept the truncation** ([Option 2](#option-2-accept-the-listed-truncation)). The gate then starts without the state in the lost records: a used-up quota may be available again, and a held or finished call may be forgotten. A start after it may delete `journal.kept`. A checkpoint store can still refuse that start: when its latest checkpoint is after the cut, or before the snapshot.
+   Before you restore, check that the kept file belongs to this snapshot: the last seq `verify` prints for it is one below the first seq of the snapshot the refusal names (900 for `seq 901–1788`).
+
+   What was recorded after the compaction is gone, as after restoring any backup. A hold approved and run after the compaction is waiting again and could run twice: check what ran since, before anyone approves.
+2. **Otherwise restore a backup** ([Option 1](#option-1-restore-a-backup)). The same warning about holds applies to what ran after the backup.
+3. **Only without either, accept the truncation** ([Option 2](#option-2-accept-the-listed-truncation)). The journal then lacks the state in the lost records: a used-up quota may be available again, and a held or finished call may be forgotten.
+
+   The next start is usually still refused, by the checkpoint store: its latest checkpoint is after the cut (`the journal ends at seq …, but the checkpoint store's latest checkpoint is seq …`) or before the snapshot (`… is seq …, before the journal's first record …`). The default file sink keeps such a store, in `evidence/checkpoints.jsonl`. To go on, follow [Accepting the loss](evidence.md#recovering-from-a-refusal). For the default file sink:
+
+   ```
+   mv /var/lib/mcpack/payments/evidence/checkpoints.jsonl /var/lib/mcpack/payments/evidence/checkpoints.jsonl.old
+   ```
+
+   Then start the gate. A start that succeeds may delete `journal.kept`.
+
+A restore can be refused by the checkpoint store in the same way, when a checkpoint is later than the restored journal. The same section applies.
 
 The same steps apply when the first batch of a compacted journal is damaged, except that there is then no truncation to accept.
 
