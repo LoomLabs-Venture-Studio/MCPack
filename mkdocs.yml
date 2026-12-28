@@ -52,6 +52,7 @@ extra_css:
 nav:
   - Home: index.md
   - Documentation: docs.md
+  - Migrating from 1.1: migration-v2.md
   - Walkthrough: walkthrough.md
   - Enforce mode: enforce-mode.md
   - A real-machine run: enforce-live-run.md

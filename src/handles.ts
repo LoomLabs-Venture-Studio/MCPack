@@ -108,7 +108,7 @@ export class HandleStore<T> {
     }
     const ttlMs = opts.ttlMs === undefined ? DEFAULT_TTL_MS : opts.ttlMs;
     if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new Error('MCPack: handle ttlMs must be a positive finite number');
+      throw new Error('MCPack: config.session.ttl must be a positive finite number of milliseconds');
     }
     const maxPerOwner = opts.maxPerOwner === undefined ? DEFAULT_MAX_PER_OWNER : opts.maxPerOwner;
     if (!Number.isInteger(maxPerOwner) || maxPerOwner <= 0) {

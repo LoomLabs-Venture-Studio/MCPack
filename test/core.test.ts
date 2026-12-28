@@ -566,7 +566,7 @@ describe('MCPackEngine v2: IH-4 elision for that handle only', () => {
   it('IH-4: a session.ttl the handle store refuses fails engine construction (fail closed)', () => {
     for (const ttl of [0, -1, NaN, Infinity]) {
       expect(() => new MCPackEngine(testTools, { session: { ttl } })).toThrow(
-        'MCPack: handle ttlMs must be a positive finite number',
+        'MCPack: config.session.ttl must be a positive finite number of milliseconds',
       );
     }
   });
