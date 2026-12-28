@@ -16,6 +16,9 @@
  *   header, or a payload that is cut short or fails its checksum. A batch
  *   whose checksums are valid was written whole, so anything wrong inside it
  *   (unknown flags, a chain break, duplicate keys, a repeated seq) is damage;
+ * - it doesn't start inside the compaction snapshot the file opens with
+ *   (`JournalChain.snapshotProblem`): a snapshot is flushed whole before it
+ *   replaces the journal, so a crash never leaves part of one;
  * - no complete batch appears anywhere after it, at any byte offset;
  * - it is at most 4 MiB;
  * - when its header is readable: it is the next batch (its first seq follows
@@ -28,7 +31,9 @@
  * where the damage is, the discard list (every complete batch from the damage
  * on, with the calls, holds, approvals and quota changes it recorded, by ID
  * only), its digest, and both recovery commands (§11.1). The file is left
- * untouched.
+ * untouched. A file that ends before its snapshot does is damaged at its end
+ * (`snapshot_incomplete`): the discard list is empty, and accepting the
+ * truncation accepts the loss of the snapshot's missing records.
  *
  * The caller holds the write lock (or the presence lock exclusively).
  *
@@ -486,7 +491,7 @@ interface Invalid {
   readonly problem: BatchProblem | null;
 }
 
-/** Reads valid batches from `offset`; stops at the first invalid one. */
+/** Reads valid batches from `offset`; stops at the first invalid one, or at the end of a file that ends inside its snapshot. */
 async function scanForward(reader: BatchReader, chain: JournalChain, onBatch: RecoveryOptions['onBatch'], start = 0): Promise<Invalid | null> {
   let offset = start;
   while (offset < reader.size) {
@@ -499,7 +504,10 @@ async function scanForward(reader: BatchReader, chain: JournalChain, onBatch: Re
     await onBatch?.({ offset, header: batch.header, records: check.records });
     offset += HEADER_BYTES + batch.header.payloadBytes;
   }
-  return null;
+  const cut = chain.snapshotProblem;
+  if (cut === null) return null;
+  const problem: BatchProblem = { kind: 'snapshot_incomplete', seq: null, detail: `is missing: ${cut}` };
+  return { offset, kind: problem.kind, header: null, decoded: null, problem };
 }
 
 /** The phases whose records count as calls, holds and approvals in a discard list. */
@@ -637,8 +645,9 @@ async function newerFormatFrom(reader: BatchReader, from: number): Promise<{ rea
   return null;
 }
 
-async function judgeTail(journalPath: string, reader: BatchReader, invalid: Invalid, afterSeq: number): Promise<TailVerdict> {
+async function judgeTail(journalPath: string, reader: BatchReader, invalid: Invalid, chain: JournalChain): Promise<TailVerdict> {
   const at = invalid.offset;
+  const afterSeq = chain.headSeq;
   // A newer MCPack's batch is neither a torn tail nor damage: no discard list, no digest, nothing to accept (21A, §4).
   // Behind damage or a torn tail too: a newer batch that follows is never cut by a truncation.
   const newer = await newerFormatFrom(reader, at);
@@ -648,6 +657,7 @@ async function judgeTail(journalPath: string, reader: BatchReader, invalid: Inva
   let why: string | null = null;
   if (TEAR_KINDS.has(invalid.kind)) {
     if (at === 0) why = 'no valid batch comes before it';
+    else if (chain.snapshotProblem !== null) why = chain.snapshotProblem;
     else if (batches.length > 0) why = 'valid batches follow it';
     else if (tail > TORN_TAIL_MAX_BYTES) why = `the damaged tail is ${tail} bytes, more than one batch (4 MiB)`;
     else if (invalid.header !== null && invalid.header.firstSeq !== afterSeq + 1) why = `it isn't the batch after seq ${afterSeq}`;
@@ -752,7 +762,7 @@ export async function recover(journalPath: string, fileOps: FileOps, options: Re
       return { ...summaryOf(chain, reader.size), status: reader.size === 0 ? 'empty' : 'clean', chain, gap: null };
     }
     const afterSeq = chain.headSeq;
-    const verdict = await judgeTail(journalPath, reader, invalid, afterSeq);
+    const verdict = await judgeTail(journalPath, reader, invalid, chain);
     if (verdict.newer !== undefined) throw new JournalNewerFormatError(verdict.newer.format, verdict.newer.offset);
     if (!verdict.torn) throw new JournalDamagedError(verdict.message, verdict.damage, verdict.list, verdict.digest);
     const now = options.now ?? Date.now;
@@ -776,7 +786,7 @@ export async function inspectJournal(journalPath: string, fileOps: FileOps, opti
     const invalid = await scanForward(reader, chain, options.onBatch);
     const base = { ...summaryOf(chain, reader.size), tornTail: null, damage: null, discard: null, discardDigest: null, message: null };
     if (invalid === null) return base;
-    const verdict = await judgeTail(journalPath, reader, invalid, chain.headSeq);
+    const verdict = await judgeTail(journalPath, reader, invalid, chain);
     if (verdict.torn) return { ...base, tornTail: { offset: verdict.offset, bytes: verdict.bytes } };
     if (verdict.newer !== undefined) {
       // Not damage to repair: `damage` is set so a caller that only asks "is it intact" refuses, but it carries no discard list or digest.

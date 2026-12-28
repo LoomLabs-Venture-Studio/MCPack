@@ -381,7 +381,7 @@ MCPack: warning: compaction couldn't delete its kept file (journal.kept), which 
 
 **At startup,** when the checkpoint store's latest checkpoint is older than the snapshot, the gate compares it with `journal.kept` (which must verify up to the snapshot and reproduce the snapshot's records exactly) or with an `alarm_gap` record naming exactly the stretch after it. Otherwise startup is refused. A backup of the journal directory taken with its `journal.kept` file restores cleanly. If the checkpoint store stayed unreachable past a kept file's raw-data deadline, that kept file was deleted after an `alarm_gap` record named the stretch that can no longer be verified, and a later compaction may have run while the store was still away. A restart before the store catches up then verifies the newer kept file and accepts the one `alarm_gap` record in it, which must name exactly the stretch from the store's latest checkpoint to the earlier snapshot. Anything else (no such record, two of them, another stretch) is refused as before. A store that stopped exactly at the end of the journal an earlier snapshot replaced is accepted too: the kept file's first record, that snapshot, must continue both hash chains from the store's checkpoint and restate its hash setting, and the kept file must still reproduce the current snapshot.
 
-A crash during compaction leaves either the old journal (and `journal.compact.tmp`, removed at the next start) or the new one; a crash between the hard link and the rename leaves two names on the old file, and startup removes the extra one.
+A crash during compaction leaves either the old journal (and `journal.compact.tmp`, removed at the next start) or the new one; a crash between the hard link and the rename leaves two names on the old file, and startup removes the extra one. No crash leaves part of a snapshot: a journal that ends inside the snapshot it opens with is damaged, and refused ([what to do](#when-the-compaction-snapshot-is-damaged)).
 
 ## Record sizes
 
@@ -438,7 +438,7 @@ MCPack: the journal is damaged and the gate won't start.
     mcpack journal accept-truncation /var/lib/mcpack/payments --after-seq 2039 --discard-digest sha384:6c0e…
 ```
 
-A torn last batch (a crash in the middle of a write) is not damage: the next start copies it to `quarantine/torn-<first seq>-<unix ms>.bin`, cuts it off and records a `gap` record, without asking.
+A torn last batch (a crash in the middle of a write) is not damage: the next start copies it to `quarantine/torn-<first seq>-<unix ms>.bin`, cuts it off and records a `gap` record, without asking. A batch of the compaction snapshot the journal opens with is never a torn one ([below](#when-the-compaction-snapshot-is-damaged)).
 
 **Look first.** `mcpack journal verify <dir>` prints the same damage, then every discarded batch with the IDs it recorded: the decision IDs of calls and approvals, the hold IDs and the quota keys. It only reads, so it is safe while copies run.
 
@@ -467,13 +467,39 @@ mcpack journal accept-truncation /var/lib/mcpack/payments --after-seq 2039 --dis
 Copy both values from the refusal (or from `verify`). The command recomputes the list of batches after `--after-seq` and **refuses (exit 1) unless its digest is the one given**: the digest covers every listed batch, the cut point and the file's length, so a journal that changed since the list was shown (another batch, other bytes) is never truncated on the strength of an old list. Then it:
 
 1. copies every byte after the cut point to `quarantine/accepted-<after seq>-<unix ms>.bin` and `fsync`s it;
-2. writes a `gap` evidence record at the cut point (`cause: 'accepted_truncation'`, `lastGoodSeq`, `discardedBytes`, `discarded: { fromSeq, throughSeq }` and `quarantineFile`), `fsync`s it, and only then cuts the file after it. An interruption between the two leaves a journal the next start refuses again (run the new refusal's command), never one that looks clean without its gap record.
+2. writes a `gap` evidence record at the cut point (`cause: 'accepted_truncation'`, `lastGoodSeq`, `discardedBytes`, `discarded: { fromSeq, throughSeq }` and `quarantineFile`), `fsync`s it, and only then cuts the file after it. An interruption between the two leaves a journal the next start refuses again (run the new refusal's command) or, when what is left to cut can only be a torn batch, one whose leftover bytes that start quarantines; never one that looks clean without its gap record.
 
 The gap record's batch carries writer number 0 and the gate's time (the system clock, never below the time the journal holds: its highest batch time, or a clock reset's time after one). Its `policyHash` is the last one recorded before the cut.
 
 **Writer 0 is reserved for offline operator tools.** Every batch the gate writes carries the writer number of the copy that wrote it, and a `writer` record names that copy; copies number themselves from 1. Batches the `mcpack` command writes carry 0, with no `writer` record, so a reader can tell them apart from any copy's.
 
 **When the first batch is damaged** (for example, after a CRLF conversion), a truncation would keep nothing: the refusal and `verify` say Option 2 isn't available and offer a new history instead, and `accept-truncation` refuses `--after-seq 0` (exit 1). Restore a backup, or, to start a new history, stop every copy and move the journal directory away.
+
+### When the compaction snapshot is damaged
+
+A [compacted](#compaction) journal opens with a snapshot of the whole live state, which can take several batches. The snapshot names its own last record and is flushed whole before it replaces the journal, so a snapshot that isn't whole comes from a failing disk, an incomplete copy or tampering, never from a crash. The gate refuses to start on one, a running copy that reloads one stops writing, and `verify` exits 3:
+
+```
+MCPack: the journal is damaged and the gate won't start.
+  Damage: journal, byte offset 4190211: the batch after seq 18640 is missing: the compaction snapshot the journal opens with (seq 18225–19120) isn't whole: its records after seq 18640, and the plans, holds, quotas and finished runs in them, can't be read.
+```
+
+The discard list can't name what those records held, so it may be empty although state is lost. A refused start changes nothing, `journal.kept` included. Before anything else, stop every copy and copy the whole journal directory somewhere safe. Then:
+
+1. **If there is a `journal.kept`,** it is the journal the snapshot replaced, with everything up to the compaction. Restore it as a backup:
+
+   ```
+   mkdir -m 700 /var/lib/mcpack/recovery
+   cp /var/lib/mcpack/payments/journal.kept /var/lib/mcpack/recovery/journal
+   mcpack journal verify /var/lib/mcpack/recovery
+   mcpack journal restore /var/lib/mcpack/payments --from /var/lib/mcpack/recovery
+   ```
+
+   What was recorded after the compaction is gone, as after restoring any backup.
+2. **Otherwise restore a backup** ([Option 1](#option-1-restore-a-backup)).
+3. **Only without either, accept the truncation** ([Option 2](#option-2-accept-the-listed-truncation)). The gate then starts without the state in the lost records: a used-up quota may be available again, and a held or finished call may be forgotten. A start after it may delete `journal.kept`. A checkpoint store can still refuse that start: when its latest checkpoint is after the cut, or before the snapshot.
+
+A journal that an earlier 2.0 development build started on in this state, or repaired as a torn tail, is refused too.
 
 ## Recovering from a clock jump
 
@@ -544,7 +570,7 @@ damage: none
 
 One `writer:` line follows the summary for each writer record in the file: the copy's number, the configuration generation (`none` without a manifest), the mode (`enforce` or `watch`) and the separate-OS-user check as that copy ran it: `failed` and the IDs of the checks that failed (`failed none` when it ran and none did), or `check not run` when the deployment had nothing for it to check. A record written before Phase 21 reads `report not recorded`.
 
-After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, then sha384 c3/p1 since seq 9001`. An incomplete last batch adds a `tail:` line and still exits 0: while copies run it is a write in progress, and after a crash it is a torn tail the next start repairs. If compaction replaces the journal during the read, the read starts again (at most three times). With damage, the summary is followed by the damage, the discard list batch by batch with its IDs, the digest and both commands, and the exit code is 3.
+After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, then sha384 c3/p1 since seq 9001`. An incomplete last batch adds a `tail:` line and still exits 0: while copies run it is a write in progress, and after a crash it is a torn tail the next start repairs. Inside the [compaction snapshot](#when-the-compaction-snapshot-is-damaged) it is damage instead. If compaction replaces the journal during the read, the read starts again (at most three times). With damage, the summary is followed by the damage, the discard list batch by batch with its IDs, the digest and both commands, and the exit code is 3.
 
 #### `journal verify --json`
 

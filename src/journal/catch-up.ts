@@ -20,7 +20,8 @@
  *   valid batches and stops at the first incomplete one (it may be a batch
  *   another copy is writing right now). It never repairs. A batch whose
  *   checksums are valid but which fails validation (a forged line, T-J1) is
- *   damage either way, and throws.
+ *   damage either way, and throws; so is a replaced file whose snapshot isn't
+ *   whole, since compaction flushes it before the rename.
  *
  * **File identity** (ADR-001 §4.7 item 9). Both start with one `stat` of the
  * journal's path: a different device or inode means compaction (19-15)
@@ -181,6 +182,12 @@ async function reopen(
   repair: boolean,
 ): Promise<CatchUpResult> {
   const fd = await options.fileOps.open(options.path, 'r+');
+  // Without the lock another compaction may have replaced the file since `stat`: read the one now there, to its own size.
+  const now = (options.stat ?? nodeJournalStat)(options.path);
+  if (!sameFile(now, stat)) {
+    await options.fileOps.close(fd).catch(() => undefined);
+    return reopen(cursor, options, now, repair);
+  }
   const tally = counting(options.onBatch);
   options.onReplaced();
   let offset: number;
@@ -265,7 +272,8 @@ export async function catchUpFresh(cursor: JournalCursor, options: CatchUpOption
  * `chain` (advanced in place) and handed to `onBatch`. Stops at the first
  * batch that isn't complete yet (a missing or unreadable header, or a payload
  * cut short or failing its checksum): another copy may be writing it.
- * Throws {@link CatchUpError} for a complete batch the chain refuses.
+ * Throws {@link CatchUpError} for a complete batch the chain refuses, and
+ * when what it read ends inside the snapshot that opens the file.
  * Resolves with the offset after the last batch applied.
  */
 async function readComplete(
@@ -300,5 +308,6 @@ async function readComplete(
     onBatch({ offset: at, header, records: check.records });
     at += HEADER_BYTES + header.payloadBytes;
   }
+  if (chain.snapshotProblem !== null) throw new CatchUpError('JOURNAL_DAMAGED', `MCPack: catch-up found the journal damaged: ${chain.snapshotProblem}.`);
   return at;
 }

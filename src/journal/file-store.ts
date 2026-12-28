@@ -957,7 +957,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         if (restated !== undefined) writers.restated(restated);
       } else if (record.key === COMPACTION_KEY) {
         const compaction = readCompactionRecord(record.value);
-        if (compaction !== undefined && seq <= compaction.throughSeq) {
+        // The snapshot's own record, the file's first: a settle writes it again, behind a truncation accepted inside the snapshot too.
+        if (compaction !== undefined && snapshotThrough === 0 && seq <= compaction.throughSeq) {
           snapshotThrough = compaction.throughSeq;
           recordsSinceSnapshot = 0;
           if (collecting !== null) collecting.through = compaction.throughSeq;
@@ -968,6 +969,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     } else if (record.kind === 'evidence' && record.record.phase === 'alarm_gap') {
       const stretch = (record.record as unknown as { unverifiable?: { fromSeq: number; throughSeq: number } }).unverifiable;
       if (stretch !== undefined) alarmGaps.push({ fromSeq: stretch.fromSeq, throughSeq: stretch.throughSeq });
+    } else if (record.kind === 'evidence' && record.record.phase === 'gap' && seq <= snapshotThrough) {
+      // A truncation accepted inside the snapshot (the only gap the chain lets in there): it ends here, not where it said.
+      snapshotThrough = seq - 1;
+      recordsSinceSnapshot = 1;
     }
   };
 
