@@ -143,12 +143,15 @@ export interface CommitOptions {
    * commit settles at once.
    */
   readonly onQueued?: (result: CommitResult) => void;
-  /** D-19-11: called when a batch whose durable wait timed out (`durable_timeout`) reaches the disk after all. */
+  /**
+   * Called when a batch whose commit was answered before it was on disk reaches the disk: one whose durable wait timed
+   * out (`durable_timeout`; D-19-11), or a queued `durable: false` one (22-15).
+   */
   readonly onLate?: () => void;
   /**
    * 21B (PR 5c): called when such a batch ends without reaching the disk, with the conflict that ended it: nothing of it
-   * was written. `journal_failed` when the journal failed or closed first: then it isn't known. A batch whose durable
-   * wait timed out ends with exactly one call of `onLate` or `onLost`.
+   * was written. `journal_failed` when the journal failed or closed first: then it isn't known. Each such batch ends
+   * with exactly one call of `onLate` or `onLost`.
    */
   readonly onLost?: (conflict: string) => void;
 }

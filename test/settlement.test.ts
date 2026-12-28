@@ -105,20 +105,66 @@ interface CopyOptions {
   readonly rule?: object;
   /** What the tool answers, in this process; without it, a stdio upstream that never does. */
   readonly answer?: () => Promise<CallToolResult>;
-  /** How long a batch may take to reach the disk before its caller stops waiting (`durableWaitTimeoutMs`); default 2 s. */
-  readonly durableWaitMs?: number;
+  /**
+   * The durable wait (`durableWaitTimeoutMs`, else 2 s) never ends by itself: a batch of this copy is past it only
+   * when the test says so (`expire`, `until`, `timedOut`). So a slow disk can't end it for a batch that has to land.
+   */
+  readonly testEndsWaits?: boolean;
   /** How long records that start no flush wait for one; default 20 ms. */
   readonly idleFlushMs?: number;
+  /** A watch copy: its calls reserve nothing and have no handler timeout. */
+  readonly mode?: 'watch';
+}
+
+/** A durable wait per copy that no test lasts, and no other timer has: its timers are that copy's durable waits. */
+let heldWaitMs = 600_000;
+
+/** The durable waits now running, by copy (its wait in ms); filled while `setTimeout` is watched. */
+const heldWaits = new Map<ReturnType<typeof setTimeout>, { readonly ms: number; readonly end: () => void }>();
+let watching = false;
+
+/** Watch this test's timers for the durable waits of the copy whose wait is `ms`; `expire` ends them all now. */
+function durableWaits(ms: number): { expire(): void } {
+  if (!watching) {
+    watching = true;
+    const { setTimeout: set, clearTimeout: clear } = globalThis;
+    const spies = [
+      vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, delay?: number, ...args: []) => {
+        const timer = set(fn, delay, ...args);
+        if (delay !== undefined && delay > 500_000) heldWaits.set(timer, { ms: delay, end: fn });
+        return timer;
+      }) as typeof setTimeout),
+      vi.spyOn(globalThis, 'clearTimeout').mockImplementation((timer) => {
+        heldWaits.delete(timer as ReturnType<typeof setTimeout>);
+        clear(timer);
+      }),
+    ];
+    cleanups.push(() => {
+      spies.forEach((spy) => spy.mockRestore());
+      heldWaits.clear();
+      watching = false;
+    });
+  }
+  return {
+    expire() {
+      for (const [timer, wait] of heldWaits) {
+        if (wait.ms !== ms) continue;
+        clearTimeout(timer);
+        wait.end();
+      }
+    },
+  };
 }
 
 /** One copy: a gate over the journal in `at`, and its own upstream. */
 async function startCopy(at = home(), options: CopyOptions = {}) {
   const log = join(at.dir, `upstream-${randomBytes(4).toString('hex')}.log`);
   const { answer } = options;
+  let invoked = 0;
   const upstream =
     answer === undefined
       ? await createProxyBackend(readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, `--hang=${TOOL}`] }]))
-      : { backend: { call: () => answer() }, toolDefinitions: [{ name: TOOL, description: 'Refund an invoice', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[] };
+      : { backend: { call: () => ((invoked += 1), answer()) }, toolDefinitions: [{ name: TOOL, description: 'Refund an invoice', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[] };
   cleanups.push(() => ('transport' in upstream ? upstream.backend.close?.() : undefined));
   const roles = snapshotRoleConfig({ agent: { tools: [TOOL] }, finance: { tools: [] }, ops: { tools: [] } }, [TOOL], { mode: 'enforce', allowAll: false });
   const definitions = upstream.toolDefinitions.filter((tool) => tool.name === TOOL);
@@ -142,6 +188,8 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
     return nodeRawFs.fsync(fd);
   };
   const fileOps = createFileOps({ ...nodeRawFs, write, fsync });
+  const waitMs = options.testEndsWaits === true ? (heldWaitMs -= 1) : undefined;
+  const waits = waitMs === undefined ? undefined : durableWaits(waitMs);
   // `cut`: this copy can't take the journal's write lock, so what it queues waits.
   const lock = { cut: false };
   const locks = at.locks.provider();
@@ -153,7 +201,7 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
     setting: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' },
     identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
     policyHash: policyHash(rb),
-    ...(options.durableWaitMs === undefined ? {} : { durableWaitTimeoutMs: options.durableWaitMs }),
+    ...(waitMs === undefined ? {} : { durableWaitTimeoutMs: waitMs, closeTimeoutMs: 5_000 }),
     ...(options.idleFlushMs === undefined ? {} : { idleFlushMs: options.idleFlushMs }),
   });
   await store.open();
@@ -173,6 +221,7 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
     principalKey: () => keys.principal,
     requestKey: () => keys.request,
     holdSweepMs: 0,
+    ...(options.mode === undefined ? {} : { mode: options.mode }),
   });
   cleanups.push(async () => {
     gate.destroy();
@@ -188,10 +237,36 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
     gate,
     store,
     call,
+    engine,
+    /** Compact the journal now, as the compaction duty does once it is due; no file is kept, as if the sink had everything. */
+    async compact(afterDraft?: () => Promise<void>): Promise<void> {
+      await store.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1_000_000, seq: 1_000_000 } } });
+      expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {}, ...(afterDraft === undefined ? {} : { afterDraft }) })).toMatchObject({ done: true, keptFile: false });
+    },
     lock,
     disk,
-    /** Resolves once a batch of this copy has not reached the disk within the durable wait. */
-    timedOut: () => vi.waitFor(() => expect(store.journalMetrics().durableTimeouts).toBeGreaterThan(0), { timeout: 20_000, interval: 5 }),
+    /** How often the tool was called, with `answer`: the calls' reservations are on disk by then. */
+    invoked: () => invoked,
+    /** Ends the durable wait of whatever of this copy is waiting, and resolves once one has ended. */
+    timedOut: () =>
+      vi.waitFor(
+        () => {
+          waits?.expire();
+          expect(store.journalMetrics().durableTimeouts).toBeGreaterThan(0);
+        },
+        { timeout: 20_000, interval: 5 },
+      ),
+    /** `done`, ending every durable wait of this copy until it settles. */
+    async until<T>(done: Promise<T>): Promise<T> {
+      let settled = false;
+      const end = () => void (settled = true);
+      done.then(end, end);
+      while (!settled) {
+        waits?.expire();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return done;
+    },
     /** An operator's release of the one uncertain operation. */
     async release(): Promise<boolean> {
       const [operationId] = await this.uncertain();
@@ -467,8 +542,6 @@ describe('a settlement that loses is made again', () => {
 describe('a settlement held up for longer than the durable wait', () => {
   const ONE = { calls: 1, measure: 2 };
   const OTHERS = { calls: 1, measure: 5 };
-  /** Short, so a test needn't wait 2 s; long enough that a slow runner's own flushes are well inside it. */
-  const WAIT = 400;
   /** What a backend answers for a call that never left the gate. */
   const unsent = async (): Promise<CallToolResult> => {
     class Unreachable extends Client {
@@ -493,13 +566,15 @@ describe('a settlement held up for longer than the durable wait', () => {
   const inFlight = async (kind: 'call' | 'run' | 'released', rule: object = {}) => {
     const at = home();
     const tool = later<CallToolResult>();
-    const other = await startCopy(at, { answer: async () => DONE, rule });
-    const copy = await startCopy(at, { answer: () => tool.promise, rule, durableWaitMs: WAIT });
+    const other = await startCopy(at, { answer: async () => DONE, rule, testEndsWaits: true });
+    const copy = await startCopy(at, { answer: () => tool.promise, rule, testEndsWaits: true });
     const plan_handle = await other.plan();
     if (kind === 'run') return { other, copy, tool, plan_handle, holdId: await copy.approved(plan_handle), told: undefined };
     const told = copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle });
     if (kind === 'call') {
-      await vi.waitFor(async () => expect((await other.left()).plan).toEqual([ONE]));
+      // Its reservation is on disk: the other copy's next batch comes after it.
+      await vi.waitFor(() => expect(copy.invoked()).toBe(1), { timeout: 20_000 });
+      expect((await other.left()).plan).toEqual([ONE]);
     } else {
       expect(await told).toMatch(/^Outcome unknown/);
       expect(await other.release()).toBe(true);
@@ -524,7 +599,7 @@ describe('a settlement held up for longer than the durable wait', () => {
     const slow = later<void>();
     other.disk.write = slow.promise;
     const second = other.call(ALICE, TOOL, { invoice_id: 'inv-2', amount: 5, plan_handle });
-    await vi.waitFor(() => expect(other.disk.waiting).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(other.disk.waiting).toBeGreaterThan(0), { timeout: 20_000 });
     tool.resolve(await answers());
     await copy.timedOut();
     // The caller is answered by now, and is told nothing that isn't on disk.
@@ -587,7 +662,7 @@ describe('a settlement held up for longer than the durable wait', () => {
 
   // A call refused because its reservation wasn't on disk in time stays charged once the batch lands, as uncertain.
   it('a late reservation\'s uncertain record is itself held up, then loses: it is made again', async () => {
-    const copy = await startCopy(home(), { answer: async () => DONE, durableWaitMs: WAIT });
+    const copy = await startCopy(home(), { answer: async () => DONE, testEndsWaits: true });
     const plan_handle = await copy.plan();
     let tries = 0;
     const commit = copy.store.commit;
@@ -602,11 +677,35 @@ describe('a settlement held up for longer than the durable wait', () => {
       },
     });
     copy.lock.cut = true;
-    expect(await copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle })).toMatch(/^Refused/);
+    expect(await copy.until(copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle }))).toMatch(/^Refused/);
     copy.lock.cut = false;
     await vi.waitFor(async () => expect(await copy.uncertain()).toHaveLength(1), { timeout: 20_000 });
     await copy.gate.settlementsIdle();
     expect(tries).toBe(2);
+  }, TEST_TIMEOUT);
+
+  // Only MCPack's own code names an operation, so no caller reaches this in 2.0.
+  it('a retry\'s claim that lands after its caller was refused: the operation is uncertain again, still charged once, and the next retry runs', async () => {
+    let answers = 0;
+    const copy = await startCopy(home(), { testEndsWaits: true, rule: { ...ONCE, sideEffects: 'retryable' }, answer: () => ((answers += 1) === 1 ? new Promise<never>(() => undefined) : Promise.resolve(DONE)) });
+    const plan_handle = await copy.plan();
+    const attempt = async () => textOf(await copy.gate.callTool(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle }, new AbortController().signal, { operationId: 'op-1' }));
+    expect(await attempt()).toMatch(/^Outcome unknown/);
+    // Its record rides the next flush: on disk before the lock is lost.
+    await copy.gate.settlementsIdle();
+    await copy.store.flush();
+    copy.lock.cut = true;
+    expect(await copy.until(attempt())).toMatch(/^Refused/);
+    copy.lock.cut = false;
+    // The first attempt's record, then the claim's: it was never sent, and the first attempt may have run.
+    const records = async () => (await copy.store.readAfter(0, { limit: 1_000_000 })).filter((r) => r.kind === 'evidence' && r.record.phase === 'uncertain');
+    await vi.waitFor(async () => expect(await records()).toHaveLength(2), { timeout: 20_000 });
+    expect(await copy.uncertain()).toHaveLength(1);
+    expect(answers).toBe(1);
+    expect(await attempt()).toBe('refunded');
+    expect(answers).toBe(2);
+    await copy.gate.settlementsIdle();
+    expect(await copy.left()).toMatchObject({ plan: [ONE], windows: [ONE, ONE], unsettled: 0, final: { 'quota.completed': 1 } });
   }, TEST_TIMEOUT);
 
   it('an operator who was told journal_unavailable is the one to act again: the action is not made again behind them', async () => {
@@ -615,12 +714,12 @@ describe('a settlement held up for longer than the durable wait', () => {
     const slow = later<void>();
     other.disk.write = slow.promise;
     const second = other.call(ALICE, TOOL, { invoice_id: 'inv-2', amount: 5, plan_handle });
-    await vi.waitFor(() => expect(other.disk.waiting).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(other.disk.waiting).toBeGreaterThan(0), { timeout: 20_000 });
     const act = async () => {
       const { executions, statementDigest } = await copy.hold(holdId!);
       return copy.gate.approvals.act(BOB, holdId!, { action: 'settle_not_done', executionId: executions[0]!.id, statementDigest, reason: 'no effect seen' });
     };
-    expect(await act()).toEqual({ ok: false, reason: 'journal_unavailable' });
+    expect(await copy.until(act())).toEqual({ ok: false, reason: 'journal_unavailable' });
     other.disk.write = undefined;
     slow.resolve();
     await second;
@@ -634,37 +733,134 @@ describe('a settlement held up for longer than the durable wait', () => {
 
   it('two copies that hold each other up in turn, 24 failed calls each: all the usage is given back, once', async () => {
     const at = home();
-    const tool = later<CallToolResult>();
-    const options = { answer: () => tool.promise, durableWaitMs: WAIT };
-    const [first, second] = [await startCopy(at, options), await startCopy(at, options)];
+    // The first copy's 24 calls fail together, then 12 of the second's, then its other 12.
+    const tools = [later<CallToolResult>(), later<CallToolResult>(), later<CallToolResult>()];
+    let calls = 0;
+    const first = await startCopy(at, { answer: () => tools[0]!.promise, testEndsWaits: true });
+    const second = await startCopy(at, { answer: () => tools[1 + (calls++ % 2)]!.promise, testEndsWaits: true });
     const plan_handle = await first.plan();
     const told = [first, second].flatMap((copy, c) => Array.from({ length: 24 }, (_, i) => copy.call(ALICE, TOOL, { invoice_id: `inv-${c}${i}`, amount: 2, plan_handle })));
-    await vi.waitFor(async () => expect((await first.left()).plan).toEqual([{ calls: 48, measure: 96 }]), { timeout: 20_000 });
-    // First the one, then the other can't have the lock, each for longer than the wait.
+    await vi.waitFor(() => expect([first.invoked(), second.invoked()]).toEqual([24, 24]), { timeout: 30_000 });
+    expect((await first.left()).plan).toEqual([{ calls: 48, measure: 96 }]);
+    // The first can't have the lock: its releases wait past the durable wait, and half of the second's are written first.
     first.lock.cut = true;
-    tool.resolve(FAILED);
-    for (let turn = 0; turn < 5; turn += 1) {
-      await new Promise((resolve) => setTimeout(resolve, WAIT + 100));
-      second.lock.cut = first.lock.cut;
-      first.lock.cut = !first.lock.cut;
-    }
-    first.lock.cut = second.lock.cut = false;
+    tools[0]!.resolve(FAILED);
+    tools[1]!.resolve(FAILED);
+    await first.timedOut();
+    await vi.waitFor(async () => expect((await second.left()).final).toEqual({ 'quota.failed': 12 }), { timeout: 20_000 });
+    // Then the second can't, with its other half: the first's have lost, and are made again in front of them.
+    second.lock.cut = true;
+    tools[2]!.resolve(FAILED);
+    await second.timedOut();
+    first.lock.cut = false;
+    await first.gate.settlementsIdle();
+    second.lock.cut = false;
     expect(new Set(await Promise.all(told))).toEqual(new Set(['card declined']));
-    await Promise.all([first.gate.settlementsIdle(), second.gate.settlementsIdle()]);
-    expect(first.store.journalMetrics().durableTimeouts).toBeGreaterThan(0);
-    expect(first.store.journalMetrics().conflicts.crossCopy + second.store.journalMetrics().conflicts.crossCopy).toBeGreaterThan(0);
+    await second.gate.settlementsIdle();
+    for (const copy of [first, second]) expect(copy.store.journalMetrics().conflicts.crossCopy).toBeGreaterThan(0);
     expect(await first.left()).toEqual({ plan: [NOTHING], windows: [NOTHING, NOTHING], unsettled: 0, final: { 'quota.failed': 48 }, decisions: 48 });
   }, TEST_TIMEOUT);
 });
 
+/**
+ * A success is answered once its record is queued, and the record rides the next flush (22-15). A compaction between the
+ * two writes every record again under a new version, so the queued batch loses.
+ */
+describe('a success whose record is still queued when the journal is compacted', () => {
+  const ONE = { calls: 1, measure: 2 };
+
+  /** A call of `copy` whose tool has yet to answer. */
+  const running = async (options: CopyOptions = {}) => {
+    const at = home();
+    const tool = later<CallToolResult>();
+    const other = await startCopy(at, { answer: async () => DONE });
+    const copy = await startCopy(at, { answer: () => tool.promise, ...options });
+    const plan_handle = await other.plan();
+    const told = copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle });
+    await vi.waitFor(async () => {
+      await other.store.catchUp();
+      expect((await other.store.readAfter(0, { limit: 1_000_000 })).filter((r) => r.kind === 'evidence' && r.record.phase === 'authorized')).toHaveLength(1);
+    });
+    let tries = 0;
+    beforeSettling(copy.store, async () => void (tries += 1));
+    /** The tool answers, and so does the call: its record is queued. */
+    const answer = async (): Promise<void> => {
+      tool.resolve(DONE);
+      expect(await told).toBe('refunded');
+    };
+    return { other, copy, answer, tries: () => tries };
+  };
+  /** Such a call, answered: its record is queued behind a lock it can't have. */
+  const answered = async (options: CopyOptions = {}) => {
+    const { other, copy, answer, tries } = await running(options);
+    copy.lock.cut = true;
+    await answer();
+    expect((await other.left()).final).toEqual({});
+    return { other, copy, tries };
+  };
+
+  it.each([1, 2])('another copy compacts it %i time(s) first: the record is written on the new file, once, and the usage stays charged', async (times) => {
+    const { other, copy, tries } = await answered();
+    for (let i = 0; i < times; i += 1) {
+      await other.compact();
+      // The queued batch meets the new file, loses, and is queued again on it.
+      await copy.store.catchUp();
+      await vi.waitFor(() => expect(tries()).toBe(i + 2));
+    }
+    let idle = false;
+    void copy.gate.settlementsIdle().then(() => (idle = true));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // A shutdown, or a copy being replaced, waits until it is on disk.
+    expect(idle).toBe(false);
+    copy.lock.cut = false;
+    await copy.gate.settlementsIdle();
+    expect(tries()).toBe(times + 1);
+    expect(await other.left()).toEqual({ plan: [ONE], windows: [ONE, ONE], unsettled: 0, final: { 'quota.completed': 1 }, decisions: 1 });
+    // The call counts once in the copy's own usage figures, however often its record was queued.
+    expect(copy.engine.analyticsView.events().filter((event) => event.type === 'call')).toHaveLength(1);
+  }, TEST_TIMEOUT);
+
+  it('this copy compacts it: the queued record stays valid, and is written once', async () => {
+    const { other, copy, answer, tries } = await running({ idleFlushMs: 600_000 });
+    // Queued between the snapshot's draft and the write lock, and nothing flushes it before.
+    await copy.compact(answer);
+    expect((await other.left()).final).toEqual({});
+    await copy.store.flush();
+    await copy.gate.settlementsIdle();
+    expect(tries()).toBe(1);
+    expect(await other.left()).toEqual({ plan: [ONE], windows: [ONE, ONE], unsettled: 0, final: { 'quota.completed': 1 }, decisions: 1 });
+  }, TEST_TIMEOUT);
+
+  it('a watch copy\'s call, which reserves nothing: its record names no other, so it lands on the new file as it was queued', async () => {
+    const { other, copy, answer, tries } = await running({ mode: 'watch' });
+    // It has no handler timeout: it counts as unanswered until its tool answers.
+    expect(copy.gate.undecided()).toBe(1);
+    copy.lock.cut = true;
+    await answer();
+    expect(copy.gate.undecided()).toBe(0);
+    await other.compact();
+    await copy.store.catchUp();
+    copy.lock.cut = false;
+    await vi.waitFor(async () => expect((await other.left()).decisions).toBe(1), { timeout: 20_000 });
+    expect(tries()).toBe(1);
+  }, TEST_TIMEOUT);
+
+  it('the store closes before it can be written: it ends, never made again, and the usage stays charged, as after a crash', async () => {
+    const { other, copy, tries } = await answered();
+    await copy.store.close({ timeoutMs: 50 });
+    await copy.gate.settlementsIdle();
+    expect(tries()).toBe(1);
+    expect(await other.left()).toEqual({ plan: [ONE], windows: [ONE, ONE], unsettled: 1, final: {}, decisions: 0 });
+  }, TEST_TIMEOUT);
+});
+
 describe('a check-back never hands out a result that is not on disk', () => {
-  const WAIT = 400;
   const RESULT = 'card declined';
   /** Two copies on one journal, and an approved run of `copy` whose tool has yet to answer. */
   const running = async (rule: object = {}) => {
     const at = home();
     const tool = later<CallToolResult>();
-    const options = { answer: () => tool.promise, rule, durableWaitMs: WAIT };
+    const options = { answer: () => tool.promise, rule, testEndsWaits: true };
     const [copy, other] = [await startCopy(at, options), await startCopy(at, options)];
     const plan_handle = await copy.plan();
     const holdId = await copy.approved(plan_handle);
@@ -688,10 +884,13 @@ describe('a check-back never hands out a result that is not on disk', () => {
       await settled();
       if (stage === 'sync') await settled(other);
       const answers = [ask(), ask(other)];
-      for (const answer of answers) expect(await answer).toContain(HOLD_TEXTS.running);
+      for (const answer of await copy.until(other.until(Promise.all(answers)))) expect(answer).toContain(HOLD_TEXTS.running);
       copy.disk[stage] = undefined;
       slow.resolve();
       await copy.gate.settlementsIdle();
+      // The other copy sees what is written once its own queued record is.
+      await other.store.flush();
+      await other.store.catchUp();
       expect([await ask(), await ask(other)]).toEqual([RESULT, RESULT]);
       expect(await asked(copy)).toBe(4);
     }
@@ -752,15 +951,17 @@ describe('a check-back never hands out a result that is not on disk', () => {
     [moved, times] = [0, 63];
     expect(await ask()).toBe(RESULT);
     expect([moved, await asked(copy)]).toEqual([63, 1]);
-  }, TEST_TIMEOUT);
+    // 127 records to write, one after another.
+  }, 5 * TEST_TIMEOUT);
 
   it('every other check-back is answered as before, on disk or not: held, running, and uncertain', async () => {
     const { copy, tool, ask, plan_handle, holdId } = await running(ONCE);
     await vi.waitFor(async () => expect((await copy.hold(holdId)).status).toBe('uncertain'), { timeout: 20_000 });
     const { hold_id } = JSON.parse(await copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 100, plan_handle })) as { hold_id: string };
     copy.lock.cut = true;
-    expect(await ask()).toContain(HOLD_TEXTS.uncertain);
-    expect(JSON.parse(await copy.call(ALICE, TOOL, { hold_id }))).toMatchObject({ status: 'held', hold_id });
+    // Each waits the durable wait for its own record, and then answers.
+    expect(await copy.until(ask())).toContain(HOLD_TEXTS.uncertain);
+    expect(JSON.parse(await copy.until(copy.call(ALICE, TOOL, { hold_id })))).toMatchObject({ status: 'held', hold_id });
     copy.lock.cut = false;
     tool.resolve(DONE);
   }, TEST_TIMEOUT);
@@ -769,7 +970,7 @@ describe('a check-back never hands out a result that is not on disk', () => {
 describe('when a settlement ends without being made', () => {
   const RESERVED = { plan: [{ calls: 1, measure: 2 }], windows: [{ calls: 1, measure: 2 }, { calls: 1, measure: 2 }], unsettled: 1, final: {}, decisions: 0 };
   /** A tool that never answers, given 50 ms. */
-  const SILENT = { answer: () => new Promise<never>(() => undefined), rule: { handlerTimeoutMs: 50 } };
+  const SILENT = { answer: () => new Promise<never>(() => undefined), rule: { handlerTimeoutMs: 50 }, testEndsWaits: true };
 
   it.each(['durable_timeout', 'evidence_unavailable:disk', 'superseded', 'record_too_large', 'version:evidence/dec_x/completed', 'throws'])(
     'the journal refuses it (%s): one try, the caller\'s answer as before, and the whole usage stays reserved',
@@ -787,6 +988,7 @@ describe('when a settlement ends without being made', () => {
       expect(tries).toBe(1);
       expect(await copy.left()).toEqual(RESERVED);
     },
+    TEST_TIMEOUT,
   );
 
   it('the gate is closing: one that keeps losing is given up after a few more tries, and the whole usage stays reserved', async () => {
@@ -795,13 +997,14 @@ describe('when a settlement ends without being made', () => {
     const seen = rival(copy.store, Number.POSITIVE_INFINITY);
     const call = copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle });
     // Open, it doesn't stop at 16 tries.
-    await vi.waitFor(() => expect(seen.lost).toBeGreaterThan(20), { timeout: 20_000 });
+    // Each try is a flush.
+    await vi.waitFor(() => expect(seen.lost).toBeGreaterThan(20), { timeout: 60_000 });
     const lost = seen.lost;
     copy.gate.startClosing();
     expect(await call).toMatch(/^Failed: the tool did not answer\./);
     expect(seen.lost - lost).toBeLessThanOrEqual(17);
     expect(await copy.left()).toEqual(RESERVED);
-  }, TEST_TIMEOUT);
+  }, 3 * TEST_TIMEOUT);
 });
 
 describe('createTurns', () => {

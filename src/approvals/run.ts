@@ -163,7 +163,7 @@ export interface RunnerOptions {
    * counts it as work in flight for shutdown's step 2; {@link Runner.idle}
    * doesn't wait for it.
    */
-  readonly track?: ((answered: Promise<void>) => void) | undefined;
+  readonly track?: ((answered: Promise<void>, decided: Promise<void>) => void) | undefined;
   /** Gate time. */
   now(): number;
 }
