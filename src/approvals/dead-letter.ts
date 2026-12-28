@@ -43,8 +43,12 @@
  * `already_decided` when it is settled or finished). The first action wins by
  * compare-and-set on the hold; the same action repeated by the same operator
  * gets the current status, except a re-dispatch whose run was never sent: it
- * starts a new run. The action carries no request: any other key,
- * arguments included, is a `TypeError`.
+ * starts a new run. An answer that says what another action or run did (a
+ * repeat's status, `already_decided`, `stale_execution`, `attempt_limit`,
+ * `request_deleted`) waits until that is on disk, for at most the durable
+ * wait, then it is `journal_unavailable` (`src/approvals/on-disk.ts`); the
+ * views show the last state on disk. The action carries no request: any other
+ * key, arguments included, is a `TypeError`.
  *
  * **Records.** Every action, accepted or refused, writes a `dead_letter`
  * evidence record with the operator's keyed digest, role and kind, the
@@ -90,9 +94,10 @@ import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
-import type { ApprovalEvidence, EvidenceRecord, HoldEvent, HoldStatus } from '../state/store.js';
+import type { ApprovalEvidence, EvidenceRecord, HoldEvent, HoldStatus, ReadOptions } from '../state/store.js';
 import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusCheck } from './caller-status.js';
+import { whetherOnDisk } from './on-disk.js';
 import { actorRules, approverKeyOf, attestationRefusal } from './rule-ar.js';
 import type { ApprovalRefusal } from './rule-ar.js';
 import { finalRules, openStoredRequest } from './run.js';
@@ -390,6 +395,9 @@ export async function askProofVerifier(
   }
 }
 
+/** How a view is read: the last state on disk. An action reads what this copy has queued too, because its batch follows it. */
+const ON_DISK = Object.freeze({ onDisk: true });
+
 /** The public form of a stored execution: without its operation key, flagged when a late success contradicted "not done". */
 function publicExecution(execution: StoredExecution, contradicted: boolean): ExecutionRecord {
   return Object.freeze({
@@ -443,22 +451,22 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
   const rolesOf = (tool: string): readonly string[] => deadLetterRolesOf(rulebook, tool);
 
   /** A call hold that is or was a dead letter, unless unknown or past its tombstone. */
-  const readDeadLetter = async (holdId: string, now: number): Promise<DeadHold | undefined> => {
-    const read = await holds.read(holdId, { fresh: true });
+  const readDeadLetter = async (holdId: string, now: number, how: Pick<ReadOptions, 'onDisk'> = {}): Promise<DeadHold | undefined> => {
+    const read = await holds.read(holdId, { ...how, fresh: true });
     const until = read?.record.deadLetterUntil;
     if (read === undefined || until === undefined) return undefined;
     if (read.record.tombstoneUntil !== undefined && now >= read.record.tombstoneUntil) return undefined;
     return { ...read, until };
   };
 
-  const readLog = async (holdKey: string): Promise<{ readonly version: number; readonly log: ActionLog }> => {
-    const found = await store.get<ActionLog>(actionKeyOf(holdKey), { fresh: true });
+  const readLog = async (holdKey: string, how: Pick<ReadOptions, 'onDisk'> = {}): Promise<{ readonly version: number; readonly log: ActionLog }> => {
+    const found = await store.get<ActionLog>(actionKeyOf(holdKey), { ...how, fresh: true });
     return { version: found?.version ?? 0, log: found?.value ?? { v: 1, actions: [] } };
   };
 
   /** The stored request, when it is still there and opens. */
-  const storedOf = async (holdId: string, read: ReadHold): Promise<StoredRequest | undefined> => {
-    const opened = await openStoredRequest(holds, holdId, read);
+  const storedOf = async (holdId: string, read: ReadHold, how: Pick<ReadOptions, 'onDisk'> = {}): Promise<StoredRequest | undefined> => {
+    const opened = await openStoredRequest(holds, holdId, read, how);
     return opened.kind === 'ok' ? opened.stored : undefined;
   };
 
@@ -482,14 +490,14 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
   /** The hold's plan as an engine sees it, found by the plan handle in its sealed request. */
   const planOf = async (ring: LoadedKeyRing, stored: StoredRequest, planId: string | null): Promise<PlanView | undefined> => {
     if (stored.planHandle === null || planId === null) return undefined;
-    const plan = (await store.get<PlanRecord>(planKeyOf(ring, stored.planHandle), { fresh: true }))?.value;
+    const plan = (await store.get<PlanRecord>(planKeyOf(ring, stored.planHandle), { ...ON_DISK, fresh: true }))?.value;
     if (plan?.id !== planId) return undefined;
     return Object.freeze({ id: plan.id, tools: plan.tools, limits: plan.limits, used: plan.used, targets: plan.targets, expiresAt: plan.expiresAt });
   };
 
   const viewOf = async (ring: LoadedKeyRing, holdId: string, read: DeadHold): Promise<DeadLetterView> => {
     const { record } = read;
-    const stored = await storedOf(holdId, read);
+    const stored = await storedOf(holdId, read, ON_DISK);
     const plan = stored === undefined ? undefined : await planOf(ring, stored, record.planId);
     // The statement, rebuilt as the approver saw it (src/approvals/statement.ts), only when it is the persisted one.
     let statement: HoldStatement | undefined;
@@ -504,7 +512,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       });
       if (statementDigestOf(rebuilt) === record.statementDigest) statement = rebuilt;
     }
-    const { log } = await readLog(read.key);
+    const { log } = await readLog(read.key, ON_DISK);
     const notDone = new Set(log.actions.filter((a) => a.action === 'settle_not_done').map((a) => a.executionId));
     return Object.freeze({
       holdId,
@@ -538,7 +546,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     if (typeof holdId !== 'string' || !isUsablePrincipal(operator)) return undefined;
     const now = holds.now();
     const ring = holds.contentKey();
-    const read = await readDeadLetter(holdId, now);
+    const read = await readDeadLetter(holdId, now, ON_DISK);
     if (read === undefined || !operatorRules(ring, operator, opts.roleOf(operator), read.record, false).ok) return undefined;
     return viewOf(ring, holdId, read);
   };
@@ -554,7 +562,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const cursor = isRecord(filter) && typeof filter.cursor === 'string' ? filter.cursor : undefined;
     const items: DeadLetterView[] = [];
     let last: string | undefined;
-    for await (const [key, entry] of store.scan('hold/')) {
+    for await (const [key, entry] of store.scan('hold/', { ...ON_DISK, fresh: true })) {
       const position = key.slice('hold/'.length);
       if (cursor !== undefined && position <= cursor) continue;
       const record = entry.value as CallHoldRecord | PlanHoldRecord;
@@ -785,10 +793,19 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
           a.action === action.action && a.executionId === action.executionId && a.operatorKey === operatorKey && a.operatorRole === actor.role &&
           !record.executions.some((e) => e.id === a.newExecutionId && e.notSent === true),
       );
+      const stale = repeat === undefined ? executionRefusal(record, action) : undefined;
+      const requestKey = requestKeyOf(read.key);
+      const noRequest = action.action === 'redispatch' && (await store.get(requestKey, { fresh: true })) === undefined;
+      const spent = action.action === 'redispatch' && record.executions.length >= PERSISTED_LIMITS.attempts;
+      // Each of these says what an earlier action or run did, so the batches it was read from must be on disk.
+      if (repeat !== undefined || stale !== undefined || spent || noRequest) {
+        const said = await whetherOnDisk(store, { [read.key]: read.version, [actionKeyOf(read.key)]: log.version, ...(noRequest ? { [requestKey]: 0 } : {}) });
+        if (said === 'unavailable') return JOURNAL_UNAVAILABLE;
+        if (said === 'read_again') continue;
+      }
       if (repeat !== undefined) {
         return { ok: true, status: record.status, ...(repeat.newExecutionId === undefined ? {} : { newExecutionId: repeat.newExecutionId }) };
       }
-      const stale = executionRefusal(record, action);
       if (stale !== undefined) return refused(stale, `dead_letter.${stale}`, ctx);
       if (action.statementDigest !== record.statementDigest) return refused('stale_statement', 'dead_letter.stale_statement', ctx);
 
@@ -848,8 +865,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       }
 
       // A re-dispatch: the stored request once more, under the run on approval's checks 2 to 7.
-      if (record.executions.length >= PERSISTED_LIMITS.attempts) return refused('attempt_limit', 'dead_letter.attempt_limit', ctx);
-      if ((await store.get(requestKeyOf(read.key), { fresh: true })) === undefined) {
+      if (spent) return refused('attempt_limit', 'dead_letter.attempt_limit', ctx);
+      if (noRequest) {
         const answer = await refusedAsRead('request_deleted', 'dead_letter.request_deleted', settleCtx);
         if (answer !== undefined) return answer;
         continue;

@@ -33,6 +33,11 @@
  * view keeps the status, the statement digest, the decision and any refusal;
  * the statement can't be rebuilt any more.
  *
+ * **Only what is on disk.** A view is read without what this copy only has
+ * queued: a decision that may never be written is not shown, so a hold whose
+ * decision was answered `journal_unavailable` is still `pending`, with its
+ * statement and its request, and a connector presents it again.
+ *
  * **Truncation only shrinks** ({@link fitFacts}).
  *
  * Differences from ADR-004 v0 (change log, D-18-14): `holdId`, `kind` and
@@ -139,6 +144,9 @@ export interface HoldViewInput {
   readonly refusal?: HoldRefusal;
 }
 
+/** How a view is read. */
+const ON_DISK = Object.freeze({ fresh: true, onDisk: true });
+
 /** The requester's identity fields, each string escaped for display. */
 function displayRequester(principal: Principal): Requester {
   return Object.freeze({
@@ -226,7 +234,8 @@ export function holdView(input: HoldViewInput): HoldView {
  * Read a hold's view: open its sealed request (unless it is gone, or sealed
  * under a request key this copy lacks), find its plan, rebuild its statement
  * and keep it only when its digest is the persisted one. Never throws for a
- * missing or unreadable part: that part is left out.
+ * missing or unreadable part: that part is left out. `hold` is given as read
+ * `onDisk`, as every part here is.
  *
  * @since v2.0 (Phase 18)
  */
@@ -240,7 +249,7 @@ export async function readHoldView(
   const ring = holds.contentKey();
   if (hold.kind === 'call') {
     const { record } = hold.read;
-    const opened = await openStoredRequest(holds, holdId, hold.read);
+    const opened = await openStoredRequest(holds, holdId, hold.read, { onDisk: true });
     const stored = opened.kind === 'ok' ? opened.stored : undefined;
     const plan =
       stored === undefined || stored.planHandle === null ? undefined : await planOf(holds, ring, stored.planHandle, record.planId);
@@ -281,7 +290,7 @@ export async function readHoldView(
   // A plan hold: its sealed request holds only the caller and the requester salt (ADR-003 §5.3).
   const { record, key } = hold;
   const stored = await openPlanRequest(holds, holdId, key, record);
-  const found = (await holds.store.get<PlanRecord>(record.planKey, { fresh: true }))?.value;
+  const found = (await holds.store.get<PlanRecord>(record.planKey, ON_DISK))?.value;
   const plan = found?.id === record.planId ? found : undefined;
   const statement =
     stored === undefined
@@ -313,7 +322,7 @@ function verified(statement: HoldStatement, persisted: Digest): HoldStatement | 
 
 /** A call hold's plan, by the handle in its sealed request, when it is still the hold's. */
 async function planOf(holds: HoldStore, ring: LoadedKeyRing, handle: string, planId: string | null): Promise<PlanRecord | undefined> {
-  const plan = (await holds.store.get<PlanRecord>(planKeyOf(ring, handle), { fresh: true }))?.value;
+  const plan = (await holds.store.get<PlanRecord>(planKeyOf(ring, handle), ON_DISK))?.value;
   return plan !== undefined && plan.id === planId ? plan : undefined;
 }
 
@@ -329,7 +338,7 @@ async function openPlanRequest(
   key: string,
   record: PlanHoldRecord,
 ): Promise<PlanHoldRequest | undefined> {
-  const found = await holds.store.get<string>(requestKeyOf(key), { fresh: true });
+  const found = await holds.store.get<string>(requestKeyOf(key), ON_DISK);
   if (found === undefined || typeof found.value !== 'string') return undefined;
   try {
     const opened = JSON.parse(

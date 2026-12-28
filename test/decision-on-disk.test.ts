@@ -1,0 +1,574 @@
+/**
+ * A decision is answered only from what is on disk (QA of PR #52; ADR-003 §5.2
+ * rule 6): a decision that this copy only has queued is never told, shown or
+ * listed as made, however its batch ends.
+ *
+ * Real gates over the journal's file store, two or three copies in one process
+ * that share the journal's locks. `cut`: a copy can't take the write lock, so
+ * what it queues waits. `kill`: it writes nothing more, and its locks go, as
+ * when its process dies. In processes of their own, through the approver API
+ * and its CLI too: `test/multi-copy/decision-on-disk.multi.ts`.
+ */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { StrictSchema } from '../src/canonical.js';
+import type { ApproverClient } from '../src/approver/client.js';
+import { runApprovalConnector } from '../src/approver/connector.js';
+import type { DeadLetterAction } from '../src/approvals/dead-letter.js';
+import type { Principal } from '../src/contracts.js';
+import { MCPackEngine } from '../src/core.js';
+import { HOLD_WEBHOOK_HEADERS, holdWebhookSignature } from '../src/events/webhook.js';
+import { createGate } from '../src/gate.js';
+import { holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
+import type { CallHoldRecord } from '../src/holds/hold-store.js';
+import { prepareJournalDir } from '../src/journal/dir.js';
+import { createFileStateStore } from '../src/journal/file-store.js';
+import { createFileOps, nodeRawFs } from '../src/journal/fileops.js';
+import type { PlanHoldRecord } from '../src/plans/plan-store.js';
+import { snapshotRoleConfig } from '../src/roles.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import { createGateClock } from '../src/state/memory-store.js';
+import type { HoldEvent } from '../src/state/store.js';
+import type { ToolDefinition } from '../src/types.js';
+import { textOf } from './support/counting-upstream.js';
+import { key, lockTable, person, ring } from './support/journal-gate.js';
+
+const TOOL = 'issue_refund';
+const SCHEMA: StrictSchema = { type: 'object', properties: { amount: { type: 'integer', minimum: 0 } }, required: ['amount'] };
+const RULEBOOK = {
+  version: 1,
+  planApproverRole: 'finance',
+  planCaps: { '*': { tools: { [TOOL]: { calls: 5_000, measure: 1_000_000_000 } }, maxExpiresInSeconds: 86_400 } },
+  admission: { openPlans: 50, pendingHolds: 50, perMinute: 10_000, burst: 10_000, deploymentWide: 10_000 },
+  tools: {
+    [TOOL]: {
+      needsPlan: true,
+      effect: 'refund',
+      measure: { arg: '/amount', unit: 'cents' },
+      hold: { approvalThreshold: 900_000_000, when: [{ id: 'refund.large', arg: '/amount', op: 'gt', value: 99 }], approverRole: 'finance' },
+      sideEffects: 'once',
+      handlerTimeoutMs: 60_000,
+      deadLetter: { role: 'ops', overrideRole: 'lead' },
+    },
+  },
+} as unknown as Rulebook;
+
+const AGENT = person('agent-1');
+const [FIN1, FIN2, FIN3] = [person('fin-1'), person('fin-2'), person('fin-3')];
+/** Operator 1 or 2; one who settles as not done, without proof, has the override role. */
+const operator = (n: 1 | 2, action?: DeadLetterAction['action']): Principal => person(`${action === 'settle_not_done' ? 'lead' : 'op'}-${n}`);
+const keys = { content: ring(key('c1')), principal: ring(key('p1')), request: ring(key('r1')) };
+
+const UNAVAILABLE = { ok: false, reason: 'journal_unavailable' };
+const DECIDED = { ok: false, reason: 'already_decided' };
+/** The durable wait of a copy whose test is about what it answers then; and one that no batch that lands outlasts. */
+const SHORT = 300;
+const LONG = 30_000;
+const TIMEOUT = 120_000;
+
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+type Answer = 'refunded' | 'declined';
+
+/** The copies of one deployment: one journal and its locks. */
+function deployment() {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpack-decided-'));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const table = lockTable();
+  /** The runs of each hold, over every copy. */
+  const runs = new Map<string, number>();
+  const start = async (durableWaitTimeoutMs = SHORT, answer: () => Answer = () => 'refunded') => {
+    const roles = snapshotRoleConfig({ agent: { tools: [TOOL] }, finance: { tools: [] }, ops: { tools: [] }, lead: { tools: [] } }, [TOOL], { mode: 'enforce', allowAll: false });
+    const definitions = [{ name: TOOL, description: 'Refund', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[];
+    const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    const state = { cut: false, dead: false, failsFsync: false };
+    const writing = new Set<Promise<unknown>>();
+    const alive = <A extends unknown[], T>(run: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => {
+      if (state.dead) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      const done = run(...args);
+      writing.add(done);
+      return done.finally(() => writing.delete(done));
+    };
+    const fsync = async (fd: number): Promise<void> => {
+      if (state.failsFsync) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      return nodeRawFs.fsync(fd);
+    };
+    const fileOps = createFileOps({ ...nodeRawFs, write: alive(nodeRawFs.write), fsync: alive(fsync) });
+    const locks = table.provider();
+    const store = createFileStateStore({
+      dir: await prepareJournalDir(join(dir, 'journal'), { fileOps }),
+      fileOps,
+      locks: { ...locks, tryExclusive: (name) => !((state.cut || state.dead) && name === 'write') && locks.tryExclusive(name) },
+      clock: createGateClock(),
+      setting: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' },
+      identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
+      policyHash: policyHash(rb),
+      durableWaitTimeoutMs,
+      closeTimeoutMs: 1_000,
+      log: () => undefined,
+    });
+    await store.open();
+    const engine = new MCPackEngine(definitions, { roles });
+    const gate = createGate({
+      engine,
+      roles,
+      roleOf: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : p.subject.startsWith('lead') ? 'lead' : 'agent'),
+      backend: {
+        call: async (_tool: string, _args: unknown, ctx: { readonly holdId?: string }) => {
+          if (ctx.holdId !== undefined) runs.set(ctx.holdId, (runs.get(ctx.holdId) ?? 0) + 1);
+          const text = answer();
+          return { content: [{ type: 'text', text }], ...(text === 'declined' ? { isError: true } : {}) };
+        },
+      } as never,
+      toolNames: new Set([TOOL]),
+      serverInfo: { name: 'decided-test', version: '0.0.0' },
+      schemas: new Map([[TOOL, SCHEMA]]),
+      rulebook: rb,
+      policyHash: policyHash(rb),
+      store,
+      contentKey: () => keys.content,
+      principalKey: () => keys.principal,
+      requestKey: () => keys.request,
+      holdSweepMs: 0,
+    });
+    const stop = async (): Promise<void> => {
+      gate.destroy();
+      engine.destroy();
+      await store.close({ timeoutMs: state.dead ? 0 : 1_000 });
+      locks.close();
+    };
+    cleanups.push(stop);
+    /** As a process that dies: what it was writing is written or not, nothing after it is, and then its locks go. */
+    const kill = async (): Promise<void> => {
+      state.dead = true;
+      await Promise.allSettled([...writing]);
+      locks.close();
+    };
+    const call = async (tool: string, args: Record<string, unknown>) => textOf(await gate.callTool(AGENT, tool, args, new AbortController().signal));
+    const { approvals } = gate;
+    return {
+      gate,
+      store,
+      state,
+      stop,
+      kill,
+      declare: async (args: object = {}) => JSON.parse(await call('declare_intent', { goal: 'refund', tools: [TOOL], ...args })) as { plan_handle: string; hold_id?: string },
+      /** Another `amount` is another hold: the same call again gets the hold that is still pending. */
+      hold: async (plan_handle: string, amount = 100): Promise<string> => (JSON.parse(await call(TOOL, { amount, plan_handle })) as { hold_id: string }).hold_id,
+      /** The hold's record: with this copy's queued writes, or as another copy finds it. */
+      record: async (holdId: string, onDisk = false) => (await store.get<CallHoldRecord>(holdKeyOf(keys.content, holdId), { fresh: true, onDisk }))!.value,
+      async decide(by: Principal, holdId: string, decision: 'approve' | 'deny') {
+        const { statementDigest } = await this.record(holdId);
+        return approvals.decide(by, holdId, { decision, statementDigest });
+      },
+      async act(by: 1 | 2, holdId: string, action: DeadLetterAction['action'], executionId: string) {
+        const { statementDigest } = await this.record(holdId);
+        return approvals.act(operator(by, action), holdId, { action, executionId, statementDigest, ...(action === 'settle_not_done' ? { reason: 'no effect seen' } : {}) });
+      },
+      /** What an approver and an operator are shown of the hold. */
+      async shown(holdId: string) {
+        const view = await approvals.get(FIN1!, holdId);
+        const dead = await approvals.deadLetter(operator(1), holdId);
+        return {
+          view: view?.status,
+          decided: view?.decided?.decision,
+          reviewable: view?.statement !== undefined && view.request !== undefined,
+          pending: (await approvals.list(FIN1!, { status: 'pending' })).holds.some((h) => h.holdId === holdId),
+          runs: dead?.executions.map((e) => e.outcome),
+          deadListed: (await approvals.deadLetters(operator(1))).items.some((d) => d.holdId === holdId),
+        };
+      },
+      /** Resolves once this copy has a decision on the hold queued. */
+      queued: (holdId: string) =>
+        vi.waitFor(async () => expect((await store.get(holdKeyOf(keys.content, holdId)))!.version).toBeLessThan(0), { timeout: 20_000, interval: 1 }),
+    };
+  };
+  return { dir, start, runs };
+}
+type Copy = Awaited<ReturnType<ReturnType<typeof deployment>['start']>>;
+
+/** A hold that the copy `copy` can decide, and `other` watches. */
+async function held(wait?: number, answer?: () => Answer) {
+  const d = deployment();
+  const other = await d.start(LONG);
+  const copy = await d.start(wait, answer);
+  const holdId = await other.hold((await other.declare()).plan_handle);
+  return { d, other, copy, holdId };
+}
+
+/** The same, a dead letter: its approved run ended in an error. `run`: that run. */
+async function deadLetter(wait?: number) {
+  const t = await held(wait, () => 'declined');
+  expect(await t.copy.decide(FIN1!, t.holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+  await t.copy.gate.workIdle();
+  const { status, executions } = await t.other.record(t.holdId);
+  expect(status).toBe('uncertain');
+  return { ...t, run: executions[0]!.id };
+}
+
+const PENDING = { view: 'pending', decided: undefined, reviewable: true, pending: true, runs: undefined, deadListed: false };
+
+describe('the store', () => {
+  it('a batch that puts nothing resolves once what it expects is on disk, takes no lock and writes nothing', async () => {
+    const copy = await deployment().start(SHORT);
+    const { store, state } = copy;
+    expect(await store.commit({ put: { a: 1, gone: 1 } })).toEqual({ ok: true });
+    const at = async (name: string) => (await store.get(name))?.version ?? 0;
+    const { flushes } = store.journalMetrics();
+    state.cut = true;
+    // Nothing of it is queued: at once.
+    expect(await store.commit({ expect: { a: await at('a'), none: 0 }, put: {} })).toEqual({ ok: true });
+    expect(await store.commit({ expect: { a: 0 }, put: {} })).toEqual({ ok: false, conflict: 'version:a' });
+    // Queued: a write, a delete and a second write over the first.
+    void store.commit({ put: { a: 2 } });
+    void store.commit({ put: { gone: null } });
+    void store.commit({ put: { b: 1 } });
+    expect([(await store.get('a'))?.value, (await store.get('a', { onDisk: true }))?.value, await store.get('gone'), (await store.get('gone', { onDisk: true }))?.value]).toEqual([2, 1, undefined, 1]);
+    expect(await store.get('b', { onDisk: true, fresh: true })).toBeUndefined();
+    const listed = async (onDisk: boolean) => {
+      const out: string[] = [];
+      for await (const [name, { value }] of store.scan('', { onDisk })) if (['a', 'b', 'gone'].includes(name)) out.push(`${name}=${String(value)}`);
+      return out;
+    };
+    expect([await listed(false), await listed(true)]).toEqual([['a=2', 'b=1'], ['a=1', 'gone=1']]);
+    const all = { a: await at('a'), b: await at('b'), gone: 0 };
+    expect(await store.commit({ expect: all, put: {} })).toEqual({ ok: false, conflict: 'durable_timeout' });
+    expect(store.journalMetrics().flushes).toBe(flushes);
+    state.cut = false;
+    await store.flush();
+    expect(await store.commit({ expect: all, put: {} })).toEqual({ ok: true });
+  });
+
+  it('it waits for every batch, and names the key of one that is never written', async () => {
+    const d = deployment();
+    const [other, copy] = [await d.start(LONG), await d.start(LONG)];
+    await other.store.commit({ put: { x: 1, y: 1 } });
+    const at = async (name: string) => (await copy.store.get(name, { fresh: true }))!.version;
+    copy.state.cut = true;
+    const x = await at('x');
+    void copy.store.commit({ expect: { x }, put: { x: 2 } });
+    void copy.store.commit({ put: { z: 1 } });
+    const both = copy.store.commit({ expect: { x: await at('x'), z: await at('z') }, put: {} });
+    const landed = copy.store.commit({ expect: { z: await at('z') }, put: {} });
+    await other.store.commit({ put: { x: 3 } });
+    copy.state.cut = false;
+    expect(await both).toEqual({ ok: false, conflict: 'version:x' });
+    expect(await landed).toEqual({ ok: true });
+  });
+});
+
+describe('an answer that a hold is decided', () => {
+  const ASKED = [
+    ['its repeat', FIN1, 'same'],
+    ["another approver's approval", FIN2, 'approve'],
+    ["another approver's denial", FIN2, 'deny'],
+  ] as const;
+
+  describe.each(['approve', 'deny'] as const)("while this copy's '%s' is queued", (first) => {
+    it.each(ASKED)('%s: journal_unavailable while it waits; the view and the lists show the hold as pending; if the copy dies, another approver decides', async (_, by, asks) => {
+      const { d, copy, holdId } = await held();
+      const decision = asks === 'same' ? first : asks;
+      copy.state.cut = true;
+      expect(await copy.decide(FIN1!, holdId, first)).toEqual(UNAVAILABLE);
+      expect(await copy.decide(by!, holdId, decision)).toEqual(UNAVAILABLE);
+      expect(await copy.shown(holdId)).toEqual(PENDING);
+      await copy.kill();
+      const next = await d.start(LONG);
+      expect(await next.shown(holdId)).toEqual(PENDING);
+      expect(await next.decide(FIN3!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+      await next.gate.workIdle();
+      expect(d.runs.get(holdId)).toBe(1);
+    }, TIMEOUT);
+
+    it.each(ASKED)('%s waits for it, and is answered once it lands', async (_, by, asks) => {
+      const { d, copy, other, holdId } = await held(LONG);
+      copy.state.cut = true;
+      const decided = copy.decide(FIN1!, holdId, first);
+      await copy.queued(holdId);
+      let settled = false;
+      const asked = copy.decide(by!, holdId, asks === 'same' ? first : asks).finally(() => (settled = true));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(settled).toBe(false);
+      copy.state.cut = false;
+      const status = first === 'approve' ? 'executing' : 'denied';
+      expect([await decided, await asked]).toEqual([{ ok: true, status }, asks === 'same' ? { ok: true, status } : DECIDED]);
+      await copy.gate.workIdle();
+      expect((await other.record(holdId)).status).toBe(first === 'approve' ? 'completed' : 'denied');
+      expect(d.runs.get(holdId) ?? 0).toBe(first === 'approve' ? 1 : 0);
+    }, TIMEOUT);
+
+    it.each(ASKED)("%s is decided afresh when another copy's decision comes first", async (_, by, asks) => {
+      const { copy, other, holdId } = await held(LONG);
+      copy.state.cut = true;
+      const decided = copy.decide(FIN1!, holdId, first);
+      await copy.queued(holdId);
+      const asked = copy.decide(by!, holdId, asks === 'same' ? first : asks);
+      expect(await other.decide(FIN3!, holdId, 'deny')).toEqual({ ok: true, status: 'denied' });
+      copy.state.cut = false;
+      expect([await decided, await asked]).toEqual([DECIDED, DECIDED]);
+      expect((await other.record(holdId)).decided).toMatchObject({ decision: 'deny' });
+    }, TIMEOUT);
+  });
+
+  it('journal_unavailable when the disk fails under it', async () => {
+    const { copy, holdId } = await held(LONG);
+    copy.state.cut = true;
+    const decided = copy.decide(FIN1!, holdId, 'deny');
+    await copy.queued(holdId);
+    const asked = Promise.all([copy.decide(FIN1!, holdId, 'deny'), copy.decide(FIN2!, holdId, 'approve')]);
+    copy.state.failsFsync = true;
+    copy.state.cut = false;
+    expect([await decided, ...(await asked)]).toEqual([UNAVAILABLE, UNAVAILABLE, UNAVAILABLE]);
+  }, TIMEOUT);
+
+  it('the end of a run is told and shown once it is on disk, and the hold is running until then', async () => {
+    const t = await held();
+    const { copy, holdId } = t;
+    // The run's end can't be written: the lock is cut from inside the tool.
+    const cut = await t.d.start(SHORT, () => ((cutter.state.cut = true), 'refunded'));
+    const cutter: Copy = cut;
+    expect(await cut.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await vi.waitFor(async () => expect((await cut.record(holdId)).status).toBe('completed'), { timeout: 20_000 });
+    expect(await cut.shown(holdId)).toMatchObject({ view: 'executing', decided: 'approve', pending: false });
+    expect(await cut.decide(FIN1!, holdId, 'approve')).toEqual(UNAVAILABLE);
+    cut.state.cut = false;
+    await cut.gate.workIdle();
+    for (const by of [cut, copy]) expect(await by.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'completed' });
+    expect(await cut.shown(holdId)).toMatchObject({ view: 'completed' });
+  }, TIMEOUT);
+
+  it("a plan hold: its approval is not told or shown while it is queued; one that ends for its plan is expired only on disk", async () => {
+    const { copy, other } = await held();
+    const planHold = async () => (await other.declare({ limits: { [TOOL]: { max_calls: 6_000 } } })).hold_id!;
+    const [approved, gone] = [await planHold(), await planHold()];
+    const shown = async (holdId: string) => {
+      const view = await copy.gate.approvals.get(FIN1!, holdId);
+      return [view?.status, view?.decided?.decision, view?.statement !== undefined];
+    };
+    const { planKey } = (await other.record(gone)) as unknown as PlanHoldRecord;
+    expect(await other.store.commit({ put: { [planKey]: null } })).toEqual({ ok: true });
+    copy.state.cut = true;
+    expect(await copy.decide(FIN1!, approved, 'approve')).toEqual(UNAVAILABLE);
+    expect([await copy.decide(FIN1!, approved, 'approve'), await copy.decide(FIN2!, approved, 'deny'), await shown(approved)]).toEqual([UNAVAILABLE, UNAVAILABLE, ['pending', undefined, true]]);
+    expect([await copy.decide(FIN1!, gone, 'approve'), await shown(gone)]).toEqual([UNAVAILABLE, ['pending', undefined, true]]);
+    copy.state.cut = false;
+    await copy.store.flush();
+    expect([await copy.decide(FIN1!, approved, 'approve'), await shown(approved)]).toEqual([{ ok: true, status: 'approved' }, ['approved', 'approve', false]]);
+    expect([await copy.decide(FIN1!, gone, 'approve'), (await shown(gone))[0]]).toEqual([DECIDED, 'expired']);
+  }, TIMEOUT);
+
+  it('a connector whose decision is only queued is shown the hold as pending at the retry, and presents it again', async () => {
+    const { d, copy, holdId } = await held();
+    let by: Copy = copy;
+    const { approvals } = { approvals: { get: (id: string) => by.gate.approvals.get(FIN1!, id) } };
+    const presented: string[] = [];
+    const secret = Buffer.alloc(32, 7);
+    const connector = runApprovalConnector({
+      connector: { present: async (view: { readonly status: string }) => (presented.push(view.status), { decision: 'approve' }) } as never,
+      client: {
+        getHold: approvals.get,
+        listHolds: (filter: object) => by.gate.approvals.list(FIN1!, filter),
+        decide: (id: string, request: never) => by.gate.approvals.decide(FIN1!, id, request),
+      } as unknown as ApproverClient,
+      receiver: { keyRing: { active: { id: 'wh-1', key: secret } } as never },
+    });
+    const events: HoldEvent[] = [];
+    for await (const [, entry] of copy.store.scan('outbox/', { fresh: true })) if ((entry.value as HoldEvent).holdId === holdId) events.push({ ...(entry.value as HoldEvent), seq: entry.version });
+    // Each delivery is signed at a time of its own, as the gate's redeliveries are: the same signature again is a replay.
+    let sent = 0;
+    const deliver = (missed = 0) => {
+      const body = Buffer.from(JSON.stringify({ events: missed > 0 ? [] : events, missed }), 'utf8');
+      const timestamp = Math.floor(Date.now() / 1000) + (sent += 1);
+      const headers = { [HOLD_WEBHOOK_HEADERS.timestamp]: String(timestamp), [HOLD_WEBHOOK_HEADERS.keyId]: 'wh-1', [HOLD_WEBHOOK_HEADERS.signature]: holdWebhookSignature(secret, timestamp, body) };
+      return connector.receive({ headers, body });
+    };
+    copy.state.cut = true;
+    expect([await deliver(), await deliver(), await deliver(1)]).toEqual([500, 500, 500]);
+    expect(presented).toEqual(['pending', 'pending', 'pending']);
+    await copy.kill();
+    by = await d.start(LONG);
+    expect(await deliver()).toBe(204);
+    await by.gate.workIdle();
+    expect([presented.length, (await by.record(holdId)).status, d.runs.get(holdId)]).toEqual([4, 'completed', 1]);
+  }, TIMEOUT);
+});
+
+describe("an answer about a dead letter's action", () => {
+  const ACTIONS = [
+    ['settle_done', 'completed'],
+    ['settle_not_done', 'not_done'],
+    ['redispatch', 'executing'],
+  ] as const;
+
+  it.each(ACTIONS)('%s: journal_unavailable while it is queued, to its operator and to another; the view shows the dead letter', async (action, _status) => {
+    const { d, copy, holdId, run } = await deadLetter();
+    const dead = { view: 'uncertain', runs: ['uncertain'], deadListed: true };
+    copy.state.cut = true;
+    expect(await copy.act(1, holdId, action, run)).toEqual(UNAVAILABLE);
+    for (const [by, what] of [[1, action], [2, action], [2, 'settle_done'], [2, 'redispatch']] as const) expect(await copy.act(by, holdId, what, run)).toEqual(UNAVAILABLE);
+    expect(await copy.shown(holdId)).toMatchObject(dead);
+    await copy.kill();
+    const next = await d.start(LONG);
+    expect(await next.shown(holdId)).toMatchObject(dead);
+    expect(await next.act(2, holdId, 'settle_done', run)).toEqual({ ok: true, status: 'completed' });
+  }, TIMEOUT);
+
+  it.each(ACTIONS)('%s: its repeat and another action wait for it, and are answered once it lands', async (action, status) => {
+    const { copy, holdId, run } = await deadLetter(LONG);
+    copy.state.cut = true;
+    const acted = copy.act(1, holdId, action, run);
+    await copy.queued(holdId);
+    const asked = Promise.all([copy.act(1, holdId, action, run), copy.act(2, holdId, 'settle_not_done', run), copy.act(2, holdId, 'redispatch', run)]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    copy.state.cut = false;
+    const [repeat, settle, again] = await asked;
+    expect([await acted, repeat]).toMatchObject([{ ok: true, status }, { ok: true, status }]);
+    if (action === 'redispatch') expect([settle, again]).toEqual([{ ok: true, status: expect.any(String) as string }, { ok: false, reason: 'stale_execution' }]);
+    else expect([settle, again]).toEqual([DECIDED, DECIDED]);
+  }, TIMEOUT);
+
+  it("a settlement that loses to another copy's: its repeat is decided afresh", async () => {
+    const { copy, other, holdId, run } = await deadLetter(LONG);
+    copy.state.cut = true;
+    const acted = copy.act(1, holdId, 'settle_done', run);
+    await copy.queued(holdId);
+    const asked = copy.act(1, holdId, 'settle_done', run);
+    expect(await other.act(2, holdId, 'settle_not_done', run)).toEqual({ ok: true, status: 'not_done' });
+    copy.state.cut = false;
+    expect([await acted, await asked]).toEqual([DECIDED, DECIDED]);
+  }, TIMEOUT);
+
+  it('a request that a queued batch deletes is not told as deleted', async () => {
+    const { copy, other, holdId, run } = await deadLetter();
+    copy.state.cut = true;
+    void copy.store.commit({ put: { [requestKeyOf(holdKeyOf(keys.content, holdId))]: null } }).catch(() => undefined);
+    expect(await copy.act(1, holdId, 'redispatch', run)).toEqual(UNAVAILABLE);
+    expect(await other.act(1, holdId, 'redispatch', run)).toMatchObject({ ok: true, status: 'executing' });
+  }, TIMEOUT);
+});
+
+/**
+ * Random orders of two copies' decisions, actions and views with lock holds and kills. The durable wait is so short
+ * that many batches land after their answer. Every answer and view that says that something was decided is checked
+ * against the journal as a third copy reads it at that moment: what is there then survives the copy that said it.
+ */
+describe('no answer is contradicted by the journal', () => {
+  const HOMES = 25;
+  const HOLDS = 42;
+
+  /** mulberry32: a seed's own order, the same on every run. */
+  const random = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+
+  it(`${HOMES * HOLDS} random orders of decisions, lock holds and kills over two copies`, async () => {
+    const told: Record<string, number> = {};
+    for (let home = 1; home <= HOMES; home += 1) {
+      const rand = random(home);
+      const pick = <T>(of: readonly T[]): T => of[Math.floor(rand() * of.length)]!;
+      const d = deployment();
+      const observer = await d.start(LONG, () => 'declined');
+      const tool = (): Answer => (rand() < 0.5 ? 'declined' : 'refunded');
+      // As long as a few of this disk's flushes, so that some batches land in time and some after their answer.
+      const from0 = performance.now();
+      for (let i = 0; i < 5; i += 1) await observer.store.commit({ put: { warm: i } });
+      const wait = Math.min(200, Math.max(4, Math.ceil((performance.now() - from0) / 2)));
+      const copies = [await d.start(wait, tool), await d.start(wait, tool)];
+      const { plan_handle } = await observer.declare();
+      for (let n = 0; n < HOLDS; n += 1) {
+        const holdId = await observer.hold(plan_handle, 100 + n);
+        const at = `seed ${home}, hold ${n}`;
+        const asked: Promise<void>[] = [];
+        const said: string[] = [];
+        /** What a copy answers; undefined when it died first, so nobody was told. */
+        const from = async <T>(copy: Copy, answer: Promise<T>): Promise<T | undefined> => {
+          const got = await answer.catch((error: unknown) => {
+            if (!copy.state.dead) throw error;
+          });
+          return copy.state.dead ? undefined : (got as T);
+        };
+        const check = async (what: string, copy: Copy): Promise<void> => {
+          const by = pick([FIN1!, FIN2!]);
+          if (what === 'view') {
+            const view = await from(copy, copy.gate.approvals.get(by, holdId));
+            const list = await from(copy, copy.gate.approvals.list(by, { status: 'pending', limit: 100 }));
+            if (view === undefined || list === undefined) return;
+            const now = await observer.record(holdId);
+            if (view.status !== 'pending' || !list.holds.some((h) => h.holdId === holdId)) expect(now.decided, `${at}: shown as ${view.status}`).toBeDefined();
+            if (view.decided !== undefined) expect(now.decided).toMatchObject({ decision: view.decided.decision });
+            return;
+          }
+          if (what === 'act') {
+            const run = (await observer.record(holdId)).executions.at(-1);
+            if (run === undefined) return;
+            const action = pick(['settle_done', 'settle_not_done', 'redispatch'] as const);
+            const answer = await from(copy, copy.act(pick([1, 2] as const), holdId, action, run.id));
+            if (answer === undefined) return;
+            const now = await observer.record(holdId);
+            const outcome = now.executions.find((e) => e.id === run.id)!.outcome;
+            const tag = answer.ok ? `${action} ok` : answer.reason;
+            told[tag] = (told[tag] ?? 0) + 1;
+            if (answer.ok && action === 'redispatch' && answer.newExecutionId !== undefined) expect(now.executions.map((e) => e.id), `${at}: ${tag}`).toContain(answer.newExecutionId);
+            if (answer.ok && action !== 'redispatch') expect(outcome, `${at}: ${tag}`).toBe(action === 'settle_done' ? 'settled_done' : 'settled_not_done');
+            if (!answer.ok && answer.reason === 'already_decided') expect(['uncertain', 'running'], `${at}: ${tag}`).not.toContain(outcome);
+// It was the last run, and uncertain: only a newer run makes it stale.
+            if (!answer.ok && answer.reason === 'stale_execution' && run.outcome === 'uncertain') expect(now.executions.at(-1)!.id, `${at}: ${tag}`).not.toBe(run.id);
+            if (!answer.ok && answer.reason === 'attempt_limit') expect(now.executions.length, `${at}: ${tag}`).toBe(8);
+            return;
+          }
+          const decision = what as 'approve' | 'deny';
+          const answer = await from(copy, copy.decide(by, holdId, decision));
+          if (answer === undefined) return;
+          const now = await observer.record(holdId);
+          const tag = answer.ok ? `${decision} ok` : answer.reason;
+          told[tag] = (told[tag] ?? 0) + 1;
+          if (answer.ok) {
+            expect(now.decided, `${at}: ${decision} answered ${answer.status}`).toMatchObject({ decision });
+            said.push(decision);
+          } else if (answer.reason === 'already_decided') expect(now.decided, `${at}: ${tag}`).toBeDefined();
+          else expect(answer.reason).toBe('journal_unavailable');
+        };
+        // One hold in three is a dead letter from the start.
+        if (n % 3 === 0) {
+          expect(await observer.decide(FIN3!, holdId, 'approve'), at).toEqual({ ok: true, status: 'executing' });
+          await observer.gate.workIdle();
+        }
+        // The decisions; then, for a run that ended in an error, the operators' actions.
+        for (const kinds of [['approve', 'approve', 'deny', 'view', 'act'], ['act', 'act', 'act', 'act', 'view', 'approve']]) {
+          if ((kinds[0] === 'act') !== ((await observer.record(holdId)).status === 'uncertain')) continue;
+          for (let step = 5 + Math.floor(rand() * 6); step > 0; step -= 1) {
+            const copy = copies[rand() < 0.5 ? 0 : 1]!;
+            const roll = rand();
+            if (roll < 0.25) copy.state.cut = !copy.state.cut;
+            else if (roll < 0.3 && !copy.state.dead) await copy.kill();
+            else {
+              if (!copy.state.dead) asked.push(check(pick(kinds), copy));
+              if (rand() < 0.6) await new Promise((resolve) => setTimeout(resolve, Math.floor(rand() * 1.5 * wait)));
+            }
+          }
+          for (const copy of copies) copy.state.cut = false;
+          await Promise.all(asked);
+          for (const [i, copy] of copies.entries()) {
+            if (!copy.state.dead) await copy.store.flush().then(() => copy.gate.workIdle());
+            else copies[i] = await d.start(wait, tool);
+          }
+        }
+        const end = await observer.record(holdId);
+        for (const decision of said) expect(end.decided, `${at}: the end`).toMatchObject({ decision });
+        expect(d.runs.get(holdId) ?? 0, `${at}: runs`).toBeLessThanOrEqual(end.decided?.decision === 'approve' ? end.executions.length : 0);
+      }
+      for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+    }
+    // Every kind of answer came up, so the checks above were made.
+    for (const tag of ['approve ok', 'deny ok', 'already_decided', 'journal_unavailable', 'settle_done ok', 'redispatch ok']) expect(told[tag], tag).toBeGreaterThan(0);
+  }, 600_000);
+});

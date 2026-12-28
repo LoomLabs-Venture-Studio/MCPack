@@ -13,6 +13,9 @@
  *   that doesn't exist, is past its tombstone, or that this approver may not
  *   decide reads as `not_found`. Every refused attempt writes an `approval`
  *   evidence record naming the approver by keyed digest and the rule.
+ * - **Only from what is on disk** (`src/approvals/on-disk.ts`): a repeat's
+ *   status and `already_decided` wait for the batch they were read from, for
+ *   at most the durable wait, then the answer is `journal_unavailable`.
  * - **A call hold, denied:** `denied` in one batch with the `approval` record
  *   and a `hold.decided` event; the stored request and the dedupe entry are
  *   deleted; nothing runs. It keeps counting toward the caller's pending
@@ -39,7 +42,8 @@
  * - **Views** (18-13; `list`, `get`): holds as an approver sees them
  *   (`HoldView`, `src/approver/hold-view.ts`), only those in the approver's
  *   tenant that the approver's role may decide (rule AR rules 1 to 3); every
- *   other hold reads as unknown. No evidence is written for a read.
+ *   other hold reads as unknown. No evidence is written for a read. They show
+ *   the last state on disk, never one that is only queued, and wait for none.
  *
  * Nothing the agent sends can reach any of this.
  *
@@ -67,13 +71,14 @@ import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
-import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
+import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, ReadOptions, StateStore } from '../state/store.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusAsk, CallerStatusCheck } from './caller-status.js';
 import { createDeadLetters } from './dead-letter.js';
 import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView, ProofVerifier } from './dead-letter.js';
+import { whetherOnDisk } from './on-disk.js';
 import { actorRules, approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
 import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold } from './rule-ar.js';
 import { finalRules } from './run.js';
@@ -236,15 +241,21 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const roleFor = (principal: Principal): string | undefined => opts.roleOf(principal);
   const ruleOf = (tool: string) => (opts.rulebook !== undefined && Object.hasOwn(opts.rulebook.tools, tool) ? opts.rulebook.tools[tool] : undefined);
 
-  /** The hold, call or plan, unless unknown or past its tombstone. */
-  const readHold = async (ring: LoadedKeyRing, holdId: string, now: number): Promise<AnyHold | undefined> => {
+  /** The hold, call or plan, unless unknown or past its tombstone. `onDisk`: for a view, not for a decision. */
+  const readHold = async (ring: LoadedKeyRing, holdId: string, now: number, how: Pick<ReadOptions, 'onDisk'> = {}): Promise<AnyHold | undefined> => {
     const key = holdKeyOf(ring, holdId);
-    const found = await store.get<CallHoldRecord | PlanHoldRecord>(key, { fresh: true });
+    const found = await store.get<CallHoldRecord | PlanHoldRecord>(key, { ...how, fresh: true });
     if (found === undefined) return undefined;
     const record = found.value;
     if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) return undefined;
     if (record.kind === 'plan') return { kind: 'plan', key, version: found.version, record };
     return { kind: 'call', read: { key, version: found.version, record } };
+  };
+
+  /** The hold's key and version as read, for a batch's `expect`. */
+  const readAt = (hold: AnyHold): Record<string, number> => {
+    const { key, version } = hold.kind === 'plan' ? hold : hold.read;
+    return { [key]: version };
   };
 
   const decidable = (hold: AnyHold): DecidableHold => {
@@ -636,6 +647,12 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       // The attestation is a request field: refused before the rest, never cut (ADR-004 decision 12).
       const badAttestation = attestationRefusal(request.attestation);
       if (badAttestation !== undefined) return refused(badAttestation, `approval.${badAttestation}`, base);
+      // Both say that the hold was decided, so the batch it was read from must be on disk.
+      if (verdict.ok === 'repeat' || (verdict.ok === false && verdict.reason === 'already_decided')) {
+        const said = await whetherOnDisk(store, readAt(hold));
+        if (said === 'unavailable') return JOURNAL_UNAVAILABLE;
+        if (said === 'read_again') continue;
+      }
       if (verdict.ok === 'repeat') return statusOf(hold);
       if (verdict.ok === false) {
         if (verdict.reason !== 'expired') return refused(verdict.reason, verdict.rule, base);
@@ -654,7 +671,9 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
    * A decision after the hold's expiry, or the last approval of a plan hold
    * whose plan is gone: `expired`, and the hold moves to `expired` in the
    * batch that records the attempt, its sealed request deleted. Undefined when
-   * that batch conflicted: decide again.
+   * that batch conflicted: decide again. Past its time the hold is expired
+   * whether or not that batch lands; one that ends for its plan is not, so then
+   * a batch that isn't on disk is answered `journal_unavailable`.
    */
   const expire = async (hold: AnyHold, ctx: AttemptContext, rule: string): Promise<ApprovalDecisionResponse | undefined> => {
     let batch: CommitBatch;
@@ -674,8 +693,9 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     }
     const committed = await store
       .commit(withRecords(batch, { evidence, events }))
-      .catch(() => ({ ok: false as const, conflict: 'error' }));
+      .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
     if (!committed.ok && committed.conflict.startsWith('version:')) return undefined;
+    if (!committed.ok && decisionUnavailable(committed.conflict) && ctx.now < decidable(hold).expiresAt) return JOURNAL_UNAVAILABLE;
     return { ok: false, reason: 'expired' };
   };
 
@@ -732,7 +752,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     const approver = principalAtEntry(given, 'a caller of handle.approvals');
     if (typeof holdId !== 'string' || !isUsablePrincipal(approver)) return undefined;
     const ring = holds.contentKey();
-    const hold = await readHold(ring, holdId, holds.now());
+    const hold = await readHold(ring, holdId, holds.now(), { onDisk: true });
     if (hold === undefined) return undefined;
     const seen = visibility(ring, approver, roleFor(approver), hold);
     return seen === undefined ? undefined : readHoldView({ holds, resource }, holdId, hold, seen.selfApproval);
@@ -753,7 +773,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     const cursor = isRecord(filter) && typeof filter.cursor === 'string' ? filter.cursor : undefined;
     const views: HoldView[] = [];
     let last: string | undefined;
-    for await (const [key, entry] of store.scan('hold/')) {
+    for await (const [key, entry] of store.scan('hold/', { fresh: true, onDisk: true })) {
       const position = key.slice('hold/'.length);
       if (cursor !== undefined && position <= cursor) continue;
       const record = entry.value as CallHoldRecord | PlanHoldRecord;

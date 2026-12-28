@@ -114,7 +114,7 @@ import type { PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, Sta
 import { readMeasure } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { buildHoldEvent } from '../state/records.js';
-import type { ApprovalEvidence } from '../state/store.js';
+import type { ApprovalEvidence, ReadOptions } from '../state/store.js';
 import type { CallerStatusAsk } from './caller-status.js';
 import type { ApprovalRefusal } from './rule-ar.js';
 
@@ -271,7 +271,8 @@ function engineFailed(decision: Decision): boolean {
  * checked again as it is read ({@link readStoredPrincipal}; draft §8.1).
  * `key_unavailable` when it was sealed under a key ID this copy lacks;
  * `unreadable` when it is gone, doesn't open, doesn't match, or its principal
- * fails the check. The dead-letter view opens it the same way (18-12).
+ * fails the check. The dead-letter view opens it the same way (18-12); a view
+ * passes `onDisk`, so that it is the request of the hold it shows.
  *
  * @since v2.0 (Phase 18)
  */
@@ -279,8 +280,9 @@ export async function openStoredRequest(
   holds: HoldStore,
   holdId: string,
   hold: ReadHold,
+  opts: Pick<ReadOptions, 'onDisk'> = {},
 ): Promise<{ readonly kind: 'ok'; readonly stored: StoredRequest } | { readonly kind: 'key_unavailable' } | { readonly kind: 'unreadable' }> {
-  const found = await holds.store.get<string>(requestKeyOf(hold.key), { fresh: true });
+  const found = await holds.store.get<string>(requestKeyOf(hold.key), { ...opts, fresh: true });
   if (found === undefined || typeof found.value !== 'string') return { kind: 'unreadable' };
   const keyId = /^aes256gcm:([A-Za-z0-9_-]{1,32}):/.exec(found.value)?.[1];
   if (keyId !== undefined && holds.requestKey().byId(keyId) === undefined) return { kind: 'key_unavailable' };

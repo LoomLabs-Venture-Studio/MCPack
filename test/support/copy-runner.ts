@@ -21,8 +21,8 @@
  * verified principals named by subject (`fin…` → `finance`, `op…` → `ops`,
  * through a code role mapping the manifest versions).
  *
- * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `failReads`, `approve`,
- * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
+ * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `failReads`, `approve` (or, with `decision`, deny),
+ * `shown` (what an approver and an operator are shown of a hold), `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
  * `runsIdle`, `scan` (the entries under a prefix) and `journal` (the journal's evidence and events in order; 21A-16b),
  * `switched` (what the copy's startup key switch did, or null; 21A-fix1), `metrics`, `journalMetrics` (the store's, internal fields
  * included), `stamps` (each flush's and each exclusive section's moments,
@@ -506,7 +506,7 @@ const ops = {
   declare: async ({ tool, calls, seconds }) => JSON.parse((await call('declare_intent', {
     goal: 'copies', tools: [tool], limits: { [tool]: { max_calls: calls, max_measure: 1000000 } }, expires_in_seconds: seconds ?? 3600,
   })).text),
-  approve: async ({ holdId, as }) => {
+  approve: async ({ holdId, as, decision = 'approve' }) => {
     const who = principal(as);
     let view;
     try {
@@ -517,11 +517,21 @@ const ops = {
       view = { statementDigest: 'sha384:' + '0'.repeat(96) };
     }
     if (view === undefined) return { ok: false, reason: 'not_visible' };
-    return started.handle.approvals.decide(who, holdId, { decision: 'approve', statementDigest: view.statementDigest });
+    return started.handle.approvals.decide(who, holdId, { decision, statementDigest: view.statementDigest });
   },
-  act: async ({ holdId, as, action }) => {
+  // What an approver, and an operator, are shown of a hold: its view's status, the lists it is in, and its dead letter's status.
+  shown: async ({ holdId, as = 'fin1', operator = 'op1' }) => {
+    const { approvals } = started.handle;
+    return {
+      view: (await approvals.get(principal(as), holdId))?.status ?? null,
+      pending: (await approvals.list(principal(as), { status: 'pending' })).holds.some((h) => h.holdId === holdId),
+      dead: (await approvals.deadLetter(principal(operator), holdId))?.status ?? null,
+      deadListed: (await approvals.deadLetters(principal(operator))).items.some((h) => h.holdId === holdId),
+    };
+  },
+  act: async ({ holdId, as, action, executionId }) => {
     const record = await holdRecord(holdId);
-    return started.handle.approvals.act(principal(as), holdId, { action, executionId: record.executions.at(-1).id, statementDigest: record.statementDigest });
+    return started.handle.approvals.act(principal(as), holdId, { action, executionId: executionId ?? record.executions.at(-1).id, statementDigest: record.statementDigest });
   },
   hold: async ({ holdId }) => {
     const record = await holdRecord(holdId);
