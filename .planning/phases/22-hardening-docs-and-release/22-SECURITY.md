@@ -12,15 +12,15 @@ created: 2026-12-27
 
 # Phase 22: the threat list, Phases 17 to 21B
 
-One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-03 and TM-116 again at `6cb3d0a`. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
+One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
 
-**Check it:** `node scripts/check-threats.mjs`. It fails when a threat has no row, a named test doesn't exist or is skipped, or a named limit isn't in the public docs. With `--release` it also fails while a row is planned or open. It can't tell whether a test proves its row.
+**Check it:** `node scripts/check-threats.mjs`. It fails when a threat has no row or two, a named test doesn't exist, is skipped or is expected to fail, or a named limit isn't in the public docs. A named test that runs only under a condition (a platform) is listed. With `--release` it also fails while a row is planned or open. It can't tell whether a test proves its row.
 
 ## How to read it
 
 - **ID.** TM-01 to TM-73 are the threat model's. TM-101 on are new since. TM-201 to TM-221 are the 21B contracts' section 9, rows 1 to 21.
 - **Status.** `covered`: a test fails without the defence. `limit`: accepted, and in the public docs. `planned`: 21B hasn't built it; the row names the planned test. `open`: something is missing, and the row says what. `threats_open` counts planned and open rows.
-- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (87 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (11 rows).
+- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (90 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (9 rows).
 - A quoted test name is the start of its title.
 
 ## Threat Register
@@ -30,12 +30,12 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | Threat ID | Threat | What stops it | Code | Test, limit or gap | Checked | Status |
 |---|---|---|---|---|---|---|
 | TM-01 | Forged or misdirected token | Algorithm allow-list, signature, issuer, expiry and exactly one audience | `packages/mcpack-oidc/src/jws.ts` | `packages/mcpack-oidc/test/jws.test.ts` › "IV-2: a token whose alg is not allowlisted"; `packages/mcpack-oidc/test/jws.test.ts` › "IV-9: an audience for another endpoint"; `packages/mcpack-oidc/test/jws.test.ts` › "IV-7: exp past by more"; `packages/mcpack-oidc/test/jws.test.ts` › "IV-5: a flipped signature bit" | mutation | covered |
-| TM-02 | The caller's token is passed on | The edge replaces it with a fixed marker; handlers and upstreams get no token | `src/transport/auth-info.ts` | `test/http-edge.test.ts` › "auth-info: tokenFreeAuthInfo redacts" | mutation | covered |
+| TM-02 | The caller's token is passed on | The edge replaces it with a fixed marker; handlers and upstreams get no token | `src/transport/auth-info.ts` | `test/http-edge.test.ts` › "auth-info: tokenFreeAuthInfo redacts"; `test/http-edge.test.ts` › "IG-9: in the handler, Authorization is null" | mutation | covered |
 | TM-03 | Static principal over HTTP | Refused in every mode | `src/identity/static.ts` | `test/identity-static.test.ts` › "SR-2: over HTTP the static principal is refused" | mutation | covered |
 | TM-04 | A token refresh resets quotas | Quota key from issuer, tenant, subject and client only | `src/identity/principal.ts` | `test/identity-http.test.ts` › "SC2: a refreshed token (new jti" | mutation | covered |
 | TM-05 | Unknown key IDs force key fetches | One fetch at a time and a minimum interval | `packages/mcpack-oidc/src/jwks.ts` | `packages/mcpack-oidc/test/jwks.test.ts` › "IV-10: a steady stream of unknown kids" | mutation | covered |
 | TM-06 | Spoofed or endless delegation chain | Read from the verified token only; more than 8 hops refuse it | `src/identity/principal.ts` | `test/identity-http.test.ts` › "SC2: IV-14: a delegation chain of 9 hops" | mutation | covered |
-| TM-07 | Another person's plan, hold or session handle is used | Every lookup checks the owner; a foreign handle reads as unknown | `src/handles.ts`, `src/plans/plan-store.ts`, `src/holds/check-back.ts` | `test/core.test.ts` › "IH-2: another principal's handle gets the same answer"; `test/check-back.test.ts` › "CB-2: a check-back from another principal" | mutation | covered |
+| TM-07 | Another person's plan, hold or session handle is used | Every lookup checks the owner; a foreign handle reads as unknown | `src/handles.ts`, `src/plans/plan-store.ts`, `src/holds/check-back.ts` | `test/core.test.ts` › "IH-2: another principal's handle gets the same answer"; `test/check-back.test.ts` › "CB-2: a check-back from another principal"; `test/declare-intent.test.ts` › "PH-2: a garbage handle, a compacted plan's handle" | mutation | covered |
 | TM-08 | Schema-delivery state shared between clients | No state without a handle | `src/core.ts`, `src/handles.ts` | `test/core.test.ts` › "IH-3: without session_handle or implicitHandle" | mutation | covered |
 | TM-09 | DNS rebinding, cross-origin pages | Host and Origin are checked before anything else | `src/transport/http-edge.ts` | `test/http-edge.test.ts` › "IG-4: Host evil.example gets 403"; `test/http-edge.test.ts` › "IG-4: Origin" | mutation | covered |
 | TM-58 | Identity taken from handshake data | A source scan refuses any read of clientInfo or session IDs | `src/identity/config.ts` | `test/guards.test.ts` › "IE-2 (scan): no file under src/" | mutation | covered |
@@ -49,7 +49,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-12 | A plan is widened or bound implicitly | Each gated call names its plan; the plan must list the tool | `src/pipeline/stages.ts`, `src/plans/plan-store.ts` | `test/declare-intent.test.ts` › "PH-2: a non-string plan_handle"; `test/declare-intent.test.ts` › "a held plan answers" | mutation | covered |
 | TM-13 | A plan handle leaks from storage | Stored only as a keyed hash; useless to another principal | `src/plans/plan-store.ts` | Open: no test looks for a raw plan handle in the journal or the evidence; storing it raw broke only size and key-timing tests | mutation | open |
 | TM-14 | Parallel calls each pass the budget check | Compare-and-set on the versions read | `src/state/memory-store.ts`, `src/journal/file-store.ts` | `test/reservation.test.ts` › "two concurrent calls with one new operation ID"; `test/support/store-contract.ts` › "SS-1: a commit whose expected version" | mutation | covered |
-| TM-15 | A restart refills budgets or revives approvals | Everything is journaled and recovered before the first call | `src/journal/recover.ts`, `src/journal/file-store.ts` | `test/multi-copy/restart.multi.ts` › "T-R1 (= H-6): approve, the call runs"; `test/multi-copy/restart.multi.ts` › "T-R2: open and uncertain reservations" | read | covered |
+| TM-15 | A restart refills budgets or revives approvals | Everything is journaled and recovered before the first call | `src/journal/recover.ts`, `src/journal/file-store.ts` | `test/multi-copy/restart.multi.ts` › "T-R1 (= H-6): approve, the call runs"; `test/multi-copy/restart.multi.ts` › "T-R2: open and uncertain reservations" | mutation | covered |
 | TM-16 | An uncertain run is refunded | It stays charged until an operator settles it | `src/approvals/run.ts` | `test/run-on-approval.test.ts` › "RA-2: an upstream timeout" | mutation | covered |
 | TM-17 | Argument smuggling | Raw-byte scan before parsing; strict arguments against the schema | `src/transport/raw-scan.ts`, `src/pipeline/stages.ts` | `test/raw-scan.test.ts` › "RS-2: prototype keys are refused"; `test/pipeline.test.ts` › "R1-A-12: strict parsing enforces" | mutation | covered |
 | TM-18 | The policy changes under an open plan | A plan keeps its policy hash; another hash ends it | `src/plans/plan-store.ts` | `test/declare-intent.test.ts` › "a held plan answers" | mutation | covered |
@@ -64,7 +64,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | Threat ID | Threat | What stops it | Code | Test, limit or gap | Checked | Status |
 |---|---|---|---|---|---|---|
 | TM-30 | Self-approval through forged `inputResponses` | They are never read; only the approver API decides | `src/holds/mrtr.ts` | `test/mrtr.test.ts` › "MR-3 (%s): a forged" | read | covered |
-| TM-31 | An approval is used twice | A hold leaves `pending` once, by compare-and-set, in the batch that starts the run | `src/approvals/rule-ar.ts` | `test/approval.test.ts` › "AP-8: an authorized approver denies"; `test/multi-copy/restart.multi.ts` › "T-R1 (= H-6): approve, the call runs" | mutation | covered |
+| TM-31 | An approval is used twice | Only a pending hold can be approved. The batch that starts the run expects the hold's version and no earlier grant, and either alone stops a second one. The store checks this when it writes; with several copies, again under the write lock, after reading what the other copies wrote. A re-dispatch expects the hold's version and its action log's. A restart reads the decided hold back | `src/approvals/rule-ar.ts`, `src/approvals/run.ts`, `src/approvals/queue.ts`, `src/approvals/dead-letter.ts`, `src/journal/file-store.ts` | `test/run-on-approval.test.ts` › "RA-1: two approvers at once, with 100"; `test/run-on-approval.test.ts` › "RA-1: the hold's version and its grant stop"; `test/run-on-approval.test.ts` › "RA-1: a denial that lands while"; `test/multi-copy/approvals.multi.ts` › "RA-1 (cross-copy): one hold approved through two copies"; `test/dead-letter.test.ts` › "RD-7: an action carrying arguments"; `test/multi-copy/approvals.multi.ts` › "RD-7 (two copies): two operators"; `test/multi-copy/restart.multi.ts` › "T-R1 (= H-6): approve, the call runs" | mutation | covered |
 | TM-32 | Approve one call, run another | The decision names the statement; the stored request must match its hash | `src/approvals/rule-ar.ts`, `src/approvals/run.ts` | `test/approval.test.ts` › "AP-9: a decision with an out-of-date"; `test/run-on-approval.test.ts` › "check 2: a stored request that opens" | mutation | covered |
 | TM-33 | Forged or foreign `requestState` | MAC over the principal's key | `src/crypto/request-state.ts` | `test/check-back.test.ts` › "CB-5: a requestState is bound" | mutation | covered |
 | TM-34 | Weak approver identity | Own audience; the hold's role, without inheritance | `src/approvals/rule-ar.ts`, `src/identity/config.ts` | `test/approval.test.ts` › "AP-2: an approver with another role" | mutation | covered |
@@ -76,7 +76,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-60 | A run on approval after the rules, policy or caller changed | All re-checked before the run; the caller-status hook fails closed | `src/approvals/run.ts` | `test/approval.test.ts` › "AP-14: the caller-status hook says inactive"; `test/run-on-approval.test.ts` › "H-9: the hook throws"; `test/run-on-approval.test.ts` › "H-12: the rules changed while pending"; Limit: `docs/approvals.md` › "Without the hook, an approved call runs without asking." | mutation | covered |
 | TM-61 | A check-back runs the call or reads another's result | It only reads; owner, tool and arguments must match | `src/holds/check-back.ts` | `test/check-back.test.ts` › "CB-2: a check-back from another principal"; `test/check-back.test.ts` › "H-7: a check-back with modified" | mutation | covered |
 | TM-62 | The approver API is reached or its socket taken | Own listener and audience; the client checks the socket's owner and directory mode first | `src/approver/client.ts`, `src/approver/listener.ts` | `test/cli-approve.test.ts` › "CLI-1: a 0755 directory"; Open: no public page says that over loopback TCP another local process can take the port and collect approver tokens | mutation | open |
-| TM-63 | Self-approval, or an approver of another tenant | Person, subject, client and every delegation hop compared; tenants must be equal | `src/approvals/rule-ar.ts` | `test/approval.test.ts` › "AP-3: approver and caller are the same"; `test/approval.test.ts` › "AP-4: the same person through another"; `test/approval.test.ts` › "AP-15: an approver with the right role" | mutation | covered |
+| TM-63 | Self-approval, or an approver of another tenant | Person, subject, client and every delegation hop compared; tenants must be equal | `src/approvals/rule-ar.ts` | `test/approval.test.ts` › "AP-3: approver and caller are the same"; `test/approval.test.ts` › "AP-4: the same person through another"; `test/approval.test.ts` › "AP-5: through the gate, a delegation overlap"; `test/approval.test.ts` › "AP-5: the approver in the caller's delegation chain"; `test/approval.test.ts` › "AP-15: an approver with the right role"; `test/approval.test.ts` › "AP-16: two OAuth clients of one person" | mutation | covered |
 | TM-64 | An agent that runs as the gate's user | Enforce mode needs a separate OS user (TM-140 to TM-149) | `src/enforce/check.ts`, `src/serve.ts` | `test/enforce-config.test.ts` › "the public entry points never enforce"; Limit: `docs/watch-mode.md` › "A same-user agent can bypass any gate." | mutation | covered |
 | TM-65 | Forged, replayed or misdirected hold events | Scope by tenant and role; signature and time window | `src/events/delivery.ts`, `src/events/verify.ts` | `test/hold-events.test.ts` › "EV-1: on a real gate, subscribers"; `test/hold-events.test.ts` › "EV-2: a captured webhook delivery" | mutation | covered |
 | TM-66 | Lost hold events | An outbox in the same batch; `missed` is counted and put back | `src/events/delivery.ts` | `test/hold-events.test.ts` › "EV-1: one subscriber stalled"; `test/hold-events.test.ts` › "EV-1: a failed delivery puts" | mutation | covered |
@@ -103,7 +103,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-54 | A weaker or retired hash method comes back | Switches are one-way; a retired key ID is refused | `src/journal/switch.ts`, `src/journal/file-store.ts` | `test/switch.test.ts` › "CP-4: a switch to a weaker method" | mutation | covered |
 | TM-55 | Copies split or lose state | One journal; every batch checks the versions it read | `src/journal/file-store.ts` | `test/support/store-contract.ts` › "SS-1: a commit whose expected version" | mutation | covered |
 | TM-56 | A copy decides under an old configuration | A lower generation, or the same with another fingerprint, is refused; older copies stop | `src/journal/file-store.ts` | `test/file-store.test.ts` › "T-M10: a lower generation"; `test/generation-fence.test.ts` › "is refused superseded" | mutation | covered |
-| TM-57 | A stuck copy holds the write lock | The wait is bounded, and calls are refused | `src/journal/wait.ts` | Limit: `docs/journal.md` › "the durable-wait timeout turns a stall into refusals, not hung calls" | - | limit |
+| TM-57 | A stuck copy holds the write lock | Nothing takes the lock over. The others' wait is bounded and their calls are refused, and the system frees the lock when the process ends | `src/journal/wait.ts`, `src/journal/file-store.ts` | `test/multi-copy/faults.multi.ts` › "T-M7: SIGSTOP the write-lock holder"; Limit: `docs/journal.md` › "A copy that is paused or stuck while it holds the write lock stops the whole deployment." | mutation | limit |
 
 ### Protocol and clients
 
@@ -122,7 +122,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-102 | A tool changes its schema or description before a start | The manifest pins every tool; a difference stops startup | `src/manifest/manifest.ts` | `test/manifest.test.ts` › "SL-3 (build mode): %s refuses startup" | mutation | covered |
 | TM-103 | An engine writes MCPack's own rule IDs | Reserved names are refused | `src/engine/risk-engine.ts` | `test/risk-engine.test.ts` › "EC-1: a rule ID under a reserved prefix" | mutation | covered |
 | TM-106 | Oversized or changing identities | Copied, checked against fixed limits and frozen | `src/identity/limits.ts` | `test/identity-limits.test.ts` › "changing every level of an unfrozen input" | mutation | covered |
-| TM-107 | An approval slips in during shutdown | A closing copy answers every decision with `journal_unavailable` | `src/serve.ts` | `test/destroy.test.ts` › "approvals: decide and act answer journal_unavailable" | read | covered |
+| TM-107 | An approval slips in during shutdown | A closing copy answers every decision with `journal_unavailable` | `src/gate.ts`, `src/serve.ts` | `test/destroy.test.ts` › "approvals: decide and act answer journal_unavailable" | mutation | covered |
 | TM-108 | A copy that lost a duty keeps committing | Each commit expects the duty's epoch record | `src/journal/duties.ts`, `src/journal/file-store.ts` | `test/duties.test.ts` › "carry 28 (20-10): the compaction duty reports" | mutation | covered |
 | TM-109 | Records dropped or changed in the sink | The evidence chain is checked record by record | `src/evidence/verify.ts` | `test/journal-format.test.ts` › "detects a deleted, reordered or edited record" | mutation | covered |
 | TM-110 | The gate's environment leaks to a stdio server | PATH and the listed variables only | `src/transport/upstream-stdio.ts` | `test/proxy.test.ts` › "PX-3: the child's environment is exactly" | read | covered |
@@ -202,7 +202,7 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 
 ## Not judged here
 
-- The multi-process suites were not run or broken: TM-15 rests on reading its two tests.
+- Of the multi-process suites, only the tests named in TM-15, TM-31 and TM-57 were run and broken.
 - `mcpack journal clock-reset` and `accept-truncation` used while copies run, and the approval connector example, have no row yet.
 - TM-110's test fails on macOS before any change (issue #13's variable), so it was read there; CI runs it on Linux.
 
@@ -211,5 +211,6 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 | Audit Date | Threats Total | Closed | Open | Run By |
 |---|---|---|---|---|
 | 2026-12-27 | 121 | 92 | 29 | Piece 22-10 (an agent; no human read it) |
+| 2026-12-28 | 121 | 93 | 28 | QA of piece 22-10 and its fix round (agents; no human read it) |
 
 **Approval:** pending
