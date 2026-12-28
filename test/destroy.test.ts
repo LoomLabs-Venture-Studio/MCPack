@@ -1328,19 +1328,28 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
   // 22-15. The drain's bound: 5 s plus the journal's durable wait, once every call and run has an outcome.
   const WAIT = 300;
   const BOUND = 5_000 + WAIT;
-  /** A copy with `slow` called and still working, then a copy of generation 2 beside it: when the first one exited, from when it was superseded. */
-  const superseded = async (handlerTimeoutMs: number, alsoRunning?: (a: Deployment) => Promise<void>) => {
+  /**
+   * A copy with `slow` called and still working, then a copy of generation 2 beside it: when the first one exited, from
+   * when it was superseded. `hold`: whether the first one can have the journal's write lock.
+   */
+  const superseded = async (handlerTimeoutMs: number, before?: (a: Deployment, first: { readonly told: Promise<CallToolResult>; answer(): void; hold(cut: boolean): void }) => Promise<void>) => {
     const table = lockTable();
+    const own = table.provider();
+    let cut = false;
+    const hold = (value: boolean): void => void (cut = value);
     let exitedAt: number | undefined;
     const a = await deployment({
       handlerTimeoutMs,
       journalConfig: { durableWaitTimeoutMs: WAIT },
-      journalIo: { locks: table.provider(), exit: () => void (exitedAt ??= performance.now()) },
+      journalIo: {
+        locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
+        exit: () => void (exitedAt ??= performance.now()),
+      },
     });
     const gate = (a.tools.slowGate = latch());
     const told = call(a, 'slow');
     await vi.waitFor(() => expect(gate.entered).toBe(1), { timeout: 30_000 });
-    await alsoRunning?.(a);
+    await before?.(a, { told, answer: () => gate.open(), hold });
     // Past its handler timeout, the caller has the uncertain answer; the tool works on.
     if (handlerTimeoutMs < BOUND) expect(textOf(await told)).toMatch(/^Outcome unknown: /);
     await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs, journalIo: { locks: table.provider() } });
@@ -1349,6 +1358,7 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const from = performance.now();
     return {
       answer: () => gate.open(),
+      hold,
       told,
       exited: async () => {
         await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 40_000 });
@@ -1383,6 +1393,18 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     expect(took).toBeGreaterThanOrEqual(1_500 - 10);
     expect(took).toBeLessThan(BOUND - 500);
     expect(await d.outcomes()).toEqual(['quota.uncertain_timeout', 'quota.completed_late']);
+  }, 60_000);
+
+  it('the generation drain: a success whose record the journal\'s lock holds back, its caller answered already, is written before the exit', async () => {
+    const d = await superseded(60_000, async (_, { told, answer, hold }) => {
+      hold(true);
+      answer();
+      expect(textOf(await told)).toBe('done');
+    });
+    // Past the drain's other waits and the journal's close bound, well inside the drain's own.
+    setTimeout(() => d.hold(false), 2_500);
+    expect(await d.exited()).toBeGreaterThanOrEqual(2_500 - 10);
+    expect(await d.outcomes()).toEqual(['quota.completed']);
   }, 60_000);
 
   it('the generation drain: a tool within its handler timeout is waited for however long it takes, past the bound', async () => {
