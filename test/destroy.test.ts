@@ -1330,7 +1330,7 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
   const BOUND = 5_000 + WAIT;
   /**
    * A copy with `slow` called and still working, then a copy of generation 2 beside it: when the first one exited, from
-   * when it was superseded. `hold`: whether the first one can have the journal's write lock.
+   * just before the second one started. `hold`: whether the first one can have the journal's write lock.
    */
   const superseded = async (handlerTimeoutMs: number, before?: (a: Deployment, first: { readonly told: Promise<CallToolResult>; answer(): void; hold(cut: boolean): void }) => Promise<void>) => {
     const table = lockTable();
@@ -1352,12 +1352,18 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     await before?.(a, { told, answer: () => gate.open(), hold });
     // Past its handler timeout, the caller has the uncertain answer; the tool works on.
     if (handlerTimeoutMs < BOUND) expect(textOf(await told)).toMatch(/^Outcome unknown: /);
+    const from = performance.now();
     await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs, journalIo: { locks: table.provider() } });
     const store = a.started.journal!.store()!;
     if (store.supersededBy === null) await store.catchUp();
-    const from = performance.now();
+    let answeredAt = Number.NaN;
     return {
-      answer: () => gate.open(),
+      answer: (): void => {
+        answeredAt = performance.now();
+        gate.open();
+      },
+      /** How long after the answer the copy exited. */
+      exitedAfterAnswer: () => exitedAt! - answeredAt,
       hold,
       told,
       exited: async () => {
@@ -1376,9 +1382,8 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
       await vi.waitFor(async () => expect((await a.started.handle.approvals.get(a.approver, holdId))?.status).toBe('uncertain'), { timeout: 30_000 });
     });
     const took = await d.exited();
-    // Time from the test's own reading, taken a little after the copy's: hence the room below.
-    expect(took).toBeGreaterThanOrEqual(BOUND - 1_000);
-    expect(took).toBeLessThan(BOUND + 3 * WAIT + 5_000);
+    expect(took).toBeGreaterThanOrEqual(BOUND - 10);
+    expect(took).toBeLessThan(BOUND + 3 * WAIT + 10_000);
     expect((await d.outcomes()).sort()).toEqual(['hold.uncertain', 'quota.uncertain_timeout']);
     // An answer after the exit is written nowhere: the operation stays uncertain, for an operator.
     d.answer();
@@ -1388,10 +1393,11 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
 
   it('the generation drain: a tool past its handler timeout that answers within the bound has its late record written, and the copy exits then', async () => {
     const d = await superseded(200);
-    setTimeout(d.answer, 1_500);
-    const took = await d.exited();
-    expect(took).toBeGreaterThanOrEqual(1_500 - 10);
-    expect(took).toBeLessThan(BOUND - 500);
+    setTimeout(d.answer, 1_000);
+    await d.exited();
+    // The bound would have ended more than 4 s after the answer.
+    expect(d.exitedAfterAnswer()).toBeGreaterThanOrEqual(0);
+    expect(d.exitedAfterAnswer()).toBeLessThan(3_000);
     expect(await d.outcomes()).toEqual(['quota.uncertain_timeout', 'quota.completed_late']);
   }, 60_000);
 
