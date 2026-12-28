@@ -1,6 +1,6 @@
 # Phase 21C: Contracts draft: response hook, sessions, guarantees and the freeze
 
-**Status:** DRAFT for the board to sign. No code is written from it before that.
+**Status:** DRAFT, reviewed; ready for the board to sign. No code is written from it before that.
 **What this is:** every contract 21C adds before its code. Where code and signed text disagree later, the code changes, or the question goes back to the board.
 **Code baseline:** `fa84bc4` on `main` (21A, and 21B's PRs 1 to 5b). File and line references are to that commit.
 **Reads with:** `ROADMAP.md` (Phase 21C), `21-CONTEXT.md` (answers Q8 to Q11 and Q13), `21A-CONTRACTS-DRAFT.md`, `21B-CONTRACTS-DRAFT.md`, `AGENT-IDENTITY-SPIKE.md`, `docs/contracts.md` (ADR-004 v1, "v1" below).
@@ -53,7 +53,7 @@ Today's plan (your answer to Q10) has MCPack remember a scrambled form of each v
 | **What an operator can say** | "After customer data was read, hold this person's emails" | The same, and "hold an email that contains a value from the customer data" |
 | **An email that is held** | "Lunch at 12?", sent by any agent of a person whose agent has read a customer | "Write to alice@example.com", after Alice was looked up. Also when it goes to Alice herself, unless the operator makes an exception |
 | **An email that isn't held** | The same email from a person whose agents haven't read a customer | "Lunch at 12?". Also "Alice's number is 555 10 01, extension two": reworded data passes |
-| **Can an agent get round it?** | Not by rewording. Only by acting for another person, or after 24 quiet hours | Yes, by rewording, summarising or translating |
+| **Can an agent get round it?** | Not by rewording. But by acting for another person, after 24 quiet hours, or through a tool the operator didn't label (to read) or gave no rule (to send) | Yes, by rewording, summarising or translating |
 | **More money for 2.0** | None | About $80 to $150: a second contract round, then about six PRs |
 | **More time for 2.0** | None | About 6 to 18 running hours in three or four more rounds, and one more signature |
 | **What is fixed until 3.0** | Labels and conditions | Also how a detector plugs in, before anyone measured it on real answers |
@@ -70,7 +70,7 @@ Some agents now sign in as themselves, not as a person. MCPack accepts them toda
 
 | Option | What it costs |
 |---|---|
-| **(a) No new field. Write down now what the existing two mean (recommended)** | No code. Two costs. **An auditor can't connect the agents of a group from the evidence alone:** if agent A reads customer data and agent B's email is then held, the two records carry different names. **A group shares its bad luck:** one agent's unchecked answer or high score counts for every agent of that person or team |
+| **(a) No new field. Write down now what the two identity fields we have mean: who is accountable, and which exact caller it was (recommended)** | No code. Two costs. **An auditor can't connect the agents of a group from the evidence alone:** if agent A reads customer data and agent B's email is then held, the two records carry different names. **A group shares its bad luck:** one agent's unchecked answer or high score counts for every agent of that person or team |
 | (b) Add an optional agent field, and an owner's pseudonym in the evidence, now | One more PR, about $8 to $20. The auditor's gap closes; the shared bad luck stays. A public field that we can't test with real agent tokens yet |
 | (c) Count each agent of a person separately for limits and plans | Changes stored values for good. Risky without real tokens to look at |
 
@@ -84,11 +84,12 @@ Today the agent gets the answer. With a detector, what it found, a high risk sco
 
 | | (a) Wait up to 10 seconds, then withhold it (recommended) | (b) Return it anyway, as today |
 |---|---|---|
+| **The disk is healthy** | Every answer waits for one more disk write: about 4 ms on this project's Mac, up to 210 ms on a busy test machine (§10) | No extra wait |
 | **The disk is slow** | The answer arrives late. After 10 seconds the agent is told that the tool ran and that the answer isn't shown | The answer arrives |
 | **The disk has failed** | The agent is told the same at once | The answer arrives |
 | **A payment went through** | **Its confirmation can be withheld.** The agent is told not to pay again and to ask the operator, who finds the payment in the payment system | The agent sees the confirmation |
-| **What the operator sees** | A log line, and two counters: the disk was slow, or it failed | Nothing |
-| **The risk** | An answer an agent needed is missing | After a crash, or on another copy, a rule on the risk score or on unchecked answers doesn't fire. Rules on labels still do |
+| **What the operator sees** | A log line, and two counters: the disk was slow, or it failed | Nothing today; a log line could be added |
+| **The risk** | An answer an agent needed is missing | After a crash, or on another copy, a rule on unchecked answers doesn't fire, and the risk engine doesn't see the score it gave. Rules on labels still work |
 
 An approved call's answer is collected later, in both options only once it is on disk.
 
@@ -111,7 +112,7 @@ Marks as v1 §0.1: **[PUBLIC, STABLE]**, **[DOCUMENTED]** (may change with a CHA
 | A-21C-5 | The rulebook types `ToolRule` and `HoldRule` | Labels and session conditions | §3 |
 | A-21C-6 | v1 §15.1 step 3 and the code: a direct call's `completed` record rides the next flush, and its answer doesn't wait for it | It waits when the engine has the hook, and when it came more than an hour after its dispatch. Otherwise nothing changes | §2.4 |
 | A-21C-7 | 21A §2.1, stage 3: a check-back is read-only. Its `denied` record is best effort (`commitDenied`, `src/state/records.ts:359`) | A stored answer is handed out only after its record landed. Every other check-back stays as it is | §2.4 |
-| A-21C-8 | 21A §2.1: a watch call takes no person's turn (D-18-46) | True of the reservation queue. A batch that writes a session takes a turn in watch mode too | §2.4 |
+| A-21C-8 | 21A §2.1: a watch call takes no person's turn (D-18-46) | True of the reservation queue. A batch that writes a session takes a turn in watch mode too. After 64 lost tries a watch call is refused `quota.contention` | §2.4 |
 | A-21C-9 | 21A §5.2's hook point: the hook's scores are merged with the call's | A `completed` record's scores are the answer's own | §5.1 |
 | A-21C-10 | 21B §4.3: a withheld answer reaches the backend as an ordinary result | It arrives as a marked error; what the agent sees doesn't change | §1.4 |
 | A-21C-11 | v1 §9.1, §9.4, §9.7 and `19-FORMAT-DRAFT.md`'s closed list of phases | Readers accept an unknown phase; writers don't | §7.2 |
@@ -120,7 +121,7 @@ Marks as v1 §0.1: **[PUBLIC, STABLE]**, **[DOCUMENTED]** (may change with a CHA
 | A-21C-14 | v1 §13.1: the metrics | Gain `responses` | §5.3 |
 | A-21C-15 | v1 §14.1 to §14.4: suite version 1, its checks and options | Version 2 | §7.3 |
 | A-21C-16 | v1 §15.1 step 2: which work `destroy()` waits for | Until each settlement has ended, the hook included | §6.5 |
-| A-21C-17 | `19-FORMAT-DRAFT.md`'s state keys; `docs/journal.md`: retired principal keys, recovering from a clock jump | `session/…` keys; one older principal key; the reset also lowers sessions and kept answers | §2.3, §6.3, §6.4 |
+| A-21C-17 | `19-FORMAT-DRAFT.md`'s state keys; `docs/journal.md`: retired principal keys, recovering from a clock jump | `session/…` keys; one older principal key; the reset also lowers sessions and stored answers, call holds gain an optional `reset`, and the hold sweep at the old mark leaves a hold with it alone | §2.3, §6.3, §6.4 |
 | A-21C-18 | v1 §2.1 and §2.2: `userKey` and `quotaKey` | Their meaning is fixed | §7.4 |
 | A-21C-19 | REQ-v2-response-hook: "a per-principal session drift score" | Per person, as Q9 answered | §2.1 |
 | A-21C-20 | The board's answer to Q10, REQ-v2-cross-tool-rules, v1 §0.4 item 2 and §17: cross-tool rules on copied values | Move to 2.1, if Decision 1 is (a) | §13 |
@@ -138,26 +139,26 @@ PR 5c isn't in 21B's signed plan. The lead added it; its criteria are in `PLAYBO
 ```ts
 /** One content part of a tool's answer as a detector sees it: text cut short, binary data described, never copied. @since v2.0 (Phase 21) */
 export interface ProjectedPart {
-  /** The part's `type`, when it is 1 to 32 characters of [a-z0-9_-]; otherwise 'unknown'. */
+  /** The part's `type`, when it is a short word of [a-z0-9_-] (docs/contracts.md §3.5); otherwise 'unknown'. */
   readonly type: string;
   /** UTF-8 bytes of the whole text; the size of base64 data (docs/contracts.md §3.5); 0 for a link or an unknown type. */
   readonly bytes: number;
-  /** A text part's or embedded resource's text, at most 8,192 UTF-8 bytes, cut between code points. */
+  /** A text part's or embedded resource's text, cut between code points when long (docs/contracts.md §3.5). */
   readonly text?: string;
-  /** At most 128 bytes; left out when longer. */
+  /** Left out when too long (docs/contracts.md §3.5). */
   readonly mimeType?: string;
-  /** A resource's or link's URI, at most 1,024 bytes; left out when longer. */
+  /** A resource's or link's URI; left out when too long (docs/contracts.md §3.5). */
   readonly uri?: string;
 }
 
 /** A bounded, frozen copy of a tool's answer (docs/contracts.md §3.5). The answer itself never reaches an engine. @since v2.0 (Phase 21) */
 export interface ResultProjection {
   readonly isError: boolean;
-  /** The first 64 parts, in order. */
+  /** The first parts, in order (docs/contracts.md §3.5). */
   readonly parts: readonly ProjectedPart[];
   /** How many parts the answer had. */
   readonly partCount: number;
-  /** A copy of `structuredContent`, at most 8 levels deep. */
+  /** A copy of `structuredContent`, cut (docs/contracts.md §3.5). */
   readonly structured?: unknown;
   /** The answer's `_meta` as the caller receives it (docs/contracts.md §4.5), cut the same way. */
   readonly meta?: Readonly<Record<string, unknown>>;
@@ -165,7 +166,7 @@ export interface ResultProjection {
   readonly truncated: boolean;
 }
 
-/** What `evaluateResponse` is given: the call's context, `session` as it stands now, and the projection. @since v2.0 (Phase 21) */
+/** What `evaluateResponse` is given: the call's context, `session` as it stands now, this call's tool and data classes included, and the projection. @since v2.0 (Phase 21) */
 export type ResponseContext = CallContext & { readonly response: ResultProjection };
 
 /** What `evaluateResponse` returns. No outcome: the call already ran. @since v2.0 (Phase 21) */
@@ -192,9 +193,9 @@ export const RESPONSE_TIMEOUT_MS = 1_000;
 
 **An answer that can't be copied** (a cycle, a getter that throws, a `BigInt`) is marked `response_error` and goes on as today, unchecked. It has no JSON form, so normally it can't be sent either.
 
-**The projection** is built from the copy, once, and deep-frozen. The rules, all **[PUBLIC, STABLE]**:
+**The projection** is built from the copy, once, and deep-frozen. The order, what is counted and how a cut is made are **[PUBLIC, STABLE]**. The numbers are **[DOCUMENTED]**: 2.x may raise them, never lower them.
 
-- **Order:** the first 64 parts of `content`, then `structuredContent`, then `_meta`.
+- **Order:** the first 64 parts of `content`, then `structuredContent`, then `_meta`. A part's `type` is kept when it has 1 to 32 characters, a `mimeType` up to 128 bytes, a `uri` up to 1,024.
 - **The budget is 65,536 bytes in all.** Counted: the UTF-8 bytes of every text, `mimeType`, `uri`, key and string kept, and 8 for every number, boolean, `null`, object and array. When it is spent, nothing more is added.
 - **Text** is cut to 8,192 bytes, or to what is left of the budget, between code points. A lone surrogate becomes U+FFFD first.
 - **In `structured` and `meta`:** at most 8 levels and 4,096 values together; a string is cut at 8,192 bytes; a member whose key is over 1,024 bytes is left out; a value past the 8th level is left out with its key. Members and items come in their own order, so a cut array or object is a prefix. Objects have no prototype.
@@ -206,7 +207,8 @@ export const RESPONSE_TIMEOUT_MS = 1_000;
 
 - **`RESPONSE_TIMEOUT_MS`** is measured on the steady clock until the output has been read and checked. Then core aborts `signal` and ignores a later answer. Not configurable in 2.0.
 - **The limit is cooperative,** here and wherever this text says "one second": detector code runs in the gate's process, and code that never yields holds the whole gate, its timers and its shutdown, until it returns. v1 §3.3 and §3.5 say so, for `evaluateCall` too.
-- **Its output is checked** as v1 §3.3 rule 4 checks a decision, with three differences: a score below 0 is malformed; `outcome` or `hold` present is malformed; more than 256 rules or 256 scores is malformed.
+- **Its output is checked** as v1 §3.3 rule 4 checks a decision, with three differences: a score below 0 is malformed; `outcome` or `hold` present is malformed; more than 256 rules or 256 scores is malformed (**[DOCUMENTED]** numbers, as in §1.2).
+- **A hit's `severity`** is checked and has no effect: the call already ran.
 - **It never blocks:**
 
 | What happened | The answer | The session | Rule ID |
@@ -226,7 +228,7 @@ export const RESPONSE_TIMEOUT_MS = 1_000;
 | A run on approval's, or an operator's run again, when it will be stored for collection: a success (for a tool with side effects also a late one), or an error of a tool with `sideEffects: 'none'` | Yes, before it is sealed |
 | Of these: a build-mode handler that throws, a tool's own `isError` answer, an upstream's error message | Yes. It is the tool's, and can carry data |
 | A direct call's answer after its time limit | No. It goes to nobody |
-| A run's answer that is never handed out: an error of a tool with side effects (the hold is `uncertain`), a late one of a tool with `sideEffects: 'none'` (its run already failed), or any after an operator settled the run as done | No |
+| A run's answer that is never handed out: an error of a tool with side effects (the hold is `uncertain`), a late one of a tool with `sideEffects: 'none'` (its run already failed), any answer of an earlier run once the call was run again, or any after an operator settled the run as done | No |
 | A stored answer handed out | No. It was checked before it was stored |
 | A time limit, a lost connection, a call never sent, an unknown outcome, an HTTP refusal (21B §3.2, §3.3) | No, and nothing is marked: no data came back |
 | An answer withheld because it repeated MCPack's credential (21B §4.3) | No, and nothing is marked: the agent gets MCPack's fixed text |
@@ -264,7 +266,7 @@ export type UnscreenedReason = 'response_timeout' | 'response_error' | 'response
 /** Answers that weren't checked, for one reason. @since v2.0 (Phase 21) */
 export interface UnscreenedMark {
   readonly reason: UnscreenedReason;
-  /** Gate time at which this mark ends: 48 hours after the latest such answer. Each reason has its own. */
+  /** Gate time at which this mark ends (docs/contracts.md §3.6). Each reason has its own. */
   readonly until: number;
 }
 
@@ -272,15 +274,15 @@ export interface UnscreenedMark {
 export interface SessionView {
   /** Gate time, whole ms. */
   readonly startedAt: number;
-  /** Response scores above 0, each the highest seen; at most 16 names. */
+  /** Response scores above 0, each the highest seen; a limited number of names (docs/contracts.md §3.6). */
   readonly scores: Readonly<Record<string, number>>;
   /** True once a score above 0 didn't fit: read a missing name as "unknown", not as 0. */
   readonly scoresFull: boolean;
-  /** Tools dispatched, sorted; at most 64. */
+  /** Tools dispatched, sorted; a limited number (docs/contracts.md §3.6). */
   readonly tools: readonly string[];
   /** True once one didn't fit: read a missing tool as "unknown". */
   readonly toolsFull: boolean;
-  /** Those tools' data classes, sorted; at most 32. */
+  /** Those tools' data classes, sorted; a limited number (docs/contracts.md §3.6). */
   readonly dataClasses: readonly string[];
   /** True once one didn't fit: read a missing class as "possibly reached". */
   readonly dataClassesFull: boolean;
@@ -294,9 +296,9 @@ export interface SessionView {
 ```
 
 - **The view is frozen at every depth.** `PlanContext` gains nothing: a plan is judged by its caps, and its calls meet the session.
-- **A mark lasts 48 hours** **[DOCUMENTED]**, not as long as the session: an hour's fault in a detector would otherwise stay for good with an agent that never rests. An approved answer can be collected for half of that.
+- **A mark lasts 48 hours** from the latest such answer **[DOCUMENTED]**, not as long as the session: an hour's fault in a detector would otherwise stay for good with an agent that never rests. An approved answer can be collected for half of that.
 
-### 2.3 The record **[INTERNAL; the numbers of names PUBLIC, STABLE]**
+### 2.3 The record **[INTERNAL; the numbers of names DOCUMENTED: 2.x may raise them, never lower them]**
 
 The key is `session/<name>`. The name is the tagged digest of the `userKey` under the **principal** key, with the label `mcpack-session-v1`: `hmac-sha384:<key ID>:<hex>`, as `op/` keys are.
 
@@ -335,15 +337,15 @@ This depends on the configuration and on elapsed time only; nothing is compared 
 
 #### Words
 
-- **The session's versions:** those of the person's record under the active principal key and, while an older one is loaded, under that key (§6.3). An absent record has version 0.
+- **The session's versions:** those of the person's record under the active principal key and, when startup found live sessions under an older key, under that key (§6.3). An absent record has version 0.
 - **One read:** both names are read at one instant, after one catch-up with the other copies. The store gains `getMany(keys, { fresh })` **[INTERNAL]** for it, which doesn't give way between the keys. For each key it also says whether what it returned, an absence included, is **queued**: written by this copy and not on disk yet.
 - **How a batch ends.** Every settlement, dispatch and hand-out returns one type **[INTERNAL]**. **Only "landed" releases an answer that waits, or starts a tool.**
 
 | Result | Means | From the store |
 |---|---|---|
 | **landed** | On disk, with everything it relied on | `ok` |
-| **lost** | Another batch changed something it expected. Nothing of it was written | `version:…`, `cross_copy` |
-| **failed** | This copy won't write it | The journal failed or closed; the evidence buffer or the disk is full (D9); `superseded`, `notAfter`, `record_invalid`, `record_too_large`, `batch_too_large`; no operation left to settle; an error thrown while building it |
+| **lost** | Another batch changed something it expected. Nothing of it was written | `version:<key>` of a state key, `cross_copy` |
+| **failed** | This copy won't write it | The journal failed or closed; the evidence buffer or the disk is full (D9); `superseded`, `notAfter`, `record_invalid`, `record_too_large`, `batch_too_large`; `version:evidence/…` and `version:outbox/…`, as today; an error thrown while building it |
 | **not known yet** | The wait is over and the batch is still queued. It may still land | `durable_timeout` |
 
 #### Before a tool runs
@@ -364,10 +366,11 @@ A dispatch batch that lands after its call was refused adds a tool that never ra
 |---|---|---|---|---|---|
 | **A direct call's answer, with a session part,** enforce or watch | The `completed` record, the operation if there is one, the session part | The operation's version, as today, and **always** the session's | Read, merge and try again until the 10 seconds are over | The fixed text below, at once | The fixed text, when the 10 seconds are over. The settlement goes on without the caller |
 | **A direct call's answer, without one** | Its tool's join, since the dispatch | As today | Today | Today | Today |
-| **A run's answer, to be stored** | The same as the first row, with the hold and the sealed answer | The operation's and the hold's versions, as today, and always the session's | Read, merge and try again, with no limit. If the hold has changed so that the answer isn't stored any more, the session part is left out | Never stored. The hold becomes `uncertain` at its deadline, as today | Nobody waits. It can be collected once it lands |
+| **A run's answer, to be stored** | The same as the first row, with the hold and the sealed answer | The operation's and the hold's versions, as today, and always the session's | Read, merge and try again, with no limit. If the hold has changed so that the answer isn't stored any more, the session part is left out | Not handed out by this copy. After a failed flush a restart may still find it, with its session part; otherwise the hold becomes `uncertain` at its deadline, as today | Nobody waits. It can be collected once it lands |
 | **A stored answer handed out:** a check-back, a prompt's retry (`src/gate.ts:1514`) | The check-back's `denied` record and the join, in one batch | **Always** the version of the hold it was read from. The session's as a dispatch does | Read the hold again and start over, at most 64 times, then as "failed" | Today's "approved and running" text. The caller can ask again | The same text, after the store's own wait (`durableWaitTimeoutMs`, 2 s) |
 | **MCPack's own text, or an answer nobody can receive** (§1.4) | As today; the session isn't touched | Today | Today | Today | Today |
 
+- **A direct call whose operation record is gone** settles without it: its `completed` record and its session part.
 - **The hold is read first, then its stored answer.** Both change in one batch, so expecting the hold's version also covers the answer.
 - **The person of a hand-out is the caller as the resolver names them now.** If the resolver has come to answer differently since the run, the tool and its classes join the new person's session; the scores and marks stay with the old one.
 - **Every other check-back** (a status, a refusal, a hold still pending) is answered as today, and its record stays best effort.
@@ -392,7 +395,7 @@ For a tool with `sideEffects: 'none'`, from the third sentence on: `This tool ch
 #### Why this is enough
 
 1. **Data can only be in a call's arguments if its answer was returned before that call arrived.** By then its tool's join, and what a check found, had landed. The decision reads the session after catching up, so it sees both, on any copy.
-2. **A batch lands only with everything before it.** On one copy, a batch that fails takes with it every queued one that relied on it. Between copies, the write lock is released only after a successful flush, and a copy whose flush failed keeps it until its process ends (`src/journal/writer.ts:660`, `:688`). So neither a queued change nor one that another copy has written but not flushed can vouch for an answer or a dispatch.
+2. **A batch lands only with everything before it.** On one copy, a batch that fails takes with it every queued one that relied on it. Between copies, the write lock is released only after a successful flush, and a copy whose flush failed keeps it until it closes (`src/journal/writer.ts:660`, `:688`). Whoever writes next flushes the whole file, those bytes included. So neither a queued change nor one that another copy has written but not flushed can vouch for an answer or a dispatch.
 3. **A direct call may decide on a session read before its engine ran.** Its arguments were fixed when it arrived, so no answer returned later can be in them. That is why it needn't expect a version that is already on disk, and why a person's busy agents don't make each other start over.
 4. **A run on approval is different.** The board asked for the current session (Q9), so it always expects what its check 7 read.
 5. **A crash before a batch lands** loses an answer that nobody has seen, or one without a session part, whose tool had joined.
@@ -430,7 +433,7 @@ export type SessionCondition =
 
 // ToolRule.denyIf and HoldRule.when become: readonly (Condition | SessionCondition)[]
 // ToolRule gains:
-  /** What this tool's answers carry, 1 to 8 labels. Dispatching the tool adds them to the person's session. @since v2.0 (Phase 21) */
+  /** What this tool's answers carry: labels (docs/contracts.md §3.6). Dispatching the tool adds them to the person's session. @since v2.0 (Phase 21) */
   readonly dataClasses?: readonly string[];
 ```
 
@@ -442,7 +445,7 @@ export type SessionCondition =
 
 ### 3.2 Refusals at startup **[DOCUMENTED]**
 
-`<path>` is the entry's place in the rulebook, as in today's texts.
+`<path>` is the entry's place in the rulebook, as in today's texts. 2.x may raise the numbers here, never lower them.
 
 | Text after `MCPack: ` | When |
 |---|---|
@@ -470,7 +473,7 @@ Marks aren't part of the guarantees: they end.
 ### 4.2 How they are tested
 
 - **One generator, one model, four checks.** A case is a seeded list of up to 12 steps: calls of a few persons and agents, **some of them overlapping**; **approvals, denials and check-backs**; answers with every kind of score; detectors that fail; engines that disagree; and state steps (reopen, compaction, either key switched, a new configuration, the clock past 1, 24 and 48 hours, a clock reset, a crash). After each step the state and the decision are compared with a model that shares no code with `src/`.
-- **The model reads the journal's file,** not the store. Each returned answer is an event: at that instant its tool's join, and what a check found, must be in the file's flushed part. A third of the cases run without the hook.
+- **The model reads the journal's file,** not the store. Each returned answer and each start of a tool is an event: at that instant the tool's join, and for an answer what a check found, must be in the file's flushed part. A third of the cases run without the hook.
 - **10,000 cases, and each checks all four guarantees.** A fifth start near the limits. The run counts how often each kind of step and each kind of overlap occurred, and fails below 200 of any.
 - **Through the real pipeline and file store,** on real files in a temporary directory, with locks in memory. In `npm test`, in four files that run side by side. Over 60 seconds on a CI runner, steps are cut, never cases or the minimum counts.
 - **500 cases with two copies** in `npm run test:multi`, with writes made to meet.
@@ -508,7 +511,7 @@ Marks aren't part of the guarantees: they end.
     readonly unscreened: number;
     /** Answers not shown to the caller because their record failed. */
     readonly withheldFailed: number;
-    /** Answers not shown to the caller because their record wasn't on disk after 10 seconds. It may have landed later. */
+    /** Answers not shown to the caller because their record wasn't on disk when the wait ended. It may have landed later. */
     readonly withheldSlow: number;
   };
 ```
@@ -531,8 +534,8 @@ They share the journal, so they share sessions.
 ### 6.3 Key switches
 
 - **The content key:** nothing changes. Sessions don't use it, and `session/…` keys carry no tag that a switch looks at (`switchStateTags`, `src/journal/compaction.ts:341`).
-- **The principal key:** a session is read under the active key and, while one is loaded, under the one older key (§2.4, "one read"). The next write puts it under the active name and deletes the older one, in one batch that expects both versions.
-- **If both names have a record,** the session is both merged. That happens when a copy of the previous configuration finishes a call after the move. Each record is judged "ended" on its own first.
+- **The principal key:** a session is read under the active key and, when startup found live sessions under an older one, under that key too (§2.4, "one read"). The next write puts it under the active name and deletes the older one, in one batch that expects both versions.
+- **Both names never have a record at once.** A principal-key switch needs every other copy stopped, and the move is one batch that expects both versions. Should a read ever find two live records, the journal is damaged: the call is refused `quota.store_refused`, in watch mode too, and a batch that needs the session has "failed" (§2.4).
 - **At most one older principal key.** Startup checks every live session, before it serves and before it writes a key switch [DOCUMENTED]:
 
 | Text after `MCPack: ` | When |
@@ -548,9 +551,10 @@ They share the journal, so they share sessions.
 - **The sweep duty** deletes ended sessions, up to 1,024 a turn, in batches of 64, each session at the version it read. A batch that loses is tried again one session at a time, so a session that has just been renewed stays.
 - **`mcpack journal clock-reset`:** the start that applies it (`applyClockReset`, `src/serve.ts`) handles sessions with plans and holds, in batches that expect the request's version:
   1. **A session that had ended at the old high-water mark** is deleted, and a mark that had ended there is dropped.
-  2. **In every other session** each stored time later than the reset's time becomes that time (`startedAt`, `lastActivity`), or 48 hours after it (a mark). The record gets `reset`: the request's version.
-  3. **A stored answer** that could be collected for more than 24 hours after the reset's time can be collected until then. Otherwise it would outlive its session.
-- **A session whose `reset` is this request's version is left alone.** So a start that crashed half way, or a second copy, never takes a session it has just lowered for one that had ended.
+  2. **A stored answer** that could be collected for more than 24 hours after the request's time (`requestedAt`) can be collected until then, and its hold gets `reset`: the old high-water mark. Otherwise the answer would outlive its session.
+  3. **In every other session** `startedAt` and `lastActivity` become the request's time when they are later, and a mark's end becomes 48 hours after it when it is later than that. The record gets the same `reset`.
+- **Every answer is lowered before any session.** So a start that stops in between, with `clock-reset` run again hours later, never leaves an answer that outlives its session.
+- **A session or a hold whose `reset` is the old high-water mark is left alone,** by these steps and by the hold sweep at that mark (`Gate.expireAtMark`). So a start that stopped half way, a second copy, or `clock-reset` run again before a start has finished never takes what was just lowered for something that had ended.
 - **A clock that jumps ahead** ends sessions and marks early, as it empties usage windows today. A stated limit.
 
 ### 6.5 `destroy()`
@@ -623,6 +627,7 @@ export function responseContext(partial?: Partial<ResponseContext>): ResponseCon
 /** With `probePhase: true` the records may be of an unknown phase. @since v2.0 (Phase 21) */
 export function sampleEvidenceRecords(count: number, options: SampleRecordOptions & { readonly probePhase: true }): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
 export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions & { readonly probePhase?: false }): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
 ```
 
 | ID | Required | Asserts |
@@ -635,7 +640,7 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
 | RF4 | Yes | No score name or rule ID contains a marker word that the answer contained |
 | O4 | Yes | A sink keeps records of an unknown phase, with an unknown field, unchanged and in order |
 
-RD and RF are skipped for an engine without the hook, so an engine written for suite 1 still passes. A sink written for suite 1 passes only if it stores a phase it doesn't know. The suite chains its probe records itself; the journal's writer stays strict.
+No check asserts a [DOCUMENTED] number; RF2 uses the exported constant. RD and RF are skipped for an engine without the hook, so an engine written for suite 1 still passes. A sink written for suite 1 passes only if it stores a phase it doesn't know. The suite chains its probe records itself; the journal's writer stays strict.
 
 ### 7.4 What the identity fields mean (Decision 2)
 
@@ -672,21 +677,21 @@ Added to v1 §2, as stable meanings:
 | SS-4 | **The order,** with the store stopped before the queue, before the append, between append and flush, and after it, each with a disk error and with a stall, for: two equal checked answers on one copy and on two; a dispatch that relies on a queued batch that then loses; a check-back during the run's settlement; without the hook, an answer whose tool's join another copy has only written. The file is the judge |
 | SS-5 | The wait, with the hook: a record that lands after 3 seconds, after 11 (withheld, and it still lands), and never; both texts; each counter once. The same for an answer after an hour without the hook. An approved call's answer can be collected once it lands |
 | SS-6 | A re-check on approval: worse session, other rule, rule gone; a session that changes between check 7 and the start makes the run check again |
-| SS-7 | Reopen, compaction, both key switches, a record under both names, a move during a read, both startup refusals, other bytes under a key's ID, the sweep's batches |
+| SS-7 | Reopen, compaction, both key switches, a move during a read, two live records of one person refuse the call, both startup refusals, other bytes under a key's ID, the sweep's batches |
 | SS-8 | Two copies (`test:multi`): changes that meet are all kept; a copy decides on what another just returned |
-| SS-9 | Clock reset: what had ended stays ended, everything else is lowered, a kept answer never outlives its session, and a crash after each batch changes nothing |
+| SS-9 | Clock reset: what had ended stays ended, everything else is lowered, a kept answer never outlives its session, and a crash after each batch changes nothing: with a jump of more than 24 hours, and with `clock-reset` run again after a start that stopped half way; a stored answer that was live survives too |
 | SS-10 | No public path can name an operation ID, so none reaches a replay or a reconcile |
 | SS-11 | Turns: 128 checked answers of one person at once land in 128 tries on one copy, and all land on two; without the hook their settlements take no turn; the 65th try of a dispatch is `quota.contention`, in watch too |
 | SS-12 | `destroy()` waits for a running hook and its settlement, and gives §2.4's text when it can't land; `timeoutMs` 0 |
-| SC-1 | Labels and conditions: each startup refusal's text; both conditions in both lists; a full set holds; the old policy hash and fingerprint; **every example in the docs passes the validator** |
+| SC-1 | Labels and conditions: each startup refusal's text, at and over each number; both conditions in both lists; a full set holds; the old policy hash and fingerprint; **every example in the docs passes the validator** |
 | XA-1 | **Agent A reads, agent B sends, one person,** without a hook: held in enforce, `wouldBe` in watch. B's harmless email is held too, and the test says so |
 | XA-2 | The same with two persons: **not caught.** The test asserts the gap |
 | XA-3 | XA-1 across two copies, a restart, a compaction, a key switch, and through an approved read whose answer is collected 23 hours later |
 | IV-1 to IV-4 | The four guarantees (§4.2), each with its broken variants |
 | UP-1 | An unknown phase, with its own `approval` and `facts` fields, through a sink, compaction, another copy, the drain and `verify`, byte for byte; a changed byte is refused; the writer refuses one; a malformed known phase is still refused |
 | CF-1 | Suite 2 from the packed package, on the references, on an older engine, and on an older sink that must fail O4 |
-| CF-2 | Type tests: the three forms of an older sink; both forms of `sampleEvidenceRecords` |
-| FZ-1 | The mark is gone (§7.1); every new type is exported and matches the page |
+| CF-2 | Type tests: the three forms of an older sink; the three forms of `sampleEvidenceRecords` |
+| FZ-1 | The mark is gone (§7.1); every new type is exported and matches the page; no [DOCUMENTED] number stands in a type's comment |
 
 ### 8.2 Success criteria
 
@@ -739,10 +744,10 @@ Thirteen PRs, each with its docs and CHANGELOG lines. Sizes are estimates of sou
 |---|---|---|---|---|---|---|
 | **1. Shared types** | Every type of §1 and §2, the prefix, the constants, v1 §3.5 and §3.6 | `src/contracts.ts`, `src/index.ts`, `docs/contracts.md` | Part of FZ-1 | 350 | The signature | Sonnet |
 | **2. Copy, projection and runner** | Pure functions; the startup copy keeps the hook | `src/engine/projection.ts`, `src/engine/response.ts` (new), `src/engine/risk-engine.ts`, `readRiskEngine` in `src/serve.ts` | RP-1, RP-2, RH-1, RH-3 | 850 | 1 | Opus |
-| **3. The session record** | Merge, limits, view, names, "ended", `getMany` | `src/session/` (new), `src/state/store.ts`, `src/state/memory-store.ts`, `src/journal/file-store.ts` | SS-1, SS-2, part of SS-3 | 850 | 1 | Opus |
+| **3. The session record** | Merge, limits, view, names, "ended", `getMany` | `src/session/` (new), `src/state/store.ts`, `src/state/memory-store.ts`, `src/journal/file-store.ts`; the store wrappers in `src/state/records.ts`, `src/gate.ts` (`changingBatches`) and `src/evidence/analytics-view.ts` | SS-1, SS-2, part of SS-3 | 850 | 1 | Opus |
 | **4. Labels and conditions** | Rulebook types, checks, the rule engine | `src/rulebook/`, `src/engine/rule-engine.ts` | SC-1 | 550 | 1 | Sonnet |
 | **5. Unknown phases** | Readers and writers apart, wire types | `src/contracts.ts`, `src/journal/format.ts`, `chain.ts`, `file-store.ts`, `src/evidence/verify.ts`, `drain.ts` | UP-1, CF-2 | 750 | The snapshot repair | Opus |
-| **6. Sessions over time** | Compaction, sweep, clock reset, kept answers' times, the key check | `src/journal/compaction.ts`, `src/holds/hold-store.ts`, `src/gate.ts`, `src/serve.ts`, `docs/journal.md` | SS-7, SS-9 | 850 | 3; the snapshot repair | Opus |
+| **6. Sessions over time** | Compaction, sweep, clock reset with the stamp on sessions and holds, the hold sweep at the old mark, the key check | `src/journal/compaction.ts`, `src/holds/hold-store.ts`, `src/gate.ts`, `src/serve.ts`, `docs/journal.md` | SS-7, SS-9 | 850 | 3; the snapshot repair | Opus |
 | **7. The order for direct calls** | The result type, join, the hour, turns, the 10 seconds, the texts | `src/pipeline/reserve.ts`, `src/pipeline/stages.ts`, `src/state/store.ts`, `src/journal/file-store.ts` | SS-4 and SS-5 (direct calls), SS-10, SS-11 | 950 | 3; 21B's 5c | Opus |
 | **8. The hook on direct calls** | The copy in place, watch, withheld answers, records, metrics, `destroy()` | `src/gate.ts`, `src/backend.ts`, `src/transport/upstream-http.ts`, `src/transport/upstream-secrets.ts`, `src/metrics.ts`, `src/serve.ts`, `docs/evidence-rules.md` | RH-2 (direct calls), RH-4, RH-5, SS-12 | 850 | 2, 7; 21B's 6 | Opus |
 | **9. Runs and check-backs; switched on** | Check 7, the start, the run's settlement, the hand-out | `src/approvals/run.ts`, `src/approvals/dead-letter.ts`, `src/holds/check-back.ts`, `src/holds/hold-store.ts`, `src/gate.ts`, `src/serve.ts` | The rest of RH-2, SS-3, SS-4 and SS-5; SS-6, XA-1, XA-2 | 900 | 4, 6, 8 | Opus |
@@ -764,7 +769,7 @@ Thirteen PRs, each with its docs and CHANGELOG lines. Sizes are estimates of sou
 ## 12. What was checked, and what wasn't
 
 - **On today's file store, gate and SDK client,** with stand-in session records and two copies in one process: equal answers wait, on one copy and on two, and none is released when the first one's flush fails; a dispatch that relied on a queued join loses with it; two separate reads of the two names can miss a session, one read can't; a check-back during a failed or stalled flush says "approved and running"; 128 settlements take 128 tries with turns, 875 without; the withheld answer's mark survives the client and can't be forged.
-- **As small models,** 200,000 seeded cases each: a session outlives its stored answers, through clock resets and starts that stop half way; an answer never reaches anybody whose session lacks its tool, with the hour in gate time. On the steady clock it does, when the system clock steps ahead.
+- **As small models,** 200,000 seeded cases each: a session outlives its stored answers, through clock resets, starts that stop half way and `clock-reset` run again; an answer never reaches anybody whose session lacks its tool, with the hour in gate time. On the steady clock it does, when the system clock steps ahead.
 - **Compiled:** every type here. **Today's validator** accepts the summary's example with `dataClasses` left out and argument conditions in place of the session conditions, which are new syntax.
 - **Not tested:** any code of 21C, since none exists; power loss, a real disk fault, Linux, copies in separate processes; the time 10,000 cases take; the second flush with 32 calls at once; how often a real disk passes 10 seconds; any real agent token.
 
@@ -777,7 +782,7 @@ Others, not promised: conditions on scores or tool names; the reason for a hold 
 ## 14. What the board signs
 
 1. Decisions 1 to 3, and the twenty changes to signed text in §0.2.
-2. The hook: its types and limits, and which answers it checks (§1).
+2. The hook: its types, its one second, and which answers it checks (§1). 2.x may raise the other numbers of §1 to §3, never lower them.
 3. Sessions: the record and its limits, when one ends, and that a mark lasts 48 hours (§2.1 to §2.3).
 4. The order: which settlements have a session part, the hour, the two tables, the 10 seconds and the texts (§2.4).
 5. The rulebook's labels and conditions (§3), and the four guarantees and their tests (§4).

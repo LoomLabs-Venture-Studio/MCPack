@@ -88,3 +88,23 @@ Three independent reviews of `21C-CONTRACTS-DRAFT.md` at `f198878`: Opus ("sign 
 - **G9's claim that existing sinks stop compiling:** O compiled object, class and arrow forms against the wider type. Keep the claim, with a type test.
 - **A new state for conservative protection across every change of labels** (C15): a label counts from the generation that has it. A stated limit.
 - **A pool for hook calls that never end** (C17): as for `evaluateCall`, a stated limit.
+
+## The re-check (2026-12-27)
+
+An independent Opus reviewer read the draft at `65cf92b` and ran probes on the baseline code. **Verdict: "sign after these edits".** No serious finding, and no hole in ruling 35. Its 13 text edits are all accepted and applied:
+
+1. **Clock reset:** the stamp is the old high-water mark, on sessions and on holds; the hold sweep at that mark leaves a stamped hold alone; times move to the request's time.
+2. **Numbers nobody measured** are [DOCUMENTED]: 2.x may raise them, never lower them. The hook's one second and the session's 24 hours stay [PUBLIC, STABLE].
+3. **Decision 3** names the everyday cost of (a), and describes (b) as it is.
+4. **Decision 1** says that a tool without a label or a rule is a way round.
+5. **Two records of one person** can't exist. A read that finds two refuses the call: the journal is damaged.
+6. **"Failed" isn't "never written":** after a failed flush, a restart may still find the batch, whole.
+7. **"Lost"** covers state keys only. A conflict on an evidence or outbox key has failed, as today.
+8. **A direct call whose operation record is gone** still settles, and gets its answer.
+9. **An earlier run's answer,** once the call was run again, isn't checked.
+10. **A hit's severity** has no effect in the response hook.
+11. **A watch call** can be refused `quota.contention`: listed in §0.2.
+12. **Two types:** what `session` holds in `ResponseContext`; a third overload of `sampleEvidenceRecords`.
+13. **Tests, plan and wording:** a tool's start is judged too (§4.2); the store wrappers in PR 3; Decision 2 names the two fields' meanings.
+
+**Added while applying 1:** the reset lowers every stored answer before any session. In a small model the other order let an answer outlive its session, when a start stopped in between and `clock-reset` was run again hours later.
