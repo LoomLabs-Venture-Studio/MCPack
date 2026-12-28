@@ -1241,6 +1241,32 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
 
   /**
+   * A direct call's reservation, or a retry's claim, landed after its durable wait timed out (D-19-11): the call was
+   * refused and never dispatched, but what the operation reserved stays charged, as uncertain, for an operator to
+   * release (TM-16) or, for a tool safe to run twice, another retry.
+   */
+  const landedLate = (ring: LoadedKeyRing, call: StagedCall, opKey: string, argHash: KeyedDigest, planId: string | null): void => {
+    const now = clock();
+    void update(
+      opKey,
+      (op) =>
+        op.decisionId === call.decisionId && (op.status === 'reserved' || op.status === 'running')
+          ? { ...op, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS }
+          : undefined,
+      () => 'keep',
+      () =>
+        evidence(ring, {
+          phase: 'uncertain', decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
+          outcome: 'allow', rule: D9_RULES['durable_timeout']!, planId, now, facts: factsOf(ring, call),
+        }),
+      now,
+      undefined,
+      undefined,
+      ignore,
+    );
+  };
+
+  /**
    * Stage 9. `queuedOnly` (the pipeline's hook, D-19-09): answer once the batch
    * is queued, with the reservation's `durable` promise for stage 9 to wait on
    * outside the person's turn. Otherwise (an approved hold's run) answer once
@@ -1361,28 +1387,6 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       notAfter = notAfter === undefined ? run.notAfter : Math.min(notAfter, run.notAfter);
     }
     const batch: CommitBatch = notAfter === undefined ? { expect, put } : { expect, put, notAfter };
-    // A direct call's batch that lands after its durable wait timed out (D-19-11): the call was refused and never
-    // dispatched, but what it reserved stays charged, as uncertain, for an operator to release (TM-16).
-    const onLate =
-      run === undefined
-        ? () => {
-            const now = clock();
-            void update(
-              opKey,
-              (o) => (o.decisionId === call.decisionId && o.status === 'reserved' ? { ...o, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS } : undefined),
-              () => 'keep',
-              () =>
-                evidence(ring, {
-                  phase: 'uncertain', decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
-                  outcome: 'allow', rule: D9_RULES['durable_timeout']!, planId: op.planId, now, facts: factsOf(ring, call),
-                }),
-              now,
-              undefined,
-              undefined,
-              ignore,
-            );
-          }
-        : undefined;
     // Durable before dispatch (ADR-003 §4): an approved hold's run waits for the disk here; the pipeline's
     // call waits outside the person's turn (D-19-09). A run's own records come first: the approval that starts it,
     // or a re-dispatch's dead_letter record, then its authorized record, in this one batch (20-08; 19-FORMAT-DRAFT §3.5).
@@ -1392,7 +1396,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         evidence: authorized === undefined ? [] : run === undefined ? [authorized] : [...run.parts.evidence, authorized],
         events: run?.parts.events ?? [],
       }),
-      onLate,
+      run === undefined ? () => landedLate(ring, call, opKey, argHash, op.planId) : undefined,
     );
     const answer = await (queuedOnly ? committed.queued : committed.durable);
     if (!answer.ok) return reserveRefusal(answer.conflict, opKey);
@@ -1485,7 +1489,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         }), 'enforce'),
       );
       const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
-      const committed = await commitInTwo(store, withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] })).durable;
+      const committed = await commitInTwo(store, withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] }), () =>
+        landedLate(ring, call, opKey, argHash, op.planId),
+      ).durable;
       if (committed.ok) {
         return {
           kind: 'reserved',

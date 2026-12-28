@@ -618,6 +618,27 @@ describe('a settlement held up for longer than the durable wait', () => {
     expect(tries).toBe(2);
   }, TEST_TIMEOUT);
 
+  // Only MCPack's own code names an operation, so no caller reaches this in 2.0.
+  it('a retry\'s claim that lands after its caller was refused: the operation is uncertain again, still charged once, and the next retry runs', async () => {
+    let answers = 0;
+    const copy = await startCopy(home(), { durableWaitMs: WAIT, rule: { ...ONCE, sideEffects: 'retryable' }, answer: () => ((answers += 1) === 1 ? new Promise<never>(() => undefined) : Promise.resolve(DONE)) });
+    const plan_handle = await copy.plan();
+    const attempt = async () => textOf(await copy.gate.callTool(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle }, new AbortController().signal, { operationId: 'op-1' }));
+    expect(await attempt()).toMatch(/^Outcome unknown/);
+    copy.lock.cut = true;
+    expect(await attempt()).toMatch(/^Refused/);
+    copy.lock.cut = false;
+    // The first attempt's record, then the claim's: it was never sent, and the first attempt may have run.
+    const records = async () => (await copy.store.readAfter(0, { limit: 1_000_000 })).filter((r) => r.kind === 'evidence' && r.record.phase === 'uncertain');
+    await vi.waitFor(async () => expect(await records()).toHaveLength(2), { timeout: 20_000 });
+    expect(await copy.uncertain()).toHaveLength(1);
+    expect(answers).toBe(1);
+    expect(await attempt()).toBe('refunded');
+    expect(answers).toBe(2);
+    await copy.gate.settlementsIdle();
+    expect(await copy.left()).toMatchObject({ plan: [ONE], windows: [ONE, ONE], unsettled: 0, final: { 'quota.completed': 1 } });
+  }, TEST_TIMEOUT);
+
   it('an operator who was told journal_unavailable is the one to act again: the action is not made again behind them', async () => {
     const { other, copy, tool, plan_handle, holdId } = await inFlight('run', ONCE);
     await vi.waitFor(async () => expect((await copy.hold(holdId!)).status).toBe('uncertain'), { timeout: 20_000 });
