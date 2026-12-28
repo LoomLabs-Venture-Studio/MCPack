@@ -27,6 +27,9 @@ export function remoteServerLine(id: string): string {
 /** The two requests of the login test, in order, by what a server that lets one in didn't refuse. */
 const REQUESTS = ['without a credential', 'with a wrong credential'] as const;
 
+/** One of them in all, its connection included (§2.6): then it counts as one that got no answer. */
+export const LOGIN_REQUEST_MS = 10_000;
+
 /** An address without its zone, and its family. `BlockList.check` answers false for what is no address, so this throws. */
 function parsed(address: string | undefined): [string, 'ipv4' | 'ipv6'] {
   const bare = (address ?? '').replace(/%.*$/s, '');
@@ -88,8 +91,9 @@ export class LoginGuard {
   /**
    * The login test: two `initialize` requests, one after the other, with the plain headers; the first without the
    * secret headers, the second with a random value in each. A server that answers 401 or 403 to both passes. The first
-   * that isn't refused, or gets no answer, ends the test: on this machine it refuses the start, elsewhere it prints the
-   * operator line. Without `secretHeaders` nothing is sent, and the server counts as one that didn't refuse.
+   * that isn't refused, or gets no answer within {@link LOGIN_REQUEST_MS}, ends the test: on this machine it refuses the
+   * start, elsewhere it prints the operator line. Without `secretHeaders` nothing is sent, and the server counts as one
+   * that didn't refuse.
    */
   async test(): Promise<void> {
     if (this.#upstream.secretHeaders.length === 0) return;
@@ -161,11 +165,13 @@ export class LoginGuard {
     });
     this.#testing = transport;
     await transport.start();
+    const limit = setTimeout(() => void transport.close(), LOGIN_REQUEST_MS);
     const initialize: JSONRPCMessage = { jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion, capabilities: {}, clientInfo: { ...identity } } };
     const status = await transport.send(initialize).then(
       () => 200,
       (error: unknown) => (error instanceof UpstreamUnknownError ? error.status : undefined),
     );
+    clearTimeout(limit);
     transport.setProtocolVersion(protocolVersion);
     await transport.endSession();
     return { refused: status === 401 || status === 403, here };

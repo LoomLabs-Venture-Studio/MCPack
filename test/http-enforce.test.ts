@@ -467,7 +467,7 @@ describe('HU-E2: the login test', () => {
     expect([untrusted.received, lines]).toEqual([[], [REMOTE_LINE, REMOTE_LINE]]);
   });
 
-  describe('all of the start shares 30 s', () => {
+  describe('each login request has 10 s, and all of the start shares 30 s', () => {
     const TOO_SLOW = 'MCPack: upstream "remote" did not finish its handshake and tool list within 30 s.';
     const turns = async (done: () => boolean): Promise<void> => {
       const limit = performance.now() + 20_000;
@@ -476,32 +476,81 @@ describe('HU-E2: the login test', () => {
     };
     const silent: Fault = () => {};
     const halfAnswer: Fault = ({ response, answer }) => void response.setHeader('Mcp-Session-Id', SESSION).write(answer.slice(0, 9));
-
-    it.each<[string, Login, Record<string, Fault>, number, number]>([
-      ['silent to the first request', { none: silent }, {}, 1, 0],
-      ['silent to the second', { wrong: silent }, {}, 2, 0],
-      ['a session given and half an answer', { none: halfAnswer }, {}, 1, 1],
-      ['silent to the DELETE as well', { none: halfAnswer }, { DELETE: silent }, 1, 1],
-      ['silent once the test has passed', { right: silent }, {}, 3, 0],
-    ])('%s', async (_name, login, faults, sent, sessions) => {
-      connectedTo(ELSEWHERE);
-      const upstream = await server(login, faults);
+    /** A start under a clock that only the test moves; `outcome` is `started`, or the refusal once there is one. */
+    const watched = (url: string): { outcome?: string } => {
+      const seen: { outcome?: string } = {};
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      let outcome: string | undefined;
-      const starting = refusal(start(entry(upstream.url))).then((text) => (outcome = text));
-      await turns(() => upstream.messages('initialize').length === sent);
-      await vi.advanceTimersByTimeAsync(29_999);
-      expect(outcome).toBeUndefined();
+      void start(entry(url)).then(() => (seen.outcome = 'started'), (error: Error) => (seen.outcome = error.message));
+      return seen;
+    };
+
+    it.each<[string, Login, string, number, number]>([
+      ['silent to the first request', { none: silent }, NONE, 1, 0],
+      ['silent to the second', { wrong: silent }, WRONG, 2, 0],
+      ['a session given and half an answer', { none: halfAnswer }, NONE, 1, 1],
+    ])('%s: no answer after 10 s, so refused on this machine; elsewhere the line, and the session opens', async (_name, login, request, sent, sessions) => {
+      for (const address of [undefined, ELSEWHERE]) {
+        lines.length = 0;
+        connectedTo(address);
+        const upstream = await server(login);
+        const seen = watched(upstream.url);
+        await turns(() => upstream.messages('initialize').length === sent);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect([seen.outcome, lines]).toEqual([undefined, [REMOTE_LINE]]);
+        await vi.advanceTimersByTimeAsync(1);
+        await turns(() => seen.outcome !== undefined);
+        vi.useRealTimers();
+        expect(seen.outcome).toBe(address === undefined ? localRefusal(request) : 'started');
+        expect(lines.slice(1, 2)).toEqual(address === undefined ? [] : [openLine(request)]);
+        expect([upstream.messages('initialize').length, upstream.messages('DELETE').length]).toEqual([address === undefined ? sent : sent + 1, sessions]);
+      }
+    }, 60_000);
+
+    it('the 10 s include the connection', async () => {
+      const upstream = await server({ none: silent });
+      const held: Socket[] = [];
+      const front = createTcpServer((socket) => void held.push(socket.on('error', () => {})));
+      await new Promise<void>((resolve) => front.listen(0, '127.0.0.1', resolve));
+      cleanups.push(() => front.close());
+      const seen = watched(`https://127.0.0.1:${(front.address() as AddressInfo).port}/mcp`);
+      await turns(() => held.length === 1);
+      await vi.advanceTimersByTimeAsync(6_000);
+      held[0]!.pipe(connectTcp(upstream.port, '127.0.0.1').on('error', () => {})).pipe(held[0]!);
+      await turns(() => upstream.messages('initialize').length === 1);
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(seen.outcome).toBeUndefined();
       await vi.advanceTimersByTimeAsync(1);
-      // Refused now: a DELETE still under way doesn't hold it.
-      await starting;
-      expect(outcome).toBe(TOO_SLOW);
-      await turns(() => upstream.messages('DELETE').length === sessions);
-      await vi.advanceTimersByTimeAsync(2_000);
-      await turns(() => upstream.open() === 0);
-      // Nothing went on after the refusal, and no line follows it.
-      expect(upstream.received).toHaveLength(sent + sessions);
-      expect(lines).toEqual([REMOTE_LINE]);
+      await turns(() => seen.outcome !== undefined);
+      expect(seen.outcome).toBe(localRefusal(NONE));
+    }, 60_000);
+
+    it.each<[string, Login, number, readonly string[]]>([
+      ['silent once the test has passed', { right: silent }, 3, []],
+      ['silent to every request', { none: silent, right: silent }, 2, [openLine(NONE)]],
+    ])('%s: refused after 30 s in all', async (_name, login, sent, more) => {
+      connectedTo(ELSEWHERE);
+      const upstream = await server(login);
+      const seen = watched(upstream.url);
+      if (more.length > 0) {
+        await turns(() => upstream.received.length === 1);
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      await turns(() => upstream.messages('initialize').length === sent);
+      await vi.advanceTimersByTimeAsync(more.length > 0 ? 19_999 : 29_999);
+      expect(seen.outcome).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await turns(() => seen.outcome !== undefined && upstream.open() === 0);
+      expect([seen.outcome, upstream.received.length, lines]).toEqual([TOO_SLOW, sent, [REMOTE_LINE, ...more]]);
+    }, 60_000);
+
+    it('a gate that was paused past both limits: refused, and nothing more is sent or printed', async () => {
+      connectedTo(ELSEWHERE);
+      const upstream = await server({ none: silent });
+      const seen = watched(upstream.url);
+      await turns(() => upstream.messages('initialize').length === 1);
+      vi.advanceTimersByTime(30_000);
+      await turns(() => seen.outcome !== undefined && upstream.open() === 0);
+      expect([seen.outcome, upstream.received.length, lines]).toEqual([TOO_SLOW, 1, [REMOTE_LINE]]);
     }, 60_000);
 
     it('a silent server is given up after idleTimeoutMs, when that is shorter', async () => {
@@ -516,6 +565,8 @@ describe('HU-E2: the login test', () => {
       await turns(() => upstream.messages('DELETE').length === 1);
       await vi.advanceTimersByTimeAsync(2_000);
       expect(await starting).toBe(localRefusal(NONE));
+      // Nothing left keeps the process from exiting.
+      expect(vi.getTimerCount()).toBe(0);
     }, 60_000);
   });
 });
