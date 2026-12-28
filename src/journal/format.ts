@@ -45,7 +45,9 @@ export const BATCH_MAGIC: Uint8Array = new Uint8Array([0x4d, 0x43, 0x4a, 0x31]);
  * The journal format this module writes: every batch, snapshots and
  * compaction output included. Format 2 changed only this number (21A, §4):
  * `BATCH_MAGIC` and the layout are as in format 1, so code from before 21A,
- * which reads format 1 only, refuses a journal 21A wrote.
+ * which reads format 1 only, refuses a journal 21A wrote. A later number must
+ * stay below 8,192: recovery tells a newer header from a record's text by the
+ * number's high byte (`recover.ts`).
  *
  * @since v2.0 (Phase 19; 2 from Phase 21)
  */

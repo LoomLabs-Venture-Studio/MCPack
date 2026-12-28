@@ -338,6 +338,16 @@ describe('T-C3: whole-file damage', () => {
     expect(err.discard.batches.map((x) => x.offset)).toEqual([(b.batches[3] as BuiltBatch).offset, (b.batches[4] as BuiltBatch).offset]);
   });
 
+  it('a batch at the payload limit torn in its last byte is one batch: the limit counts its header', async () => {
+    expect(TORN_TAIL_MAX_BYTES).toBe(HEADER_BYTES + MAX_PAYLOAD_BYTES);
+    const b = smallJournal(2);
+    const frames = [...Array.from({ length: 255 }, () => new Uint8Array(16_384).fill(0x78)), new Uint8Array(15_360).fill(0x78)];
+    const largest = encodeBatch({ writer: 1, firstSeq: (b.batches[2] as BuiltBatch).lastSeq + 1, time: T0, frames });
+    expect(largest.length).toBe(TORN_TAIL_MAX_BYTES);
+    const torn = append(b.bytes(), largest.subarray(0, largest.length - 1));
+    expect(await recover(journalWith(torn).path, ops)).toMatchObject({ status: 'repaired', gap: { discardedBytes: largest.length - 1 } });
+  });
+
   it('a tail longer than one batch, or bytes after a readable batch, refuse', async () => {
     const b = smallJournal(2);
     const full = b.bytes();
@@ -346,7 +356,7 @@ describe('T-C3: whole-file damage', () => {
     const e1 = await rejection<JournalDamagedError>(recover(journalWith(long).path, ops));
     expect(e1.message).toContain(`the batch after seq ${last.lastSeq} doesn't start with a batch marker, and the damaged tail is ${TORN_TAIL_MAX_BYTES + 1} bytes, more than one batch (4 MiB).`);
     expect(e1.message).toContain('Accepting a truncation discards no acknowledged batches:\n    0 calls, 0 holds, 0 approvals, 0 quota changes.');
-    // Exactly 4 MiB of NULs is still a torn tail.
+    // Exactly one batch of NULs, header and payload limit, is still a torn tail.
     expect(await recover(journalWith(append(full, new Uint8Array(TORN_TAIL_MAX_BYTES))).path, ops)).toMatchObject({ status: 'repaired', gap: { discardedBytes: TORN_TAIL_MAX_BYTES } });
     // A garbled payload with other bytes after its end.
     const trailing = append(flipByte(full, last.offset + HEADER_BYTES + 3), Buffer.from('more'));
