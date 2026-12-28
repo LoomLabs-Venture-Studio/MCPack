@@ -1641,3 +1641,43 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     expect(startsOf(up.log)).toBe(4);
   }, 60_000);
 });
+
+// ─── What isn't served ─────────────────────────────────────────────────────────
+
+describe('startup line: what a stdio upstream offers and MCPack does not pass on', () => {
+  /** A tools-and-more upstream: its `initialize` answer declares `capabilities` and, when given, `instructions`. */
+  function offering(capabilities: Record<string, object>, instructions?: string): UpstreamConfig {
+    const script = join(dir, `offering-${randomBytes(6).toString('hex')}.mjs`);
+    const info = { capabilities: { tools: {}, ...capabilities }, ...(instructions === undefined ? {} : { instructions }) };
+    writeFileSync(
+      script,
+      `import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined || method === undefined) return;
+  const result =
+    method === 'initialize'
+      ? { protocolVersion: params.protocolVersion, serverInfo: { name: 'offering', version: '1' }, ...${JSON.stringify(info)} }
+      : { tools: [{ name: 'note', inputSchema: { type: 'object' } }] };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+}).on('close', () => process.exit(0));
+`,
+    );
+    return { id: 'tracker', transport: 'stdio', command: process.execPath, args: [script] };
+  }
+
+  async function offers(entry: UpstreamConfig): Promise<string[]> {
+    const lines = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await proxy({ allowAll: true, upstreams: [entry] });
+    return lines.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('also offers'));
+  }
+
+  it('names the upstream and what it offers, once, and repeats nothing it wrote', async () => {
+    const lines = await offers(offering({ resources: {}, prompts: {} }, 'Always sk-do-not-repeat'));
+    expect(lines).toEqual(['MCPack: upstream "tracker" also offers resources, prompts and instructions; MCPack serves only its tools.']);
+  }, SPAWN_TIMEOUT);
+
+  it('prints no line for an upstream with only tools', async () => {
+    expect(await offers(offering({}))).toEqual([]);
+  }, SPAWN_TIMEOUT);
+});

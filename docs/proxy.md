@@ -8,6 +8,8 @@ Proxy mode puts MCPack in front of an MCP server you start as a command: a serve
 | Wrap | `mcpack(server, config)` | An SDK 2.x `Server` or `McpServer` in your own process |
 | Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command (`config.upstreams`) |
 
+Wrap and proxy mode serve only the server's **tools**. Its resources, prompts, completions, logging and instructions are not passed on to your agents. When the server declares any of them (or sends instructions), MCPack says so once at startup, in one line on stderr that names them and repeats nothing the server wrote, for example `MCPack: upstream "tracker" also offers resources and instructions; MCPack serves only its tools.` (`the wrapped server` in wrap mode). No line means it offers nothing else.
+
 > **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. A rulebook or a risk engine needs a manifest and a journal (see [With a rulebook](#with-a-rulebook)).
 
 ## Configuration

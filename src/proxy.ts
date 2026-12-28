@@ -423,6 +423,7 @@ export async function createProxyBackend(
   let built: ClientBackend;
   try {
     built = await connectClientBackend(inner, transport, {
+      subject: `upstream ${JSON.stringify(upstream.id)}`,
       noTools: `MCPack: no tools found on upstream ${JSON.stringify(upstream.id)}.`,
       defaultServerInfo: PROXY_CLIENT_INFO,
       connectError: (error) => connectFailure(upstream.id, error),
