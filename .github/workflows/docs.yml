@@ -24,10 +24,10 @@ jobs:
           python-version: '3.12'
 
       - name: Install MkDocs
-        run: pip install mkdocs-material
+        run: pip install -r scripts/docs-requirements.txt
 
       - name: Sync README to docs
         run: cp README.md docs/docs.md
 
       - name: Deploy
-        run: mkdocs gh-deploy --force
+        run: mkdocs gh-deploy --force --strict
