@@ -622,6 +622,44 @@ describe('HU-S3: destroy()', () => {
     expect(server.deleted()).toEqual([sid(2)]);
   });
 
+  it.each([
+    [10_000, 2_000],
+    [29_000, 1_000],
+  ])('a start refused after %i ms waits %i ms for the DELETE of a silent server: 2 s, and never past the 30 s', async (after, wait) => {
+    let fail = (): void => {};
+    const server = await sessions({ faults: { DELETE: () => {} } });
+    server.lists[1] = (sent) => void (fail = () => status(500)(sent));
+    fakeTimers();
+    const start = backend(server.upstream.url).then(() => 'started', (error: Error) => error.message);
+    await until(() => server.upstream.messages('tools/list').length === 1);
+    vi.advanceTimersByTime(after);
+    fail();
+    await until(() => server.deleted().length === 1);
+    vi.advanceTimersByTime(wait - 1);
+    expect(await settled(start)).toBe('pending');
+    vi.advanceTimersByTime(1);
+    expect(await settled(start)).toBe('MCPack: upstream "remote": tools/list page 1 failed (HTTP 500).');
+    vi.advanceTimersByTime(2_000);
+    await until(() => server.upstream.open() === 0);
+    expect([server.deleted(), vi.getTimerCount()]).toEqual([[sid(1)], 0]);
+  });
+
+  it('a start is refused at 30 s at once, and its DELETE goes on by itself', async () => {
+    const server = await sessions({ faults: { DELETE: () => {} } });
+    server.lists[1] = () => {};
+    fakeTimers();
+    const start = backend(server.upstream.url).then(() => 'started', (error: Error) => error.message);
+    await until(() => server.upstream.messages('tools/list').length === 1);
+    vi.advanceTimersByTime(29_999);
+    expect(await settled(start)).toBe('pending');
+    vi.advanceTimersByTime(1);
+    expect(await settled(start)).toBe('MCPack: upstream "remote" did not finish its handshake and tool list within 30 s.');
+    await until(() => server.deleted().length === 1);
+    vi.advanceTimersByTime(2_000);
+    await until(() => server.upstream.open() === 0);
+    expect([server.deleted(), vi.getTimerCount()]).toEqual([[sid(1)], 0]);
+  });
+
   it('a start that is refused ends its session, whether the list or the assembly is at fault', async () => {
     for (const [list, words] of [[status(500), 'tools/list page 1 failed (HTTP 500)'], [listOf([tool('search_tools')]), 'search_tools']] as const) {
       const server = await sessions();

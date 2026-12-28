@@ -145,14 +145,20 @@ function comparable(tools: readonly ToolDefinition[], id: string): unknown {
   }
 }
 
-/** `work`, or `tooSlow` once {@link HTTP_STARTUP_MS} have passed. */
-async function inTime<T>(work: Promise<T>, tooSlow: () => Error): Promise<T> {
+/**
+ * `work`, or `tooSlow` once {@link HTTP_STARTUP_MS} have passed. A failure is thrown when `end` is done, and never later
+ * than that limit: `end` then goes on by itself.
+ */
+async function inTime<T>(work: Promise<T>, tooSlow: () => Error, end: () => Promise<void> = () => Promise.resolve()): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const limit = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(tooSlow()), HTTP_STARTUP_MS);
   });
   try {
     return await Promise.race([work, limit]);
+  } catch (error: unknown) {
+    await Promise.race([end(), limit]).catch(() => undefined);
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -161,8 +167,8 @@ async function inTime<T>(work: Promise<T>, tooSlow: () => Error): Promise<T> {
 /**
  * Connect to `upstream` with the files already read from it: the handshake and the whole tool list within
  * {@link HTTP_STARTUP_MS}, then wrap mode's client half ({@link connectClientBackend}) for the calls, on whatever session
- * is open ({@link HttpSessions}). Any refusal ends the session, if the server gave one. The credential stays in the
- * transports for the life of the backend.
+ * is open ({@link HttpSessions}). Any refusal ends the session, if the server gave one, and still comes within that
+ * limit. The credential stays in the transports for the life of the backend.
  */
 export async function createHttpBackend(
   upstream: HttpUpstream,
@@ -208,14 +214,12 @@ export async function createHttpBackend(
     (error, answered) => handshakeFailure(id, secretHeaders.length > 0, answered && error instanceof UpstreamNotSentError ? new UpstreamUnknownError() : error),
     (client) => strictToolList(client, id, pageFailure),
   );
-  let built: ClientBackend;
-  try {
-    built = await inTime(first.connecting, () => refusal(id, ' did not finish its handshake and tool list within 30 s.'));
-  } catch (error: unknown) {
+  const built = await inTime(
+    first.connecting,
+    () => refusal(id, ' did not finish its handshake and tool list within 30 s.'),
     // Ends every exchange, so a start that was too slow fails too; its own refusal is not used.
-    await first.transport.endSession();
-    throw error;
-  }
+    () => first.transport.endSession(),
+  );
   const sessions = new HttpSessions(
     { transport: first.transport, backend: built.backend },
     {
