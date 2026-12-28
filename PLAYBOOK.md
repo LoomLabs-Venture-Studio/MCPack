@@ -99,9 +99,13 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 | Compaction after a key change (#24) | Merged 2026-12-27; not one of the 14; a fault from Phase 19 with two causes, and an operator line for a compaction that keeps failing | The lead's review and full local run; Opus QA, nothing serious from the PR | $7.64 (engineer $4.62, QA $3.02) |
 | 2 (#26) | Merged 2026-12-27; about 1,150 lines | CI 16 of 16; the lead's review and full local run; Opus QA, two serious bugs (a hostile session ID froze the gate for 3 s an answer; replies to the server waited without a limit until memory ran out), both fixed and re-checked once | $19.42 (engineer $9.27, QA $3.56, fixes $2.70, re-check $3.89) |
 | 5b (#25) | Merged 2026-12-27; about 800 lines | CI 16 of 16; the lead's review and full local run; Opus QA, "merge", nothing serious | $13.29 (engineer $5.72, QA $7.57) |
-| CI's in-run disk allowance (#27) | Draft; built, reviewed, QA'd and fixed. Merge it when CI passes on `bfb3b9a` | The lead's review; Sonnet QA, one gap (the timer missed `fsync`s after a compaction) and weak tests, all fixed; the full speed test passed under the new rule in CI on `2b31f9c` | $12.56 (engineer $3.48, QA $3.93, fixes $5.15), over the $3 to $5 estimate, which left out QA and fixes |
-| A test that ran out of time in CI (#28) | One test, less text and its own time limit | The lead's review; Sonnet QA, "merge", nothing serious; CI | $1.04 (engineer $0.48, QA $0.56) |
-| **5c** | Next. Not one of the 14: older settlement faults that QA found, split off from 5b so that it kept one goal | Criteria below | Estimate $15 to $30 |
+| CI's in-run disk allowance (#27) | Merged 2026-12-28; not one of the 14 | The lead's review; Sonnet QA, one gap (the timer missed `fsync`s after a compaction) and weak tests, all fixed; CI | $14.40 (engineer $3.48, QA $3.93, fixes $5.15 and $1.84), over the $3 to $5 estimate, which left out QA and fixes |
+| A test that ran out of time in CI (#28) | Merged 2026-12-28; one test, less text and its own time limit | The lead's review; Sonnet QA, "merge", nothing serious; CI | $1.04 (engineer $0.48, QA $0.56) |
+| 5c (#32) | Merged 2026-12-28. Not one of the 14: older settlement faults that QA found | The lead's review and full local run (7,698 passed; the 19 known Mac-only failures); QA; CI | $18.91 (engineer $10.86, QA $7.08, last round $0.97) |
+| 6 (#35), with #36 | Merged 2026-12-28; the proxy backend over HTTPS, not switched on. #36: own-property reads for a stdio server | The lead's review; Opus QA over both; CI | $9.31 (engineer $3.40, QA $5.18, fixes $0.73) |
+| 7 (#45) | Merged 2026-12-28; sessions, and stopping cleanly | The lead's review; QA, fixes; 66,600 random calls, none sent twice; CI | $17.95 (engineer $7.88, QA $4.19, fixes $5.88) |
+| 8 (#44) | Merged 2026-12-28; enforce mode for a remote tool server | The lead's review; QA, one serious finding, fixed and re-checked once; CI | $32.09 (engineer $11.19, QA $3.50, fixes $6.36, joining PR 7 $7.43, re-check $3.14, last round $0.47) |
+| **9** | Next: switches `transport: 'http'` on. Waits for the board's yes to the dated changes to signed text that PRs 6 to 8 propose | §10 of the draft, and "Carried" below | - |
 
 **Costs corrected (2026-12-27):** the cost script priced Opus 5.6 and Sonnet 5.6 as older models. The figures above are recomputed at their own prices: $132.11 for the 27 agents of #18 to #27, not $202.42. The descriptions of the merged PRs still show the old figures.
 
@@ -124,14 +128,35 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 **Started 2026-12-27 (the board: "pick up from handoff"):** the test fix (#28), the 21C contracts draft and the Phase 22 plan at once; 5c, PR 6 and the snapshot fix once #28 is on `main`.
 
-**The damaged snapshot, acceptance criteria** (branch `fix/damaged-snapshot`; the fault is under "Carried from QA"):
+**Merged 2026-12-28 beside the 21B build** (each: the lead's review, CI on every check, and QA where a cost for it is named):
+
+| Work | Result | Agents' cost |
+|---|---|---|
+| Compaction snapshot that lost its end (#34) | It stops startup instead of passing as whole | $12.33 (engineer $7.99, QA $3.37, fixes $0.97) |
+| `journal.kept` (#42) | Never deleted on a guess. The re-check found no silent loss in 5,800 random cases | $38.97 (engineer $12.61, QA $4.16, fixes $6.52, re-check $9.03, last round $3.52, fitting it to #48 $3.13) |
+| Evidence numbers used again (#46) | The file sink acknowledges only records it holds, by hash | $26.02 (engineer $6.82, QA $4.49, fixes $7.13, joining #42 $5.03, re-check $2.55) |
+| Every finished call's final record (#49, 22-15) | On `main` inside `3bafa5a`, whose title is #51's: #51 was stacked on it and the lead merged them in the wrong order. CI had passed on both together; #49 is closed with a note | $18.15 (engineer $12.06, QA $6.09) |
+| Settlement and `destroy` tests that depended on the disk's speed (#51) | Tests only | $5.08 (engineer $4.56, joining #49 $0.52) |
+| An approval that lands after a 503 (#52) | Settled as never sent, its usage given back | $6.77 (engineer $3.43, QA $3.34) |
+| How a torn tail is judged (#48) | A caller's text has no part in it | $10.87 (engineer $6.76, QA $3.28, fixes $0.83) |
+| Startup lines and two refusals (#43) | | $2.19 (engineer $1.21, QA $0.98) |
+| Tests that failed by chance or hung (#38, #50, #53) | Tests only | $1.66, $0.58, $1.58 |
+
+Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agents. **Lesson:** never merge a stacked PR before its base, and test each PR on the `main` of that moment: #49 and #51 each passed alone and would have broken each other's types.
+
+**The lead's rulings of 2026-12-28:** a record is a replay only if the sink holds that very record; when it can't tell, it refuses the batch, and the evidence waits in the journal. After a loss, the operator moves the whole evidence directory aside and leaves `journal.kept` where it is. A latency run that passes on a slow runner is no evidence for code the harness doesn't run: #46 changed only the sink, which that harness doesn't have, so the sink was timed on its own.
+
+**Running since 2026-12-28, 07:00** (estimate $20 to $38 with QA): evidence acknowledged only when it is on disk on both sides (Opus); an approver's decision answered only from what is on disk (Opus); tests that fail by chance or on a slow runner, 22-16 (Sonnet).
+**Then:** PR 9, once the board has said yes to the changed text; PRs 10 to 12; the threat list brought up to date with everything merged since 2026-12-27 (each new test read against its row); 22-4 and 22-8 when the machine is quiet. 21C's code waits for the board's signature on its draft (#30).
+
+**The damaged snapshot, acceptance criteria** (merged 2026-12-28 as #34, which says how each was checked; the fault is under "Carried from QA"):
 - [ ] A journal whose compaction snapshot is incomplete is damage, never a clean file or a torn tail: cut at any batch boundary inside it, cut inside its last batch, one bit flipped there, or that batch overwritten with NUL bytes. Also when the record that says where the snapshot ends is itself in the lost part.
 - [ ] Startup refuses with the existing refusal, changes no file, and names a cause an operator can act on. `journal.kept` isn't deleted by a start that refuses.
 - [ ] Every reader agrees: startup, a running copy that catches up or reloads, `journal verify`, `restore`, `accept-truncation` and `clock-reset`. After an accepted truncation inside a snapshot, later starts work.
 - [ ] No false alarm: a torn tail after a complete snapshot, single-batch snapshots, files never compacted, journals of earlier 2.0 development builds, and a crash at each step of a compaction behave as today.
 - [ ] No change to the journal's format. If one turns out to be needed, the engineer stops and the board decides.
 
-**PR 5c, acceptance criteria** (settlements that the disk or another copy holds up; all but the third box's text are on `main` since before 21B):
+**PR 5c, acceptance criteria** (merged 2026-12-28 as #32, which says how each was checked; settlements that the disk or another copy holds up):
 - [ ] A settlement that stops at `durable_timeout` and then loses to another copy is tried again until it is written, or the journal refuses it for another reason, or the gate closes. Usage is never given back or charged twice, also when the first batch lands late.
 - [ ] `destroy()` waits, within its `timeoutMs`, for a settlement that is still being retried.
 - [ ] A check-back never hands out a result that isn't on disk yet, so no text says that usage was given back before it was (QA of 5b, finding 1: another writer holds the lock for over 2 s; `src/gate.ts`, `src/holds/check-back.ts`).
@@ -163,7 +188,9 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 ### Sprint 7: Phase 22 (hardening, docs and the 2.0.0 release) — PLANNED; THE EARLY PARTS START BESIDE 21B
 **Priority:** P0
 **Plan:** `.planning/phases/22-hardening-docs-and-release/22-PLAN.md`: 22 pieces of work, their acceptance criteria, what each waits for, the fuzzing, and the release in 13 steps. In this file they are 22-1 to 22-22, so as not to be taken for 21B's PRs.
-**Can start now:** 22-1 (merges only after question 1), 22-2, 22-4, 22-7, 22-8, 22-10, 22-11 and 22-13; 22-5 after 22-4; 22-12 after #27.
+**Merged 2026-12-28:** the plan (#29, $6.27); 22-2, the release rehearsal (#33, $3.77); 22-7, Docker Desktop's shared folders refused (#40, $1.55); 22-10, the threat list and its check (#37, $13.83); 22-11, the migration guide (#31, $4.35); 22-12, the embeddings adapter 1.2.0 beside 1.1.x and 2.0 (#47, $2.14; not published); 22-14, a newer journal format stops a running copy (#41, $11.02); 22-15 (#49, in the table above).
+**1.1.2 is on npm since 2026-12-28** (22-13; branch `release/1.1.x`, tag `v1.1.2`; `main` records it in #39, $0.46). The user published it.
+**Can start now:** 22-1 (merges only after question 1), 22-4 and 22-8; 22-5 after 22-4. 22-16 is running.
 **What checked the plan:** the lead read all of it and checked against the code and GitHub: the cited lines for the two journal faults, the filesystem list and the key limit; the repository's settings; the docs address that answers 404; and that `c0c25d3`, the base of the 1.1.x branch, is the public repository's own first commit. The two journal faults aren't reproduced yet; 22-14 and 22-15 do that first.
 **Estimate:** $200 to $380, and $40 to $120 for what the fuzzing, the busy-server test and the audit find. It was made from 21B's costs before they were corrected, so it is probably high.
 **For the board (section 8 of the plan), open since 2026-12-27:**
