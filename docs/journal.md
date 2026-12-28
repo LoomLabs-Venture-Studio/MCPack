@@ -229,6 +229,8 @@ MCPack: generation 8 started; this copy (generation 7) stops taking new calls, f
 
 It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
 
+**A tool that never answers keeps a superseded copy from exiting.** The copy waits for every tool call it dispatched, with no limit, even after the call's timeout was recorded. It refuses new calls all the while. Stop the process to end it.
+
 ### When a copy stops writing
 
 A copy that finds, while catching up, that the journal is damaged, shorter than it was, written under its own writer number by someone else, switched to another hash setting while it runs, or unreadable, stops writing at once. It keeps the write lock, so no copy writes past the problem, refuses gated calls and logs once:
