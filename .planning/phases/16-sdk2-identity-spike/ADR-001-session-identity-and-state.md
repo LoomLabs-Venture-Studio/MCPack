@@ -201,6 +201,8 @@ Rules for every handle:
   2. their length is at most one maximum batch (4 MiB).
 
   A NUL-filled final block counts as a torn tail.
+
+  Bytes inside the compaction snapshot the file opens with are never a torn tail: the snapshot is flushed whole before it replaces the journal, so one that isn't whole is damage. (2026-12-27, with the repair the board ordered; PR #34)
 - **Repairing a torn tail.**
   1. Copy the discarded bytes to a quarantine file.
   2. Truncate.

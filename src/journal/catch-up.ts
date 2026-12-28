@@ -20,7 +20,8 @@
  *   valid batches and stops at the first incomplete one (it may be a batch
  *   another copy is writing right now). It never repairs. A batch whose
  *   checksums are valid but which fails validation (a forged line, T-J1) is
- *   damage either way, and throws.
+ *   damage either way, and throws; so is a replaced file whose snapshot isn't
+ *   whole, since compaction flushes it before the rename.
  *
  * **File identity** (ADR-001 §4.7 item 9). Both start with one `stat` of the
  * journal's path: a different device or inode means compaction (19-15)
@@ -169,18 +170,44 @@ function asCatchUpError(error: unknown): unknown {
   return error;
 }
 
+/** How often {@link openCurrent} opens a file that is replaced under it before it gives up. */
+const OPEN_TRIES = 10;
+
+/**
+ * Opens the journal path and checks that what it opened is the file `stat`
+ * describes. Without the lock another compaction may have replaced the file
+ * since: then the one now there is read, to its own size. Every descriptor
+ * that isn't returned is closed.
+ */
+async function openCurrent(options: CatchUpOptions, stat: ReturnType<JournalStat>): Promise<{ readonly fd: number; readonly stat: ReturnType<JournalStat> }> {
+  let wanted = stat;
+  for (let tries = 0; tries < OPEN_TRIES; tries += 1) {
+    const fd = await options.fileOps.open(options.path, 'r+');
+    let kept = false;
+    try {
+      const now = (options.stat ?? nodeJournalStat)(options.path);
+      kept = sameFile(now, wanted);
+      if (kept) return { fd, stat: wanted };
+      wanted = now;
+    } finally {
+      if (!kept) await options.fileOps.close(fd).catch(() => undefined);
+    }
+  }
+  throw new Error(`MCPack: the journal file was replaced each time catch-up opened it (${OPEN_TRIES} tries).`);
+}
+
 /**
  * The file was replaced (module comment): open the new one, rebuild from its
  * start (under the lock, `recover` may repair its tail), then close the old
- * descriptor. `stat` is the new file's (read once, before opening).
+ * descriptor. `first` is the new file's `stat` (read once, before opening).
  */
 async function reopen(
   cursor: JournalCursor,
   options: CatchUpOptions,
-  stat: ReturnType<JournalStat>,
+  first: ReturnType<JournalStat>,
   repair: boolean,
 ): Promise<CatchUpResult> {
-  const fd = await options.fileOps.open(options.path, 'r+');
+  const { fd, stat } = await openCurrent(options, first);
   const tally = counting(options.onBatch);
   options.onReplaced();
   let offset: number;
@@ -265,7 +292,8 @@ export async function catchUpFresh(cursor: JournalCursor, options: CatchUpOption
  * `chain` (advanced in place) and handed to `onBatch`. Stops at the first
  * batch that isn't complete yet (a missing or unreadable header, or a payload
  * cut short or failing its checksum): another copy may be writing it.
- * Throws {@link CatchUpError} for a complete batch the chain refuses.
+ * Throws {@link CatchUpError} for a complete batch the chain refuses, and
+ * when what it read ends inside the snapshot that opens the file.
  * Resolves with the offset after the last batch applied.
  */
 async function readComplete(
@@ -300,5 +328,6 @@ async function readComplete(
     onBatch({ offset: at, header, records: check.records });
     at += HEADER_BYTES + header.payloadBytes;
   }
+  if (chain.snapshotProblem !== null) throw new CatchUpError('JOURNAL_DAMAGED', `MCPack: catch-up found the journal damaged: ${chain.snapshotProblem}.`);
   return at;
 }
