@@ -79,35 +79,88 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] A build plan in PRs of about 1,000 lines or less, with a cost estimate (14 PRs, about $210 to $440)
 - [x] The board signs the draft (2026-12-26: "sign, start", the recommendation in all seven decisions)
 
-**Build:** 14 PRs, in the order of the draft's §10. PR 5a goes first, then 4a and 4b, which merge together. Each PR's checks and cost go in its description and here. The board allowed two agents at a time for this build, on PRs that don't depend on each other (2026-12-26).
+**Build:** 14 PRs, in the order of the draft's §10. PR 5a goes first, then 4a and 4b, which merge together. Each PR's checks and cost go in its description and here. The board allowed two agents at a time for this build, on PRs that don't depend on each other (2026-12-26); the next decision replaces that limit.
+
+**Decision (board, 2026-12-27): work fans out for the rest of 2.0** (21B, 21C and Phase 22), to finish sooner. As many agents run at once as there is work that can go on in parallel; there is no fixed limit.
+- **Order:** only work that doesn't depend on unfinished work starts. In 21B, PR 6 comes first, then 7 and 8, then 9, then 10 and 11, then 12. No 21C code before the board signs its draft.
+- **The right agent for each job** (board, 2026-12-27): choose the agent and its model for the best output first, then for token cost. Opus for design, security, settlement and concurrency code, hard bugs, and QA of such code; Sonnet for building against clear checks, tests, docs and routine re-checks; Haiku for mechanical work. When two would do the job equally well, take the cheaper; when unsure, go one step up, because redoing work costs more than the difference. Each brief names the model and why.
+- **Unchanged:** one agent, one job; the lead's review, the full test run, QA and CI before every merge; an estimate before each batch of agents and the actual cost at each PR; the board signs the 21C draft, gives its OK for `sameUserCheckReady` and approves the release.
+- **Tests:** engineers and QA run only the tests their change needs. Full runs go one at a time on the lead's machine, because suites that judge time fail falsely beside each other.
+- **Plans:** 21C and Phase 22 are split into PRs that can be built side by side wherever the design allows.
+- **Expected:** about 22 to 40 running hours to a releasable 2.0, against 35 to 60 with two agents. The cost is about the same, with perhaps 10 to 20% more for updating open PRs after each merge. These are estimates; the 21C build and Phase 22 aren't planned yet.
 
 | PR | Result | What checked it | Agents' cost |
 |---|---|---|---|
-| 5a (#18) | Merged 2026-12-26 | CI 16 of 16; the lead's review and full local run; Opus QA, nothing serious | $27.38 (engineer $12.61, QA $14.77) |
-| 3 (#19) | About 1,330 lines, over the 1,000 aim: more than half is tests, most of the growth from QA's list | The lead's review and full local run; Opus QA, two serious findings, both fixed and re-checked once | $8.64 (engineer $2.08, QA $4.20, fixes $1.36, re-check $1.00) |
-| 1 (#21) | Merged 2026-12-27; about 1,110 lines | CI 16 of 16; the lead's review and full local run; Opus QA, nothing serious | $24.13 (engineer $16.88, QA $3.97, fixes $3.28) |
-| 4a (#20) and 4b (#22) | Merged together | The lead's review and full local run; one Opus QA pass over both, one serious bug found that was on `main` too (a content-key change, then a principal-key change, stopped every start), fixed in 4b and re-checked once; CI on the joined branch | $58.38 (engineers $22.68 and $16.74, QA $11.57, fixes $6.17, re-check $1.22) |
-| Timing tests (#23) | Merged 2026-12-27; not one of the 14 | CI 16 of 16 after one re-run; the lead's review; Sonnet QA, one weakened test put back | $4.30 (engineer $3.16, QA $1.14) |
-| Compaction after a key change (#24) | Not one of the 14; a fault from Phase 19 with two causes, and an operator line for a compaction that keeps failing | The lead's review and full local run; Opus QA, nothing serious from the PR | $13.08 (engineer $8.05, QA $5.03) |
+| 5a (#18) | Merged 2026-12-26 | CI 16 of 16; the lead's review and full local run; Opus QA, nothing serious | $17.29 (engineer $7.07, QA $10.22) |
+| 3 (#19) | About 1,330 lines, over the 1,000 aim: more than half is tests, most of the growth from QA's list | The lead's review and full local run; Opus QA, two serious findings, both fixed and re-checked once | $6.30 (engineer $1.60, QA $2.77, fixes $1.08, re-check $0.85) |
+| 1 (#21) | Merged 2026-12-27; about 1,110 lines | CI 16 of 16; the lead's review and full local run; Opus QA, nothing serious | $15.63 (engineer $10.82, QA $2.70, fixes $2.11) |
+| 4a (#20) and 4b (#22) | Merged together | The lead's review and full local run; one Opus QA pass over both, one serious bug found that was on `main` too (a content-key change, then a principal-key change, stopped every start), fixed in 4b and re-checked once; CI on the joined branch | $36.19 (engineers $13.88 and $10.57, QA $7.30, fixes $3.52, re-check $0.92) |
+| Timing tests (#23) | Merged 2026-12-27; not one of the 14 | CI 16 of 16 after one re-run; the lead's review; Sonnet QA, one weakened test put back | $3.79 (engineer $2.71, QA $1.08) |
+| Compaction after a key change (#24) | Merged 2026-12-27; not one of the 14; a fault from Phase 19 with two causes, and an operator line for a compaction that keeps failing | The lead's review and full local run; Opus QA, nothing serious from the PR | $7.64 (engineer $4.62, QA $3.02) |
+| 2 (#26) | Merged 2026-12-27; about 1,150 lines | CI 16 of 16; the lead's review and full local run; Opus QA, two serious bugs (a hostile session ID froze the gate for 3 s an answer; replies to the server waited without a limit until memory ran out), both fixed and re-checked once | $19.42 (engineer $9.27, QA $3.56, fixes $2.70, re-check $3.89) |
+| 5b (#25) | Merged 2026-12-27; about 800 lines | CI 16 of 16; the lead's review and full local run; Opus QA, "merge", nothing serious | $13.29 (engineer $5.72, QA $7.57) |
+| CI's in-run disk allowance (#27) | Draft; built, reviewed, QA'd and fixed. Merge it when CI passes on `bfb3b9a` | The lead's review; Sonnet QA, one gap (the timer missed `fsync`s after a compaction) and weak tests, all fixed; the full speed test passed under the new rule in CI on `2b31f9c` | $12.56 (engineer $3.48, QA $3.93, fixes $5.15), over the $3 to $5 estimate, which left out QA and fixes |
+| A test that ran out of time in CI (#28) | One test, less text and its own time limit | The lead's review; Sonnet QA, "merge", nothing serious; CI | $1.04 (engineer $0.48, QA $0.56) |
+| **5c** | Next. Not one of the 14: older settlement faults that QA found, split off from 5b so that it kept one goal | Criteria below | Estimate $15 to $30 |
 
+**Costs corrected (2026-12-27):** the cost script priced Opus 5.6 and Sonnet 5.6 as older models. The figures above are recomputed at their own prices: $132.11 for the 27 agents of #18 to #27, not $202.42. The descriptions of the merged PRs still show the old figures.
+
+**Order from here (board, 2026-12-26):** the re-check of PR 2's two fixes (done); then PR 5c and PR 6 side by side; then the 21C contracts draft (estimate about $38 in agents, signed by the board before any code), while the 21B build goes on. The board also allowed the one sentence in `CLAUDE.md` about CI's durable speed test to follow the new rule once #27 merges.
+
+**Order from here (2026-12-27, replaces the one above):**
+1. A test on `main` that runs out of time on slow CI runners (`test/upstream-wire.test.ts`, HU-K2, the search for the longest session ID), in its own small PR ($1 to $3). Then #27, with `main` merged in.
+2. At the same time, one agent each (about $75 to $130 with item 1): PR 5c (Opus); PR 6 (Sonnet, with Opus QA); the 21C contracts draft (Opus); the damaged last batch of a large compaction snapshot (Opus; below, "Carried from QA"); the Phase 22 plan (Opus), so that its independent parts can start early. Item 1's test fix is Sonnet's.
+3. After that, each piece starts as soon as nothing blocks it.
+
+**Started 2026-12-27 (the board: "pick up from handoff"):** the test fix (#28), the 21C contracts draft and the Phase 22 plan at once; 5c, PR 6 and the snapshot fix once #28 is on `main`.
+
+**The damaged snapshot, acceptance criteria** (branch `fix/damaged-snapshot`; the fault is under "Carried from QA"):
+- [ ] A journal whose compaction snapshot is incomplete is damage, never a clean file or a torn tail: cut at any batch boundary inside it, cut inside its last batch, one bit flipped there, or that batch overwritten with NUL bytes. Also when the record that says where the snapshot ends is itself in the lost part.
+- [ ] Startup refuses with the existing refusal, changes no file, and names a cause an operator can act on. `journal.kept` isn't deleted by a start that refuses.
+- [ ] Every reader agrees: startup, a running copy that catches up or reloads, `journal verify`, `restore`, `accept-truncation` and `clock-reset`. After an accepted truncation inside a snapshot, later starts work.
+- [ ] No false alarm: a torn tail after a complete snapshot, single-batch snapshots, files never compacted, journals of earlier 2.0 development builds, and a crash at each step of a compaction behave as today.
+- [ ] No change to the journal's format. If one turns out to be needed, the engineer stops and the board decides.
+
+**PR 5c, acceptance criteria** (settlements that the disk or another copy holds up; all but the third box's text are on `main` since before 21B):
+- [ ] A settlement that stops at `durable_timeout` and then loses to another copy is tried again until it is written, or the journal refuses it for another reason, or the gate closes. Usage is never given back or charged twice, also when the first batch lands late.
+- [ ] `destroy()` waits, within its `timeoutMs`, for a settlement that is still being retried.
+- [ ] A check-back never hands out a result that isn't on disk yet, so no text says that usage was given back before it was (QA of 5b, finding 1: another writer holds the lock for over 2 s; `src/gate.ts`, `src/holds/check-back.ts`).
+- [ ] `settle_not_done` works on a dead letter whose usage window ended before a content-key change (today: "the hold kept changing", every time).
+- [ ] RD-7: when two operators run one dead letter again at once, the second gets `stale_execution`, never `uncertain`, `request_deleted` or `request_unreadable`, and no refusal record gives a wrong reason. Likely cause: its copy reads the hold, the first run ends, and then the request is gone (`src/approvals/dead-letter.ts`, the checks before and after `runner.attempt`).
+- [ ] Tests that were missing: turns not taken, `createTurns` with later callers, the wait between tries, a success starting its own flush, and an unsent result that arrives after an operator settled the same run.
+
+**The lead's rulings on PR 5b:** both marks count on all eight executions of the largest hold, as the contract says, so a tool at its largest starts with 2 `alsoApprovedBy` roles, not 3; an approved call of a `sideEffects: 'none'` tool that gets an HTTP status keeps today's stored text, and the operator sees the status; a run marked `copy_died` and then found not sent becomes `failed` with `notSent`, without a second `hold.uncertain` event. Repeating an MCPack-named operation whose first attempt wasn't sent reads "the tool did not answer": decide it before a caller reaches it.
+**The lead's rulings on PR 2:** at most 64 replies to the server's requests wait, holding at most 1 MiB of JSON together, and one over either is dropped like a reply that failed (§2.6 says only "the rest wait"; its table should say so when it is next changed); a `result` that the SDK can't take is the tool's invalid answer, and a malformed `error` is *unknown*; a notification or request that the SDK's schema refuses makes the call *unknown*; the body of a 2xx to a notification is read for at most 2 s.
 **The lead's rulings on PR 1:** a TLS failure before a certificate is judged is `unreachable`; a throw in steps 1 to 4 of §2.1 is `untrusted`, and a cancel or close before sending `unreachable`; the 10 s limit has no Node code, so §2.7 prints `error`; a 200 without a usable answer carries no status. Four of §2.2's settings reach every request in one prepared TLS context (re-reading the CA list blocked the process for 3 to 12 ms a call); what is trusted is unchanged.
 **The lead's rulings on PRs 4a and 4b:** the pass's hold batches stay unfenced, so one hold already waiting for the lock can still end (it only refuses an approval); a dead letter made under a plan stays `plan_expired` after going back to the old server.
 
 **Carried from QA (2026-12-26):**
-- **PR 5b:** a settlement that stops at `durable_timeout` and then loses to another copy isn't tried again (`src/pipeline/reserve.ts`, `src/journal/file-store.ts`); `destroy()` doesn't wait for a settlement still being retried, though time is left; tests for turns not taken, `createTurns` with later callers, the wait between tries, and a success starting its own flush.
-- **PR 5b, also:** `settle_not_done` fails every time ("the hold kept changing", `src/approvals/dead-letter.ts:863`) on a dead letter whose usage window ended before a content-key change; `settle_done` works. Older than 21B; probably a write to an ended window that isn't on the carried list.
-- **PR 2:** the limits of 16 informational answers and 256 levels of nesting (§2.6, §3.3) close two things QA saw in PR 1: a busy core on endless 1xx answers, and a 0.7 s stall on deep nesting.
+- **PR 5c** has what was listed here for PR 5b.
+- **PR 6, also:** in its 2026-07-28 mode the SDK's client sends a call again by itself after `input_required`. If that second request isn't sent, the call would be marked as never sent although the server had the first. Keep the client on §2.6's two versions, with a test.
+- **PR 6, from PR 2:** `UpstreamUnknownError.problem` is `'withheld'` or `'bad_session'`, for §2.7's texts; `secretHeaders` takes `{ name, scheme?, value }`; a test for the order in which waiting replies go out (`shift()` changed to `pop()` goes unnoticed). **PR 7:** the session ID is private in `UpstreamSecrets`, so `DELETE` needs a small addition there; don't set `transport.sessionId`, or the SDK skips the handshake. **PR 9:** `onWithheld()` is called once for each withheld message; if it throws, the call becomes *unknown*. At worst the four replies under way hold about 710 MiB for 2 s.
 - **PR 6:** a `Map`, `Headers` or class instance given as `headers` or `secretHeaders` counts as not given, so a credential can be dropped without a word. Must be refused before PR 9. With it: own-property checks for stdio's file reads (`src/proxy.ts`: an inherited `bytes`, `reason` or `cwd` is used), and a guarded read of the entry's `id` in `src/enforce/config.ts`. Both are older than 21B and need a changed `Object.prototype` or a deliberately odd object.
 - **File store:** a success's `completed` record is lost if another copy compacts the journal in the moment before it is flushed.
 - **Phase 22:** after a principal-key change with the old request key not loaded, approving a waiting plan hold is refused every time. Docker Desktop shares Mac folders with containers as `fakeowner` (type 0x6a656a63), which `src/journal/fs-check.ts` doesn't refuse; locks there got stuck in T-L1.
 - **Before 2.0, its own PR (serious, from Phase 19):** damage to the last batch of a multi-batch compaction snapshot is accepted. Cut at the batch boundary, `mcpack journal verify` reports no damage and the gate starts; with one bit flipped it is taken for a torn tail, and the gate starts without the keys in it. A crash can't cause it (the snapshot is flushed before the rename); disk damage or tampering can.
-- **PR 5b, also:** RD-7 (`test/multi-copy/approvals.multi.ts`) failed once in CI: of two operators re-dispatching one dead letter at once, the second got `uncertain`, not `stale_execution`. Unexplained: is the answer right, and is there still exactly one new execution?
 - **Small, open:** no test notices `>=` changed to `>` at `src/journal/compaction.ts:723`; after a clock jump, a content-key change and `clock-reset`, compaction fails until the old cap's window ends (now logged); `test/destroy.test.ts:1055` tries a busy lock once; format2's "paused while a 21A copy" failed under heavy load.
+- **Phase 22, from QA of PRs 2 and 5b (2026-12-27):** a hostile HTTPS server can still hold the process for 0.45 s with a 10 MiB answer, and for 1.3 s on a busy Mac with 700,000 members directly in a result (the SDK's parser); eight such answers at once took 1.2 GiB. The SDK's parser also moves `_meta` first and drops `__proto__`. A development build older than PR 5b can't finish a dead letter whose last run was never sent.
 - **For the board, no hurry:** §1.2's rules accept `https:host`, a percent-encoded host, `?github_token=` and header names with `_` for `-`. Tightening them changes signed text.
 
 **Cost of the draft (2026-12-26, API prices):** agents $37.90: draft $7.34, Opus review $7.34, revision $11.34, re-check $11.88. The lead's sessions are extra. The revision and re-check came to $23.22, over the $14 to $21 estimate.
 **Found on the way:** when more than 16 calls sharing a plan or cap fail together, only 16 get their usage back (today's code, tools without side effects). Planned as PR 5a.
 **Before this sprint:** the two one-off test failures were flaws in the tests, fixed in PR #15 and PR #16 (cost of the four agents: about $10.50)
+
+### Sprint 7: Phase 22 (hardening, docs and the 2.0.0 release) — PLANNED; THE EARLY PARTS START BESIDE 21B
+**Priority:** P0
+**Plan:** `.planning/phases/22-hardening-docs-and-release/22-PLAN.md`: 22 pieces of work, their acceptance criteria, what each waits for, the fuzzing, and the release in 13 steps. In this file they are 22-1 to 22-22, so as not to be taken for 21B's PRs.
+**Can start now:** 22-1 (merges only after question 1), 22-2, 22-4, 22-7, 22-8, 22-10, 22-11 and 22-13; 22-5 after 22-4; 22-12 after #27.
+**What checked the plan:** the lead read all of it and checked against the code and GitHub: the cited lines for the two journal faults, the filesystem list and the key limit; the repository's settings; the docs address that answers 404; and that `c0c25d3`, the base of the 1.1.x branch, is the public repository's own first commit. The two journal faults aren't reproduced yet; 22-14 and 22-15 do that first.
+**Estimate:** $200 to $380, and $40 to $120 for what the fuzzing, the busy-server test and the audit find. It was made from 21B's costs before they were corrected, so it is probably high.
+**For the board (section 8 of the plan), open since 2026-12-27:**
+- [ ] 1. Turn on GitHub's safety settings for the public repository (22-1 waits for this)
+- [ ] 2. How to publish to npm (22-3 waits for this)
+- [ ] 3. Release 2.0 with the limit on changing a busy deployment's content key, or lift it first
+- [ ] 4. Refuse sloppy addresses and headers for remote tool servers before 2.0 (22-17; it changes §1.2 of the signed 21B text)
 
 ### Sprint 4: Phase 20 (Adapter conformance and end-to-end example) — DONE (merged 2026-12-12, PR #9)
 **Priority:** P0
