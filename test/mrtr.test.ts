@@ -723,9 +723,15 @@ describe('CB-3: a 2026-07-28 MRTR retry carrying the sealed requestState behaves
     const stdioState = prompted(await ask(viaStdio)).requestState;
     const unknown = plainResult(await call(viaHttp, { hold_id: 'hold_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }));
     expect(JSON.parse(unknown).content[0].text).toBe(`${GENERIC_REFUSAL_TEXT} (decision dec_X)`);
+    // One bit of the MAC, flipped in its bytes: certain to differ, whatever the MAC is.
+    const cut = aliceState.lastIndexOf('.') + 1;
+    const mac = Buffer.from(aliceState.slice(cut), 'base64url');
+    mac[mac.length - 1]! ^= 1;
+    const tampered = aliceState.slice(0, cut) + mac.toString('base64url');
+    expect(Buffer.from(tampered.slice(cut), 'base64url')).not.toEqual(Buffer.from(aliceState.slice(cut), 'base64url'));
     const states = [
       stdioState, // another principal's genuine state (TM-33)
-      `${aliceState.slice(0, -2)}AA`, // tampered
+      tampered,
       aliceState.replace('rs1.rs-1.', 'rs1.rs-9.'), // unknown key
       'not-a-state',
     ];

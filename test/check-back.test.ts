@@ -251,7 +251,12 @@ describe('check-back (stage 3)', () => {
     expect(plain(textOf(foreign))).toBe(GENERIC_REFUSAL_TEXT);
     const stolen = await viaState(state, BOB);
     expect(plain(textOf(stolen))).toBe(GENERIC_REFUSAL_TEXT);
-    const tampered = `${state.slice(0, -2)}AA`;
+    // One bit of the MAC, flipped in its bytes: certain to differ, whatever the MAC is.
+    const cut = state.lastIndexOf('.') + 1;
+    const mac = Buffer.from(state.slice(cut), 'base64url');
+    mac[mac.length - 1]! ^= 1;
+    const tampered = state.slice(0, cut) + mac.toString('base64url');
+    expect(Buffer.from(tampered.slice(cut), 'base64url')).not.toEqual(Buffer.from(state.slice(cut), 'base64url'));
     expect(plain(textOf(await viaState(tampered, ALICE)))).toBe(GENERIC_REFUSAL_TEXT);
     expect(f.upstream.received).toHaveLength(0);
   });
