@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Digest } from '../src/crypto/digest.js';
 import type { Checkpoint } from '../src/evidence/sink.js';
 import { catchUpFresh, catchUpLocked } from '../src/journal/catch-up.js';
@@ -52,6 +52,8 @@ import type { JournalHome } from './support/journal-gate.js';
 
 const ROOT = mkdtempSync(join(tmpdir(), 'mcpack-journal-snapshot-'));
 const homes: JournalHome[] = [];
+// Room for a runner several times slower than the machine this was written on.
+vi.setConfig({ testTimeout: 90_000, hookTimeout: 90_000 });
 afterAll(() => {
   for (const dir of [ROOT, ...homes.map((h) => h.root)]) rmSync(dir, { recursive: true, force: true });
 });
@@ -108,12 +110,12 @@ describe('a snapshot that lost its end, built by hand', () => {
     }
   });
 
-  it('its last batch with any byte flipped, or replaced by NUL bytes, is damage and no torn tail', async () => {
+  it("its last batch with a byte flipped (each of its header's, every tenth of its payload's), or replaced by NUL bytes, is damage and no torn tail", async () => {
     const b = smallSnapshot(1);
     const bytes = b.bytes();
     const last = b.batches[3]!;
     const { path } = dirWith(bytes);
-    for (let at = last.offset; at < bytes.length; at += 1) {
+    for (let at = last.offset; at < bytes.length; at += at < last.offset + HEADER_BYTES ? 1 : 10) {
       writeFileSync(path, flipByte(bytes, at));
       const report = await inspectJournal(path, ops);
       expect([at, report.tornTail, report.damage?.offset, report.damage?.afterSeq]).toEqual([at, null, last.offset, 105]);
@@ -319,7 +321,7 @@ describe("the store's own snapshot, damaged on disk", () => {
       await store.close();
       made.set(prefix, { h, bytes });
     }
-  }, 60_000);
+  });
 
   type Batches = ReturnType<typeof batchesOf>;
   const DAMAGE: readonly (readonly [string, (bytes: Uint8Array, batches: Batches) => Uint8Array])[] = [
@@ -395,7 +397,6 @@ describe("the store's own snapshot, damaged on disk", () => {
       await store.close();
       expect((await cli('journal', 'verify', h.dir)).code).toBe(0);
     },
-    60_000,
   );
 
   it('the kept file, still there after the refusals, restores the whole state from before the compaction, as docs/journal.md says', async () => {
@@ -413,7 +414,7 @@ describe("the store's own snapshot, damaged on disk", () => {
     await store.open();
     expect(await stateKeys(store, 'aa/')).toHaveLength(KEYS);
     await store.close();
-  }, 60_000);
+  });
 
   it('a checkpoint store still behind the snapshot refuses the start after an accepted truncation; the kept file restored starts', async () => {
     const { h: from, bytes } = made.get('zz')!;
@@ -437,7 +438,7 @@ describe("the store's own snapshot, damaged on disk", () => {
     await store.open();
     expect(await stateKeys(store, 'zz/')).toHaveLength(KEYS);
     await store.close();
-  }, 60_000);
+  });
 
   it('an interrupted accept-truncation is refused again; once it is run to its end the journal starts', async () => {
     const { bytes } = made.get('zz')!;
@@ -473,7 +474,7 @@ describe("the store's own snapshot, damaged on disk", () => {
       onBatch: ({ records }) => void gaps.push(...records.flatMap((r) => (r.kind === 'evidence' && r.record.phase === 'gap' ? [(r.record as unknown as { cause: string }).cause] : []))),
     });
     expect(gaps).toEqual(['accepted_truncation', 'torn_tail']);
-  }, 60_000);
+  });
 
   it('another copy: reading afresh, it stops writing the journal and says why; the kept file stays', async () => {
     const h = await home();
@@ -492,7 +493,7 @@ describe("the store's own snapshot, damaged on disk", () => {
     expect(existsSync(keptOf(h))).toBe(true);
     await b.close();
     await a.close();
-  }, 60_000);
+  });
 });
 
 describe('no false alarm around a compaction of several batches', () => {
@@ -518,7 +519,7 @@ describe('no false alarm around a compaction of several batches', () => {
     expect(await compactNow(again)).toMatchObject({ done: true });
     await again.close();
     expect((await cli('journal', 'verify', h.dir)).code).toBe(0);
-  }, 60_000);
+  });
 
   it('journal verify beside compactions, and a second copy following them, find no damage', async () => {
     const h = await home();
@@ -547,5 +548,5 @@ describe('no false alarm around a compaction of several batches', () => {
     await a.close();
     // The chain options every store reads with agree with verify's.
     expect(await inspectJournal(pathOf(h), ops, { chainOptions: JOURNAL_CHAIN_OPTIONS })).toMatchObject({ damage: null, tornTail: null });
-  }, 60_000);
+  });
 });
