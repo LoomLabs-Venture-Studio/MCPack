@@ -7,7 +7,7 @@ import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirS
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
-import { createEvidenceDrain, evidenceMissingLine, readPosition } from '../src/evidence/drain.js';
+import { createEvidenceDrain, evidenceMissingLine, KEPT_FILE_READ_AGAIN_LINE, keptFileUnreadLine, readPosition } from '../src/evidence/drain.js';
 import { fileEvidenceSink } from '../src/evidence/file-sink.js';
 import type { EvidenceSink } from '../src/evidence/sink.js';
 import {
@@ -444,12 +444,17 @@ describe('a kept file away, damaged or unreadable when its evidence is due', () 
   });
 
   /** File operations whose `open` or `read` of the kept file fails while `on`, after `skip` that succeed. */
-  function unreadable(h: JournalHome, op: 'open' | 'read', skip = 0): { on: boolean; readonly raw: RawFs } {
+  function unreadable(h: JournalHome, op: 'open' | 'read', skip = 0): { on: boolean; hits: number; readonly raw: RawFs } {
     const fds = new Set<number>();
     let left = skip;
-    const fails = (which: string, ours: boolean): boolean => ours && fault.on && which === op && (left -= 1) < 0;
+    const fails = (which: string, ours: boolean): boolean => {
+      const now = ours && fault.on && which === op && (left -= 1) < 0;
+      if (now) fault.hits += 1;
+      return now;
+    };
     const fault = {
       on: true,
+      hits: 0,
       raw: {
         ...nodeRawFs,
         open: async (path: string, ...rest: never[]) => {
@@ -518,6 +523,43 @@ describe('a kept file away, damaged or unreadable when its evidence is due', () 
     fault.on = false;
     expect(await compactNow(store)).toMatchObject({ done: true });
     expect(setAside(h)).toEqual([]);
+    await store.close();
+  });
+
+  it.each(['open', 'read'] as const)('one passing I/O error (%s) while the gate runs, and no new evidence after it: it is said once, all of it is sent, and that is said once', async (op) => {
+    const { h, ids } = await due('waits');
+    const fault = unreadable(h, op);
+    fault.on = false;
+    const store = await opened(h, { fileOps: createFileOps(fault.raw) });
+    const unread = keptFileUnreadLine(op === 'open' ? 'EACCES' : 'EIO');
+    const got: string[] = [];
+    const lines: string[] = [];
+    const sink = {
+      name: 'collecting',
+      destination: 'test:kept',
+      write: async (batch: readonly EvidenceRecord[]) => (got.push(...batch.map((r) => r.decisionId)), { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }),
+      close: async () => undefined,
+    } as EvidenceSink;
+    const buffer = new EvidenceBuffer({ limitBytes: 1e9, log: (line) => lines.push(line) });
+    // A copy that takes the duty reads what it has to send from the files, as a sender does whose window is empty.
+    const duty = { held: false, lockHeld: true, fence: () => ({}) };
+    const drain = createEvidenceDrain({ store, sink, buffer, duty, sinkTimeoutMs: 30_000, gateNow: () => T0, delayMs: 1, pollMs: 20, sendIntervalMs: 0, backoffMs: { min: 5, max: 50 } });
+    const position = readPosition(await store.get('mcpack/sink'));
+    await buffer.start({ freeBytes: async () => 1e12, ackedEvidenceSeq: position.evidenceSeq });
+    try {
+      await drain.start(position);
+      fault.on = true;
+      duty.held = true;
+      await drain.dutyStarted();
+      // A failure since the duty was taken: one before it, in a poll, is no test of what comes after.
+      const { hits } = fault;
+      await vi.waitFor(() => expect(fault.hits).toBeGreaterThan(hits), { timeout: 60_000, interval: 1 });
+      fault.on = false;
+      await vi.waitFor(() => expect(drain.status().position.evidenceSeq).toBe(buffer.headEvidenceSeq), { timeout: 30_000 });
+    } finally {
+      await drain.stop();
+    }
+    expect([lines, got.slice(0, 2)]).toEqual([[unread, KEPT_FILE_READ_AGAIN_LINE], ids]);
     await store.close();
   });
 
@@ -877,6 +919,11 @@ describe("a kept file that isn't this journal's", () => {
         "See docs/journal.md (Evidence that can't be sent).",
     );
     expect(evidenceMissingLine(3, 3)).toMatch(/^MCPack: warning: evidenceSeq 3 won't be sent: /);
+    expect(keptFileUnreadLine('EIO')).toBe(
+      "MCPack: warning: journal.kept can't be read (EIO), and evidence the sink hasn't acknowledged is read from it. Nothing after that evidence is sent until it " +
+        "can be read; the gate tries again every few seconds and says when it goes on. See docs/journal.md (When journal.kept can't be read).",
+    );
+    expect(KEPT_FILE_READ_AGAIN_LINE).toBe('MCPack: journal.kept can be read again; sending evidence goes on.');
     expect(keptFileSetAsideLine('journal.kept-1700000000000')).toBe(
       "MCPack: warning: compaction renamed journal.kept to journal.kept-1700000000000, as it isn't known whether its evidence was sent. MCPack neither reads " +
         'nor deletes that file, deleted data in it included: check it, then move it away. See docs/journal.md (A kept file whose evidence may not be sent).',

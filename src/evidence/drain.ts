@@ -76,6 +76,7 @@
  * @since v2.0 (Phase 19)
  */
 import { refusedOnFence } from '../journal/duties.js';
+import { KeptFileUnreadableError } from '../journal/compaction.js';
 import { JournalFailedError } from '../journal/fileops.js';
 import type { JournalRecord } from '../journal/format.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, Versioned } from '../state/store.js';
@@ -358,6 +359,23 @@ export function evidenceMissingLine(from: number, through: number): string {
 }
 
 /**
+ * The operator line when the kept file, which has evidence still to be sent,
+ * can't be read while the gate runs **[DOCUMENTED]**: once, until
+ * {@link KEPT_FILE_READ_AGAIN_LINE}.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function keptFileUnreadLine(code: string): string {
+  return (
+    `MCPack: warning: journal.kept can't be read (${code}), and evidence the sink hasn't acknowledged is read from it. Nothing after that evidence is sent ` +
+    `until it can be read; the gate tries again every few seconds and says when it goes on. See docs/journal.md (When journal.kept can't be read).`
+  );
+}
+
+/** The operator line once that read worked again **[DOCUMENTED]**. @since v2.0 (Phase 22) */
+export const KEPT_FILE_READ_AGAIN_LINE = 'MCPack: journal.kept can be read again; sending evidence goes on.';
+
+/**
  * Resolves with the write's answer, or rejects past `ms` (the controller is
  * aborted then) or once the controller is aborted (20-11a: a sink that
  * ignores its signal holds no send; the stops still wait for the write
@@ -533,12 +551,12 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         const head = buffer.headEvidenceSeq;
         if (evidence.evidenceSeq <= head) continue;
         if (evidence.evidenceSeq > head + 1) {
+          // Until that is settled, this record isn't read: a look that fails is made again from before it.
+          cursor = measuredAt;
           if (await isGone(measuredAt, head, evidence.evidenceSeq)) nameMissing(head + 1, evidence.evidenceSeq - 1);
-          else if (readPosition(await store.get(SINK_POSITION_KEY)).evidenceSeq < evidence.evidenceSeq - 1) {
-            // It is there after all: read from before it again.
-            cursor = measuredAt;
-            return readNew();
-          }
+          // It is there after all: read from before it again.
+          else if (readPosition(await store.get(SINK_POSITION_KEY)).evidenceSeq < evidence.evidenceSeq - 1) return readNew();
+          cursor = seqOf(record);
           buffer.skip(evidence.evidenceSeq - 1);
         }
         const bytes = sizeOf(evidence);
@@ -579,6 +597,24 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       }
       if (records.length < READ_PAGE || from >= cursor) return;
     }
+  };
+
+  /** The read that last failed on the kept file, once that was said. */
+  let unread: (() => Promise<void>) | undefined;
+  /** Runs `read` ({@link readNew} or {@link refill}); says once that the kept file can't be read, and once that it can again. */
+  const reading = async (read: () => Promise<void>): Promise<void> => {
+    try {
+      await read();
+    } catch (error: unknown) {
+      if (error instanceof KeptFileUnreadableError && unread === undefined && sending() && !stopped && !final) {
+        unread = read;
+        buffer.say(keptFileUnreadLine(error.code));
+      }
+      throw error;
+    }
+    if (unread !== read) return;
+    unread = undefined;
+    buffer.say(KEPT_FILE_READ_AGAIN_LINE);
   };
 
   const failed = (): void => {
@@ -643,10 +679,17 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       await options.beforeSending?.();
       wasSending = true;
     }
-    if (window.length === 0 && (beyond || deadline !== undefined)) await refill();
+    // The backoff holds for a read that failed as for a write.
+    if (deadline === undefined && performance.now() < retryAfter) return false;
+    if (window.length === 0 && (beyond || deadline !== undefined)) {
+      await reading(refill).catch((error: unknown) => {
+        // There is still something to send: the next tries read it again, whether or not new evidence comes.
+        beyond = true;
+        throw error;
+      });
+    }
     if (window.length === 0) return false;
     if (deadline === undefined) {
-      if (performance.now() < retryAfter) return false;
       // Pacing: half a batch or more goes at once; less waits until a second has passed since the last write.
       const full = beyond || windowBytes >= DRAIN_BATCH_BYTES / 2;
       const remaining = sentAt + sendIntervalMs - performance.now();
@@ -746,7 +789,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       try {
         do {
           again = false;
-          await readNew();
+          await reading(readNew);
           if (!sending()) await adopt();
           while (!stopped && !final && (await send())) {
             // Keep sending while the sink keeps up.
