@@ -141,8 +141,8 @@ Usually nothing was recorded, and the hold is as it was. But when the disk or th
 |---|---|
 | `pending` | The decision isn't recorded, or not yet. Decide again. If the first decision is recorded meanwhile, it wins: the same decision again gets the hold's status, another one `already_decided`. |
 | `executing` | An approval was recorded or is about to be: yours, too late to run, or another approver's, which is running. Get the hold again in a few seconds; it can still go back to `pending`. |
-| `failed` | Your approval was recorded too late. The tool was not called, and the usage was given back. The approval is used up: the agent has to ask again. (`failed` is also how another approver's run ends when a tool without side effects returns an error. The view doesn't tell the two apart; the hold's `completed` evidence record has `call.not_sent` when nothing was sent.) |
-| `denied`, `refused`, or `approved` for a plan | The decision was recorded, and it stands. |
+| `failed` | Your approval was recorded too late. The tool was not called, and the usage is given back. The approval is used up: the agent has to ask again. If the copy stops before this is on disk, the hold becomes `uncertain` instead, still charged. (`failed` is also how another approver's run ends when a tool without side effects returns an error. The view doesn't tell the two apart; the hold's `completed` evidence record has `call.not_sent` when nothing was sent.) |
+| `denied`, `refused`, or `approved` for a plan | The decision was recorded, or is about to be. Until it is on disk, a crash of the copy that took it can put the hold back to `pending`, where another approver can approve it; deciding again can already answer with this status in that time. Get the hold again after a while: once the disk or the lock is free again and the status is still this, it stands. |
 | `completed` | Another approver's approval ran. |
 | `uncertain` | The copy that took the approval stopped before it could settle it, or another approver's run has no known outcome. It is a [dead letter](#dead-letters-and-the-override-role). |
 
