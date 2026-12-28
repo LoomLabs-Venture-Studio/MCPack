@@ -1,6 +1,6 @@
 {
   "name": "@llvs/mcpack-embeddings",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Local MiniLM embedding adapter for @llvs/mcpack",
   "license": "MIT",
   "author": "LoomLabs Venture Studio",
@@ -39,7 +39,7 @@
     "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "peerDependencies": {
-    "@llvs/mcpack": "^1.1.0"
+    "@llvs/mcpack": "^1.1.0 || ^2.0.0"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.0.0"

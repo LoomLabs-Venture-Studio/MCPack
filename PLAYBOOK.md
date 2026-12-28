@@ -107,6 +107,16 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 **Order from here (board, 2026-12-26):** the re-check of PR 2's two fixes (done); then PR 5c and PR 6 side by side; then the 21C contracts draft (estimate about $38 in agents, signed by the board before any code), while the 21B build goes on. The board also allowed the one sentence in `CLAUDE.md` about CI's durable speed test to follow the new rule once #27 merges.
 
+**Two more board decisions (2026-12-26, "ok on 1 and 2"):**
+1. **CI's durable speed test allows for the disk as it was during the run.** Today the allowance is 2 × `fsync_p99` from an idle disk before and after the session, so the job fails on unchanged code when the runner's disk slows in between. It changes D-19-08 for the `ci` profile only; the judged run on the board's machine (`board`) keeps it. Its own PR, estimated at $3 to $5. Acceptance criteria:
+   - [x] Each durable cell's limit is its ceiling (50 or 150 ms, unchanged) plus 2 × the disk's p99 during that cell's own runs.
+   - [x] **Only the disk widens it.** The journal's `flushP99Ms` runs from taking the lock to releasing it, so it holds MCPack's own work too and can't be used as it is. Two tests: a delay in `fsync` alone passes; the same delay in MCPack's own code under the lock fails.
+   - [x] A full run of the job fails when flushes or journal `fsync`s per call rise above a fixed limit for each cell, taken from recorded runs (0.031 flushes at 32 calls at once). A test doubles them. A run that can't be judged only reports them.
+   - [x] The log has one line for each cell with every repetition's figures (today they are spread over the progress lines).
+   - [x] `board` limits, verdicts and self-tests are unchanged; the self-test that stubs `fsync` still fails under `board`.
+   - [x] The comments in `ci.yml` and `latency-gated.ts`, and ADR-002's item 28, say the new rule.
+2. **A busy-server test before 2.0,** in Phase 22 (`ROADMAP.md`, success criterion 5), once remote tool servers work. A rough guess is $10 to $20.
+
 **Order from here (2026-12-27, replaces the one above):**
 1. A test on `main` that runs out of time on slow CI runners (`test/upstream-wire.test.ts`, HU-K2, the search for the longest session ID), in its own small PR ($1 to $3). Then #27, with `main` merged in.
 2. At the same time, one agent each (about $75 to $130 with item 1): PR 5c (Opus); PR 6 (Sonnet, with Opus QA); the 21C contracts draft (Opus); the damaged last batch of a large compaction snapshot (Opus; below, "Carried from QA"); the Phase 22 plan (Opus), so that its independent parts can start early. Item 1's test fix is Sonnet's.
