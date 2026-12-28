@@ -45,10 +45,11 @@
  * gets the current status, except a re-dispatch whose run was never sent: it
  * starts a new run. An answer that says what another action or run did (a
  * repeat's status, `already_decided`, `stale_execution`, `attempt_limit`,
- * `request_deleted`) waits until that is on disk, for at most the durable
- * wait, then it is `journal_unavailable` (`src/approvals/on-disk.ts`); the
- * views show the last state on disk. The action carries no request: any other
- * key, arguments included, is a `TypeError`.
+ * `request_deleted`, or a proof that can't be checked because the request is
+ * gone) waits until that is on disk, for at most the durable wait, then it is
+ * `journal_unavailable` (`src/approvals/on-disk.ts`); the views show the last
+ * state on disk. The action carries no request: any other key, arguments
+ * included, is a `TypeError`.
  *
  * **Records.** Every action, accepted or refused, writes a `dead_letter`
  * evidence record with the operator's keyed digest, role and kind, the
@@ -678,14 +679,19 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     return execution.outcome === 'running' ? 'stale_execution' : 'already_decided';
   };
 
-  /** Whether the tool's verifier confirms the proof; false without a verifier or without the request (its key). */
-  const verifyProof = async (holdId: string, read: DeadHold, proofRef: string, executionId: string): Promise<boolean> => {
+  const verifierOf = (tool: string): ProofVerifier | undefined =>
+    opts.proofVerifiers !== undefined && Object.hasOwn(opts.proofVerifiers, tool) ? opts.proofVerifiers[tool] : undefined;
+
+  /**
+   * Whether the tool's verifier confirms the proof; false without a verifier (ADR-003 RD-16). Undefined when there is
+   * one and it wasn't asked, because the request (its key) is gone or can't be read: that says nothing about the proof.
+   */
+  const verifyProof = async (holdId: string, read: DeadHold, proofRef: string, executionId: string): Promise<boolean | undefined> => {
     const tool = read.record.tool;
-    const verifiers = opts.proofVerifiers;
-    const verifier = verifiers !== undefined && Object.hasOwn(verifiers, tool) ? verifiers[tool] : undefined;
+    const verifier = verifierOf(tool);
     if (verifier === undefined) return false;
     const stored = await storedOf(holdId, read);
-    if (stored === undefined) return false;
+    if (stored === undefined) return undefined;
     return askProofVerifier(verifier, { tool, proofRef, idempotencyKey: stored.idempotencyKey, executionId }, opts.proofVerifierTimeoutMs);
   };
 
@@ -765,6 +771,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const status = callerStatusFor(opts.callerStatus, () => holds.now(), { timeoutMs: opts.callerStatusTimeoutMs });
     // A re-dispatch's new execution, named before its evidence is written.
     const newExecutionId = action.action === 'redispatch' ? `exe_${randomBytes(16).toString('base64url')}` : undefined;
+    // The verifier's answer, once it was asked: kept across the action's retries.
     let proof: boolean | undefined;
     for (let attempt = 0; attempt < DEAD_LETTER_ATTEMPTS; attempt += 1) {
       const now = holds.now();
@@ -795,7 +802,9 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       );
       const stale = repeat === undefined ? executionRefusal(record, action) : undefined;
       const requestKey = requestKeyOf(read.key);
-      const noRequest = action.action === 'redispatch' && (await store.get(requestKey, { fresh: true })) === undefined;
+      // A re-dispatch runs the stored request, and a proof is checked with its key.
+      const needsRequest = action.action === 'redispatch' || (action.proofRef !== undefined && proof === undefined && verifierOf(record.tool) !== undefined);
+      const noRequest = needsRequest && (await store.get(requestKey, { fresh: true })) === undefined;
       const spent = action.action === 'redispatch' && record.executions.length >= PERSISTED_LIMITS.attempts;
       // Each of these says what an earlier action or run did, so the batches it was read from must be on disk.
       if (repeat !== undefined || stale !== undefined || spent || noRequest) {
@@ -843,11 +852,10 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       if (action.action === 'settle_not_done') {
         // Proof counts only when the tool's verifier confirms it, asked once per action outside any write.
         if (action.proofRef !== undefined) proof ??= await verifyProof(ctx.holdId, read, action.proofRef, action.executionId);
-        const verified = action.proofRef === undefined ? undefined : proof === true;
-        const proofFields = verified === undefined ? {} : { proofVerified: verified };
+        const proofFields = proof === undefined ? {} : { proofVerified: proof };
         let rules = ['dead_letter.settled_not_done', 'dead_letter.proof_verified'];
         let override = {};
-        if (verified !== true) {
+        if (proof !== true) {
           // An override: only the tool's override role, only with a written reason.
           const reason = overrideReason(action.reason);
           if (deadLetterRule(record.tool)?.overrideRole !== actor.role || reason === undefined) {

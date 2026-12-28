@@ -577,9 +577,65 @@ describe("an answer about a dead letter's action", () => {
     copy.state.cut = true;
     void copy.store.commit({ put: { [requestKeyOf(holdKeyOf(keys.content, holdId))]: null } }).catch(() => undefined);
     expect(await copy.act(1, holdId, 'redispatch', run)).toEqual(UNAVAILABLE);
+    // The tool has no verifier, so what becomes of the request changes nothing for a proof.
+    expect(await copy.prove(2, holdId, run)).toEqual({ ok: false, reason: 'override_required' });
     expect((await copy.gate.approvals.deadLetter(operator(1), holdId))?.request).toMatchObject({ tool: TOOL });
     expect(await other.act(1, holdId, 'redispatch', run)).toMatchObject({ ok: true, status: 'executing' });
   }, TIMEOUT);
+
+  describe('a proof for an older run, while the settlement of the newest, which deletes the request, is queued', () => {
+    /** A dead letter with two uncertain runs; every copy has the verifier `proof`. */
+    const twoRuns = async (wait: number) => {
+      const d = deployment();
+      const proof = testProofVerifier('confirm');
+      const start = (ms: number) => d.start(ms, () => 'declined', { gate: { proofVerifiers: { [TOOL]: proof.verifier } } });
+      const [other, copy] = [await start(LONG), await start(wait)];
+      const holdId = await other.hold((await other.declare()).plan_handle);
+      expect(await other.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+      await other.gate.workIdle();
+      const older = (await other.record(holdId)).executions[0]!.id;
+      expect(await other.act(1, holdId, 'redispatch', older)).toMatchObject({ ok: true });
+      await other.gate.workIdle();
+      const { status, executions } = await other.record(holdId);
+      expect([status, ...executions.map((e) => e.outcome)]).toEqual(['uncertain', 'uncertain', 'uncertain']);
+      /** What the journal records of the settlements as not done: the first rule, and whether the proof was confirmed. */
+      const recorded = async () => {
+        const out: unknown[] = [];
+        for await (const [, { value }] of other.store.scan('evidence/', { fresh: true })) {
+          const { rulesFired, approval } = value as CallerEvidenceRecord;
+          if (approval?.decision === 'settle_not_done') out.push([rulesFired[0], approval.proofVerified]);
+        }
+        return out;
+      };
+      return { other, copy, holdId, older, newest: executions[1]!.id, proof, recorded };
+    };
+    const CONFIRMED = [['dead_letter.settled_not_done', true]];
+
+    it('journal_unavailable, and nothing is recorded about the proof; the next copy asks the verifier', async () => {
+      const { other, copy, holdId, older, newest, proof, recorded } = await twoRuns(SHORT);
+      copy.state.cut = true;
+      expect(await copy.act(1, holdId, 'settle_done', newest)).toEqual(UNAVAILABLE);
+      expect(await copy.prove(2, holdId, older)).toEqual(UNAVAILABLE);
+      expect(proof.calls).toHaveLength(0);
+      await copy.kill();
+      expect(await other.prove(2, holdId, older)).toEqual({ ok: true, status: 'uncertain' });
+      expect([proof.calls.length, await recorded()]).toEqual([1, CONFIRMED]);
+    }, TIMEOUT);
+
+    it('the verifier is asked once that settlement lost to another copy', async () => {
+      const { other, copy, holdId, older, newest, proof, recorded } = await twoRuns(LONG);
+      copy.state.cut = true;
+      const settled = copy.act(1, holdId, 'settle_done', newest);
+      await copy.queued(holdId);
+      const proved = copy.prove(2, holdId, older);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await other.act(2, holdId, 'redispatch', newest)).toMatchObject({ ok: true, status: 'executing' });
+      await other.gate.workIdle();
+      copy.state.cut = false;
+      expect([await settled, await proved]).toEqual([{ ok: true, status: 'uncertain' }, { ok: true, status: 'uncertain' }]);
+      expect([proof.calls.length, await recorded()]).toEqual([1, CONFIRMED]);
+    }, TIMEOUT);
+  });
 });
 
 /**
