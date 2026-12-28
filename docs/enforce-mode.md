@@ -244,7 +244,7 @@ Every other check fails closed. A file that may legitimately not exist and doesn
 | `owner` | A private path isn't the gate user's, or a trusted path (or a component above one) isn't root's; a private leaf is a link; a code-tree link leads out of the trusted roots; a private path is inside a code tree; a path or listing can't be read; on WSL a path is on Windows storage (`9p`, `drvfs`); the code trees hold more than 100,000 entries | |
 | `mode` | A private path has any group or other access (the journal's directories must be exactly 0700); a trusted path or component is writable by group or others (the sticky `/tmp` too); on macOS an ACL gives another user a right on a private path or a write-class right on a trusted one | |
 | `launcher` | `config.enforce` isn't given; the working directory isn't `launcher.cwd`; the command line differs from `launcher.command`; a Node option isn't on the [allow-list](#nodes-option-allow-list); the environment isn't exactly `launcher.env`; the script isn't an absolute path of a regular file | |
-| `upstream` | A proxy deployment without `upstreamCode`, or an upstream whose launch MCPack can't verify ([below](#a-proxy-upstreams-launch)) | `declared` when an upstream runs a [declared program](#declared-programs) and none failed |
+| `upstream` | A proxy deployment without `upstreamCode` (a [remote tool server](#a-remote-tool-server) needs none), or an upstream whose launch MCPack can't verify ([below](#a-proxy-upstreams-launch)) | `declared` when an upstream runs a [declared program](#declared-programs) or is a [remote tool server](#a-remote-tool-server), and none failed |
 | `sudo` | A grant lets another user run anything but `launcher.wrapper` with no arguments and none of the caller's environment as the gate's user; a launcher grant has no applicable `secure_path`; a line can't be judged ([the reader](#the-sudo-and-doas-reader)) | `declared`: a run-as list `ALL` or root, or `doas` `as root` (an administrator's right). `unreadable`: a file that exists and can't be read (the gate usually can't read `/etc/sudoers`, mode 0440 root), or a `sudoers:` source other than `files` |
 | `wsl` | The machine is WSL (a kernel release or `/proc/version` naming `WSL` or `microsoft`, a `WSLInterop` entry in `binfmt_misc`, or `/run/WSL`) and `windowsSideTrusted` isn't `true`; `/proc` can't be read | `declared`: WSL with `windowsSideTrusted` |
 | `developer_approver` | `config.developerApprover` is set. The option is inert in 2.0: enforce refuses to start with it, and a watch copy makes no holds, so it approves nothing. It is kept for 2.1's same-user work | |
@@ -385,7 +385,7 @@ declaredPrograms: [{
   - after an argument that is exactly `--`, nothing more is read this way (what follows is judged only as a standalone argument, as it always was). A separate `-I` `/x` was already two arguments, and `/x` is judged as one.
 - **Report:** when at least one upstream is judged this way and none fails, `upstream` is `declared`, **the operator's word, not MCPack's**. It lets an enforce start go ahead. The detail text is `upstream "<id>" runs <program>, which the operator vouches for (config.enforce.declaredPrograms)`.
 - **Where an auditor sees it.** The startup line shows only `upstream declared`, as it shows `wsl declared`. `metrics().copy.enforcement` and the writer record's `enforcement` don't list `upstream` among the failures. The detail is printed nowhere else in 2.0, and `mcpack enforce check` doesn't run `upstream`. The declaration is in the sealed configuration: `config.enforce` is part of the fingerprint, so a deployment that declares a program is a different configuration from one that doesn't, and an auditor reads `declaredPrograms` in the gate's root-owned config.
-- **A bad entry refuses startup**, naming it: an upstream declared twice, `declaredPrograms` without `config.upstreams`, an `upstream` that is no entry's `id`.
+- **A bad entry refuses startup**, naming it: an upstream declared twice, `declaredPrograms` without `config.upstreams`, an `upstream` that is no entry's `id` or that MCPack reaches by URL.
 
 **What a declaration doesn't check:**
 
@@ -402,17 +402,67 @@ python3 -c 'import sys; print(sys.path)'
 
 A Python-aware form that finds the interpreter and its packages itself isn't built; a declared Python program runs in enforce mode as `declared`.
 
+## A remote tool server
+
+> **Not switched on yet.** MCPack still refuses `transport: 'http'` ([proxy mode](proxy.md#not-in-this-release)). This is what enforce mode will do for such an upstream, an MCP server that MCPack reaches by an `https://` URL and doesn't start.
+
+MCPack can't check what such a server runs, so the `upstream` check reports `declared`, never `pass`, and `upstreamCode` isn't needed. Each start prints this on stderr before it sends the server anything, also when the start then fails:
+
+```
+MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, or whether an agent can call it without the gate. See docs/enforce-mode.md.
+```
+
+**What nothing here can judge:**
+
+- which code the server runs, who controls it, and whether it changes;
+- which user it runs as;
+- whether the agent can reach it some other way (the login test below finds some mistakes);
+- whether opening a session or listing its tools has side effects. MCPack does both at every start.
+
+**Its files.** Each `secretHeaders` file and its directory are in the private set: the gate user's, with no group or other access, under directories nobody else can write. `caFile` is in the trusted set: root's, like every directory above it, and not a symbolic link. `owner` and `mode` judge them before the gate reads them. The gate's own read, in both modes, then refuses a link, a file that isn't a regular one, and a wrong owner or mode again (for `caFile` alone it accepts root or the gate's user).
+
+### The login test
+
+A server that accepts calls without the right credential can be called around the gate. So at each start, before the real session opens, MCPack sends it two `initialize` requests: one without the secret headers, and one with a random value in each. Both carry the plain `headers`, and neither has the real credential. **The server must answer HTTP 401 or 403 to both.** The first request that gets another answer, or none, ends the test, and a session it opened is ended with one `DELETE`.
+
+**On this machine** means the address the connection really has, not the name: a loopback or unspecified address, the connection's own local address, or any address of the machine's network interfaces.
+
+| | On this machine | Elsewhere |
+|---|---|---|
+| No `secretHeaders` | The start is refused, with nothing sent | A warning, once the session has opened |
+| The test fails or gets no answer | The start is refused | A warning |
+| The test passes | Starts | Starts |
+
+```
+MCPack: upstream "<id>" runs on this machine and config.upstreams[0].secretHeaders isn't given: any local user, an agent included, could call it without the gate. See docs/enforce-mode.md.
+MCPack: upstream "<id>" runs on this machine and didn't refuse a request <without a credential or with a wrong credential> (it must answer HTTP 401 or 403): any local user, an agent included, could call it without the gate. See docs/enforce-mode.md.
+MCPack: upstream "<id>" didn't refuse a request <without a credential or with a wrong credential>: an agent that can reach it may be able to go around the gate. See docs/enforce-mode.md.
+```
+
+The first two are refusals, the third is the warning. **Someone has to read the warning:** the gate runs.
+
+The address is checked again on every later connection. If the server didn't pass the test and its name now leads to this machine, nothing is sent, and the call is answered as not sent.
+
+**What the test misses:**
+
+- a server that checks the credential when a session opens, but not on each call;
+- another, unprotected way into the same server;
+- a server in a container reached by the container's own address, or behind a router's or load balancer's address: it looks like another machine. Publish the container's port on `127.0.0.1` and use that address;
+- an agent that has a valid credential of its own.
+
+**What it costs.** The test, the session and the tool list share 30 seconds. A server that stays silent instead of refusing uses that time up, and the start is refused, wherever the server is; a lower `idleTimeoutMs` ends the wait sooner. Each start makes one login attempt with a wrong credential, which some services count. In watch mode the test doesn't run and no address is checked, because there the agent usually shares the gate's user.
+
 ## `mcpack enforce check`
 
 A dry run of the file and account checks for one gate user, to run before the first start:
 
 ```
 mcpack enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>] [--manifest <file>]
-                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--json]
+                     [--wrapper <file>] [--service-file <file>] [--script <file>] [--upstream-code <p>]... [--path <p>]... [--ca <file>] [--json]
 ```
 
 - **Which user it judges.** Without `--gate-user`, the user running it, which must not be root (`root` fails). With `--gate-user`, that account, whoever runs the command: `root` judges its ID, `privileges` its groups (`id -Gn <user>`), `owner` and `mode` its ID, `sudo` the grants that let another user run as it. The capability sets belong to a process, so for another account they're `not run here`.
-- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree) and `--upstream-code` are trusted. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
+- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must not be a link; give its credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
 - **What it can't run:** `ancestor_user`, `launcher`, `upstream`, `developer_approver` and `declaration` are about the gate's own process and configuration. It prints them as `not run here`, a word only this command prints.
 - **It reads declarations from `config.enforce` only, and has no flag to give one.** So on WSL `wsl` fails there unless the configuration the gate reads declares `windowsSideTrusted`.
 - **Unprivileged, `sudo` reads `unreadable`.** The gate's user (and any ordinary user) can't read `/etc/sudoers`. `unreadable` is listed and isn't a failure. Run as root, it reads `sudoers`. `--policy-root <dir>` reads `sudoers`, its includes, `doas.conf`, `nsswitch.conf` and `sudo.conf` from `<dir>/etc/` instead, to audit a staged policy, and must name an existing directory.
@@ -538,7 +588,7 @@ Enforce mode, every check passed (the `declared` and `unreadable` items are name
 MCPack: enforce mode: the separate-OS-user check passed: root pass; privileges pass; ancestor_user pass; owner pass (12 paths); mode pass; launcher pass; upstream pass; sudo unreadable (config.enforce.declaration covers it); wsl pass; developer_approver pass; declaration pass. Tamper alarm: remote.
 ```
 
-`Tamper alarm:` is `remote`, `local (not off-machine)` or `none`. A local store never counts as off-machine, and no store changes the mode. An `upstream` that was judged under `declaredPrograms` prints `upstream declared`, and `wsl` with `windowsSideTrusted` prints `wsl declared`.
+`Tamper alarm:` is `remote`, `local (not off-machine)` or `none`. A local store never counts as off-machine, and no store changes the mode. An `upstream` that was judged under `declaredPrograms`, or that is a remote server, prints `upstream declared`, and `wsl` with `windowsSideTrusted` prints `wsl declared`.
 
 Enforce mode, a failed check, in the order of the table above (startup is refused and nothing was started or read):
 

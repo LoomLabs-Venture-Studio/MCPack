@@ -5,6 +5,8 @@ import { escapeForDisplay } from './display.js';
 import { has, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
 import type { HttpUpstream } from './http-upstream.js';
 import { createHttpBackend } from './http-backend.js';
+import { remoteServerLine } from './http-login.js';
+import { modeOf } from './enforce/config.js';
 import { launchSensitive } from './enforce/names.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
@@ -525,12 +527,21 @@ export interface ProxyInternals extends AssembleInternals {
 
 /**
  * {@link startProxy} for an HTTP upstream, after the check (21B contracts §5.7, steps 3 to 8). The files are read once,
- * where `secretFiles` are, and their bytes are kept until the fingerprint and the binding are made, then zeroed.
+ * where `secretFiles` are, and their bytes are kept until the fingerprint and the binding are made, then zeroed. In
+ * enforce mode the operator line about a remote server is printed before anything is sent to it (§5.1), on stderr:
+ * stdout is the protocol's.
  */
 async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, internal: ProxyInternals): Promise<MCPackServer> {
   const files = readHttpUpstreamFiles(upstream);
+  const log = internal.evidenceIo?.log ?? ((line: string) => console.error(line));
+  const enforce = modeOf(snapshot) === 'enforce';
   try {
-    const proxied = await createHttpBackend(upstream, files, { identity: PROXY_CLIENT_INFO, peerMissing: PROXY_PEER_MISSING });
+    if (enforce) log(remoteServerLine(upstream.id));
+    const proxied = await createHttpBackend(upstream, files, {
+      identity: PROXY_CLIENT_INFO,
+      peerMissing: PROXY_PEER_MISSING,
+      ...(enforce ? { enforce: { log } } : {}),
+    });
     try {
       const assembled = assemble(snapshot, {
         ...internal,

@@ -14,6 +14,7 @@ import { ProtocolError } from '@modelcontextprotocol/server';
 import type { Client } from '@modelcontextprotocol/client';
 import { MAX_TOOL_LIST_PAGES, connectClientBackend, loadClientClass } from './backend.js';
 import type { ClientBackend } from './backend.js';
+import { LoginGuard } from './http-login.js';
 import type { HttpUpstream, HttpUpstreamFiles } from './http-upstream.js';
 import type { HttpRoute } from './manifest/manifest.js';
 import { UpstreamHttpTransport, UpstreamNotSentError, UpstreamUnknownError } from './transport/upstream-http.js';
@@ -26,7 +27,7 @@ import type { ToolDefinition } from './types.js';
  */
 export const HTTP_PROTOCOL_VERSIONS: readonly string[] = Object.freeze(['2025-06-18', '2025-03-26']);
 
-/** The handshake and every page of the tool list together (§2.6). */
+/** In enforce mode the login test, then the handshake and every page of the tool list: all together (§2.6). */
 export const HTTP_STARTUP_MS = 30_000;
 
 /** All pages of one tool list together (§2.6): their size as JSON, and how many tools. */
@@ -127,7 +128,8 @@ async function strictToolList(inner: Client, id: string): Promise<ToolDefinition
 
 /**
  * Connect to `upstream` with the files already read from it: the handshake and the whole tool list within
- * {@link HTTP_STARTUP_MS}, then wrap mode's client half ({@link connectClientBackend}) for the calls. Any refusal
+ * {@link HTTP_STARTUP_MS}, then wrap mode's client half ({@link connectClientBackend}) for the calls. In enforce mode
+ * the login test comes first, and every connection keeps the address rule (`src/http-login.ts`). Any refusal
  * closes the transport. The credential stays in the transport for the life of the backend.
  */
 export async function createHttpBackend(
@@ -138,6 +140,8 @@ export async function createHttpBackend(
     readonly identity: { readonly name: string; readonly version: string };
     readonly peerMissing: string;
     readonly importClient?: () => Promise<unknown>;
+    /** Enforce mode, with the operator log: absent in watch mode, where neither the login test nor the address rule runs. */
+    readonly enforce?: { readonly log: (line: string) => void };
   },
 ): Promise<HttpBackend> {
   const ClientClass = await loadClientClass(opts.importClient, opts.peerMissing);
@@ -148,26 +152,32 @@ export async function createHttpBackend(
     // Always an own member, `undefined` without one: the transport reads it, and would send an inherited one.
     scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
   }));
+  const guard = Object.hasOwn(opts, 'enforce')
+    ? new LoginGuard(upstream, { ca: files.ca, identity: opts.identity, protocolVersion: HTTP_PROTOCOL_VERSIONS[0]!, log: opts.enforce!.log })
+    : undefined;
   const transport = new UpstreamHttpTransport({
     url: upstream.url,
     headers: upstream.headers,
     secretHeaders,
     ...(files.ca === undefined ? {} : { ca: files.ca }),
     idleTimeoutMs: upstream.idleTimeoutMs,
+    ...(guard === undefined ? {} : { allowPeer: guard.allowPeer }),
   });
   const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
-  const connecting = connectClientBackend(inner, transport, {
-    noTools: `MCPack: no tools found on upstream ${q(id)}.`,
-    defaultServerInfo: opts.identity,
-    // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.
-    connectError: (error) =>
-      handshakeFailure(
-        id,
-        secretHeaders.length > 0,
-        error instanceof UpstreamNotSentError && inner.getServerVersion() !== undefined ? new UpstreamUnknownError() : error,
-      ),
-    listTools: (client) => strictToolList(client, id),
-  });
+  const connect = (): Promise<ClientBackend> =>
+    connectClientBackend(inner, transport, {
+      noTools: `MCPack: no tools found on upstream ${q(id)}.`,
+      defaultServerInfo: opts.identity,
+      // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.
+      connectError: (error) =>
+        handshakeFailure(
+          id,
+          secretHeaders.length > 0,
+          error instanceof UpstreamNotSentError && inner.getServerVersion() !== undefined ? new UpstreamUnknownError() : error,
+        ),
+      listTools: (client) => strictToolList(client, id),
+    });
+  const connecting = guard === undefined ? connect() : guard.test().then(connect);
   let timer: NodeJS.Timeout | undefined;
   const tooSlow = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(refusal(id, ' did not finish its handshake and tool list within 30 s.')), HTTP_STARTUP_MS);
@@ -175,11 +185,13 @@ export async function createHttpBackend(
   let built: ClientBackend;
   try {
     built = await Promise.race([connecting, tooSlow]);
+    guard?.opened();
   } catch (error: unknown) {
     // Ends every exchange, so a start that was too slow fails too; its own refusal is not used.
     connecting.catch(() => undefined);
+    guard?.stop();
     await transport.close();
-    throw error;
+    throw guard?.refusal() ?? error;
   } finally {
     clearTimeout(timer);
   }
