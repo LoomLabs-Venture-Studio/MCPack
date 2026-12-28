@@ -25,6 +25,8 @@ One directory per deployment, given as `journal.dir` (§6). It is created with m
   journal                           the journal: state and evidence, append-only (§2)
   journal.kept                      only during compaction: the replaced journal, until the checkpoint
                                     store acknowledges the restatement or the raw-data deadline passes
+  journal.kept-<unix ms>            only after a compaction met a journal.kept whose evidence may not be sent:
+                                    the operator's to check and move away (added 2026-12-28, PR #42)
   journal.damaged-<unix ms>         only after `mcpack journal restore`: the damaged file, kept for forensics
   quarantine/                       (0700) bytes cut from the journal
     torn-<first seq>-<unix ms>.bin      a torn tail repaired at startup

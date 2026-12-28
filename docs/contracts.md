@@ -1704,8 +1704,14 @@ MCPack writes operator lines to stderr, each starting `MCPack: `. Software shoul
 | A watch copy's approver listener (§7.2), once per copy | `MCPack: watch mode: the approver listener doesn't listen; a watch copy approves nothing.` |
 | The separate-OS-user check's report (§13.4), once per copy | `MCPack: enforce mode: the separate-OS-user check passed: …`; `MCPack: watch mode (config.enforce isn't given): this copy records what enforce mode would do and blocks nothing on risk. …` |
 | A kept file past its deadline | `MCPack: warning: compaction's kept file (journal.kept) is past its raw-data deadline, but the evidence sink has acknowledged evidence only through … of the … it holds; …` |
+| An empty or missing journal beside a kept file (a startup refusal; added 2026-12-28, as are the rows below) | `MCPack: the journal is empty, but its journal.kept (the journal from before the last compaction) is there, so this isn't a first start and the gate won't start: …` (or `… is missing, …`) |
+| A kept file that can't be read (a startup refusal) | `MCPack: journal.kept (the journal from before the last compaction) is there but can't be read (EACCES), so it isn't known whether its evidence was sent, and the gate won't start. Make it readable and start again, or, to go on without the evidence in it, move it out of the journal directory and keep it. …` |
+| A kept file whose compaction record an accepted truncation cut, once | `MCPack: warning: the journal lost the record of its last compaction (an accepted truncation), so it isn't known whether the evidence in journal.kept was sent. The file stays until the evidence sink has all of it: what the sink had not acknowledged by that compaction is sent from it, as far as it can be read. …` |
+| A kept file whose evidence may not be sent, at each start | `MCPack: warning: it isn't known whether the evidence in journal.kept was sent: the file isn't the journal that this one's last compaction replaced, or it is damaged, or it was away or damaged when its evidence was due. It stays; the next compaction renames it journal.kept-<unix ms>. …` |
+| Such a file renamed (at run time) | `MCPack: warning: compaction renamed journal.kept to journal.kept-1700000000000, as it isn't known whether its evidence was sent. MCPack neither reads nor deletes that file, deleted data in it included: check it, then move it away. …` |
+| Evidence that can't be sent, at each start until the sink has acknowledged something after it | `MCPack: warning: evidenceSeq 41 to 62 won't be sent: nothing records that the evidence sink acknowledged it, and it couldn't be read from the journal or from journal.kept (missing, damaged, another journal's, or begun after it). Sending goes on at evidenceSeq 63. Check whether the sink has what is before it. …` |
 
-The last two lines of the table are the kept file's (compaction's replaced journal, `journal.kept`).
+The kept file is compaction's replaced journal, `journal.kept`; `journal.md` says what to do about each of its lines.
 
 ### 13.3 CLI exit codes **[PUBLIC, STABLE]**
 

@@ -299,7 +299,7 @@ It ends by itself when the sink acknowledges enough or the disk has room again. 
 |---|---|
 | `profile` | The evidence profile: `minimal`, `facts` or `raw` (from the manifest) |
 | `headEvidenceSeq` | The last evidence record the drain has read from the journal |
-| `ackedThroughEvidenceSeq` | The last evidence record the sink acknowledged, as recorded |
+| `ackedThroughEvidenceSeq` | The last evidence record the sink acknowledged, as recorded, or the last one skipped because it [can't be sent](journal.md#evidence-that-cant-be-sent) |
 | `bufferBytes`, `bufferLimitBytes` | The buffer and its limit |
 | `atLimit` | True while records that start something can't be written (D9) |
 | `sinkWrites`, `sinkFailures` | Sink calls that were acknowledged, and that failed (threw, timed out or acknowledged nothing new) |
