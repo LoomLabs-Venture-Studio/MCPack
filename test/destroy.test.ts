@@ -712,11 +712,9 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       keys: other.keys,
       journalIo: { locks: { ...own, tryExclusive: (name) => !(lock.cut && name === 'write') && own.tryExclusive(name) } },
     });
-    d.tools.slowGate = latch();
-    const answer = call(d, 'slow');
-    await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1), { timeout: 30_000 });
-    lock.cut = true;
-    expect(textOf(await answer)).toMatch(/^Outcome unknown: /);
+    // Cut as the tool is called: its reservation is on disk, and the record of its timeout, 50 ms later, can't be.
+    d.tools.slowGate = { ...latch(), enter: () => void (lock.cut = true) };
+    expect(textOf(await call(d, 'slow'))).toMatch(/^Outcome unknown: /);
     expect(d.started.journal!.store()!.journalMetrics().durableTimeouts).toBeGreaterThan(0);
     // The other copy writes the call's operation first, so the waiting batch has lost and must be made again.
     const store = other.started.journal!.store()!;
