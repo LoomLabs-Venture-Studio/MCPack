@@ -550,6 +550,8 @@ describe('catch-up puts a copy in the failed state', () => {
     };
     for (const format of [1, 2]) {
       const batch = await nextBatch(s.path, format);
+      // The padding never completes the batch: its last byte is the end of a record's JSON.
+      expect(batch.at(-1)).not.toBe(0);
       // Every length up to the whole header, then steps through the payload, and all but the last byte.
       for (let n = 0; n < batch.length; n = n < 48 ? n + 1 : n === batch.length - 1 ? batch.length : Math.min(n + 41, batch.length - 1)) {
         expect(await showing(batch, n)).toBe(1);
@@ -558,9 +560,17 @@ describe('catch-up puts a copy in the failed state', () => {
       truncateSync(s.path, size);
     }
     const newer = await nextBatch(s.path, 3);
-    for (let n = 0; n < 44; n += 1) {
-      expect(await showing(newer, n)).toBe(1);
-      expect(await showing(newer, n, newer.length - n)).toBe(1);
+    // A header's last bytes are of its checksum, so they can be NUL (about 1 batch in 256): one batch here always ends so.
+    let endsInNul = newer;
+    for (let time = 1n; endsInNul[43] !== 0; time += 1n) endsInNul = withHeader(newer, { time });
+    for (const batch of [newer, endsInNul]) {
+      // With padding, the header is cut only up to its last byte that isn't NUL: past it, the NULs complete it.
+      let last = 43;
+      while (batch[last] === 0) last -= 1;
+      for (let n = 0; n < 44; n += 1) {
+        expect(await showing(batch, n)).toBe(1);
+        if (n <= last) expect(await showing(batch, n, batch.length - n)).toBe(1);
+      }
     }
     // A header whose checksum is valid but whose format is none this or a newer version writes is no newer MCPack's.
     expect(await showing(withHeader(newer, { format: 0 }), newer.length)).toBe(1);
