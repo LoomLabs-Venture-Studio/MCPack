@@ -455,7 +455,7 @@ describe('the binding itself', () => {
     expect([none.current, none.compare(null), none.compare(undefined), none.compare(made)]).toEqual([null, 'same', 'same', 'changed']);
   });
 
-  it('AC7: the stdio fingerprint has a pinned value (main at b50028e's, less identity.allowStaticOverHttp)', () => {
+  it('AC7: the stdio fingerprint has a pinned value (the one from main at b50028e, less identity.allowStaticOverHttp)', () => {
     const from = { config: {}, roles: undefined, identity: { issuers: new Map(), resources: {}, authorizationServers: [] }, toolSource: source } as unknown as FingerprintSource;
     expect(configFingerprint(from, rings(C1), options())).toBe('sha384:591c48d24dd9ab4db48df158ddd3a616839c1e5f53ec130341225911f50dc61e05a33afa913f3121e84e0ad178910b82');
   });
