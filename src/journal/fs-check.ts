@@ -5,7 +5,8 @@
  * On Linux, `statfs(2)`'s `f_type` names the filesystem:
  * - **Refused:** network and virtual filesystems, where locks and flushes
  *   aren't reliable: NFS, SMB, CIFS, SMB2, 9p (which includes the Windows
- *   drives WSL2 mounts under `/mnt`), FUSE, Ceph and AFS.
+ *   drives WSL2 mounts under `/mnt`), FUSE, Ceph, AFS, and Docker Desktop's
+ *   shared folders (`fakeowner`; locks on them got stuck).
  * - **Refused unless a test asks:** tmpfs and ramfs, which are lost at reboot
  *   (ramfs added by the CTO at the 19-03 review).
  * - **Warned:** overlayfs, a container's writable layer, usually lost on
@@ -14,7 +15,10 @@
  *
  * The magic numbers are `linux/magic.h`'s, checked against the header in
  * plan 19-03. AFS has two there: `AFS_SUPER_MAGIC` and kAFS's
- * `AFS_FS_MAGIC`; both are refused.
+ * `AFS_FS_MAGIC`; both are refused. `fakeowner` is Docker Desktop's own
+ * filesystem and not in that header: its number was measured with `statfs` on
+ * a Mac folder shared into a container (Docker Desktop 29.9.3, kernel
+ * 7.0.14-linuxkit).
  *
  * Elsewhere (macOS) `statfs` gives no usable type, so nothing is checked and
  * the docs say network filesystems are unsupported (ADR-001 §4.3).
@@ -25,7 +29,7 @@ import { dirname } from 'node:path';
 import type { FileOps } from './fileops.js';
 
 /**
- * `f_type` values from `linux/magic.h`.
+ * `f_type` values from `linux/magic.h`, and Docker Desktop's `fakeowner`.
  *
  * @since v2.0 (Phase 19)
  */
@@ -39,6 +43,7 @@ export const FS_MAGIC = Object.freeze({
   CEPH_SUPER_MAGIC: 0x00c36400,
   AFS_SUPER_MAGIC: 0x5346414f,
   AFS_FS_MAGIC: 0x6b414653,
+  FAKEOWNER_MAGIC: 0x6a656a63,
   TMPFS_MAGIC: 0x01021994,
   RAMFS_MAGIC: 0x858458f6,
   OVERLAYFS_SUPER_MAGIC: 0x794c7630,
@@ -55,6 +60,7 @@ const REFUSED: ReadonlyMap<number, string> = new Map([
   [FS_MAGIC.CEPH_SUPER_MAGIC, 'Ceph'],
   [FS_MAGIC.AFS_SUPER_MAGIC, 'AFS'],
   [FS_MAGIC.AFS_FS_MAGIC, 'AFS'],
+  [FS_MAGIC.FAKEOWNER_MAGIC, 'Docker Desktop shared folder, fakeowner; a named volume works'],
 ]);
 
 /** The §11.1 refusal for a network or virtual filesystem. */

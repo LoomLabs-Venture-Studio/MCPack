@@ -39,7 +39,7 @@
  * **The durable wait** (D-19-11): a durable batch not on disk within
  * `durableWaitTimeoutMs` (lock wait, write and `fsync`) answers
  * `durable_timeout`. It stays queued; if it lands later, `onLate` runs and
- * what it reserved stays charged.
+ * what it reserved stays charged; if it fails later, `onLost` runs.
  *
  * **Opening** (ADR-001 §4.5; D-19-18): under the write lock, recovery (19-04)
  * reads the journal, observing every batch header time on the gate clock
@@ -73,7 +73,8 @@
  * `fsync`, a catch-up that finds damage other than a torn tail (a forged line
  * whose chain link is wrong, T-J1), a batch under this copy's own writer
  * number that it didn't write (T-J3), a journal shorter than what this copy
- * read, or a changed hash setting. The copy keeps (or takes) the write lock.
+ * read, a batch of a newer journal format, or a changed hash setting. The
+ * copy keeps (or takes) the write lock.
  *
  * **Generations** (ADR-001 §4.7 item 10): a `writer` record with a higher
  * generation, read while catching up, is reported once
@@ -764,6 +765,7 @@ interface QueuedBatch {
   readonly durable: boolean;
   readonly queuedAt: number;
   readonly onLate: (() => void) | undefined;
+  readonly onLost: ((conflict: string) => void) | undefined;
   /** Settled for the caller: written, failed or timed out. */
   settled: boolean;
   timedOut: boolean;
@@ -1072,7 +1074,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (failure.crossCopy === true) metrics.conflicts.crossCopy += 1;
       else countConflict(failure.conflict);
     }
-    if (batch.settled) return;
+    if (batch.settled) {
+      if (batch.timedOut) batch.onLost?.(failure.kind === 'conflict' ? failure.conflict : 'journal_failed');
+      return;
+    }
     batch.settled = true;
     if (failure.kind === 'conflict') batch.resolve(conflict(failure.conflict));
     else batch.reject(failure.error);
@@ -1176,6 +1181,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       durable: opts.durable !== false,
       queuedAt: timer(),
       onLate: opts.onLate,
+      onLost: opts.onLost,
       settled: false,
       timedOut: false,
       timer: undefined,
@@ -1455,6 +1461,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   let lockedCatchUp: Promise<unknown> | null = null;
   const beforeWrite = (): Promise<readonly PreparedRecord[]> => {
     const run = serial(async (): Promise<readonly PreparedRecord[]> => {
+      // A fresh read stopped this copy while this catch-up waited its turn: nothing is read, repaired or written after it.
+      if (writer!.failure !== null) throw writer!.failure.error;
       touched = new Set();
       knownHead = headSeq;
       let gap: GapInput | null;
