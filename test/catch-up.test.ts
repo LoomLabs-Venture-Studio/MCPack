@@ -472,13 +472,13 @@ describe('catch-up puts a copy in the failed state', () => {
   });
 
   /** The next batch of `path`'s journal, correctly chained, its header naming `format`: a newer MCPack's when above 2. */
-  const nextBatch = async (path: string, format: number, value: unknown = 2): Promise<Uint8Array> => {
+  const nextBatch = async (path: string, format: number, value: unknown = 2, writer = 99): Promise<Uint8Array> => {
     const report = await inspectJournal(path, createFileOps());
     const clock = createGateClock();
     if (report.maxTime !== null) clock.observe(report.maxTime);
     const chain = (await recover(path, createFileOps())).chain;
-    const sealed = chain.seal([prepareRecord({ kind: 'state', key: 'k', value }, 'sha384')], { time: clock.now(), writer: 99 });
-    const bytes = encodeBatch({ writer: 99, firstSeq: report.headSeq + 1, time: clock.now(), frames: sealed.records.map((r) => encodeRecord(r)) });
+    const sealed = chain.seal([prepareRecord({ kind: 'state', key: 'k', value }, 'sha384')], { time: clock.now(), writer });
+    const bytes = encodeBatch({ writer, firstSeq: report.headSeq + 1, time: clock.now(), frames: sealed.records.map((r) => encodeRecord(r)) });
     return withHeader(bytes, { format });
   };
   const newerText = (format: number): string =>
@@ -643,6 +643,74 @@ describe('catch-up puts a copy in the failed state', () => {
       expect((await a.store.readAfter(0)).length).toBe((await b.store.readAfter(0)).length);
       await a.store.close();
     }
+  });
+
+  const stops = ['a damaged batch', 'a batch in its own name', 'a disk error', 'a newer first batch'] as const;
+  for (const stop of stops) {
+    it(`${stop} in a file that replaced the journal stops the copy, in an unlocked read or under the lock; it still reads the records of the file its view is of`, async () => {
+      for (const locked of [false, true]) {
+        const s = await shared();
+        let failing: number | undefined;
+        const fileOps: FileOps = {
+          ...s.fileOps,
+          readAt: async (fd, into, at) => {
+            if (failing !== undefined && at >= failing) throw Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+            return s.fileOps.readAt(fd, into, at);
+          },
+        };
+        const a = await s.open(1, { fileOps });
+        const b = await s.open();
+        expect(await a.store.commit({ put: { mine: 1 } })).toEqual(OK);
+        expect(await b.store.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1e9 } } })).toEqual(OK);
+        for (let i = 0; i < 3; i += 1) expect(await b.store.commit(withRecords({ put: { [`k${i}`]: i } }, { evidence: [sampleEvidence(`dec_${i}`)] }))).toEqual(OK);
+        await a.store.catchUp();
+        const old = await a.store.readAfter(0);
+        a.locks.paused = locked;
+        const queued = locked ? a.store.commitQueued({ put: { z: 1 } }) : undefined;
+        if (queued !== undefined) await vi.waitFor(() => expect(a.locks.pausedTries).toBeGreaterThan(0));
+        expect(await b.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+        const whole = await b.store.readAfter(0);
+        const size = statSync(s.path).size;
+        const next = await nextBatch(s.path, 2, 2, stop === 'a batch in its own name' ? a.store.writerNumber! : 99);
+        if (stop === 'a damaged batch') appendFileSync(s.path, Buffer.concat([next, next]));
+        else if (stop === 'a newer first batch') writeFileSync(s.path, withHeader(readFileSync(s.path), { format: 3 }));
+        else appendFileSync(s.path, next);
+        if (stop === 'a disk error') failing = size;
+
+        a.locks.paused = false;
+        if (queued === undefined) await a.store.catchUp();
+        else await expect(queued.durable).rejects.toThrow();
+        failing = undefined;
+        expect(a.store.journalMetrics().state).toBe('failed');
+        const left = await a.store.readAfter(0);
+        expect(left.slice(0, whole.length)).toEqual(stop === 'a newer first batch' ? old.slice(0, whole.length) : whole);
+        expect((await a.store.get('mine'))?.value).toBe(1);
+        await a.store.close();
+      }
+    });
+  }
+
+  it('a replaced file whose old descriptor can not be closed is followed all the same', async () => {
+    const s = await shared();
+    let failed = 0;
+    let failing = false;
+    const close = async (fd: number): Promise<void> => {
+      await s.fileOps.close(fd);
+      if (!failing) return;
+      failed += 1;
+      throw Object.assign(new Error('EIO: i/o error, close'), { code: 'EIO' });
+    };
+    const a = await s.open(1, { fileOps: { ...s.fileOps, close } });
+    const b = await s.open();
+    expect(await b.store.commit(withRecords({ put: { k: 1 } }, { evidence: [sampleEvidence('dec_k')] }))).toEqual(OK);
+    await a.store.catchUp();
+    expect(await b.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    failing = true;
+    await a.store.catchUp();
+    failing = false;
+    expect(failed).toBe(1);
+    expect(a.store.journalMetrics().state).toBe('ok');
+    expect(await a.store.readAfter(0)).toEqual(await b.store.readAfter(0));
   });
 
   it('22-14: a new file whose first batch is not whole yet still drops the view: it is of the file that was replaced', async () => {

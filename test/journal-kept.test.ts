@@ -563,13 +563,15 @@ describe('a kept file away, damaged or unreadable when its evidence is due', () 
     await store.close();
   });
 
+  const step = (): { readonly done: () => void; readonly reached: Promise<void> } => {
+    let done = (): void => undefined;
+    const reached = new Promise<void>((resolve) => (done = resolve));
+    return { done, reached };
+  };
+  const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
   /** Runs `read` so that it judges the kept file a compaction just made, and the compaction ends before that judgement does. */
   async function whileCompacting<T>(h: JournalHome, prepare: (store: FileStateStore) => Promise<void>, read: (store: FileStateStore) => Promise<T>): Promise<{ readonly store: FileStateStore; readonly result: T }> {
-    const step = () => {
-      let done = (): void => undefined;
-      const reached = new Promise<void>((resolve) => (done = resolve));
-      return { done, reached };
-    };
     const [linked, judging, compacted] = [step(), step(), step()];
     let armed = false;
     let opens = 0;
@@ -665,6 +667,81 @@ describe('a kept file away, damaged or unreadable when its evidence is due', () 
     expect(opens).toBeGreaterThan(2);
     await other.close();
     await holder.close();
+  });
+
+  it('a copy stopped inside the snapshot of a file another copy compacted names no evidence as missing: the view it judges by is not whole', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const holder = await opened(h, { locks });
+    const other = await opened(h, { locks });
+    await evidence(holder);
+    const lines: string[] = [];
+    const buffer = new EvidenceBuffer({ limitBytes: 1e9, log: (line) => lines.push(line) });
+    const sink = { name: 'none', destination: 'test:none', write: async () => Promise.reject(new Error('not the holder')), close: async () => undefined } as EvidenceSink;
+    const duty = { held: false, lockHeld: false, fence: () => null };
+    const drain = createEvidenceDrain({ store: other, sink, buffer, duty, sinkTimeoutMs: 30_000, gateNow: () => T0, delayMs: 1, pollMs: 600_000, sendIntervalMs: 0 });
+    await other.catchUp();
+    await buffer.start({ freeBytes: async () => 1e12, ackedEvidenceSeq: 0 });
+    await drain.start(readPosition(undefined));
+    await vi.waitFor(() => expect(buffer.headEvidenceSeq).toBeGreaterThan(0));
+
+    // The holder's sink gets two more records. Its snapshot takes two batches, the sink's position in the second one.
+    for (let i = 0; i < 2; i += 1) await evidence(holder);
+    for (let i = 0; i < 60; i += 1) await put(holder, Object.fromEntries(Array.from({ length: 10 }, (_, j) => [`a${i}-${j}`, 'x'.repeat(8_000)])));
+    await drained(holder);
+    expect(await compactNow(holder)).toMatchObject({ done: true, keptFile: false });
+    const bytes = readFileSync(pathOf(h));
+    const batches = batchesOf(bytes);
+    expect(batches.length).toBeGreaterThan(1);
+    expect(Buffer.from(batches[0]!).includes('"mcpack/sink"')).toBe(false);
+    writeFileSync(pathOf(h), Buffer.concat([batches[0]!, withHeader(batches[1]!, { format: 3 })]));
+
+    await other.catchUp();
+    expect(other.journalMetrics().state).toBe('failed');
+    expect(await other.get('mcpack/sink')).toBeUndefined();
+    drain.notify();
+    await pause(500);
+    expect(lines.filter((line) => line.includes('evidence'))).toEqual([]);
+    await expect(other.readAfter(0)).resolves.not.toEqual([]);
+    await drain.stop();
+    await other.close();
+    await holder.close();
+  });
+
+  it("a read during a compaction's own change of files waits and has the new file's records; refused when the copy closes meanwhile", async () => {
+    for (const closes of [false, true]) {
+      const h = await home();
+      const [deleting, deleted] = [step(), step()];
+      let armed = false;
+      const raw: RawFs = {
+        ...nodeRawFs,
+        unlink: async (file) => {
+          if (armed && file === keptOf(h)) {
+            deleting.done();
+            await deleted.reached;
+          }
+          return nodeRawFs.unlink(file);
+        },
+      };
+      const store = await opened(h, { fileOps: createFileOps(raw) });
+      await evidence(store);
+      await drained(store);
+      armed = true;
+      const compaction = compactNow(store);
+      // The journal is the new file by now, and the view still the old one's: nothing waits for the kept file, so it goes first.
+      await deleting.reached;
+      let settled = false;
+      const read = store.readAfter(0).finally(() => (settled = true));
+      const outcome = read.then((records) => idsOf(records), (error: Error) => error);
+      await pause(100);
+      expect(settled).toBe(false);
+      const closing = closes ? store.close() : undefined;
+      if (closes) expect(await outcome).toBeInstanceOf(Error);
+      deleted.done();
+      expect(await compaction).toMatchObject({ done: true, keptFile: false });
+      if (!closes) expect(await outcome).toEqual(idsOf(await store.readAfter(0)));
+      await (closing ?? store.close());
+    }
   });
 
   it('the kept file is replaced by its whole copy while a read judges the damaged one: judged again, so the read has all of it', async () => {

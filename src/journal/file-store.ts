@@ -405,7 +405,8 @@ export interface FileStateStore extends StateStore {
   scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
   /**
    * Durable records after `seq`, in order, at most `limit` (default 1,024), with their chain fields (D-19-16). With
-   * `fresh`, what an earlier read found out about `journal.kept` isn't used: the file is looked at again.
+   * `fresh`, what an earlier read found out about `journal.kept` isn't used: the file is looked at again. A copy that
+   * a catch-up stopped refuses a `fresh` read: its view may lack what the files hold.
    */
   readAfter(seq: number, opts?: { readonly limit?: number; readonly fresh?: boolean }): Promise<readonly JournalRecord[]>;
   /** This copy's writer number once open, else null. */
@@ -1381,7 +1382,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   /**
    * The journal files this copy has followed, and whether it is moving to another one now (a compaction, a reload):
-   * `batches` and the descriptor are then not of one file, and {@link readAfter} waits.
+   * `batches` and the descriptor are then not of one file, and {@link readAfter} waits. Once a catch-up ends they are,
+   * also when the new file stopped this copy ({@link stopped}): the cursor is where the view is (`catch-up.ts`).
    */
   let files = 0;
   let movingFile = false;
@@ -1458,12 +1460,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     noteTally();
   };
 
-  let stopLogged = false;
+  /** The catch-up failure that stopped this copy. Its view may end partway through a file, inside the snapshot too. */
+  let stop: JournalFailedError | null = null;
   /** A catch-up failure as the failed state's error, logged once for the operator. */
   const stopped = (error: unknown): JournalFailedError => {
     const failure = catchUpFailure(error);
-    if (!stopLogged) {
-      stopLogged = true;
+    movingFile = false;
+    if (stop === null) {
+      stop = failure;
       log(catchUpFailedLine(writerNumber, failure.failure.message));
     }
     return failure;
@@ -2228,6 +2232,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const readAfter = async (seq: number, opts: { readonly limit?: number; readonly fresh?: boolean } = {}): Promise<readonly JournalRecord[]> => {
     for (;;) {
       ensureOpen();
+      if (opts.fresh === true && stop !== null) throw stop;
       const file = files;
       if (!movingFile) {
         const page = await readPage(seq, opts.limit ?? 1024, opts.fresh === true).catch((error: unknown) => {

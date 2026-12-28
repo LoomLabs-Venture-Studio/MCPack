@@ -134,7 +134,10 @@ interface StoredPosition extends Position {
  * @since v2.0 (Phase 19)
  */
 export interface DrainStore extends FenceStore {
-  /** `fresh`: the kept file is looked at again, not taken for what an earlier read found (only a store that has one). */
+  /**
+   * `fresh`: the kept file is looked at again, not taken for what an earlier read found (only a store that has one).
+   * Refused once the store stopped: what it lacks then says nothing about what is gone.
+   */
   readAfter(seq: number, opts?: { readonly limit?: number; readonly fresh?: boolean }): Promise<readonly JournalRecord[]>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   /** The last durable seq. */
