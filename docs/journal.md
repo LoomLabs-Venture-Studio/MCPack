@@ -513,10 +513,10 @@ The discard list can't name what those records held, so it may be empty although
 2. **Otherwise restore a backup** ([Option 1](#option-1-restore-a-backup)). The same warning about holds applies to what ran after the backup.
 3. **Only without either, accept the truncation** ([Option 2](#option-2-accept-the-listed-truncation)). The journal then lacks the state in the lost records: a used-up quota may be available again, and a held or finished call may be forgotten.
 
-   The next start is usually still refused, by the checkpoint store: its latest checkpoint is after the cut (`the journal ends at seq …, but the checkpoint store's latest checkpoint is seq …`) or before the snapshot (`… is seq …, before the journal's first record …`). The default file sink keeps such a store, in `evidence/checkpoints.jsonl`. To go on, follow [Accepting the loss](evidence.md#recovering-from-a-refusal). For the default file sink:
+   The next start is usually still refused, by the checkpoint store: its latest checkpoint is after the cut (`the journal ends at seq …, but the checkpoint store's latest checkpoint is seq …`) or before the snapshot (`… is seq …, before the journal's first record …`). The default file sink keeps such a store, in `evidence/checkpoints.jsonl`. To go on, follow [Accepting the loss](evidence.md#accepting-the-loss): with every copy still stopped, move the whole `evidence` directory aside and keep it, not `checkpoints.jsonl` alone. For the default file sink:
 
    ```
-   mv /var/lib/mcpack/payments/evidence/checkpoints.jsonl /var/lib/mcpack/payments/evidence/checkpoints.jsonl.old
+   mv /var/lib/mcpack/payments/evidence /var/lib/mcpack/payments/evidence.before-2026-12-28
    ```
 
    Then start the gate. A start that succeeds may delete `journal.kept`.
