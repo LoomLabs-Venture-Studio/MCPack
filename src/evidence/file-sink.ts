@@ -460,9 +460,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   let heldHash: string | undefined;
   /**
    * The newest file, open for appending: its name, its size as this instance last read or wrote it, its identity, and
-   * whether this instance flushed every byte of it, and its name.
+   * whether this instance flushed its name, and every byte of it.
    */
-  let current: { handle: FileHandle; name: string; bytes: number; dev: bigint; ino: bigint; flushed: boolean } | undefined;
+  let current: { handle: FileHandle; name: string; bytes: number; dev: bigint; ino: bigint; named: boolean; flushed: boolean } | undefined;
   let opening: Promise<void> | undefined;
   /** One write at a time (the drain never overlaps them; a direct caller might). */
   let queue: Promise<unknown> = Promise.resolve();
@@ -475,7 +475,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     const handle = await openChecked(join(dir, name), 'a', 0o600);
     try {
       const { dev, ino } = await handle.stat({ bigint: true });
-      return { handle, name, bytes, dev, ino, flushed: false };
+      return { handle, name, bytes, dev, ino, named: false, flushed: false };
     } catch (error: unknown) {
       await handle.close().catch(() => undefined);
       throw error;
@@ -691,14 +691,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     let last = held;
     let lastHash = heldHash;
     let text = '';
-    // A file with no line yet is as good as new: whoever made it may have died before its name was flushed.
-    let created = current?.bytes === 0;
+    let created = false;
     try {
       // An empty batch is answered with what is held: all of the file, then.
       const first = batch[0]?.evidenceSeq ?? 0;
       if (current !== undefined && !current.flushed && first <= held) {
         await flushAgain(join(dir, current.name), current.bytes, (handle) => lineBefore(handle, first));
-        current.flushed = true;
+        current.named = current.flushed = true;
       }
       // Reading and flushing a replay takes milliseconds, and the operator may have put another file there meanwhile.
       if (current !== undefined) await checkInPlace(current);
@@ -730,8 +729,10 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       if (last === held) return { ackedThroughSeq: held };
       if (text !== '') await writeAll(current!.handle, text);
       await current!.handle.sync();
-      if (created) await syncDir(io, dir);
+      // Whoever made the file may have died before its name was flushed.
+      if (!current!.named) await syncDir(io, dir);
       await checkInPlace(current!);
+      current!.named = true;
       current!.flushed ||= created;
     } catch (error: unknown) {
       // Reopen next time: the newest file's torn tail is cut then.

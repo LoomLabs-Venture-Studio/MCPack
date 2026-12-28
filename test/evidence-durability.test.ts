@@ -3,7 +3,7 @@
  * still lose, and the file sink acknowledges none its own files may still lose. The disk is the model of
  * `support/power-cut.ts`, which drops what wasn't fsynced; every copy here is one view of it.
  */
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -272,10 +272,13 @@ describe('the drain sends only what is on disk in the journal', () => {
   it('a failed flush stops the copy as a failed write does: nothing is sent, and it keeps the write lock', async () => {
     const d = await deployment();
     const [a, b] = [await d.start(), await d.start()];
+    await b.drain({ flushIntervalMs: 0 });
+    await acknowledged(d, 1);
+    // Nothing of B's is queued, so only the failure takes the lock below.
+    await b.store.flush();
     await beforeFsync(d, a);
-    await b.store.catchUp();
     b.disk.failSync(d.file);
-    await b.drain();
+    await b.store.catchUp();
     await vi.waitFor(() => expect(b.store.journalMetrics().state).toBe('failed'), { timeout: 30_000 });
     await a.kill();
     await vi.waitFor(() => expect(b.locks.held('write')).toBe('exclusive'), { timeout: 30_000 });
@@ -357,10 +360,29 @@ describe('the drain sends only what is on disk in the journal', () => {
     await compact(a);
     await b.store.catchUp();
     expect(b.store.headSeq).toBe(a.store.headSeq);
-    // It was of the old file: it says nothing of the new one.
+    // It was of the old file: it says nothing of the new one, nor does a write to that one of its name.
     held.release();
     await flushed;
+    expect(await b.write()).toBe(true);
     expect([b.disk.closedUnderSync, b.store.onDiskSeq < b.store.headSeq, b.store.journalMetrics().state]).toEqual([[], true, 'ok']);
+    await b.store.flushRead();
+    expect(b.store.onDiskSeq).toBe(b.store.headSeq);
+  });
+
+  it('a flush counts for what was read before it began, not for what came meanwhile', async () => {
+    const d = await deployment();
+    const [a, b] = [await d.start(), await d.start()];
+    await a.write();
+    await b.store.catchUp();
+    const read = b.store.headSeq;
+    const held = b.disk.hold(d.file);
+    const flushed = b.store.flushRead();
+    await held.reached;
+    await beforeFsync(d, a);
+    await b.store.catchUp();
+    held.release();
+    await flushed;
+    expect([b.store.headSeq, b.store.onDiskSeq]).toEqual([read + 1, read]);
   });
 });
 
@@ -486,6 +508,18 @@ describe('the file sink acknowledges only what it flushed', () => {
     expect(onDisk(disk, dir)).toEqual([1, 2, 3, 4, 5, 6]);
   });
 
+  it('an append that was flushed says nothing of the lines before it: a replay of those is flushed too', async () => {
+    const { dir, disk, view, sink, again } = await sinkAlone();
+    view.failSync('.jsonl');
+    await expect(sink.write(span(1, 3), signal())).rejects.toThrow('EIO');
+    const next = again(disk.view().io);
+    await next.write(span(4, 6), signal());
+    // The first of them shares a line with the bytes the disk lost.
+    expect(onDisk(disk, dir)).toEqual([5, 6]);
+    expect(await next.write(span(1, 6), signal())).toEqual({ ackedThroughSeq: 6 });
+    expect(onDisk(disk, dir)).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
   it('a replay whose own flush fails is not acknowledged; the next one is; the one after costs no fsync', async () => {
     const { dir, disk, view, sink } = await sinkAlone();
     for (let i = 0; i < 3; i += 1) {
@@ -540,6 +574,7 @@ describe('the file sink acknowledges only what it flushed', () => {
     const { dir, view, sink, again } = await sinkAlone();
     await sink.write(span(1, 10), signal());
     const name = readdirSync(dir)[0]!;
+    linkSync(join(dir, name), `${dir}.old`);
     let armed = true;
     const swapping = again({
       ...view.io,
@@ -557,5 +592,7 @@ describe('the file sink acknowledges only what it flushed', () => {
     expect(inFiles(dir).at(-1)).toBeGreaterThanOrEqual(through);
     expect(await swapping.write(span(8, 14), signal())).toEqual({ ackedThroughSeq: 14 });
     expect(inFiles(dir)).toEqual(span(1, 14).map((r) => r.evidenceSeq));
+    // Nothing went to the file that was taken away.
+    expect(linesOf(readFileSync(`${dir}.old`)).map((r) => r.evidenceSeq)).toEqual(span(1, 10).map((r) => r.evidenceSeq));
   });
 });
