@@ -12,6 +12,8 @@ npm install @llvs/mcpack
 
 Peer dependency: `@modelcontextprotocol/sdk ^1.0.0`
 
+1.1.2 is a security release: update from 1.1.1 or earlier, where a connected caller could stall the server or exhaust its memory.
+
 ### SDK compatibility
 
 The peer range is `^1.0.0` and the tested floor is **1.0.0**. For v1.1.1, typecheck and the full test suite passed against every stable `@modelcontextprotocol/sdk` 1.x release on npm: 78 versions, 1.0.0 through 1.32.2. The matrix was last run on the final 1.1.1 code and dev dependencies (`zod` 4, refreshed lockfile) with all 387 tests; earlier runs used the 239- and 380-test suites. The 1.23.0-beta.0 prerelease was not tested.
@@ -24,7 +26,7 @@ The matrix checks MCPack's own use of the SDK. It says nothing about the SDK's s
 
 Use `@modelcontextprotocol/sdk` 1.32.0 or later over HTTP, because npm lists high-severity advisories for earlier releases, some of them in the HTTP server code.
 
-1.1.2 is a security release: update from 1.1.1 or earlier, where a connected caller could stall the server or exhaust its memory.
+Leave the transport's `enableJsonResponse` off, its default.
 
 Give each HTTP session its own server: create it, call `mcpack()` or `createMCPackServer()` for it, and call `handle.destroy()` when the session ends. A server shared between sessions can share the record of which schemas were already sent. Each server keeps its own analytics. Limit how many sessions can be open, and end idle ones. With `embeddings`, reuse the vectors for tool texts between sessions.
 
