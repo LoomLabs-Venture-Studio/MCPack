@@ -153,7 +153,7 @@ A refused copy appends nothing to the journal.
 
 Every batch a 2.0 build writes is journal format 2 (only the header's version number differs). 2.0 reads formats 1 and 2, so a journal an earlier build wrote carries on. **Code from before this change reads format 1 only:** it refuses a format-2 journal at startup, as damage, with the file untouched (never accept the truncation it offers: it would cut every new batch), and fails at its next write. **Stop every older copy before the first new copy starts.** A copy left running keeps serving what it read until that write.
 
-There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 2 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.` and write nothing.
+There are no downgrade steps. Going back means restoring a backup made before the upgrade ([restore a backup](#option-1-restore-a-backup)), and everything recorded after the backup is gone. A batch of a format above 2 is a newer MCPack's work, never damage: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.` and write nothing. A copy that is already running stops when it reads such a batch ([a newer version beside an older one](#a-newer-version-beside-an-older-one)).
 
 ### Where the journal can live in enforce mode
 
@@ -230,13 +230,31 @@ It refuses new calls with the generic refusal (its `denied` records name the rul
 
 ### When a copy stops writing
 
-A copy that finds, while catching up, that the journal is damaged, shorter than it was, written under its own writer number by someone else, switched to another hash setting while it runs, or unreadable, stops writing at once. It keeps the write lock, so no copy writes past the problem, refuses gated calls and logs once:
+A copy that finds, while catching up, that the journal is damaged, shorter than it was, written under its own writer number by someone else, switched to another hash setting while it runs, written in a newer journal format, or unreadable, stops writing at once. It keeps the write lock, so no copy writes past the problem, refuses gated calls and logs once:
 
 ```
 MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …
 ```
 
-Stop every copy and start again: recovery checks the journal before anything is served, and repairs it or refuses with both ways to recover ([below](#recovering-a-damaged-journal)). A journal replaced by compaction is not a problem: copies reload it.
+Stop every copy and start again: recovery checks the journal before anything is served, and repairs it or refuses with both ways to recover ([below](#recovering-a-damaged-journal)). A journal replaced by compaction is not a problem: copies reload it. Neither is a newer journal format: the next section says what to do then.
+
+### A newer version beside an older one
+
+A later MCPack may write a newer journal format, which this version can't read. **Stop every older copy before the first newer one starts.** If a newer copy starts beside an older one anyway:
+
+1. **The older copy stops at its next read of the journal.** A call that reads the journal brings that on at once; an idle copy reads it at least about every 5 seconds. It logs why, once:
+
+   ```
+   MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: the journal was written by a newer version of MCPack (format 3); this version reads formats 1 and 2. Upgrade this copy or stop it.
+   ```
+
+   It writes nothing after that and changes nothing in the file. It refuses gated calls, with the line every such stop gives while calls arrive: `MCPack: evidence can't be written (journal failed); gated calls are refused.` A call it had in flight can't record how it ended, as after a crash.
+2. **The newer copy is held up too.** The older copy keeps the write lock, and it doesn't exit as it would for [a newer configuration](#a-newer-configuration), even when the newer copy has a higher generation: it can't read that. Until it is stopped, the newer copy refuses gated calls (`MCPack: evidence can't be written (disk too slow); gated calls are refused.`), and a copy started meanwhile refuses with `MCPack: the journal's write lock stayed busy for 10 s at startup: …`.
+3. **Stop every older copy.** The newer copy then serves again without a restart. Starting the older version again doesn't help: it refuses with the same newer-version text. Upgrade it.
+
+The journal isn't damaged, so there is nothing to repair and nothing to cut. To go back to the older version, see [the format, and older copies](#the-format-and-older-copies).
+
+A batch another copy is still writing, the torn end a killed copy left, and a compaction don't stop a copy this way: only a whole batch header, with a valid checksum, that names a newer format does.
 
 ### What a second busy copy costs
 
