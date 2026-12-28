@@ -715,6 +715,8 @@ export async function connectClientBackend(
     readonly noTools: string;
     readonly defaultServerInfo: { readonly name: string; readonly version: string };
     readonly connectError?: (error: unknown) => Error;
+    /** How the tools are read; default {@link listAllTools}. An HTTP upstream reads them strictly (21B contracts 2.7). */
+    readonly listTools?: (inner: Client) => Promise<ToolDefinition[]>;
   },
 ): Promise<ClientBackend> {
   try {
@@ -726,7 +728,7 @@ export async function connectClientBackend(
     // The snapshot never changes; a list_changed notification does nothing.
     inner.setNotificationHandler('notifications/tools/list_changed', () => undefined);
 
-    const listed = await listAllTools(inner);
+    const listed = await (opts.listTools ?? listAllTools)(inner);
     const tools = listed.length > 0 ? listed : [...(opts.fallbackTools ?? [])];
     if (tools.length === 0) throw new Error(opts.noTools);
     const toolDefinitions = Object.freeze(tools.map(frozenCopy));

@@ -106,6 +106,8 @@ export interface HttpUpstreamFiles {
   readonly secretHeaders: readonly SecretHeaderRead[];
   /** MCPack's own re-encodings of the CA file's certificates; absent without `caFile`. */
   readonly ca?: readonly string[];
+  /** The CA file's bytes, for the fingerprint's keyed digest; absent without `caFile`. */
+  readonly caBytes?: Buffer;
 }
 
 /** A frozen copy without a prototype, so nothing put on `Object.prototype` reads as one of its members. */
@@ -443,7 +445,8 @@ export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles
       if (has(file, 'bytes')) file.bytes.fill(0);
       throw refuse('the CA file', caFile, parsed.reason);
     }
-    return bare({ secretHeaders: Object.freeze(reads), ca: Object.freeze(parsed.certificates) });
+    const caBytes = has(file, 'bytes') ? file.bytes : undefined;
+    return bare({ secretHeaders: Object.freeze(reads), ca: Object.freeze(parsed.certificates), ...(caBytes === undefined ? {} : { caBytes }) });
   } catch (error: unknown) {
     for (const read of reads) read.bytes.fill(0);
     throw error;

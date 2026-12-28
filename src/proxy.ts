@@ -4,6 +4,7 @@ import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
 import { has, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
 import type { HttpUpstream } from './http-upstream.js';
+import { createHttpBackend } from './http-backend.js';
 import { launchSensitive } from './enforce/names.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
@@ -12,7 +13,7 @@ import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotFo
 import type { AssembleInternals } from './serve.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from './transport/upstream-stdio.js';
-import type { MCPackProxyConfig, MCPackServer } from './types.js';
+import type { MCPackConfig, MCPackProxyConfig, MCPackServer } from './types.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -515,10 +516,43 @@ export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPa
  */
 export interface ProxyInternals extends AssembleInternals {
   /**
-   * Judge an HTTP upstream's entry and read its files (contracts §1.2 to §1.5) instead of refusing it. No public entry
-   * passes it: MCPack can't connect to an HTTP upstream yet.
+   * Accept an HTTP upstream (21B) instead of refusing it. No public entry passes it: HTTP upstreams are switched on once
+   * sessions and the enforce check are in.
    */
   readonly httpUpstreams?: boolean;
+}
+
+/**
+ * {@link startProxy} for an HTTP upstream, after the check (21B contracts §5.7, steps 3 to 8). The files are read once,
+ * where `secretFiles` are, and their bytes are kept until the fingerprint and the binding are made, then zeroed.
+ */
+async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, internal: ProxyInternals): Promise<MCPackServer> {
+  const files = readHttpUpstreamFiles(upstream);
+  try {
+    const proxied = await createHttpBackend(upstream, files, { identity: PROXY_CLIENT_INFO, peerMissing: PROXY_PEER_MISSING });
+    try {
+      const assembled = assemble(snapshot, {
+        ...internal,
+        backend: proxied.backend,
+        toolDefinitions: proxied.toolDefinitions,
+        serverInfo: proxied.serverInfo,
+        configKeys: PROXY_CONFIG_KEYS,
+        upstream: {
+          id: upstream.id,
+          http: proxied.route,
+          secrets: files.secretHeaders.map(({ name, path, bytes }) => Object.freeze({ name, path, bytes })),
+          ...(files.caBytes === undefined ? {} : { ca: files.caBytes }),
+        },
+      });
+      return servingSurface(await startAssembled(assembled));
+    } catch (error: unknown) {
+      await proxied.backend.close?.();
+      throw error;
+    }
+  } finally {
+    for (const read of files.secretHeaders) read.bytes.fill(0);
+    files.caBytes?.fill(0);
+  }
 }
 
 /**
@@ -548,11 +582,7 @@ export async function startProxy(config: MCPackProxyConfig, internal: ProxyInter
   // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
   checkAtStartup(snapshot, internal);
   // An own key only: nothing inherited turns a stdio upstream into an HTTP one.
-  if (has(upstream, 'transport')) {
-    // The files are read where `secretFiles` are (contracts §1.4). There is nothing to hand them to yet.
-    for (const read of readHttpUpstreamFiles(upstream).secretHeaders) read.bytes.fill(0);
-    throw new Error("MCPack: internal: connecting to an HTTP upstream isn't built yet.");
-  }
+  if (has(upstream, 'transport')) return startHttpProxy(snapshot, upstream, internal);
   // §1.5 step 3: the secret files, read by the gate itself, once, after the check and before the upstream starts.
   const secrets = readSecretFiles(upstream);
   try {
