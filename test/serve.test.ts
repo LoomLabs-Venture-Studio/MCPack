@@ -295,7 +295,7 @@ describe('createHttpListener: refused without verified-token identity', () => {
   it('SR-2: with only a static principal (the defaultRole shorthand), HTTP serving is refused', async () => {
     const { surface } = build({ roles: ROLES, defaultRole: 'reader' });
     await expect(surface.createHttpListener()).rejects.toThrow(
-      'MCPack: the static principal is not allowed over HTTP without explicit enablement (identity.allowStaticOverHttp: true).',
+      'MCPack: the static principal is never run over HTTP, in any mode. Configure identity.verifier',
     );
   });
 

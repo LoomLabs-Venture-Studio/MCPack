@@ -2218,7 +2218,8 @@ describe('a call hold whose commit did not resolve (21A-08b; draft 2.7)', () => 
     expect(outcome.result.isError).toBe(true);
     expect(UNAVAILABLE(textOf(outcome.result))).toBe(UNAVAILABLE_TEXT);
     expect(textOf(outcome.result)).toMatch(DEC);
-    expect(textOf(outcome.result)).not.toMatch(/hold_|again|retry|try/i);
+    // Without the decision ID: it is random and can spell "try".
+    expect(UNAVAILABLE(textOf(outcome.result))).not.toMatch(/hold_|again|retry|try/i);
     expect(await callHolds(t.f)).toHaveLength(0);
     expect((await evidenceOf(t.f, 'denied')).length + (await evidenceOf(t.f, 'held')).length).toBe(0);
     expect(t.f.upstream.received).toHaveLength(0);

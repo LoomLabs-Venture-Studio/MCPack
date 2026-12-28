@@ -1417,8 +1417,8 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
 
   // 0. A batch of a newer format is a newer MCPack's work, not damage: never a truncation (21A, §4). The whole file is
   // read first, because the discard list below can't see a batch it can't decode and would offer to cut it.
-  const newer = await inspectJournal(path, ops);
-  if (isNewerFormat(newer)) return refuseNewer(ctx, newer, MCPACK_EXIT.refused);
+  const report = await inspectJournal(path, ops);
+  if (isNewerFormat(report)) return refuseNewer(ctx, report, MCPACK_EXIT.refused);
 
   // 1. The discard list, recomputed now, must be the one the operator was shown (TM-41).
   let computed: Awaited<ReturnType<typeof discardListAfter>>;
@@ -1436,7 +1436,8 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
       MCPACK_EXIT.refused,
     );
   }
-  if (truncateAt === list.fileBytes) {
+  // A journal damaged at its very end lost the rest of its snapshot: there is nothing to cut, but a loss to accept.
+  if (truncateAt === list.fileBytes && report.damage === null) {
     return ctx.fail(`nothing follows seq ${afterSeq}, so there is no truncation to accept; nothing was changed`, MCPACK_EXIT.refused);
   }
 
@@ -1454,6 +1455,7 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
 
     // 2. The plan.
     for (const line of discardLines(list)) ctx.out(line);
+    if (chain.snapshotProblem !== null) ctx.out(`  Also given up: ${chain.snapshotProblem}.`);
     ctx.out(`  ${plural(discardedBytes, 'byte', 'bytes')} after seq ${afterSeq}, from byte offset ${truncateAt}. IDs: mcpack journal verify ${shellWord(root)}`);
     ctx.out(
       `The bytes are kept in ${quarantineFile}, and a gap record at seq ${afterSeq + 1} names ` +

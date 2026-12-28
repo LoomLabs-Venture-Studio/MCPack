@@ -1031,7 +1031,8 @@ describe('declare_intent and the journal (21A-08b)', () => {
     const answer = await f.declare(AGENT, SIMPLE);
     expect(answer.isError).toBe(true);
     expect(norm(textOf(answer))).toBe(UNAVAILABLE);
-    expect(textOf(answer)).not.toMatch(/again|retry|plan_handle|hold_id/i);
+    // Without the decision ID: it is random and can spell "retry".
+    expect(norm(textOf(answer))).not.toMatch(/again|retry|plan_handle|hold_id/i);
     expect(await records(f.store, 'plan/')).toEqual([]);
     expect(await records(f.store, 'evidence/')).toEqual([]);
     expect(await admissionKeys(f.store)).toEqual([]);

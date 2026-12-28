@@ -76,6 +76,7 @@ import type { StateStore } from '../src/state/store.js';
 import { faultFs } from './support/fault-fs.js';
 import {
   callRecord,
+  compactionRecord,
   crlf,
   cut,
   firstCheckpoint,
@@ -1388,18 +1389,18 @@ describe('BIN-7: journal verify --checkpoints compares the journal with a checkp
       `checkpoints: none in ${tornOnly.file} (an incomplete last line, an append that never completed, is ignored)\n`,
     );
 
-    // A compaction snapshot starting at seq 50: a checkpoint at seq 10 is before it; one at seq 51 is compared.
+    // A compaction snapshot starting at seq 50: a checkpoint at seq 10 is before it; one at seq 52 is compared.
     const r = new JournalBuilder();
-    r.add([restatement()], { start: { seq: 50, evidenceSeq: 20, prev: H('aa'), evidencePrev: H('bb') } });
+    r.add([restatement(), compactionRecord(50, 51)], { start: { seq: 50, evidenceSeq: 20, prev: H('aa'), evidencePrev: H('bb') } });
     r.add([callRecord(SETTING, 'dec_9')]);
     const snap = r.batches.flatMap((x) => x.records);
     const before: Checkpoint = { v: 0, deployment: 'payments', seq: 10, head: H('10'), evidenceSeq: 5, evidenceHead: H('10'), policyHash: POLICY_HASH, setting: SETTING, ts: T0, prev: null };
-    const after: Checkpoint = { ...before, seq: 51, head: recHash(snap[1]!) as Checkpoint['head'], evidenceSeq: 21, evidenceHead: recHash(snap[1]!) as Checkpoint['head'], prev: checkpointDigest(before) };
+    const after: Checkpoint = { ...before, seq: 52, head: recHash(snap[2]!) as Checkpoint['head'], evidenceSeq: 21, evidenceHead: recHash(snap[2]!) as Checkpoint['head'], prev: checkpointDigest(before) };
     const compacted = withCheckpoints(r, jsonl([before, after]));
     const run = await cli(['journal', 'verify', compacted.dir, '--checkpoints', compacted.file]);
     expect(run.code).toBe(MCPACK_EXIT.ok);
     expect(run.stdout).toContain(
-      `checkpoints: 2 checkpoints in ${compacted.file}, seq 10–51; 1 checkpoint is before the journal's first record, not compared; the journal matches every other one\n`,
+      `checkpoints: 2 checkpoints in ${compacted.file}, seq 10–52; 1 checkpoint is before the journal's first record, not compared; the journal matches every other one\n`,
     );
   });
 

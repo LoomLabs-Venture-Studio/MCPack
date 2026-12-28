@@ -104,7 +104,7 @@ import { ANCHOR_KEY, readAnchorRecord, readLatestCheckpoint } from '../evidence/
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
 import { buildGateEvidence, evidenceKey } from '../state/records.js';
 import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
-import { CARRIED_KEY, digestOf, JournalChain, JournalChainError, prepareRecord, recordBody, tagFits } from './chain.js';
+import { CARRIED_KEY, COMPACTION_KEY, digestOf, JournalChain, JournalChainError, prepareRecord, recordBody, tagFits } from './chain.js';
 import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, UnchainedRecord } from './chain.js';
 import { refusedOnFence } from './duties.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
@@ -176,8 +176,8 @@ export const SEALED_PREFIXES: readonly string[] = Object.freeze(['hold-request/'
 
 // ─── MCPack's own state records (§2.3 `mcpack/`, [INTERNAL]) ─────────────────────
 
-/** The last compaction and its kept file. @since v2.0 (Phase 19) */
-export const COMPACTION_KEY = 'mcpack/compaction';
+// The last compaction and its kept file. The chain reads a snapshot's end from it, so the key is defined there.
+export { COMPACTION_KEY };
 
 /** The highest writer number and generation, restated by every snapshot (writer records aren't). @since v2.0 (Phase 19) */
 export const WRITERS_KEY = 'mcpack/writers';
@@ -219,7 +219,7 @@ export interface CompactionRecord {
   /** The restatement's time: the snapshot's `now`. */
   readonly at: number;
   readonly restatementSeq: number;
-  /** The snapshot's last record. */
+  /** The snapshot's last record: until it is read, the file is damaged, not whole (chain.ts, module comment). */
   readonly throughSeq: number;
   /** Hold events at or before this seq were acknowledged by every configured subscriber and dropped. */
   readonly eventsFloor: number;

@@ -45,6 +45,17 @@
  * scanned, since a blind scan would let a caller's text that looks like a tag
  * make the gate refuse its own journal.
  *
+ * **A snapshot is whole or it is damage** (21B). A file that opens with a
+ * restatement opens with a compaction snapshot, whose {@link COMPACTION_KEY}
+ * record names its last seq. The snapshot is flushed whole before it replaces
+ * the journal, so no crash leaves part of one: until that seq is read, the
+ * file may not end ({@link JournalChain.snapshotProblem}), and only the
+ * snapshot's own writer's batches may follow, or the `gap` record of a
+ * truncation an operator accepted there. A copy that starts takes a writer
+ * number above every one in the file, so a batch written behind a snapshot
+ * cut short always names another writer. Every reader follows this chain, so
+ * the rule is here only.
+ *
  * @since v2.0 (Phase 19)
  */
 import { createHash } from 'node:crypto';
@@ -350,13 +361,14 @@ export interface ChainProblem {
 
 /**
  * What can be wrong with a batch whose framing is valid: its place in the
- * file (`seq_gap`, `seq_repeat`), its header time, a record that doesn't
- * decode, or a chain problem.
+ * file (`seq_gap`, `seq_repeat`; `snapshot_incomplete`: before the end of the
+ * snapshot that opens it), its header time, a record that doesn't decode, or a
+ * chain problem.
  *
  * @since v2.0 (Phase 19)
  */
 export interface BatchProblem {
-  readonly kind: 'seq_gap' | 'seq_repeat' | 'time' | RecordProblem | ChainProblemKind;
+  readonly kind: 'seq_gap' | 'seq_repeat' | 'time' | 'snapshot_incomplete' | RecordProblem | ChainProblemKind;
   /** The record at fault, when there is one. */
   readonly seq: number | null;
   /** Completes "batch seq A–B from writer W …"; never quotes record content. */
@@ -404,6 +416,15 @@ const RECORD_PROBLEM_TEXT: Readonly<Record<RecordProblem, string>> = {
 export const CARRIED_KEY = 'mcpack/carried';
 
 /**
+ * The state key of the last compaction's record (`CompactionRecord`,
+ * compaction.ts): in a snapshot it names the snapshot's first and last seq.
+ * **[INTERNAL]**
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const COMPACTION_KEY = 'mcpack/compaction';
+
+/**
  * Where the setting changed: from `fromSeq` on, `setting` is active.
  *
  * @since v2.0 (Phase 19)
@@ -431,6 +452,30 @@ interface DeferredTag {
   readonly carriedId: string | undefined;
 }
 
+/** The snapshot that opens the file, while its last record hasn't been read. */
+interface OpenSnapshot {
+  readonly fromSeq: number;
+  /** Its last seq; null until its {@link COMPACTION_KEY} record is read. */
+  readonly throughSeq: number | null;
+  readonly writer: number;
+}
+
+/** The last seq of the snapshot starting at `fromSeq`, if its compaction record is in `records`. */
+function snapshotEnd(records: readonly JournalRecord[], fromSeq: number): number | null {
+  for (const record of records) {
+    if (record.kind !== 'state' || record.key !== COMPACTION_KEY || !isPlainObject(record.value)) continue;
+    const through = record.value['throughSeq'];
+    if (record.value['restatementSeq'] === fromSeq && typeof through === 'number' && through >= record.seq) return through;
+  }
+  return null;
+}
+
+/** Whether a batch is the offline tool's `gap` record of an accepted truncation (tool.ts). */
+function acceptsTruncation(records: readonly JournalRecord[]): boolean {
+  const first = records[0];
+  return first?.kind === 'evidence' && first.record.phase === 'gap' && (first.record as unknown as Record<string, unknown>)['cause'] === 'accepted_truncation';
+}
+
 interface ChainData {
   /** The next record's seq; null while no record is chained. */
   nextSeq: number | null;
@@ -445,6 +490,8 @@ interface ChainData {
   carried: ReadonlyMap<string, HashSetting>;
   /** True while chaining the batch that opens a file with a restatement (the snapshot may restate older carried settings). */
   snapshotBatch: boolean;
+  /** The snapshot that opens the file, until its last record is read or its loss accepted; else null. */
+  snapshot: OpenSnapshot | null;
   batches: number;
   records: number;
   lastTime: number | null;
@@ -560,6 +607,7 @@ export class JournalChain {
         retiredPrincipal: new Set(),
         carried: new Map(),
         snapshotBatch: false,
+        snapshot: null,
         batches: 0,
         records: 0,
         lastTime: null,
@@ -633,6 +681,23 @@ export class JournalChain {
     return this.#s.maxWriter;
   }
 
+  /**
+   * What is wrong if nothing more of the journal can be read: the file opens
+   * with a compaction snapshot whose last record isn't in this prefix (module
+   * comment). Null when there is no snapshot, or it is whole. Never quotes
+   * record content.
+   */
+  get snapshotProblem(): string | null {
+    const open = this.#s.snapshot;
+    if (open === null) return null;
+    const range = open.throughSeq === null ? `seq ${open.fromSeq} on; the record naming its last seq can't be read` : seqRange(open.fromSeq, open.throughSeq);
+    return (
+      `the compaction snapshot the journal opens with (${range}) isn't whole: its records after seq ${this.headSeq}, ` +
+      "and the plans, holds, quotas and finished runs in them, can't be read; if there is a journal.kept, restore it first " +
+      '(docs/journal.md, When the compaction snapshot is damaged)'
+    );
+  }
+
   #fork(): JournalChain {
     return new JournalChain({ ...this.#s }, this.#options);
   }
@@ -641,7 +706,8 @@ export class JournalChain {
    * Verifies one decoded batch against this prefix and, if it passes, applies
    * it: seq continuity (no gap, no repeat), header time never lower than the
    * previous batch's (except in a batch holding a clock reset record or the
-   * one right after it), each frame a valid record (no duplicate keys,
+   * one right after it), no other writer's batch before the end of the
+   * snapshot that opens the file, each frame a valid record (no duplicate keys,
    * canonical), each record's seq in place, both chains, each `hash`, the
    * setting for each seq and every tag. On a problem nothing changes.
    */
@@ -668,6 +734,8 @@ export class JournalChain {
     }
     const timeProblem = this.#timeProblem(header.time, records);
     if (timeProblem !== null) return { ok: false, problem: timeProblem };
+    const early = this.#earlyProblem(header.writer, records);
+    if (early !== null) return { ok: false, problem: early };
     const fork = this.#fork();
     const deferred: DeferredTag[] = [];
     for (const record of records) {
@@ -711,7 +779,7 @@ export class JournalChain {
       if (problem !== null) throw new JournalChainError(problem);
       records.push(record);
     }
-    const problem = fork.#settleDeferred(deferred) ?? this.#timeProblem(header.time, records);
+    const problem = fork.#settleDeferred(deferred) ?? this.#timeProblem(header.time, records) ?? this.#earlyProblem(header.writer, records);
     if (problem !== null) throw new JournalChainError(problem);
     fork.#noteBatch(header, records);
     return { records, next: fork };
@@ -724,7 +792,24 @@ export class JournalChain {
     return { kind: 'time', seq: null, detail: `has header time ${time}, before the previous batch's ${s.lastTime}` };
   }
 
-  /** The batch counters, after a batch is chained. */
+  /** Another writer's batch before the snapshot that opens the file is whole, unless an operator accepted its loss (module comment). */
+  #earlyProblem(writer: number, records: readonly JournalRecord[]): BatchProblem | null {
+    const open = this.#s.snapshot;
+    if (open === null || writer === open.writer || acceptsTruncation(records)) return null;
+    return { kind: 'snapshot_incomplete', seq: null, detail: `comes too early: ${this.snapshotProblem}` };
+  }
+
+  /** Follows the snapshot that opens the file to its last record, or to the truncation accepted inside it. */
+  #followSnapshot(writer: number, records: readonly JournalRecord[]): void {
+    const s = this.#s;
+    const open = s.snapshotBatch ? { fromSeq: linksOf(records[0] as JournalRecord).seq, throughSeq: null, writer } : s.snapshot;
+    if (open === null) return;
+    const throughSeq = open.throughSeq ?? snapshotEnd(records, open.fromSeq);
+    const ended = writer !== open.writer || (throughSeq !== null && this.headSeq >= throughSeq);
+    s.snapshot = ended ? null : { ...open, throughSeq };
+  }
+
+  /** The batch counters and the snapshot's end, after a batch is chained. */
   #noteBatch(header: Pick<BatchHeader, 'time' | 'writer'>, records: readonly JournalRecord[]): void {
     const s = this.#s;
     s.batches += 1;
@@ -733,6 +818,7 @@ export class JournalChain {
     s.maxTime = s.maxTime === null ? header.time : Math.max(s.maxTime, header.time);
     s.maxWriter = s.maxWriter === null ? header.writer : Math.max(s.maxWriter, header.writer);
     s.afterReset = records.some(isClockReset);
+    this.#followSnapshot(header.writer, records);
     s.snapshotBatch = false;
   }
 

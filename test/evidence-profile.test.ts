@@ -132,6 +132,9 @@ function fixture(profile: EvidenceProfile | undefined) {
 
 const SMALL = { measure: 500, unit: 'USD cents', effect: 'refund', target: 'inv-7', mixedScript: false, nonAscii: false };
 
+/** A record as text, without its random IDs: one can spell a short value such as `big`. */
+const withoutIds = (record: unknown): string => JSON.stringify(record).replace(/\b(dec|plan|hold)_[A-Za-z0-9_-]{22,}/g, '$1_X');
+
 describe('EVD-7: what each profile writes', () => {
   it('EVD-7: under minimal there are no facts and no args; under facts the declared facts and no args; under raw the facts and the args', async () => {
     const seen: Record<string, CallerEvidenceRecord[]> = {};
@@ -148,7 +151,7 @@ describe('EVD-7: what each profile writes', () => {
     for (const e of seen.minimal!) {
       expect(e.facts, e.phase).toBeNull();
       expect(e, e.phase).not.toHaveProperty('args');
-      const text = JSON.stringify(e);
+      const text = withoutIds(e);
       for (const value of ['inv-7', 'inv-8', 'inv-9', 'small', 'big', 'huge', 'refunds']) expect(text, `${e.phase} ${value}`).not.toContain(value);
     }
     // facts: the declared facts, never the arguments themselves.
@@ -160,7 +163,7 @@ describe('EVD-7: what each profile writes', () => {
     expect(find('facts', 'plan').facts).toBeNull();
     for (const e of seen.facts!) {
       expect(e, e.phase).not.toHaveProperty('args');
-      for (const value of ['small', 'big', 'huge', 'refunds']) expect(JSON.stringify(e), `${e.phase} ${value}`).not.toContain(value);
+      for (const value of ['small', 'big', 'huge', 'refunds']) expect(withoutIds(e), `${e.phase} ${value}`).not.toContain(value);
     }
     // raw: the facts and a canonical copy of the arguments on the records that decide a call; none on outcome records.
     expect(find('raw', 'authorized')).toMatchObject({ facts: SMALL, args: { amount: 500, invoice_id: 'inv-7', note: 'small' } });
