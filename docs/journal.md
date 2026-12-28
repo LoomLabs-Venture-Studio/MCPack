@@ -499,6 +499,8 @@ The discard list can't name what those records held, so it may be empty although
 2. **Otherwise restore a backup** ([Option 1](#option-1-restore-a-backup)).
 3. **Only without either, accept the truncation** ([Option 2](#option-2-accept-the-listed-truncation)). The gate then starts without the state in the lost records: a used-up quota may be available again, and a held or finished call may be forgotten. A start after it may delete `journal.kept`. A checkpoint store can still refuse that start: when its latest checkpoint is after the cut, or before the snapshot.
 
+The same steps apply when the first batch of a compacted journal is damaged, except that there is then no truncation to accept.
+
 A journal that an earlier 2.0 development build started on in this state, or repaired as a torn tail, is refused too.
 
 ## Recovering from a clock jump
