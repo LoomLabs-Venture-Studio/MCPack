@@ -469,7 +469,13 @@ Copy both values from the refusal (or from `verify`). The command recomputes the
 1. copies every byte after the cut point to `quarantine/accepted-<after seq>-<unix ms>.bin` and `fsync`s it;
 2. writes a `gap` evidence record at the cut point (`cause: 'accepted_truncation'`, `lastGoodSeq`, `discardedBytes`, `discarded: { fromSeq, throughSeq }` and `quarantineFile`), `fsync`s it, and only then cuts the file after it. An interruption between the two leaves a journal the next start refuses again (run the new refusal's command) or, when what is left to cut can only be a torn batch, one whose leftover bytes that start quarantines; never one that looks clean without its gap record.
 
-**The sink may not store what follows.** After an accepted truncation, new records reuse the `evidenceSeq` numbers of the cut ones. `fileEvidenceSink` takes a number it already holds as a record it has: it acknowledges the new record without storing it, the `accepted_truncation` gap record included. Those records are in the journal, not in the sink.
+**Before you start the gate again, move the evidence directory aside.** New records reuse the `evidenceSeq` numbers of the cut ones, which the sink usually holds already, for the records that were cut. Until its files are out of the way, the start is usually refused by the checkpoint store, and the file sink refuses the new records: it stores none of them, the gap record included, and says so on stderr. For the default file sink, with every copy still stopped:
+
+```
+mv /var/lib/mcpack/payments/evidence /var/lib/mcpack/payments/evidence.before-2026-12-28
+```
+
+Keep that directory: it has the evidence the journal lost. [Accepting the loss](evidence.md#accepting-the-loss) has the whole procedure, for other sinks too, and what the two directories hold afterwards.
 
 The gap record's batch carries writer number 0 and the gate's time (the system clock, never below the time the journal holds: its highest batch time, or a clock reset's time after one). Its `policyHash` is the last one recorded before the cut.
 
