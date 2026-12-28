@@ -51,7 +51,7 @@ One directory per deployment, given as `journal.dir` (§6). It is created with m
 
 ## 2. The journal file **[DOCUMENTED]** (format 1)
 
-The journal is a sequence of **batches**. A batch is valid only as a whole. All integers are little-endian.
+The journal is a sequence of **batches**. A batch is valid only as a whole. All integers are little-endian. A later format's number stays below 8,192: recovery tells a newer header from a record's text by it. (2026-12-28; PR #48)
 
 ### 2.1 Batch header (44 bytes)
 
@@ -125,7 +125,7 @@ Neither needs a dependency. If `zlib.crc32` turns out to be missing on Node 22.1
 
 ### 2.6 Torn tail and damage (ADR-001 §4.5, unchanged)
 
-The bytes from the first invalid batch to the end of the file are a **torn tail** only if no valid batch with a higher `seq` follows and they are at most 4 MiB. A tail of NUL bytes counts. A torn tail is copied to `quarantine/`, truncated, and followed by a `gap` record. Bytes inside the compaction snapshot the file opens with are never a torn tail: the snapshot is flushed whole before it replaces the journal, so one that isn't whole is damage. (2026-12-27, with the repair the board ordered; PR #34) **Anything else stops startup** (§11.1), including:
+The bytes from the first invalid batch to the end of the file are a **torn tail** only if no valid batch with a higher `seq` follows and they are at most one batch: 4 MiB of payload and its 44-byte header (2026-12-28; PR #48). A tail of NUL bytes counts. A torn tail is copied to `quarantine/`, truncated, and followed by a `gap` record. Bytes inside the compaction snapshot the file opens with are never a torn tail: the snapshot is flushed whole before it replaces the journal, so one that isn't whole is damage. (2026-12-27, with the repair the board ordered; PR #34) **Anything else stops startup** (§11.1), including:
 - an invalid batch followed by a valid one;
 - a sequence gap or repeat, or a chain fork;
 - duplicate JSON keys in a record;

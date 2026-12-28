@@ -33,7 +33,8 @@
  * journal's path: a different device or inode means compaction (19-15)
  * replaced the file, so the cursor reopens the path and the caller rebuilds
  * its view from the start of the new file ({@link CatchUpHooks.onReplaced}).
- * A new file refused at its first batch leaves the view as it was.
+ * A new file refused at its first batch leaves the view, and the cursor, as
+ * they were; refused later, both are the new file's up to there.
  * The same identity and size mean nothing to read: that `stat` is the whole
  * cost of an uncontended catch-up (ADR-001 §4.7 item 11). A file shorter than
  * `offset` lost bytes this copy had already applied: damage.
@@ -48,8 +49,8 @@ import { statSync } from 'node:fs';
 import { JournalChain } from './chain.js';
 import type { ChainOptions } from './chain.js';
 import type { FileOps } from './fileops.js';
-import { decodeHeader, decodePayload, FORMAT_VERSION, HEADER_BYTES } from './format.js';
-import { JournalDamagedError, JournalNewerFormatError, recover } from './recover.js';
+import { decodeHeader, decodePayload, HEADER_BYTES } from './format.js';
+import { JournalDamagedError, isNewerFormat, JournalNewerFormatError, recover } from './recover.js';
 import type { GapInput, RecoveredBatch } from './recover.js';
 
 /**
@@ -156,15 +157,18 @@ function sameFile(a: FileIdentity, b: FileIdentity): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-/** Wraps a batch callback so it counts what it applied. */
-function counting(onBatch: CatchUpHooks['onBatch']): { readonly onBatch: CatchUpHooks['onBatch']; readonly count: () => number } {
+/** Wraps a batch callback so it counts what it applied, and says where that ends in the file (0 for nothing). */
+function counting(onBatch: CatchUpHooks['onBatch']): { readonly onBatch: CatchUpHooks['onBatch']; readonly count: () => number; readonly end: () => number } {
   let n = 0;
+  let end = 0;
   return {
     onBatch(batch) {
       onBatch(batch);
       n += 1;
+      end = batch.offset + HEADER_BYTES + batch.header.payloadBytes;
     },
     count: () => n,
+    end: () => end,
   };
 }
 
@@ -207,6 +211,10 @@ async function openCurrent(options: CatchUpOptions, stat: ReturnType<JournalStat
  * The file was replaced (module comment): open the new one, rebuild from its
  * start (under the lock, `recover` may repair its tail), then close the old
  * descriptor. `first` is the new file's `stat` (read once, before opening).
+ *
+ * When the new file is refused after its first batch, the caller's view is
+ * already the new file's, and says where in it each record is. So the cursor
+ * moves to the new file all the same: a stopped copy still answers reads.
  */
 async function reopen(
   cursor: JournalCursor,
@@ -225,34 +233,36 @@ async function reopen(
     replaced();
     options.onBatch(batch);
   });
+  const chain = JournalChain.empty(options.chainOptions);
+  const follow = async (offset: number): Promise<void> => {
+    const old = cursor.fd;
+    cursor.fd = fd;
+    cursor.identity = { dev: stat.dev, ino: stat.ino };
+    cursor.offset = offset;
+    cursor.chain = chain;
+    await options.fileOps.close(old).catch(() => undefined);
+  };
   let offset: number;
-  let chain: JournalChain;
   let gap: GapInput | null = null;
   try {
     if (repair) {
       const result = await recover(options.path, options.fileOps, {
+        resume: { offset: 0, chain },
         onBatch: tally.onBatch,
         now: options.now ?? Date.now,
-        ...(options.chainOptions === undefined ? {} : { chainOptions: options.chainOptions }),
       });
       offset = result.bytes;
-      chain = result.chain;
       gap = result.gap;
     } else {
-      chain = JournalChain.empty(options.chainOptions);
       offset = await readComplete(options.fileOps, fd, 0, stat.size, chain, tally.onBatch);
     }
     replaced();
   } catch (error) {
-    await options.fileOps.close(fd).catch(() => undefined);
+    if (told) await follow(tally.end());
+    else await options.fileOps.close(fd).catch(() => undefined);
     throw asCatchUpError(error);
   }
-  const old = cursor.fd;
-  cursor.fd = fd;
-  cursor.identity = { dev: stat.dev, ino: stat.ino };
-  cursor.offset = offset;
-  cursor.chain = chain;
-  await options.fileOps.close(old).catch(() => undefined);
+  await follow(offset);
   return { batches: tally.count(), replaced: true, gap };
 }
 
@@ -328,7 +338,7 @@ async function readComplete(
     const decoded = decodeHeader(head);
     if (!decoded.ok) {
       // `format` comes only from a header whose checksum is valid, so a half-written one never gets here (module comment).
-      if (decoded.problem === 'format' && decoded.fields !== undefined && decoded.fields.format > FORMAT_VERSION) {
+      if (decoded.problem === 'format' && decoded.fields !== undefined && isNewerFormat(decoded.fields.format)) {
         throw asCatchUpError(new JournalNewerFormatError(decoded.fields.format, at));
       }
       break;

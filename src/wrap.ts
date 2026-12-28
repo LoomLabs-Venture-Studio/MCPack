@@ -35,8 +35,12 @@ import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
  * - **Cancellation is forwarded, and MCPack sets no timeout.** When a caller
  *   cancels a call, your handler's abort signal fires. How long a call may
  *   run is up to the caller's own timeout, as in build mode and v1.1.
- * - **Not forwarded:** requests from your server to the client (elicitation,
- *   sampling, roots) and its progress and log notifications.
+ * - **Only tools are served.** Your server's resources, prompts, completions,
+ *   logging and instructions are not offered to clients; one stderr line at
+ *   startup names those it declares. Requests from your server to the client
+ *   (elicitation, sampling, roots) and its log notifications are not
+ *   forwarded. Its progress is, numbers only (never the message), when the
+ *   caller asked for progress on a live call.
  * - **The in-memory transport** is described by the SDK as intended for
  *   testing and development. MCPack uses it in-process, as ADR-002 decided
  *   after measuring it (D-17-39 item 3).

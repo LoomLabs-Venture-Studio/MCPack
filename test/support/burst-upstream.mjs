@@ -3,9 +3,15 @@
  * the bytes a test asks for. One tool, `burst`, answers a call with `--count=<n>` progress notifications (under the
  * token the request carried) and then the result:
  * - `--mode=together` (default): all of them in ONE write, as an upstream that flushes once does;
- * - `--mode=spaced`: each in its own write, with a turn of the event loop between.
+ * - `--mode=spaced --seen=<dir>`: each in its own write, and the next one (or the result) only once the test has put
+ *   the file `<dir>/<n>` there to say notification `n` arrived. So no two can share a read, however slow the reader.
+ *   A notification that never arrives is waited for {@link SEEN_WAIT_MS}, so the test fails on what it got.
  */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+
+const SEEN_WAIT_MS = 5_000;
 
 const options = Object.fromEntries(
   process.argv.slice(2).map((arg) => {
@@ -39,11 +45,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   let n = 0;
   const next = () => {
-    if (n < count) {
-      n += 1;
-      process.stdout.write(notice(n));
-      setTimeout(next, 5);
-    } else process.stdout.write(result);
+    if (n === count) return void process.stdout.write(result);
+    n += 1;
+    process.stdout.write(notice(n));
+    const seen = join(options.seen, String(n));
+    const deadline = performance.now() + SEEN_WAIT_MS;
+    const wait = () => (existsSync(seen) || performance.now() > deadline ? next() : setTimeout(wait, 5));
+    wait();
   };
   next();
 });

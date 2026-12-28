@@ -453,10 +453,10 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
 // ─── R-21: identity only from a token or the static principal ───
 
 describe('R-21: no identity from anything but a verified token on HTTP', () => {
-  it('R-21: resolve over HTTP without a token is null, even with a static principal and allowStaticOverHttp', async () => {
+  it('R-21: resolve over HTTP without a token is null, even with a static principal', async () => {
     const resolver = vi.fn<IdentityResolver>(() => null);
     const runtime = createIdentityRuntime(
-      snapshotIdentityConfig({ static: STATIC, allowStaticOverHttp: true }),
+      snapshotIdentityConfig({ static: STATIC }),
     );
     expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp' })).toBeNull();
     const custom = createIdentityRuntime(snapshotIdentityConfig({ resolver }));

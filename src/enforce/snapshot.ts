@@ -147,7 +147,7 @@ function isOdd(value: unknown, label: string): boolean {
 }
 
 /** The members of an upstream entry that are kept as given when they are no plain object, so their check can refuse them. */
-const UPSTREAM_KEPT_ODD: readonly string[] = ['headers', 'secretHeaders'];
+const UPSTREAM_KEPT_ODD: readonly string[] = ['headers', 'secretHeaders', 'secretFiles'];
 
 /** `config.upstreams` copied as {@link copyValue} copies it, with every refusal stopping at its entry. */
 function copyUpstreams(value: unknown, seen: Map<object, unknown>): unknown {

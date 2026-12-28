@@ -4,7 +4,10 @@
  * 19 deferrals).
  *
  * - AP-10 (two copies): two approvers at once through two copies'
- *   `handle.approvals`: one decision, one run.
+ *   `handle.approvals`: one decision, one run. Which guard stops the second
+ *   depends on how the two interleave.
+ * - RA-1 (cross-copy, one hold): the same with both start batches waiting at
+ *   the write lock, so the check under the lock is what stops the second.
  * - RA-1 (cross-copy): copy A spends a plan's last unit while copy B starts an
  *   approved hold's run on it; both batches wait at the write lock (a helper
  *   holds it), so whichever writes second conflicts, reads again and is
@@ -109,6 +112,47 @@ describe('approvals, runs and dead letters across copies', () => {
       ]);
     },
     60_000,
+  );
+
+  it(
+    "RA-1 (cross-copy): one hold approved through two copies at once, both start batches waiting at the write lock: the second is refused there by the first's batch, and the call runs once",
+    async () => {
+      const d = copyDeployment(root());
+      const [a, b] = await copies(d, 2);
+      const lock = await startLockHelper(d.root);
+      procs.push(lock);
+      await lock.request('open', { dir: d.journalDir });
+      const handle = await plan(a!, 10);
+      const refusedAtTheLock = async (): Promise<number> => {
+        const metrics = await Promise.all([a!, b!].map((proc) => proc.request<{ conflicts: { crossCopy: number } }>('journalMetrics')));
+        return metrics.reduce((sum, m) => sum + m.conflicts.crossCopy, 0);
+      };
+      let raced = 0;
+      for (let trial = 0; trial < 10 && raced === 0; trial += 1) {
+        const holdId = await held(a!, handle, 150 + trial);
+        await b!.request('catchUp');
+        const before = await refusedAtTheLock();
+        // Neither copy can write, so each reads the hold as pending and queues its own start batch.
+        await lock.request('hold', { dir: d.journalDir, name: 'write', mode: 'exclusive' });
+        const decisions = Promise.all([
+          a!.request<Decision>('approve', { holdId, as: 'fin1' }),
+          b!.request<Decision>('approve', { holdId, as: 'fin2' }),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await lock.request('release', { dir: d.journalDir, name: 'write' });
+        const answers = await decisions;
+        await Promise.all([a!.request('runsIdle'), b!.request('runsIdle')]);
+        expect(answers.map((x) => (x.ok ? x.status : x.reason)).sort()).toEqual(['already_decided', 'executing']);
+        expect(d.effects('refund').filter((l) => l.holdId === holdId)).toHaveLength(1);
+        const state = await waitForHold(a!, holdId, (s) => expect(s?.status).toBe('completed'));
+        expect(state!.executions).toHaveLength(1);
+        // Both batches were queued before either was written: the loser's was refused under the lock, not by an early read.
+        if ((await refusedAtTheLock()) > before) raced += 1;
+      }
+      expect(raced, 'the two start batches never met at the write lock in 10 trials').toBeGreaterThan(0);
+      await journal(d);
+    },
+    120_000,
   );
 
   it(
