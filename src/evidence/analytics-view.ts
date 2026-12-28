@@ -124,7 +124,9 @@ export interface AnalyticsView {
    * `store`, except that the events of the evidence records a batch writes
    * join the view once the commit succeeds: when its promise resolves `ok`,
    * or, for a durable batch that missed its durable wait, when it lands
-   * later (`onLate`). A refused, failed or rejected commit adds nothing.
+   * later (`onLate`). A refused, failed or rejected commit adds nothing. A
+   * `durable: false` batch joins it when it is queued; one that then loses
+   * and is made again (its committer listens for `onLost`) counts once.
    * The returned store keeps the original's gate clock.
    */
   observe(store: StateStore): StateStore;
@@ -166,15 +168,18 @@ export function createAnalyticsView(maxEvents: number = ANALYTICS_VIEW_MAX_EVENT
     oldest = (oldest + 1) % max;
   };
 
-  /** The events of a batch's evidence records, or undefined when it has none. */
-  const eventsOf = (batch: CommitBatch): UsageEvent[] | undefined => {
-    let found: UsageEvent[] | undefined;
+  /** Records counted while they were only queued, whose batch then lost: made again, each counts no second time (22-15). */
+  const counted = new Set<string>();
+
+  /** The events of a batch's evidence records, each with its record's key, or undefined when it has none. */
+  const eventsOf = (batch: CommitBatch): { readonly key: string; readonly event: UsageEvent }[] | undefined => {
+    let found: { readonly key: string; readonly event: UsageEvent }[] | undefined;
     for (const key of Object.keys(batch.put)) {
       if (!key.startsWith(EVIDENCE_PREFIX)) continue;
       const record = batch.put[key];
       if (record === null || typeof record !== 'object') continue;
       const event = usageEventOf(record as EvidenceRecord);
-      if (event !== undefined) (found ??= []).push(event);
+      if (event !== undefined) (found ??= []).push({ key, event });
     }
     return found;
   };
@@ -184,15 +189,20 @@ export function createAnalyticsView(maxEvents: number = ANALYTICS_VIEW_MAX_EVENT
       const found = eventsOf(batch);
       if (found === undefined) return store.commit(batch, opts);
       // Once, whichever way the batch is known to have landed.
-      let added = false;
+      let ended = false;
       const land = (): void => {
-        if (added) return;
-        added = true;
-        for (const event of found) add(event);
+        if (ended) return;
+        ended = true;
+        for (const { key, event } of found) if (!counted.delete(key)) add(event);
+      };
+      const lose = (conflict: string): void => {
+        if (ended) for (const { key } of found) counted.add(key);
+        ended = true;
+        opts?.onLost?.(conflict);
       };
       const options: CommitOptions | undefined =
         opts?.durable === false
-          ? opts
+          ? opts.onLost === undefined ? opts : { ...opts, onLost: lose }
           : {
               ...opts,
               onLate: () => {
@@ -243,6 +253,7 @@ export function createAnalyticsView(maxEvents: number = ANALYTICS_VIEW_MAX_EVENT
     clear() {
       ring = [];
       oldest = 0;
+      counted.clear();
     },
   };
 }
