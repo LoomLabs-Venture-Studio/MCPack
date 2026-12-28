@@ -310,6 +310,16 @@ export class EvidenceBuffer {
     this.#head = evidenceSeq;
   }
 
+  /** The evidence through `evidenceSeq` can't be read any more: it takes no room, and counting goes on after it. */
+  skip(evidenceSeq: number): void {
+    // With nothing waiting, the count just starts later: a journal can start millions of records in.
+    if (this.#acked === this.#head) this.#acked = this.#head = Math.max(this.#head, evidenceSeq);
+    while (this.#head < evidenceSeq) {
+      this.#sizes.push(0);
+      this.#head += 1;
+    }
+  }
+
   /** The sink's acknowledgement through `evidenceSeq` is recorded: those records leave the buffer. Never moves back. */
   ack(evidenceSeq: number): void {
     const through = Math.min(evidenceSeq, this.#head);
@@ -361,6 +371,11 @@ export class EvidenceBuffer {
     if (this.#bytes >= this.limitBytes - this.#reserveBytes) return 'buffer';
     if (this.#freeBytes !== undefined && this.#freeBytes < this.#reserveFreeBytes) return 'disk';
     return undefined;
+  }
+
+  /** One of the drain's operator lines, on the same log as D9's. */
+  say(line: string): void {
+    this.#log(line);
   }
 
   /** §11.2: the operator line, at most once a minute per cause. */
