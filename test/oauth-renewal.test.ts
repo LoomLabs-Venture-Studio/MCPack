@@ -21,6 +21,9 @@ import { startLocalAuthServer } from './harness/local-as-server.js';
 import type { LocalAuthServer, LocalAuthServerOptions } from './harness/local-as-server.js';
 import { decodeJwt } from './support/identity-kit.js';
 
+/** FU-02 signs in and renews over real HTTP: the default 5 s was too short on a slow runner. */
+const SLOW_TEST_TIMEOUT = 30_000;
+
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 
 afterEach(async () => {
@@ -512,5 +515,5 @@ describe('FU-02 precursor: OAuth renewal with an SDK 2.x client against MCPack\'
     expect(tokenSaves()).toBe(3);
     expect(events.filter((event) => event.step === 'authorize' && event.ok === true)).toHaveLength(1);
     expect(JSON.stringify(events)).not.toContain('eyJ');
-  });
+  }, SLOW_TEST_TIMEOUT);
 });

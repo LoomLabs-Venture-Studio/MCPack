@@ -187,7 +187,7 @@ describe('plan targets', () => {
       const text = textOf(result);
       if (text === 'ran void_invoice') continue;
       expect(allowed.has(norm(text)), text).toBe(true);
-      expect(text.toLowerCase()).not.toContain(invoice.trim().toLowerCase());
+      expect(norm(text).toLowerCase()).not.toContain(invoice.trim().toLowerCase());
     }
   });
 });

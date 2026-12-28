@@ -74,6 +74,9 @@ import { journalEvidence, journalHome, key as jkey, OPS as J_OPS, ring as jring,
 import type { JournalGate } from './support/journal-gate.js';
 import { MCPACK_EXIT } from '../src/journal/tool.js';
 
+/** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
+const SLOW_TEST_TIMEOUT = 30_000;
+
 const ISS = 'https://issuer.example.com';
 const TENANT = 'corp/t1';
 const person = (subject: string, extra: Partial<Principal> = {}): Principal =>
@@ -1747,7 +1750,7 @@ describe('EO: results after uncertain and after an operator\'s settlement (§4.3
     expect((await f.evidence('completed')).filter((e) => e.holdId === holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
       [`${await runDecision(f, holdId)}.late.completed`, ['hold.failed', 'hold.after_settled_done']],
     ]);
-  });
+  }, SLOW_TEST_TIMEOUT);
 
   it('a contradicted success after the settled hold\'s resultUntil (before its tombstoneUntil) stores a new result with a fresh resultUntil, which the sweep deletes on time; after the hold is gone it writes nothing', async () => {
     const f = fixture();

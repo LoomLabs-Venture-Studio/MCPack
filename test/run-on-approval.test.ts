@@ -62,6 +62,9 @@ import {
 } from './support/journal-gate.js';
 import type { JournalEvidence } from './support/journal-gate.js';
 
+/** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
+const SLOW_TEST_TIMEOUT = 30_000;
+
 const ISS = 'https://issuer.example.com';
 const TENANT = 'corp/t1';
 const person = (subject: string, extra: Partial<Principal> = {}): Principal =>
@@ -1582,7 +1585,7 @@ describe('EO: a tool error for an execution already uncertain adds one uncertain
         expect(await holds.executionParts({ holdId, executionId, outcome: 'uncertain', errorClass, decisionId: newDecisionId(), late, now: f.now() })).toBeUndefined();
       }
     }
-  });
+  }, SLOW_TEST_TIMEOUT);
 
   it('EO-noop: a conflict on the new record\'s evidence key (expected absent) is a no-op, not an error: nothing is written', async () => {
     let injected = false;

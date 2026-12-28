@@ -893,9 +893,9 @@ describe('the upstream\'s lifecycle', () => {
     expect(events(up.log).filter((event) => event.event === 'start')).toHaveLength(1);
   }, SPAWN_TIMEOUT);
 
-  it('an upstream that ignores the end of its stdin and SIGTERM is killed; close resolves once its PID is gone (short grace periods: the subject is the escalation)', async () => {
+  it('an upstream that ignores the end of its stdin and SIGTERM is killed; close resolves once its PID is gone (a short grace for stdin, a long one for SIGTERM, so a slow child has time to log it)', async () => {
     const up = upstream({ mode: 'stubborn' });
-    const proxied = await createProxyBackend(readUpstreams([up.config]), { transport: { closeGraceMs: 150, termGraceMs: 150 } });
+    const proxied = await createProxyBackend(readUpstreams([up.config]), { transport: { closeGraceMs: 150, termGraceMs: 5_000 } });
     const pid = pidOf(up.log);
     expect(proxied.transport.pid).toBe(pid);
     await proxied.backend.close?.();
