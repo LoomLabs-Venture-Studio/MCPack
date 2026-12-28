@@ -9,6 +9,10 @@ import {
 import { createMCPackServer } from '../src/build.js';
 import { mcpack } from '../src/wrap.js';
 import { AnalyticsStore } from '../src/analytics-store.js';
+import { MCPackEngine } from '../src/core.js';
+import { resetConfigWarnings } from '../src/roles.js';
+import { scoreAndRank, keywordScoreForEntry } from '../src/search.js';
+import { buildIndex } from '../src/index-builder.js';
 import type { MCPackServerConfig, MCPackHandle, ToolCallResult } from '../src/types.js';
 
 // Limits on caller-supplied text, and the unknown-config-key warning (1.1.2).
@@ -23,6 +27,7 @@ const TOO_LONG = 'search_tools: "query" must be at most 1024 characters';
 const handles: MCPackHandle[] = [];
 afterEach(() => {
   for (const handle of handles.splice(0)) handle.destroy();
+  resetConfigWarnings();
   vi.restoreAllMocks();
 });
 
@@ -138,7 +143,9 @@ describe('analytics field limits', () => {
     for (let i = 0; i < 100; i++) {
       store.record({ type: 'denial', tool: String(i).padEnd(1_000_000, 'x'), role: 'r', ts: 1 });
     }
-    // Kept whole, or as views of the originals, these would hold about 95 MB.
+    // Kept as views of the originals (a bare slice), these would hold about 95 MB.
+    // Kept whole they would hold little, as padEnd's strings share their filler;
+    // the length tests above cover that.
     expect(heap() - before).toBeLessThan(30);
     expect(store.snapshot(undefined, []).denials).toHaveLength(100);
   });
@@ -185,9 +192,86 @@ describe('unknown configuration keys', () => {
     });
   });
 
-  it('wrap mode knows its tools fallback', async () => {
+  it('wrap mode knows its tools fallback, name and version', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    await wrap({ tools: [TOOL] });
+    await wrap({ tools: [TOOL], name: 's', version: '1' });
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    ['build', async (config: Record<string, unknown>) => build(config)],
+    ['wrap', wrap],
+  ])('defaultRole without roles (%s mode)', (_mode, make) => {
+    const alone = 'MCPack: config.defaultRole is set but config.roles is not, so every caller sees every tool.';
+
+    it.each([[{ defaultRole: 'a' }], [{ defaultRole: 'a', roles: undefined }]])('warns for %o', async (config) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await make(config);
+      expect(warn.mock.calls).toEqual([[alone]]);
+    });
+
+    it('prints the same warning once per process', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await make({ defaultRole: 'a' });
+      await make({ defaultRole: 'a' });
+      await make({ rolez: 1 });
+      await make({ rolez: 1 });
+      expect(warn.mock.calls).toEqual([[alone], [one.replace('"role"', '"rolez"') + open]]);
+    });
+  });
+});
+
+describe('what a session keeps', () => {
+  const session = (engine: MCPackEngine) => (engine as any).sessions.getOrCreate('__stdio__', '');
+
+  it('keeps no log of searches', () => {
+    const engine = new MCPackEngine([TOOL], {});
+    for (let i = 0; i < 3; i++) engine.handleSearchTools({ query: 'deals' }, undefined);
+    expect(session(engine).queryLog).toEqual([]);
+    engine.destroy();
+  });
+
+  it('marks only listed tools as loaded, whatever a wrapped server answers', async () => {
+    const add = vi.spyOn(Set.prototype, 'add');
+    const { server } = await wrap(); // the wrapped server answers any name without isError
+    await callTool(server, 'not_listed_'.padEnd(1000, 'x'), {});
+    expect(add.mock.calls.filter(([v]) => String(v).startsWith('not_listed_'))).toEqual([]);
+    await callTool(server, 'get_deals', {});
+    expect(add.mock.calls).toContainEqual(['get_deals']);
+  });
+
+  it('keeps a listed tool name whole in analytics', async () => {
+    const name = 'long_'.padEnd(300, 'x');
+    const { server, handle } = build({ tools: [{ ...TOOL, name, handler: async () => 'ok' }] });
+    await callTool(server, name, {});
+    await callTool(server, name + 'y', {});
+    const snapshot = handle.getAnalytics({ role: undefined });
+    expect(snapshot.calls.map((c) => c.tool)).toEqual([name]);
+    expect(snapshot.denials.map((d) => d.tool)).toEqual([name.slice(0, 256)]);
+  });
+});
+
+describe('keyword scoring cost', () => {
+  const tool = {
+    name: 't',
+    description: Array.from({ length: 500 }, (_, i) => `word${i}`).join(' '),
+    inputSchema: { type: 'object' as const, properties: { alphaBeta: {}, gamma: {} } },
+  };
+
+  it.each([
+    ['scoreAndRank', (query: string) => scoreAndRank(query, buildIndex([tool]))],
+    ['keywordScoreForEntry', (query: string) => keywordScoreForEntry(query, buildIndex([tool])[0]!)],
+  ])('%s searches each field once per token, however many words it has', (_name, score) => {
+    const includes = vi.spyOn(String.prototype, 'includes');
+    score('zzzz');
+    // name, description, keywords, schema keywords
+    expect(includes.mock.calls.filter(([v]) => v === 'zzzz')).toHaveLength(4);
+  });
+
+  it('does not match a token across two keywords', () => {
+    const entry = { ...buildIndex([tool])[0]!, name: 'n', description: '', keywords: ['ab', 'cd'], schemaKeywords: ['ef', 'gh'] };
+    expect(keywordScoreForEntry('bc', entry)).toBe(0);
+    expect(keywordScoreForEntry('fg', entry)).toBe(0);
+    expect(keywordScoreForEntry('cd gh', entry)).toBe(3);
   });
 });

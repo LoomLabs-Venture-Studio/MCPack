@@ -51,8 +51,12 @@ export class AnalyticsStore {
   /**
    * @param maxEvents - Bounded retention limit. Default 10000. Non-positive
    *                    inputs clamp to 1 (defensive).
+   * @param listedTools - Names of the server's tools; these are never cut.
    */
-  constructor(maxEvents: number = 10000) {
+  constructor(
+    maxEvents: number = 10000,
+    private readonly listedTools: ReadonlySet<string> = new Set(),
+  ) {
     // Defensive: clamp non-positive maxEvents to 1 to avoid degenerate behavior
     // (zero or negative would break the pre-push check). Math.floor handles
     // accidental float input from JS callers.
@@ -67,7 +71,8 @@ export class AnalyticsStore {
    * mitigation — no transient overshoot).
    *
    * `maxEvents` bounds the event count; each event's tool name and query are
-   * cut to a fixed length, so their size is bounded too.
+   * cut to a fixed length, so their size is bounded too. A listed tool's name
+   * is kept whole.
    *
    * @param event - One of the four AnalyticsEvent variants.
    */
@@ -77,7 +82,10 @@ export class AnalyticsStore {
     }
     this.events.push(
       event.type === 'call' || event.type === 'denial'
-        ? { ...event, tool: truncate(event.tool, MAX_TOOL_NAME_LENGTH) }
+        ? {
+            ...event,
+            tool: this.listedTools.has(event.tool) ? event.tool : truncate(event.tool, MAX_TOOL_NAME_LENGTH),
+          }
         : { ...event, query: truncate(event.query, MAX_QUERY_LENGTH) },
     );
   }

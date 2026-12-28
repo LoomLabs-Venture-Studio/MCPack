@@ -54,22 +54,42 @@ export function isToolAllowed(
   return allowed.has(toolName);
 }
 
+/** Setup warnings already printed; capped, so that it cannot grow without limit. */
+const printedWarnings = new Set<string>();
+const MAX_PRINTED_WARNINGS = 100;
+
 /**
- * Warn once at setup about top-level config keys MCPack does not read, such as
- * a misspelt `roles`. A warning, not an error, so that no configuration that
- * started before stops starting.
+ * Warn at setup when the config probably does not say what was meant: a
+ * top-level key MCPack does not read (such as a misspelt `roles`), or a
+ * `defaultRole` without `roles`. A warning, not an error, so that no
+ * configuration that started before stops starting. Each warning is printed
+ * once per process, also when a server is built for every session.
  */
-export function warnUnknownConfigKeys(
-  config: { roles?: RoleConfig },
+export function warnConfigMistakes(
+  config: { roles?: RoleConfig; defaultRole?: string },
   known: readonly string[],
 ): void {
   const unknown = Object.keys(config).filter((key) => !known.includes(key));
-  if (unknown.length === 0) return;
-  const names = unknown.map((key) => JSON.stringify(key)).join(', ');
-  const open = config.roles === undefined ? ' config.roles is not set, so every caller sees every tool.' : '';
-  console.warn(
-    `MCPack: config has the unknown key${unknown.length === 1 ? '' : 's'} ${names}, which MCPack ignores.${open}`,
-  );
+  const open = config.roles === undefined;
+  let message: string;
+  if (unknown.length > 0) {
+    const names = unknown.map((key) => JSON.stringify(key)).join(', ');
+    message =
+      `MCPack: config has the unknown key${unknown.length === 1 ? '' : 's'} ${names}, which MCPack ignores.` +
+      (open ? ' config.roles is not set, so every caller sees every tool.' : '');
+  } else if (open && config.defaultRole !== undefined) {
+    message = 'MCPack: config.defaultRole is set but config.roles is not, so every caller sees every tool.';
+  } else {
+    return;
+  }
+  if (printedWarnings.has(message)) return;
+  if (printedWarnings.size < MAX_PRINTED_WARNINGS) printedWarnings.add(message);
+  console.warn(message);
+}
+
+/** Forget which warnings were printed. For tests. */
+export function resetConfigWarnings(): void {
+  printedWarnings.clear();
 }
 
 /**

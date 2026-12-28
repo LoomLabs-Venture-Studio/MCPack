@@ -24,7 +24,9 @@ The matrix checks MCPack's own use of the SDK. It says nothing about the SDK's s
 
 Use `@modelcontextprotocol/sdk` 1.32.0 or later over HTTP, because npm lists high-severity advisories for earlier releases, some of them in the HTTP server code.
 
-Give each HTTP session its own server: create it, call `mcpack()` or `createMCPackServer()` for it, and call `handle.destroy()` when the session ends. A server shared between sessions can share the record of which schemas were already sent. Each server keeps its own analytics.
+1.1.2 is a security release: update from 1.1.1 or earlier, where a connected caller could stall the server or exhaust its memory.
+
+Give each HTTP session its own server: create it, call `mcpack()` or `createMCPackServer()` for it, and call `handle.destroy()` when the session ends. A server shared between sessions can share the record of which schemas were already sent. Each server keeps its own analytics. Limit how many sessions can be open, and end idle ones. With `embeddings`, reuse the vectors for tool texts between sessions.
 
 ## Quick Start
 

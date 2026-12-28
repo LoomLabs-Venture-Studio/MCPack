@@ -44,6 +44,7 @@ export class MCPackEngine {
   private readonly config: MCPackConfig;
   private readonly index: ToolIndexEntry[];
   private readonly sessions: SessionRegistry;
+  private readonly toolNames: ReadonlySet<string>;
   private readonly searchToolDefinition: Tool;
   // ─── Phase 9: analytics state (additive — bounded in-memory event log) ───
   /**
@@ -68,7 +69,8 @@ export class MCPackEngine {
     this.config = config;
     this.index = buildIndex(tools);
     this.sessions = new SessionRegistry(config.session);
-    this.analytics = new AnalyticsStore();
+    this.toolNames = new Set(this.index.map((entry) => entry.name));
+    this.analytics = new AnalyticsStore(undefined, this.toolNames);
     this.searchToolDefinition = {
       name: 'search_tools',
       description:
@@ -255,7 +257,7 @@ export class MCPackEngine {
   /**
    * Build the final search-tools response from a matches list.
    *
-   * Encapsulates the session-loadedTools mutation block + queryLog push +
+   * Encapsulates the session-loadedTools mutation block +
    * response envelope construction so both sync and async paths in
    * handleSearchTools share identical mutation semantics. The block is
    * byte-identical to v1.0 (REQ-v11-session-invariants + Pitfall 7
@@ -280,14 +282,7 @@ export class MCPackEngine {
         : { name: entry.name, loaded: false, schema: entry.schema };
     });
 
-    // 6. Log query to session (UNCHANGED from v1.0)
-    session.queryLog.push({
-      query,
-      results: results.map((r) => r.name),
-      timestamp: Date.now(),
-    });
-
-    // Phase 9: emit `search` event AFTER queryLog.push but BEFORE response build.
+    // Phase 9: emit `search` event BEFORE the response is built.
     // Both sync (no-vectors) and async (hybrid) paths funnel through this method,
     // so emission is exactly once per search_tools invocation.
     // `miss` event is a subset signal — emitted at the SAME site, conditional on empty matches.
@@ -342,7 +337,8 @@ export class MCPackEngine {
     const sid = sessionId ?? STDIO_SESSION_ID;
     const role = this.config.defaultRole;
     const session = this.sessions.getOrCreate(sid, role ?? '');
-    session.loadedTools.add(toolName);
+    // Only listed tools: a wrapped server may answer any name a caller sends.
+    if (this.toolNames.has(toolName)) session.loadedTools.add(toolName);
   }
 
   /**
