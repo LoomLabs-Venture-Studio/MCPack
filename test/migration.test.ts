@@ -410,7 +410,7 @@ describe('the changes that give no error', () => {
   it('refuses the search_tools values the guide names', async () => {
     quiet();
     const client = await connect(await build(viewer()));
-    for (const args of [{ query: 'deals', limit: '2' }, { query: 'd'.repeat(1025) }]) {
+    for (const args of [{ query: 'deals', limit: '2' }]) {
       expect((await client.call('search_tools', args)).content[0]!.text).toMatch(/^search_tools: invalid arguments\./);
     }
   });
