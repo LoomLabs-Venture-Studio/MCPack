@@ -439,7 +439,7 @@ Phase 19 (the full tables are in [`docs/manifest.md`](./docs/manifest.md#refusal
 
 ### Release rehearsal (Phase 22)
 
-- `node scripts/release-check.mjs` packs the three packages (or takes `.tgz` files or versions on npm), checks what they hold, installs them in an empty project with the SDK peers at their floor and at the latest 2.x, starts a server, calls a tool, runs both commands and compiles a TypeScript user. `--release <version>` also fails on a version, date or status note that was left over. CI runs it without `--release`. It publishes nothing.
+- `node scripts/release-check.mjs` packs the three packages (or takes `.tgz` files or versions on npm), checks what they hold, installs them in an empty project with the SDK peers at their floor and at the latest 2.x, starts a server, calls a tool, runs both commands and compiles a TypeScript user; it also calls a tool through `mcpack()`, `createMCPackProxy()` and the journal, starts the HTTP listener, and checks the packed code's imports and contents. `--release <version>` also fails on a version, date, package metadata or status note that was left over, and `--same-as <folder>` on any file that differs from a local pack. CI runs it without either. It publishes nothing.
 - The docs build is strict, with pinned tools (`scripts/docs-requirements.txt`), and the site's `site_url` has the path's real case.
 
 ### Phase 21A (in progress): the separate-OS-user check and watch mode

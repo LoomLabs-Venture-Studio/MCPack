@@ -14,8 +14,14 @@
  *   `mcpack` and `mcpack-approve`, and compiles a small TypeScript user;
  * - with `--docs`, builds the docs site strictly (MkDocs must be installed:
  *   `pip install -r scripts/docs-requirements.txt`);
- * - with `--release X.Y.Z`, fails on a version, a date or an "in progress"
- *   note that the release left over.
+ * - with `--release X.Y.Z`, fails on a version, a date, package metadata or an
+ *   "in progress" note that the release left over;
+ * - with `--same-as <folder>`, compares each package file by file with the
+ *   tarballs in the folder, packed locally from the tagged source.
+ *
+ * Release steps 9 (the staged files) and 11 (what npm serves) run it with
+ * `--release X.Y.Z` and `--same-as <folder of local packs>`: without
+ * `--same-as`, nothing compares the files with the source.
  *
  * It runs on the Node that runs it; CI uses 22.13.0, the engines floor.
  * It never publishes, stages, tags or signs in. Node built-ins only.
@@ -27,7 +33,8 @@
  *                          `npm install` there first when it is a folder)
  *   --from <folder>        take the three `.tgz` files from this folder
  *   --sdk floor|latest|both     default: both
- *   --release <version>    also check that this release is ready
+ *   --release <version>    also check that this release is ready (no `none` package)
+ *   --same-as <folder>     the same files, byte for byte, as the `.tgz` files here
  *   --docs                 also build the docs strictly
  *   --static               skip the install and run checks
  *   --repo <folder>        the repository whose docs and notes are checked
@@ -38,6 +45,7 @@
  * bad arguments.
  */
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
@@ -46,6 +54,9 @@ import { parseArgs } from 'node:util';
 
 const HERE = fileURLToPath(new URL('..', import.meta.url));
 const SITE_URL_PATH = '/MCPack/';
+const REPOSITORY = 'git+https://github.com/LoomLabs-Venture-Studio/MCPack.git';
+/** The adapter's version on npm before this release; its next one must be newer. */
+const EMBEDDINGS_PUBLISHED = '1.1.0';
 
 /** What each published package must hold. A deliberate change is made here too. */
 const PACKAGES = {
@@ -93,6 +104,11 @@ const LEFTOVERS = [
   /\bunreleased\b(?! `main`)/i,
   /\b(?:installs|serves|npm is still) 1\.1\.(?:x|\d)/i,
   /\b2\.0\.0-(?:dev|rc|alpha|beta)\b/i,
+  /\buntil (?:[^.\n]|\.(?=\d)){0,30}?(?:released|published)\b/i,
+  /\b(?:isn't|is not|not|has not been|has not yet been) (?:yet )?(?:on npm|released|published)\b/i,
+  /\bstill to come before 2\.0/i,
+  /\brefuses to publish 2\.0/i,
+  /llvs-mcpack[\w-]*-1\.1\.\d\.tgz/,
 ];
 
 let failures = 0;
@@ -192,7 +208,7 @@ function satisfies(version, range) {
 
 const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
 
-function checkPackage({ spec, pkg, files }, coreVersion) {
+function checkPackage({ spec, pkg, root, files }, coreVersion) {
   const { name } = spec;
   const has = (target) => typeof target === 'string' && files.includes(target.replace(/^\.\//, ''));
   check(pkg.name === name, `${name}: name`, `it is ${pkg.name}`);
@@ -201,7 +217,14 @@ function checkPackage({ spec, pkg, files }, coreVersion) {
 
   const extra = files.filter((f) => !(['package.json', 'README.md', 'LICENSE'].includes(f) || /^dist\/.*(\.js|\.d\.ts|\.js\.map|\.d\.ts\.map)$/.test(f)));
   check(extra.length === 0, `${name}: only dist, README.md, LICENSE and package.json are packed`, extra.slice(0, 5).join(', '));
-  for (const file of ['README.md', 'LICENSE']) check(files.includes(file), `${name}: ${file} is packed`);
+  for (const file of ['README.md', 'LICENSE']) {
+    const text = files.includes(file) ? readFileSync(join(root, file), 'utf8') : '';
+    check(files.includes(file), `${name}: ${file} is packed`);
+    check(!files.includes(file) || text.trim() !== '', `${name}: ${file} is not empty`);
+    // npmjs.com shows the README away from the repository: a relative link leads nowhere.
+    const relativeLinks = file === 'README.md' ? [...text.matchAll(/\]\((?!https?:|mailto:|#)([^)\s]+)/g)].map((m) => m[1]) : [];
+    check(relativeLinks.length === 0, `${name}: README.md has no relative link`, relativeLinks.slice(0, 5).join(', '));
+  }
   const untyped = files.filter((f) => f.startsWith('dist/') && f.endsWith('.js') && !files.includes(f.replace(/js$/, 'd.ts')));
   check(untyped.length === 0, `${name}: every .js has its .d.ts`, untyped.slice(0, 5).join(', '));
 
@@ -236,43 +259,211 @@ function checkPackage({ spec, pkg, files }, coreVersion) {
   check(hooks.length === 0, `${name}: no install script`, hooks.join(', '));
 }
 
+// ─── What the packed code holds ──────────────────────────────────────────────
+
+/** Imports and re-exports with a specifier: static, side-effect only, and `import()`. */
+const STATIC_IMPORT = /^[ \t]*(?:import|export)\b[\w\s{},*$]*?\bfrom[ \t]*['"]([^'"\n]+)['"]|^[ \t]*import[ \t]*['"]([^'"\n]+)['"]/gm;
+const DYNAMIC_IMPORT = /\b(?:import|require)\([ \t]*['"]([^'"\n]+)['"]/g;
+
+const SECRETS = [
+  [/(?:\/Users|\/home)\/[\w.-]+/, 'a local path'],
+  [/\bnpm_[A-Za-z0-9]{30,}/, 'an npm token'],
+  [/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/, 'a private key'],
+  [/sourcesContent/, 'sourcesContent'],
+];
+
+function scanPackage({ spec, pkg, root, files }) {
+  const { name } = spec;
+  const declared = new Set([...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.peerDependencies ?? {})]);
+  const imports = [];
+  const held = [];
+  for (const file of files) {
+    if (/\.test\./.test(file)) held.push(`${file} (a test file)`);
+    const text = readFileSync(join(root, file), 'utf8');
+    for (const [pattern, what] of SECRETS) if (pattern.test(text)) held.push(`${file} (${what})`);
+    if (!/^dist\/.*(\.js|\.d\.ts)$/.test(file)) continue;
+    const code = text.split('\n').map((line) => (/^\s*(\*|\/\/|\/\*)/.test(line) ? '' : line)).join('\n');
+    for (const [pattern, dynamic] of [[STATIC_IMPORT, false], [DYNAMIC_IMPORT, true]]) {
+      for (const match of code.matchAll(pattern)) {
+        const specifier = match[1] ?? match[2];
+        if (specifier.startsWith('node:') || specifier.startsWith('.')) continue;
+        const dependency = specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
+        const typeOnly = file.endsWith('.d.ts') || /^\s*(?:import|export) type\b/.test(match[0]);
+        if (!declared.has(dependency)) imports.push(`${file} imports ${specifier}, which is not declared`);
+        else if (!dynamic && !typeOnly && pkg.peerDependenciesMeta?.[dependency]?.optional === true) {
+          imports.push(`${file} imports the optional peer ${specifier} statically`);
+        }
+      }
+    }
+  }
+  check(imports.length === 0, `${name}: the code imports only what it declares`, imports.slice(0, 5).join('; '));
+  check(held.length === 0, `${name}: no local path, token, key, source text or test file is packed`, held.slice(0, 5).join(', '));
+}
+
+/** The names a module exports by name, from its source or its `.d.ts`. */
+function exportedNames(text) {
+  const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  const names = new Set();
+  for (const [, list] of code.matchAll(/^export (?:type )?\{([^}]*)\}/gm)) {
+    for (const item of list.replace(/\/\/.*$/gm, '').split(',')) {
+      const exported = item.trim().split(/\s+as\s+/).at(-1)?.replace(/^type /, '');
+      if (exported) names.add(exported);
+    }
+  }
+  for (const [, declared] of code.matchAll(/^export (?:declare )?(?:async )?(?:function|const|class|interface|type|enum) (\w+)/gm)) names.add(declared);
+  return names;
+}
+
+/** Against the repository: the version, and every name each entry point's source exports. */
+function checkAgainstSource({ spec, pkg, root, files }, repo) {
+  const folder = join(repo, spec.folder);
+  if (existsSync(join(folder, 'package.json'))) {
+    const { version } = readJson(join(folder, 'package.json'));
+    check(pkg.version === version, `${spec.name}: the version is the repository's ${version}`, `it is ${pkg.version}`);
+  }
+  for (const entry of spec.exports) {
+    const at = entry === '.' ? 'index' : `${entry.slice(2)}/index`;
+    const source = join(folder, 'src', `${at}.ts`);
+    if (!existsSync(source) || !files.includes(`dist/${at}.d.ts`)) continue;
+    const packed = exportedNames(readFileSync(join(root, 'dist', `${at}.d.ts`), 'utf8'));
+    const missing = [...exportedNames(readFileSync(source, 'utf8'))].filter((n) => !packed.has(n));
+    check(missing.length === 0, `${spec.name}: "${entry}" exports what its source does`, `missing ${missing.slice(0, 8).join(', ')}`);
+  }
+}
+
+const hashes = (root, files) => new Map(files.map((f) => [f, createHash('sha256').update(readFileSync(join(root, f))).digest('hex')]));
+
+/** `--same-as`: the same file list, and the same bytes in each file, as the local pack. */
+function checkSame(p, other) {
+  const a = hashes(p.root, p.files);
+  const b = hashes(other.root, other.files);
+  const differ = [...new Set([...a.keys(), ...b.keys()])]
+    .filter((f) => a.get(f) !== b.get(f))
+    .map((f) => `${f} ${!a.has(f) ? 'is missing' : !b.has(f) ? 'is extra' : 'differs'}`);
+  check(differ.length === 0, `${p.spec.name}: same files as the local pack`, differ.slice(0, 8).join(', '));
+}
+
 // ─── The packages in an empty project ────────────────────────────────────────
 
-const SERVER = `
-import { createMCPackServer } from '@llvs/mcpack';
-
-const { serveStdio } = await createMCPackServer({
-  name: 'release-check',
-  version: '1.0.0',
-  roles: { agent: { tools: ['add_numbers'] } },
-  defaultRole: 'agent',
-  tools: [
-    {
-      name: 'add_numbers',
-      description: 'Add two numbers together',
-      inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } }, required: ['a', 'b'] },
-      handler: async (args) => 'sum=' + (args.a + args.b),
-    },
-  ],
-});
+/** Serve stdio, and on the client's leaving shut the gate down so the journal is complete. */
+const SERVE = `
+let stopping;
+const stop = () => (stopping ??= handle.destroy().then(() => process.exit(0)));
+process.stdin.once('end', stop);
+process.on('SIGTERM', stop);
 await serveStdio();
 `;
 
-/** An SDK client that starts the server above; `IMPORTS` imports each installed package. */
-const CLIENT = (imports) => `
+const ADD_TOOL = `{
+  name: 'add_numbers',
+  description: 'Add two numbers together',
+  inputSchema: { type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } }, required: ['a', 'b'] },
+  handler: async (args) => 'sum=' + (args.a + args.b),
+}`;
+
+const ROLES = (tool) => `roles: { agent: { tools: ['${tool}'] } }, defaultRole: 'agent'`;
+
+const BUILD_SERVER = `
+import { createMCPackServer } from '@llvs/mcpack';
+
+const { handle, serveStdio } = await createMCPackServer({ name: 'release-check', version: '1.0.0', ${ROLES('add_numbers')}, tools: [${ADD_TOOL}] });
+${SERVE}`;
+
+/** A plain SDK server: what `mcpack()` wraps and the proxy starts. */
+const PING = `
+import { McpServer } from '@modelcontextprotocol/server';
+const server = new McpServer({ name: 'ping', version: '1.0.0' });
+server.registerTool('ping', { description: 'Ping the server' }, async () => ({ content: [{ type: 'text', text: 'pong' }] }));
+`;
+
+const UPSTREAM = `${PING}
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+await server.connect(new StdioServerTransport());
+`;
+
+const WRAP_SERVER = `${PING}
+import { mcpack } from '@llvs/mcpack';
+const { handle, serveStdio } = await mcpack(server, { ${ROLES('ping')} });
+${SERVE}`;
+
+const PROXY_SERVER = `
+import { createMCPackProxy } from '@llvs/mcpack';
+const { handle, serveStdio } = await createMCPackProxy({
+  ${ROLES('ping')},
+  upstreams: [{ id: 'up', transport: 'stdio', command: process.execPath, args: ['upstream.mjs'] }],
+});
+${SERVE}`;
+
+/** Build mode with keys, a sealed manifest and the journal; writes the manifest first. */
+const JOURNAL_SERVER = `
+import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { createMCPackServer, fileKeyProvider, manifestToolPins } from '@llvs/mcpack';
+
+const tool = ${ADD_TOOL};
+const mcpackBin = 'node_modules/@llvs/mcpack/dist/bin/mcpack.js';
+execFileSync(process.execPath, [mcpackBin, 'keys', 'init', 'keys.json']);
+writeFileSync('manifest.json', JSON.stringify({
+  mcpackManifest: 1,
+  deployment: { id: 'release-check', generation: 1 },
+  evidence: { profile: 'facts' },
+  rulebook: { version: 1, planApproverRole: 'agent', planCaps: {}, tools: { add_numbers: { needsPlan: false, sideEffects: 'none' } } },
+  tools: manifestToolPins([tool], 'local'),
+}));
+const hash = execFileSync(process.execPath, [mcpackBin, 'manifest', 'hash', 'manifest.json'], { encoding: 'utf8' }).trim();
+const { handle, serveStdio } = await createMCPackServer({
+  name: 'release-check', version: '1.0.0', ${ROLES('add_numbers')}, tools: [tool],
+  manifest: { file: process.cwd() + '/manifest.json', hash },
+  keys: fileKeyProvider({ path: process.cwd() + '/keys.json' }),
+  journal: { dir: process.cwd() + '/journal' },
+});
+${SERVE}`;
+
+/** The HTTP listener starts and refuses a request without a token. */
+const HTTP_CHECK = `
+import { createMCPackServer } from '@llvs/mcpack';
+
+const port = await new Promise((done) => {
+  import('node:net').then(({ createServer }) => {
+    const s = createServer();
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); });
+  });
+});
+const url = 'http://127.0.0.1:' + port + '/mcp';
+const { handle, createHttpListener } = await createMCPackServer({
+  name: 'release-check', version: '1.0.0', roles: { agent: { tools: ['add_numbers'] } }, tools: [${ADD_TOOL}],
+  identity: {
+    issuers: [{ issuer: 'https://id.example', namespace: 'id', tenant: 'single', person: { claim: 'oid' } }],
+    resources: { mcp: url },
+    verifier: { verifyAccessToken: async () => { throw new Error('no'); } },
+  },
+  roleMapping: () => 'agent',
+});
+const listener = await createHttpListener();
+await new Promise((done) => listener.server.listen(port, '127.0.0.1', done));
+const answer = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+if (answer.status !== 401) throw new Error('HTTP ' + answer.status);
+await listener.close();
+await handle.destroy();
+console.log('called');
+process.exit(0);
+`;
+
+/** An SDK client that starts `server` and calls `tool`; `imports` imports each installed package. */
+const CLIENT = (server, tool, args, expect, imports = '') => `
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 ${imports}
 
 const fail = (text) => { console.error(text); process.exit(1); };
 const client = new Client({ name: 'release-check-client', version: '1.0.0' });
-await client.connect(new StdioClientTransport({ command: process.execPath, args: ['server.mjs'] }));
+await client.connect(new StdioClientTransport({ command: process.execPath, args: ['${server}'], stderr: 'inherit' }));
 const names = (await client.listTools()).tools.map((tool) => tool.name).sort().join(',');
 if (names !== 'call_tool,declare_intent,search_tools') fail('tools/list: ' + names);
-const found = await client.callTool({ name: 'search_tools', arguments: { query: 'add two numbers' } });
-if (!JSON.stringify(found).includes('add_numbers')) fail('search_tools: ' + JSON.stringify(found));
-const sum = await client.callTool({ name: 'add_numbers', arguments: { a: 2, b: 3 } });
-if (sum.isError === true || !JSON.stringify(sum.content).includes('sum=5')) fail('add_numbers: ' + JSON.stringify(sum));
+const found = await client.callTool({ name: 'search_tools', arguments: { tools: ['${tool}'] } });
+if (!JSON.stringify(found).includes('${tool}')) fail('search_tools: ' + JSON.stringify(found));
+const answer = await client.callTool({ name: '${tool}', arguments: ${JSON.stringify(args)} });
+if (answer.isError === true || !JSON.stringify(answer.content).includes('${expect}')) fail('${tool}: ' + JSON.stringify(answer));
 await client.close();
 console.log('called');
 process.exit(0);
@@ -352,10 +543,41 @@ function smoke(packages, which, work) {
   }
 
   const keys = packages.map((p) => p.key);
-  writeFileSync(join(project, 'server.mjs'), SERVER);
-  writeFileSync(join(project, 'client.mjs'), CLIENT(keys.flatMap((key) => IMPORTS[key]).join('\n')));
-  const called = run(process.execPath, ['client.mjs'], { cwd: project, timeout: 120_000 });
-  check(called.ok && called.stdout.includes('called'), `${label}: packages import, a server starts, a tool is called`, called.output.slice(-3000));
+  const script = (file, text) => writeFileSync(join(project, file), text);
+  const node = (file) => run(process.execPath, [file], { cwd: project, timeout: 120_000 });
+  const works = (file, what) => {
+    const result = node(file);
+    check(result.ok && result.stdout.includes('called'), `${label}: ${what}`, result.output.slice(-3000));
+    return result.ok;
+  };
+  script('upstream.mjs', UPSTREAM);
+  const sum = ['add_numbers', { a: 2, b: 3 }, 'sum=5'];
+  const ping = ['ping', {}, 'pong'];
+  for (const [mode, server, call, what, imports] of [
+    ['build', BUILD_SERVER, sum, 'packages import, a server starts, a tool is called', keys.flatMap((key) => IMPORTS[key]).join('\n')],
+    ['wrap', WRAP_SERVER, ping, 'mcpack() wraps a server and a tool is called'],
+    ['proxy', PROXY_SERVER, ping, 'createMCPackProxy() starts and a tool is called'],
+    ['journal', JOURNAL_SERVER, sum, 'a call with keys, a manifest and the journal'],
+  ]) {
+    script(`${mode}-server.mjs`, server);
+    script(`${mode}-client.mjs`, CLIENT(`${mode}-server.mjs`, ...call, imports));
+    works(`${mode}-client.mjs`, what);
+  }
+  const verify = run(join(project, 'node_modules', '.bin', 'mcpack'), ['journal', 'verify', join(project, 'journal')], { cwd: project });
+  check(verify.ok, `${label}: mcpack journal verify reads that journal`, verify.output.slice(-2000));
+  script('http.mjs', HTTP_CHECK);
+  works('http.mjs', 'the HTTP listener starts and refuses a request without a token');
+
+  // The core with only its required peer: a static import of an optional one fails here.
+  const bare = join(work, `bare-${which}`);
+  mkdirSync(bare);
+  writeFileSync(join(bare, 'package.json'), JSON.stringify({ name: 'release-check-bare', private: true, type: 'module' }));
+  const server = sdk.find((s) => s.name === '@modelcontextprotocol/server');
+  const added = run('npm', ['install', '--no-audit', '--no-fund', core.tarball, `${server.name}@${server.version}`], { cwd: bare });
+  writeFileSync(join(bare, 'import.mjs'), "import '@llvs/mcpack';\nimport '@llvs/mcpack/conformance';\n");
+  const imported = added.ok ? run(process.execPath, ['import.mjs'], { cwd: bare, timeout: 60_000 }) : added;
+  const optional = ['client', 'node'].filter((n) => existsSync(join(bare, 'node_modules', '@modelcontextprotocol', n)));
+  check(imported.ok && optional.length === 0, `${label}: the core imports with the server peer alone`, `${optional.join(', ')} ${imported.output.slice(-2000)}`);
 
   for (const command of Object.keys(PACKAGES.core.bin)) {
     const help = run(join(project, 'node_modules', '.bin', command), ['--help'], { cwd: project, timeout: 60_000 });
@@ -398,23 +620,42 @@ function releaseTexts(repo) {
 }
 
 function leftoversIn(label, text) {
+  // Keep a Changelog's empty heading and its link stay after a release. Bold marks and hard
+  // line breaks within a paragraph don't hide a note.
+  const joined = text
+    .replace(/^## \[Unreleased\][ \t]*$|^\[Unreleased\]:.*$/gm, '')
+    .replaceAll('**', '')
+    .replace(/(?<=\S)[ \t]*\n[ \t>]*(?=[^\s>])/g, '\u0001');
   const found = [];
-  text.split('\n').forEach((line, index) => {
-    // Keep a Changelog's empty heading and its link stay after a release.
-    if (/^## \[Unreleased\]\s*$/.test(line) || /^\[Unreleased\]:/.test(line)) return;
-    const pattern = LEFTOVERS.find((p) => p.test(line));
-    if (pattern) found.push(`${label}:${index + 1} "${pattern.exec(line)[0]}"`);
-  });
-  return found;
+  const flat = joined.replaceAll('\u0001', ' ');
+  for (const pattern of LEFTOVERS) {
+    for (const match of flat.matchAll(new RegExp(pattern.source, `g${pattern.flags}`))) {
+      // Every joined or kept line break before the match counts as a line.
+      const line = joined.slice(0, match.index).split(/[\n\u0001]/).length;
+      found.push(`${label}:${line} "${match[0]}"`);
+    }
+  }
+  return [...new Set(found)];
 }
 
 const isDate = (text) => !Number.isNaN(Date.parse(text)) && new Date(text).toISOString().startsWith(text);
 
+const newer = (a, b) => a.localeCompare(b, 'en', { numeric: true }) > 0;
+
 function checkRelease(release, packages, repo) {
   for (const p of packages) {
+    const { pkg } = p;
+    const { name } = p.spec;
+    check(pkg.license === 'MIT', `release: ${name}'s license is MIT`, `it is ${pkg.license}`);
+    check(pkg.repository?.url === REPOSITORY, `release: ${name}'s repository is ${REPOSITORY}`, `it is ${pkg.repository?.url}`);
+    check(pkg.private === undefined, `release: ${name} is not private`);
+    const publish = JSON.stringify(pkg.publishConfig ?? {});
+    check(['{}', '{"access":"public"}'].includes(publish), `release: ${name}'s publishConfig is at most {"access":"public"}`, publish);
     // The embeddings adapter has its own version numbers.
-    if (p.key === 'embeddings') check(/^\d+\.\d+\.\d+$/.test(p.pkg.version), `release: ${p.spec.name} has a final version`, p.pkg.version);
-    else check(p.pkg.version === release, `release: ${p.spec.name} is ${release}`, `it is ${p.pkg.version}`);
+    if (p.key === 'embeddings') {
+      const ok = /^\d+\.\d+\.\d+$/.test(pkg.version) && newer(pkg.version, EMBEDDINGS_PUBLISHED);
+      check(ok, `release: ${name} has a final version newer than ${EMBEDDINGS_PUBLISHED}`, `it is ${pkg.version}`);
+    } else check(p.pkg.version === release, `release: ${p.spec.name} is ${release}`, `it is ${p.pkg.version}`);
     const notes = ['README.md', 'package.json']
       .filter((f) => p.files.includes(f))
       .flatMap((f) => leftoversIn(f, readFileSync(join(p.root, f), 'utf8')));
@@ -436,6 +677,8 @@ function checkRelease(release, packages, repo) {
   const row = security.split('\n').find((line) => line.startsWith('|') && /\b1\.1(\.x)?\b/.test(line));
   const until = /\d{4}-\d{2}-\d{2}/.exec(row ?? '')?.[0];
   check(until !== undefined && isDate(until), 'release: SECURITY.md gives 1.1.x an end date', row ?? 'no table row names 1.1');
+  const released = dated?.[1];
+  check(!until || !released || until > released, `release: SECURITY.md's 1.1.x end date is after ${release}'s date`, `${until} is not after ${released}`);
   const blank = /\bTBD\b|\bTODO\b|YYYY-MM-DD|<date>/i.exec(security)?.[0];
   check(blank === undefined, 'release: SECURITY.md has no placeholder', blank);
 }
@@ -453,6 +696,7 @@ function options() {
         from: { type: 'string' },
         sdk: { type: 'string', default: 'both' },
         release: { type: 'string' },
+        'same-as': { type: 'string' },
         docs: { type: 'boolean', default: false },
         static: { type: 'boolean', default: false },
         repo: { type: 'string', default: HERE },
@@ -464,6 +708,9 @@ function options() {
   }
   if (!['floor', 'latest', 'both'].includes(values.sdk)) throw new UsageError('--sdk is floor, latest or both');
   if (values.release !== undefined && !/^\d+\.\d+\.\d+$/.test(values.release)) throw new UsageError('--release is a version such as 2.0.0');
+  if (values.release !== undefined && [values.oidc, values.embeddings].includes('none')) {
+    throw new UsageError('--release checks all three packages: none is not allowed');
+  }
   if (values.core === 'none') throw new UsageError('--core cannot be none');
   if (values.from !== undefined && (values.core ?? values.oidc ?? values.embeddings) !== undefined) {
     throw new UsageError('--from cannot be combined with --core, --oidc or --embeddings');
@@ -475,6 +722,7 @@ function main() {
   const values = options();
   const repo = resolve(values.repo);
   const given = values.from === undefined ? values : tarballsIn(values.from);
+  const local = values['same-as'] === undefined ? undefined : tarballsIn(values['same-as']);
   const work = mkdtempSync(join(tmpdir(), 'mcpack-release-check-'));
   try {
     console.log(`release check on Node ${process.version}`);
@@ -482,7 +730,16 @@ function main() {
       .filter(([key]) => given[key] !== 'none')
       .map(([key, spec]) => obtain(key, given[key] ?? join(repo, spec.folder), work));
     const coreVersion = packages[0].pkg.version;
-    for (const p of packages) checkPackage(p, values.release ?? coreVersion);
+    for (const p of packages) {
+      checkPackage(p, values.release ?? coreVersion);
+      scanPackage(p);
+      checkAgainstSource(p, repo);
+    }
+    if (local !== undefined) {
+      const other = join(work, 'same-as');
+      mkdirSync(other);
+      for (const p of packages) checkSame(p, obtain(p.key, local[p.key], other));
+    }
     if (values.release !== undefined) checkRelease(values.release, packages, repo);
     if (values.docs) checkDocs(repo, work);
     if (!values.static) {
