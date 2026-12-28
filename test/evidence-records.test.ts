@@ -1034,7 +1034,8 @@ describe('T-S2: caller-controlled sizes are bounded or refused before persisting
     await f.call(ALICE, 'issue_refund', { hold_id: garbage });
     const [record] = await f.callers();
     expect(record).toMatchObject({ phase: 'denied', holdId: null, rulesFired: ['hold.check_back'] });
-    expect(JSON.stringify(record)).not.toContain('zzzz');
+    // Without the decision ID: it is random and can hold "zzzz".
+    expect(JSON.stringify({ ...record, decisionId: null })).not.toContain('zzzz');
   });
 });
 
