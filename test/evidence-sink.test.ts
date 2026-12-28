@@ -1060,16 +1060,15 @@ function checkpointCalls() {
 }
 
 describe('evidence numbers used again: the drain (Phase 22)', () => {
-  it('the file sink\'s refusal goes to the operator log at once, and once, however often the growing batch is sent; again only after an acknowledgement', async () => {
+  it('the file sink\'s refusal goes to the operator log at once, and once, however often the growing batch is sent; again when its text changes, or after an acknowledgement', async () => {
     const lines: string[] = [];
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: (line) => lines.push(line) });
     const store = standInStore(3);
-    const state = { refuse: true, writes: 0 };
-    // Its text names the batch's last record, which changes as records come in.
+    const state = { refuse: true, writes: 0, why: 'a file is away' };
     const sink = fakeSink(async (batch) => {
       state.writes += 1;
       const last = batch[batch.length - 1]!.evidenceSeq;
-      if (state.refuse) throw new EvidenceNumberError(`refused ${last}`);
+      if (state.refuse) throw new EvidenceNumberError(`refused: ${state.why}`);
       return { ackedThroughSeq: last };
     });
     const { drain } = drainOf(store, sink, { buffer });
@@ -1082,14 +1081,19 @@ describe('evidence numbers used again: the drain (Phase 22)', () => {
     };
     await refusedMore();
     await refusedMore();
-    expect(lines).toEqual(['refused 3']);
+    expect(lines).toEqual(['refused: a file is away']);
+    // The operator put the file back, and the refusal has another cause now: they are told that one too.
+    state.why = 'another record';
+    await refusedMore();
+    await refusedMore();
+    expect(lines).toEqual(['refused: a file is away', 'refused: another record']);
     expect(drain.status().sinkFailures).toBeGreaterThanOrEqual(4);
     expect(buffer.ackedEvidenceSeq).toBe(0);
     state.refuse = false;
-    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(5), { timeout: 30_000, interval: 2 });
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(7), { timeout: 30_000, interval: 2 });
     state.refuse = true;
     await refusedMore();
-    expect(lines).toEqual(['refused 3', 'refused 6']);
+    expect(lines).toEqual(['refused: a file is away', 'refused: another record', 'refused: another record']);
   });
 
   it('any other failure of a sink stays out of the log: its text is the adapter\'s own', async () => {
