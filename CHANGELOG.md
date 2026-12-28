@@ -16,7 +16,7 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **Copies of one generation must agree on more (Phase 21; `fingerprint: 2`).** The configuration fingerprint now covers the mode and the digest of `config.enforce`, a proxy upstream's secret files (name, path and a keyed digest of the bytes) and the values of the variables it forwards (keyed, inside the route: no value is held), the evidence sink's name and `destination` (and, for `fileEvidenceSink`, its directory), the checkpoint store's `destination`, whether `config.evidence.sink` was given and the store's `location`, the effective D9 limits (buffer limit, free-space reserve) and the effective `journal.durableWaitTimeoutMs`. It replaces the `checkpointStore` member, which was always null. A copy of a generation that differs in any of these from the one running is refused (`sameGenerationRefusal`); rotating an upstream credential or changing a forwarded variable is a new generation. A development deployment from the earlier 2.0 code needs a new generation.
 - **Not published yet.** Enforce mode runs the gate as an OS user the agent can't act as, and checks that at every start ([enforce mode](./docs/enforce-mode.md)); without `config.enforce` the deployment runs in [watch mode](./docs/watch-mode.md), which records what enforce would do and blocks nothing on risk. `config.mode` is gone (see Phase 21A below). Publishing stays behind the release guard until the board accepts the separate-user check's evidence.
 - **Release guard: two switches.** `prepublishOnly` first runs `scripts/release-guard.mjs`, which lets publishing go on only when `package.json` has `"mcpack": { "enforceReady": true, "sameUserCheckReady": true }`, and otherwise refuses (`MCPack release guard: publishing is refused. …`, exit 1), naming each switch that isn't ready. `enforceReady` is `true`: the durable journal is proven (Phase 19). `sameUserCheckReady` is `false` until Phase 21's separate-OS-user start-up check exists, because until then a build could enforce where the agent can act as the gate's OS user; so 2.0 can't be published before Phase 21. The guard stops an ordinary `npm publish`; it can't stop `npm publish --ignore-scripts`, so the board's publish checkpoint stays the control.
-- **Journal format 2; a newer format is refused (21A, B-21A-5).** Every batch a 21A build writes is journal format 2: only the header's version number changes, and 21A reads formats 1 and 2, so a Phase 19 or 20 journal carries on. Code from `main` before 21A reads format 1 only: it refuses a format-2 journal at startup (as damage, with the file untouched; its offered truncation would cut every 21A batch, so never accept it) and fails at its next write, so stop every older copy before the first 21A copy starts. A copy left running keeps serving what it read until that write. A batch of a format above 2 is a newer MCPack's work, never damage and never a truncation: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.`, name no discard digest and write nothing.
+- **Journal format 2; a newer format is refused (21A, B-21A-5).** Every batch a 21A build writes is journal format 2: only the header's version number changes, and 21A reads formats 1 and 2, so a Phase 19 or 20 journal carries on. Code from `main` before 21A reads format 1 only: it refuses a format-2 journal at startup (as damage, with the file untouched; its offered truncation would cut every 21A batch, so never accept it) and fails at its next write, so stop every older copy before the first 21A copy starts. A copy left running keeps serving what it read until that write. A batch of a format above 2 is a newer MCPack's work, never damage and never a truncation: startup, `mcpack journal verify` (exit 3), `accept-truncation`, `restore` and `clock-reset` (exit 1) refuse it with `MCPack: the journal was written by a newer version of MCPack (format <n>); this version reads formats 1 and 2. Upgrade this copy or stop it.`, name no discard digest and write nothing. A copy that is already running stops when it reads such a batch, whether or not it holds the write lock (22-14): it logs that text once, refuses gated calls, writes nothing more, and keeps the write lock until it is stopped, so the newer copy's gated calls are refused until then ([a newer version beside an older one](./docs/journal.md#a-newer-version-beside-an-older-one)). Before, a read without the lock went on silently with what the copy had, or with nothing after the newer copy compacted, until its next write.
 - **The generation fence (21A, B-21A-20, B-21A-37).** A copy is superseded by a newer configuration generation in either form of its writer record: a `writer` record, or the `mcpack/writers` record a compaction writes in its place (a copy paused across a compaction used to keep authorising). Once superseded, every batch queued before it learnt of the newer generation that would let a call run or hold it, every approver decision and dead-letter action that changes a hold, call or plan (a denial included), and every plan refusal that takes a creation-rate token, is refused with the store conflict `superseded`, and nothing of it is written; what a run leaves behind (`completed`, `uncertain`), refusal evidence on its own, gate records and the sweep's expiry are still written. The caller-visible answers are `journal.superseded` and `journal_unavailable`.
 
 ### Security
@@ -442,6 +442,10 @@ Phase 19 (the full tables are in [`docs/manifest.md`](./docs/manifest.md#refusal
 - `node scripts/release-check.mjs` packs the three packages (or takes `.tgz` files or versions on npm), checks what they hold, installs them in an empty project with the SDK peers at their floor and at the latest 2.x, starts a server, calls a tool, runs both commands and compiles a TypeScript user; it also calls a tool through `mcpack()`, `createMCPackProxy()` and the journal, starts the HTTP listener, and checks the packed code's imports and contents. `--release <version>` also fails on a version, date, package metadata or status note that was left over, and `--same-as <folder>` on any file that differs from a local pack. CI runs it without either. It publishes nothing.
 - The docs build is strict, with pinned tools (`scripts/docs-requirements.txt`), and the site's `site_url` has the path's real case.
 
+### The embeddings adapter 1.2.0 (Phase 22)
+
+- `@llvs/mcpack-embeddings` 1.2.0 takes `@llvs/mcpack` `^1.1.0 || ^2.0.0` as its peer, so one version serves 1.1.x and 2.0. Its code and its Node.js floor (18) are unchanged; MCPack 2.0 itself needs 22.13. CI typechecks and tests it against 1.1.x from npm and against the core packed from the same commit. Not published yet.
+
 ### Phase 21A (in progress): the separate-OS-user check and watch mode
 
 Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/watch-mode.md). The contract is `docs/contracts.md` (ADR-004 v1), which states every item below as built. Each item names its Appendix B entries (B-21A-n). Breaking changes come first, by who they hit.
@@ -547,6 +551,35 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 - **A few settlements can stay reserved when a copy shuts down** while another copy keeps writing the same plan, or while the journal's lock or the disk is held up past the shutdown's bound. Usage is never given back twice.
 - **While the journal can't be written, a finished run's result can't be collected,** even one that was on disk before: the check-back answers that the call was approved and is running, until the gate is restarted.
+
+### Phase 22 (in progress): hardening
+
+#### Changed
+
+- **The journal is refused on Docker Desktop's shared folders.** A folder of your computer mounted into a container (`fakeowner`) passed the filesystem check, and locks there got stuck. Startup now refuses it like a network filesystem. Put `journal.dir` in a folder on a named volume. See [the journal](./docs/journal.md#refused-filesystems).
+
+## [1.1.2] - 2026-12-27
+
+Security patch. Update from 1.1.1 or earlier. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no dependencies changed.
+
+### Security
+
+Before this release, a connected caller could stall the server or exhaust its memory.
+
+- `search_tools` accepts a `query` of at most 1,024 characters. A longer one gets the error result `search_tools: "query" must be at most 1024 characters`.
+- Analytics keeps at most 256 characters of a tool name and 1,024 of a query. `getAnalytics()` returns longer values cut to those lengths, except the name of a listed tool, which is never cut.
+- A session no longer keeps a log of its searches, and records as loaded only tools the server listed.
+- Keyword matching takes less time for a long query. Results, their order and scores are unchanged.
+
+### Added
+
+- Setup logs one warning when the configuration has a top-level key MCPack does not read, such as a misspelt `roles`. If `roles` is also absent, the warning says that every caller sees every tool.
+- Setup also warns when `defaultRole` is set and `roles` is missing or `undefined`, as every caller then sees every tool. The server still starts in both cases, and each warning is printed once per process. Check your startup log after updating.
+
+### Documentation
+
+- Over HTTP, use `@modelcontextprotocol/sdk` 1.32.0 or later, and give each HTTP session its own server.
+- Limit how many sessions can be open, and end idle ones. With `embeddings`, reuse the vectors for tool texts between sessions.
 
 ## [1.1.1] - 2026-12-06
 
