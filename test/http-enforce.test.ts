@@ -687,11 +687,43 @@ describe('HU-E3: the address rule', () => {
     expect([upstream.messages('initialize').length, upstream.messages('DELETE').length, lines]).toEqual([2, 1, [REMOTE_LINE]]);
   });
 
-  it('a server that passed the login test may be on this machine at any time', async () => {
-    connectedTo(ELSEWHERE);
-    const surface = await start(entry((await server()).url));
-    connectedTo(undefined);
+  /** Refuses the request; the next connection then leads to `address`. */
+  const thenTo =
+    (address: string | undefined): Fault =>
+    (sent) => {
+      connectedTo(address);
+      status(401)(sent);
+    };
+
+  it.each<[string, string | undefined, string | undefined, string]>([
+    ['elsewhere', ELSEWHERE, ELSEWHERE, NONE],
+    ['one elsewhere, one here', ELSEWHERE, undefined, NONE],
+    ['one here, one elsewhere', undefined, ELSEWHERE, WRONG],
+  ])('a login test passed %s does not count on this machine: the start is refused, a later call is not sent', async (_name, first, second, request) => {
+    connectedTo(first);
+    const atStart = await server({ none: thenTo(second), wrong: thenTo(undefined) });
+    expect(await refusal(start(entry(atStart.url)))).toBe(localRefusal(request));
+    expect([atStart.received.length, lines]).toEqual([2, [REMOTE_LINE]]);
+
+    connectedTo(first);
+    const later = await server({ none: thenTo(second), wrong: thenTo(ELSEWHERE) });
+    const surface = await start(entry(later.url));
     expect(await call(surface)).toBe('done');
+    const before = later.received.length;
+    connectedTo(undefined);
+    expect(await call(surface)).toBe(NOT_SENT);
+    expect(later.received).toHaveLength(before);
+    connectedTo(ELSEWHERE);
+    expect(await call(surface)).toBe('done');
+    expect(lines).not.toContainEqual(expect.stringContaining("didn't refuse"));
+  });
+
+  it('a server that passed the login test on this machine may be here or elsewhere at any time', async () => {
+    const surface = await start(entry((await server()).url));
+    for (const address of [ELSEWHERE, undefined]) {
+      connectedTo(address);
+      expect(await call(surface)).toBe('done');
+    }
   });
 
   it('a connection whose address cannot be read gets nothing', async () => {

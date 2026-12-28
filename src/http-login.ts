@@ -67,6 +67,8 @@ export class LoginGuard {
   readonly #options: LoginGuardOptions;
   /** The request that wasn't refused, or that got no answer; undefined once the server has refused both. */
   #open: (typeof REQUESTS)[number] | undefined = REQUESTS[0];
+  /** The first request that wasn't refused on this machine; undefined once both were refused here, not elsewhere. */
+  #openHere: (typeof REQUESTS)[number] | undefined = REQUESTS[0];
   /** The address rule ended a connection. */
   #blocked = false;
   #warned = false;
@@ -80,10 +82,11 @@ export class LoginGuard {
 
   /**
    * The address rule (§2.1 step 2), asked for every connection of the real session once its certificate is trusted and
-   * before anything is written: unless the server passed the login test, none may lead to this machine.
+   * before anything is written: unless the login test passed on this machine, none may lead here. A pass elsewhere says
+   * nothing about a server here: the name may lead to another one by now.
    */
   readonly allowPeer = (socket: Socket): boolean => {
-    if (this.#open === undefined || !isOnThisMachine(socket)) return true;
+    if (this.#openHere === undefined || !isOnThisMachine(socket)) return true;
     this.#blocked = true;
     return false;
   };
@@ -97,17 +100,23 @@ export class LoginGuard {
    */
   async test(): Promise<void> {
     if (this.#upstream.secretHeaders.length === 0) return;
+    let openHere: (typeof REQUESTS)[number] | undefined;
     for (const request of REQUESTS) {
       this.#open = request;
       const { refused, here } = await this.#knock(request);
       if (this.#stopped) throw new Error('MCPack: the login test was stopped.');
-      if (refused) continue;
+      if (refused) {
+        // The two may lead to different machines.
+        if (here !== true) openHere ??= request;
+        continue;
+      }
       if (here === true) throw this.#refusal();
       // Without a connection there was no address to judge: the real session's decides.
       if (here === false) this.#warn();
       return;
     }
     this.#open = undefined;
+    this.#openHere = openHere;
   }
 
   /** Once the real session has opened: the operator line for a server that didn't refuse, if it isn't printed yet. */
@@ -138,7 +147,7 @@ export class LoginGuard {
     const why =
       this.#upstream.secretHeaders.length === 0
         ? "config.upstreams[0].secretHeaders isn't given"
-        : `didn't refuse a request ${this.#open} (it must answer HTTP 401 or 403)`;
+        : `didn't refuse a request ${this.#open ?? this.#openHere} (it must answer HTTP 401 or 403)`;
     return new Error(
       `MCPack: upstream ${JSON.stringify(this.#upstream.id)} runs on this machine and ${why}: any local user, an agent included, could call it without the gate. See docs/enforce-mode.md.`,
     );
