@@ -162,7 +162,7 @@ Rules for an approval screen:
 
 - **The held request** (the canonical `{ tool, arguments }`) must fit **8 KiB**. A larger call is denied with the generic refusal, not held (evidence fact `hold.request_too_large`). At startup MCPack warns about a holdable tool with a string argument that has no `maxLength`: give it one.
 - **The facts** must fit 1 KiB; a call whose mandatory facts don't fit is denied, not held (`hold.facts_unshowable`).
-- **The held result.** The result of a run on approval is kept for the agent's check-back for 24 hours, up to **8 KiB** of JSON. A longer result keeps its text content cut to fit, followed by one text item: `[MCPack: this result was cut to fit 8 KiB; its full length was N bytes.]`. Other content items are dropped from a cut result, and `isError` is kept. A tool whose held results matter in full should return a reference (an ID or a URL) rather than the data.
+- **The held result.** The result of a run on approval is handed out only once it is on disk: while the disk or another copy holds it up, the agent reads that the call was approved and is running, and can ask again. It is kept for the agent's check-back for 24 hours, up to **8 KiB** of JSON. A longer result keeps its text content cut to fit, followed by one text item: `[MCPack: this result was cut to fit 8 KiB; its full length was N bytes.]`. Other content items are dropped from a cut result, and `isError` is kept. A tool whose held results matter in full should return a reference (an ID or a URL) rather than the data.
 
 ## Configuration
 

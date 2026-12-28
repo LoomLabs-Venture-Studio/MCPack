@@ -1,6 +1,6 @@
 # Migrating from 1.1 to 2.0
 
-> **MCPack 2.0 is in progress and not released: `npm install @llvs/mcpack` still gives 1.1.1.**
+> **MCPack 2.0 is in progress and not released: `npm install @llvs/mcpack` still gives 1.1.2.**
 
 This page is for code and configuration written for MCPack 1.1. It does not cover the parts that are new in 2.0, such as rulebooks, approvals, the journal and enforce mode: nothing on this page needs them.
 
@@ -317,6 +317,7 @@ handler: async (args, ctx) => cache.get(ctx.principal.userKey),
 
 - `tools/list` returns `search_tools`, `declare_intent` and `call_tool` (1.1: only `search_tools`). Reconnect or restart connected clients.
 - `search_tools` refuses arguments it doesn't know and a `limit` that isn't a number (1.1 ignored or accepted them). The answer starts `search_tools: invalid arguments.`
+- `search_tools` refuses a `query` over 1,024 characters, as 1.1.2 does. The answer starts `search_tools: invalid arguments.`
 - The response's `session_id` is gone. A `session_handle` is there instead, when a session is in use.
 - `{ "loaded": true }` references come only under a session handle. A stdio connection has one by default. Over HTTP, a client asks with `session_handle: "new"` and passes the returned value back.
 

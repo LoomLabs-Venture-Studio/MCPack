@@ -316,6 +316,7 @@ describe('Filesystem checks (D-19-13, §11.1)', () => {
     [FS_MAGIC.CEPH_SUPER_MAGIC, 'Ceph'],
     [FS_MAGIC.AFS_SUPER_MAGIC, 'AFS'],
     [FS_MAGIC.AFS_FS_MAGIC, 'AFS'],
+    [FS_MAGIC.FAKEOWNER_MAGIC, 'Docker Desktop shared folder, fakeowner; a named volume works'],
     // f_type sign-extended from 32 bits (CIFS, SMB2) is the same filesystem.
     [FS_MAGIC.CIFS_SUPER_MAGIC | 0, 'CIFS'],
     [FS_MAGIC.SMB2_SUPER_MAGIC | 0, 'SMB2'],
@@ -328,7 +329,7 @@ describe('Filesystem checks (D-19-13, §11.1)', () => {
     );
   });
 
-  it('IO-4: the magic numbers are linux/magic.h\'s', () => {
+  it('IO-4: the magic numbers are linux/magic.h\'s, and fakeowner\'s as measured', () => {
     expect(FS_MAGIC).toEqual({
       NFS_SUPER_MAGIC: 0x6969,
       SMB_SUPER_MAGIC: 0x517b,
@@ -339,6 +340,7 @@ describe('Filesystem checks (D-19-13, §11.1)', () => {
       CEPH_SUPER_MAGIC: 0x00c36400,
       AFS_SUPER_MAGIC: 0x5346414f,
       AFS_FS_MAGIC: 0x6b414653,
+      FAKEOWNER_MAGIC: 0x6a656a63,
       TMPFS_MAGIC: 0x01021994,
       RAMFS_MAGIC: 0x858458f6,
       OVERLAYFS_SUPER_MAGIC: 0x794c7630,

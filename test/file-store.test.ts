@@ -516,6 +516,34 @@ describe('the writer', () => {
     expect((await store.get('slow'))?.value).toBe(1);
   });
 
+  it('a batch whose durable wait timed out and that is then never written calls onLost, once, with why, and never onLate; one that fails in time calls neither', async () => {
+    const fault = faultFs();
+    let t = 1_000;
+    const { store } = await opened({ raw: fault.raw, durableWaitTimeoutMs: 50, clock: createGateClock({ wall: () => t }) });
+    const fsyncs = holdFsyncs(fault);
+    const ends: string[] = [];
+    const ending = (name: string) => ({ onLate: () => void ends.push(`${name} landed`), onLost: (conflict: string) => void ends.push(`${name} lost: ${conflict}`) });
+    const first = store.commit({ put: { a: 1 } }, ending('first'));
+    await fsyncs.entered;
+    // Queued behind it: one expires before its turn, one reads it and falls with it, the last is refused at once.
+    const second = store.commit({ put: { b: 1 }, notAfter: 2_000 }, ending('second'));
+    const third = store.commit({ expect: { b: (await store.get('b'))!.version }, put: { c: 1 } }, ending('third'));
+    expect(await store.commit({ expect: { a: 0 }, put: { a: 2 } }, ending('fourth'))).toEqual({ ok: false, conflict: 'version:a' });
+    for (const answer of [first, second, third]) expect(await answer).toEqual({ ok: false, conflict: 'durable_timeout' });
+    expect(ends).toEqual([]);
+    t = 2_000;
+    fsyncs.release();
+    await store.flush();
+    expect(ends).toEqual(['first landed', 'second lost: notAfter', 'third lost: version:b']);
+    // A failed disk: nobody knows what is on it.
+    const broken = latch();
+    fault.before('fsync', () => broken.wait);
+    expect(await store.commit({ put: { d: 1 } }, ending('fifth'))).toEqual({ ok: false, conflict: 'durable_timeout' });
+    fault.fail('fsync', 'EIO');
+    broken.open();
+    await vi.waitFor(() => expect(ends.slice(3)).toEqual(['fifth lost: journal_failed']));
+  });
+
   it('a record the journal refuses at sealing fails its batch and the batches that read it; the rest of the flush is written', async () => {
     const fault = faultFs();
     const { store } = await opened({ raw: fault.raw });

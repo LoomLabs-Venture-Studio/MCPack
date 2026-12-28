@@ -535,13 +535,49 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **A settlement another copy's write displaced after it was queued is made again.** A failed call's usage, or a late result, was queued without waiting for the disk, and was lost silently when another copy wrote to the same plan, window or operation first.
 - **A compaction snapshot that lost its end stops startup.** A snapshot over 4 MiB is written as several batches. When the file was cut between two of them, the gate started and `mcpack journal verify` reported no damage; when the last one was corrupted, it was cut off as a torn tail. Either way the plans, holds, quotas and finished runs in the lost batches were forgotten without a word. No crash causes it (the snapshot is flushed whole before it replaces the journal); a failing disk, an incomplete copy or tampering can. Every reader now treats it as damage: startup, a copy that reloads the journal, `journal verify` (exit 3, damage `kind` `snapshot_incomplete` when the batch is missing), `restore` and `clock-reset`; `accept-truncation` accepts the loss. The journal format doesn't change. What to do: [docs/journal.md](./docs/journal.md#when-the-compaction-snapshot-is-damaged).
 - **Compaction works after a content-key change.** It failed at every attempt, without a log line, in two cases, so the journal grew and deleted sealed data stayed in the file. (1) A plan request approved before the change was still stored, which it is until 24 hours after its plan's expiry. Such a request is finished (the change closed its plan) and is now dropped, as a denied or expired one already was. (2) More than 4 MiB of holds, requests and results was stored while a dead letter or a running limit from before the change was. The list of those is now written at the start of a large snapshot. The journal's format and its checks are unchanged. A compaction that fails now says so on stderr, at the first failure and then at most once an hour (`MCPack: warning: the journal couldn't be compacted (…)`), and once when one succeeds again.
+- **A dead letter can be settled as not done after its usage window ended and the content key then changed.** The action failed every time with `the hold kept changing; try again.`: it tried to write the ended window under its old key, which the journal doesn't take. Nothing reads such a window any more, so it is left alone; the windows that still count are given back.
+- **A re-dispatch whose check fails while the journal can't be written answers `journal_unavailable`** (HTTP 503) and can be tried again. It used to throw.
+- **Two operators who act on one dead letter at once get the right answer and the right record.** When the first one's run started or ended while the second one's action was being checked, the second could be told `request_deleted`, `request_unreadable` or `over_limits`, and that reason was recorded. A refusal is now recorded only against the hold it was decided on; if the hold has moved, the action is decided again, and the second operator gets `stale_execution`. It never made a second run.
+- **A settlement held up for longer than `journal.durableWaitTimeoutMs` (2 s) is no longer lost.** When a slow disk or another copy's lock kept a settlement waiting that long, MCPack stopped following it. If another copy then wrote the same plan or window first, the usage stayed reserved and there was no final record. Now the caller is still answered after the wait, and the settlement goes on by itself: if its batch lands late, that is all; if it loses, it is made again. Usage is given back or charged once in either case. This covers direct calls, late results and runs on approval. An operator who was told `journal_unavailable` acts again, as before.
+- **`destroy()` waits for such settlements,** within its `timeoutMs`. A copy that a newer configuration replaces waits for them too, for up to 5 s plus `durableWaitTimeoutMs`, before it exits.
+- **A check-back hands out a run's result only once it is on disk.** The agent could get a result, or a text saying that usage was given back, while the batch that recorded it was still waiting for the disk. If that batch then failed, the hold became a dead letter although the agent had its answer. The result now goes out after the check-back's own record has landed, in a batch that only lands if the hold is still as it was read. Otherwise the agent gets the "approved and running" text and can ask again. Every other check-back is answered as before.
 
 #### Known limits
 
 - **MCPack can't see every change of account** behind a stdio upstream: one named in a file the upstream reads itself, or chosen by the working directory when `cwd` isn't given, ends nothing.
 - **Changing a deployment key and the tool server at one start can cost records.** Change them in two steps, the tool server first, and keep the old keys in `retired` ([the manifest](./docs/manifest.md#changing-keys-and-the-tool-server)).
 - **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
-- **A settlement that waits more than 2 s for the disk or the journal's lock can still be lost.** It stops waiting, and if another copy writes the same plan before its batch lands, the usage stays reserved without a final record. A few settlements can also stay reserved when a copy shuts down while another keeps writing the same plan. Usage is never given back twice. Planned with the next change to this code.
+- **A few settlements can stay reserved when a copy shuts down** while another copy keeps writing the same plan, or while the journal's lock or the disk is held up past the shutdown's bound. Usage is never given back twice.
+- **While the journal can't be written, a finished run's result can't be collected,** even one that was on disk before: the check-back answers that the call was approved and is running, until the gate is restarted.
+
+### Phase 22 (in progress): hardening
+
+#### Changed
+
+- **The journal is refused on Docker Desktop's shared folders.** A folder of your computer mounted into a container (`fakeowner`) passed the filesystem check, and locks there got stuck. Startup now refuses it like a network filesystem. Put `journal.dir` in a folder on a named volume. See [the journal](./docs/journal.md#refused-filesystems).
+
+## [1.1.2] - 2026-12-27
+
+Security patch. Update from 1.1.1 or earlier. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no dependencies changed.
+
+### Security
+
+Before this release, a connected caller could stall the server or exhaust its memory.
+
+- `search_tools` accepts a `query` of at most 1,024 characters. A longer one gets the error result `search_tools: "query" must be at most 1024 characters`.
+- Analytics keeps at most 256 characters of a tool name and 1,024 of a query. `getAnalytics()` returns longer values cut to those lengths, except the name of a listed tool, which is never cut.
+- A session no longer keeps a log of its searches, and records as loaded only tools the server listed.
+- Keyword matching takes less time for a long query. Results, their order and scores are unchanged.
+
+### Added
+
+- Setup logs one warning when the configuration has a top-level key MCPack does not read, such as a misspelt `roles`. If `roles` is also absent, the warning says that every caller sees every tool.
+- Setup also warns when `defaultRole` is set and `roles` is missing or `undefined`, as every caller then sees every tool. The server still starts in both cases, and each warning is printed once per process. Check your startup log after updating.
+
+### Documentation
+
+- Over HTTP, use `@modelcontextprotocol/sdk` 1.32.0 or later, and give each HTTP session its own server.
+- Limit how many sessions can be open, and end idle ones. With `embeddings`, reuse the vectors for tool texts between sessions.
 
 ## [1.1.1] - 2026-12-06
 

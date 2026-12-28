@@ -1764,10 +1764,11 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
       });
     }
   }
-  // Step 8: nothing is recorded from here on; step 1's duty stops until start + D, but a compaction in progress to
-  // its end; then the journal and the backend close together, each within its own bound.
+  // Step 8: nothing is recorded from here on; step 1's duty stops, and settlements the disk or another copy still holds
+  // up (once the store closes, one that lost can't be made again), until start + D, but a compaction in progress to its
+  // end; then the journal and the backend close together, each within its own bound.
   c.gate.stopRecording();
-  await within(endBy, Promise.all(stops));
+  await within(endBy, Promise.all([...stops, c.gate.settlementsIdle()]));
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
   const closeBy = performance.now() + (c.journalBoundMs ?? 0);
   await Promise.all([
@@ -2060,7 +2061,9 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
   const done = (async (): Promise<void> => {
     try {
       while (dispatched.count > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
-      await assembled.gate.runsIdle();
+      // Every outcome is on disk before the exit, within a bound: a settlement the journal's lock holds back for good must
+      // not keep this copy running (21B, PR 5c). It is then left as after a crash.
+      await within(performance.now() + DEFAULT_DESTROY_TIMEOUT_MS + journal.config.durableWaitTimeoutMs, Promise.all([assembled.gate.runsIdle(), assembled.gate.settlementsIdle()]));
       // 20-11a (draft §5.1 "Other callers"): it has given up every duty, the drain's included, so there is no final
       // drain to send and no duty stop to wait for. 20-RV-4: the resignation is awaited first, within the journal's
       // bound (a duty stop still running then, such as a sink write that ignores its abort, isn't waited for longer).

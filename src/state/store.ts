@@ -131,7 +131,7 @@ export type ConflictCode =
 /**
  * Options of {@link StateStore.commit}. **[INTERNAL]**
  *
- * @since v2.0 (Phase 18); `onQueued` and `onLate` since Phase 19
+ * @since v2.0 (Phase 18); `onQueued` and `onLate` since Phase 19, `onLost` since Phase 21
  */
 export interface CommitOptions {
   /** `false`: a post-dispatch record; resolves once queued and rides the next flush (ADR-001 §4.1). */
@@ -145,6 +145,12 @@ export interface CommitOptions {
   readonly onQueued?: (result: CommitResult) => void;
   /** D-19-11: called when a batch whose durable wait timed out (`durable_timeout`) reaches the disk after all. */
   readonly onLate?: () => void;
+  /**
+   * 21B (PR 5c): called when such a batch ends without reaching the disk, with the conflict that ended it: nothing of it
+   * was written. `journal_failed` when the journal failed or closed first: then it isn't known. A batch whose durable
+   * wait timed out ends with exactly one call of `onLate` or `onLost`.
+   */
+  readonly onLost?: (conflict: string) => void;
 }
 
 /**

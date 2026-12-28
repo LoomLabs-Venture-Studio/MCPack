@@ -518,6 +518,7 @@ export function createRunner(opts: RunnerOptions): Runner {
     await quotas.settleOperation({
       opKey: execution.opKey,
       now,
+      throughTimeouts: true,
       change: (op) => {
         // The run's own settlement. A tool error after uncertain (§4.3 (a)) leaves it uncertain, its usage kept; the
         // hold store adds one record and no event (at most one hold.uncertain event per execution).
