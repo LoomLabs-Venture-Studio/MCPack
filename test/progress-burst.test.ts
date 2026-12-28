@@ -5,6 +5,9 @@
  * agent. On an older client the test asks only whether MCPack adds loss of its own: what reaches the agent through a
  * proxy is exactly what an SDK client delivers over the same transport from the same upstream.
  */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Client } from '@modelcontextprotocol/client';
@@ -24,23 +27,37 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-const argsFor = (mode: 'together' | 'spaced'): string[] => [UPSTREAM, `--mode=${mode}`, `--count=${COUNT}`];
+/** The upstream's arguments, and the `onprogress` that records each report and, in `spaced` mode, tells the upstream. */
+function burst(mode: 'together' | 'spaced'): { args: string[]; seen: number[]; onprogress: (p: { progress: number }) => void } {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpack-burst-'));
+  cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
+  const seen: number[] = [];
+  return {
+    args: [UPSTREAM, `--mode=${mode}`, `--count=${COUNT}`, `--seen=${dir}`],
+    seen,
+    onprogress: (p) => {
+      seen.push(p.progress);
+      writeFileSync(join(dir, String(p.progress)), '');
+    },
+  };
+}
 
 /** What an SDK client delivers to `onprogress` over MCPack's own upstream transport, with no gate in between. */
 async function deliveredBySdk(mode: 'together' | 'spaced'): Promise<number[]> {
+  const { args, seen, onprogress } = burst(mode);
   const client = new Client({ name: 'burst-baseline', version: '1' });
-  await client.connect(new UpstreamStdioTransport({ command: process.execPath, args: argsFor(mode), env: {} }));
+  await client.connect(new UpstreamStdioTransport({ command: process.execPath, args, env: {} }));
   cleanups.push(() => client.close());
-  const seen: number[] = [];
-  await client.callTool({ name: 'burst', arguments: {} }, { onprogress: (p) => seen.push(p.progress) });
+  await client.callTool({ name: 'burst', arguments: {} }, { onprogress });
   return seen;
 }
 
 /** What reaches the agent through a proxy in front of the same upstream. */
 async function deliveredToAgent(mode: 'together' | 'spaced', direct: boolean): Promise<number[]> {
+  const { args, seen, onprogress } = burst(mode);
   const proxy = await createMCPackProxy({
     allowAll: true,
-    upstreams: [{ id: 'burst', transport: 'stdio', command: process.execPath, args: argsFor(mode) }],
+    upstreams: [{ id: 'burst', transport: 'stdio', command: process.execPath, args }],
   });
   cleanups.push(() => proxy.handle.destroy());
   const pair = createStdioPair();
@@ -51,8 +68,6 @@ async function deliveredToAgent(mode: 'together' | 'spaced', direct: boolean): P
     await agent.close();
     await served.close();
   });
-  const seen: number[] = [];
-  const onprogress = (p: { progress: number }): void => void seen.push(p.progress);
   await (direct
     ? agent.callTool({ name: 'burst', arguments: {} }, { onprogress })
     : agent.callTool({ name: 'call_tool', arguments: { name: 'burst', arguments: {} } }, { onprogress }));
@@ -73,7 +88,7 @@ describe('21A-29b: progress written in the same read as the result', () => {
     }
   }, TEST_TIMEOUT);
 
-  it.each([true, false])('control: with a turn between the writes, all of them reach the agent (direct: %s)', async (direct) => {
+  it.each([true, false])('control: with each one read before the next is written, all of them reach the agent (direct: %s)', async (direct) => {
     expect(await deliveredBySdk('spaced')).toEqual(ALL);
     expect(await deliveredToAgent('spaced', direct)).toEqual(ALL);
   }, TEST_TIMEOUT);
