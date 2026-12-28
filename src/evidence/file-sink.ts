@@ -14,7 +14,8 @@
  *   resolves; a file is fsynced before the next one is started.
  * - **Idempotent by `evidenceSeq`,** against what its files hold now
  *   (§9.4 rule 3). It skips records at or below the highest the files hold,
- *   so a replay after a crash duplicates nothing, and neither does a write
+ *   once it knows they are the records it holds (next item), so a replay
+ *   after a crash duplicates nothing, and neither does a write
  *   after another instance over the same directory wrote: before each write
  *   it checks the newest file's name and size, and reads its tail again when
  *   either changed. Within a process that check and the append that follows
@@ -24,6 +25,18 @@
  *   is cut when the sink next reads it. A batch that doesn't continue what it
  *   holds (only after files were removed by hand) starts a new file, so the
  *   break shows in the file names and in `verifyEvidenceChain`.
+ * - **A replay is the same record, not only the same number** (22). After an
+ *   accepted truncation, a restored backup or a new journal, the journal's
+ *   evidence goes back, and its new records reuse numbers the files hold.
+ *   Skipping those would acknowledge evidence the sink never stored. So the
+ *   batch's highest record at or below what is held is compared, by `hash`,
+ *   with the one held; one comparison is enough, because each record's hash
+ *   covers the hash of the record before it, in the batch and in the files.
+ *   When they differ, or no file has that record any more, `write` rejects
+ *   with an {@link EvidenceNumberError}: nothing of the batch is stored or
+ *   acknowledged, and the evidence stays in the journal. The record held last
+ *   is known without a read; an older one is found by its file's name, then
+ *   by halving that file.
  * - **Checkpoints** (`checkpoints`): `checkpoints.jsonl` in the same
  *   directory, `location: 'local'`, with ADR-004's compare-and-append
  *   (`appendVerdict`, 19-13). Never the off-machine tamper alarm (ADR-001
@@ -42,7 +55,9 @@
  *   reopened ({@link fileSinkReopen}); each write also reads again what
  *   another copy appended meanwhile (above).
  * - **Retention** is the operator's: old evidence files may be moved or
- *   deleted, never the newest (the sink appends to it).
+ *   deleted, never the newest (the sink appends to it). A replay that ends
+ *   in a file moved away is refused (above) until the file is back: skipping
+ *   it could lose evidence without a trace, refusing it loses nothing.
  *
  * @since v2.0 (Phase 19)
  */
@@ -127,6 +142,39 @@ async function takeTurn(key: string, signal: AbortSignal): Promise<() => void> {
     if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
   }
   return release;
+}
+
+/**
+ * The sink refused a batch over its numbers: a record at or below what its files hold isn't the one they hold, or no
+ * file has that record any more (module comment). The drain says it on stderr, once.
+ *
+ * @internal
+ */
+export class EvidenceNumberError extends Error {
+  override readonly name = 'EvidenceNumberError';
+}
+
+/** What makes the journal's evidence go back, for both texts below. */
+const WENT_BACK = 'the journal\'s evidence went back (an accepted truncation, a restored backup or a new journal)';
+
+/** The files hold another record under this number **[DOCUMENTED]**. */
+function otherRecordHeld(dir: string, evidenceSeq: number): string {
+  return (
+    `MCPack: the evidence file sink in ${escapeForDisplay(dir)} holds another record with evidenceSeq ${evidenceSeq} than the journal sends, ` +
+    `so it stored and acknowledged nothing of this batch: ${WENT_BACK}, and its new records reuse numbers the sink's files hold. ` +
+    'The evidence stays in the journal, and calls go on until the buffer is full. Stop every copy, move that directory aside and keep it, ' +
+    'then start again: see docs/evidence.md, "Accepting the loss".'
+  );
+}
+
+/** No file has the record of this number, though the files go past it **[DOCUMENTED]**. */
+function recordNotHeld(dir: string, evidenceSeq: number): string {
+  return (
+    `MCPack: the evidence file sink in ${escapeForDisplay(dir)} can't tell whether it held the journal's record with evidenceSeq ${evidenceSeq}: ` +
+    'its files go past that number, but none has the record, so it stored and acknowledged nothing of this batch. ' +
+    'If old evidence files were moved away, put the one with that record back until the sink has caught up. ' +
+    `If ${WENT_BACK}, see docs/evidence.md, "Accepting the loss".`
+  );
 }
 
 /** The file name for a file starting at `evidenceSeq`. @since v2.0 (Phase 19) */
@@ -336,6 +384,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   /** The highest `evidenceSeq` held, as this instance last read or wrote it; 0 for none. */
   let held = 0;
+  /** That record's `hash`; undefined when it wasn't read (nothing held, or an empty newest file). */
+  let heldHash: string | undefined;
   /** The newest file, open for appending: its name, and its size as this instance last read or wrote it. */
   let current: { handle: FileHandle; name: string; bytes: number } | undefined;
   let opening: Promise<void> | undefined;
@@ -354,6 +404,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
     const names = (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
     const newest = names[names.length - 1];
+    heldHash = undefined;
     if (newest === undefined) {
       held = 0;
       return;
@@ -402,6 +453,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
           throw new Error(`MCPack: the last line of the evidence file ${newest} has no evidenceSeq.`);
         }
         held = evidenceSeq;
+        const hash: unknown = (last as { hash?: unknown }).hash;
+        if (typeof hash === 'string') heldHash = hash;
       }
     } finally {
       await handle.close();
@@ -463,10 +516,70 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     }
   };
 
+  /**
+   * The `hash` of the record `evidenceSeq` in the files, or undefined when none has it. Its file is the last whose
+   * name isn't past it; that file's lines rise by one, so halving it finds the line in a few reads of
+   * {@link TAIL_BYTES} (several lines each: a record is at most 17,408 bytes).
+   */
+  const storedHash = async (evidenceSeq: number): Promise<string | undefined> => {
+    const names = (await io.readdir(dir)).filter((name) => Number(EVIDENCE_FILE.exec(name)?.[1] ?? Infinity) <= evidenceSeq).sort();
+    const name = names[names.length - 1];
+    if (name === undefined) return undefined;
+    const handle = await openChecked(join(dir, name), 'r');
+    try {
+      const parse = (line: string): { readonly evidenceSeq?: unknown; readonly hash?: unknown } => {
+        try {
+          return Object(JSON.parse(line)) as { readonly evidenceSeq?: unknown };
+        } catch {
+          throw new Error(`MCPack: a line of the evidence file ${name} isn't JSON.`);
+        }
+      };
+      // The line starts at `low` or later, and before `high`. A line starts at `low`.
+      let low = 0;
+      let high = (await handle.stat()).size;
+      const window = Buffer.alloc(TAIL_BYTES);
+      while (low < high) {
+        const from = Math.max(low, Math.floor((low + high - TAIL_BYTES) / 2));
+        const { bytesRead } = await handle.read(window, 0, TAIL_BYTES, from);
+        const bytes = window.subarray(0, bytesRead);
+        const start = from === low ? 0 : bytes.indexOf(0x0a) + 1;
+        const end = bytes.lastIndexOf(0x0a);
+        if (end < start) return undefined;
+        const lines = bytes.subarray(start, end).toString('utf8').split('\n');
+        const first = parse(lines[0]!).evidenceSeq;
+        const last = parse(lines[lines.length - 1]!).evidenceSeq;
+        if (typeof first !== 'number' || typeof last !== 'number') return undefined;
+        if (evidenceSeq > last) low = from + end + 1;
+        else if (evidenceSeq < first) high = from === low ? low : from + start;
+        else {
+          const found = parse(lines[evidenceSeq - first] ?? 'null');
+          return found.evidenceSeq === evidenceSeq && typeof found.hash === 'string' ? found.hash : undefined;
+        }
+      }
+      return undefined;
+    } finally {
+      await handle.close();
+    }
+  };
+
+  /** Refuse a batch whose records at or below what is held aren't the ones held (module comment): its highest tells. */
+  const checkReplay = async (batch: readonly EvidenceRecord[]): Promise<void> => {
+    let at = batch.length - 1;
+    while (at >= 0 && batch[at]!.evidenceSeq > held) at -= 1;
+    const record = batch[at];
+    if (record === undefined) return;
+    const { evidenceSeq } = record;
+    const stored = (evidenceSeq === held ? heldHash : undefined) ?? (await storedHash(evidenceSeq));
+    if (stored === undefined) throw new EvidenceNumberError(recordNotHeld(resolvedDir, evidenceSeq));
+    if (stored !== record.hash) throw new EvidenceNumberError(otherRecordHeld(resolvedDir, evidenceSeq));
+  };
+
   const writeBatch = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     await refresh();
     await ready();
+    await checkReplay(batch);
     let last = held;
+    let lastHash = heldHash;
     let text = '';
     let created = false;
     try {
@@ -493,6 +606,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         text += line;
         current.bytes += bytes;
         last = seq;
+        lastHash = record.hash;
       }
       if (last === held) return { ackedThroughSeq: held };
       if (text !== '') await writeAll(current!.handle, text);
@@ -504,6 +618,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       throw error;
     }
     held = last;
+    heldHash = lastHash;
     return { ackedThroughSeq: held };
   };
 

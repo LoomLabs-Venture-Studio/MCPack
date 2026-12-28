@@ -30,7 +30,10 @@
  *   position, aborted past `sinkTimeoutMs`. A write that throws, rejects,
  *   times out or acknowledges nothing new is a failure and is retried with
  *   backoff (100 ms doubling to 5 s). The acknowledgement never moves back,
- *   and never past the batch's last record.
+ *   and never past the batch's last record. When the file sink refuses a
+ *   batch over its numbers ({@link EvidenceNumberError}: the journal's
+ *   evidence went back), its text goes to the operator log at once, and not
+ *   again until the sink has acknowledged something.
  * - **Recording.** The new position is a compare-and-set batch on
  *   `mcpack/sink` (state alone, so the D9 reserve takes it), written with
  *   `durable: false`: it rides the next flush. A crash before it lands only
@@ -69,6 +72,7 @@ import type { JournalRecord } from '../journal/format.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, Versioned } from '../state/store.js';
 import type { DrainStatus, EvidenceBuffer } from './buffer.js';
 import type { Checkpointer } from './checkpoint.js';
+import { EvidenceNumberError } from './file-sink.js';
 import type { EvidenceSink } from './sink.js';
 
 /** The drain's position in state **[INTERNAL]**. @since v2.0 (Phase 19) */
@@ -409,6 +413,9 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   const writes = new Set<Promise<void>>();
   const counts = { sinkWrites: 0, sinkFailures: 0, lastAckAt: null as number | null };
 
+  /** The sink refused the batch over its numbers, and the operator log has it: once, until it acknowledges again. */
+  let numbersRefused = false;
+
   /** Follow a write until it settles, whatever the drain stopped waiting for. */
   const track = (writing: unknown): void => {
     const settled = Promise.resolve(writing).then(
@@ -577,8 +584,12 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       const writing = sink.write(batch, controller.signal);
       track(writing);
       acked = (await withTimeout(writing, timeoutMs, controller))?.ackedThroughSeq;
-    } catch {
+    } catch (error: unknown) {
       acked = undefined;
+      if (error instanceof EvidenceNumberError && !numbersRefused) {
+        numbersRefused = true;
+        buffer.say(error.message);
+      }
     } finally {
       inFlight = undefined;
     }
@@ -593,6 +604,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       return false;
     }
     counts.sinkWrites += 1;
+    numbersRefused = false;
     const acknowledged = batch[through - position.evidenceSeq - 1]!;
     const next: Position = { evidenceSeq: through, seq: acknowledged.seq };
     await options.beforeAck?.(through);

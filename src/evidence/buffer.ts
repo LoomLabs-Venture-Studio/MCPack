@@ -363,6 +363,11 @@ export class EvidenceBuffer {
     return undefined;
   }
 
+  /** One of the drain's operator lines, on the same log as D9's. The drain says each once. */
+  say(line: string): void {
+    this.#log(line);
+  }
+
   /** §11.2: the operator line, at most once a minute per cause. */
   alert(cause: D9Cause): void {
     const now = this.#now();
