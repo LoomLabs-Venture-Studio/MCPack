@@ -18,7 +18,7 @@ import type { HttpUpstream } from '../src/http-upstream.js';
 import { HTTP_UPSTREAM_REFUSED, createMCPackProxy, readUpstreams, startProxy } from '../src/proxy.js';
 import type { HttpUpstreamConfig } from '../src/index.js';
 import type { MCPackProxyConfig } from '../src/types.js';
-import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, degraded, enforceFixture } from './support/enforce.js';
 
 /** What the source opened, and the two seams: the owner `fstat` reports and whether the enforce check is skipped. */
 const seams = vi.hoisted(() => ({
@@ -122,9 +122,9 @@ const entry = (extra: Record<string, unknown> = {}): Record<string, unknown> => 
 });
 
 /** Start with the internal option on, which no public entry passes. */
-function start(upstream: unknown, extra: Record<string, unknown> = {}): Promise<unknown> {
+function start(upstream: unknown, extra: Record<string, unknown> = {}, enforceIo = HEALTHY_IO): Promise<unknown> {
   const config = { allowAll: true, upstreams: [upstream], ...extra } as unknown as MCPackProxyConfig;
-  return startProxy(config, { httpUpstreams: true, enforceIo: HEALTHY_IO });
+  return startProxy(config, { httpUpstreams: true, enforceIo });
 }
 
 async function refusal(run: Promise<unknown> | (() => unknown)): Promise<Error> {
@@ -612,8 +612,8 @@ describe('the files: hardening', () => {
     const token = await file(TOKEN);
     const caFile = await file(ca);
     const upstream = entry({ secretHeaders: { Authorization: { file: token } }, caFile });
-    const error = await refusal(start(upstream, { enforce: enforceFixture() }));
-    expect(error.message).not.toBe(UNREACHED);
+    const error = await refusal(start(upstream, { enforce: enforceFixture() }, degraded('root')));
+    expect(error.message).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(/);
     const opened = seams.opened.map((open) => open.path);
     expect(opened).not.toContain(token);
     expect(opened).not.toContain(caFile);

@@ -12,7 +12,7 @@
  *
  * Then the leaf: a private path is the gate user's with no group or other access and is never a link; a private tree
  * (the journal directory, a reference file sink's directory) is that and every entry below it, no links, directories
- * exactly 0700; a trusted path is root's and not writable by group or others; a code tree is a trusted directory and
+ * exactly 0700; a trusted path is root's and not writable by group or others (a CA file is never a link); a code tree is a trusted directory and
  * every entry below it, its links followed only into the trusted roots, at most 100,000 entries in all.
  *
  * It fails closed: a path that can't be examined (an error other than a vanished entry, a file type other than a file,
@@ -124,6 +124,8 @@ export interface TrustedPath {
    * resolves.
    */
   readonly nodeScope?: boolean;
+  /** The path itself must not be a symbolic link (a CA file: startup opens it without following one). */
+  readonly noLink?: boolean;
   /** The missing upstream argument this entry is judged for; it changes a failure's text, never a verdict. */
   readonly missingArgument?: MissingArgument;
 }
@@ -753,7 +755,12 @@ class PathJudge {
   // -- the trusted set
 
   private trustedPath(entry: TrustedPath, trees: string[]): void {
-    const resolved = this.resolve(entry.path, 'trusted', 'follow');
+    const resolved = this.resolve(entry.path, 'trusted', entry.noLink === true ? 'stop' : 'follow');
+    if (resolved.kind === 'link') {
+      this.counted.add(resolved.physical);
+      this.failOwner({ kind: 'link', path: resolved.physical });
+      return;
+    }
     if (resolved.kind !== 'found') {
       if (entry.optional === true) return;
       this.failBoth({ kind: 'unexaminable', path: resolved.physical, code: 'ENOENT' });

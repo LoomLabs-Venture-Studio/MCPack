@@ -26,6 +26,7 @@ import { ENFORCE_LIMITS } from './config.js';
 import type { EnforceSnapshot } from './config.js';
 import { SYSTEM_READS } from './io.js';
 import type { EnforceIo, EnforceUser } from './io.js';
+import { caFilePath } from './paths.js';
 import { checkItem, neutralise } from './report.js';
 import { deepenConfig } from './snapshot.js';
 import type { PathSubject, TrustedPath } from './walk.js';
@@ -48,6 +49,8 @@ export interface EnforceCheckArgs {
   readonly script?: string;
   readonly upstreamCode?: readonly string[];
   readonly path?: readonly string[];
+  /** The CA file of an HTTP upstream (`caFile`): root's, where `--path` would judge it as private. */
+  readonly ca?: string;
 }
 
 /** One line of `--json`: `{ "checks": [{ "id", "status", "detail" }] }`. */
@@ -99,6 +102,7 @@ function usageProblem(args: EnforceCheckArgs): string | undefined {
     ['--wrapper', args.wrapper],
     ['--service-file', args.serviceFile],
     ['--script', args.script],
+    ['--ca', args.ca],
   ];
   for (const [flag, value] of singles) {
     const problem = value === undefined ? undefined : pathProblem(flag, value);
@@ -189,7 +193,10 @@ export function runEnforceCheckCommand(args: EnforceCheckArgs, reads: EnforceIo 
     account = found;
   }
   const subject: PathSubject | undefined = account === undefined ? undefined : { uid: account.uid };
-  const extraTrusted: readonly TrustedPath[] = (args.upstreamCode ?? []).map((path) => ({ path, kind: 'tree' }));
+  const extraTrusted: readonly TrustedPath[] = [
+    ...(args.upstreamCode ?? []).map((path) => ({ path, kind: 'tree' as const })),
+    ...(args.ca === undefined ? [] : [caFilePath(args.ca)]),
+  ];
   const ran = runEnforceCheck(
     {
       enforce: snapshotOf(args),

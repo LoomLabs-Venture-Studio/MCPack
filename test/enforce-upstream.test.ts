@@ -686,7 +686,7 @@ describe('EN-13b-4: the upstream\'s code trees join the trusted set (§1.3; §1.
       private: [],
     });
     expect(Object.isFrozen(launch) && Object.isFrozen(launch.trusted) && Object.isFrozen(launch.private)).toBe(true);
-    expect(PATH_CONTRIBUTORS).toHaveLength(4);
+    expect(PATH_CONTRIBUTORS).toHaveLength(5);
     const context = { config: {}, enforce: readEnforceConfig(REFERENCE), gate: FACTS };
     expect(gatePathSets({ ...context, upstream: launch }).trusted).toEqual([...gatePathSets(context).trusted, ...launch.trusted]);
   });
