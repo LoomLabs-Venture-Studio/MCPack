@@ -377,9 +377,9 @@ describe('SK-4: the file sink rotates, fsyncs before it acknowledges, and its re
   });
 });
 
-/** A record stand-in for the file sink alone (it reads only evidenceSeq and hash). */
+/** A record stand-in for the file sink alone (it reads only evidenceSeq, hash and evidencePrev). */
 function fakeRecord(evidenceSeq: number, pad = 0): EvidenceRecord {
-  return { evidenceSeq, seq: evidenceSeq * 2, pad: 'x'.repeat(pad), hash: `h${evidenceSeq}` } as unknown as EvidenceRecord;
+  return { evidenceSeq, seq: evidenceSeq * 2, pad: 'x'.repeat(pad), hash: `h${evidenceSeq}`, evidencePrev: `h${evidenceSeq - 1}` } as unknown as EvidenceRecord;
 }
 
 /** A FileHandle member, its methods bound to the handle. */
@@ -468,9 +468,9 @@ describe('fileEvidenceSink (§6.3)', () => {
     await other.close();
     await reopen();
     opened.length = 0;
-    // Read again: 3 is held, 4 starts the next file (maxFileBytes kept), through the same I/O.
+    // Read again: 3 is held, and 2 (read once more, to compare); 4 starts the next file (maxFileBytes kept), through the same I/O.
     expect(await sink.write([fakeRecord(2), fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
-    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `a ${evidenceFileName(4)}`, 'r ']);
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `a ${evidenceFileName(4)}`, 'r ']);
     await reopen();
     await sink.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
@@ -709,7 +709,7 @@ function standInStore(count: number, pad = 0) {
       records.push({ kind: 'state', seq, key: `k${seq}`, value: 1 } as unknown as JournalRecord);
       seq += 1;
       const evidenceSeq = records.filter((r) => r.kind === 'evidence').length + 1;
-      records.push({ v: 0, kind: 'evidence', record: { evidenceSeq, seq, pad: 'p'.repeat(pad), hash: `h${evidenceSeq}` } } as unknown as JournalRecord);
+      records.push({ v: 0, kind: 'evidence', record: { evidenceSeq, seq, pad: 'p'.repeat(pad), hash: `h${evidenceSeq}`, evidencePrev: `h${evidenceSeq - 1}` } } as unknown as JournalRecord);
     }
   };
   addEvidence(count);
@@ -1743,7 +1743,7 @@ describe('readFileSinkRecords (20-CONTRACTS-DRAFT §5.4)', () => {
   it('FR-1: drops a torn last line of the newest file: a write the sink never acknowledged', async () => {
     const dir = join(await tempDir(), 'sink');
     const sink = fileEvidenceSink({ dir, maxFileBytes: 300 });
-    expect(await sink.write([fakeRecord(1, 200), fakeRecord(2, 180), fakeRecord(3, 10)], signal())).toEqual({ ackedThroughSeq: 3 });
+    expect(await sink.write([fakeRecord(1, 200), fakeRecord(2, 150), fakeRecord(3, 10)], signal())).toEqual({ ackedThroughSeq: 3 });
     await sink.close();
     expect(readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort()).toEqual([evidenceFileName(1), evidenceFileName(2)]);
     // Record 4 cut short by a crash: part of its line, with no line end.

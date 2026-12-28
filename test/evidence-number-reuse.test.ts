@@ -2,9 +2,10 @@
  * Evidence numbers used again (Phase 22; docs/contracts.md §9.4 rule 3): after an accepted truncation, a restored
  * backup or a new journal, the journal's new records take numbers the file sink holds under other records. The file
  * sink acknowledged those without storing them. Here two chained histories share records 1 to 10 and part after that.
+ * A sink acknowledges a number only when it holds that record, so files with a gap, or changed by hand, are here too.
  * The served side (the drain's line, the documented procedure) is in `evidence-sink.test.ts`.
  */
-import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -84,13 +85,12 @@ describe('a record with a number the sink holds, but another record', () => {
       await sink.write(lost, signal());
       if (maxFileBytes !== undefined) expect(evidenceFiles(dir).length).toBeGreaterThan(3);
       const before = contents(dir);
-      const highest = Math.min(to, HELD);
       const again = open();
       for (const instance of [sink, again, sink]) {
         const refusal = await instance.write(span(after, from, to), signal()).then(() => undefined, (error: unknown) => error as Error);
         expect(refusal).toBeInstanceOf(EvidenceNumberError);
         expect(refusal!.message).toBe(
-          `MCPack: the evidence file sink in ${dir} holds another record with evidenceSeq ${highest} than the journal sends, so it stored and ` +
+          `MCPack: the evidence file sink in ${dir} holds another record with evidenceSeq 11 than the journal has, so it stored and ` +
             "acknowledged nothing of this batch: the journal's evidence went back (an accepted truncation, a restored backup or a new journal), and " +
             "its new records reuse numbers the sink's files hold. The evidence stays in the journal, and calls go on until the buffer is full. " +
             'Stop every copy, move that directory aside and keep it, then start again: see docs/evidence.md, "Accepting the loss".',
@@ -156,30 +156,46 @@ describe('a true replay is still skipped', () => {
     await first.close();
     writeFileSync(join(dir, evidenceFileName(21)), JSON.stringify(lost[20]).slice(0, 40), { mode: 0o600 });
     const sink = fileEvidenceSink({ dir });
-    await expect(sink.write(span(after, 15, 25), signal())).rejects.toThrow('another record with evidenceSeq 20');
+    await expect(sink.write(span(after, 15, 25), signal())).rejects.toThrow('another record with evidenceSeq 15 ');
     expect(await sink.write(span(lost, 15, 25), signal())).toEqual({ ackedThroughSeq: 25 });
     await sink.close();
     expect(await seqs(dir)).toEqual(upTo(25));
   });
 
-  it('every record of a file of many reads is found, and told from another, whatever the lines\' lengths', async () => {
+  it('every record of a file of many reads is found in a few of them, and told from another, whatever the lines\' lengths', async () => {
     // From 0 to 16,000 bytes of padding: from hundreds of lines a read down to four.
     const { records } = chained(JournalChain.empty(), [firstCheckpoint(), ...calls(2, 400, 'long', (n) => (n % 3 === 0 ? (n * 7_919) % 16_001 : n % 50))]);
     const last = records[400]!;
     const dir = await sinkDir();
-    const sink = fileEvidenceSink({ dir });
+    let reads = 0;
+    const sink = createFileEvidenceSink({ dir }, {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      open: async (path, flags, mode) =>
+        new Proxy(await fsp.open(path, flags, mode), {
+          get: (target, prop) => {
+            const value = Reflect.get(target, prop) as unknown;
+            if (prop === 'read') reads += 1;
+            return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+          },
+        }),
+    });
     await sink.write(records, signal());
     expect(evidenceFiles(dir)).toHaveLength(1);
-    expect(Buffer.byteLength(contents(dir))).toBeGreaterThan(10 * 65_536);
+    const windows = Buffer.byteLength(contents(dir)) / 65_536;
+    expect(windows).toBeGreaterThan(10);
     // The one held last needs no read.
     for (const record of records.slice(0, 400)) {
+      reads = 0;
       expect(await sink.write([record], signal())).toEqual({ ackedThroughSeq: 401 });
+      // The halvings, then the stretch they leave: never the file as a whole.
+      expect(reads, `record ${record.evidenceSeq}`).toBeLessThanOrEqual(Math.ceil(Math.log2(windows)) + 3);
       await expect(sink.write([{ ...record, hash: last.hash }], signal())).rejects.toThrow(`another record with evidenceSeq ${record.evidenceSeq} `);
     }
     await sink.close();
   }, 60_000);
 
-  it('costs a normal write, and a replay that ends at what is held, no read of a file', async () => {
+  it('costs a normal write, and a replay of the record held last, no read of a file; a longer replay reads the files that have it', async () => {
     const dir = await sinkDir();
     const opened: string[] = [];
     const io: FileSinkIo = {
@@ -194,16 +210,16 @@ describe('a true replay is still skipped', () => {
     await sink.write(span(lost, 1, 10), signal());
     opened.length = 0;
     await sink.write(span(lost, 11, 20), signal());
-    await sink.write(span(lost, 11, 20), signal());
-    await sink.write(span(lost, 15, 25), signal());
+    await sink.write(span(lost, 20, 20), signal());
+    await sink.write(span(lost, 20, 25), signal());
     expect(opened).toEqual([]);
-    await sink.write(span(lost, 11, 20), signal());
+    await sink.write(span(lost, 11, 25), signal());
     expect(opened).toEqual([`r ${evidenceFileName(1)}`]);
     await sink.close();
-    // A new instance reads the newest file's end, as it always did, and nothing more.
+    // A new instance reads the newest file's end, as it always did, and nothing more for a batch that goes on from it.
     opened.length = 0;
     const again = createFileEvidenceSink({ dir }, io);
-    await again.write(span(lost, 11, 25), signal());
+    await again.write(span(lost, 26, 30), signal());
     expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`]);
     await again.close();
   });
@@ -226,26 +242,37 @@ describe('old files the operator moved away (docs/evidence.md, retention)', () =
     return { dir, sink, names, moved, back, first: (name: string) => Number(name.slice(9, 25)) };
   }
 
-  it('the sink goes on, by the open instance and a new one, and a replay in the newest file needs none of them', async () => {
+  it('the sink goes on, by the open instance and a new one, and a replay within the newest file needs none of them; one that reaches further is refused', async () => {
     const { dir, sink, names, first } = await archived((all) => all.slice(-1));
     const newest = first(names[names.length - 1]!);
     const again = fileEvidenceSink({ dir, maxFileBytes: SMALL_FILES });
     for (const instance of [sink, again]) {
       expect(await instance.write(span(lost, newest, newest), signal())).toEqual({ ackedThroughSeq: 25 });
-      expect(await instance.write(span(lost, 2, 25), signal())).toEqual({ ackedThroughSeq: 25 });
+      expect(await instance.write(span(lost, newest, 25), signal())).toEqual({ ackedThroughSeq: 25 });
+      // Its last record is held; the first ones are in no file here.
+      await expect(instance.write(span(lost, newest - 1, 25), signal())).rejects.toThrow(`can't tell whether it held the journal's record with evidenceSeq ${newest - 1}:`);
     }
-    expect(await again.write(span(lost, 20, 30), signal())).toEqual({ ackedThroughSeq: 30 });
+    expect(await again.write(span(lost, newest, 30), signal())).toEqual({ ackedThroughSeq: 30 });
     await Promise.all([sink.close(), again.close()]);
+  });
+
+  it('with the two newest files in place, a replay just after a file change is a replay', async () => {
+    const { sink, names, first } = await archived((all) => all.slice(-2));
+    const [before, newest] = names.slice(-2).map(first) as [number, number];
+    expect(await sink.write(span(lost, before, 25), signal())).toEqual({ ackedThroughSeq: 25 });
+    expect(newest).toBeGreaterThan(before);
+    await sink.close();
   });
 
   it('a replay that ends in a file moved away is refused, the new history or the old one, until the file is back', async () => {
     // The oldest files gone, and one from the middle gone.
     for (const keep of [(all: readonly string[]) => all.slice(-1), (all: readonly string[]) => all.filter((_, i) => i !== 1)]) {
       const { dir, sink, moved, back, first } = await archived(keep);
-      const missing = first(moved[moved.length - 1]!) + 1;
+      const missing = first(moved[0]!);
+      const through = first(moved[moved.length - 1]!) + 1;
       const before = contents(dir);
       for (const history of [lost, after]) {
-        const refusal = await sink.write(span(history, 1, missing), signal()).then(() => undefined, (error: unknown) => error as Error);
+        const refusal = await sink.write(span(history, 1, Math.min(through, KEPT)), signal()).then(() => undefined, (error: unknown) => error as Error);
         expect(refusal).toBeInstanceOf(EvidenceNumberError);
         expect(refusal!.message).toBe(
           `MCPack: the evidence file sink in ${dir} can't tell whether it held the journal's record with evidenceSeq ${missing}: its files go past ` +
@@ -255,21 +282,26 @@ describe('old files the operator moved away (docs/evidence.md, retention)', () =
         );
       }
       expect(contents(dir)).toBe(before);
+      // Where the files left show another record, that is said: putting a file back wouldn't cure it.
+      await expect(sink.write(span(after, 1, 25), signal())).rejects.toThrow('holds another record');
       back();
-      expect(await sink.write(span(lost, 1, missing), signal())).toEqual({ ackedThroughSeq: 25 });
-      if (missing > KEPT) await expect(sink.write(span(after, 1, missing), signal())).rejects.toThrow('holds another record');
+      expect(await sink.write(span(lost, 1, through), signal())).toEqual({ ackedThroughSeq: 25 });
+      await expect(sink.write(span(after, 1, 25), signal())).rejects.toThrow('holds another record with evidenceSeq 11 ');
       await sink.close();
     }
   });
 
-  it('a damaged line where the record should be is an error, never a match', async () => {
+  it('a damaged line where the record should be is never a match', async () => {
     const dir = await sinkDir();
     const sink = fileEvidenceSink({ dir });
     await sink.write(lost, signal());
     const path = join(dir, evidenceFileName(1));
     const lines = readFileSync(path, 'utf8').split('\n');
     writeFileSync(path, lines.map((line, i) => (i === 11 ? 'x'.repeat(line.length) : line)).join('\n'));
-    await expect(sink.write(span(lost, 8, 12), signal())).rejects.toThrow(`a line of the evidence file ${evidenceFileName(1)} isn't JSON`);
+    await expect(sink.write(span(lost, 8, 12), signal())).rejects.toThrow("can't tell whether it held the journal's record with evidenceSeq 12:");
+    // It is no record's, so the records around it are still found.
+    expect(await sink.write(span(lost, 8, 11), signal())).toEqual({ ackedThroughSeq: HELD });
+    expect(await sink.write(span(lost, 13, 20), signal())).toEqual({ ackedThroughSeq: HELD });
     // The number is there, and the hash isn't.
     writeFileSync(path, lines.map((line, i) => (i === 11 ? line.replace(/"hash":"[^"]*"/, '"hash":null') : line)).join('\n'));
     await expect(sink.write(span(lost, 8, 12), signal())).rejects.toThrow("can't tell whether it held");
@@ -290,9 +322,149 @@ describe('old files the operator moved away (docs/evidence.md, retention)', () =
     for (const [text, refused] of [[whole.slice(0, 100), true], [lines.slice(3).join('\n'), true], ['{}\n{}\n{}\n', true], ['', true], [whole, false]] as const) {
       writeFileSync(path, text);
       const answer = sink.write(span(lost, 1, 2), signal());
-      if (refused) await expect(answer).rejects.toThrow("can't tell whether it held the journal's record with evidenceSeq 2:");
+      if (refused) await expect(answer).rejects.toThrow("can't tell whether it held the journal's record with evidenceSeq 1:");
       else expect(await answer).toEqual({ ackedThroughSeq: HELD });
     }
+    await sink.close();
+  });
+});
+
+describe('only what the files show to be held is acknowledged', () => {
+  const missingFrom = (seq: number): string => `can't tell whether it held the journal's record with evidenceSeq ${seq}:`;
+
+  it('a sink that got 1 to 5 and 9 to 12: a batch over the gap is refused though its last record is held; the ones beside it are replays', async () => {
+    const dir = await sinkDir();
+    const sink = fileEvidenceSink({ dir });
+    await sink.write(span(lost, 1, 5), signal());
+    await sink.write(span(lost, 9, 12), signal());
+    expect(evidenceFiles(dir)).toEqual([evidenceFileName(1), evidenceFileName(9)]);
+    const before = contents(dir);
+    const again = fileEvidenceSink({ dir });
+    for (const instance of [sink, again]) {
+      for (const [from, to, missing] of [[4, 12, 6], [5, 10, 6], [6, 6, 6], [8, 9, 8], [7, 20, 7]] as const) {
+        const refusal = await instance.write(span(lost, from, to), signal()).then(() => undefined, (error: unknown) => error as Error);
+        expect(refusal, `${from} to ${to}`).toBeInstanceOf(EvidenceNumberError);
+        expect(refusal!.message).toContain(missingFrom(missing));
+      }
+      for (const [from, to] of [[1, 5], [9, 12], [10, 11]] as const) expect(await instance.write(span(lost, from, to), signal())).toEqual({ ackedThroughSeq: 12 });
+    }
+    expect(contents(dir)).toBe(before);
+    await Promise.all([sink.close(), again.close()]);
+  });
+
+  it('lines taken out of the middle of a file: every batch over them is refused, and every other replay is one', async () => {
+    const { records } = chained(JournalChain.empty(), [firstCheckpoint(), ...calls(2, 400, 'cut', (n) => (n * 7_919) % 1_500)]);
+    const dir = await sinkDir();
+    const sink = fileEvidenceSink({ dir });
+    await sink.write(records, signal());
+    const path = join(dir, evidenceFileName(1));
+    const lines = readFileSync(path, 'utf8').split('\n');
+    writeFileSync(path, lines.filter((_, i) => i < 99 || i > 149).join('\n'));
+    for (const [from, to] of [[90, 160], [99, 100], [100, 100], [150, 151], [120, 401]] as const) {
+      await expect(sink.write(span(records, from, to), signal()), `${from} to ${to}`).rejects.toThrow(missingFrom(Math.max(from, 100)));
+    }
+    for (const [from, to] of [[1, 99], [99, 99], [151, 151], [152, 300], [151, 401]] as const) {
+      expect(await sink.write(span(records, from, to), signal()), `${from} to ${to}`).toEqual({ ackedThroughSeq: 401 });
+    }
+    await sink.close();
+  });
+
+  it('a file whose lines don\'t rise one by one is read plainly before a replay is refused', async () => {
+    const { records } = chained(JournalChain.empty(), [firstCheckpoint(), ...calls(2, 199, 'twice', () => 1_500)]);
+    const lines = records.map((record) => JSON.stringify(record));
+    const long = JSON.stringify({ ...records[100]!, note: 'x'.repeat(200_000) });
+    // Two instances of an early build wrote 81 to 120 twice; a line far longer than a record; a stretch out of order.
+    for (const text of [
+      [...lines.slice(0, 120), ...lines.slice(80)],
+      [...lines.slice(0, 100), long, ...lines.slice(101)],
+      [...lines.slice(0, 50), ...lines.slice(60, 120), ...lines.slice(50, 60), ...lines.slice(120)],
+    ]) {
+      const dir = await sinkDir();
+      mkdirSync(dir, { mode: 0o700 });
+      writeFileSync(join(dir, evidenceFileName(1)), `${text.join('\n')}\n`, { mode: 0o600 });
+      const sink = fileEvidenceSink({ dir });
+      for (const record of records) expect(await sink.write([record], signal())).toEqual({ ackedThroughSeq: 200 });
+      expect(await sink.write(records, signal())).toEqual({ ackedThroughSeq: 200 });
+      await expect(sink.write([{ ...records[100]!, hash: records[0]!.hash }], signal())).rejects.toThrow('another record with evidenceSeq 101 ');
+      await sink.close();
+    }
+    // 1 to 120, then 81 to 100 again as the last lines: halving lands in the second stretch, where 110 isn't.
+    const dir = await sinkDir();
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, evidenceFileName(1)), `${[...lines.slice(0, 120), ...lines.slice(40, 120), ...lines.slice(40, 100)].join('\n')}\n`, { mode: 0o600 });
+    writeFileSync(join(dir, evidenceFileName(150)), `${lines[149]!}\n`, { mode: 0o600 });
+    const sink = fileEvidenceSink({ dir });
+    for (const record of records.slice(0, 120)) expect(await sink.write([record], signal())).toEqual({ ackedThroughSeq: 150 });
+    await expect(sink.write([records[120]!], signal())).rejects.toThrow(missingFrom(121));
+    await sink.close();
+  });
+
+  it('the first new record must name the record held last as the one before it', async () => {
+    const dir = await sinkDir();
+    const sink = fileEvidenceSink({ dir });
+    await sink.write(span(lost, 1, 20), signal());
+    const before = contents(dir);
+    // 21 of the other history: no number is used twice, and stored it would be a break nobody is told of.
+    const again = fileEvidenceSink({ dir });
+    for (const instance of [sink, again]) {
+      const refusal = await instance.write(span(after, 21, 30), signal()).then(() => undefined, (error: unknown) => error as Error);
+      expect(refusal).toBeInstanceOf(EvidenceNumberError);
+      expect(refusal!.message).toContain('holds another record with evidenceSeq 20 than the journal has');
+      expect(contents(dir)).toBe(before);
+    }
+    expect(await sink.write(span(lost, 21, 30), signal())).toEqual({ ackedThroughSeq: HELD });
+    await Promise.all([sink.close(), again.close()]);
+  });
+
+  it('the newest file is empty (its first line was torn): the record before it is looked up; with none there, the batch is taken', async () => {
+    const dir = await sinkDir();
+    const first = fileEvidenceSink({ dir });
+    await first.write(span(lost, 1, 20), signal());
+    await first.close();
+    writeFileSync(join(dir, evidenceFileName(21)), '', { mode: 0o600 });
+    const sink = fileEvidenceSink({ dir });
+    await expect(sink.write(span(after, 21, 25), signal())).rejects.toThrow('another record with evidenceSeq 20 ');
+    expect(await sink.write(span(lost, 21, 25), signal())).toEqual({ ackedThroughSeq: 25 });
+    await sink.close();
+    expect(await seqs(dir)).toEqual(upTo(25));
+
+    // A new directory whose first write was torn holds nothing that could speak against the batch.
+    const fresh = await sinkDir();
+    mkdirSync(fresh, { mode: 0o700 });
+    writeFileSync(join(fresh, evidenceFileName(21)), '', { mode: 0o600 });
+    const start = fileEvidenceSink({ dir: fresh });
+    expect(await start.write(span(after, 21, 25), signal())).toEqual({ ackedThroughSeq: 25 });
+    await start.close();
+    expect(await seqs(fresh)).toEqual([21, 22, 23, 24, 25]);
+  });
+
+  it('a newest file replaced under its name while the sink has it open is opened again: what is acknowledged is in the directory', async () => {
+    const dir = await sinkDir();
+    const sink = fileEvidenceSink({ dir });
+    await sink.write(span(lost, 1, 12), signal());
+    const newest = join(dir, evidenceFileName(1));
+    // Moved away, and a copy of the same size put back.
+    renameSync(newest, `${dir}.moved`);
+    copyFileSync(`${dir}.moved`, newest);
+    expect(statSync(newest).size).toBe(statSync(`${dir}.moved`).size);
+    expect(await sink.write(span(lost, 13, 14), signal())).toEqual({ ackedThroughSeq: 14 });
+    expect(await seqs(dir)).toEqual(upTo(14));
+    // The whole directory moved aside and copied back.
+    renameSync(dir, `${dir}.aside`);
+    cpSync(`${dir}.aside`, dir, { recursive: true });
+    expect(await sink.write(span(lost, 15, 16), signal())).toEqual({ ackedThroughSeq: 16 });
+    expect(await seqs(dir)).toEqual(upTo(16));
+    // Another history's file of the same size is read again too, not trusted for what was held.
+    const other = `${dir}.other`;
+    const writer = fileEvidenceSink({ dir: other });
+    await writer.write(span(after, 1, 16), signal());
+    await writer.close();
+    const size = statSync(newest).size;
+    const text = readFileSync(join(other, evidenceFileName(1)), 'utf8');
+    renameSync(newest, `${dir}.again`);
+    writeFileSync(newest, text, { mode: 0o600 });
+    await expect(sink.write(span(lost, 17, 18), signal())).rejects.toThrow('another record with evidenceSeq 16 ');
+    expect([size, statSync(newest).size]).toEqual([size, Buffer.byteLength(text)]);
     await sink.close();
   });
 });

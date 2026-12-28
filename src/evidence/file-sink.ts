@@ -17,8 +17,8 @@
  *   once it knows they are the records it holds (next item), so a replay
  *   after a crash duplicates nothing, and neither does a write
  *   after another instance over the same directory wrote: before each write
- *   it checks the newest file's name and size, and reads its tail again when
- *   either changed. Within a process that check and the append that follows
+ *   it checks the newest file's name and size, and that the name still leads
+ *   to the file it has open, and reads the tail again when any changed. Within a process that check and the append that follows
  *   it are one turn taken by every instance over the same directory (its real
  *   path; {@link takeTurn}), so two instances writing at the same moment hold
  *   each record once. Across processes the turn is the drain's lock (below). After a crash, a torn last line (an unacknowledged write)
@@ -28,15 +28,17 @@
  * - **A replay is the same record, not only the same number** (22). After an
  *   accepted truncation, a restored backup or a new journal, the journal's
  *   evidence goes back, and its new records reuse numbers the files hold.
- *   Skipping those would acknowledge evidence the sink never stored. So the
- *   batch's highest record at or below what is held is compared, by `hash`,
- *   with the one held; one comparison is enough, because each record's hash
- *   covers the hash of the record before it, in the batch and in the files.
- *   When they differ, or no file has that record any more, `write` rejects
- *   with an {@link EvidenceNumberError}: nothing of the batch is stored or
- *   acknowledged, and the evidence stays in the journal. The record held last
- *   is known without a read; an older one is found by its file's name, then
- *   by halving that file.
+ *   Skipping those would acknowledge evidence the sink never stored. So each
+ *   record of the batch at or below what is held must be in the files, with
+ *   the same `hash`, and the first record after it must name the record held
+ *   last as the one before it (`evidencePrev`). When a file holds another
+ *   record, or none has it (a file moved away, a gap, a damaged line),
+ *   `write` rejects with an {@link EvidenceNumberError}: nothing of the batch
+ *   is stored or acknowledged, and the evidence stays in the journal. The
+ *   record held last is known without a read, so a batch that goes on from it
+ *   costs none. Older ones are found by their file's name, then by halving
+ *   that file; before the sink says a record is in no file, it reads the
+ *   files that should have it from their start.
  * - **Checkpoints** (`checkpoints`): `checkpoints.jsonl` in the same
  *   directory, `location: 'local'`, with ADR-004's compare-and-append
  *   (`appendVerdict`, 19-13). Never the off-machine tamper alarm (ADR-001
@@ -55,9 +57,12 @@
  *   reopened ({@link fileSinkReopen}); each write also reads again what
  *   another copy appended meanwhile (above).
  * - **Retention** is the operator's: old evidence files may be moved or
- *   deleted, never the newest (the sink appends to it). A replay that ends
- *   in a file moved away is refused (above) until the file is back: skipping
- *   it could lose evidence without a trace, refusing it loses nothing.
+ *   deleted, never the newest (the sink appends to it), and best not the one
+ *   before it: a replay that reaches into a file moved away is refused
+ *   (above) until the file is back. Skipping it could lose evidence without a
+ *   trace; refusing it loses nothing. A replay after a crash is at most the
+ *   last batch, so it reaches past the newest file only just after that one
+ *   was started.
  *
  * @since v2.0 (Phase 19)
  */
@@ -146,7 +151,8 @@ async function takeTurn(key: string, signal: AbortSignal): Promise<() => void> {
 
 /**
  * The sink refused a batch over its numbers: a record at or below what its files hold isn't the one they hold, or no
- * file has that record any more (module comment). The drain says it on stderr, once.
+ * file has it (module comment). The drain says it on stderr, once for as long as the text stays the same: it names
+ * the lowest such number, which doesn't move as the batch grows.
  *
  * @internal
  */
@@ -160,14 +166,14 @@ const WENT_BACK = 'the journal\'s evidence went back (an accepted truncation, a 
 /** The files hold another record under this number **[DOCUMENTED]**. */
 function otherRecordHeld(dir: string, evidenceSeq: number): string {
   return (
-    `MCPack: the evidence file sink in ${escapeForDisplay(dir)} holds another record with evidenceSeq ${evidenceSeq} than the journal sends, ` +
+    `MCPack: the evidence file sink in ${escapeForDisplay(dir)} holds another record with evidenceSeq ${evidenceSeq} than the journal has, ` +
     `so it stored and acknowledged nothing of this batch: ${WENT_BACK}, and its new records reuse numbers the sink's files hold. ` +
     'The evidence stays in the journal, and calls go on until the buffer is full. Stop every copy, move that directory aside and keep it, ' +
     'then start again: see docs/evidence.md, "Accepting the loss".'
   );
 }
 
-/** No file has the record of this number, though the files go past it **[DOCUMENTED]**. */
+/** No file has the record of this number, though what the sink holds goes past it **[DOCUMENTED]**. */
 function recordNotHeld(dir: string, evidenceSeq: number): string {
   return (
     `MCPack: the evidence file sink in ${escapeForDisplay(dir)} can't tell whether it held the journal's record with evidenceSeq ${evidenceSeq}: ` +
@@ -180,6 +186,59 @@ function recordNotHeld(dir: string, evidenceSeq: number): string {
 /** The file name for a file starting at `evidenceSeq`. @since v2.0 (Phase 19) */
 export function evidenceFileName(evidenceSeq: number): string {
   return `evidence-${String(evidenceSeq).padStart(16, '0')}.jsonl`;
+}
+
+/** The first `evidenceSeq` an evidence file's name gives. */
+function firstSeqOf(name: string): number {
+  return Number(EVIDENCE_FILE.exec(name)![1]);
+}
+
+/** What a line of an evidence file says of its record. A line that isn't JSON says nothing, so it holds no record. */
+function lineRecord(line: string): { readonly evidenceSeq?: unknown; readonly hash?: unknown } {
+  try {
+    return Object(JSON.parse(line)) as { readonly evidenceSeq?: unknown };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Where to start reading a file for the line of `evidenceSeq`: the start of a line at or before it, usually within
+ * {@link TAIL_BYTES}. The file is halved, as its lines rise; at a line that says no number, or one longer than a
+ * record can be, the halving stops, and more of the file is read instead.
+ */
+async function lineBefore(handle: FileHandle, evidenceSeq: number): Promise<number> {
+  let low = 0;
+  let high = (await handle.stat()).size;
+  const window = Buffer.alloc(TAIL_BYTES);
+  while (high - low > TAIL_BYTES) {
+    const middle = Math.floor((low + high) / 2);
+    const { bytesRead } = await handle.read(window, 0, TAIL_BYTES, middle);
+    const bytes = window.subarray(0, bytesRead);
+    const start = bytes.indexOf(0x0a) + 1;
+    const end = bytes.indexOf(0x0a, start);
+    const found = start === 0 || end < 0 ? undefined : lineRecord(bytes.toString('utf8', start, end)).evidenceSeq;
+    if (typeof found !== 'number') break;
+    if (found <= evidenceSeq) low = middle + start;
+    else high = middle;
+  }
+  return low;
+}
+
+/** The whole lines of a file from the line that starts at `at`, a window at a time. Bytes after the last line end are none. */
+async function* linesFrom(handle: FileHandle, at: number, signal: AbortSignal): AsyncGenerator<readonly string[]> {
+  const window = Buffer.alloc(TAIL_BYTES);
+  /** The start of a line whose end isn't read yet. */
+  let begun: Buffer[] = [];
+  for (let from = at; ; ) {
+    signal.throwIfAborted();
+    const { bytesRead } = await handle.read(window, 0, TAIL_BYTES, from);
+    if (bytesRead === 0) return;
+    from += bytesRead;
+    const end = window.lastIndexOf(0x0a, bytesRead - 1) + 1;
+    if (end > 0) yield Buffer.concat([...begun.splice(0), window.subarray(0, end)]).toString('utf8').split('\n');
+    begun.push(Buffer.from(window.subarray(end, bytesRead)));
+  }
 }
 
 /**
@@ -386,11 +445,26 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   let held = 0;
   /** That record's `hash`; undefined when it wasn't read (nothing held, or an empty newest file). */
   let heldHash: string | undefined;
-  /** The newest file, open for appending: its name, and its size as this instance last read or wrote it. */
-  let current: { handle: FileHandle; name: string; bytes: number } | undefined;
+  /** The newest file, open for appending: its name, its size as this instance last read or wrote it, and its identity. */
+  let current: { handle: FileHandle; name: string; bytes: number; dev: bigint; ino: bigint } | undefined;
   let opening: Promise<void> | undefined;
   /** One write at a time (the drain never overlaps them; a direct caller might). */
   let queue: Promise<unknown> = Promise.resolve();
+
+  /** The evidence files' names, in order. */
+  const evidenceFiles = async (): Promise<string[]> => (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
+
+  /** Open (or create) the file `name`, `bytes` long, for appends only (O_APPEND): a write never lands anywhere but the end. */
+  const openNewest = async (name: string, bytes: number): Promise<NonNullable<typeof current>> => {
+    const handle = await openChecked(join(dir, name), 'a', 0o600);
+    try {
+      const { dev, ino } = await handle.stat({ bigint: true });
+      return { handle, name, bytes, dev, ino };
+    } catch (error: unknown) {
+      await handle.close().catch(() => undefined);
+      throw error;
+    }
+  };
 
   const closeCurrent = async (): Promise<void> => {
     const open = current;
@@ -402,8 +476,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   /** Find the newest file, cut a torn last line, and read the highest `evidenceSeq` held. */
   const prepare = async (): Promise<void> => {
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
-    const names = (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
-    const newest = names[names.length - 1];
+    const newest = (await evidenceFiles()).at(-1);
     heldHash = undefined;
     if (newest === undefined) {
       held = 0;
@@ -435,7 +508,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         lastNewline = tail.length - 1;
       }
       if (keep === 0) {
-        held = Number(EVIDENCE_FILE.exec(newest)![1]) - 1;
+        held = firstSeqOf(newest) - 1;
       } else {
         // The last line starts after the line end before it. A tail that starts with its last line end holds none of
         // that line (and lastIndexOf with a negative offset would wrap to the buffer's end): it starts at 0, which is
@@ -459,24 +532,28 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     } finally {
       await handle.close();
     }
-    // Appends only (O_APPEND): a write never lands anywhere but the end.
-    current = { handle: await openChecked(path, 'a', 0o600), name: newest, bytes: keep };
+    current = await openNewest(newest, keep);
   };
 
   /**
    * §9.4 rule 3 (M1): idempotence holds against what the files hold now. Another instance over the same directory
    * (another copy of the deployment; the drain moves between copies) may have written since this one last read or
    * wrote: appended to the newest file, or started a newer one. Both show here, without reading any file: the newest
-   * name, from the directory, and its size, from the open handle, against what this instance last knew. Only when
-   * either changed is the tail read again (`prepare`, on the next `ready`). Whole lines are only ever appended
-   * (O_APPEND) or a torn tail cut, so any change moves the size or the newest name.
+   * name, from the directory, and that file's size, against what this instance last knew. Only when either changed is
+   * the tail read again (`prepare`, on the next `ready`). Whole lines are only ever appended (O_APPEND) or a torn
+   * tail cut, so any change moves the size or the newest name. A file put in its place under the same name (a copy
+   * put back, another tool's rewrite) is another file, by device and inode: writing on to the open one would store
+   * the records in a file the directory no longer has.
    */
   const refresh = async (): Promise<void> => {
     if (opening === undefined) return;
     try {
-      const names = (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
-      const newest = names[names.length - 1];
-      if (current === undefined ? newest === undefined : newest === current.name && (await current.handle.stat()).size === current.bytes) return;
+      const newest = (await evidenceFiles()).at(-1);
+      if (newest === current?.name) {
+        if (current === undefined) return;
+        const { dev, ino, size } = await fsp.lstat(join(dir, current.name), { bigint: true });
+        if (dev === current.dev && ino === current.ino && size === BigInt(current.bytes)) return;
+      }
     } catch (error: unknown) {
       await closeCurrent();
       throw error;
@@ -517,67 +594,57 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   /**
-   * The `hash` of the record `evidenceSeq` in the files, or undefined when none has it. Its file is the last whose
-   * name isn't past it; that file's lines rise by one, so halving it finds the line in a few reads of
-   * {@link TAIL_BYTES} (several lines each: a record is at most 17,408 bytes).
+   * The records with the numbers `from` to `to` that the files hold: each number's hashes. It reads from the line of
+   * `from`, in the last file whose name isn't past it, through the line of `to`. `plainly`: every line of
+   * those files, for files whose lines don't rise one by one (edited by hand, or written twice by an early build).
    */
-  const storedHash = async (evidenceSeq: number): Promise<string | undefined> => {
-    const names = (await io.readdir(dir)).filter((name) => Number(EVIDENCE_FILE.exec(name)?.[1] ?? Infinity) <= evidenceSeq).sort();
-    const name = names[names.length - 1];
-    if (name === undefined) return undefined;
-    const handle = await openChecked(join(dir, name), 'r');
-    try {
-      const parse = (line: string): { readonly evidenceSeq?: unknown; readonly hash?: unknown } => {
-        try {
-          return Object(JSON.parse(line)) as { readonly evidenceSeq?: unknown };
-        } catch {
-          throw new Error(`MCPack: a line of the evidence file ${name} isn't JSON.`);
+  const readHeld = async (from: number, to: number, plainly: boolean, signal: AbortSignal): Promise<Map<number, readonly string[]>> => {
+    const stored = new Map<number, readonly string[]>();
+    const names = (await evidenceFiles()).filter((name) => firstSeqOf(name) <= to);
+    const first = Math.max(0, names.filter((name) => firstSeqOf(name) <= from).length - 1);
+    for (const name of names.slice(first)) {
+      const handle = await openChecked(join(dir, name), 'r');
+      try {
+        for await (const lines of linesFrom(handle, plainly || firstSeqOf(name) >= from ? 0 : await lineBefore(handle, from), signal)) {
+          for (const line of lines) {
+            const { evidenceSeq, hash } = lineRecord(line);
+            if (typeof evidenceSeq !== 'number' || evidenceSeq < from) continue;
+            if (evidenceSeq <= to && typeof hash === 'string') stored.set(evidenceSeq, [...(stored.get(evidenceSeq) ?? []), hash]);
+            if (evidenceSeq >= to && !plainly) return stored;
+          }
         }
-      };
-      // The line starts at `low` or later, and before `high`. A line starts at `low`.
-      let low = 0;
-      let high = (await handle.stat()).size;
-      const window = Buffer.alloc(TAIL_BYTES);
-      while (low < high) {
-        const from = Math.max(low, Math.floor((low + high - TAIL_BYTES) / 2));
-        const { bytesRead } = await handle.read(window, 0, TAIL_BYTES, from);
-        const bytes = window.subarray(0, bytesRead);
-        const start = from === low ? 0 : bytes.indexOf(0x0a) + 1;
-        const end = bytes.lastIndexOf(0x0a);
-        if (end < start) return undefined;
-        const lines = bytes.subarray(start, end).toString('utf8').split('\n');
-        const first = parse(lines[0]!).evidenceSeq;
-        const last = parse(lines[lines.length - 1]!).evidenceSeq;
-        if (typeof first !== 'number' || typeof last !== 'number') return undefined;
-        if (evidenceSeq > last) low = from + end + 1;
-        else if (evidenceSeq < first) high = from === low ? low : from + start;
-        else {
-          const found = parse(lines[evidenceSeq - first] ?? 'null');
-          return found.evidenceSeq === evidenceSeq && typeof found.hash === 'string' ? found.hash : undefined;
-        }
+      } finally {
+        await handle.close();
       }
-      return undefined;
-    } finally {
-      await handle.close();
     }
+    return stored;
   };
 
-  /** Refuse a batch whose records at or below what is held aren't the ones held (module comment): its highest tells. */
-  const checkReplay = async (batch: readonly EvidenceRecord[]): Promise<void> => {
-    let at = batch.length - 1;
-    while (at >= 0 && batch[at]!.evidenceSeq > held) at -= 1;
-    const record = batch[at];
-    if (record === undefined) return;
-    const { evidenceSeq } = record;
-    const stored = (evidenceSeq === held ? heldHash : undefined) ?? (await storedHash(evidenceSeq));
-    if (stored === undefined) throw new EvidenceNumberError(recordNotHeld(resolvedDir, evidenceSeq));
-    if (stored !== record.hash) throw new EvidenceNumberError(otherRecordHeld(resolvedDir, evidenceSeq));
+  /** Refuse a batch unless it goes on from the records held (module comment). */
+  const checkNumbers = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<void> => {
+    const replayed = batch.filter((record) => record.evidenceSeq <= held);
+    /** What the batch says the sink holds. */
+    const claims: { readonly evidenceSeq: number; readonly hash: string }[] = [...replayed];
+    const next = batch.find((record) => record.evidenceSeq > held);
+    if (held > 0 && next?.evidenceSeq === held + 1) claims.push({ evidenceSeq: held, hash: next.evidencePrev });
+    const unread = heldHash === undefined ? claims : claims.filter((claim) => claim.evidenceSeq < held);
+    let missing: EvidenceRecord | undefined;
+    for (const plainly of [false, true]) {
+      const stored = unread.length === 0 ? new Map<number, readonly string[]>() : await readHeld(unread[0]!.evidenceSeq, unread.at(-1)!.evidenceSeq, plainly, signal);
+      if (heldHash !== undefined) stored.set(held, [heldHash]);
+      const other = claims.find((claim) => stored.get(claim.evidenceSeq)?.includes(claim.hash) === false);
+      if (other !== undefined) throw new EvidenceNumberError(otherRecordHeld(resolvedDir, other.evidenceSeq));
+      // Not the number of the record before the batch's first new one: a sink whose files start with that one holds none.
+      missing = replayed.find((record) => !stored.has(record.evidenceSeq));
+      if (missing === undefined) return;
+    }
+    throw new EvidenceNumberError(recordNotHeld(resolvedDir, missing!.evidenceSeq));
   };
 
   const writeBatch = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     await refresh();
     await ready();
-    await checkReplay(batch);
+    await checkNumbers(batch, signal);
     let last = held;
     let lastHash = heldHash;
     let text = '';
@@ -600,7 +667,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
             current = undefined;
           }
           text = '';
-          current = { handle: await openChecked(join(dir, evidenceFileName(seq)), 'a', 0o600), name: evidenceFileName(seq), bytes: 0 };
+          current = await openNewest(evidenceFileName(seq), 0);
           created = true;
         }
         text += line;
