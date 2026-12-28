@@ -20,7 +20,7 @@
  *   (`JournalChain.snapshotProblem`): a snapshot is flushed whole before it
  *   replaces the journal, so a crash never leaves part of one;
  * - no complete batch appears anywhere after it, at any byte offset;
- * - it is at most 4 MiB;
+ * - it is at most one batch: 4 MiB of payload and its 44-byte header;
  * - when its header is readable: it is the next batch (its first seq follows
  *   the last good one) and only NUL bytes follow its declared end.
  *
@@ -72,8 +72,8 @@ import {
   READ_FORMATS,
 } from './format.js';
 
-/** The longest tail that can be a torn tail: one batch's payload limit, 4 MiB (§2.6). @since v2.0 (Phase 19) */
-export const TORN_TAIL_MAX_BYTES: number = MAX_PAYLOAD_BYTES;
+/** The longest tail that can be a torn tail: one batch, its header and the 4 MiB payload limit (§2.6). @since v2.0 (Phase 19) */
+export const TORN_TAIL_MAX_BYTES: number = HEADER_BYTES + MAX_PAYLOAD_BYTES;
 
 /** The scan buffer: how much of the file is searched for batch markers per read. */
 const SCAN_CHUNK = 1024 * 1024;
