@@ -187,7 +187,7 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
   const CA = `MCPack: ${L}.caFile must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.`;
   const IDLE = `MCPack: ${L}.idleTimeoutMs must be a whole number from 1000 to 3600000.`;
   const PATH = `${S} entry 1: file must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.`;
-  const SCHEME = `${S} entry 1: scheme must be a letter followed by up to 31 letters, digits or "-", such as "Bearer".`;
+  const SCHEME = `${S} entry 1: scheme must be a letter followed by up to 31 letters, digits, "-" or "_", such as "Bearer".`;
   const SHAPE = `${S} entry 1 must be { file, scheme? }.`;
   const many = (n: number, header: (i: number) => unknown): Record<string, unknown> =>
     Object.fromEntries(Array.from({ length: n }, (_, i) => [`x-h${i}`, header(i)]));
@@ -522,13 +522,17 @@ describe('HU-C2: the files (§1.4, §1.5)', () => {
       ['Authorization', `Bearer ${TOKEN}`],
       ['authorization', `basic  ${TOKEN}\n`],
       ['AUTHORIZATION', `A1!#$%&'*+-.^_\`|~ ${TOKEN}`],
+      // A scheme written in a way no rule of form would name: any space is enough.
+      ['Authorization', `Bearer: ${TOKEN}`],
+      ['Authorization', `"Bearer" ${TOKEN}`],
+      ['Authorization', `a/b= ${TOKEN}`],
     ] as const) {
       const upstream = entry({ secretHeaders: { [name]: { file: await file(content) } } });
       expect((await refusal(start(upstream, extra()))).message).toBe(inFile(name));
     }
   });
 
-  it('judges the scheme for the two authorization headers only, and a value only by a word and a space', async () => {
+  it('judges the scheme for the two authorization headers only, and a value only by its spaces', async () => {
     const read = async (name: string, content: string, scheme?: string) =>
       readHttpUpstreamFiles({ ...parsed({}), secretHeaders: [{ name, path: await file(content), ...(scheme === undefined ? {} : { scheme }) }] });
     // `secretHeaders` can't name this one today: `Proxy-` is reserved.
@@ -537,12 +541,22 @@ describe('HU-C2: the files (§1.4, §1.5)', () => {
       ['X-Api-Key', `Bearer ${TOKEN}`],
       ['X-Authorization', `Bearer ${TOKEN}`],
       ['Authorization', `Bearer${TOKEN}`],
-      ['Authorization', `a/b= ${TOKEN}`],
       // The login test sends the scheme that is named.
       ['Authorization', `two ${TOKEN}`, 'Bearer'],
     ] as const) {
       expect((await read(name, content, scheme)).secretHeaders[0]!.value).toBe(content);
     }
+  });
+
+  it('refuses an Authorization file with a tab, whatever stands before it', async () => {
+    const path = await file(`Bearer:\t${TOKEN}`);
+    const error = await refusal(start(entry(secret(path))));
+    expect(error.message).toBe(secretText(path, "holds a character a header can't carry"));
+  });
+
+  it('takes "_" in a scheme, so that Api_Key can be named', async () => {
+    const read = readHttpUpstreamFiles(parsed(secret(await file(TOKEN), 'Api_Key')));
+    expect(read.secretHeaders[0]!.scheme).toBe('Api_Key');
   });
 
   it('accepts a value that starts with the scheme without a space, and 8 bytes', async () => {

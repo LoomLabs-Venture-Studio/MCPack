@@ -234,6 +234,8 @@ export interface MCPackProxyConfig extends MCPackConfig {
 
 **The scheme**, when given, is a letter followed by up to 31 letters, digits or `-`.
 
+*Added by the lead after QA of PR 8, 2026-12-28:* `_` is allowed after the first letter too (`Api_Key` could not be configured otherwise), and §1.3's text for a bad scheme reads `letters, digits, "-" or "_"`.
+
 **An empty `headers` or `secretHeaders` object** counts as not given, in every rule that asks (§2.7, §5.1, §5.3).
 
 ### 1.3 Refusals of the entry **[DOCUMENTED]**
@@ -279,7 +281,7 @@ Each failure refuses startup with `MCPack: upstream "<id>": secret file <n> (<pa
 - `starts or ends with a space`;
 - `already starts with its scheme`: the content starts with the entry's `scheme`, compared without regard to case, followed by a space (0x20). With the scheme `Bearer`, `bearer abc` is refused and `Bearer9f…` is not.
 
-*Added by the lead after QA of PR 8, 2026-12-28:* an `Authorization` or `Proxy-Authorization` entry without a `scheme`, whose file's value starts with one (a word and a space, RFC 9110), refuses startup in both modes with `MCPack: upstream "<id>": the file of secretHeaders.<name> starts with an authentication scheme; name it in scheme and keep only the credential in the file.`, because §5.3's second request would otherwise be refused for its form alone.
+*Added by the lead after QA of PR 8, 2026-12-28:* an `Authorization` or `Proxy-Authorization` entry without a `scheme`, whose file's value holds a space or a tab (so it may start with a scheme, however written; a tab is refused by the rule for characters above), refuses startup in both modes with `MCPack: upstream "<id>": the file of secretHeaders.<name> starts with an authentication scheme; name it in scheme and keep only the credential in the file.`, because §5.3's second request would otherwise be refused for its form alone.
 
 ### 1.5 The CA file
 

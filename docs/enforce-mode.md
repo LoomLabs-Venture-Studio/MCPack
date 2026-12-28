@@ -421,7 +421,7 @@ MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, 
 
 **Its files.** Each `secretHeaders` file and its directory are in the private set: the gate user's, with no group or other access, under directories nobody else can write. `caFile` is in the trusted set: a regular file, root's like every directory above it, and not a symbolic link. `owner` and `mode` judge them before the gate reads them. The gate's own read, in both modes, then refuses a link, a file that isn't a regular one, and a wrong owner or mode again (for `caFile` alone it accepts root or the gate's user).
 
-**Name the scheme in `scheme`, not in the file.** In both modes, an `Authorization` file that starts with a scheme, such as `Bearer` and a space, stops the start. The login test puts a random value in the credential's place and keeps `scheme`. With the scheme in the file it would send no scheme, and a server that takes any token would refuse that for its form alone, and pass.
+**Name the scheme in `scheme`, not in the file.** In both modes, an `Authorization` file without a `scheme` that holds a space or a tab, such as `Bearer` and a space before the token, stops the start. A `scheme` is a letter followed by up to 31 letters, digits, `-` or `_`. The login test puts a random value in the credential's place and keeps `scheme`. With the scheme in the file it would send no scheme, and a server that takes any token would refuse that for its form alone, and pass.
 
 ```
 MCPack: upstream "<id>": the file of secretHeaders.<name> starts with an authentication scheme; name it in scheme and keep only the credential in the file.
@@ -452,6 +452,8 @@ The first two are refusals, the third is the warning. **Someone has to read the 
 **What the test misses:**
 
 - a server that accepts any value of the right form: any session cookie, any key with a known beginning, or a token whose signature it doesn't check. In a header other than `Authorization`, MCPack can't tell a scheme from the credential either: name it in `scheme`;
+- a server that takes `Basic`, decodes it and accepts any name and password: it refuses the random value for its form, and passes;
+- a name that leads to this machine when the test passes and elsewhere later: it isn't tested again, the server's certificate is what protects then, and no line is printed;
 - a server that checks the credential when a session opens, but not on each call;
 - another, unprotected way into the same server;
 - a server in a container reached by the container's own address, or behind a router's or load balancer's address: it looks like another machine. Publish the container's port on `127.0.0.1` and use that address;
