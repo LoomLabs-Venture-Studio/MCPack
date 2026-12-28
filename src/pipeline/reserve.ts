@@ -323,6 +323,8 @@ export interface QuotaOptions {
   binding?(): UpstreamBinding;
   /** Whether the gate is shutting down: a settlement that keeps losing is then given up. Default: never. */
   closing?(): boolean;
+  /** Handed each settlement of a call or a run as it starts; settled once it is written or given up, never rejected. The gate's shutdown waits for these. */
+  track?(settling: Promise<void>): void;
 }
 
 /**
@@ -346,9 +348,12 @@ export interface Quotas {
    * long as another writer's batch comes first. False when `change` or
    * `extra` declines, or the batch can't commit; `'unavailable'` when the journal
    * couldn't take it (a D9 cause, a newer generation, a durable wait that timed
-   * out, a failed journal).
+   * out, a failed journal). `throughTimeouts` (a run's own settlement, which
+   * nobody waits for): a durable wait that timed out doesn't end it; once the
+   * batch has landed it is done, and once it has lost it is tried again.
    */
   settleOperation(input: {
+    readonly throughTimeouts?: boolean;
     readonly opKey: string;
     change(op: OperationRecord): OperationRecord | undefined;
     usage(before: OperationRecord): UsageChange;
@@ -369,6 +374,7 @@ export interface Quotas {
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
+const ignore = (): void => undefined;
 
 /** The states a late result settles as completed; `released` is charged again. */
 const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved', 'running', 'uncertain', 'released']);
@@ -485,17 +491,28 @@ function rejectionConflict(error: unknown): string {
  * validated and queued, `durable` once it is on disk. A store without a queue
  * (the in-memory store) settles both together, and so does a batch refused
  * before it was queued. A rejection becomes `journal_failed` or `error`.
+ * `late` settles only after `durable` answered `durable_timeout`: how the
+ * batch, still queued then, ended.
  *
  * @since v2.0 (Phase 19)
  */
-export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () => void): TwoPhaseCommit {
+export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () => void): TwoPhaseCommit & { readonly late: Promise<CommitResult> } {
   let markQueued!: (result: CommitResult) => void;
   const queued = new Promise<CommitResult>((resolve) => (markQueued = resolve));
+  let markLate!: (result: CommitResult) => void;
+  const late = new Promise<CommitResult>((resolve) => (markLate = resolve));
   const durable = store
-    .commit(batch, { onQueued: (result) => markQueued(result), ...(onLate === undefined ? {} : { onLate }) })
+    .commit(batch, {
+      onQueued: (result) => markQueued(result),
+      onLate: () => {
+        onLate?.();
+        markLate({ ok: true });
+      },
+      onLost: (conflict) => markLate({ ok: false, conflict }),
+    })
     .catch((error: unknown): CommitResult => ({ ok: false, conflict: rejectionConflict(error) }));
   void durable.then(markQueued);
-  return { queued, durable };
+  return { queued, durable, late };
 }
 
 /**
@@ -825,7 +842,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
    * for the record it read, take its usage back from the plan and every
    * window, or charge it again. The evidence record goes in the same batch.
    * Tried again until it commits ({@link attempts}). Resolves once it is on
-   * disk; `onQueued` is called before that, once it is queued.
+   * disk; `onQueued` is called before that, once it is queued, and
+   * `onStalled` when that takes longer than the durable wait.
    */
   const update = async (
     opKey: string,
@@ -835,10 +853,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     now: number,
     onQueued?: () => void,
     drop?: (next: OperationRecord) => boolean,
+    onStalled?: () => void,
   ): Promise<OperationRecord | undefined> => {
     // Best effort: a store failure here never loses the caller's answer.
     try {
-      return await attempts({ opKey, change, usage, record, now, onQueued, drop });
+      return await attempts({ opKey, change, usage, record, now, onQueued, drop, onStalled });
     } catch {
       return undefined;
     }
@@ -852,6 +871,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     readonly record?: ((before: OperationRecord, next: OperationRecord) => EvidenceRecord) | undefined;
     readonly now: number;
     readonly onQueued?: (() => void) | undefined;
+    /**
+     * Called when a batch isn't on disk within the durable wait: whoever waits is answered now, as if the settlement
+     * had not been made, and it goes on until the batch has landed or lost. Without it a timed-out wait ends the
+     * settlement: an operator's action, whose operator is told and acts again.
+     */
+    readonly onStalled?: (() => void) | undefined;
     extra?(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
     readonly drop?: ((next: OperationRecord) => boolean) | undefined;
     readonly refusal?: { conflict?: string };
@@ -872,13 +897,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
   /**
    * One try, up to the batch being queued: `shares` when it changes usage and doesn't hold the turn for the plan and
-   * windows it names, else the record as changed and how the batch ends (`landed`). Undefined when there is nothing
-   * to settle.
+   * windows it names, else the record as changed and how the batch ends (`landed`, and `late` once that wait timed
+   * out). Undefined when there is nothing to settle.
    */
   const attempt = async (
     { opKey, change, usage, record, now, onQueued, extra, drop }: Change,
     inItsTurn: boolean,
-  ): Promise<{ readonly shares: readonly string[] } | { readonly next: OperationRecord; readonly landed: Promise<CommitResult> } | undefined> => {
+  ): Promise<{ readonly shares: readonly string[] } | { readonly next: OperationRecord; readonly landed: Promise<CommitResult>; readonly late?: Promise<CommitResult> } | undefined> => {
     const got = await store.get<OperationRecord>(opKey, { fresh: true });
     if (got === undefined) return undefined;
     const changed = change(got.value);
@@ -940,17 +965,23 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // flush, after it was queued, and only a durable commit says so.
     const rides = onQueued !== undefined && mode === 'keep' && (got.value.status === 'reserved' || got.value.status === 'running');
     if (rides) return { next, landed: Promise.resolve(await store.commit(batch, { durable: false })) };
-    const { queued, durable } = commitInTwo(store, batch);
+    const { queued, durable, late } = commitInTwo(store, batch);
     if ((await queued).ok) onQueued?.();
-    return { next, landed: durable };
+    return { next, landed: durable, late };
   };
 
   /**
    * A settlement that loses to another writer's batch is tried again on fresh state until it commits (contracts draft
    * 21B 3.4). It ends early only when the journal refuses it for another reason or the gate is closing: its usage then
    * stays reserved, as after a crash. A batch that lost was never written, so nothing is given back or charged twice.
+   * One not on disk within the durable wait may still land, so nothing more is tried until the store says how it ended.
    */
-  const attempts = async (settlement: Change): Promise<OperationRecord | undefined> => {
+  const attempts = (settlement: Change): Promise<OperationRecord | undefined> => {
+    const settling = tryUntilMade(settlement);
+    if (settlement.onStalled !== undefined) opts.track?.(settling.then(ignore, ignore));
+    return settling;
+  };
+  const tryUntilMade = async (settlement: Change): Promise<OperationRecord | undefined> => {
     let shares: readonly string[] | undefined;
     let closingAttempts = 0;
     for (let lost = 0; ; ) {
@@ -960,7 +991,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         shares = tried.shares;
         continue;
       }
-      const committed = await tried.landed;
+      let committed = await tried.landed;
+      if (!committed.ok && committed.conflict === 'durable_timeout' && settlement.onStalled !== undefined && tried.late !== undefined) {
+        settlement.onStalled();
+        committed = await tried.late;
+      }
       if (committed.ok) return tried.next;
       if (!lostToAnother(committed.conflict)) {
         if (settlement.refusal !== undefined) settlement.refusal.conflict = committed.conflict;
@@ -1017,7 +1052,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       keeps ? sealResult(opKey, argHash, result) : Promise.resolve(null);
     const mine = (op: OperationRecord): boolean => op.decisionId === call.decisionId;
 
-    /** Answers with its return value, or earlier through `answer`, once a batch the caller needn't wait for is queued. */
+    /**
+     * Answers with its return value, or earlier through `answer`: once a batch the caller needn't wait for is queued, or
+     * when a batch isn't on disk within the durable wait. The settlement then goes on without the caller.
+     */
     const settleOne = async (settlement: Settlement, answer: (result: CallToolResult | undefined) => void): Promise<CallToolResult | undefined> => {
       const now = clock();
       const settled = now + OPERATION_RETENTION_MS;
@@ -1035,6 +1073,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           now,
           () => answer(undefined),
           settledAway,
+          () => answer(undefined),
         );
         return undefined;
       }
@@ -1051,6 +1090,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           now,
           () => answer(settlement.result),
           settledAway,
+          () => answer(settlement.result),
         );
         return settlement.result;
       }
@@ -1064,6 +1104,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const neverSent = reason !== undefined && attempt === 1;
       if (neverSent || sideEffects === 'none') {
         const cause = neverSent ? 'not_sent' : rule;
+        // The usage is given back only by that commit, so only once it is on disk does the text say so.
+        const text = (released: boolean): CallToolResult =>
+          neverSent
+            ? fixed(`Not run: ${NOT_SENT_WORDS[reason]}. Nothing was sent${released ? ', and its usage was given back' : ''}.`, call.decisionId)
+            : fixed(status === undefined ? QUOTA_TEXTS.failed : `Failed: ${httpStatusWords(status)}.`, call.decisionId);
         const released = await update(
           opKey,
           (op) => (mine(op) ? { ...op, status: 'failed', result: null, keepUntil: settled } : undefined),
@@ -1072,20 +1117,25 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           now,
           undefined,
           settledAway,
+          () => answer(text(false)),
         );
-        // The usage is given back only by that commit, so only then does the text say so.
-        if (neverSent) return fixed(`Not run: ${NOT_SENT_WORDS[reason]}. Nothing was sent${released === undefined ? '' : ', and its usage was given back'}.`, call.decisionId);
-        return fixed(status === undefined ? QUOTA_TEXTS.failed : `Failed: ${httpStatusWords(status)}.`, call.decisionId);
+        return text(released !== undefined);
       }
+      const unknown = fixed(
+        status === undefined ? QUOTA_TEXTS.uncertain : `Outcome unknown: ${httpStatusWords(status)}. The call may have run, and its usage stays reserved.`,
+        call.decisionId,
+      );
       await update(
         opKey,
         (op) => (mine(op) ? { ...op, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS } : undefined),
         () => 'keep',
         note('uncertain', 'allow', `quota.uncertain_${rule}`, now, unsent),
         now,
+        undefined,
+        undefined,
+        () => answer(unknown),
       );
-      if (status === undefined) return fixed(QUOTA_TEXTS.uncertain, call.decisionId);
-      return fixed(`Outcome unknown: ${httpStatusWords(status)}. The call may have run, and its usage stays reserved.`, call.decisionId);
+      return unknown;
     };
 
     // settleOne never rejects (update and kept catch), so the chain never breaks.
@@ -1317,6 +1367,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
                   outcome: 'allow', rule: D9_RULES['durable_timeout']!, planId: op.planId, now, facts: factsOf(ring, call),
                 }),
               now,
+              undefined,
+              undefined,
+              ignore,
             );
           }
         : undefined;
@@ -1474,12 +1527,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return done !== undefined;
   };
 
-  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now }) => {
+  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now, throughTimeouts }) => {
     // As `update`, best effort, but a commit the journal couldn't take is named: an operator's action is answered
     // `journal_unavailable` for it (draft 2.7's table), not retried or read as the hold having moved.
     const refusal: { conflict?: string } = {};
     try {
-      if ((await attempts({ opKey, change, usage: change2, extra, now, refusal })) !== undefined) return true;
+      if ((await attempts({ opKey, change, usage: change2, extra, now, refusal, onStalled: throughTimeouts === true ? ignore : undefined })) !== undefined) return true;
     } catch (error: unknown) {
       return rejectedWith(error) === 'journal_failed' ? 'unavailable' : false;
     }

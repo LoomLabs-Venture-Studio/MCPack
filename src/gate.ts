@@ -501,9 +501,13 @@ export interface Gate {
    * before it started closing is in flight: no call in `callTool`, no
    * decision or dead-letter action, no run on approval, and no tool answer
    * of a reserved call or a run still to come or still being recorded, a
-   * late one (after the handler timeout) included (20-RV-2).
+   * late one (after the handler timeout) included (20-RV-2). A settlement
+   * whose caller was answered already is such work until it is written or
+   * given up (21B, PR 5c).
    */
   workIdle(): Promise<void>;
+  /** Internal (21B, PR 5c; §5.1 step 8): resolves once no settlement of a call or a run is still being written or tried again. */
+  settlementsIdle(): Promise<void>;
 }
 
 /**
@@ -768,6 +772,8 @@ export function createGate(opts: GateOptions): Gate {
   // from step 8 (nothing more recorded). The work taken before it is counted, so step 2 can wait for it.
   let closing: 'open' | 'refusing' | 'quiet' = 'open';
   const work = createWorkCount();
+  /** The settlements among it: shutdown's step 8 waits for these alone. */
+  const settlements = createWorkCount();
   /** Calls in hold admission (stage 8), and the rule of the refusal admission recorded for each. */
   const admitting = new Map<string, string | undefined>();
   // Board Q1 (b), D-19-04: only a deployment with no rulebook and no risk engine (and no journal, which
@@ -929,6 +935,14 @@ export function createGate(opts: GateOptions): Gate {
     takeSeals: (count) => holdStore.takeSeals(count),
     binding,
     closing: () => closing !== 'open',
+    track: (settling) => {
+      work.enter();
+      settlements.enter();
+      void settling.then(() => {
+        settlements.leave();
+        work.leave();
+      });
+    },
   });
   const planStore = createPlanStore({
     store,
@@ -1079,7 +1093,7 @@ export function createGate(opts: GateOptions): Gate {
         ts: call?.now ?? now(),
         rulesFired: input.rulesFired,
       });
-      return;
+      return undefined;
     }
     const argsRefused = profile === 'raw' && call !== undefined && input.rulesFired.includes('record_too_large');
     const record = buildCallerEvidence({
@@ -1662,5 +1676,6 @@ export function createGate(opts: GateOptions): Gate {
         await runner.idle();
       } while (work.count > 0);
     },
+    settlementsIdle: () => settlements.idle(),
   };
 }

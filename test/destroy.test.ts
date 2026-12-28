@@ -696,6 +696,61 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'uncertain')).toEqual([]);
   }, 60_000);
 
+  /** A copy that can't have the journal's write lock while `cut`, another copy, and a call of the first whose timeout is still to be recorded: the caller was answered, its batch waits. */
+  const heldUp = async () => {
+    const table = lockTable();
+    const own = table.provider();
+    const lock = { cut: false };
+    const journalConfig = { durableWaitTimeoutMs: 300 };
+    // The other copy starts first and holds the duties, so no duty's release keeps this one waiting for the lock.
+    const other = await deployment({ handlerTimeoutMs: 50, journalConfig, journalIo: { locks: table.provider() } });
+    await vi.waitFor(() => expect(other.started.handle.metrics().duties?.sweep?.held).toBe(true), { timeout: 30_000 });
+    const d = await deployment({
+      handlerTimeoutMs: 50,
+      journalConfig,
+      root: other.root,
+      keys: other.keys,
+      journalIo: { locks: { ...own, tryExclusive: (name) => !(lock.cut && name === 'write') && own.tryExclusive(name) } },
+    });
+    d.tools.slowGate = latch();
+    const answer = call(d, 'slow');
+    await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1), { timeout: 30_000 });
+    lock.cut = true;
+    expect(textOf(await answer)).toMatch(/^Outcome unknown: /);
+    expect(d.started.journal!.store()!.journalMetrics().durableTimeouts).toBeGreaterThan(0);
+    // The other copy writes the call's operation first, so the waiting batch has lost and must be made again.
+    const store = other.started.journal!.store()!;
+    for await (const [key, entry] of store.scan('op/', { fresh: true })) expect(await store.commit({ put: { [key]: entry.value } })).toMatchObject({ ok: true });
+    return { d, lock };
+  };
+
+  it('a settlement still held up when destroy() is called is waited for, past the runs deadline too: tried again and written before the journal closes', async () => {
+    const { d, lock } = await heldUp();
+    const D = 6_000;
+    const t0 = performance.now();
+    const destroyed = d.started.handle.destroy({ timeoutMs: D });
+    // Past step 2's deadline (D / 2) and the journal's own bound after it.
+    setTimeout(() => (lock.cut = false), 3_600);
+    await expect(destroyed).resolves.toBeUndefined();
+    const took = performance.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(3_600 - 10);
+    expect(took).toBeLessThan(D + 300 + 2_000);
+    const uncertain = (await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'uncertain') as CallerEvidenceRecord[];
+    expect(uncertain.map((r) => r.rulesFired)).toEqual([['quota.uncertain_timeout']]);
+  }, 60_000);
+
+  it.each([1_000, 0])('a settlement held up for good doesn\'t hold it back: D = %i', async (timeoutMs) => {
+    const { d, lock } = await heldUp();
+    const t0 = performance.now();
+    await expect(d.started.handle.destroy({ timeoutMs })).resolves.toBeUndefined();
+    // Within D plus the journal's bound (300 ms), plus 2 s for a loaded machine.
+    expect(performance.now() - t0).toBeLessThan(timeoutMs + 300 + 2_000);
+    await d.started.gate.settlementsIdle();
+    lock.cut = false;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'uncertain')).toEqual([]);
+  }, 60_000);
+
   it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, and waited for within the journal\'s bound only', async () => {
     const cps = takingCheckpoints();
     const sink = Object.assign(testSink(), { checkpoints: cps });
@@ -1203,6 +1258,38 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
     expect(exitedAt! - t0).toBeGreaterThanOrEqual(500 - 10);
     expect(exitedAt! - t0).toBeLessThan(500 + 5_000);
+  }, 60_000);
+
+  it.each([true, false])('the generation drain: a run\'s settlement the journal\'s lock holds back is waited for, and not for ever (freed: %s)', async (freed) => {
+    const table = lockTable();
+    const own = table.provider();
+    let cut = false;
+    let exitedAt: number | undefined;
+    const bound = 300;
+    const a = await deployment({
+      journalConfig: { durableWaitTimeoutMs: bound },
+      journalIo: {
+        locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
+        exit: () => void (exitedAt ??= performance.now()),
+      },
+    });
+    const { holdId, statementDigest } = await heldRefund(a);
+    a.tools.refundGate = latch();
+    expect(await a.started.handle.approvals.decide(a.approver, holdId, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(a.tools.refundGate!.entered).toBe(1), { timeout: 30_000 });
+    cut = true;
+    a.tools.refundGate.open();
+    const store = a.started.journal!.store()!;
+    await vi.waitFor(() => expect(store.journalMetrics().durableTimeouts).toBeGreaterThan(0), { timeout: 30_000 });
+    const t0 = performance.now();
+    await deployment({ root: a.root, keys: a.keys, generation: 2, journalIo: { locks: table.provider() } });
+    if (store.supersededBy === null) await store.catchUp();
+    if (freed) setTimeout(() => (cut = false), 1_500);
+    await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
+    // Freed: soon after. Not freed: the drain's own bound, the resignation's and the journal's close.
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual(freed ? 1_500 - 10 : 5_000 + bound - 10);
+    if (!freed) expect(exitedAt! - t0).toBeLessThan(5_000 + 3 * bound + 5_000);
+    expect((await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'completed')).toHaveLength(freed ? 1 : 0);
   }, 60_000);
 });
 
