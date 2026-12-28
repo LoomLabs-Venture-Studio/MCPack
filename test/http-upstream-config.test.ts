@@ -514,6 +514,37 @@ describe('HU-C2: the files (§1.4, §1.5)', () => {
     expect(error.message).toBe(secretText(path, reason));
   });
 
+  const inFile = (name: string): string =>
+    `MCPack: upstream "remote": the file of secretHeaders.${name} starts with an authentication scheme; name it in scheme and keep only the credential in the file.`;
+
+  it.each(modes)('refuses an Authorization file that brings its scheme, in %s mode, and shows nothing of it', async (_mode, extra) => {
+    for (const [name, content] of [
+      ['Authorization', `Bearer ${TOKEN}`],
+      ['authorization', `basic  ${TOKEN}\n`],
+      ['AUTHORIZATION', `A1!#$%&'*+-.^_\`|~ ${TOKEN}`],
+    ] as const) {
+      const upstream = entry({ secretHeaders: { [name]: { file: await file(content) } } });
+      expect((await refusal(start(upstream, extra()))).message).toBe(inFile(name));
+    }
+  });
+
+  it('judges the scheme for the two authorization headers only, and a value only by a word and a space', async () => {
+    const read = async (name: string, content: string, scheme?: string) =>
+      readHttpUpstreamFiles({ ...parsed({}), secretHeaders: [{ name, path: await file(content), ...(scheme === undefined ? {} : { scheme }) }] });
+    // `secretHeaders` can't name this one today: `Proxy-` is reserved.
+    await expect(read('Proxy-Authorization', `Bearer ${TOKEN}`)).rejects.toThrow(inFile('Proxy-Authorization'));
+    for (const [name, content, scheme] of [
+      ['X-Api-Key', `Bearer ${TOKEN}`],
+      ['X-Authorization', `Bearer ${TOKEN}`],
+      ['Authorization', `Bearer${TOKEN}`],
+      ['Authorization', `a/b= ${TOKEN}`],
+      // The login test sends the scheme that is named.
+      ['Authorization', `two ${TOKEN}`, 'Bearer'],
+    ] as const) {
+      expect((await read(name, content, scheme)).secretHeaders[0]!.value).toBe(content);
+    }
+  });
+
   it('accepts a value that starts with the scheme without a space, and 8 bytes', async () => {
     for (const content of ['Bearer9f', '12345678', 'a'.repeat(4_096)]) {
       const read = readHttpUpstreamFiles(parsed(secret(await file(content), 'Bearer')));

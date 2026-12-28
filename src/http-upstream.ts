@@ -49,6 +49,10 @@ const HEADER_VALUE = /^[\x20-\x7e]{1,1024}$/;
 const PRINTABLE = /^[\x20-\x7e]*$/;
 const SCHEME = /^[A-Za-z][A-Za-z0-9-]{0,31}$/;
 
+/** The headers whose value is a scheme, a space and the credential (RFC 9110 §11.4), and a value that starts that way. */
+const AUTHORIZATION = /^(proxy-)?authorization$/i;
+const STARTS_WITH_SCHEME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+ /;
+
 /** The headers MCPack or HTTP itself sets (§1.2), by lower-case name, with the spelling a refusal uses. */
 const RESERVED: ReadonlyMap<string, string> = new Map(
   [
@@ -426,6 +430,10 @@ function parseCaPem(bytes: Buffer): { certificates: string[] } | { reason: strin
  * Read an HTTP upstream's files: each secret header's, in the order given, then the CA file. A failure refuses startup
  * with the file's number or kind, its path and fixed text, and zeroes what was already read. The caller zeroes the
  * returned bytes.
+ *
+ * An `Authorization` value that brings its own scheme is refused too, in both modes. The login test (`http-login.ts`)
+ * would replace the scheme along with the credential, so a server that takes any token of that scheme would refuse the
+ * test's request for its form alone, and pass.
  */
 export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles {
   const reads: SecretHeaderRead[] = [];
@@ -436,6 +444,12 @@ export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles
       const read = readSecretHeaderFile(header.path, header.scheme);
       if (has(read, 'reason')) throw refuse(`secret file ${index + 1}`, header.path, read.reason);
       reads.push(bare({ ...header, ...read }));
+      if (header.scheme === undefined && AUTHORIZATION.test(header.name) && STARTS_WITH_SCHEME.test(read.value)) {
+        // The name is one of two, so it may be shown; of the value not even the first word.
+        throw new Error(
+          `MCPack: upstream ${JSON.stringify(upstream.id)}: the file of secretHeaders.${header.name} starts with an authentication scheme; name it in scheme and keep only the credential in the file.`,
+        );
+      }
     }
     const { caFile } = upstream;
     if (caFile === undefined) return bare({ secretHeaders: Object.freeze(reads) });

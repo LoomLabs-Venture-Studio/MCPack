@@ -45,6 +45,8 @@ const localRefusal = (request: string): string =>
   `MCPack: upstream "remote" runs on this machine and didn't refuse a request ${request} (it must answer HTTP 401 or 403): any local user, an agent included, could call it without the gate. See docs/enforce-mode.md.`;
 const NO_HEADERS_REFUSAL =
   'MCPack: upstream "remote" runs on this machine and config.upstreams[0].secretHeaders isn\'t given: any local user, an agent included, could call it without the gate. See docs/enforce-mode.md.';
+const SCHEME_IN_FILE =
+  'MCPack: upstream "remote": the file of secretHeaders.Authorization starts with an authentication scheme; name it in scheme and keep only the credential in the file.';
 const NONE = 'without a credential';
 const WRONG = 'with a wrong credential';
 
@@ -384,6 +386,37 @@ describe('HU-E2: the login test', () => {
     expect(lines.slice(0, 2)).toEqual([REMOTE_LINE, openLine(request)]);
     expect(lines.filter((line) => line.includes("didn't refuse"))).toHaveLength(1);
     expect([there.messages('initialize').length, there.messages('DELETE').length]).toEqual([sent + 1, sessions]);
+  });
+
+  /** A server that asks only for the right form, whatever the credential. */
+  const takesAny = async (header: string, form: RegExp) => {
+    const judge: Fault = (sent) => (form.test(String(upstream.received.at(-1)!.headers[header] ?? '')) ? lets : status(401))(sent);
+    const upstream = await server({ none: judge, wrong: judge, right: judge });
+    return upstream;
+  };
+
+  it.each<[string, RegExp, string, string | undefined, string]>([
+    ['Bearer, the scheme named', /^Bearer \S/, TOKEN, 'Bearer', localRefusal(WRONG)],
+    ['Bearer, the scheme in the file', /^Bearer \S/, `Bearer ${TOKEN}`, undefined, SCHEME_IN_FILE],
+    ['Bearer, the scheme in both', /^Bearer \S/, `Bearer ${TOKEN}`, 'Bearer', 'already starts with its scheme'],
+    ['Basic, the scheme named', /^Basic \S/, TOKEN, 'Basic', localRefusal(WRONG)],
+    ['Basic, the scheme in the file', /^Basic \S/, `Basic ${TOKEN}`, undefined, SCHEME_IN_FILE],
+    ['any value without a scheme', /^\S+$/, TOKEN, undefined, localRefusal(WRONG)],
+  ])('a server on this machine that takes any token is refused however the credential is written: %s', async (_name, form, content, scheme, text) => {
+    const upstream = await takesAny('authorization', form);
+    const secretHeaders = { Authorization: { file: file(`${content}\n`), ...(scheme === undefined ? {} : { scheme }) } };
+    expect(await refusal(start(entry(upstream.url, { secretHeaders })))).toContain(text);
+    expect(upstream.messages('initialize')).toHaveLength(text === localRefusal(WRONG) ? 2 : 0);
+  });
+
+  it.each<[string, string, RegExp, string, string | undefined]>([
+    ['a session cookie', 'Cookie', /^sid=\w/, 'sid=MARKER0123456789', undefined],
+    ['a key with a known beginning', 'X-Api-Key', /^sk-/, 'sk-MARKER0123456789', undefined],
+    ['a token whose signature it does not check', 'Authorization', /^Bearer \w+\.\w+\.\w+$/, 'MARKER.payload.signature', 'Bearer'],
+  ])('a stated limit: a server that takes any value of the right form passes: %s', async (_name, header, form, content, scheme) => {
+    const upstream = await takesAny(header.toLowerCase(), form);
+    await start(entry(upstream.url, { secretHeaders: { [header]: { file: file(content), ...(scheme === undefined ? {} : { scheme }) } } }));
+    expect(lines).not.toContainEqual(expect.stringContaining("didn't refuse"));
   });
 
   it('a server that wants only a plain header lets the first request in', async () => {
