@@ -447,7 +447,7 @@ MCPack: upstream "<id>" didn't refuse a request <without a credential or with a 
 
 The first two are refusals, the third is the warning. **Someone has to read the warning:** the gate runs.
 
-**A pass counts only where it happened.** The address is checked again on every later connection. If one leads to this machine, nothing is sent unless both requests of the test were refused on this machine: the start is refused, or later the call is answered as not sent. So if a server passes elsewhere and its name then leads to this machine, its calls stay unsent until the gate restarts and the test passes here.
+**A pass counts only where it happened.** The address is checked again on every later connection. If one leads to this machine, nothing is sent unless both requests of the test were refused on this machine: the start is refused, or later the call is answered as not sent. The same goes for a new session, which MCPack opens after the server ended the old one: its handshake, its calls and everything else MCPack sends on it. So if a server passes elsewhere and its name then leads to this machine, its calls stay unsent until the gate restarts and the test passes here.
 
 **What the test misses:**
 

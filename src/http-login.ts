@@ -15,6 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { BlockList, isIP } from 'node:net';
 import type { Socket } from 'node:net';
 import { networkInterfaces } from 'node:os';
+import type { SecureContext } from 'node:tls';
 import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import type { HttpUpstream } from './http-upstream.js';
 import { UpstreamHttpTransport, UpstreamUnknownError } from './transport/upstream-http.js';
@@ -59,15 +60,15 @@ export function isOnThisMachine({ remoteAddress, localAddress }: Pick<Socket, 'r
 }
 
 export interface LoginGuardOptions {
-  /** As the real session's: the CA certificates, the name and version the client sends, the version it offers. */
-  readonly ca: readonly string[] | undefined;
+  /** As the real sessions': the TLS context, the name and version the client sends, the version it offers. */
+  readonly secureContext: SecureContext;
   readonly identity: { readonly name: string; readonly version: string };
   readonly protocolVersion: string;
   /** The operator log. */
   readonly log: (line: string) => void;
 }
 
-/** The login test and the address rule for one upstream. Made once per start, in enforce mode only. */
+/** The login test and the address rule for one upstream: one for all its sessions. Made once per start, in enforce mode only. */
 export class LoginGuard {
   readonly #upstream: HttpUpstream;
   readonly #options: LoginGuardOptions;
@@ -87,9 +88,9 @@ export class LoginGuard {
   }
 
   /**
-   * The address rule (§2.1 step 2), asked for every connection of the real session once its certificate is trusted and
-   * before anything is written: unless the login test passed on this machine, none may lead here. A pass elsewhere says
-   * nothing about a server here: the name may lead to another one by now.
+   * The address rule (§2.1 step 2), asked for every connection of every real session, the first and the later ones, once
+   * its certificate is trusted and before anything is written: unless the login test passed on this machine, none may
+   * lead here. A pass elsewhere says nothing about a server here: the name may lead to another one by now.
    */
   readonly allowPeer = (socket: Socket): boolean => {
     if (this.#openHere === undefined || !isOnThisMachine(socket)) return true;
@@ -162,14 +163,16 @@ export class LoginGuard {
   /** One login request on a transport of its own, and the `DELETE` for a session it opened. */
   async #knock(request: (typeof REQUESTS)[number]): Promise<{ refused: boolean; here: boolean | undefined }> {
     const { url, headers, secretHeaders, idleTimeoutMs } = this.#upstream;
-    const { ca, identity, protocolVersion } = this.#options;
+    const { secureContext, identity, protocolVersion } = this.#options;
     let here: boolean | undefined;
     const transport = new UpstreamHttpTransport({
       url,
       headers,
       secretHeaders:
         request === REQUESTS[0] ? [] : secretHeaders.map(({ name, scheme }) => ({ name, scheme, value: randomBytes(32).toString('hex') })),
-      ...(ca === undefined ? {} : { ca }),
+      // Not the IDs of the real sessions: the one it gets would stay among them, and an answer that contains it would be
+      // withheld. A session opened without the credential has nothing to protect.
+      shared: { secureContext },
       idleTimeoutMs,
       // Only judged here: the login test is what may be sent to this machine. The `DELETE` has a connection of its own,
       // which may lead elsewhere: that takes back nothing.

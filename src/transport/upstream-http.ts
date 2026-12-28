@@ -14,9 +14,11 @@
  *   before the write, alone decides between *not sent*
  *   ({@link UpstreamNotSentError}) and *unknown* ({@link UpstreamUnknownError});
  * - follows no redirect, repeats no request and reuses no connection;
+ * - ends the server's session with one `DELETE` when it is told to, and
+ *   opens no other: that is the backend's part (`http-sessions.ts`);
  * - checks every message from the server before the SDK's client sees it
  *   (`upstream-messages.ts`), and withholds one that repeats a credential or
- *   the session ID (`upstream-secrets.ts`);
+ *   the ID of a session in use (`upstream-secrets.ts`);
  * - reports only its own errors: a fixed text with at most Node's error code
  *   or the HTTP status.
  *
@@ -30,10 +32,10 @@ import type { ClientRequest, IncomingMessage } from 'node:http';
 import { Agent, request as httpsRequest } from 'node:https';
 import type { RequestOptions } from 'node:https';
 import { createSecureContext, rootCertificates } from 'node:tls';
-import type { ConnectionOptions, TLSSocket } from 'node:tls';
+import type { ConnectionOptions, SecureContext, TLSSocket } from 'node:tls';
 import type { JSONRPCMessage, JSONRPCRequest, RequestId, Transport } from '@modelcontextprotocol/server';
 import { bodyReader, forClient, readMessage } from './upstream-messages.js';
-import { SESSION_HEADER, UpstreamSecrets, withheldAnswer } from './upstream-secrets.js';
+import { SESSION_HEADER, SessionIds, UpstreamSecrets, withheldAnswer } from './upstream-secrets.js';
 import type { UpstreamSecretHeader } from './upstream-secrets.js';
 import { UPSTREAM_MAX_MESSAGE_BYTES } from './upstream-stdio.js';
 
@@ -41,7 +43,7 @@ import { UPSTREAM_MAX_MESSAGE_BYTES } from './upstream-stdio.js';
 
 /** Name lookup, TCP and TLS together. */
 export const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
-/** A cancel notice or a reply to the server in total, its connection included; also the body of a 2xx to a message without an answer. */
+/** A cancel notice, a reply to the server or the `DELETE` in total, its connection included; also the body of a 2xx to a message without an answer. */
 export const UPSTREAM_NOTICE_MS = 2_000;
 /** How much of that body is read. */
 export const UPSTREAM_NOTICE_BODY_BYTES = 64 * 1024;
@@ -78,6 +80,27 @@ export interface UpstreamHeader {
   readonly value: string;
 }
 
+/** What the transports of one backend have in common, one for each session. */
+export class UpstreamShared {
+  /**
+   * One context for every connection, because reading the CA list blocks the process for 3 to 12 ms. Node takes these
+   * four settings from it, and would ignore them beside it; it takes all the others from each request. No TLS session is
+   * resumed: Node gives a connection only a session that the agent kept, and a transport's agent keeps none.
+   */
+  readonly secureContext: SecureContext;
+  readonly sessions = new SessionIds();
+
+  /** `ca` as in {@link UpstreamHttpOptions}. */
+  constructor(ca?: readonly string[]) {
+    this.secureContext = createSecureContext({
+      ca: [...(ca ?? rootCertificates)],
+      minVersion: 'TLSv1.2',
+      maxVersion: 'TLSv1.3',
+      ciphers: CIPHERS,
+    });
+  }
+}
+
 /** Where {@link UpstreamHttpTransport} connects. Every value is already validated. */
 export interface UpstreamHttpOptions {
   readonly url: string;
@@ -85,6 +108,8 @@ export interface UpstreamHttpOptions {
   readonly secretHeaders?: readonly UpstreamSecretHeader[];
   /** The CA certificates to trust, as PEM; the list built into Node when absent. */
   readonly ca?: readonly string[];
+  /** Shared with the backend's other transports, in place of `ca`; the transport's own when absent, as are its `sessions`. */
+  readonly shared?: Pick<UpstreamShared, 'secureContext'> & Partial<Pick<UpstreamShared, 'sessions'>>;
   /** How long an exchange that was sent may go without receiving a byte. */
   readonly idleTimeoutMs: number;
   /**
@@ -93,13 +118,13 @@ export interface UpstreamHttpOptions {
    * (`http-login.ts`) by mistake would send to any address.
    */
   readonly allowPeer: ((socket: TLSSocket) => boolean) | undefined;
-  /** Told of each message from the server that repeated a credential or the session ID, and was withheld. */
+  /** Told of each message from the server that repeated a credential or the ID of a session in use, and was withheld. */
   readonly onWithheld?: () => void;
   /** Default {@link UPSTREAM_CONNECT_TIMEOUT_MS}. */
   readonly connectTimeoutMs?: number;
 }
 
-/** Why a message was never sent. The last two are for sessions, which this file doesn't have yet. */
+/** Why a message was never sent. The last two are the backend's: no session to send it on (`http-sessions.ts`). */
 export type NotSentReason = 'unreachable' | 'untrusted' | 'session' | 'tools_changed';
 
 /** No byte of the message was written. `code` is Node's error code, when Node gave one. */
@@ -110,7 +135,7 @@ export class UpstreamNotSentError extends Error {
   }
 }
 
-/** The answer to anything but a `tools/call` repeated a credential or the session ID; `initialize` gave a session ID that MCPack refuses. */
+/** The answer to anything but a `tools/call` repeated a credential or a session ID; `initialize` gave a session ID that MCPack refuses. */
 export type AnswerProblem = 'withheld' | 'bad_session';
 
 /** The server may have the message, and gave no usable answer. `status` is the HTTP status it answered with instead, if it did. */
@@ -141,7 +166,7 @@ interface ExchangeSettings extends Pick<UpstreamHttpOptions, 'allowPeer' | 'idle
   readonly deliver: (message: JSONRPCMessage) => void;
 }
 
-/** One message on a connection of its own. The first event that ends it wins; later ones do nothing. */
+/** One message, or the `DELETE`, on a connection of its own. The first event that ends it wins; later ones do nothing. */
 class Exchange {
   /** Resolves once the answer was delivered (to anything but a request: on any 2xx); rejects with one of this file's errors. */
   readonly done: Promise<void>;
@@ -290,7 +315,7 @@ class Exchange {
       const { secrets, onWithheld } = this.#settings;
       if (id !== undefined && !secrets.keepSession(id)) {
         // A server that gives the credential back as its session ID repeated it.
-        const repeated = secrets.areIn(id);
+        const repeated = secrets.repeatsCredential(String(id));
         if (repeated) onWithheld?.();
         return this.end(new UpstreamUnknownError(undefined, repeated ? 'withheld' : 'bad_session'));
       }
@@ -371,27 +396,20 @@ export class UpstreamHttpTransport implements Transport {
   private ending: Promise<void> | undefined;
 
   constructor(options: UpstreamHttpOptions) {
+    const { secureContext, sessions } = options.shared ?? new UpstreamShared(options.ca);
     this.#settings = {
       url: new URL(options.url),
       request: {
         method: 'POST',
         agent: this.#agent,
-        // One context for every connection, because reading the CA list blocks the process for 3 to 12 ms. Node takes
-        // these four settings from it, and would ignore them beside it; it takes all the others from each request.
-        // No session is resumed: Node gives a connection only a session that the agent kept, and this one keeps none.
-        secureContext: createSecureContext({
-          ca: [...(options.ca ?? rootCertificates)],
-          minVersion: 'TLSv1.2',
-          maxVersion: 'TLSv1.3',
-          ciphers: CIPHERS,
-        }),
+        secureContext,
         rejectUnauthorized: true,
         ALPNProtocols: ['http/1.1'],
         insecureHTTPParser: false,
         maxHeaderSize: 16_384,
       },
       headers: [...(options.headers ?? []), ...OWN_HEADERS],
-      secrets: new UpstreamSecrets(options.secretHeaders ?? []),
+      secrets: new UpstreamSecrets(options.secretHeaders ?? [], sessions),
       allowPeer: options.allowPeer,
       onWithheld: options.onWithheld,
       connectTimeoutMs: options.connectTimeoutMs ?? UPSTREAM_CONNECT_TIMEOUT_MS,
@@ -441,6 +459,16 @@ export class UpstreamHttpTransport implements Transport {
   /** Whether the server gave a session ID: every later request carries it. */
   get hasSession(): boolean {
     return this.#settings.secrets.hasSession;
+  }
+
+  /** Whether the server gave another session of the backend, still in use, the same ID: a `DELETE` would end that one too. */
+  get sharesSession(): boolean {
+    return this.#settings.secrets.sharesSession;
+  }
+
+  /** Once it is closed, and its `DELETE` is over if it gets one: no session's messages are searched for its ID any more. */
+  forgetSession(): void {
+    this.#settings.secrets.forgetSession();
   }
 
   /**

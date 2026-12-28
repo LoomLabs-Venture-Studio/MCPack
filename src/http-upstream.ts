@@ -200,7 +200,7 @@ function readUrl(value: unknown, label: string): string {
 }
 
 /** An object with no prototype of its own making: a literal, `Object.create(null)`, from this realm or another. */
-function isPlain(value: object, label: string): boolean {
+export function isPlain(value: object, label: string): boolean {
   const prototype = unnamed(label, () => Object.getPrototypeOf(value) as object | null);
   return prototype === null || unnamed(label, () => Object.getPrototypeOf(prototype) === null);
 }

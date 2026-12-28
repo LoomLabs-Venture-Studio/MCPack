@@ -176,51 +176,25 @@ describe('SR-7: the static principal is held to the identity limits (draft §7)'
 // ─── SR-2 to SR-4: where the static principal may run ───
 
 describe('SR-2 to SR-4: assertStaticAllowed', () => {
-  it('SR-2: over HTTP the static principal is refused (TM-03), and nothing tells the caller to set the flag', () => {
-    const run = () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: false });
+  it('SR-2, SR-3: over HTTP the static principal is refused in every mode (TM-03; A-13)', () => {
+    const run = () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp' });
     refusal(run, 'the static principal is never run over HTTP, in any mode', 'identity.verifier');
     expect(run).not.toThrow('allowStaticOverHttp');
   });
 
-  it('SR-3: over HTTP with allowStaticOverHttp: true the static principal is still refused, in every mode (A-13)', () => {
-    refusal(
-      () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: true }),
-      'the static principal is never run over HTTP, in any mode',
-      'even with identity.allowStaticOverHttp: true',
-      'identity.verifier',
-    );
-  });
-
-  it('SR-3: an inherited allowStaticOverHttp is not read (the SR-2 refusal applies)', () => {
-    const input = Object.assign(Object.create({ allowStaticOverHttp: true }), {
-      transport: 'http',
-      endpoint: 'mcp',
-    }) as Parameters<typeof assertStaticAllowed>[0];
-    refusal(() => assertStaticAllowed(input), 'the static principal is never run over HTTP, in any mode');
-    expect(() => assertStaticAllowed(input)).not.toThrow('allowStaticOverHttp');
-  });
-
-  it.each([
-    ['stdio', false],
-    ['stdio', true],
-    ['http', false],
-    ['http', true],
-  ] as const)('SR-4: the approver endpoint refuses the static principal (%s, allowStaticOverHttp %s)', (transport, allow) => {
-    refusal(
-      () => assertStaticAllowed({ transport, endpoint: 'approver', allowStaticOverHttp: allow }),
-      'approver endpoint',
-    );
+  it.each(['stdio', 'http'] as const)('SR-4: the approver endpoint refuses the static principal (%s)', (transport) => {
+    refusal(() => assertStaticAllowed({ transport, endpoint: 'approver' }), 'approver endpoint');
   });
 
   it('SR-4: stdio at the mcp endpoint is allowed', () => {
     expect(() =>
-      assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', allowStaticOverHttp: false }),
+      assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp' }),
     ).not.toThrow();
   });
 
   it.each([
-    ['an unknown transport', { transport: 'ws', endpoint: 'mcp', allowStaticOverHttp: false }, 'transport'],
-    ['an unknown endpoint', { transport: 'stdio', endpoint: 'admin', allowStaticOverHttp: false }, 'endpoint'],
+    ['an unknown transport', { transport: 'ws', endpoint: 'mcp' }, 'transport'],
+    ['an unknown endpoint', { transport: 'stdio', endpoint: 'admin' }, 'endpoint'],
   ])('SR-4: %s is refused', (_label, input, fragment) => {
     refusal(() => assertStaticAllowed(input as Parameters<typeof assertStaticAllowed>[0]), fragment);
   });

@@ -471,16 +471,18 @@ describe('HU-V1: the protocol versions', () => {
     let events = 0;
     const transport = new NodeStreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
+      onsessionclosed: () => void closed++,
       eventStore: { storeEvent: async (stream) => `${stream}-${events++}`, replayEventsAfter: async () => 'none' },
     });
     await mcp.connect(transport);
     const offered: unknown[] = [];
+    let closed = 0;
     const https = createServer(certificates.good, (request, response) => {
       let body = '';
       request.on('data', (chunk) => (body += String(chunk)));
       request.on('end', () => {
-        const message = JSON.parse(body) as Message;
-        if (message.method === 'initialize') offered.push(message.params?.protocolVersion);
+        const message = body === '' ? undefined : (JSON.parse(body) as Message);
+        if (message?.method === 'initialize') offered.push(message.params?.protocolVersion);
         void transport.handleRequest(request, response, message);
       });
     });
@@ -490,9 +492,14 @@ describe('HU-V1: the protocol versions', () => {
       https.closeAllConnections();
       https.close();
     });
-    const client = await connect(await start(entry(`https://127.0.0.1:${(https.address() as AddressInfo).port}/mcp`)));
+    const surface = await start(entry(`https://127.0.0.1:${(https.address() as AddressInfo).port}/mcp`));
+    const client = await connect(surface);
     expect(textOf(await client.callTool({ name: 'early', arguments: {} }))).toBe('late');
     expect([offered, calls]).toEqual([['2025-06-18'], 1]);
+    // The SDK's server takes the `DELETE` that ends its session (§3.7).
+    expect(closed).toBe(0);
+    await surface.handle.destroy();
+    expect(closed).toBe(1);
   }, 30_000);
 });
 
@@ -571,7 +578,7 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     const options = { secretFiles: [{ name: 'X-Two', path: '/two', bytes: two }, { name: 'Authorization', path: '/one', bytes: one }], upstreamCa: caBytes };
     const assembled = {
       config: {},
-      identity: { issuers: new Map(), resources: {}, allowStaticOverHttp: false, authorizationServers: [] },
+      identity: { issuers: new Map(), resources: {}, authorizationServers: [] },
       toolSource: { upstream: 'remote', route },
     } as unknown as Parameters<typeof fingerprintInput>[0];
     const digest = (label: string, bytes: Uint8Array) => keyedDigest(KEYS.content as never, label, bytes);
@@ -604,7 +611,7 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     const assembled = {
       config: {},
       roles: undefined,
-      identity: { issuers: new Map(), resources: {}, allowStaticOverHttp: false, authorizationServers: [] },
+      identity: { issuers: new Map(), resources: {}, authorizationServers: [] },
       manifest: undefined,
       policyHash: undefined,
       developer: undefined,
