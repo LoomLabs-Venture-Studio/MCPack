@@ -242,6 +242,18 @@ function around(memory: MemoryStateStore, before: (batch: CommitBatch) => Promis
   } as StateStore;
 }
 
+/** `memory` as a copy sees it that is held up just before its `nth` read of a key under `prefix`, until `meanwhile` is done. */
+function heldUp(memory: MemoryStateStore, prefix: string, nth: number, meanwhile: () => Promise<void>): StateStore {
+  let reads = 0;
+  return {
+    ...around(memory, async () => undefined),
+    async get(key: string, o?: { readonly fresh?: boolean }) {
+      if (key.startsWith(prefix) && (reads += 1) === nth) await meanwhile();
+      return memory.get(key, o);
+    },
+  } as StateStore;
+}
+
 /** A real gate with the dead-letter rulebook; handlers record every call and can hang. */
 function fixture(input: FixtureInput = {}) {
   const calls: { tool: string; args: Json; ctx: MCPackHandlerContext }[] = [];
@@ -970,6 +982,43 @@ describe('re-dispatching a dead letter', () => {
     expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
     expect(await f.act(OPERATOR_2, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'already_decided' });
     expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual({ ok: false, reason: 'already_decided' });
+  });
+
+  it.each([
+    // It used to answer request_deleted, request_unreadable and over_limits here.
+    ['its own check for the request', 'hold-request/', 1, {}],
+    ['reading the request to run it', 'hold-request/', 2, {}],
+    ['the plan check, the plan having room for one more run', 'plan/', 1, { limits: { issue_refund: { max_calls: 2 } } }],
+  ])('RD-7: two operators at once, the second held up at %s until the first one\'s run has ended: stale_execution, and no record says otherwise', async (_, prefix, nth, plan) => {
+    const a = fixture();
+    const { holdId } = await a.deadLetter({ plan });
+    const b = fixture({ share: a.shared, wrap: (memory) => heldUp(memory, prefix, nth, async () => {
+      delete a.behave['issue_refund'];
+      first = await a.act(OPERATOR, holdId, { action: 'redispatch' });
+      await a.settled();
+      expect((await a.record(holdId)).status).toBe('completed');
+    }) });
+    let first: unknown;
+    await a.fresh();
+    const second = await b.act(OPERATOR_2, holdId, { action: 'redispatch' });
+    expect(first).toMatchObject({ ok: true, status: 'executing' });
+    expect(second).toEqual({ ok: false, reason: 'stale_execution' });
+    await b.settled();
+    expect([a.calls.length, b.calls.length]).toEqual([2, 0]);
+    expect((await a.fresh('dead_letter')).map((r) => r.rulesFired).sort()).toEqual([['dead_letter.redispatched'], ['dead_letter.stale_execution']]);
+  });
+
+  it('two operators settling with proof at once, the second held up before its proof is checked: already_decided, not override_required', async () => {
+    const proofVerifiers = { issue_refund: async () => true };
+    const a = fixture({ proofVerifiers });
+    const { holdId } = await a.deadLetter();
+    const action = { action: 'settle_not_done', proofRef: 'ch_123' } as const;
+    const b = fixture({ share: a.shared, proofVerifiers, wrap: (memory) => heldUp(memory, 'hold-request/', 1, async () => {
+      expect(await a.act(OPERATOR, holdId, action)).toEqual({ ok: true, status: 'not_done' });
+    }) });
+    await a.fresh();
+    expect(await b.act(OPERATOR_2, holdId, action)).toEqual({ ok: false, reason: 'already_decided' });
+    expect((await a.fresh('dead_letter')).map((r) => r.rulesFired[0]).sort()).toEqual(['dead_letter.already_decided', 'dead_letter.settled_not_done']);
   });
 
   it('RD-14: a hold re-dispatched until it has 8 executions, with facts at their cap and a full delegation chain, stays under the record limit; a ninth is attempt_limit; every execution can still be settled, and the request goes when the latest is final', async () => {
