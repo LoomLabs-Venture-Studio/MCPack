@@ -533,6 +533,12 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 - **A settlement that waits more than 2 s for the disk or the journal's lock can still be lost.** It stops waiting, and if another copy writes the same plan before its batch lands, the usage stays reserved without a final record. A few settlements can also stay reserved when a copy shuts down while another keeps writing the same plan. Usage is never given back twice. Planned with the next change to this code.
 
+### Phase 22 (in progress): hardening
+
+#### Changed
+
+- **The journal is refused on Docker Desktop's shared folders.** A folder of your computer mounted into a container (`fakeowner`) passed the filesystem check, and locks there got stuck. Startup now refuses it like a network filesystem. Put `journal.dir` on a named volume. See [the journal](./docs/journal.md#refused-filesystems).
+
 ## [1.1.1] - 2026-12-06
 
 Hygiene and security patch. The runtime changes are the role-resolution fixes under Security and the `getAnalytics()` and `search_tools` `limit` fixes under Fixed. Read the upgrade note before updating: some configurations that started under 1.1.0 now fail at setup. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no runtime dependencies were added or changed; dev dependencies were updated (see Dependencies/CI). `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.

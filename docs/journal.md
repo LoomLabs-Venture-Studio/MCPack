@@ -90,6 +90,7 @@ The numbers are in `handle.metrics().journal.fsyncProbe`.
 Startup refuses a journal directory on (Linux, detected from `statfs`):
 
 - network or virtual filesystems, where locks and flushes aren't reliable: NFS, SMB/CIFS, 9p (including the Windows drives WSL mounts), FUSE, Ceph and AFS;
+- Docker Desktop's shared folders (`fakeowner`): a folder of your computer mounted into a container, for example `-v "$PWD/journal:/journal"`. Locks on one got stuck in testing. Use a named volume instead (`-v mcpack-journal:/journal`);
 - tmpfs and ramfs, which are lost at reboot.
 
 overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either. On macOS 2.0 runs in watch mode only ([enforce mode doesn't start there](enforce-mode.md#platforms)).
