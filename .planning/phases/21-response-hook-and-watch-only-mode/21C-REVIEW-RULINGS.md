@@ -60,6 +60,15 @@ Three independent reviews of `21C-CONTRACTS-DRAFT.md` at `f198878`: Opus ("sign 
 33. **Examples run as tests** (C28, G6; checked: a hold needs an `effect`, and `approvalThreshold` or `when`). References corrected (C41, G21).
 34. **The board's decisions rewritten** (C42), Decision 4 after rulings 4 to 6: what the agent sees, what an operator sees, and that a payment's confirmation can be withheld.
 
+**After the first round (the lead, on the revised draft `e0e979c`)**
+
+35. **An answer waits for the disk only when there is something about it to record.** Without fingerprints, a deployment that has labels and session conditions but no hook learns nothing from an answer: the tool and its classes joined before it ran, and that batch is on disk. Waiting again would double the disk time of an agent that works in sequence, for nothing.
+    - **Engine without the hook:** a direct call's settlement stays today's code: no session part, no wait, nothing withheld. This isn't the "did it change?" question of ruling 1: it depends on the configuration only.
+    - **One exception, by elapsed time alone:** an answer that comes more than one hour after its dispatch joins again and waits. Otherwise a very long call could hand over data shortly before its session ends. The draft says which clock measures the hour.
+    - **Engine with the hook:** as before, for every answer that is checked, and for `response_skipped`.
+    - **Runs on approval** join in the settlement's batch, which is durable already. **Hand-outs** stay as they are.
+    - Decision 3 then concerns only deployments with a detector, and says so first.
+
 ## Part B. Fingerprints of copied values: the board decides whether they are in 2.0
 
 **What the reviews showed.** MCPack's own detector, built as written and run on synthetic customer records (O-S4, probed): it holds harmless calls (a database query naming the column `customer_id`, today's date, a status word), and misses a phone or card number written with spaces, postal addresses and names. Three reviewers found this independently (C24, C25, G7). An ordinary list of 113 customers reaches the limit per answer; with a `deny` rule, that refuses the person's calls for 48 hours with no way to lift it, and an outsider's support ticket can cause it (O-M3, C25, G8). An email to the very customer who was looked up is held, and the approver isn't told why (O-M4). The storage has faults of its own: C10, C12 to C15, C17, C18, O-M6, O-m6 to O-m8, G4, G10, G11, G15, G19.
