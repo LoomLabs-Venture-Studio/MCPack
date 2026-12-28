@@ -533,6 +533,29 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 - **A settlement that waits more than 2 s for the disk or the journal's lock can still be lost.** It stops waiting, and if another copy writes the same plan before its batch lands, the usage stays reserved without a final record. A few settlements can also stay reserved when a copy shuts down while another keeps writing the same plan. Usage is never given back twice. Planned with the next change to this code.
 
+## [1.1.2] - 2026-12-27
+
+Security patch. Update from 1.1.1 or earlier. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no dependencies changed.
+
+### Security
+
+Before this release, a connected caller could stall the server or exhaust its memory.
+
+- `search_tools` accepts a `query` of at most 1,024 characters. A longer one gets the error result `search_tools: "query" must be at most 1024 characters`.
+- Analytics keeps at most 256 characters of a tool name and 1,024 of a query. `getAnalytics()` returns longer values cut to those lengths, except the name of a listed tool, which is never cut.
+- A session no longer keeps a log of its searches, and records as loaded only tools the server listed.
+- Keyword matching takes less time for a long query. Results, their order and scores are unchanged.
+
+### Added
+
+- Setup logs one warning when the configuration has a top-level key MCPack does not read, such as a misspelt `roles`. If `roles` is also absent, the warning says that every caller sees every tool.
+- Setup also warns when `defaultRole` is set and `roles` is missing or `undefined`, as every caller then sees every tool. The server still starts in both cases, and each warning is printed once per process. Check your startup log after updating.
+
+### Documentation
+
+- Over HTTP, use `@modelcontextprotocol/sdk` 1.32.0 or later, and give each HTTP session its own server.
+- Limit how many sessions can be open, and end idle ones. With `embeddings`, reuse the vectors for tool texts between sessions.
+
 ## [1.1.1] - 2026-12-06
 
 Hygiene and security patch. The runtime changes are the role-resolution fixes under Security and the `getAnalytics()` and `search_tools` `limit` fixes under Fixed. Read the upgrade note before updating: some configurations that started under 1.1.0 now fail at setup. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no runtime dependencies were added or changed; dev dependencies were updated (see Dependencies/CI). `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.
