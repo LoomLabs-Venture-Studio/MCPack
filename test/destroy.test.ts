@@ -1324,6 +1324,75 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const records = (await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'uncertain' || r.phase === 'completed');
     expect(records.map((r) => r.phase).sort()).toEqual(['completed', 'uncertain']);
   }, 60_000);
+
+  // 22-15. The drain's bound: 5 s plus the journal's durable wait, once every call and run has an outcome.
+  const WAIT = 300;
+  const BOUND = 5_000 + WAIT;
+  /** A copy with `slow` called and still working, then a copy of generation 2 beside it: when the first one exited, from when it was superseded. */
+  const superseded = async (handlerTimeoutMs: number, alsoRunning?: (a: Deployment) => Promise<void>) => {
+    const table = lockTable();
+    let exitedAt: number | undefined;
+    const a = await deployment({
+      handlerTimeoutMs,
+      journalConfig: { durableWaitTimeoutMs: WAIT },
+      journalIo: { locks: table.provider(), exit: () => void (exitedAt ??= performance.now()) },
+    });
+    const gate = (a.tools.slowGate = latch());
+    const told = call(a, 'slow');
+    await vi.waitFor(() => expect(gate.entered).toBe(1), { timeout: 30_000 });
+    await alsoRunning?.(a);
+    // Past its handler timeout, the caller has the uncertain answer; the tool works on.
+    if (handlerTimeoutMs < BOUND) expect(textOf(await told)).toMatch(/^Outcome unknown: /);
+    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs, journalIo: { locks: table.provider() } });
+    const store = a.started.journal!.store()!;
+    if (store.supersededBy === null) await store.catchUp();
+    const from = performance.now();
+    return {
+      answer: () => gate.open(),
+      told,
+      exited: async () => {
+        await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 40_000 });
+        return exitedAt! - from;
+      },
+      outcomes: async () => (await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'uncertain' || r.phase === 'completed').map((r) => (r as CallerEvidenceRecord).rulesFired[0]),
+    };
+  };
+
+  it('the generation drain: tools past their handler timeout that never answer, a call\'s and a run\'s, hold the exit back for the drain\'s bound, and no longer', async () => {
+    const d = await superseded(200, async (a) => {
+      a.tools.refundGate = latch();
+      const { holdId, statementDigest } = await heldRefund(a);
+      expect(await a.started.handle.approvals.decide(a.approver, holdId, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+      await vi.waitFor(async () => expect((await a.started.handle.approvals.get(a.approver, holdId))?.status).toBe('uncertain'), { timeout: 30_000 });
+    });
+    const took = await d.exited();
+    // Time from the test's own reading, taken a little after the copy's: hence the room below.
+    expect(took).toBeGreaterThanOrEqual(BOUND - 1_000);
+    expect(took).toBeLessThan(BOUND + 3 * WAIT + 5_000);
+    expect((await d.outcomes()).sort()).toEqual(['hold.uncertain', 'quota.uncertain_timeout']);
+    // An answer after the exit is written nowhere: the operation stays uncertain, for an operator.
+    d.answer();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await d.outcomes()).toHaveLength(2);
+  }, 60_000);
+
+  it('the generation drain: a tool past its handler timeout that answers within the bound has its late record written, and the copy exits then', async () => {
+    const d = await superseded(200);
+    setTimeout(d.answer, 1_500);
+    const took = await d.exited();
+    expect(took).toBeGreaterThanOrEqual(1_500 - 10);
+    expect(took).toBeLessThan(BOUND - 500);
+    expect(await d.outcomes()).toEqual(['quota.uncertain_timeout', 'quota.completed_late']);
+  }, 60_000);
+
+  it('the generation drain: a tool within its handler timeout is waited for however long it takes, past the bound', async () => {
+    const d = await superseded(60_000);
+    const answersAt = BOUND + 1_500;
+    setTimeout(d.answer, answersAt);
+    expect(await d.exited()).toBeGreaterThanOrEqual(answersAt - 10);
+    expect(textOf(await d.told)).toBe('done');
+    expect(await d.outcomes()).toEqual(['quota.completed']);
+  }, 60_000);
 });
 
 describe('§5.1, §9: metrics() after destroy(), with the last values', () => {
