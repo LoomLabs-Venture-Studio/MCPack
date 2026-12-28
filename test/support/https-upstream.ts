@@ -11,10 +11,10 @@ import type { ServerOptions } from 'node:https';
 import type { AddressInfo, Socket } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 
-type Message = { method?: string; id?: number; params?: Record<string, unknown> };
+export type Message = { method?: string; id?: number; params?: Record<string, unknown> };
 
 /** Plays the answer to one message that has arrived whole. `answer` is the right answer's text. */
-export type Fault = (call: { response: ServerResponse; tls: TLSSocket; tcp: Socket; answer: string }) => void;
+export type Fault = (call: { response: ServerResponse; tls: TLSSocket; tcp: Socket; answer: string; message: Message }) => void;
 
 const SERVER_TEXT = 'MARKER-server-text'; // No error of MCPack's may repeat it.
 
@@ -57,7 +57,7 @@ export async function startHttpsUpstream(options: ServerOptions, extra: Readonly
       const tls = request.socket as TLSSocket;
       const play = faults[method === 'tools/call' ? String(params?.name) : method] ?? faults[method in results ? 'ok' : 'accept']!;
       response.setHeader('Content-Type', 'application/json');
-      play({ response, tls, tcp: sockets.get(tls.remotePort)!, answer });
+      play({ response, tls, tcp: sockets.get(tls.remotePort)!, answer, message });
     });
   });
   server.on('connection', (socket: Socket) => {

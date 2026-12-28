@@ -14,6 +14,7 @@ import { isAbsolute } from 'node:path';
 import { ownKeysOnce, readOnce } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
+import { unnamed } from './enforce/snapshot.js';
 import { checkedFileReason, isLinkRefusal, readCheckedFile } from './keys/file-provider.js';
 import { decodeUtf8Strict } from './transport/ingress.js';
 
@@ -105,6 +106,8 @@ export interface HttpUpstreamFiles {
   readonly secretHeaders: readonly SecretHeaderRead[];
   /** MCPack's own re-encodings of the CA file's certificates; absent without `caFile`. */
   readonly ca?: readonly string[];
+  /** The CA file's bytes, for the fingerprint's keyed digest; absent without `caFile`. */
+  readonly caBytes?: Buffer;
 }
 
 /** A frozen copy without a prototype, so nothing put on `Object.prototype` reads as one of its members. */
@@ -192,6 +195,12 @@ function readUrl(value: unknown, label: string): string {
   return url.href;
 }
 
+/** An object with no prototype of its own making: a literal, `Object.create(null)`, from this realm or another. */
+function isPlain(value: object, label: string): boolean {
+  const prototype = unnamed(label, () => Object.getPrototypeOf(value) as object | null);
+  return prototype === null || unnamed(label, () => Object.getPrototypeOf(prototype) === null);
+}
+
 /** `headers` or `secretHeaders` as its own entries in order; `undefined` and `{}` both give none. */
 function headerEntries(value: unknown, label: string, max: number): [string, unknown][] {
   if (value === undefined) return [];
@@ -200,7 +209,11 @@ function headerEntries(value: unknown, label: string, max: number): [string, unk
   }
   const names = ownKeysOnce(value, label);
   if (names.length > max) throw new Error(`MCPack: ${label} must name at most ${max} headers, but it names ${names.length}.`);
-  return names.map((name) => [name, readOnce(value, name, label)]);
+  const entries: [string, unknown][] = names.map((name) => [name, readOnce(value, name, label)]);
+  // A `Map`, `Headers` or class instance keeps what it holds out of its own keys: it would count as not given, and a
+  // credential would be dropped without a word.
+  if (!isPlain(value, label)) throw new Error(`MCPack: ${label} must be an object of header names, but it is a class instance.`);
+  return entries;
 }
 
 /** The rules every header name keeps, in both options; `given` holds the lower-case names so far. */
@@ -432,7 +445,8 @@ export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles
       if (has(file, 'bytes')) file.bytes.fill(0);
       throw refuse('the CA file', caFile, parsed.reason);
     }
-    return bare({ secretHeaders: Object.freeze(reads), ca: Object.freeze(parsed.certificates) });
+    const caBytes = has(file, 'bytes') ? file.bytes : undefined;
+    return bare({ secretHeaders: Object.freeze(reads), ca: Object.freeze(parsed.certificates), ...(caBytes === undefined ? {} : { caBytes }) });
   } catch (error: unknown) {
     for (const read of reads) read.bytes.fill(0);
     throw error;

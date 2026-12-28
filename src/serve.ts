@@ -61,7 +61,7 @@ import {
   readManifestConfig,
   sealManifest,
 } from './manifest/manifest.js';
-import type { LoadedManifest, ManifestHook, ToolSource } from './manifest/manifest.js';
+import type { LoadedManifest, ManifestHook, ToolSource, HttpRoute, StdioRoute } from './manifest/manifest.js';
 import type { RiskEngine } from './engine/risk-engine.js';
 import { isBuiltInRuleEngine } from './engine/rule-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
@@ -647,7 +647,7 @@ export interface AssembleInput extends AssembleInternals {
    * Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it, and the
    * manifest pins them under its ID; its route (command, arguments, variable names) is in the fingerprint (19-06).
    */
-  readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>> & {
+  readonly upstream?: { readonly id: string } & Partial<StdioRoute> & {
       /**
        * Proxy mode (21A-03; draft §1.7): the environment the upstream was started with, as `upstreamEnv` built it
        * (`PATH` first, name to value). Held only until the fingerprint is made, then dropped; never stored.
@@ -658,6 +658,9 @@ export interface AssembleInput extends AssembleInternals {
        * Held until the fingerprint is made, then dropped; the caller zeroes the bytes once startup settles.
        */
       readonly secrets?: readonly SecretFileInput[];
+      /** Proxy mode to an HTTP upstream (21B): its route, in place of a command's, and its CA file's bytes. */
+      readonly http?: HttpRoute;
+      readonly ca?: Uint8Array;
     };
   /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
   readonly toolUpstream?: string;
@@ -810,16 +813,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
   const toolSource: ToolSource = Object.freeze({
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
-    ...(input.upstream?.command === undefined
-      ? {}
-      : {
-          route: Object.freeze({
-            command: input.upstream.command,
-            args: Object.freeze([...(input.upstream.args ?? [])]),
-            env: Object.freeze([...(input.upstream.env ?? [])]),
-            ...(input.upstream.cwd === undefined ? {} : { cwd: input.upstream.cwd }),
-          }),
-        }),
+    ...upstreamRoute(input.upstream),
   });
   if (sealed !== undefined) checkToolSurface(sealed.manifest, input.toolDefinitions, toolSource.upstream);
 
@@ -947,6 +941,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   if (input.upstream?.forwardedEnv !== undefined) FORWARDED_ENVS.set(gate, input.upstream.forwardedEnv);
   if (input.upstream?.secrets !== undefined) SECRET_FILES.set(gate, input.upstream.secrets);
+  if (input.upstream?.ca !== undefined) UPSTREAM_CAS.set(gate, input.upstream.ca);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
   SHUTDOWNS.set(gate, shutdown);
   // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision, and
@@ -1450,6 +1445,25 @@ const FORWARDED_ENVS = new WeakMap<Gate, Readonly<Record<string, string>>>();
 
 /** A proxy upstream's secret files (21A-13a; draft §1.3), kept like {@link FORWARDED_ENVS} and dropped with it. */
 const SECRET_FILES = new WeakMap<Gate, readonly SecretFileInput[]>();
+
+/** An HTTP upstream's CA file's bytes (21B contracts §5.4), kept and dropped with {@link SECRET_FILES}. */
+const UPSTREAM_CAS = new WeakMap<Gate, Uint8Array>();
+
+/** The route of the fingerprint and the binding: an HTTP upstream's own, a stdio upstream's command line, else none. */
+function upstreamRoute(upstream: AssembleInput['upstream']): { readonly route?: NonNullable<ToolSource['route']> } {
+  // Own members only: nothing inherited gives an upstream a route, a command or a working directory.
+  if (upstream === undefined) return {};
+  if (Object.hasOwn(upstream, 'http')) return { route: upstream.http! };
+  if (!Object.hasOwn(upstream, 'command')) return {};
+  return {
+    route: Object.freeze({
+      command: upstream.command!,
+      args: Object.freeze([...(upstream.args ?? [])]),
+      env: Object.freeze([...(upstream.env ?? [])]),
+      ...(Object.hasOwn(upstream, 'cwd') && upstream.cwd !== undefined ? { cwd: upstream.cwd } : {}),
+    }),
+  };
+}
 
 /**
  * The evidence member of the fingerprint (draft §1.7, A-27, A-32): the sink's name and `destination` (and, for
@@ -2575,6 +2589,7 @@ export async function startAssembled(
   if (assembled.keyProvider === undefined) {
     FORWARDED_ENVS.delete(assembled.gate);
     SECRET_FILES.delete(assembled.gate);
+    UPSTREAM_CAS.delete(assembled.gate);
     reportStartup(assembled, undefined);
     return assembled;
   }
@@ -2590,16 +2605,19 @@ export async function startAssembled(
   // The fingerprint with the key IDs and check values (19-06), before any duty starts.
   const forwardedEnv = FORWARDED_ENVS.get(assembled.gate);
   const secretFiles = SECRET_FILES.get(assembled.gate);
+  const upstreamCa = UPSTREAM_CAS.get(assembled.gate);
   const fingerprintOptions: FingerprintOptions = {
     evidence: evidenceFingerprint(assembled),
     ...(forwardedEnv === undefined ? {} : { forwardedEnv }),
     ...(secretFiles === undefined ? {} : { secretFiles }),
+    ...(upstreamCa === undefined ? {} : { upstreamCa }),
   };
   const fingerprint = configFingerprint(assembled, keys, fingerprintOptions);
   // 21B draft §5.5: from the same values, before they are dropped and the secret files' bytes zeroed.
   const binding = upstreamBinding(assembled.toolSource, keys, fingerprintOptions);
   FORWARDED_ENVS.delete(assembled.gate);
   SECRET_FILES.delete(assembled.gate);
+  UPSTREAM_CAS.delete(assembled.gate);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
     slot.binding = binding;

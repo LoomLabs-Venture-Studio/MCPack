@@ -71,9 +71,12 @@ export class UpstreamSecrets {
     this.#searches = headers.map(({ value }) => searchFor(value));
   }
 
-  /** Keeps the session ID; false, and nothing is kept, if it isn't 1 to 1,024 visible ASCII characters. */
+  /**
+   * Keeps the session ID; false, and nothing is kept, if it isn't 1 to 1,024 visible ASCII characters or contains a
+   * credential.
+   */
   keepSession(id: unknown): boolean {
-    if (typeof id !== 'string' || !SESSION_SHAPE.test(id)) return false;
+    if (typeof id !== 'string' || !SESSION_SHAPE.test(id) || this.areIn(id)) return false;
     this.#session = id;
     if (id.length >= SEARCHED_SESSION_MIN) this.#searches.push(searchFor(id));
     return true;
