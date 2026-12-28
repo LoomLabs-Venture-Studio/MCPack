@@ -2002,6 +2002,27 @@ describe('an operator action the journal can not take answers journal_unavailabl
     expect(await f.record(holdId)).toEqual(before);
   });
 
+  // The `dead_letter` record of a re-dispatch whose check failed is evidence on its own, which no generation fences.
+  it.each(CAUSES.filter((cause) => cause !== 'superseded'))('%s: a re-dispatch whose check fails answers journal_unavailable, not a throw', async (cause) => {
+    let unwritable = false;
+    const f = fixture({
+      callerStatus: async () => false,
+      wrap: (memory) =>
+        around(memory, async () => {
+          if (!unwritable) return undefined;
+          if (cause === 'journal_failed') throw new JournalFailedError({ op: 'append', code: 'EIO' } as never);
+          return { ok: false, conflict: cause };
+        }),
+    });
+    // The dead letter is made without the hook: its first run on approval needs the caller to pass.
+    const g = fixture({ share: f.shared });
+    const { holdId } = await g.deadLetter();
+    unwritable = true;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual(UNAVAILABLE);
+    unwritable = false;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual({ ok: true, status: 'uncertain', refusal: 'caller_inactive' });
+  });
+
   it('a settlement that finds no operation to settle answers the same (the hold alone is committed)', async () => {
     const f = fixture({ wrap: failing('superseded') });
     const { holdId } = await f.deadLetter();

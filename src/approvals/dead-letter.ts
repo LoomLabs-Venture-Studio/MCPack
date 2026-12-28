@@ -887,8 +887,12 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
           // A check failed: recorded, nothing runs, the hold stays uncertain. Only against the hold as it was checked:
           // once it moved, what failed may be another operator's run (as in refusedAsRead).
           const why = deadLetterRecord(ctx, 'deny', finalRules(verdict), evidenceOf(ctx, base));
-          const committed = await store.commit(withRecords({ expect: { [read.key]: read.version }, put: {} }, { evidence: [why] }));
+          const committed = await store.commit(withRecords({ expect: { [read.key]: read.version }, put: {} }, { evidence: [why] })).catch((error: unknown) => {
+            if (rejectionConflict(error) === 'journal_failed') return { ok: false as const, conflict: 'journal_failed' };
+            throw error;
+          });
           if (!committed.ok && committed.conflict === `version:${read.key}`) continue;
+          if (!committed.ok && decisionUnavailable(committed.conflict)) return JOURNAL_UNAVAILABLE;
           if (!committed.ok) throw new Error('MCPack: the action could not be recorded: the state store refused it.');
           return { ok: true, status: record.status, refusal: verdict.refusal };
         }
