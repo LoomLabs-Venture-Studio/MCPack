@@ -632,20 +632,33 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
    * A refused action: one `dead_letter` record naming the operator and the
    * rule; the hold is unchanged. Best effort, as for a refused decision; an
    * operator that is no usable principal, or a deployment without evidence
-   * (D-19-04), has nothing to record.
+   * (D-19-04), has nothing to record. `expect`: written only while the hold is
+   * at this version; true when it isn't, and nothing was written.
    */
-  const refused = async (
-    reason: DeadLetterRefusal,
-    rule: string,
-    ctx: Context,
-    extra: Partial<ApprovalEvidence> = {},
-  ): Promise<DeadLetterActionResponse> => {
-    if (recording && isUsablePrincipal(ctx.operator)) {
-      const approval = evidenceOf(ctx, { selfApproval: false, actionDigest: UNCHAINED, ...extra });
-      await store.commit(withRecords({ put: {} }, { evidence: [deadLetterRecord(ctx, 'deny', [rule], approval)] })).catch(() => undefined);
-    }
+  const recordRefusal = async (rule: string, ctx: Context, extra: Partial<ApprovalEvidence>, expect: Readonly<Record<string, number>> = {}): Promise<boolean> => {
+    if (!recording || !isUsablePrincipal(ctx.operator)) return false;
+    const approval = evidenceOf(ctx, { selfApproval: false, actionDigest: UNCHAINED, ...extra });
+    const committed = await store.commit(withRecords({ expect, put: {} }, { evidence: [deadLetterRecord(ctx, 'deny', [rule], approval)] })).catch(() => undefined);
+    return committed?.ok === false && Object.keys(expect).some((key) => committed.conflict === `version:${key}`);
+  };
+
+  const refused = async (reason: DeadLetterRefusal, rule: string, ctx: Context, extra: Partial<ApprovalEvidence> = {}): Promise<DeadLetterActionResponse> => {
+    await recordRefusal(rule, ctx, extra);
     return { ok: false, reason };
   };
+
+  /**
+   * A refusal found in something read after the hold (its request, its plan, the caps). Undefined when the hold moved
+   * meanwhile, as when another operator's run started or ended first: the reason was that run's doing, so it is neither
+   * answered nor recorded, and the action is decided again from a fresh read (RD-7).
+   */
+  const refusedAsRead = async (
+    reason: DeadLetterRefusal,
+    rule: string,
+    ctx: Context & { readonly read: DeadHold },
+    extra: Partial<ApprovalEvidence> = {},
+  ): Promise<DeadLetterActionResponse | undefined> =>
+    (await recordRefusal(rule, ctx, extra, { [ctx.read.key]: ctx.read.version })) ? undefined : { ok: false, reason };
 
   /** The named execution's refusal, if this action may not act on it. */
   const executionRefusal = (record: CallHoldRecord, action: ParsedAction): 'stale_execution' | 'already_decided' | undefined => {
@@ -821,7 +834,10 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
           // An override: only the tool's override role, only with a written reason.
           const reason = overrideReason(action.reason);
           if (deadLetterRule(record.tool)?.overrideRole !== actor.role || reason === undefined) {
-            return refused('override_required', 'dead_letter.override_required', ctx, proofFields);
+            // A proof that couldn't be checked may be one whose request another operator's action just deleted.
+            const answer = await refusedAsRead('override_required', 'dead_letter.override_required', settleCtx, proofFields);
+            if (answer !== undefined) return answer;
+            continue;
           }
           rules = ['dead_letter.settled_not_done', 'dead_letter.override'];
           override = { override: true, reason };
@@ -834,7 +850,9 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       // A re-dispatch: the stored request once more, under the run on approval's checks 2 to 7.
       if (record.executions.length >= PERSISTED_LIMITS.attempts) return refused('attempt_limit', 'dead_letter.attempt_limit', ctx);
       if ((await store.get(requestKeyOf(read.key), { fresh: true })) === undefined) {
-        return refused('request_deleted', 'dead_letter.request_deleted', ctx);
+        const answer = await refusedAsRead('request_deleted', 'dead_letter.request_deleted', settleCtx);
+        if (answer !== undefined) return answer;
+        continue;
       }
       const approval = evidenceOf(ctx, { ...base, newExecutionId: newExecutionId! });
       const verdict = await runner.attempt({
@@ -856,16 +874,25 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       switch (verdict.kind) {
         case 'retry':
           continue;
-        case 'refuse':
+        case 'refuse': {
           // The journal couldn't take the run's reservation: nothing is written, the hold stays uncertain (draft 2.7).
           if (verdict.reason === 'journal_unavailable') return JOURNAL_UNAVAILABLE;
-          return refused(verdict.reason, verdict.rule, ctx, { actionDigest: base.actionDigest });
+          const answer = await refusedAsRead(verdict.reason, verdict.rule, settleCtx, { actionDigest: base.actionDigest });
+          if (answer !== undefined) return answer;
+          continue;
+        }
         case 'started':
           return { ok: true, status: 'executing', newExecutionId: verdict.executionId };
         default: {
-          // A check failed: recorded, nothing runs, the hold stays uncertain.
+          // A check failed: recorded, nothing runs, the hold stays uncertain. Only against the hold as it was checked:
+          // once it moved, what failed may be another operator's run (as in refusedAsRead).
           const why = deadLetterRecord(ctx, 'deny', finalRules(verdict), evidenceOf(ctx, base));
-          const committed = await store.commit(withRecords({ put: {} }, { evidence: [why] }));
+          const committed = await store.commit(withRecords({ expect: { [read.key]: read.version }, put: {} }, { evidence: [why] })).catch((error: unknown) => {
+            if (rejectionConflict(error) === 'journal_failed') return { ok: false as const, conflict: 'journal_failed' };
+            throw error;
+          });
+          if (!committed.ok && committed.conflict === `version:${read.key}`) continue;
+          if (!committed.ok && decisionUnavailable(committed.conflict)) return JOURNAL_UNAVAILABLE;
           if (!committed.ok) throw new Error('MCPack: the action could not be recorded: the state store refused it.');
           return { ok: true, status: record.status, refusal: verdict.refusal };
         }
