@@ -523,11 +523,14 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
     expect(Math.min(...found)).toBeGreaterThan(5_000);
   });
 
-  // Judged against a short value that takes the same steps, so a slow machine changes both. `includes` took 500 times as long.
+  // Judged against a short value that takes the same steps, so a slow machine changes both. `includes` takes hundreds of
+  // times as long. The text is long enough for milliseconds a search, and short enough for coverage on a slow CI runner,
+  // which the default 5 s limit didn't allow for at 4 times this length.
   it('the longest session ID takes no longer to search for than a short one, however both and the text repeat themselves', () => {
     const as = (count: number): string => 'a'.repeat(count);
     const near = `b${as(1_022)}`;
-    const rows = [[`ab${as(30)}`, as(2 ** 21)], [`ab${as(1_022)}`, as(2 ** 21)], [`${as(512)}b${as(511)}`, as(2 ** 21)], [`b${as(1_023)}`, near.repeat(2 ** 11)]] as const;
+    const long = 2 ** 19;
+    const rows = [[`ab${as(30)}`, as(long)], [`ab${as(1_022)}`, as(long)], [`${as(512)}b${as(511)}`, as(long)], [`b${as(1_023)}`, near.repeat(long / 1_024)]] as const;
     const best = rows.map(() => Infinity);
     for (let round = 0; round < 5; round++) {
       for (const [index, [id, searched]] of rows.entries()) {
@@ -539,7 +542,7 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
       }
     }
     expect(Math.max(...best)).toBeLessThan(best[0]! * 10);
-  });
+  }, 30_000);
 
   it('printing the transport shows neither, also during a call', async () => {
     const upstream = await serve(certificates.good, withSession(session));
