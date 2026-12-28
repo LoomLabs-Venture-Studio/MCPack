@@ -12,6 +12,7 @@ Stay on 1.1.x for now if any of these is true:
 
 - You run Node.js older than 22.13.
 - Your server uses `@modelcontextprotocol/sdk` 1.x and you can't move it to the SDK 2.x packages yet.
+- Your wrapped server also offers resources, prompts or instructions, or sends log messages or requests to the client. 2.0 serves only its tools.
 - You use `@llvs/mcpack-embeddings`. Its published 1.1.0 accepts only `@llvs/mcpack` 1.x as a peer, so npm will not install it beside 2.0.
 
 ## Install
@@ -24,7 +25,7 @@ npm install @modelcontextprotocol/client   # wrap mode only
 npm install @modelcontextprotocol/node     # HTTP serving only
 ```
 
-`@modelcontextprotocol/sdk` 1.x is no longer a peer.
+`@modelcontextprotocol/sdk` 1.x is no longer a peer. To move your own code to the SDK 2.x packages, see the SDK's [1.x to 2.x migration guide](https://ts.sdk.modelcontextprotocol.io/v2/migration/upgrade-to-v2).
 
 ## Serving your server (build mode)
 
@@ -83,8 +84,11 @@ handle.stats is not a function
 
 An SDK 1.x server is not supported. MCPack 2.0 does not detect one, so a server that seems to work is not a sign that it does.
 
-What your wrapped server sees and returns also changes:
+**Only tools are served.** Your server's resources, prompts and instructions are no longer offered to clients. Its log notifications and its own requests to the client (sampling, elicitation, roots) are not forwarded, and such a request fails. 1.1 left all of these as they were. Nothing fails at startup, and clients get no error: the lists are empty and the instructions are gone.
 
+What else changes:
+
+- The tool list is read once, at startup. A tool registered later is refused, even for `'*'` or `allowAll` (1.1 ran it). Register every tool before `mcpack()`.
 - Its handlers get no session ID and no auth information from the caller's connection. They get the request's `_meta` without MCPack's own keys and the protocol's reserved ones.
 - MCPack removes some keys from a result's `_meta`, among them the protocol's reserved `io.modelcontextprotocol/*`. A client that reads those from your server no longer sees them.
 - A listed, allowed tool with no `tools/call` handler answers `Tool "<name>" failed: Method not found` (1.1: `Unknown tool: <name>`).
@@ -103,8 +107,9 @@ MCPack: config has the unknown key "name"; it accepts …
 1.1 had no HTTP code: you connected the server to an SDK transport. 2.0 serves HTTP itself, and only to callers with a verified bearer token:
 
 ```ts
+const { defaultRole, ...rest } = config;
 const { createHttpListener } = await createMCPackServer({
-  ...config,
+  ...rest,
   identity: {
     issuers: [{ issuer, namespace: 'example', tenant: 'single', person: { claim: 'oid' } }],
     resources: { mcp: 'https://mcp.example.com/mcp' },
@@ -114,6 +119,20 @@ const { createHttpListener } = await createMCPackServer({
 });
 const listener = await createHttpListener({ allowedHosts: ['mcp.example.com'] });
 listener.server.listen(3000);
+```
+
+`defaultRole` can't be set together with `identity`:
+
+<!-- message: identity-default-role -->
+```text
+MCPack: use identity.static.role instead of defaultRole when identity is configured.
+```
+
+To go on serving stdio too, add this inside `identity`:
+
+<!-- stdio-static -->
+```ts
+static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: defaultRole },
 ```
 
 `@llvs/mcpack-oidc` is new in 2.0 and, like 2.0, not released yet.
@@ -283,19 +302,21 @@ class DealsTool implements MCPackToolDefinition {
 
 ## Handlers
 
-The context is now `{ toolName, principal, role, signal }`. **`sessionId` is gone**, and reading it gives `undefined` without an error (TypeScript refuses it). Key per-caller state on `ctx.principal.userKey` instead.
+The context is now `{ toolName, principal, role, signal }`. **`sessionId` is gone**, and reading it gives `undefined` without an error (TypeScript refuses it).
+
+2.0 gives a handler nothing that identifies one session. `ctx.principal.userKey` identifies a person at an issuer: all of that person's sessions, clients and agents share it, so state you kept per session is now shared between them. It does not include the tenant; with more than one tenant, key on `JSON.stringify([ctx.principal.tenant, ctx.principal.userKey])`. State that must stay per session needs an ID of your own, passed as a tool argument.
 
 ```ts
 // Before (1.1)
 handler: async (args, ctx) => cache.get(ctx.sessionId),
-// After (2.0)
+// After (2.0): one entry per person, not per session
 handler: async (args, ctx) => cache.get(ctx.principal.userKey),
 ```
 
 ## Clients and agents
 
 - `tools/list` returns `search_tools`, `declare_intent` and `call_tool` (1.1: only `search_tools`). Reconnect or restart connected clients.
-- `search_tools` refuses arguments it doesn't know (1.1 ignored them). The answer starts `search_tools: invalid arguments.`
+- `search_tools` refuses arguments it doesn't know, a `limit` that isn't a number and a `query` over 1024 characters (1.1 ignored or accepted them). The answer starts `search_tools: invalid arguments.`
 - The response's `session_id` is gone. A `session_handle` is there instead, when a session is in use.
 - `{ "loaded": true }` references come only under a session handle. A stdio connection has one by default. Over HTTP, a client asks with `session_handle: "new"` and passes the returned value back.
 
@@ -329,13 +350,14 @@ Put back the 1.1 code **and configuration**, not just the package:
 npm install @llvs/mcpack@1.1 @modelcontextprotocol/sdk@^1
 ```
 
-1.1 ignores keys it doesn't know without saying so, `identity`, `roleMapping`, `enforce` and `rulebook` among them. A 2.0 configuration that it does accept can therefore give a caller more than 2.0 did. A role in the `{ inherits, tools }` form is refused:
+1.1 ignores keys it doesn't know without saying so. `identity`, `roleMapping`, `enforce` and `rulebook` are among them: every caller gets `defaultRole` (with no `roles`, every tool), no token is checked (put your own HTTP authentication back), and no cap or hold applies. 1.1 does not read a 2.0 journal: a held call will not run by itself, but an agent that calls the tool again runs it with no approval.
 
+A role in the `{ inherits, tools }` form is refused:
+
+<!-- 1.1 message: role-object -->
 ```text
 MCPack: role "viewer" must be '*' or an array of tool and role names, but it is an object.
 ```
-
-1.1 does not read a 2.0 journal, so anything held for approval there will not run.
 
 ## Not covered here
 
