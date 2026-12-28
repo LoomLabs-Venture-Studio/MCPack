@@ -162,6 +162,7 @@ In enforce mode the directory is part of the check's private set: its owner, its
 ## When the disk is slow or fails
 
 - **A slow disk:** a call whose records aren't on disk within `durableWaitTimeoutMs` gets the generic refusal (`Refused. (decision dec_…)`) and doesn't run. If its records reach the disk later after all, what it reserved stays charged, marked uncertain, for an operator to release. These refusals count in `metrics().decisions.refusedD9` and `metrics().journal.durableTimeouts`.
+- **A slow disk after the call ran:** the caller waits at most `durableWaitTimeoutMs` for the call's final record too, and then gets its answer. The settlement goes on: once its batch lands it is done, and if another copy's write came first it is made again. A run's result can be collected with its `hold_id` only once it is on disk; until then the check-back says that the call was approved and is running.
 - **A write or `fsync` error** puts the journal in the failed state: nothing more is written or acknowledged, gated calls are refused, and `metrics().journal.state` is `'failed'`. `fsync` is never retried, because after a failed `fsync` the data's state is unknown. Restart the gate once the disk is fixed; recovery checks the journal before serving again.
 
 ## Several copies of a deployment
@@ -226,7 +227,9 @@ A copy with a higher `deployment.generation` (a new manifest) can start beside r
 MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.
 ```
 
-It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight, and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
+It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
+
+**A tool that never answers keeps a superseded copy from exiting.** The copy waits for every tool call it dispatched, with no limit, even after the call's timeout was recorded. It refuses new calls all the while. Stop the process to end it.
 
 ### When a copy stops writing
 
@@ -272,17 +275,18 @@ The deadlines run from the call, on the steady clock, so time a step doesn't use
 | Step | What happens | Ends by |
 |---|---|---|
 | 1. Stop taking work | At once: every new call gets the generic refusal `Refused. (decision dec_…)` (`search_tools`, `call_tool` and `declare_intent` included), recorded as a `denied` record with rule `gate.closing`; `decide` and `act` answer `journal_unavailable` (the approver API answers 503); the approver listener closes; hold-event delivery and the timers stop; the listener, events, sweep and compaction duties start stopping, so another copy can take them over. The drain duty is kept | — |
-| 2. Runs in flight | Runs on approval and calls in flight are waited for. Nothing in flight takes no time | start + ⌊D/2⌋ |
+| 2. Runs in flight | Runs on approval and calls in flight are waited for, and settlements that a slow disk or another copy holds up. Nothing in flight takes no time | start + ⌊D/2⌋ |
 | 3. Flush | Everything queued is written, so the final drain sees it. Only when step 5 runs | start + ⌊7D/8⌋ |
 | 4. The target | The journal head's last evidence record, now | — |
 | 5. The final drain | Only when D > 0, a sink is configured and this copy holds the drain duty. It sends up to the target, with no pacing and a backoff from 100 ms (doubling, never past its deadline), and records the sink's position after each acknowledgement | start + ⌊7D/8⌋ |
 | 6. Stop the drain | At most one checkpoint attempt, not retried after a conflict, only with time left. Then the drain duty is released: another copy takes it from this copy's position | start + D |
 | 7. Close the sink | Its `close()`, waited for | start + D, then the journal's bound for a close still pending |
-| 8. The duty stops, then the journal and the backend | Step 1's duty stops are waited for, and a compaction already running to its end (it can't be interrupted). Then the journal (it flushes what is left, writes the clock records and releases its locks) and the backend (proxy mode stops the upstream) close together, each within its own bound | Below |
+| 8. The duty stops, then the journal and the backend | Step 1's duty stops and settlements still held up are waited for until start + D, and a compaction already running to its end (it can't be interrupted). Then the journal (it flushes what is left, writes the clock records and releases its locks) and the backend (proxy mode stops the upstream) close together, each within its own bound | Below |
 
 What is left at a deadline isn't lost:
 
 - **A run on approval still going at start + ⌊D/2⌋** is left `running`, as after a crash: once its deadline passes, the sweep of whichever copy holds the sweep duty marks it `uncertain`, and it becomes a dead letter for an operator. A call still going keeps its `authorized` record with no `completed` one.
+- **A settlement still held up at start + D** is left as after a crash too: its usage stays reserved.
 - **Evidence the final drain doesn't send** stays in the journal; the next copy to hold the drain duty sends it. So do records written after the target, such as refusals of calls that arrive meanwhile.
 
 **The worst case** is D plus the larger of the journal's and the backend's bounds, plus a compaction in progress:

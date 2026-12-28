@@ -2313,6 +2313,7 @@ It differs from the running drain:
 
 **Step 8, the duty stops, then the journal and the backend.**
 - **The duty stops** begun in step 1 are awaited until start + D. A stop still pending then isn't waited for, with one exception: a compaction already running is awaited to its end, even past start + D. It can't be interrupted, and the store can't close under it. Its tick may first wait on the checkpoint store's `latest`, for up to its read timeout of 10,000 ms.
+- **Settlements still being written** (the disk or another copy holds them up) are awaited too, within `timeoutMs`: until start + D.
 - **Then the journal and the backend close, together.** Both run even after start + D.
 
 The two closes:
