@@ -31,7 +31,7 @@ import { runMcpackCli } from '../src/journal/tool.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
 import type { EvidenceRecord } from '../src/state/store.js';
-import { sysError } from './support/fault-fs.js';
+import { faultFs, sysError } from './support/fault-fs.js';
 import { withHeader } from './support/journal-builder.js';
 import { journalHome, memoryLocks, T0 } from './support/journal-gate.js';
 import type { JournalHome } from './support/journal-gate.js';
@@ -294,6 +294,26 @@ describe('an accepted truncation that cut the compaction record', () => {
     expect(h.logs).toEqual([KEPT_FILE_UNRECORDED_LINE]);
     await store.close();
     expect((await cli('journal', 'verify', h.dir)).code).toBe(0);
+  });
+
+  it('a kept file whose reading fails halfway through startup is left alone and named; the start goes on', async () => {
+    const h = await home();
+    const first = await opened(h);
+    await evidence(first);
+    await fill(first);
+    expect(await compactNow(first)).toMatchObject({ done: true, keptFile: true });
+    await first.close();
+    await loseRecord(h);
+    const kept = readFileSync(keptOf(h));
+    // Its last record is read through the first descriptor; the second, for the whole file, fails.
+    const fault = faultFs();
+    let opens = 0;
+    fault.before('open', (path) => {
+      if (path === keptOf(h) && (opens += 1) === 2) throw sysError('EIO', 'open');
+    });
+    await (await opened(h, { fileOps: createFileOps(fault.raw) })).close();
+    expect(h.logs).toEqual([KEPT_FILE_UNKNOWN_LINE]);
+    expect(readFileSync(keptOf(h)).equals(kept)).toBe(true);
   });
 
   it('a kept file that is damaged inside is not sent from: it stays, is named at each start, and the next compaction renames it; without one the gate starts too', async () => {
