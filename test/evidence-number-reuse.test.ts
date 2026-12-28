@@ -278,4 +278,21 @@ describe('old files the operator moved away (docs/evidence.md, retention)', () =
     await expect(sink.write(span(lost, 8, 12), signal())).rejects.toThrow("can't tell whether it held");
     await sink.close();
   });
+
+  it('an old file that lost its record in another way is one that lacks it: refused, never skipped', async () => {
+    const dir = await sinkDir();
+    const sink = fileEvidenceSink({ dir, maxFileBytes: SMALL_FILES });
+    await sink.write(lost, signal());
+    const path = join(dir, evidenceFileName(1));
+    const whole = readFileSync(path, 'utf8');
+    const lines = whole.split('\n');
+    // Cut to part of its first line; without its first lines; lines that are no records; whole again.
+    for (const [text, refused] of [[whole.slice(0, 100), true], [lines.slice(3).join('\n'), true], ['{}\n{}\n{}\n', true], ['', true], [whole, false]] as const) {
+      writeFileSync(path, text);
+      const answer = sink.write(span(lost, 1, 2), signal());
+      if (refused) await expect(answer).rejects.toThrow("can't tell whether it held the journal's record with evidenceSeq 2:");
+      else expect(await answer).toEqual({ ackedThroughSeq: HELD });
+    }
+    await sink.close();
+  });
 });
