@@ -442,6 +442,10 @@ Phase 19 (the full tables are in [`docs/manifest.md`](./docs/manifest.md#refusal
 - `node scripts/release-check.mjs` packs the three packages (or takes `.tgz` files or versions on npm), checks what they hold, installs them in an empty project with the SDK peers at their floor and at the latest 2.x, starts a server, calls a tool, runs both commands and compiles a TypeScript user; it also calls a tool through `mcpack()`, `createMCPackProxy()` and the journal, starts the HTTP listener, and checks the packed code's imports and contents. `--release <version>` also fails on a version, date, package metadata or status note that was left over, and `--same-as <folder>` on any file that differs from a local pack. CI runs it without either. It publishes nothing.
 - The docs build is strict, with pinned tools (`scripts/docs-requirements.txt`), and the site's `site_url` has the path's real case.
 
+### The embeddings adapter 1.2.0 (Phase 22)
+
+- `@llvs/mcpack-embeddings` 1.2.0 takes `@llvs/mcpack` `^1.1.0 || ^2.0.0` as its peer, so one version serves 1.1.x and 2.0. Its code and its Node.js floor (18) are unchanged; MCPack 2.0 itself needs 22.13. CI typechecks and tests it against 1.1.x from npm and against the core packed from the same commit. Not published yet.
+
 ### Phase 21A (in progress): the separate-OS-user check and watch mode
 
 Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/watch-mode.md). The contract is `docs/contracts.md` (ADR-004 v1), which states every item below as built. Each item names its Appendix B entries (B-21A-n). Breaking changes come first, by who they hit.
