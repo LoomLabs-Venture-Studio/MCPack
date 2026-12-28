@@ -82,6 +82,11 @@ export class UpstreamSecrets {
     return true;
   }
 
+  /** Whether the server gave a session ID that was kept. */
+  get hasSession(): boolean {
+    return this.#session !== undefined;
+  }
+
   /** Only for the step that writes the request: Node prints the headers a request has before it under `NODE_DEBUG`. */
   addTo(request: ClientRequest): void {
     for (const { name, scheme, value } of this.#headers) request.setHeader(name, scheme === undefined ? value : `${scheme} ${value}`);

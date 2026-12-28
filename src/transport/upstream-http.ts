@@ -59,9 +59,10 @@ const CIPHERS =
   'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:' +
   'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:' +
   'ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256';
+const CONTENT_TYPE: UpstreamHeader = { name: 'Content-Type', value: 'application/json' };
 /** Sent with every message; Node adds `Content-Length`, `Host` and `Connection`. */
 const OWN_HEADERS: readonly UpstreamHeader[] = [
-  { name: 'Content-Type', value: 'application/json' },
+  CONTENT_TYPE,
   { name: 'Accept', value: 'application/json, text/event-stream' },
   { name: 'Accept-Encoding', value: 'identity' },
   { name: 'User-Agent', value: 'mcpack' },
@@ -159,16 +160,20 @@ class Exchange {
   private readonly connectTimer: NodeJS.Timeout;
   private idleTimer: NodeJS.Timeout | undefined;
 
-  /** `question` is the message if it has an answer. */
-  constructor(settings: ExchangeSettings, message: JSONRPCMessage, private readonly question?: JSONRPCRequest) {
-    this.#settings = settings;
+  /** `question` is the message if it has an answer. No message: the `DELETE` that ends the session. */
+  constructor(settings: ExchangeSettings, message: JSONRPCMessage | undefined, private readonly question?: JSONRPCRequest) {
+    // Without a body there is no `Content-Type`: some servers refuse an empty JSON body.
+    this.#settings =
+      message === undefined
+        ? { ...settings, request: { ...settings.request, method: 'DELETE' }, headers: settings.headers.filter((header) => header !== CONTENT_TYPE) }
+        : settings;
     this.done = new Promise((resolve, reject) => {
       this.settle = (error) => (error === undefined ? resolve() : reject(error));
     });
     this.connectTimer = setTimeout(() => this.fail(), settings.connectTimeoutMs);
     this.closed = new Promise((resolve) => {
       try {
-        this.body = JSON.stringify(message);
+        if (message !== undefined) this.body = JSON.stringify(message);
         this.#request = this.connect(resolve);
       } catch (error: unknown) {
         this.fail(error);
@@ -428,18 +433,28 @@ export class UpstreamHttpTransport implements Transport {
     return this.closing;
   }
 
-  private async stop(): Promise<void> {
+  /**
+   * {@link close}, but once every exchange has ended, the session the server gave (if it gave one) is ended with one
+   * `DELETE`, within {@link UPSTREAM_NOTICE_MS} and with its answer ignored. After `close` it sends nothing.
+   */
+  endSession(): Promise<void> {
+    this.closing ??= this.stop(this.#settings.secrets.hasSession);
+    return this.closing;
+  }
+
+  private async stop(endsSession = false): Promise<void> {
     this.waiting.length = 0;
     const open = [...this.open];
     for (const exchange of open) exchange.fail();
     // One that had already ended may still be held for its cancel notice.
     for (const exchange of open) exchange.release();
+    if (endsSession) await this.notify();
     this.#agent.destroy();
-    await Promise.all(open.map((exchange) => exchange.closed));
+    await Promise.all([...this.open].map((exchange) => exchange.closed));
     this.onclose?.();
   }
 
-  private exchange(message: JSONRPCMessage, request?: JSONRPCRequest): Exchange {
+  private exchange(message?: JSONRPCMessage, request?: JSONRPCRequest): Exchange {
     const exchange = new Exchange(this.#settings, message, request);
     this.open.add(exchange);
     void exchange.closed.then(() => this.open.delete(exchange));
@@ -478,8 +493,8 @@ export class UpstreamHttpTransport implements Transport {
     void this.reply(next.message);
   }
 
-  /** Sends a message whose failure changes nothing, within {@link UPSTREAM_NOTICE_MS}. */
-  private async notify(message: JSONRPCMessage): Promise<void> {
+  /** Sends a message, or without one the `DELETE`, whose failure changes nothing, within {@link UPSTREAM_NOTICE_MS}. */
+  private async notify(message?: JSONRPCMessage): Promise<void> {
     const sending = this.exchange(message);
     const limit = setTimeout(() => sending.fail(), UPSTREAM_NOTICE_MS);
     await sending.done.catch(() => {});

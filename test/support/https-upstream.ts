@@ -45,7 +45,8 @@ export async function startHttpsUpstream(options: ServerOptions, extra: Readonly
     request.on('error', () => {});
     request.on('data', (chunk: Buffer) => (record.body += chunk.toString('latin1')));
     request.on('end', () => {
-      const message = JSON.parse(record.body) as Message;
+      // A `DELETE` has no body: it counts as a message with that method.
+      const message = (record.body === '' ? { method: request.method } : JSON.parse(record.body)) as Message;
       whole.push(message);
       const { id, method = 'reply', params } = message;
       const results: Record<string, unknown> = {
