@@ -102,7 +102,7 @@ import { initKeyFile } from '../keys/init.js';
 import { KEY_PURPOSES } from '../keys/provider.js';
 import { buildGateEvidence } from '../state/records.js';
 import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from './chain.js';
-import { journalLostMessage, KEPT_FILE } from './compaction.js';
+import { journalLostMessage, KEPT_FILE, KeptFileUnreadableError, lastKeptRecord } from './compaction.js';
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
 import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
@@ -1196,7 +1196,20 @@ async function journalVerify(dir: string, json: boolean, checkpointsFile: string
     if (verified.report.damage !== null && verified.report.discard === null) refuseNewer(ctx, verified.report, MCPACK_EXIT.invalid);
     if (compared !== undefined) for (const line of checkpointsText(compared)) ctx.out(line);
   }
-  return verified.report.damage === null && (compared?.divergence ?? null) === null ? MCPACK_EXIT.ok : MCPACK_EXIT.invalid;
+  const code = verified.report.damage === null && (compared?.divergence ?? null) === null ? MCPACK_EXIT.ok : MCPACK_EXIT.invalid;
+  const unreadable = kept && verified.report.bytes > 0 ? await keptUnreadable(ctx.ops, join(root, KEPT_FILE)) : null;
+  return unreadable === null ? code : refuseAsStartup(ctx, unreadable, code === MCPACK_EXIT.ok ? MCPACK_EXIT.io : code);
+}
+
+/** Startup's refusal when the kept file at `path` can't be read, else null (one a compaction deleted meanwhile included). */
+async function keptUnreadable(ops: FileOps, path: string): Promise<string | null> {
+  try {
+    await lastKeptRecord(path, ops);
+    return null;
+  } catch (error: unknown) {
+    if (!(error instanceof KeptFileUnreadableError)) throw error;
+    return error.code === 'ENOENT' ? null : error.message;
+  }
 }
 
 // ── journal verify --checkpoints (19-13) ─────────────────────────────────────

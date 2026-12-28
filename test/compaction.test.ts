@@ -44,6 +44,7 @@ import {
   FAILED_WARNING_MS,
   KEPT_FILE,
   keptFileDeadline,
+  keptFileUnreadableMessage,
   keptFileNotDeletedLine,
   LOW_DISK_WARNING_MS,
   keptFileRefusal,
@@ -1821,7 +1822,7 @@ describe('compaction: edges', () => {
     await store.close();
   });
 
-  it('readAfter below the current file: a kept file that doesn\'t end right before it, or can\'t be opened, is skipped; a limit stops inside the kept file', async () => {
+  it('readAfter below the current file: a kept file that isn\'t the one it continues is skipped, one that can\'t be read is an error; a limit stops inside the kept file', async () => {
     const h = await home();
     const store = storeOf(h);
     await store.open();
@@ -1831,11 +1832,13 @@ describe('compaction: edges', () => {
     expect(existsSync(keptPath(h))).toBe(true);
     expect(await store.readAfter(0, { limit: 1 })).toHaveLength(1);
     expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { seq: 1 } });
-    // Unreadable: skipped.
-    chmodSync(keptPath(h), 0o000);
-    expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement' } });
-    chmodSync(keptPath(h), 0o600);
-    // Not ending right before the snapshot: skipped.
+    // An I/O error (root reads any file): never taken for a file that isn't there.
+    if (process.getuid?.() !== 0) {
+      chmodSync(keptPath(h), 0o000);
+      await expect(store.readAfter(0, { limit: 1 })).rejects.toThrow(keptFileUnreadableMessage('EACCES'));
+      chmodSync(keptPath(h), 0o600);
+    }
+    // Not the journal the snapshot continues: skipped.
     writeFileSync(keptPath(h), 'not a journal');
     expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement' } });
     await store.close();

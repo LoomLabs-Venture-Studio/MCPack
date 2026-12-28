@@ -3,11 +3,12 @@
  * an empty or missing journal beside it refuses the start, an accepted truncation that cut the compaction record leaves
  * it waiting for the sink, and one that isn't this journal's stays until a compaction gives it another name.
  */
-import { copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
-import { createEvidenceDrain, readPosition } from '../src/evidence/drain.js';
+import { createEvidenceDrain, evidenceMissingLine, readPosition } from '../src/evidence/drain.js';
+import { fileEvidenceSink } from '../src/evidence/file-sink.js';
 import type { EvidenceSink } from '../src/evidence/sink.js';
 import {
   COMPACTION_KEY,
@@ -17,6 +18,7 @@ import {
   KEPT_FILE_UNKNOWN_LINE,
   KEPT_FILE_UNRECORDED_LINE,
   keptFileSetAsideLine,
+  keptFileUnreadableMessage,
   readCompactionRecord,
   SNAPSHOT_TEMP_FILE,
 } from '../src/journal/compaction.js';
@@ -31,7 +33,7 @@ import { runMcpackCli } from '../src/journal/tool.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
 import type { EvidenceRecord } from '../src/state/store.js';
-import { faultFs, sysError } from './support/fault-fs.js';
+import { sysError } from './support/fault-fs.js';
 import { withHeader } from './support/journal-builder.js';
 import { journalHome, memoryLocks, T0 } from './support/journal-gate.js';
 import type { JournalHome } from './support/journal-gate.js';
@@ -90,26 +92,37 @@ async function evidence(store: FileStateStore): Promise<string> {
   return record.decisionId;
 }
 
-/** The gate's own drain over `store`, run until the sink has everything; resolves with what the sink got. */
-async function drained(store: FileStateStore): Promise<{ readonly seqs: number[]; readonly ids: string[] }> {
+/**
+ * The gate's own drain over `store`, run until the sink has everything; resolves with what the sink got and the
+ * drain's operator lines. `dies`: the sink holds what it got, but no acknowledgement is ever recorded (a crash).
+ */
+async function drained(
+  store: FileStateStore,
+  options: { readonly dies?: boolean; readonly to?: EvidenceSink } = {},
+): Promise<{ readonly seqs: number[]; readonly ids: string[]; readonly lines: string[] }> {
   const got: EvidenceRecord[] = [];
+  const lines: string[] = [];
   const sink = {
     name: 'collecting',
     destination: 'test:kept',
-    write: async (batch: readonly EvidenceRecord[]) => {
+    write: async (batch: readonly EvidenceRecord[], signal: AbortSignal) => {
       got.push(...batch);
-      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      if (options.dies === true) throw new Error('gone');
+      return options.to?.write(batch, signal) ?? { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
     },
     close: async () => undefined,
   } as EvidenceSink;
-  const buffer = new EvidenceBuffer({ limitBytes: 1e9 });
+  const buffer = new EvidenceBuffer({ limitBytes: 1e9, log: (line) => lines.push(line) });
   const drain = createEvidenceDrain({ store, sink, buffer, sinkTimeoutMs: 30_000, gateNow: () => T0, delayMs: 1, pollMs: 20, sendIntervalMs: 0 });
   const position = readPosition(await store.get('mcpack/sink'));
   await buffer.start({ freeBytes: async () => 1e12, ackedEvidenceSeq: position.evidenceSeq });
-  await drain.start(position);
-  await vi.waitFor(() => expect(drain.status().position.evidenceSeq).toBe(buffer.headEvidenceSeq), { timeout: 60_000 });
-  await drain.stop();
-  return { seqs: got.map((r) => r.evidenceSeq), ids: got.map((r) => r.decisionId) };
+  try {
+    await drain.start(position);
+    await vi.waitFor(() => (options.dies === true ? expect(got).not.toEqual([]) : expect(drain.status().position.evidenceSeq).toBe(buffer.headEvidenceSeq)), { timeout: 60_000 });
+  } finally {
+    await drain.stop();
+  }
+  return { seqs: got.map((r) => r.evidenceSeq), ids: got.map((r) => r.decisionId), lines };
 }
 
 /** The compaction duty's next look, without its timer. */
@@ -295,58 +308,285 @@ describe('an accepted truncation that cut the compaction record', () => {
     await store.close();
     expect((await cli('journal', 'verify', h.dir)).code).toBe(0);
   });
+});
 
-  it('a kept file whose reading fails halfway through startup is left alone and named; the start goes on', async () => {
+describe('a kept file away, damaged or unreadable when its evidence is due', () => {
+  /**
+   * A compacted journal: the sink has evidence 1 and 2; 3 (`ids[0]`) and 4 (`ids[1]`) are in the kept file, in batches
+   * of their own; 5 is the snapshot's first record. `cut`: the compaction record and the sink's position are cut off
+   * by an accepted truncation. `settled`: all of it was sent, and the file is still there.
+   */
+  async function due(how: 'waits' | 'cut' | 'settled'): Promise<{ readonly h: JournalHome; readonly kept: Buffer; readonly ids: readonly string[] }> {
     const h = await home();
-    const first = await opened(h);
-    await evidence(first);
-    await fill(first);
-    expect(await compactNow(first)).toMatchObject({ done: true, keptFile: true });
-    await first.close();
-    await loseRecord(h);
+    const store = await opened(h);
+    await evidence(store);
+    if (how === 'cut') await fill(store);
+    await drained(store);
+    const ids = [await evidence(store), await evidence(store)];
+    expect(await compactNow(store)).toMatchObject({ done: true, keptFile: true });
+    expect((await recordOf(store))!.kept!.evidenceSeq).toBe(5);
     const kept = readFileSync(keptOf(h));
-    // Its last record is read through the first descriptor; the second, for the whole file, fails.
-    const fault = faultFs();
-    let opens = 0;
-    fault.before('open', (path) => {
-      if (path === keptOf(h) && (opens += 1) === 2) throw sysError('EIO', 'open');
-    });
-    await (await opened(h, { fileOps: createFileOps(fault.raw) })).close();
-    expect(h.logs).toEqual([KEPT_FILE_UNKNOWN_LINE]);
-    expect(readFileSync(keptOf(h)).equals(kept)).toBe(true);
+    if (how === 'settled') {
+      await drained(store);
+      await look(store, h);
+      writeFileSync(keptOf(h), kept, { mode: 0o600 });
+    }
+    await store.close();
+    if (how === 'cut') await loseRecord(h);
+    return { h, kept, ids };
+  }
+
+  const flipped = (bytes: Buffer, at: number): Buffer => Buffer.from(bytes.map((b, i) => (i === at ? b ^ 1 : b)));
+  /** What happens to the kept file before a start. */
+  const obstacles = {
+    away: () => null,
+    'damaged at its end': (kept: Buffer) => flipped(kept, kept.length - 5),
+    'damaged where evidence 3 is': (kept: Buffer, id: string) => flipped(kept, kept.indexOf(id)),
+    'damaged in the header before evidence 3': (kept: Buffer, id: string) => flipped(kept, kept.subarray(0, kept.indexOf(id)).lastIndexOf('MCJ1') + 9),
+  };
+  type Obstacle = keyof typeof obstacles;
+  const meet = (h: JournalHome, obstacle: Obstacle, kept: Buffer, id: string): Buffer | null => {
+    const bytes = obstacles[obstacle](kept, id);
+    if (bytes === null) rmSync(keptOf(h));
+    else writeFileSync(keptOf(h), bytes);
+    return bytes;
+  };
+
+  // From where the evidence can't be sent, and through where. A position the truncation cut is known only from the kept file.
+  it.each<['waits' | 'cut', Obstacle, number, number]>([
+    ['waits', 'away', 3, 4],
+    ['waits', 'damaged at its end', 3, 4],
+    ['waits', 'damaged where evidence 3 is', 3, 3],
+    ['waits', 'damaged in the header before evidence 3', 3, 4],
+    ['cut', 'away', 1, 4],
+    ['cut', 'damaged at its end', 1, 4],
+    ['cut', 'damaged where evidence 3 is', 3, 3],
+    ['cut', 'damaged in the header before evidence 3', 3, 4],
+  ])('its record %s, the file %s: the drain names what it can\'t send (%i to %i) and goes on; whole again, the file is never deleted, and a compaction renames it', async (how, obstacle, from, through) => {
+    const { h, kept, ids } = await due(how);
+    const damaged = meet(h, obstacle, kept, ids[0]!);
+    let store = await opened(h);
+    const sink = fileEvidenceSink({ dir: join(h.root, 'evidence') });
+    const first = await drained(store, { to: sink });
+    await sink.close();
+    expect(first.lines).toEqual([evidenceMissingLine(from, through)]);
+    expect(first.seqs).toEqual(first.seqs.map((_, i) => through + 1 + i));
+    expect(ids.map((id) => first.ids.includes(id))).toEqual([false, through === 3]);
+    // The position is what the sink acknowledged, and says what was skipped before it.
+    expect((await store.get('mcpack/sink'))?.value).toMatchObject({ evidenceSeq: first.seqs.at(-1), skipped: { evidenceSeq: through } });
+    await look(store, h);
+    await look(store, h);
+    if (damaged !== null) expect(readFileSync(keptOf(h)).equals(damaged)).toBe(true);
+    await store.close();
+
+    writeFileSync(keptOf(h), kept);
+    for (let i = 0; i < 2; i += 1) {
+      h.logs.length = 0;
+      store = await opened(h);
+      expect(h.logs).toEqual([KEPT_FILE_UNKNOWN_LINE]);
+      expect((await drained(store)).lines).toEqual([]);
+      await look(store, h);
+      await look(store, h);
+      expect(readFileSync(keptOf(h)).equals(kept)).toBe(true);
+      await store.close();
+    }
+    store = await opened(h);
+    expect(await compactNow(store)).toMatchObject({ done: true });
+    const [name] = setAside(h);
+    expect(h.logs.at(-1)).toBe(keptFileSetAsideLine(name!));
+    expect(readFileSync(join(h.dir, name!)).equals(kept)).toBe(true);
+    // The next kept file begins after what was skipped: it goes as any other.
+    await evidence(store);
+    await drained(store);
+    await look(store, h);
+    expect(await compactNow(store)).toMatchObject({ done: true });
+    await drained(store);
+    await look(store, h);
+    expect(existsSync(keptOf(h))).toBe(false);
+    await store.close();
   });
 
-  it('a kept file that is damaged inside is not sent from: it stays, is named at each start, and the next compaction renames it; without one the gate starts too', async () => {
+  it.each<['waits' | 'cut', Obstacle]>([
+    ['waits', 'away'],
+    ['cut', 'away'],
+    ['cut', 'damaged at its end'],
+    ['cut', 'damaged where evidence 3 is'],
+  ])('its record %s, the file %s at a start that sent nothing: whole again, all of its evidence is sent from it, and then it goes', async (how, obstacle) => {
+    const { h, kept, ids } = await due(how);
+    meet(h, obstacle, kept, ids[0]!);
+    await (await opened(h)).close();
+    writeFileSync(keptOf(h), kept);
+    const store = await opened(h);
+    const { ids: got, seqs, lines } = await drained(store);
+    expect([lines, seqs[0], ids.every((id) => got.includes(id))]).toEqual([[], 3, true]);
+    await look(store, h);
+    expect(existsSync(keptOf(h))).toBe(false);
+    expect(h.logs.filter((line) => line === KEPT_FILE_UNRECORDED_LINE)).toHaveLength(how === 'cut' ? 1 : 0);
+    await store.close();
+  });
+
+  it.each(['waits', 'cut'] as const)('its record %s: a crash after the sink got what follows, before that was recorded: the skip is on disk, so no later start takes the file for sent or goes back to it', async (how) => {
+    const { h, kept } = await due(how);
+    rmSync(keptOf(h));
+    let store = await opened(h);
+    expect((await drained(store, { dies: true })).seqs[0]).toBe(5);
+    const acked = how === 'waits' ? 2 : 0;
+    expect((await store.get('mcpack/sink'))?.value).toMatchObject({ evidenceSeq: acked, skipped: { evidenceSeq: 4 } });
+    await store.close();
+    writeFileSync(keptOf(h), kept);
+    h.logs.length = 0;
+    store = await opened(h);
+    const { seqs, lines } = await drained(store);
+    expect([h.logs, lines, seqs[0]]).toEqual([[KEPT_FILE_UNKNOWN_LINE], [evidenceMissingLine(acked + 1, 4)], 5]);
+    await look(store, h);
+    expect(readFileSync(keptOf(h)).equals(kept)).toBe(true);
+    await store.close();
+  });
+
+  /** File operations whose `open` or `read` of the kept file fails while `on`, after `skip` that succeed. */
+  function unreadable(h: JournalHome, op: 'open' | 'read', skip = 0): { on: boolean; readonly raw: RawFs } {
+    const fds = new Set<number>();
+    let left = skip;
+    const fails = (which: string, ours: boolean): boolean => ours && fault.on && which === op && (left -= 1) < 0;
+    const fault = {
+      on: true,
+      raw: {
+        ...nodeRawFs,
+        open: async (path: string, ...rest: never[]) => {
+          if (fails('open', path === keptOf(h))) throw sysError('EACCES', 'open');
+          const fd = await nodeRawFs.open(path, ...(rest as unknown as [string]));
+          if (path === keptOf(h)) fds.add(fd);
+          else fds.delete(fd);
+          return fd;
+        },
+        read: async (fd: number, ...rest: never[]) => {
+          if (fails('read', fds.has(fd))) throw sysError('EIO', 'read');
+          return nodeRawFs.read(fd, ...(rest as unknown as [Uint8Array, number, number, number]));
+        },
+      } as unknown as RawFs,
+    };
+    return fault;
+  }
+
+  it.each<['waits' | 'cut' | 'settled', 'open' | 'read', number]>([
+    ['waits', 'open', 0],
+    ['waits', 'read', 0],
+    ['settled', 'open', 0],
+    ['cut', 'open', 0],
+    ['cut', 'read', 0],
+    // The end of it is read twice before the whole file is: a bad block inside.
+    ['cut', 'read', 2],
+  ])('its record %s, its %s fails (after %i): every start refuses and changes nothing, verify agrees; readable again, all of it is sent and it goes', async (how, op, skip) => {
+    const { h, kept, ids } = await due(how);
+    // A torn tail, which a start that goes on would cut off.
+    if (skip === 0) appendFileSync(pathOf(h), kept.subarray(0, 9));
+    const journal = readFileSync(pathOf(h));
+    const files = readdirSync(h.dir).sort();
+    const message = keptFileUnreadableMessage(op === 'open' ? 'EACCES' : 'EIO');
+    for (let i = 0; i < 2; i += 1) {
+      await expect(storeOf(h, { fileOps: createFileOps(unreadable(h, op, skip).raw) }).open()).rejects.toThrow(message);
+      expect([readdirSync(h.dir).sort(), readFileSync(pathOf(h)).equals(journal), readFileSync(keptOf(h)).equals(kept)]).toEqual([files, true, true]);
+    }
+    if (skip === 0) {
+      let err = '';
+      const io = { stdout: { write: () => undefined }, stderr: { write: (text: string) => (err += text) }, fileOps: createFileOps(unreadable(h, op).raw) };
+      expect([await runMcpackCli(['journal', 'verify', h.dir], io), err]).toEqual([4, `${message}\n`]);
+    }
+    const store = await opened(h);
+    const { ids: got, lines } = await drained(store);
+    await look(store, h);
+    expect([lines, ids.every((id) => got.includes(id)), existsSync(keptOf(h))]).toEqual([[], how !== 'settled', false]);
+    await store.close();
+  });
+
+  it('an I/O error once the gate runs skips nothing, deletes nothing and renames nothing: it is tried again', async () => {
+    const { h, kept, ids } = await due('waits');
+    const fault = unreadable(h, 'read');
+    fault.on = false;
+    const store = await opened(h, { fileOps: createFileOps(fault.raw) });
+    fault.on = true;
+    await expect(drained(store)).rejects.toThrow(keptFileUnreadableMessage('EIO'));
+    fault.on = false;
+    const { ids: got, lines } = await drained(store);
+    expect([lines, ids.every((id) => got.includes(id))]).toEqual([[], true]);
+    fault.on = true;
+    await look(store, h);
+    expect(h.logs.at(-1)).toContain("couldn't delete its kept file (journal.kept), which nothing waits for (EIO).");
+    await put(store, { k: 1 });
+    await expect(compactNow(store)).rejects.toMatchObject({ code: 'EIO' });
+    expect([readFileSync(keptOf(h)).equals(kept), setAside(h)]).toEqual([true, []]);
+    fault.on = false;
+    expect(await compactNow(store)).toMatchObject({ done: true });
+    expect(setAside(h)).toEqual([]);
+    await store.close();
+  });
+
+  it("the position alone lost (a cut right after the compaction record), the kept file opening with a snapshot: sent from its first evidence record", async () => {
     const h = await home();
     let store = await opened(h);
     await evidence(store);
-    await fill(store);
+    for (let i = 0; i < 2; i += 1) {
+      expect(await compactNow(store)).toMatchObject({ done: true, keptFile: true });
+      if (i === 0) await drained(store);
+      if (i === 0) await look(store, h);
+      if (i === 0) await evidence(store);
+    }
+    await put(store, { 'mcpack/sink': null });
+    await store.close();
+    store = await opened(h);
+    const { seqs, lines } = await drained(store);
+    expect(lines).toEqual([evidenceMissingLine(1, 2)]);
+    expect(seqs.slice(0, 3)).toEqual([3, 4, 5]);
+    await look(store, h);
+    expect([existsSync(keptOf(h)), h.logs]).toEqual([false, []]);
+    await store.close();
+  });
+
+  it("another journal that ends at the awaited one's seq: its evidence is never sent as this one's", async () => {
+    const { h } = await due('waits');
+    const other = await due('waits');
+    writeFileSync(keptOf(h), other.kept);
+    const store = await opened(h);
+    const { ids, lines } = await drained(store);
+    expect([h.logs, lines, other.ids.some((id) => ids.includes(id))]).toEqual([[KEPT_FILE_UNKNOWN_LINE], [evidenceMissingLine(3, 4)], false]);
+    await look(store, h);
+    expect(readFileSync(keptOf(h)).equals(other.kept)).toBe(true);
+    await store.close();
+  });
+
+  it.each([
+    ['before it reads a batch (its descriptor is closed since)', 3, false],
+    ['after it read one (the next batch it looks for is the new file\'s)', 4, true],
+  ])('a compaction while a page is read, %s, hides no evidence: the page is read again', async (_, nth, after) => {
+    const h = await home();
+    let reads = -1;
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let waiting = (): void => undefined;
+    const stalled = new Promise<void>((resolve) => (waiting = resolve));
+    const raw = {
+      ...nodeRawFs,
+      read: async (...args: never[]) => {
+        const stall = reads >= 0 && (reads += 1) === nth;
+        const read = (): Promise<never> => (nodeRawFs.read as (...a: never[]) => Promise<never>)(...args);
+        const early = stall && after ? await read() : undefined;
+        if (stall) {
+          waiting();
+          await held;
+        }
+        return early ?? read();
+      },
+    } as unknown as RawFs;
+    const store = await opened(h, { fileOps: createFileOps(raw) });
+    for (let i = 0; i < 6; i += 1) await evidence(store);
+    reads = 0;
+    const page = store.readAfter(0);
+    await stalled;
     expect(await compactNow(store)).toMatchObject({ done: true, keptFile: true });
-    await store.close();
-    await loseRecord(h);
-    const cut = readFileSync(pathOf(h));
-    const damaged = readFileSync(keptOf(h));
-    damaged[batchesOf(damaged)[0]!.length + HEADER_BYTES + 9]! ^= 1;
-    writeFileSync(keptOf(h), damaged);
-
-    store = await opened(h);
-    expect(h.logs).toEqual([KEPT_FILE_UNKNOWN_LINE]);
-    // The drain goes on from the oldest evidence the journal holds: the snapshot's first record.
-    const { seq, evidenceSeq } = readPosition(await store.get('mcpack/sink'));
-    expect((await store.readAfter(seq, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement', evidenceSeq: evidenceSeq + 1 } });
-    expect((await drained(store)).seqs[0]).toBe(evidenceSeq + 1);
-    expect(await compactNow(store)).toMatchObject({ done: true });
-    const [name] = setAside(h);
-    expect(h.logs).toEqual([KEPT_FILE_UNKNOWN_LINE, keptFileSetAsideLine(name!)]);
-    expect(readFileSync(join(h.dir, name!)).equals(damaged)).toBe(true);
-    await store.close();
-
-    writeFileSync(pathOf(h), cut);
-    rmSync(keptOf(h), { force: true });
-    h.logs.length = 0;
-    store = await opened(h);
-    expect((await drained(store)).seqs[0]).toBe(evidenceSeq + 1);
-    expect(h.logs).toEqual([]);
+    for (let i = 0; i < 6; i += 1) await evidence(store);
+    release();
+    const seqs = (await page).flatMap((r) => (r.kind === 'evidence' ? [r.record.evidenceSeq] : []));
+    expect(seqs).toEqual(Array.from({ length: 14 }, (_seq, i) => i + 1));
     await store.close();
   });
 });
@@ -479,13 +719,25 @@ describe("a kept file that isn't this journal's", () => {
   it('the lines [DOCUMENTED]', () => {
     expect(KEPT_FILE_UNRECORDED_LINE).toBe(
       "MCPack: warning: the journal lost the record of its last compaction (an accepted truncation), so it isn't known whether the evidence in journal.kept " +
-        'was sent. The file stays until the evidence sink has all of it: what the sink had not acknowledged by that compaction is sent again from it. ' +
+        'was sent. The file stays until the evidence sink has all of it: what the sink had not acknowledged by that compaction is sent from it, as far as it can be read. ' +
         'See docs/journal.md (A kept file whose evidence may not be sent).',
     );
     expect(KEPT_FILE_UNKNOWN_LINE).toBe(
-      "MCPack: warning: journal.kept isn't the journal that this one's last compaction replaced, or can't be read, so it isn't known whether its evidence " +
-        'was sent. It stays; the next compaction renames it journal.kept-<unix ms>. See docs/journal.md (A kept file whose evidence may not be sent).',
+      "MCPack: warning: it isn't known whether the evidence in journal.kept was sent: the file isn't the journal that this one's last compaction replaced, or it is " +
+        'damaged, or it was away or damaged when its evidence was due. It stays; the next compaction renames it journal.kept-<unix ms>. See docs/journal.md (A kept ' +
+        'file whose evidence may not be sent).',
     );
+    expect(keptFileUnreadableMessage('EACCES')).toBe(
+      "MCPack: journal.kept (the journal from before the last compaction) is there but can't be read (EACCES), so it isn't known whether its evidence was sent, " +
+        "and the gate won't start. Make it readable and start again, or, to go on without the evidence in it, move it out of the journal directory and keep it. " +
+        "See docs/journal.md (When journal.kept can't be read).",
+    );
+    expect(evidenceMissingLine(3, 4)).toBe(
+      "MCPack: warning: evidenceSeq 3 to 4 won't be sent: nothing records that the evidence sink acknowledged it, and it couldn't be read from the journal or from " +
+        "journal.kept (missing, damaged, another journal's, or begun after it). Sending goes on at evidenceSeq 5. Check whether the sink has what is before it. " +
+        "See docs/journal.md (Evidence that can't be sent).",
+    );
+    expect(evidenceMissingLine(3, 3)).toMatch(/^MCPack: warning: evidenceSeq 3 won't be sent: /);
     expect(keptFileSetAsideLine('journal.kept-1700000000000')).toBe(
       "MCPack: warning: compaction renamed journal.kept to journal.kept-1700000000000, as it isn't known whether its evidence was sent. MCPack neither reads " +
         'nor deletes that file, deleted data in it included: check it, then move it away. See docs/journal.md (A kept file whose evidence may not be sent).',
