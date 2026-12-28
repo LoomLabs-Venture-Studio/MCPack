@@ -403,8 +403,11 @@ export interface FileStateStore extends StateStore {
   /** Validate and queue; `queued` and `durable` settle as {@link TwoPhaseCommit} says. */
   commitQueued(batch: CommitBatch, opts?: CommitOptions): TwoPhaseCommit;
   scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
-  /** Durable records after `seq`, in order, at most `limit` (default 1,024), with their chain fields (D-19-16). */
-  readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
+  /**
+   * Durable records after `seq`, in order, at most `limit` (default 1,024), with their chain fields (D-19-16). With
+   * `fresh`, what an earlier read found out about `journal.kept` isn't used: the file is looked at again.
+   */
+  readAfter(seq: number, opts?: { readonly limit?: number; readonly fresh?: boolean }): Promise<readonly JournalRecord[]>;
   /** This copy's writer number once open, else null. */
   readonly writerNumber: number | null;
   /** The last durable seq this copy knows: its own batches and those it caught up on. */
@@ -1882,23 +1885,37 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   // ─── Compaction (19-15) ───────────────────────────────────────────────────
 
-  /** The kept file's batches, indexed once per file (inode and size; `readAfter` below the current file: the drain). */
-  let keptIndex: { readonly ino: number; readonly size: number; readonly batches: readonly BatchLocation[] } | null = null;
+  /** The kept file's batches (`readAfter` below the current file: the drain), indexed once for the files they were judged by. */
+  let keptIndex: { readonly judged: string; readonly batches: readonly BatchLocation[] } | null = null;
   const closeKeptReader = (): void => {
     keptIndex = null;
   };
 
   /**
+   * What a verdict on the kept file rests on: the file this copy follows, whether it is moving to another, and the
+   * files at both names now. A compaction puts another file at both, this copy's own before it follows the new one.
+   */
+  const keptJudgedBy = async (): Promise<string> => {
+    const journal = await inodeOf(path);
+    const { ino, size } = await fileOps.stat(keptPath);
+    return [files, movingFile, journal, ino, size].join(' ');
+  };
+
+  /**
    * The kept file's batches, by their headers up to the first one that is damaged, when there is one and it is the
    * journal this file's snapshot replaced (by the hash of its last record: another history's evidence is never sent
-   * under this one's numbers). Null otherwise; a {@link KeptFileUnreadableError} when it can't be read.
+   * under this one's numbers). Null otherwise; a {@link KeptFileUnreadableError} when it can't be read. A verdict
+   * reached while the files were replaced is of neither pair, so it is dropped: `'moved'`, and the caller reads again.
+   * With `fresh`, an earlier verdict isn't used either.
    */
-  const keptBatches = async (): Promise<{ readonly fd: number; readonly batches: readonly BatchLocation[] } | null> => {
+  const keptBatches = async (fresh: boolean): Promise<{ readonly fd: number; readonly batches: readonly BatchLocation[] } | 'moved' | null> => {
+    if (fresh) keptIndex = null;
     let fd: number | undefined;
     try {
-      const { ino, size } = await fileOps.stat(keptPath);
+      const judged = await keptJudgedBy();
       fd = await fileOps.open(keptPath, 'r');
-      if (keptIndex === null || keptIndex.ino !== ino || keptIndex.size !== size) {
+      let index = keptIndex;
+      if (index?.judged !== judged) {
         const found: BatchLocation[] = [];
         const ours = continues(await openingRestatement(), await lastKeptRecord(keptPath, fileOps));
         const head = new Uint8Array(HEADER_BYTES);
@@ -1909,16 +1926,20 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           found.push({ offset: at, firstSeq: decoded.header.firstSeq, count: decoded.header.count });
           at += HEADER_BYTES + decoded.header.payloadBytes;
         }
-        keptIndex = { ino, size, batches: found };
+        index = { judged, batches: found };
       }
-      if (keptIndex.batches.length > 0) return { fd, batches: keptIndex.batches };
+      const moved = (await keptJudgedBy()) !== judged;
+      if (!moved) {
+        keptIndex = index;
+        if (index.batches.length > 0) return { fd, batches: index.batches };
+      }
+      await fileOps.close(fd).catch(() => undefined);
+      return moved ? 'moved' : null;
     } catch (error: unknown) {
       if (fd !== undefined) await fileOps.close(fd).catch(() => undefined);
       if (errorCode(error) === 'ENOENT') return null;
       throw error instanceof KeptFileUnreadableError ? error : new KeptFileUnreadableError(error);
     }
-    await fileOps.close(fd).catch(() => undefined);
-    return null;
   };
 
   const sinkEvidenceSeq = (value: unknown): number => {
@@ -2161,13 +2182,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     }
   }
 
-  /** One page of {@link readAfter}, from the files as they are now. */
-  const readPage = async (seq: number, limit: number): Promise<readonly JournalRecord[]> => {
+  /** One page of {@link readAfter}, from the files as they are now; null when they were replaced meanwhile. */
+  const readPage = async (seq: number, limit: number, fresh: boolean): Promise<readonly JournalRecord[] | null> => {
     const out: JournalRecord[] = [];
     // 19-15: records before the current file (a snapshot) are in the kept file while it waits; the drain reads its
     // unsent evidence there. Opened for this read only, so a deleted kept file's bytes aren't held open.
     if (fileFirstSeq !== null && seq < fileFirstSeq - 1) {
-      const kept = await keptBatches();
+      const kept = await keptBatches(fresh);
+      if (kept === 'moved') return null;
       if (kept !== null) {
         try {
           for (const b of kept.batches) {
@@ -2206,12 +2228,12 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   };
 
   /** A page read while the journal's file was replaced is read again: what it lacks would look like evidence that is gone. */
-  const readAfter = async (seq: number, opts: { readonly limit?: number } = {}): Promise<readonly JournalRecord[]> => {
+  const readAfter = async (seq: number, opts: { readonly limit?: number; readonly fresh?: boolean } = {}): Promise<readonly JournalRecord[]> => {
     for (;;) {
       ensureOpen();
       const file = files;
       if (!movingFile) {
-        const page = await readPage(seq, opts.limit ?? 1024).catch((error: unknown) => {
+        const page = await readPage(seq, opts.limit ?? 1024, opts.fresh === true).catch((error: unknown) => {
           if (file === files) throw error;
           return null;
         });

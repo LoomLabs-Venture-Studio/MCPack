@@ -129,7 +129,8 @@ interface StoredPosition extends Position {
  * @since v2.0 (Phase 19)
  */
 export interface DrainStore extends FenceStore {
-  readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
+  /** `fresh`: the kept file is looked at again, not taken for what an earlier read found (only a store that has one). */
+  readAfter(seq: number, opts?: { readonly limit?: number; readonly fresh?: boolean }): Promise<readonly JournalRecord[]>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   /** The last durable seq. */
   readonly headSeq: number;
@@ -503,13 +504,14 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
 
   /**
    * After the evidence record `after`, at `seq`, the next one read was `next`, not `after + 1`. Whether what is between
-   * them is gone, looked at again from there: another copy may have sent it since (the kept file then goes too).
+   * them is gone, looked at again from there, the kept file included: another copy may have sent it since (the kept
+   * file then goes too), or a compaction or the operator put another file there.
    */
   const isGone = async (seq: number, after: number, next: number): Promise<boolean> => {
     await store.catchUp?.();
     if (readPosition(await store.get(SINK_POSITION_KEY)).evidenceSeq >= next - 1) return false;
     for (let from = seq; ; ) {
-      const records = await store.readAfter(from, { limit: READ_PAGE });
+      const records = await store.readAfter(from, { limit: READ_PAGE, fresh: from === seq });
       const found = records.find((r) => r.kind === 'evidence' && (r.record as unknown as EvidenceRecord).evidenceSeq > after);
       if (found !== undefined) return (found as unknown as { record: EvidenceRecord }).record.evidenceSeq === next;
       if (records.length < READ_PAGE) return false;

@@ -3,7 +3,7 @@
  * an empty or missing journal beside it refuses the start, an accepted truncation that cut the compaction record leaves
  * it waiting for the sink, and one that isn't this journal's stays until a compaction gives it another name.
  */
-import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
@@ -518,6 +518,145 @@ describe('a kept file away, damaged or unreadable when its evidence is due', () 
     fault.on = false;
     expect(await compactNow(store)).toMatchObject({ done: true });
     expect(setAside(h)).toEqual([]);
+    await store.close();
+  });
+
+  /** Runs `read` so that it judges the kept file a compaction just made, and the compaction ends before that judgement does. */
+  async function whileCompacting<T>(h: JournalHome, prepare: (store: FileStateStore) => Promise<void>, read: (store: FileStateStore) => Promise<T>): Promise<{ readonly store: FileStateStore; readonly result: T }> {
+    const step = () => {
+      let done = (): void => undefined;
+      const reached = new Promise<void>((resolve) => (done = resolve));
+      return { done, reached };
+    };
+    const [linked, judging, compacted] = [step(), step(), step()];
+    let armed = false;
+    let opens = 0;
+    const raw: RawFs = {
+      ...nodeRawFs,
+      rename: async (from, to) => {
+        if (armed && to === pathOf(h)) {
+          linked.done();
+          await judging.reached;
+        }
+        return nodeRawFs.rename(from, to);
+      },
+      open: async (file, ...rest) => {
+        // The second time is for the file's last record: the journal's first is read by then.
+        if (armed && file === keptOf(h) && (opens += 1) === 2) {
+          judging.done();
+          await compacted.reached;
+        }
+        return nodeRawFs.open(file, ...rest);
+      },
+    };
+    const store = await opened(h, { fileOps: createFileOps(raw) });
+    await prepare(store);
+    armed = true;
+    const compaction = compactNow(store);
+    await linked.reached;
+    const result = read(store);
+    await judging.reached;
+    expect(await compaction).toMatchObject({ done: true, keptFile: true });
+    compacted.done();
+    return { store, result: await result };
+  }
+  /** A journal that opens with a snapshot whose kept file is gone, all its evidence sent; then three records the sink doesn't have. */
+  const threeWait = async (h: JournalHome, store: FileStateStore, ids: string[]): Promise<void> => {
+    await evidence(store);
+    await drained(store);
+    await compactNow(store);
+    await drained(store);
+    await look(store, h);
+    expect(existsSync(keptOf(h))).toBe(false);
+    for (let i = 0; i < 3; i += 1) ids.push(await evidence(store));
+  };
+  const idsOf = (records: readonly unknown[]): (string | undefined)[] => records.map((r) => (r as { readonly record?: EvidenceRecord }).record?.decisionId);
+
+  it('a compaction ends while a read (hold events, say) judges its kept file: that verdict is dropped, so the read and the drain after it find what waits there', async () => {
+    const h = await home();
+    const ids: string[] = [];
+    const { store, result } = await whileCompacting(h, (s) => threeWait(h, s, ids), (s) => s.readAfter(0));
+    expect(idsOf(result)).toEqual(expect.arrayContaining(ids));
+    expect(idsOf(await store.readAfter(0))).toEqual(expect.arrayContaining(ids));
+    const { ids: got, lines } = await drained(store);
+    expect([lines, got.slice(0, 3)]).toEqual([[], ids]);
+    await look(store, h);
+    expect(existsSync(keptOf(h))).toBe(false);
+    await store.close();
+  });
+
+  it("the same while the drain itself reads, the sink's position lost: only what is in neither file is named", async () => {
+    const h = await home();
+    const ids: string[] = [];
+    const lose = async (s: FileStateStore): Promise<void> => {
+      await threeWait(h, s, ids);
+      await put(s, { 'mcpack/sink': null });
+    };
+    const { store, result } = await whileCompacting(h, lose, (s) => drained(s));
+    expect(result.ids.slice(-4, -1)).toEqual(ids);
+    expect(result.lines).toEqual([evidenceMissingLine(1, 2)]);
+    await look(store, h);
+    expect(existsSync(keptOf(h))).toBe(false);
+    await store.close();
+  });
+
+  it('another copy compacted, and this one catches up while it judges the new kept file: that verdict, of the file it followed before, is dropped', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const ids: string[] = [];
+    let during: (() => Promise<void>) | undefined;
+    let opens = 0;
+    const raw: RawFs = {
+      ...nodeRawFs,
+      open: async (file, ...rest) => {
+        if (during !== undefined && file === keptOf(h) && (opens += 1) === 2) await during();
+        return nodeRawFs.open(file, ...rest);
+      },
+    };
+    const holder = await opened(h, { locks });
+    const other = await opened(h, { locks, fileOps: createFileOps(raw) });
+    await threeWait(h, holder, ids);
+    await other.catchUp();
+    expect(await compactNow(holder)).toMatchObject({ done: true, keptFile: true });
+    during = () => other.catchUp();
+    expect(idsOf(await other.readAfter(0))).toEqual(expect.arrayContaining(ids));
+    expect(opens).toBeGreaterThan(2);
+    await other.close();
+    await holder.close();
+  });
+
+  it('the kept file is replaced by its whole copy while a read judges the damaged one: judged again, so the read has all of it', async () => {
+    const { h, kept, ids } = await due('waits');
+    writeFileSync(keptOf(h), flipped(kept, kept.length - 5));
+    let armed = false;
+    let opens = 0;
+    const raw: RawFs = {
+      ...nodeRawFs,
+      open: async (file, ...rest) => {
+        if (armed && file === keptOf(h) && (opens += 1) === 2) {
+          const whole = join(h.root, 'whole');
+          writeFileSync(whole, kept, { mode: 0o600 });
+          renameSync(whole, keptOf(h));
+        }
+        return nodeRawFs.open(file, ...rest);
+      },
+    };
+    const store = await opened(h, { fileOps: createFileOps(raw) });
+    armed = true;
+    expect(idsOf(await store.readAfter(0))).toEqual(expect.arrayContaining([...ids]));
+    await store.close();
+  });
+
+  it('before the drain says evidence is gone it looks at the kept file again, whatever an earlier read found: mended in place, all of it is sent', async () => {
+    const { h, kept, ids } = await due('waits');
+    writeFileSync(keptOf(h), flipped(kept, kept.length - 5));
+    const store = await opened(h);
+    expect(idsOf(await store.readAfter(0))).not.toEqual(expect.arrayContaining([ids[0]]));
+    const { ino } = statSync(keptOf(h));
+    writeFileSync(keptOf(h), kept);
+    expect(statSync(keptOf(h))).toMatchObject({ ino, size: kept.length });
+    const { ids: got, lines } = await drained(store);
+    expect([lines, got.slice(0, 2)]).toEqual([[], ids]);
     await store.close();
   });
 
