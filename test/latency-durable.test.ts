@@ -366,7 +366,8 @@ describe('LD-1: the disk’s time is the fsync alone', () => {
   });
 
   it('LD-1: an idle wait counts; JavaScript on the main thread meanwhile does not', async () => {
-    expect(await timed(40, () => {})).toBeGreaterThan(20);
+    // A long wait: a main thread held up before it starts to idle eats into the figure.
+    expect(await timed(500, () => {})).toBeGreaterThan(250);
     expect(await timed(40, () => busy(60))).toBeLessThan(20);
   });
 });
@@ -836,14 +837,17 @@ describe('LD-4: self-test', () => {
         let stderr = '';
         child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
         child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
-        child.stdin.end(JSON.stringify({ ...spec, durable: { dir, fsyncStubMs: 0, writeStubMs: 200, statProbe: false, timeDisk: true } }));
+        child.stdin.end(JSON.stringify({ ...spec, durable: { dir, fsyncStubMs: 0, writeStubMs: 1000, statProbe: false, timeDisk: true } }));
         const status = await new Promise((done) => child.on('close', done));
         expect(status, stderr).toBe(0);
         const result = JSON.parse(stdout) as { diskFsyncP99Ms: number; journal: { flushP99Ms: number } };
-        expect(result.journal.flushP99Ms).toBeGreaterThanOrEqual(199);
+        expect(result.journal.flushP99Ms).toBeGreaterThanOrEqual(999);
         expect(result.diskFsyncP99Ms).toBeGreaterThan(0);
-        // Were it the flush time, it would hold the whole write stub.
-        expect(result.diskFsyncP99Ms).toBeLessThan(199);
+        // No fixed bound: a real disk can take any time. Each flush time holds the 1,000 ms write stub and its fsync, so
+        // the disk figure, the fsync alone, is far below it. Were it the flush time, it would hold the stub too. The one fsync
+        // outside a flush (opening the journal) is why the margin is half the stub: it would have to be 500 ms slower than
+        // every flush's fsync to fail this. Under 100 samples each p99 is the maximum.
+        expect(result.diskFsyncP99Ms).toBeLessThan(result.journal.flushP99Ms - 500);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
