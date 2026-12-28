@@ -12,7 +12,7 @@ created: 2026-12-27
 
 # Phase 22: the threat list, Phases 17 to 21B
 
-One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
+One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`, TM-117 at `6566e70`. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
 
 **Check it:** `node scripts/check-threats.mjs`. It fails when a threat has no row or two, a named test doesn't exist, is skipped or is expected to fail, or a named limit isn't in the public docs. A named test that runs only under a condition (a platform) is listed. With `--release` it also fails while a row is planned or open. It can't tell whether a test proves its row.
 
@@ -20,7 +20,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 
 - **ID.** TM-01 to TM-73 are the threat model's. TM-101 on are new since. TM-201 to TM-221 are the 21B contracts' section 9, rows 1 to 21.
 - **Status.** `covered`: a test fails without the defence. `limit`: accepted, and in the public docs. `planned`: 21B hasn't built it; the row names the planned test. `open`: something is missing, and the row says what. `threats_open` counts planned and open rows.
-- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (90 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (9 rows).
+- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (91 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (9 rows).
 - A quoted test name is the start of its title.
 
 ## Threat Register
@@ -130,7 +130,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-114 | A copy misses what a newer MCPack wrote | Startup and locked reads refuse a newer format | `src/journal/recover.ts`, `src/journal/catch-up.ts` | `test/cli-mcpack.test.ts` › "21A-02: a journal of a newer format"; Open: a running copy's unlocked read stops silently and answers from old state (Phase 22 plan, piece 14) | mutation | open |
 | TM-115 | A finished call's record is lost | - | `src/pipeline/reserve.ts`, `src/serve.ts` | Open: it is lost if another copy compacts just before the flush, and a copy being replaced doesn't wait for it (piece 15) | - | open |
 | TM-116 | A damaged compaction snapshot is accepted | A snapshot must be whole up to the last seq it names, or it is damage that stops every reader; only an accepted truncation passes it | `src/journal/chain.ts`, `src/journal/recover.ts`, `src/journal/catch-up.ts` | `test/journal-snapshot.test.ts` › "its compaction record in batch"; `test/journal-snapshot.test.ts` › "its last batch with a byte flipped"; `test/journal-snapshot.test.ts` › "a batch another copy wrote behind it" | mutation | covered |
-| TM-117 | A settlement is lost to a slow disk or lock | Usage stays reserved, never given back | `src/pipeline/reserve.ts` | Limit: `CHANGELOG.md` › "A settlement that waits more than 2 s for the disk or the journal's lock can still be lost." | - | limit |
+| TM-117 | A settlement is lost to a slow disk or lock | One held up past the durable wait goes on without its caller: if its batch loses to another copy's, it is made again, once. What is left, at a shutdown, keeps usage reserved, never given back twice | `src/pipeline/reserve.ts` | `test/settlement.test.ts` › "a late reservation's uncertain record is itself held up"; `test/settlement.test.ts` › "two copies that hold each other up in turn"; Limit: `CHANGELOG.md` › "A few settlements can stay reserved when a copy shuts down" | mutation | limit |
 | TM-118 | Docker Desktop's shared folders pass the filesystem check | - | `src/journal/fs-check.ts` | Open: locks there got stuck (piece 7) | - | open |
 | TM-119 | 2.0 is published before enforce mode is proven | A release switch only the board sets | `scripts/release-guard.mjs` | `test/release-guard.test.ts` › "the repository itself is refused until Phase 21" | mutation | covered |
 | TM-120 | Evidence files are moved while MCPack runs | - | `src/evidence/file-sink.ts` | Limit: `docs/enforce-mode.md` › "the sink doesn't notice a replaced file and keeps appending to the old one" | - | limit |
