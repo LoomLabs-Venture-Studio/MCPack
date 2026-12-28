@@ -1,8 +1,9 @@
 /**
  * The sessions of an HTTP upstream (Phase 21B contracts §3.6, §3.7). One transport and one client serve one session, and
  * at most one session is the current one. When the server ends it, with a 404 or a 400, the call that met that is
- * *unknown* and never repeated; the next call opens a new session, shared by every call that arrives meanwhile. A call
- * keeps the session it started with, so nothing here sends a call: it chooses the session, once for each call.
+ * *unknown* and never repeated; the next call opens a new session, shared by every call that arrives meanwhile, and at
+ * most once a second. A call keeps the session it started with, so nothing here sends a call: it chooses the session, once
+ * for each call.
  *
  * @since v2.0 (Phase 21)
  */
@@ -14,6 +15,8 @@ import type { UpstreamHttpTransport } from './transport/upstream-http.js';
 
 /** A 400 ends no session when another 400 ended one less than this ago (§3.6). */
 export const SESSION_BAD_REQUEST_MS = 60_000;
+/** No attempt to open a session starts sooner than this after the one before (§3.6). */
+export const SESSION_ATTEMPT_MS = 1_000;
 
 /** A new transport, and the backend over it once the session is open: the handshake done, the whole tool list read and compared. */
 export interface SessionOpening {
@@ -44,8 +47,12 @@ interface Session {
 
 export class HttpSessions implements ToolBackend {
   #current: Session;
-  /** The new session that is being opened. */
+  /** The new session that is being opened, or will be once {@link SESSION_ATTEMPT_MS} are over. */
   #attempt: Promise<Session> | undefined;
+  /** When the last attempt started. */
+  #attemptAt = -Infinity;
+  /** Ends the wait for the next one. */
+  #wake: (() => void) | undefined;
   /** Every transport that may have a connection open, but for a `DELETE`. */
   readonly #transports = new Set<UpstreamHttpTransport>();
   /** What still goes on for a session that isn't used any more. */
@@ -97,6 +104,7 @@ export class HttpSessions implements ToolBackend {
 
   async #stop(): Promise<void> {
     this.#closed = true;
+    this.#wake?.();
     const closed = [...this.#transports].map((transport) => transport.close());
     // A `DELETE` for another session began before this, so its 2 s are over sooner.
     await Promise.all([...closed, this.#current.transport.endSession(), ...this.#endings]);
@@ -107,7 +115,7 @@ export class HttpSessions implements ToolBackend {
     if (this.#closed || signal.aborted) return Promise.reject(new UpstreamNotSentError('unreachable'));
     if (this.#toolsChanged) return Promise.reject(new UpstreamNotSentError('tools_changed'));
     // Cleared before any call that waits for it goes on, so the call after a failure tries again.
-    this.#attempt ??= this.#open().finally(() => (this.#attempt = undefined));
+    this.#attempt ??= this.#start().finally(() => (this.#attempt = undefined));
     const attempt = this.#attempt;
     return new Promise((resolve, reject) => {
       // A caller that gives up leaves the attempt to the others.
@@ -116,6 +124,23 @@ export class HttpSessions implements ToolBackend {
       signal.addEventListener('abort', gaveUp, { once: true });
       attempt.finally(done).then(resolve, reject);
     });
+  }
+
+  /** Waits until an attempt may start, if the last one started less than a second ago, and makes it. */
+  async #start(): Promise<Session> {
+    const wait = this.#attemptAt + SESSION_ATTEMPT_MS - this.#options.now();
+    if (wait > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.ceil(wait));
+        this.#wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      if (this.#closed) throw new UpstreamNotSentError('unreachable');
+    }
+    this.#attemptAt = this.#options.now();
+    return this.#open();
   }
 
   async #open(): Promise<Session> {

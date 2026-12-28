@@ -3,6 +3,7 @@
  * §8.2. After every test, no call was received twice, and neither the credential nor a session ID was printed.
  */
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { Agent } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
@@ -362,6 +363,64 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     expect(await old).toBe(WITHHELD_TEXT);
     list();
     expect(await next).toBe('done');
+  });
+});
+
+// ─── Attempts ──────────────────────────────────────────────────────────────────
+
+describe('attempts to open a session start at most once a second (§3.6)', () => {
+  it('a server that answers 404 to every call gets one handshake a second: the calls that need a session wait for it together', async () => {
+    const server = await sessions({ faults: { ok: status(404) } });
+    let now = 0;
+    const gate = await backend(server.upstream.url, { now: () => now });
+    const create = vi.spyOn(Agent.prototype, 'createConnection');
+    await end(server, gate);
+    fakeTimers();
+    // The first starts at once.
+    expect([await gate.call('ok'), server.opened()]).toEqual(['unknown 404', 2]);
+    now = 400;
+    for (let n = 3; n <= 6; n++) {
+      if (n === 5) server.lists[n] = status(500);
+      const early = [gate.call('ok'), gate.call('ok'), gate.call('ok')];
+      const wait = (n - 2) * 1_000 - now;
+      vi.advanceTimersByTime(wait - 1);
+      const late = gate.call('ok');
+      expect([await settled(early[0]!), await settled(late), server.opened()]).toEqual(['pending', 'pending', n - 1]);
+      now += wait;
+      vi.advanceTimersByTime(1);
+      // One that fails counts too.
+      expect(await Promise.all([...early, late])).toEqual(Array(4).fill(n === 5 ? 'not sent: session' : 'unknown 404'));
+      expect([server.opened(), server.on(sid(n)).length]).toEqual([n, n === 5 ? 0 : 4]);
+    }
+    // After a quiet second the next starts at once too.
+    now += 1_000;
+    expect([await gate.call('ok'), server.opened()]).toEqual(['unknown 404', 7]);
+    // Every session's connections use one TLS context, so the CA list was read once.
+    const contexts = new Set(create.mock.calls.map(([options]) => (options as unknown as { secureContext?: object }).secureContext));
+    expect([...contexts]).toEqual([expect.any(Object)]);
+  });
+
+  it('a call that gives up during the wait is never sent, and the others go on; a close ends the wait at once', async () => {
+    const server = await sessions();
+    const gate = await backend(server.upstream.url, { now: () => 0 });
+    await end(server, gate);
+    expect(await gate.call('ok')).toBe('done');
+    await end(server, gate);
+    fakeTimers();
+    const patience = new AbortController();
+    const [stays, leaves] = [gate.call('ok'), gate.call('ok', {}, patience.signal)];
+    patience.abort(new Error('timed out'));
+    expect([await leaves, await settled(stays), server.opened()]).toEqual(['unknown', 'pending', 2]);
+    vi.advanceTimersByTime(1_000);
+    expect([await stays, server.opened(), server.on(sid(3))]).toEqual(['done', 3, [stays.n]]);
+
+    await end(server, gate);
+    const waiting = [gate.call('ok'), gate.call('ok')];
+    expect([await settled(waiting[0]!), vi.getTimerCount()]).toEqual(['pending', 1]);
+    const closing = gate.close();
+    expect(await Promise.all(waiting)).toEqual(Array(2).fill('not sent: unreachable'));
+    await closing;
+    expect([server.opened(), server.deleted(), vi.getTimerCount()]).toEqual([3, [sid(3)], 0]);
   });
 });
 
