@@ -90,6 +90,7 @@ The numbers are in `handle.metrics().journal.fsyncProbe`.
 Startup refuses a journal directory on (Linux, detected from `statfs`):
 
 - network or virtual filesystems, where locks and flushes aren't reliable: NFS, SMB/CIFS, 9p (including the Windows drives WSL mounts), FUSE, Ceph and AFS;
+- Docker Desktop's shared folders (`fakeowner`): a folder of your computer mounted into a container, for example `-v "$PWD/journal:/journal"`. Locks on one got stuck in testing. Use a named volume instead, and give `journal.dir` a folder below the mount, not the mount itself (a new volume's top folder has mode 0755, and startup wants 0700). If the server runs as root ([enforce mode](enforce-mode.md) refuses that), `-v mcpack-journal:/data` with `journal.dir` `/data/journal` works. If it runs as another user, mount the volume on a folder that user owns in the image, for example `-u node -v mcpack-journal:/home/node` with `journal.dir` `/home/node/journal`;
 - tmpfs and ramfs, which are lost at reboot.
 
 overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either. On macOS 2.0 runs in watch mode only ([enforce mode doesn't start there](enforce-mode.md#platforms)).
