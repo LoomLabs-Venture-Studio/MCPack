@@ -822,6 +822,8 @@ export interface ExecutionSettlement {
   readonly noAnswer?: boolean;
   /** The run never left the gate (`outcome` is `failed`); `result` is then MCPack's text for a hold that was never sent. */
   readonly notSent?: true;
+  /** With `notSent`: its start reached the disk after its durable wait timed out, so it was never started. */
+  readonly startedLate?: true;
   readonly httpStatus?: number;
   readonly now: number;
   /** Dead-letter retention for an uncertain outcome (default: the store's `deadLetterMs` for the tool, else 7 days). */
@@ -1155,6 +1157,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           [
             ...errorRule,
             ...(input.notSent === true ? ['call.not_sent'] : []),
+            ...(input.startedLate === true ? ['journal.durable_timeout'] : []),
             // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
             ...(contradicted ? ['settlement.contradicted'] : []),
             ...earlier,

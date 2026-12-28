@@ -355,7 +355,9 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
    * lock); `journal_unavailable` when the journal can't take the decision (a D9
    * cause, a newer generation, a durable wait that timed out, a failed journal;
    * draft 2.7, 1.7 part 3), the hold unchanged; an error when the store refuses
-   * it otherwise.
+   * it otherwise. A batch whose durable wait timed out may still land. It needs
+   * nothing then: none of these starts a run or charges usage, and the hold is
+   * as the approver decided.
    */
   const commitDecision = async (
     batch: CommitBatch,
@@ -463,7 +465,8 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       case 'retry':
         return undefined;
       case 'refuse':
-        // The journal couldn't take the run's reservation: nothing is written, the hold stays pending (draft 2.7).
+        // The journal couldn't take the run's reservation: the hold stays pending (draft 2.7), or, if the batch lands
+        // late, ends as never sent (`src/approvals/run.ts`).
         if (verdict.reason === 'journal_unavailable') return JOURNAL_UNAVAILABLE;
         return refused(verdict.reason, verdict.rule, { ...ctx, hold, decision: 'approve' });
       case 'started':

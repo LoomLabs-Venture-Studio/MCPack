@@ -172,6 +172,11 @@ export interface RunReservation {
   readonly approval: ApprovalEvidence;
   /** The hold's content hash: what the run's `authorized` record carries as `argHash` (contracts draft §5.1). */
   readonly contentHash: KeyedDigest;
+  /**
+   * Called when the batch reaches the disk after the run was refused because its durable wait timed out: the run never
+   * starts, so this settles what the batch recorded. Never rejects; shutdown waits for it, and before it for the batch.
+   */
+  landedLate(): Promise<unknown>;
 }
 
 /**
@@ -1399,7 +1404,14 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       run === undefined ? () => landedLate(ring, call, opKey, argHash, op.planId) : undefined,
     );
     const answer = await (queuedOnly ? committed.queued : committed.durable);
-    if (!answer.ok) return reserveRefusal(answer.conflict, opKey);
+    if (!answer.ok) {
+      // A run's start that may still land: whoever approved it is told that it wasn't taken.
+      if (run !== undefined && answer.conflict === 'durable_timeout') {
+        const settled = committed.late.then((ended) => (ended.ok ? run.landedLate() : undefined)).then(ignore, ignore);
+        opts.track?.(settled);
+      }
+      return reserveRefusal(answer.conflict, opKey);
+    }
     return {
       kind: 'reserved',
       timeoutMs: rule?.handlerTimeoutMs,

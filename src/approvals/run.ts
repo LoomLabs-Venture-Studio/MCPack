@@ -56,6 +56,14 @@
  * the call, RA-5), and a `hold.decided` event. A conflict starts again from
  * check 1.
  *
+ * **A start batch that isn't on disk within the durable wait** refuses the
+ * decision (`journal_unavailable`), and nothing is dispatched. It may still
+ * land. This copy then settles the run at once as never sent, and never starts
+ * it: whoever decided was told that the decision wasn't taken, and the checks
+ * are old by then. If the copy dies first, the sweep marks the execution
+ * `uncertain` at its deadline. A batch that never lands leaves the hold as it
+ * was.
+ *
  * **The run** has no caller connection and no caller token: a build-mode
  * handler gets the stored principal and role, `trigger: 'approval'`, the
  * hold, execution and decision IDs, the attempt, and the hold's idempotency
@@ -70,7 +78,7 @@
  * | a result | `completed`, stored | `completed`, stored |
  * | a tool error result | `failed`, stored, usage released | `uncertain` (`tool_error`), stored for the operator, a dead letter |
  * | no answer in the handler timeout | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`handler_timeout`), still reserved, a dead letter |
- * | never sent: an HTTP upstream's call that didn't leave the gate (21B, `isNotSent`) | `failed` with `notSent`, usage released; the hold follows the run before it | the same: no dead letter for this run |
+ * | never sent: an HTTP upstream's call that didn't leave the gate (21B, `isNotSent`), or a start batch that landed late | `failed` with `notSent`, usage released; the hold follows the run before it | the same: no dead letter for this run |
  * | no answer at all: the connection to the tool lost mid-call, or another failure MCPack made itself (20-FIX-3, `isNoAnswer`) | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`lost_reply`), still reserved, a dead letter |
  *
  * A result that comes after the timeout settles that execution through the
@@ -117,6 +125,9 @@ export const RUN_DEADLINE_MARGIN_MS = 5_000;
 
 /** The fixed text stored for a `sideEffects: 'none'` run that never answered. */
 export const RUN_FAILED_TEXT = 'Failed: the tool did not answer. It declares no side effects, so nothing changed.';
+
+/** Why a run whose start batch landed late was never sent, as `NOT_SENT_WORDS` says it for an upstream's reasons. */
+const STARTED_LATE_WORDS = 'the approval reached the disk too late';
 
 /**
  * What a run's handler is told besides the call (ADR-003 §5.4; QA L12).
@@ -419,6 +430,13 @@ export function createRunner(opts: RunnerOptions): Runner {
       ...(input.decided === undefined ? {} : { decided: input.decided }),
       executions: [...record.executions, execution],
     };
+    const run: RunContext = Object.freeze({
+      holdId,
+      executionId,
+      attempt: execution.attempt,
+      idempotencyKey: stored.idempotencyKey,
+      decisionId: input.decisionId,
+    });
     const outcome = await quotas.reserveRun(staged, read.snapshot, {
       parts: {
         expect: { ...input.parts.expect, [hold.key]: hold.version },
@@ -441,6 +459,7 @@ export function createRunner(opts: RunnerOptions): Runner {
       holdId,
       approval: input.approval,
       contentHash: record.contentHash,
+      landedLate: () => settle(run, execution, rule?.sideEffects ?? 'once', { kind: 'started_late' }),
     });
     if (typeof outcome !== 'object' || outcome.kind === 'retry') return { kind: 'retry' };
     if (outcome.kind === 'refused') {
@@ -448,8 +467,8 @@ export function createRunner(opts: RunnerOptions): Runner {
       if (outcome.rule === 'plan.expired_at_commit') return { kind: 'retry' };
       if (outcome.rule === 'record_too_large') return { kind: 'refuse', reason: 'record_too_large', rule: 'record_too_large' };
       // The journal couldn't take the reservation (a D9 cause, a newer generation, a durable wait that timed out, a failed
-      // journal; draft 2.7's table): nothing runs and nothing is thrown. A start batch that lands late leaves an executing
-      // hold with nothing running, which the sweep marks `uncertain` at its deadline.
+      // journal; draft 2.7's table): nothing runs and nothing is thrown. A start batch that lands late is settled as never
+      // sent (`landedLate`); if this copy dies first, the sweep marks the execution `uncertain` at its deadline.
       if (JOURNAL_RULES.has(outcome.rule)) return { kind: 'refuse', reason: 'journal_unavailable', rule: outcome.rule };
       throw new Error('MCPack: the approval could not be recorded: the state store refused it.');
     }
@@ -457,22 +476,19 @@ export function createRunner(opts: RunnerOptions): Runner {
       kind: 'go',
       staged,
       execution,
-      run: Object.freeze({
-        holdId,
-        executionId,
-        attempt: execution.attempt,
-        idempotencyKey: stored.idempotencyKey,
-        decisionId: input.decisionId,
-      }),
+      run,
     };
   };
 
-  /** Settle one execution and its operation in one durable batch, by the tool's `sideEffects`. */
+  /**
+   * Settle one execution and its operation in one durable batch, by the tool's `sideEffects`. `started_late`: its start
+   * batch landed after the decision was refused, so it was never dispatched.
+   */
   const settle = async (
     run: RunContext,
     execution: StoredExecution,
     sideEffects: NormalisedToolRule['sideEffects'],
-    settlement: Settlement,
+    settlement: Settlement | { readonly kind: 'started_late' },
   ): Promise<CallToolResult | undefined> => {
     const now = opts.now();
     const none = sideEffects === 'none';
@@ -484,6 +500,8 @@ export function createRunner(opts: RunnerOptions): Runner {
     // error: a lost reply (20-FIX-3).
     const answered = (settlement.kind === 'result' || settlement.kind === 'late') && !isNoAnswer(settlement.result);
     const reason = settlement.kind === 'result' ? isNotSent(settlement.result) : undefined;
+    const startedLate = settlement.kind === 'started_late';
+    const unsent = startedLate ? STARTED_LATE_WORDS : reason === undefined ? undefined : NOT_SENT_WORDS[reason];
     const httpStatus = settlement.kind === 'result' ? httpStatusOf(settlement.result) : undefined;
     if (answered) {
       result = settlement.result;
@@ -495,12 +513,12 @@ export function createRunner(opts: RunnerOptions): Runner {
         outcome = 'uncertain';
         errorClass = 'tool_error';
       }
-    } else if (reason !== undefined) {
+    } else if (unsent !== undefined) {
       // Never sent (21B draft 3.4): this execution can't have run, whatever the tool's side effects. The text is stored
       // only for a hold with no other run, in the batch that gives the usage back.
       outcome = 'failed';
       usage = 'release';
-      const text = `Not run: ${NOT_SENT_WORDS[reason]}. Nothing was sent, and its usage was given back. This approval is used up: call the tool again to ask for a new one.`;
+      const text = `Not run: ${unsent}. Nothing was sent, and its usage was given back. This approval is used up: call the tool again to ask for a new one.`;
       result = { content: [{ type: 'text', text: `${text} (decision ${run.decisionId})` }], isError: true };
     } else if (none) {
       // A read that never answered changed nothing: failed, released, never a dead letter (GN-4).
@@ -547,7 +565,8 @@ export function createRunner(opts: RunnerOptions): Runner {
           decisionId: run.decisionId,
           late,
           ...(answered ? {} : { noAnswer: true }),
-          ...(reason === undefined ? {} : { notSent: true as const }),
+          ...(unsent === undefined ? {} : { notSent: true as const }),
+          ...(startedLate ? { startedLate: true as const } : {}),
           ...(httpStatus === undefined ? {} : { httpStatus }),
           now,
         }),

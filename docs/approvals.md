@@ -129,9 +129,24 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | 405, 413, 415 | Wrong method; body too large (`attestation_too_large` and `record_too_large` are 413 too); not `application/json` |
 | 409 | `already_decided`, `stale_statement`, `stale_execution`, `attempt_limit`; `watch_mode` (a watch copy approves nothing: its approver listener never listens, so this reaches only an API you serve over its queue) |
 | 410 | `expired`, `request_deleted` |
-| 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable` (the server's clock went backwards), or a store failure (`unavailable`): retry later; the hold stays pending |
+| 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable` (the server's clock went backwards), or a store failure (`unavailable`): retry later; the hold stays pending. `journal_unavailable`: the journal couldn't take the decision in time; [look at the hold](#after-a-503-journal_unavailable) before you decide again |
 
-A refusal's body is `{ "ok": false, "reason": "…" }`; the listener's own refusals are `{ "error": "…" }`.
+A refusal's body is `{ "ok": false, "reason": "…" }`; the listener's own refusals, and `journal_unavailable`, are `{ "error": "…" }`.
+
+### After a 503 `journal_unavailable`
+
+Usually nothing was recorded, and the hold is as it was. But when the disk or the write lock held the decision up for longer than `journal.durableWaitTimeoutMs`, it may still be recorded after the answer. **An approval recorded that late never runs the tool**, unless the approver decides again and that decision is taken. Get the hold before you decide again:
+
+| Status | What it means |
+|---|---|
+| `pending` | The decision isn't recorded, or not yet. Decide again. If the first decision is recorded meanwhile, it wins: the same decision again gets the hold's status, another one `already_decided`. |
+| `executing` | An approval was recorded or is about to be: yours, too late to run, or another approver's, which is running. Get the hold again in a few seconds; it can still go back to `pending`. |
+| `failed` | Your approval was recorded too late. The tool was not called, and the usage is given back. The approval is used up: the agent has to ask again. If the copy stops before this is on disk, the hold becomes `uncertain` instead, still charged. (`failed` is also how another approver's run ends when a tool without side effects returns an error. The view doesn't tell the two apart; the hold's `completed` evidence record has `call.not_sent` when nothing was sent.) |
+| `denied`, `refused`, or `approved` for a plan | The decision was recorded, or is about to be. Until it is on disk, a crash of the copy that took it can put the hold back to `pending`, where another approver can approve it; deciding again can already answer with this status in that time. Get the hold again after a while: once the disk or the lock is free again and the status is still this, it stands. |
+| `completed` | Another approver's approval ran. |
+| `uncertain` | The copy that took the approval stopped before it could settle it, or another approver's run has no known outcome. It is a [dead letter](#dead-letters-and-the-override-role). |
+
+The same goes for a dead-letter action. `settle_done` or `settle_not_done` recorded late stands. A `redispatch` recorded late doesn't run: the hold is the same dead letter again, and the same operator can run it again.
 
 **Attestations** are optional and opaque: base64url, at most 4 KiB, recorded unchanged in the approval's evidence and never verified by MCPack (TM-67). A screen should show one as unverified. To bind a signature to one decision rather than to the statement (which an approval and a denial share), sign the decision's `SignedAction`; its digest is recorded as `actionDigest`.
 
@@ -246,7 +261,7 @@ rulebook: {
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
 - **After the tool server or its credential changed,** a `ProofVerifier` may look at the new account, find nothing and confirm wrongly. Check the old account, and settle with the override if in doubt.
 - **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold.
-- **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify an HTTP tool server, the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.
+- **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify an HTTP tool server, or a `redispatch` is [recorded too late](#after-a-503-journal_unavailable), the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.
 - **`httpStatus` on an execution** is the HTTP status the tool server answered with instead of a result. It doesn't prove that nothing happened: a gateway can send one after the work was done.
 
 Each action carries the hold's `statementDigest` and the execution it acts on: a digest that no longer matches is refused (`stale_statement`), and so is an execution that is no longer the one to act on (`stale_execution`). The `DeadLetterView` (the request, the caller, the execution history and the idempotency key) is served only to the tool's dead-letter roles, in their tenant.

@@ -465,7 +465,7 @@ const JOURNAL_UNAVAILABLE = Object.freeze({ ok: false as const, reason: 'journal
  * durable wait that timed out and a newer generation's fence (21A-08b; draft
  * 2.7's table): the queue and the dead-letter actions answer `journal_unavailable`
  * themselves for every such conflict, the decision unchanged (it may still land,
- * as a run's start batch may; the sweep settles what that leaves). Reads pass through.
+ * as a run's start batch may; the runner settles that as never sent). Reads pass through.
  *
  * @since v2.0 (Phase 19)
  */
