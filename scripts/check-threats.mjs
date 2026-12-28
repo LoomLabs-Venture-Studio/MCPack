@@ -4,8 +4,12 @@
  * against the repository. It fails (exit 1) when:
  *
  * - a threat of the threat model (`16-THREAT-MODEL.md` section 2) or of the 21B
- *   contracts (section 9) has no row, or an ID has two rows;
- * - a row names a test that doesn't exist, is skipped or is a `todo`;
+ *   contracts (section 9) has no row, or an ID has two rows, however the
+ *   second one is spaced, padded or set in bold;
+ * - a row names a test that doesn't exist, or that never proves anything
+ *   because of the test or a `describe` around it: `skip`, `todo`, `fails`
+ *   (it passes when its body fails), or a `skipIf` or `runIf` whose condition
+ *   is a constant;
  * - a row names a limit whose words aren't in the public docs (`README.md`,
  *   `CHANGELOG.md`, `docs/`);
  * - a row names a source file that doesn't exist;
@@ -13,12 +17,16 @@
  *   reason, or a `planned` row no planned test ID known to the 21B contracts;
  * - the counts at the top of the list aren't the counts of its rows.
  *
+ * A named test under a `skipIf` or `runIf` with a real condition (a platform)
+ * is listed as conditional and doesn't fail: some job must meet the condition.
+ *
  * A pass means that what the list points at exists. It doesn't mean that a
- * test proves its row: a person or an agent has to read the test for that.
+ * test proves its row: a person or an agent has to read the test for that. Nor
+ * does it see a `skip()` called, or a `return`, inside a test's body.
  *
  *   node scripts/check-threats.mjs              the checks above; open rows are listed
  *   node scripts/check-threats.mjs --release    also fails while a row is planned or open
- *   node scripts/check-threats.mjs --self-test  breaks a copy of the list in each way; each must fail
+ *   node scripts/check-threats.mjs --self-test  breaks a copy of the list, or of a named test, in each way; each must fail
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
@@ -49,51 +57,143 @@ function section(text, start) {
   return end < 0 ? rest : rest.slice(0, end);
 }
 
-/** Every `it`, `test` and `describe` title of a test file, as the parser sees it (a commented-out test isn't one). */
-const titlesByFile = new Map();
-function titlesOf(file) {
-  const known = titlesByFile.get(file);
-  if (known !== undefined) return known;
+/**
+ * The value of a condition that can't change between runs, as `{ value }`; undefined when it can. A `const` of the same
+ * file is followed; anything imported, called or read from `process` counts as able to change.
+ */
+function constantOf(node, consts, depth = 0) {
+  if (node === undefined) return { value: undefined };
+  if (depth > 20) return undefined;
+  const of = (inner) => constantOf(inner, consts, depth + 1);
+  if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) return of(node.expression);
+  if (node.kind === ts.SyntaxKind.TrueKeyword) return { value: true };
+  if (node.kind === ts.SyntaxKind.FalseKeyword) return { value: false };
+  if (node.kind === ts.SyntaxKind.NullKeyword) return { value: null };
+  if (ts.isStringLiteralLike(node)) return { value: node.text };
+  if (ts.isNumericLiteral(node)) return { value: Number(node.text) };
+  if (ts.isVoidExpression(node)) return { value: undefined };
+  if (ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return { value: true };
+  if (ts.isIdentifier(node)) {
+    if (node.text === 'undefined') return { value: undefined };
+    const declared = consts.get(node.text);
+    return declared === undefined ? undefined : of(declared);
+  }
+  if (ts.isPrefixUnaryExpression(node)) {
+    const operand = of(node.operand);
+    if (operand === undefined) return undefined;
+    return { value: node.operator === ts.SyntaxKind.ExclamationToken ? !operand.value : Number(operand.value) };
+  }
+  if (ts.isBinaryExpression(node)) {
+    const [left, right] = [of(node.left), of(node.right)];
+    const either = (absorbs) => [left, right].find((side) => side !== undefined && Boolean(side.value) === absorbs);
+    switch (node.operatorToken.kind) {
+      case ts.SyntaxKind.BarBarToken:
+        return either(true) ?? (left && right);
+      case ts.SyntaxKind.AmpersandAmpersandToken:
+        return either(false) ?? (left && right);
+      case ts.SyntaxKind.EqualsEqualsEqualsToken:
+      case ts.SyntaxKind.EqualsEqualsToken:
+        return left && right && { value: left.value === right.value };
+      case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+      case ts.SyntaxKind.ExclamationEqualsToken:
+        return left && right && { value: left.value !== right.value };
+      default:
+        return left && right && { value: true };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Every `it`, `test` and `describe` title in a test file's text, as the parser sees it (a commented-out test isn't one).
+ * `off` says why a test proves nothing, `when` the conditions it runs under; both include those of the `describe`s around it.
+ */
+function titlesIn(file, text) {
   const titles = [];
-  const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.ES2022, true);
-  /** `it.each(rows)` → ['it', 'each']; undefined when the call isn't a test's. */
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true);
+  /** Each `const` with a value; a name declared twice is followed nowhere. */
+  const consts = new Map();
+  const declare = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined && node.parent.flags & ts.NodeFlags.Const) {
+      consts.set(node.name.text, consts.has(node.name.text) ? undefined : node.initializer);
+    }
+    ts.forEachChild(node, declare);
+  };
+  declare(source);
+  /** `it.skipIf(c).each(rows)` → [{ name: 'it' }, { name: 'skipIf', call }, { name: 'each', call }]; undefined when the call isn't a test's. */
   const chainOf = (node) => {
-    if (ts.isIdentifier(node)) return ['it', 'test', 'describe'].includes(node.text) ? [node.text] : undefined;
-    if (ts.isPropertyAccessExpression(node)) return chainOf(node.expression)?.concat(node.name.text);
-    if (ts.isCallExpression(node) || ts.isTaggedTemplateExpression(node)) return chainOf(node.expression ?? node.tag);
+    if (ts.isIdentifier(node)) return ['it', 'test', 'describe'].includes(node.text) ? [{ name: node.text }] : undefined;
+    if (ts.isPropertyAccessExpression(node)) return chainOf(node.expression)?.concat({ name: node.name.text });
+    if (ts.isTaggedTemplateExpression(node)) return chainOf(node.tag);
+    if (ts.isCallExpression(node)) {
+      const chain = chainOf(node.expression);
+      return chain?.with(-1, { ...chain.at(-1), call: node });
+    }
     return undefined;
   };
-  const visit = (node, skipped) => {
-    let off = skipped;
+  const visit = (node, outer) => {
+    let { off, when } = outer;
     if (ts.isCallExpression(node)) {
       const title = node.arguments[0];
       const chain = chainOf(node.expression);
       if (chain !== undefined && title !== undefined && (ts.isStringLiteralLike(title) || ts.isTemplateExpression(title))) {
-        off ||= chain.includes('skip') || chain.includes('todo');
-        titles.push({ title: flat(ts.isStringLiteralLike(title) ? title.text : title.head.text), skipped: off });
+        for (const { name, call } of chain) {
+          if (name === 'skip' || name === 'todo') off ??= 'the test is skipped';
+          if (name === 'fails') off ??= 'the test is expected to fail';
+          if (name === 'skipIf' || name === 'runIf') {
+            const condition = call?.arguments[0];
+            const written = `${name}(${flat(condition?.getText(source) ?? '')})`;
+            if (constantOf(condition, consts) !== undefined) off ??= `the test's condition never changes, ${written}`;
+            else when = [...when, written];
+          }
+        }
+        // The same as options: `it(title, { fails: true }, f)`.
+        const options = node.arguments[1];
+        for (const option of options !== undefined && ts.isObjectLiteralExpression(options) ? options.properties : []) {
+          const name = option.name?.getText(source);
+          const value = ts.isPropertyAssignment(option) ? constantOf(option.initializer, consts) : undefined;
+          if (['skip', 'todo', 'fails'].includes(name) && !(value !== undefined && !value.value)) {
+            off ??= name === 'fails' ? 'the test is expected to fail' : 'the test is skipped';
+          }
+        }
+        titles.push({ title: flat(ts.isStringLiteralLike(title) ? title.text : title.head.text), off, when });
       }
     }
-    ts.forEachChild(node, (child) => visit(child, off));
+    ts.forEachChild(node, (child) => visit(child, { off, when }));
   };
-  visit(source, false);
-  titlesByFile.set(file, titles);
+  visit(source, { off: undefined, when: [] });
   return titles;
+}
+
+/** {@link titlesIn} of each file read so far. */
+const titlesByFile = new Map();
+function titlesOf(file) {
+  if (!titlesByFile.has(file)) titlesByFile.set(file, titlesIn(file, read(file)));
+  return titlesByFile.get(file);
+}
+
+/** The ID in a table line's first cell, whatever its spacing, padding or emphasis; undefined for any other line. */
+function idOf(line) {
+  const cells = line.trim().replace(/^\|/, '').split('|');
+  const id = /^TM-0*(\d+)$/i.exec(cells[0].replace(/<[^>]*>|\]\([^)]*\)|[\s*_`~[\]]/g, ''));
+  return cells.length > 1 && id !== null ? `TM-${id[1].padStart(2, '0')}` : undefined;
 }
 
 /** The rows of the list: `| TM-nn | threat | what stops it | code | proof | checked | status |`. */
 function rowsOf(list) {
   return list
     .split('\n')
-    .filter((line) => /^\| TM-\d+ \|/.test(line))
+    .filter((line) => idOf(line) !== undefined)
     .map((line) => {
-      const cells = line.split('|').slice(1, -1).map((cell) => cell.trim());
-      const [id, threat, stops, code, proof, checked, status] = cells;
+      const cells = line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
+      const [, threat, stops, code, proof, checked, status] = cells;
+      const id = idOf(line);
       return { id, threat, stops, code, proof, checked, status, cells: cells.length };
     });
 }
 
-/** Everything wrong with `list`, one line each. */
-function problemsOf(list, release) {
+/** Everything wrong with `list`, one line each; `conditional` gets a line for each named test that runs only under a condition. */
+function problemsOf(list, release, conditional = []) {
   const problems = [];
   const rows = rowsOf(list);
   const byId = new Map();
@@ -135,7 +235,11 @@ function problemsOf(list, release) {
         tests += 1;
         const found = titlesOf(file).filter(({ title }) => title.startsWith(words));
         if (found.length === 0) bad(`no such test: ${file} › ${JSON.stringify(words)}`);
-        else if (found.every(({ skipped }) => skipped)) bad(`the test is skipped: ${file} › ${JSON.stringify(words)}`);
+        else if (found.every(({ off }) => off !== undefined)) bad(`${found[0].off}: ${file} › ${JSON.stringify(words)}`);
+        else if (found.every(({ off, when }) => off !== undefined || when.length > 0)) {
+          const { when } = found.find(({ off }) => off === undefined);
+          conditional.push(`${id} ${file} › ${JSON.stringify(words)}: ${when.join(', ')}`);
+        }
       } else if (/^(README\.md|CHANGELOG\.md|docs\/.*\.md)$/.test(file)) {
         limits += 1;
         if (!flat(read(file)).includes(words)) bad(`the docs don't say it: ${file} › ${JSON.stringify(words)}`);
@@ -173,7 +277,10 @@ function problemsOf(list, release) {
 
 const countsOf = (rows) => Object.fromEntries(STATUSES.map((status) => [status, rows.filter((row) => row.status === status).length]));
 
-/** Breaks a copy of the list in each way the checks are for; each copy must fail with its own problem. */
+/**
+ * Breaks a copy of the list, or of a test it names, in each way the checks are for; each copy must fail with its own
+ * problem. A real condition is the one case that must pass, and be listed.
+ */
 function selfTest(list) {
   const lines = list.split('\n');
   const rowWith = (status, pattern = /./) =>
@@ -196,12 +303,55 @@ function selfTest(list) {
   if (planned !== undefined) {
     cases.push(['an unknown planned test', swap(planned, planned.replace(/HU-[A-Z]\d+|TU-\d+/, 'HU-Z99')), /: HU-Z99 isn't a test/m]);
   }
+  const id = idOf(covered);
+  for (const [how, second] of [
+    ['without a space', covered.replace(`| ${id} |`, `|${id} |`)],
+    ['with more spaces', covered.replace(`| ${id} |`, `  |  ${id}  |`)],
+    ['in bold', covered.replace(`| ${id} |`, `| **${id}** |`)],
+    ['as a link', covered.replace(`| ${id} |`, `| [${id}](#top) |`)],
+    ['without its first bar', covered.replace(`| ${id} |`, `${id} |`)],
+    ['with a zero before it', covered.replace(`| ${id} |`, `| ${id.replace('-', '-0')} |`)],
+  ]) {
+    cases.push([`a second row, its ID ${how}`, swap(covered, `${covered}\n${second}`), new RegExp(`^${id}: two rows$`, 'm')]);
+  }
   let failed = 0;
-  for (const [name, broken, expected] of cases) {
-    const caught = broken !== list && expected.test(problemsOf(broken, false).join('\n'));
+  const say = (caught, name) => {
     if (!caught) failed += 1;
     console.log(`${caught ? 'caught' : 'MISSED'}: ${name}`);
+  };
+  for (const [name, broken, expected] of cases) say(broken !== list && expected.test(problemsOf(broken, false).join('\n')), name);
+
+  // The same for the first test the row names: its file as it would be with only that test, written this way.
+  const [, file, words] = /`([^`]*test\/[^`]+\.ts)` › "([^"]+)"/.exec(covered);
+  const sources = [
+    ['skip', 'it.skip(T, f)', 'the test is skipped'],
+    ['todo', 'it.todo(T)', 'the test is skipped'],
+    ['fails', 'it.fails(T, f)', 'the test is expected to fail'],
+    ['fails.each', 'it.fails.each([1])(T, f)', 'the test is expected to fail'],
+    ['fails around it', "describe.fails('d', () => { it(T, f); })", 'the test is expected to fail'],
+    ['the option fails', 'it(T, { fails: true }, f)', 'the test is expected to fail'],
+    ['skipIf(true)', 'it.skipIf(true)(T, f)', "the test's condition never changes"],
+    ['skipIf(true).each', 'it.skipIf(true).each([1])(T, f)', "the test's condition never changes"],
+    ['skipIf(true) around it', "describe.skipIf(true)('d', () => { it(T, f); })", "the test's condition never changes"],
+    ['runIf(false)', 'it.runIf(false)(T, f)', "the test's condition never changes"],
+    ['runIf(false) around it', "describe.runIf(false)('d', () => { it(T, f); })", "the test's condition never changes"],
+    ['a constant with a name', 'const OFF = !0; it.skipIf(OFF)(T, f)', "the test's condition never changes"],
+    ['a platform or true', "it.skipIf(process.platform === 'win32' || true)(T, f)", "the test's condition never changes"],
+  ];
+  const real = titlesOf(file);
+  const withSource = (text) => {
+    titlesByFile.set(file, titlesIn(file, text.replace(/\bT\b/, () => JSON.stringify(words))));
+    const conditional = [];
+    const problems = problemsOf(list, false, conditional).filter((line) => line.endsWith(`${file} › ${JSON.stringify(words)}`));
+    return { problems, conditional: conditional.filter((line) => line.startsWith(`${id} ${file} › ${JSON.stringify(words)}: `)) };
+  };
+  for (const [name, text, why] of sources) say(withSource(text).problems.some((line) => line.startsWith(`${id}: ${why}`)), `a named test under ${name}`);
+  for (const text of ["it.skipIf(process.platform === 'win32')(T, f)", "describe.runIf(process.platform === 'linux')('d', () => { it(T, f); })"]) {
+    const { problems, conditional } = withSource(text);
+    say(problems.length === 0 && conditional.length === 1, `a platform condition, ${text.slice(0, text.indexOf('('))}: listed, not refused`);
   }
+  say(withSource('it(T, f)').problems.length === 0 && withSource('it(T, f)').conditional.length === 0, 'a plain test: neither listed nor refused');
+  titlesByFile.set(file, real);
   return failed;
 }
 
@@ -212,12 +362,14 @@ if (unknown !== undefined) {
   process.exitCode = 2;
 } else {
   const list = read(LIST);
-  const problems = problemsOf(list, args.includes('--release'));
+  const conditional = [];
+  const problems = problemsOf(list, args.includes('--release'), conditional);
   const rows = rowsOf(list);
   const counts = countsOf(rows);
   for (const { id, status, threat } of rows) {
     if (status === 'planned' || status === 'open') console.log(`${status}: ${id} ${threat}`);
   }
+  for (const line of conditional) console.log(`conditional: ${line}`);
   console.log(`check-threats: ${rows.length} threats: ${STATUSES.map((status) => `${counts[status]} ${status}`).join(', ')}.`);
   for (const problem of problems) console.error(`FAIL ${problem}`);
   if (problems.length > 0) process.exitCode = 1;
