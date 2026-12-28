@@ -14,6 +14,8 @@
  *   before the write, alone decides between *not sent*
  *   ({@link UpstreamNotSentError}) and *unknown* ({@link UpstreamUnknownError});
  * - follows no redirect, repeats no request and reuses no connection;
+ * - ends the server's session with one `DELETE` when it is told to, and
+ *   opens no other: that is the backend's part (`http-sessions.ts`);
  * - checks every message from the server before the SDK's client sees it
  *   (`upstream-messages.ts`), and withholds one that repeats a credential or
  *   the session ID (`upstream-secrets.ts`);
@@ -41,7 +43,7 @@ import { UPSTREAM_MAX_MESSAGE_BYTES } from './upstream-stdio.js';
 
 /** Name lookup, TCP and TLS together. */
 export const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
-/** A cancel notice or a reply to the server in total, its connection included; also the body of a 2xx to a message without an answer. */
+/** A cancel notice, a reply to the server or the `DELETE` in total, its connection included; also the body of a 2xx to a message without an answer. */
 export const UPSTREAM_NOTICE_MS = 2_000;
 /** How much of that body is read. */
 export const UPSTREAM_NOTICE_BODY_BYTES = 64 * 1024;
@@ -59,9 +61,10 @@ const CIPHERS =
   'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:' +
   'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:' +
   'ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256';
+const CONTENT_TYPE: UpstreamHeader = { name: 'Content-Type', value: 'application/json' };
 /** Sent with every message; Node adds `Content-Length`, `Host` and `Connection`. */
 const OWN_HEADERS: readonly UpstreamHeader[] = [
-  { name: 'Content-Type', value: 'application/json' },
+  CONTENT_TYPE,
   { name: 'Accept', value: 'application/json, text/event-stream' },
   { name: 'Accept-Encoding', value: 'identity' },
   { name: 'User-Agent', value: 'mcpack' },
@@ -94,7 +97,7 @@ export interface UpstreamHttpOptions {
   readonly connectTimeoutMs?: number;
 }
 
-/** Why a message was never sent. The last two are for sessions, which this file doesn't have yet. */
+/** Why a message was never sent. The last two are the backend's: no session to send it on (`http-sessions.ts`). */
 export type NotSentReason = 'unreachable' | 'untrusted' | 'session' | 'tools_changed';
 
 /** No byte of the message was written. `code` is Node's error code, when Node gave one. */
@@ -136,7 +139,7 @@ interface ExchangeSettings extends Pick<UpstreamHttpOptions, 'allowPeer' | 'idle
   readonly deliver: (message: JSONRPCMessage) => void;
 }
 
-/** One message on a connection of its own. The first event that ends it wins; later ones do nothing. */
+/** One message, or the `DELETE`, on a connection of its own. The first event that ends it wins; later ones do nothing. */
 class Exchange {
   /** Resolves once the answer was delivered (to anything but a request: on any 2xx); rejects with one of this file's errors. */
   readonly done: Promise<void>;
@@ -159,16 +162,20 @@ class Exchange {
   private readonly connectTimer: NodeJS.Timeout;
   private idleTimer: NodeJS.Timeout | undefined;
 
-  /** `question` is the message if it has an answer. */
-  constructor(settings: ExchangeSettings, message: JSONRPCMessage, private readonly question?: JSONRPCRequest) {
-    this.#settings = settings;
+  /** `question` is the message if it has an answer. No message: the `DELETE` that ends the session. */
+  constructor(settings: ExchangeSettings, message: JSONRPCMessage | undefined, private readonly question?: JSONRPCRequest) {
+    // Without a body there is no `Content-Type`: some servers refuse an empty JSON body.
+    this.#settings =
+      message === undefined
+        ? { ...settings, request: { ...settings.request, method: 'DELETE' }, headers: settings.headers.filter((header) => header !== CONTENT_TYPE) }
+        : settings;
     this.done = new Promise((resolve, reject) => {
       this.settle = (error) => (error === undefined ? resolve() : reject(error));
     });
     this.connectTimer = setTimeout(() => this.fail(), settings.connectTimeoutMs);
     this.closed = new Promise((resolve) => {
       try {
-        this.body = JSON.stringify(message);
+        if (message !== undefined) this.body = JSON.stringify(message);
         this.#request = this.connect(resolve);
       } catch (error: unknown) {
         this.fail(error);
@@ -359,6 +366,7 @@ export class UpstreamHttpTransport implements Transport {
   private waitingLength = 0;
   private started = false;
   private closing: Promise<void> | undefined;
+  private ending: Promise<void> | undefined;
 
   constructor(options: UpstreamHttpOptions) {
     this.#settings = {
@@ -428,6 +436,31 @@ export class UpstreamHttpTransport implements Transport {
     return this.closing;
   }
 
+  /** Whether the server gave a session ID: every later request carries it. */
+  get hasSession(): boolean {
+    return this.#settings.secrets.hasSession;
+  }
+
+  /**
+   * Closes, and tells the server that its session is over, if it gave a session ID: with one `DELETE`, also when this is
+   * called again, within {@link UPSTREAM_NOTICE_MS} and whatever the answer is. Also after {@link close}, which sends none.
+   */
+  endSession(): Promise<void> {
+    this.ending ??= this.tellServer();
+    return this.ending;
+  }
+
+  private async tellServer(): Promise<void> {
+    const closed = this.close();
+    if (this.hasSession) await this.notify();
+    await Promise.all([closed, this.idle()]);
+  }
+
+  /** Resolves once no connection is open and no reply waits. It stops nothing: a cancel notice under way still goes out. */
+  async idle(): Promise<void> {
+    while (this.open.size > 0) await Promise.all([...this.open].map((exchange) => exchange.closed));
+  }
+
   private async stop(): Promise<void> {
     this.waiting.length = 0;
     const open = [...this.open];
@@ -439,7 +472,7 @@ export class UpstreamHttpTransport implements Transport {
     this.onclose?.();
   }
 
-  private exchange(message: JSONRPCMessage, request?: JSONRPCRequest): Exchange {
+  private exchange(message?: JSONRPCMessage, request?: JSONRPCRequest): Exchange {
     const exchange = new Exchange(this.#settings, message, request);
     this.open.add(exchange);
     void exchange.closed.then(() => this.open.delete(exchange));
@@ -478,8 +511,8 @@ export class UpstreamHttpTransport implements Transport {
     void this.reply(next.message);
   }
 
-  /** Sends a message whose failure changes nothing, within {@link UPSTREAM_NOTICE_MS}. */
-  private async notify(message: JSONRPCMessage): Promise<void> {
+  /** Sends a message, or without one the `DELETE`, whose failure changes nothing, within {@link UPSTREAM_NOTICE_MS}. */
+  private async notify(message?: JSONRPCMessage): Promise<void> {
     const sending = this.exchange(message);
     const limit = setTimeout(() => sending.fail(), UPSTREAM_NOTICE_MS);
     await sending.done.catch(() => {});

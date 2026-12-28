@@ -4,6 +4,10 @@
  * holds them, adds them to a request, and searches the server's messages for
  * them. They are in `#` fields, so printing it never shows them.
  *
+ * It serves one session, as its transport does. So a session's ID is searched
+ * for in that session's messages, for as long as a call runs there, and not
+ * in those of the session that replaced it.
+ *
  * The search finds the exact value inside one string or object key. It doesn't
  * find one that the server encodes, splits or reverses, one printed as a JSON
  * number, or the decoded name and password of a `Basic` credential.
@@ -62,24 +66,32 @@ function searchFor(value: string): (text: string) => boolean {
 
 export class UpstreamSecrets {
   readonly #headers: readonly UpstreamSecretHeader[];
+  /** One search for each credential. */
+  readonly #credentials: ReadonlyArray<(text: string) => boolean>;
   #session: string | undefined;
-  /** One search for each value. */
-  readonly #searches: Array<(text: string) => boolean>;
+  /** The search for the session ID, if it is long enough. */
+  #findsSession: ((text: string) => boolean) | undefined;
 
   constructor(headers: readonly UpstreamSecretHeader[]) {
     this.#headers = [...headers];
-    this.#searches = headers.map(({ value }) => searchFor(value));
+    this.#credentials = headers.map(({ value }) => searchFor(value));
   }
 
   /**
-   * Keeps the session ID; false, and nothing is kept, if it isn't 1 to 1,024 visible ASCII characters or contains a
-   * credential.
+   * Keeps the session ID, in place of an earlier one; false, and nothing changes, if it isn't 1 to 1,024 visible ASCII
+   * characters or contains a credential. It isn't compared with the earlier one: a server may give the same ID again, or
+   * a longer one that contains it.
    */
   keepSession(id: unknown): boolean {
-    if (typeof id !== 'string' || !SESSION_SHAPE.test(id) || this.areIn(id)) return false;
+    if (typeof id !== 'string' || !SESSION_SHAPE.test(id) || this.#credentials.some((finds) => finds(id))) return false;
     this.#session = id;
-    if (id.length >= SEARCHED_SESSION_MIN) this.#searches.push(searchFor(id));
+    this.#findsSession = id.length >= SEARCHED_SESSION_MIN ? searchFor(id) : undefined;
     return true;
+  }
+
+  /** Whether the server gave a session ID that was kept. */
+  get hasSession(): boolean {
+    return this.#session !== undefined;
   }
 
   /** Only for the step that writes the request: Node prints the headers a request has before it under `NODE_DEBUG`. */
@@ -108,7 +120,7 @@ export class UpstreamSecrets {
   }
 
   #isIn(text: string): boolean {
-    return this.#searches.some((finds) => finds(text));
+    return this.#credentials.some((finds) => finds(text)) || this.#findsSession?.(text) === true;
   }
 }
 
