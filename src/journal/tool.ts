@@ -102,6 +102,7 @@ import { initKeyFile } from '../keys/init.js';
 import { KEY_PURPOSES } from '../keys/provider.js';
 import { buildGateEvidence } from '../state/records.js';
 import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from './chain.js';
+import { journalLostMessage, KEPT_FILE } from './compaction.js';
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
 import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
@@ -891,7 +892,8 @@ export interface JournalVerifyJson {
   /**
    * The first damage, the discard list of a truncation after its `afterSeq`, and the list's digest; null when there is none.
    * For a batch of a newer format (`kind` `newer_format`, 21A §4) it is the newer-version text in `description` and nothing
-   * else to act on: no `discard` and no `discardDigest`.
+   * else to act on: no `discard` and no `discardDigest`. The same for an empty journal beside a `journal.kept`
+   * (`journal_lost`), with startup's refusal in `description`.
    */
   readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | JournalDamage | null;
   /** Every writer record in the valid batches read, in order (21A-10; §1.8). */
@@ -1010,17 +1012,28 @@ function verifyJson({ report, start, writers }: Verified): JournalVerifyJson {
     damage:
       report.damage === null
         ? null
-        : report.damage.kind === 'newer_format'
+        : report.discard === null
           ? report.damage
-          : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard! },
+          : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard },
     writers,
   };
 }
 
 /** Prints a newer format's refusal on stderr exactly as startup words it (no `mcpack:` prefix) and returns `code`. */
 function refuseNewer(ctx: Ctx, report: JournalReport, code: number): number {
-  ctx.io.stderr.write(`${forTerminal(report.message!)}\n`);
+  return refuseAsStartup(ctx, report.message!, code);
+}
+
+/** Prints a startup refusal on stderr, word for word, and returns `code`. */
+function refuseAsStartup(ctx: Ctx, message: string, code: number): number {
+  ctx.io.stderr.write(`${forTerminal(message)}\n`);
   return code;
+}
+
+/** An empty journal beside a kept file, which startup refuses: `verified` with that as its damage. */
+function lostJournal(verified: Verified): Verified {
+  const description = journalLostMessage(false);
+  return { ...verified, report: { ...verified.report, damage: { offset: 0, kind: 'journal_lost', batch: null, afterSeq: 0, description }, message: description } };
 }
 
 /** Whether the report stopped at a batch of a newer format (21A, §4): not damage, nothing to truncate or restore around. */
@@ -1130,8 +1143,8 @@ function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
 function verifyText(root: string, verified: Verified): string[] {
   const { report } = verified;
   const lines = [summaryLine(verified), ...verified.writers.map(writerLine)];
-  // A newer format goes to stderr in journalVerify, in place of the damage and option lines.
-  if (isNewerFormat(report)) return lines;
+  // A newer format, or a lost journal, goes to stderr in journalVerify, in place of the damage and option lines.
+  if (report.damage !== null && report.discard === null) return lines;
   if (report.damage === null) {
     lines.push('damage: none');
     if (report.tornTail !== null) {
@@ -1153,7 +1166,10 @@ function verifyText(root: string, verified: Verified): string[] {
 async function journalVerify(dir: string, json: boolean, checkpointsFile: string | undefined, ctx: Ctx): Promise<number> {
   const root = resolve(dir);
   const path = join(root, JOURNAL_FILE);
-  if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
+  const kept = await exists(ctx.ops, join(root, KEPT_FILE));
+  if (!(await exists(ctx.ops, path))) {
+    return kept ? refuseAsStartup(ctx, journalLostMessage(true), MCPACK_EXIT.invalid) : ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
+  }
   // The checkpoints first: each covers records already on disk, so the journal read after them holds all they name.
   let checkpoints: CheckpointsRead | undefined;
   if (checkpointsFile !== undefined) {
@@ -1172,11 +1188,12 @@ async function journalVerify(dir: string, json: boolean, checkpointsFile: string
     matcher = checkpoints === undefined ? undefined : new CheckpointMatcher(checkpoints.kept);
     verified = await verifyOnce(path, ctx.ops, matcher);
   }
+  if (kept && verified.report.bytes === 0) verified = lostJournal(verified);
   const compared = checkpoints === undefined ? undefined : compareCheckpoints(checkpoints, matcher!);
   if (json) ctx.io.stdout.write(`${asciiJson(compared === undefined ? verifyJson(verified) : { ...verifyJson(verified), checkpoints: compared })}\n`);
   else {
     for (const line of verifyText(root, verified)) ctx.out(line);
-    if (isNewerFormat(verified.report)) refuseNewer(ctx, verified.report, MCPACK_EXIT.invalid);
+    if (verified.report.damage !== null && verified.report.discard === null) refuseNewer(ctx, verified.report, MCPACK_EXIT.invalid);
     if (compared !== undefined) for (const line of checkpointsText(compared)) ctx.out(line);
   }
   return verified.report.damage === null && (compared?.divergence ?? null) === null ? MCPACK_EXIT.ok : MCPACK_EXIT.invalid;
@@ -1379,6 +1396,9 @@ async function restoreLocked(root: string, backup: string, yes: boolean, ctx: Ct
       `Restored: the journal is the backup's, seq ${seqRange(copied.start!.seq, report.headSeq)}` +
         `${current === null ? '' : `; the replaced journal is kept as ${kept}`}. Start the gate again.`,
     );
+    if (await exists(ops, join(root, KEPT_FILE))) {
+      ctx.out(`${KEPT_FILE} was left as it is: the next start deletes it only if nothing in it is lost with it, and says so if it stays for that reason.`);
+    }
     return MCPACK_EXIT.ok;
   } finally {
     if (!placed) await ops.unlink(temp).catch(() => undefined);

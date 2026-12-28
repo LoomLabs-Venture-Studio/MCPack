@@ -127,9 +127,15 @@ import {
   checkBeforeJournal,
   COMPACTION_KEY,
   JOURNAL_CHAIN_OPTIONS,
+  journalLostMessage,
   KEPT_FILE,
+  KEPT_FILE_UNKNOWN_LINE,
+  KEPT_FILE_UNRECORDED_LINE,
   keptFileDeadline,
   keptFileNotDeletedLine,
+  keptFileSetAsideLine,
+  keptFileStanding,
+  lostCompactionState,
   readCompactionRecord,
   readRetiredRecord,
   readWritersRecord,
@@ -141,7 +147,7 @@ import {
   WRITERS_KEY,
   WritersTally,
 } from './compaction.js';
-import type { CompactionStatus, CompactOptions, CompactOutcome, RetiredRecord, SnapshotDraft, SnapshotOnDisk } from './compaction.js';
+import type { CompactionStatus, CompactOptions, CompactOutcome, KeptFileStanding, OpeningRestatement, RetiredRecord, SnapshotDraft, SnapshotOnDisk } from './compaction.js';
 import { createFileDurably, linkDurably, renameDurably } from './dir.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps, JournalFailure } from './fileops.js';
@@ -420,8 +426,8 @@ export interface FileStateStore extends StateStore {
    * Delete the kept file of the compaction whose restatement is at
    * `expectedRestatementSeq`, and `fsync` the directory: under the write lock,
    * after catching up, and only while `mcpack/compaction` still names that
-   * compaction with `kept: null` (I-1, `compaction.ts`). False when there was
-   * none, or when the file is left for a newer compaction.
+   * compaction with `kept: null` (I-1, `compaction.ts`) and the file is that
+   * compaction's. False when there was none, or when the file is left.
    */
   deleteKeptFile(expectedRestatementSeq: number): Promise<boolean>;
   /** Free bytes on the journal's filesystem. */
@@ -1579,6 +1585,56 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   const keptPath = join(options.dir, KEPT_FILE);
 
+  /** The journal's first record when it opens with a compaction snapshot, else null. */
+  const openingRestatement = async (): Promise<OpeningRestatement | null> => {
+    const first = await readRecord(batches[0]!.offset, 0);
+    return first.kind === 'evidence' && first.record.seq > 1 ? (first.record as unknown as OpeningRestatement) : null;
+  };
+
+  /** What is known of the kept file (`compaction.ts`), or null without one; under the write lock, after catching up. */
+  const keptStanding = async (): Promise<KeptFileStanding | null> => {
+    if ((await inodeOf(keptPath)) === null) return null;
+    const hashAt = async (seq: number): Promise<string | null> => {
+      const batch = batches.find((b) => b.firstSeq <= seq && seq < b.firstSeq + b.count);
+      if (batch === undefined) return null;
+      const record = await readRecord(batch.offset, seq - batch.firstSeq);
+      return record.kind === 'evidence' ? record.record.hash : record.hash;
+    };
+    const record = readCompactionRecord(view.get(COMPACTION_KEY)?.value);
+    return keptFileStanding({ path: keptPath, fileOps, opening: await openingRestatement(), record, hashAt });
+  };
+
+  /**
+   * Startup's look at the kept file: deleted when that is known to lose nothing (`compaction.ts`; a crash after its
+   * record was cleared, a journal restored from it), else left, with one line. Resolves with the state records an
+   * accepted truncation cut with the compaction record, for the startup batch.
+   */
+  const startupKept = async (): Promise<readonly UnchainedRecord[]> => {
+    if (batches.length === 0) return [];
+    const standing = await keptStanding();
+    const record = readCompactionRecord(view.get(COMPACTION_KEY)?.value);
+    if (standing === 'settled' || (standing === 'in_journal' && record?.kept == null)) await removeDurably(keptPath);
+    const opening = record === undefined ? await openingRestatement() : null;
+    const lost = opening === null ? undefined : await lostCompactionState({ path: keptPath, fileOps, opening, standing });
+    if (lost?.recovered === true) log(KEPT_FILE_UNRECORDED_LINE);
+    else if (standing === 'unknown' || standing === 'unrecorded') log(KEPT_FILE_UNKNOWN_LINE);
+    return (lost?.records ?? []).filter((r) => r.kind === 'state' && !view.has(r.key));
+  };
+
+  /** Frees the kept name for a compaction: what is there is deleted as startup does, else renamed, never lost (`compaction.ts`). */
+  const freeKeptName = async (): Promise<void> => {
+    const standing = await keptStanding();
+    if (standing === null) return;
+    if (standing === 'settled' || standing === 'in_journal') {
+      await removeDurably(keptPath);
+      return;
+    }
+    let ms = (options.wallNow ?? Date.now)();
+    while ((await inodeOf(`${keptPath}-${ms}`)) !== null) ms += 1;
+    await renameDurably(fileOps, keptPath, `${keptPath}-${ms}`);
+    log(keptFileSetAsideLine(`${KEPT_FILE}-${ms}`));
+  };
+
   /** This copy's `writer` record (§2.3; ADR-001 §4.7 item 10). */
   const writerRecordNow = (now: number): UnchainedRecord => ({
     kind: 'writer',
@@ -1600,12 +1656,15 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     let failedOpen = true;
     try {
       await lockForStartup();
+      let bytes: number | null = null;
       try {
-        await fileOps.stat(path);
+        bytes = (await fileOps.stat(path)).size;
       } catch (err) {
         if (errorCode(err) !== 'ENOENT') throw err;
-        await fileOps.close(await createFileDurably(fileOps, path));
       }
+      // An empty journal beside a kept file was lost, not never written: refused before anything is changed.
+      if ((bytes ?? 0) === 0 && (await inodeOf(keptPath)) !== null) throw new Error(journalLostMessage(bytes === null));
+      if (bytes === null) await fileOps.close(await createFileDurably(fileOps, path));
       // 19-15, under the write lock (no compaction runs): a snapshot a crash left unrenamed, and a kept name a crash
       // left on the journal itself (between compaction's link and its rename, ADR-001 §4.6 step 2).
       await removeDurably(join(options.dir, SNAPSHOT_TEMP_FILE));
@@ -1665,8 +1724,6 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       }
       collecting = null;
       options.startupCheck?.verify({ status: result.status, headSeq: result.headSeq, evidenceSeq: result.evidenceSeq, ...(beforeJournal ? { beforeJournal } : {}) });
-      // A kept file no compaction waits for any more (a crash after its record was cleared): removed.
-      if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept == null) await removeDurably(keptPath);
 
       writerNumber = Math.max(result.maxWriter ?? 0, writers.maxWriter) + 1;
       if (writerNumber > MAX_WRITER) throw new Error('MCPack: the journal has run out of writer numbers; compact or restore it.');
@@ -1674,6 +1731,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       // Under the write lock nothing replaces the file, so the path's identity is the descriptor's.
       const id = stat(path);
       cursor = { fd, identity: { dev: id.dev, ino: id.ino }, offset: result.bytes, chain: result.chain };
+      const lost = await startupKept();
       writer = new JournalWriter({
         fileOps,
         cursor,
@@ -1706,7 +1764,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         },
       });
 
-      // The startup batch: the first checkpoint, a gap, this copy's writer record.
+      // The startup batch: the first checkpoint, a gap, what a truncation cut with the compaction record, this copy's writer record.
       const now = clock.now();
       const records: UnchainedRecord[] = [];
       if (result.status === 'empty') {
@@ -1716,6 +1774,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (gap !== null) {
         records.push({ kind: 'evidence', record: buildGateEvidence({ ts: now, decisionId: `gap_${randomId()}`, policyHash: options.policyHash, ...gap }) });
       }
+      records.push(...lost);
       // A startup switch writes its writer record last, once its announcement is acknowledged (ADR-004 decision 9).
       if (!switchPending) records.push(writerRecordNow(now));
       let startupFailure: EntryFailure | undefined;
@@ -1849,7 +1908,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept != null) return { done: false, reason: 'kept_waiting' };
     const chain = cursor!.chain;
     if (chain.head === null || chain.evidenceHead === null || recordsSinceSnapshot === 0) return { done: false, reason: 'nothing' };
-    await removeDurably(keptPath);
+    await freeKeptName();
     const head = { seq: chain.headSeq, hash: chain.head, evidenceSeq: chain.evidenceSeq, evidenceHash: chain.evidenceHead };
     const at = clock.now();
     // The kept file waits for the checkpoint store, and for the sink to have every evidence record it holds.
@@ -2196,6 +2255,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       const removed = await writer!.exclusive(async () => {
         const current = readCompactionRecord(view.get(COMPACTION_KEY)?.value);
         if (current?.restatementSeq !== expectedRestatementSeq || current.kept !== null) return false;
+        const standing = await keptStanding();
+        if (standing !== 'settled' && standing !== 'in_journal') return false;
         closeKeptReader();
         return removeDurably(keptPath);
       });

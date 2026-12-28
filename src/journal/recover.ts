@@ -144,11 +144,12 @@ export interface RecoveryResult extends JournalSummary {
 /**
  * What made a batch invalid: a header problem, a payload that runs past the
  * end of the file (`incomplete`), a payload problem, or a problem with the
- * batch's contents.
+ * batch's contents. `journal_lost` is `mcpack journal verify`'s only: an empty
+ * journal beside a kept file.
  *
  * @since v2.0 (Phase 19)
  */
-export type DamageKind = HeaderProblem | 'incomplete' | PayloadProblem | BatchProblem['kind'] | 'newer_format';
+export type DamageKind = HeaderProblem | 'incomplete' | PayloadProblem | BatchProblem['kind'] | 'newer_format' | 'journal_lost';
 
 /**
  * The first invalid batch of a journal that isn't a torn tail.

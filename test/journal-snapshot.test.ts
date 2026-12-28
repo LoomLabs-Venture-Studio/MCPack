@@ -16,7 +16,7 @@ import type { Checkpoint } from '../src/evidence/sink.js';
 import { catchUpFresh, catchUpLocked } from '../src/journal/catch-up.js';
 import type { CatchUpOptions, JournalCursor } from '../src/journal/catch-up.js';
 import { JournalChain, JournalChainError, prepareRecord } from '../src/journal/chain.js';
-import { COMPACTION_KEY, JOURNAL_CHAIN_OPTIONS, KEPT_FILE, readCompactionRecord, SNAPSHOT_TEMP_FILE } from '../src/journal/compaction.js';
+import { COMPACTION_KEY, JOURNAL_CHAIN_OPTIONS, KEPT_FILE, KEPT_FILE_UNRECORDED_LINE, readCompactionRecord, SNAPSHOT_TEMP_FILE } from '../src/journal/compaction.js';
 import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
@@ -396,17 +396,20 @@ describe("the store's own snapshot, damaged on disk", () => {
       const keys = await stateKeys(store, `${prefix}/`);
       expect(keys.length).toBeGreaterThan(200);
       expect(keys.length).toBeLessThan(KEYS);
-      const named = readCompactionRecord((await store.get(COMPACTION_KEY))?.value);
-      expect(named === undefined).toBe(prefix === 'aa');
+      // A compaction record cut with the snapshot's end is written again from the kept file (journal-kept.test.ts).
+      const recorded = prefix === 'zz';
+      expect(h.logs).toEqual(recorded ? [] : [KEPT_FILE_UNRECORDED_LINE]);
+      const named = readCompactionRecord((await store.get(COMPACTION_KEY))?.value)!;
+      expect(named.kept).toMatchObject({ restatementSeq: named.restatementSeq });
       expect(store.compactionStatus()).toMatchObject({
-        snapshotBytes: named === undefined ? 0 : refusal.damage.offset,
-        recordsSinceSnapshot: named === undefined ? expect.any(Number) : 2,
+        snapshotBytes: recorded ? refusal.damage.offset : 0,
+        recordsSinceSnapshot: recorded ? 2 : expect.any(Number),
       });
       await store.close();
       store = storeOf(h);
       await store.open();
       // The kept file settled, as the duty settles it: the snapshot's record again, still naming the end it lost.
-      if (named !== undefined) expect(await store.commit({ put: { [COMPACTION_KEY]: { ...named, kept: null } } })).toEqual({ ok: true });
+      expect(await store.commit({ put: { [COMPACTION_KEY]: { ...named, kept: null } } })).toEqual({ ok: true });
       await sinkCaughtUp(store);
       expect(await compactNow(store)).toMatchObject({ done: true });
       await store.close();

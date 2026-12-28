@@ -362,6 +362,7 @@ describe('compaction: the kept file', () => {
     const r = records[0]!;
     if (r.kind !== 'evidence') throw new Error('no restatement');
     cps.held.push({ v: 0, deployment: DEPLOYMENT, seq: r.record.seq, head: r.record.hash, evidenceSeq: r.record.evidenceSeq, evidenceHead: r.record.hash, policyHash: POLICY, setting: SETTING, ts: T0, prev: null } as unknown as Checkpoint);
+    const replaced = readFileSync(keptPath(h));
     await duty.tick();
     expect(existsSync(keptPath(h))).toBe(false);
     expect(readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.kept).toBeNull();
@@ -377,11 +378,12 @@ describe('compaction: the kept file', () => {
     expect((await again.get('k'))?.value).toBe(2);
     await again.close();
     // A kept file no record waits for (a crash after its record was cleared) is removed at startup too.
-    writeFileSync(keptPath(h), 'stale');
+    writeFileSync(keptPath(h), replaced);
     const third = storeOf(h);
     await third.open();
     expect(existsSync(keptPath(h))).toBe(false);
     await third.close();
+    expect(h.logs).toEqual([]);
   });
 
   it('CP-2: the drain reads evidence the sink hasn\'t acknowledged from the kept file, and the kept file stays until the sink has it', async () => {
@@ -650,8 +652,8 @@ describe('I-1: the kept file is deleted only by the compaction it belongs to', (
     heldAtUnlink = [];
     expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true, keptFile: false });
     expect(existsSync(keptPath(h))).toBe(false);
-    // Both of compaction's removals of the kept name (a stale one before the link, then its own after the rename) hold the lock.
-    expect(heldAtUnlink).toEqual(['exclusive', 'exclusive']);
+    // Compaction's own removal, after the rename, holds the lock.
+    expect(heldAtUnlink).toEqual(['exclusive']);
     await store.close();
   });
 
@@ -663,8 +665,8 @@ describe('I-1: the kept file is deleted only by the compaction it belongs to', (
     const resumed = deferred();
     let unlinks: number | null = null;
     fault.before('unlink', async (path) => {
-      // The second removal of the kept name in A's compaction: its own, after the rename.
-      if (path === keptPath(h) && unlinks !== null && ++unlinks === 2) {
+      // The removal of the kept name in A's compaction: its own, after the rename.
+      if (path === keptPath(h) && unlinks !== null && ++unlinks === 1) {
         reached.resolve();
         await resumed.promise;
       }
@@ -709,7 +711,7 @@ describe('I-1: the kept file is deleted only by the compaction it belongs to', (
     const fault = faultFs();
     let unlinks: number | null = null;
     fault.before('unlink', (path) => {
-      if (path === keptPath(h) && unlinks !== null && ++unlinks === 2) throw sysError('EIO', 'unlink');
+      if (path === keptPath(h) && unlinks !== null && ++unlinks === 1) throw sysError('EIO', 'unlink');
     });
     const store = storeOf(h, { fileOps: createFileOps(fault.raw) });
     await store.open();
