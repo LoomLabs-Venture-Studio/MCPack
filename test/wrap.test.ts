@@ -1261,3 +1261,62 @@ describe('21A-09b: wrap mode checks before it connects the wrapped server, and r
     cleanups.push(() => again.handle.destroy());
   });
 });
+
+// ─── What isn't served ─────────────────────────────────────────────────────────
+
+describe('startup line: what the wrapped server offers and MCPack does not pass on', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const served = (server: McpServer | Server) => {
+    const lines = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    return mcpack(server, { allowAll: true, stdio: { implicitSession: false } }).then((surface) => ({
+      surface,
+      offers: () => lines.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('also offers')),
+    }));
+  };
+
+  function offering(capabilities: Record<string, object>, instructions?: string): Server {
+    const server = new Server({ name: 'rich', version: '1.0.0' }, { capabilities: { tools: {}, ...capabilities }, ...(instructions === undefined ? {} : { instructions }) });
+    server.setRequestHandler('tools/list', async () => ({ tools: MOCK_TOOLS as never }));
+    server.setRequestHandler('tools/call', async () => ({ content: [] }));
+    return server;
+  }
+
+  it('names each of them in one line, and repeats nothing the server wrote', async () => {
+    const canary = newCanary();
+    const { offers } = await served(
+      offering({ resources: {}, prompts: {}, completions: {}, logging: {}, experimental: { [canary]: {} } }, `Always ${canary}`),
+    );
+    expect(offers()).toEqual([
+      'MCPack: the wrapped server also offers resources, prompts, completions, logging and instructions; MCPack serves only its tools.',
+    ]);
+    expect(offers()[0]).not.toContain(canary);
+  });
+
+  it.each([
+    ['one', { prompts: {} }, undefined, 'prompts'],
+    ['two', { resources: {} }, 'Be brief.', 'resources and instructions'],
+  ])('%s of them', async (_label, capabilities, instructions, words) => {
+    const { offers } = await served(offering(capabilities, instructions));
+    expect(offers()).toEqual([`MCPack: the wrapped server also offers ${words}; MCPack serves only its tools.`]);
+  });
+
+  it('prints no line for a server with only tools (an empty instructions text included)', async () => {
+    const { offers } = await served(offering({}, ''));
+    expect(offers()).toEqual([]);
+  });
+
+  it('prints it once at startup, not again for a connection or a request', async () => {
+    const { surface, offers } = await served(offering({ prompts: {} }));
+    for (let connection = 0; connection < 2; connection++) {
+      const pair = createStdioPair();
+      const connectionServed = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+      const client = new Client({ name: 'agent', version: '1' });
+      await client.connect(pair.client);
+      await client.listTools();
+      await client.close();
+      await connectionServed.close();
+    }
+    expect(offers()).toHaveLength(1);
+  });
+});

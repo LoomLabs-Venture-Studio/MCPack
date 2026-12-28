@@ -417,7 +417,7 @@ describe('IM-8: identity configuration startup refusals', () => {
     ['a resolver that is not a function', { resolver: {} }, 'identity.resolver'],
     ['issuerMetadata that is an array', { issuerMetadata: [] }, 'identity.issuerMetadata'],
     ['verifier metadata that is a string', { verifier: { verifyAccessToken: async () => ({}), metadata: 'x' } }, 'identity.verifier.metadata'],
-    ['allowStaticOverHttp that is a string', { allowStaticOverHttp: 'true' }, 'identity.allowStaticOverHttp'],
+    ['allowStaticOverHttp, which is no key any more', { allowStaticOverHttp: false }, 'unknown key "allowStaticOverHttp"'],
     ['authorizationServers that is a string', { authorizationServers: DEFAULT_ISSUER }, 'identity.authorizationServers'],
     ['an authorization server that is not a URL', { authorizationServers: ['as'] }, 'identity.authorizationServers[0]'],
   ])('IM-8: %s is refused', (_label, input, field) => {
@@ -453,7 +453,6 @@ describe('IM-8: identity snapshot', () => {
     const snapshot = snapshotIdentityConfig(undefined);
     expect(snapshot.issuers.size).toBe(0);
     expect(snapshot.resources).toEqual({});
-    expect(snapshot.allowStaticOverHttp).toBe(false);
     expect(snapshot.authorizationServers).toEqual([]);
     expect(snapshot.verifier).toBeUndefined();
     expect(snapshot.resolver).toBeUndefined();
@@ -499,7 +498,6 @@ describe('IM-8: identity snapshot', () => {
         ],
         resolver,
         static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: 'k', role: 'support', clientId: 'cli' },
-        allowStaticOverHttp: true,
       }),
     );
     expect(Object.isFrozen(snapshot)).toBe(true);
@@ -514,7 +512,6 @@ describe('IM-8: identity snapshot', () => {
       role: 'support',
       clientId: 'cli',
     });
-    expect(snapshot.allowStaticOverHttp).toBe(true);
     expect(snapshot.resolver).toBe(resolver);
     for (const entry of snapshot.issuers.values()) {
       expect(Object.isFrozen(entry)).toBe(true);
@@ -546,7 +543,7 @@ describe('IM-8: identity snapshot', () => {
     entry.person = { claim: 'sub' };
     issuers.push(issuerConfig({ issuer: ISSUER_B }));
     resources.mcp = 'https://attacker.test.invalid/mcp';
-    (config as { allowStaticOverHttp?: boolean }).allowStaticOverHttp = true;
+    (config as { authorizationServers?: readonly string[] }).authorizationServers = [ISSUER_B];
 
     const frozen = snapshot.issuers.get(DEFAULT_ISSUER)!;
     expect(frozen).toEqual({
@@ -559,19 +556,19 @@ describe('IM-8: identity snapshot', () => {
     });
     expect(snapshot.issuers.has(ISSUER_B)).toBe(false);
     expect(snapshot.resources.mcp).toBe(AUDIENCE_MCP);
-    expect(snapshot.allowStaticOverHttp).toBe(false);
+    expect(snapshot.authorizationServers).toEqual([DEFAULT_ISSUER]);
   });
 
   it('IM-8: inherited (prototype) configuration keys are ignored', () => {
-    const inherited = Object.create({ allowStaticOverHttp: true, publicSubjects: true });
+    const inherited = Object.create({ publicSubjects: true });
     Object.assign(inherited, issuerConfig({ person: { claim: 'sub' } }));
-    const config = Object.create({ allowStaticOverHttp: true });
+    const config = Object.create({ resolver: 'not a function' });
     config.issuers = [inherited];
     config.issuerMetadata = { [DEFAULT_ISSUER]: PUBLIC };
     // publicSubjects is only inherited, so sub as the person claim is refused.
     refusal(() => snapshotIdentityConfig(config), 'publicSubjects');
-    const plain = Object.create({ allowStaticOverHttp: true });
-    expect(snapshotIdentityConfig(plain).allowStaticOverHttp).toBe(false);
+    const plain = Object.create({ authorizationServers: [ISSUER_B] });
+    expect(snapshotIdentityConfig(plain).authorizationServers).toEqual([]);
   });
 });
 

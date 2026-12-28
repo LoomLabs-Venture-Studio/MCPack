@@ -395,14 +395,14 @@ describe('EN-9e: the static principal over HTTP is refused in every mode, gated 
     ['ungated enforce', { enforce: enforceFixture() }, { enforceIo: HEALTHY_IO }],
     ['gated watch', {}, gatedRulebook],
     ['gated enforce', { enforce: enforceFixture() }, { ...gatedRulebook, enforceIo: HEALTHY_IO }],
-  ])('%s: identity.allowStaticOverHttp: true does not open it', async (_label, mode, extra) => {
-    const config = { roles: { admin: { tools: '*' } }, identity: { static: STATIC, allowStaticOverHttp: true }, ...mode } as unknown as MCPackConfig;
+  ])('%s: it is refused', async (_label, mode, extra) => {
+    const config = { roles: { admin: { tools: '*' } }, identity: { static: STATIC }, ...mode } as unknown as MCPackConfig;
     // A gated deployment needs a store the guard accepts, and its rulebook an entry per tool: the guard-only rulebook
     // (input.rulebook) leaves config.rulebook out, which is all this needs.
     const assembled = assemble(config, { ...input(), store: createTestMemoryStateStore(), ...extra });
     try {
       await expect(servingSurface(assembled).createHttpListener()).rejects.toThrow(
-        'MCPack: the static principal is never run over HTTP, in any mode, even with identity.allowStaticOverHttp: true.',
+        'MCPack: the static principal is never run over HTTP, in any mode. Configure identity.verifier',
       );
     } finally {
       assembled.handle.destroy();
