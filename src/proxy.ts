@@ -2,7 +2,7 @@ import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce } from './
 import type { ClientBackend } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
-import { has, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
+import { has, isPlain, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
 import type { HttpUpstream } from './http-upstream.js';
 import { createHttpBackend } from './http-backend.js';
 import { launchSensitive } from './enforce/names.js';
@@ -142,6 +142,11 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
   if (names.length > SECRET_FILES_MAX) {
     throw new Error(`MCPack: ${label} must name at most ${SECRET_FILES_MAX} variables, but it names ${names.length}.`);
   }
+  // A `Map` or class instance keeps what it holds out of its own keys: it would count as not given, and a credential
+  // would be dropped without a word (as for `secretHeaders`).
+  if (!isPlain(value, label)) {
+    throw new Error(`MCPack: ${label} must be an object of variable names to absolute paths, but it is a class instance.`);
+  }
   const upstream = `upstream ${JSON.stringify(id)}`;
   const entries: SecretFileEntry[] = [];
   for (const name of names) {
@@ -189,8 +194,8 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
  * - `args` that are not strings without NUL characters;
  * - `env` names that don't match `[A-Z_][A-Z0-9_]*` (duplicates are kept once);
  * - an empty `cwd`, or one with a NUL character;
- * - `secretFiles` (21A-13a) that aren't an object of at most 16 variable
- *   names, none launch-sensitive or also in `env`, to absolute paths.
+ * - `secretFiles` (21A-13a) that aren't a plain object (a `Map` or class
+ *   instance is refused) of at most 16 variable names, none launch-sensitive or also in `env`, to absolute paths.
  *
  * No refusal repeats a command, an argument, an `env` entry or a directory:
  * they may carry secrets (an `env` entry written as `NAME=value`).

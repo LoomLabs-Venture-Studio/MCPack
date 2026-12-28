@@ -1277,6 +1277,27 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     vi.mocked(runEnforceCheck).mockClear();
   });
 
+  it('a Map or a class instance as secretFiles is refused, never read as empty, and nothing starts', async () => {
+    const path = secretFile(`${secretValue()}\n`);
+    class Files {
+      #held = { UPSTREAM_TOKEN: path };
+    }
+    for (const given of [new Map([['UPSTREAM_TOKEN', path]]), new Files()]) {
+      const up = upstream();
+      const entry = { ...up.config, secretFiles: given as unknown as Record<string, string> };
+      expect(await refusal({ ...config(up), upstreams: [entry] })).toBe(
+        'MCPack: config.upstreams[0].secretFiles must be an object of variable names to absolute paths, but it is a class instance.',
+      );
+      expect(startsOf(up.log)).toBe(0);
+    }
+  }, SPAWN_TIMEOUT);
+
+  it('an object with no prototype is a plain object', () => {
+    const files = Object.assign(Object.create(null) as Record<string, string>, { A_TOKEN: '/x/token' });
+    const read = readUpstreams([{ ...upstream().config, secretFiles: files }]);
+    expect(read.secretFiles).toEqual([{ name: 'A_TOKEN', path: '/x/token' }]);
+  });
+
   it('the value reaches the upstream\'s environment, after PATH and the listed names; never MCPack\'s own environment, nor any process\'s arguments', async () => {
     const value = secretValue();
     setEnv('PX_LISTED', 'listed');
