@@ -585,6 +585,30 @@ describe('a settlement held up for longer than the durable wait', () => {
     expect(await (why === 'the store closes' ? other : copy).used()).toEqual([ONE]);
   }, TEST_TIMEOUT);
 
+  // A call refused because its reservation wasn't on disk in time stays charged once the batch lands, as uncertain.
+  it('a late reservation\'s uncertain record is itself held up, then loses: it is made again', async () => {
+    const copy = await startCopy(home(), { answer: async () => DONE, durableWaitMs: WAIT });
+    const plan_handle = await copy.plan();
+    let tries = 0;
+    const commit = copy.store.commit;
+    const uncertain = (batch: CommitBatch): boolean => Object.keys(batch.put).some((k) => /^evidence\/.*\/uncertain$/.test(k));
+    Object.assign(copy.store, {
+      commit: async (batch: CommitBatch, opts?: CommitOptions) => {
+        if (!uncertain(batch) || (tries += 1) > 1) return commit(batch, opts);
+        // As the store answers a batch that isn't on disk in time and then loses to another copy's.
+        const op = Object.keys(batch.put).find((k) => k.startsWith('op/'))!;
+        setTimeout(() => opts!.onLost!(`version:${op}`), 50);
+        return { ok: false, conflict: 'durable_timeout' };
+      },
+    });
+    copy.lock.cut = true;
+    expect(await copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle })).toMatch(/^Refused/);
+    copy.lock.cut = false;
+    await vi.waitFor(async () => expect(await copy.uncertain()).toHaveLength(1), { timeout: 20_000 });
+    await copy.gate.settlementsIdle();
+    expect(tries).toBe(2);
+  }, TEST_TIMEOUT);
+
   it('an operator who was told journal_unavailable is the one to act again: the action is not made again behind them', async () => {
     const { other, copy, tool, plan_handle, holdId } = await inFlight('run', ONCE);
     await vi.waitFor(async () => expect((await copy.hold(holdId!)).status).toBe('uncertain'), { timeout: 20_000 });

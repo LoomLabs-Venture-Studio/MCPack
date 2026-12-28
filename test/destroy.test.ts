@@ -1289,6 +1289,41 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     if (!freed) expect(exitedAt! - t0).toBeLessThan(5_000 + 3 * bound + 5_000);
     expect((await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'completed')).toHaveLength(freed ? 1 : 0);
   }, 60_000);
+
+  // The tool answers, so nothing is left dispatched and no run is in flight: only the call's settlements are.
+  it('the generation drain: a direct call\'s settlements the journal\'s lock holds back are waited for', async () => {
+    const table = lockTable();
+    const own = table.provider();
+    let cut = false;
+    let exitedAt: number | undefined;
+    const a = await deployment({
+      handlerTimeoutMs: 100,
+      journalConfig: { durableWaitTimeoutMs: 300 },
+      journalIo: {
+        locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
+        exit: () => void (exitedAt ??= performance.now()),
+      },
+    });
+    const gate = latch();
+    const enter = gate.enter;
+    gate.enter = () => {
+      cut = true;
+      enter();
+    };
+    a.tools.slowGate = gate;
+    await call(a, 'slow');
+    gate.open();
+    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs: 100, journalIo: { locks: table.provider() } });
+    const t0 = performance.now();
+    const store = a.started.journal!.store()!;
+    if (store.supersededBy === null) await store.catchUp();
+    // Past the drain's other waits and the journal's close bound, well inside the drain's own 5 s.
+    setTimeout(() => (cut = false), 2_500);
+    await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual(2_500 - 10);
+    const records = (await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'uncertain' || r.phase === 'completed');
+    expect(records.map((r) => r.phase).sort()).toEqual(['completed', 'uncertain']);
+  }, 60_000);
 });
 
 describe('§5.1, §9: metrics() after destroy(), with the last values', () => {

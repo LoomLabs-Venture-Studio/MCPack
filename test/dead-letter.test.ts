@@ -1008,6 +1008,26 @@ describe('re-dispatching a dead letter', () => {
     expect((await a.fresh('dead_letter')).map((r) => r.rulesFired).sort()).toEqual([['dead_letter.redispatched'], ['dead_letter.stale_execution']]);
   });
 
+  it('RD-7: two operators at once, the second\'s caller check unavailable while the first one\'s run starts: stale_execution, not caller_check_unavailable', async () => {
+    const a = fixture();
+    const { holdId } = await a.deadLetter();
+    let first: unknown;
+    const b = fixture({
+      share: a.shared,
+      callerStatus: async () => {
+        a.hang('issue_refund');
+        first ??= await a.act(OPERATOR, holdId, { action: 'redispatch' });
+        throw new Error('the check is down');
+      },
+    });
+    await a.fresh();
+    expect(await b.act(OPERATOR_2, holdId, { action: 'redispatch' })).toEqual({ ok: false, reason: 'stale_execution' });
+    expect(first).toMatchObject({ ok: true, status: 'executing' });
+    a.release();
+    await a.settled();
+    expect((await a.fresh('dead_letter')).map((r) => r.rulesFired).sort()).toEqual([['dead_letter.redispatched'], ['dead_letter.stale_execution']]);
+  });
+
   it('two operators settling with proof at once, the second held up before its proof is checked: already_decided, not override_required', async () => {
     const proofVerifiers = { issue_refund: async () => true };
     const a = fixture({ proofVerifiers });
