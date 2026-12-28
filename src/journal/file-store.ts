@@ -73,7 +73,8 @@
  * `fsync`, a catch-up that finds damage other than a torn tail (a forged line
  * whose chain link is wrong, T-J1), a batch under this copy's own writer
  * number that it didn't write (T-J3), a journal shorter than what this copy
- * read, a batch of a newer journal format, or a changed hash setting. The copy keeps (or takes) the write lock.
+ * read, a batch of a newer journal format, or a changed hash setting. The
+ * copy keeps (or takes) the write lock.
  *
  * **Generations** (ADR-001 §4.7 item 10): a `writer` record with a higher
  * generation, read while catching up, is reported once

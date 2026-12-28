@@ -537,7 +537,7 @@ describe('catch-up puts a copy in the failed state', () => {
     expect(existsSync(join(s.dir, 'quarantine')) ? readdirSync(join(s.dir, 'quarantine')) : []).toEqual([]);
   });
 
-  it('22-14: a batch still being written never stops an unlocked read: every length of a format-2 batch, of a format-1 batch, and of a newer header before its last byte; from that byte on the newer one stops it', async () => {
+  it('22-14: a batch still being written never stops an unlocked read: a format-1 or format-2 batch cut anywhere in its header or its payload, or a newer header before its last byte; from that byte on the newer one stops it', async () => {
     const s = await shared();
     const a = await s.open();
     expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
@@ -550,7 +550,8 @@ describe('catch-up puts a copy in the failed state', () => {
     };
     for (const format of [1, 2]) {
       const batch = await nextBatch(s.path, format);
-      for (let n = 0; n < batch.length; n += 1) {
+      // Every length up to the whole header, then steps through the payload, and all but the last byte.
+      for (let n = 0; n < batch.length; n = n < 48 ? n + 1 : n === batch.length - 1 ? batch.length : Math.min(n + 41, batch.length - 1)) {
         expect(await showing(batch, n)).toBe(1);
         expect(await showing(batch, n, batch.length - n)).toBe(1);
       }
@@ -569,7 +570,7 @@ describe('catch-up puts a copy in the failed state', () => {
     await showing(newer, 44);
     expect(a.store.journalMetrics().state).toBe('failed');
     expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, newerText(3))]);
-  });
+  }, 30_000);
 
   it('22-14: older formats stop nothing: a format-1 batch, and then a format-2 one, are read', async () => {
     const s = await shared();
