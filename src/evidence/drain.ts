@@ -493,6 +493,13 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   let flushedAt = Number.NEGATIVE_INFINITY;
   let wait = backoff.min;
   let inFlight: AbortController | undefined;
+  /** Ends the wait for the journal's flush, while one is waited for. */
+  let leaveFlush: (() => void) | undefined;
+  /** Give up the sink write and the flush in flight: neither has a bound of its own that a stop could wait for. */
+  const interrupt = (why: string): void => {
+    inFlight?.abort(new Error(`MCPack: ${why}`));
+    leaveFlush?.();
+  };
   /**
    * 20-RV-4: every sink write this drain started that hasn't settled, one that ignored its abort included (the drain
    * stops waiting for a write once it aborts it, the sink may not). The stop and the duty's stop wait for them, so no
@@ -719,7 +726,10 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     if (due <= 0) {
       flushedAt = performance.now();
       const flushing = store.flushRead();
-      if (!(await settlesBy(flushing, deadline ?? Number.POSITIVE_INFINITY))) return 0;
+      const left = new Promise<boolean>((resolve) => (leaveFlush = () => resolve(false)));
+      const ended = await Promise.race([settlesBy(flushing, deadline ?? Number.POSITIVE_INFINITY), left]);
+      leaveFlush = undefined;
+      if (!ended) return 0;
       await flushing;
     } else if (known() === 0) {
       // This copy's own next flush may cover it before then.
@@ -887,9 +897,9 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   const finalDrain = async (deadline: number, flush: (() => Promise<void>) | undefined): Promise<FinalDrain> => {
     final = true;
     clearTimers();
-    // The running drain's work first, until the deadline: a write still out then is aborted, and no time is left.
+    // The running drain's work first, until the deadline: a write or flush still out then is given up, and no time is left.
     if (running !== undefined && !(await settlesBy(running, deadline))) {
-      inFlight?.abort(new Error('MCPack: the evidence drain stopped at its shutdown deadline.'));
+      interrupt('the evidence drain stopped at its shutdown deadline.');
       await settlesBy(running, Number.POSITIVE_INFINITY);
       return { target: Math.max(buffer.headEvidenceSeq, position.evidenceSeq), acked: position.evidenceSeq };
     }
@@ -972,7 +982,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         if (finishing !== undefined) await settlesBy(finishing, deadline);
         stopped = true;
         clearTimers();
-        inFlight?.abort(new Error('MCPack: the evidence drain stopped.'));
+        interrupt('the evidence drain stopped.');
         // Its work, and every sink write it started, one that ignores its abort included (20-RV-4), until the deadline.
         await settlesBy(Promise.all([running, writesSettled()]), deadline);
         // 19-13: a clean shutdown anchors the last acknowledged evidence; 20-11a: the final drain's, at most once.
@@ -1019,7 +1029,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       clearTimeout(paced);
       retry = undefined;
       paced = undefined;
-      inFlight?.abort(new Error('MCPack: the evidence drain duty moved to another copy.'));
+      interrupt('the evidence drain duty moved to another copy.');
       // 20-RV-4: the duty's lock is released after this, so a write that ignored its abort is waited for too.
       // 20-RV-10: until the deadline outside the shutdown (rule 3, §9.4, makes another copy's drain safe meanwhile).
       const settled = await settlesBy(Promise.all([running, writesSettled()]), deadline);
