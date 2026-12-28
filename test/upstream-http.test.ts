@@ -379,7 +379,7 @@ it("the SDK's Client runs on it: a new TLS connection each time, and a failed ca
   const upstream = await serve();
   const resumed: boolean[] = [];
   upstream.server.on('secureConnection', (socket) => resumed.push(socket.isSessionReused()));
-  const transport = new UpstreamHttpTransport({ url: upstream.url, ca: [certificates.ca], idleTimeoutMs: 5_000 });
+  const transport = new UpstreamHttpTransport({ url: upstream.url, allowPeer: undefined, ca: [certificates.ca], idleTimeoutMs: 5_000 });
   const client = new Client({ name: 'test', version: '1' }, { supportedProtocolVersions: ['2025-06-18'] });
   await client.connect(transport);
   expect(await client.callTool({ name: 'ok' })).toMatchObject({ content: [{ type: 'text', text: 'done' }] });
@@ -434,7 +434,7 @@ describe('endSession: the DELETE that ends a session (§3.6)', () => {
     }
   });
 
-  it('sends none without a session, or after close', async () => {
+  it('sends none without a session or for close alone, and one when it is asked for after close', async () => {
     const upstream = await serve();
     const { transport } = await open(upstream.url);
     await transport.send(initialize);
@@ -443,8 +443,9 @@ describe('endSession: the DELETE that ends a session (§3.6)', () => {
     const closed = (await open(other.url)).transport;
     await closed.send(initialize);
     await closed.close();
-    await closed.endSession();
     expect([upstream.messages('DELETE'), other.messages('DELETE')]).toEqual([[], []]);
+    await Promise.all([closed.endSession(), closed.endSession()]);
+    expect(other.messages('DELETE')).toHaveLength(1);
   });
 
   it('a server that never answers the DELETE is waited for 2 s', async () => {

@@ -87,8 +87,12 @@ export interface UpstreamHttpOptions {
   readonly ca?: readonly string[];
   /** How long an exchange that was sent may go without receiving a byte. */
   readonly idleTimeoutMs: number;
-  /** Asked once a connection's certificate is trusted. Anything but `true`, a throw included, ends the exchange as *not sent*. */
-  readonly allowPeer?: (socket: TLSSocket) => boolean;
+  /**
+   * Asked once a connection's certificate is trusted. Anything but `true`, a throw included, ends the exchange as *not
+   * sent*. Required, if only as `undefined` (watch mode): a transport made without enforce mode's address rule
+   * (`http-login.ts`) by mistake would send to any address.
+   */
+  readonly allowPeer: ((socket: TLSSocket) => boolean) | undefined;
   /** Told of each message from the server that repeated a credential or the session ID, and was withheld. */
   readonly onWithheld?: () => void;
   /** Default {@link UPSTREAM_CONNECT_TIMEOUT_MS}. */
@@ -364,6 +368,7 @@ export class UpstreamHttpTransport implements Transport {
   private waitingLength = 0;
   private started = false;
   private closing: Promise<void> | undefined;
+  private ending: Promise<void> | undefined;
 
   constructor(options: UpstreamHttpOptions) {
     this.#settings = {
@@ -433,24 +438,39 @@ export class UpstreamHttpTransport implements Transport {
     return this.closing;
   }
 
-  /**
-   * {@link close}, but once every exchange has ended, the session the server gave (if it gave one) is ended with one
-   * `DELETE`, within {@link UPSTREAM_NOTICE_MS} and with its answer ignored. After `close` it sends nothing.
-   */
-  endSession(): Promise<void> {
-    this.closing ??= this.stop(this.#settings.secrets.hasSession);
-    return this.closing;
+  /** Whether the server gave a session ID: every later request carries it. */
+  get hasSession(): boolean {
+    return this.#settings.secrets.hasSession;
   }
 
-  private async stop(endsSession = false): Promise<void> {
+  /**
+   * Closes, and tells the server that its session is over, if it gave a session ID: with one `DELETE`, also when this is
+   * called again, within {@link UPSTREAM_NOTICE_MS} and whatever the answer is. Also after {@link close}, which sends none.
+   */
+  endSession(): Promise<void> {
+    this.ending ??= this.tellServer();
+    return this.ending;
+  }
+
+  private async tellServer(): Promise<void> {
+    const closed = this.close();
+    if (this.hasSession) await this.notify();
+    await Promise.all([closed, this.idle()]);
+  }
+
+  /** Resolves once no connection is open and no reply waits. It stops nothing: a cancel notice under way still goes out. */
+  async idle(): Promise<void> {
+    while (this.open.size > 0) await Promise.all([...this.open].map((exchange) => exchange.closed));
+  }
+
+  private async stop(): Promise<void> {
     this.waiting.length = 0;
     const open = [...this.open];
     for (const exchange of open) exchange.fail();
     // One that had already ended may still be held for its cancel notice.
     for (const exchange of open) exchange.release();
-    if (endsSession) await this.notify();
     this.#agent.destroy();
-    await Promise.all([...this.open].map((exchange) => exchange.closed));
+    await Promise.all(open.map((exchange) => exchange.closed));
     this.onclose?.();
   }
 

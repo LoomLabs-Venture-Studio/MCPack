@@ -161,7 +161,7 @@ export async function createHttpBackend(
     secretHeaders,
     ...(files.ca === undefined ? {} : { ca: files.ca }),
     idleTimeoutMs: upstream.idleTimeoutMs,
-    ...(guard === undefined ? {} : { allowPeer: guard.allowPeer }),
+    allowPeer: guard?.allowPeer,
   });
   const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
   const connect = (): Promise<ClientBackend> =>
