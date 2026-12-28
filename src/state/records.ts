@@ -26,6 +26,7 @@ import type {
   CallerEvidenceRecord,
   ClockEvidence,
   CommitBatch,
+  CommitResult,
   Digest,
   EvidenceRecord,
   GateEvidenceRecord,
@@ -354,17 +355,22 @@ export function withRecords(
  * large is it written again without its arguments, `cut` gaining `'args'`
  * (T-S2).
  *
+ * `expect`: the versions the record is written against. Resolves with how the
+ * commit ended, undefined when it threw: only a check-back that hands out a
+ * stored answer asks (21B, PR 5c).
+ *
  * @since v2.0 (Phase 19)
  */
-export async function commitDenied(store: StateStore, record: CallerEvidenceRecord): Promise<void> {
+export async function commitDenied(store: StateStore, record: CallerEvidenceRecord, expect: Readonly<Record<string, number>> = {}): Promise<CommitResult | undefined> {
   try {
     const fitted = fitRecord(store, record, 'denied').record;
-    const committed = await store.commit(withRecords({ put: {} }, { evidence: [fitted] }));
-    if (committed.ok || committed.conflict !== 'record_too_large' || !Object.hasOwn(fitted, 'args')) return;
+    const committed = await store.commit(withRecords({ expect, put: {} }, { evidence: [fitted] }));
+    if (committed.ok || committed.conflict !== 'record_too_large' || !Object.hasOwn(fitted, 'args')) return committed;
     const { args: _args, ...rest } = fitted;
-    await store.commit(withRecords({ put: {} }, { evidence: [Object.freeze({ ...rest, cut: mergedCut(fitted.cut, 'args') }) as CallerEvidenceRecord] }));
+    return await store.commit(withRecords({ expect, put: {} }, { evidence: [Object.freeze({ ...rest, cut: mergedCut(fitted.cut, 'args') }) as CallerEvidenceRecord] }));
   } catch {
     // Best effort: the refusal stands either way.
+    return undefined;
   }
 }
 

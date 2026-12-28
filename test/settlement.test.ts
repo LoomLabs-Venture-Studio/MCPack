@@ -26,6 +26,7 @@ import type { StrictSchema } from '../src/canonical.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate } from '../src/gate.js';
+import { HOLD_TEXTS } from '../src/holds/check-back.js';
 import { holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -629,6 +630,115 @@ describe('a settlement held up for longer than the durable wait', () => {
     expect(first.store.journalMetrics().durableTimeouts).toBeGreaterThan(0);
     expect(first.store.journalMetrics().conflicts.crossCopy + second.store.journalMetrics().conflicts.crossCopy).toBeGreaterThan(0);
     expect(await first.left()).toEqual({ plan: [NOTHING], windows: [NOTHING, NOTHING], unsettled: 0, final: { 'quota.failed': 48 }, decisions: 48 });
+  }, TEST_TIMEOUT);
+});
+
+describe('a check-back never hands out a result that is not on disk', () => {
+  const WAIT = 400;
+  const RESULT = 'card declined';
+  /** Two copies on one journal, and an approved run of `copy` whose tool has yet to answer. */
+  const running = async (rule: object = {}) => {
+    const at = home();
+    const tool = later<CallToolResult>();
+    const options = { answer: () => tool.promise, rule, durableWaitMs: WAIT };
+    const [copy, other] = [await startCopy(at, options), await startCopy(at, options)];
+    const plan_handle = await copy.plan();
+    const holdId = await copy.approved(plan_handle);
+    const settled = async (by = copy) => void (await vi.waitFor(async () => expect((await by.hold(holdId)).status).toBe('failed'), { timeout: 20_000 }));
+    return { copy, other, tool, plan_handle, holdId, settled, ask: (by = copy) => by.call(ALICE, TOOL, { hold_id: holdId }) };
+  };
+  /** The check-backs recorded so far: one record each. */
+  const asked = async (by: Awaited<ReturnType<typeof startCopy>>): Promise<number> => {
+    await by.store.catchUp();
+    const records = await by.store.readAfter(0, { limit: 1_000_000 });
+    return records.filter((r) => r.kind === 'evidence' && (r.record as unknown as CallerEvidenceRecord).rulesFired?.[0] === 'hold.check_back').length;
+  };
+
+  it('its settlement is queued, or written without its fsync: "approved and running" from the copy that ran it and from another; the result once it is on disk', async () => {
+    for (const stage of ['write', 'sync'] as const) {
+      const { copy, other, tool, settled, ask } = await running();
+      const slow = later<void>();
+      copy.disk[stage] = slow.promise;
+      tool.resolve(FAILED);
+      // This copy's view has the settlement; the other one's, only once it is written.
+      await settled();
+      if (stage === 'sync') await settled(other);
+      const answers = [ask(), ask(other)];
+      for (const answer of answers) expect(await answer).toContain(HOLD_TEXTS.running);
+      copy.disk[stage] = undefined;
+      slow.resolve();
+      await copy.gate.settlementsIdle();
+      expect([await ask(), await ask(other)]).toEqual([RESULT, RESULT]);
+      expect(await asked(copy)).toBe(4);
+    }
+  }, TEST_TIMEOUT);
+
+  it('the fsync of its settlement fails: "approved and running", and the usage is still charged', async () => {
+    const { copy, tool, settled, ask } = await running();
+    const slow = later<void>();
+    copy.disk.sync = slow.promise;
+    tool.resolve(FAILED);
+    await settled();
+    const answer = ask();
+    copy.disk.fails = true;
+    slow.resolve();
+    expect(await answer).toContain(HOLD_TEXTS.running);
+    expect(await ask()).toContain(HOLD_TEXTS.running);
+  }, TEST_TIMEOUT);
+
+  it('its settlement loses to another copy\'s batch while the check-back waits behind it: "approved and running", and the result once it is made again', async () => {
+    const { copy, other, tool, plan_handle, settled, ask } = await running();
+    // The settlement's second try waits, so whatever is answered before it is about the one that lost.
+    const again = later<void>();
+    let tries = 0;
+    beforeSettling(copy.store, async () => ((tries += 1) > 1 ? again.promise : undefined));
+    copy.lock.cut = true;
+    tool.resolve(FAILED);
+    await settled();
+    const asking = ask();
+    // The other copy's call moves the plan first.
+    expect(await other.call(ALICE, TOOL, { invoice_id: 'inv-2', amount: 5, plan_handle })).toBe(RESULT);
+    copy.lock.cut = false;
+    expect(await asking).toContain(HOLD_TEXTS.running);
+    again.resolve();
+    await copy.gate.settlementsIdle();
+    expect(await ask()).toBe(RESULT);
+  }, TEST_TIMEOUT);
+
+  it('a hold that moves before every record of the check-back: read again 64 times, then "approved and running"', async () => {
+    const { copy, tool, settled, holdId, ask } = await running();
+    tool.resolve(FAILED);
+    await settled();
+    await copy.gate.settlementsIdle();
+    const commit = copy.store.commit;
+    const key = holdKeyOf(keys.content, holdId);
+    let moved = 0;
+    let times = 64;
+    Object.assign(copy.store, {
+      commit: async (batch: CommitBatch, opts?: CommitOptions) => {
+        if (batch.expect?.[key] !== undefined && moved < times) {
+          moved += 1;
+          await commit({ put: { [key]: (await copy.store.get(key))!.value } });
+        }
+        return commit(batch, opts);
+      },
+    });
+    expect(await ask()).toContain(HOLD_TEXTS.running);
+    expect([moved, await asked(copy)]).toEqual([64, 0]);
+    [moved, times] = [0, 63];
+    expect(await ask()).toBe(RESULT);
+    expect([moved, await asked(copy)]).toEqual([63, 1]);
+  }, TEST_TIMEOUT);
+
+  it('every other check-back is answered as before, on disk or not: held, running, and uncertain', async () => {
+    const { copy, tool, ask, plan_handle, holdId } = await running(ONCE);
+    await vi.waitFor(async () => expect((await copy.hold(holdId)).status).toBe('uncertain'), { timeout: 20_000 });
+    const { hold_id } = JSON.parse(await copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 100, plan_handle })) as { hold_id: string };
+    copy.lock.cut = true;
+    expect(await ask()).toContain(HOLD_TEXTS.uncertain);
+    expect(JSON.parse(await copy.call(ALICE, TOOL, { hold_id }))).toMatchObject({ status: 'held', hold_id });
+    copy.lock.cut = false;
+    tool.resolve(DONE);
   }, TEST_TIMEOUT);
 });
 

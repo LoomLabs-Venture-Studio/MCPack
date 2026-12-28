@@ -29,7 +29,7 @@ import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
-import { createCheckBack } from './holds/check-back.js';
+import { createCheckBack, storedAnswerOf } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
 import type { LegacyReport } from './holds/legacy.js';
@@ -51,7 +51,7 @@ import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
-import type { CommitBatch, GateEvidenceRecord, StateStore } from './state/store.js';
+import type { CommitBatch, CommitResult, GateEvidenceRecord, StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
 // The gate uses the low-level `Server`, not `McpServer`: McpServer dispatches
@@ -559,6 +559,9 @@ export function createWorkCount(): WorkCount {
     },
   };
 }
+
+/** How often a check-back whose hold moved before its record landed is made again (21B, PR 5c); as often as a call's reservation. */
+const CHECK_BACK_ATTEMPTS = 64;
 
 /** A decision or dead-letter action on a closing copy (20-11a; §5.1 step 1): the draining answer, the approver API's 503. */
 const CLOSING_APPROVAL = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
@@ -1081,7 +1084,9 @@ export function createGate(opts: GateOptions): Gate {
      * `call_tool.shape` or a refusal before the name is read.
      */
     readonly meta?: CallerMeta | undefined;
-  }): Promise<void> => {
+    /** The versions the record is written against ({@link commitDenied}); what comes back says whether it landed. */
+    readonly expect?: Readonly<Record<string, number>> | undefined;
+  }): Promise<CommitResult | undefined> => {
     const ring = contentKey();
     const { call } = input;
     if (!records) {
@@ -1117,7 +1122,7 @@ export function createGate(opts: GateOptions): Gate {
       facts: call === undefined || profile === 'minimal' ? null : callFacts(ruleOf(call.tool), call, ring),
       ...(input.meta === undefined || profile === 'minimal' ? {} : { meta: metaEvidenceOf(forwardingNothing(input.meta), ring, profile === 'raw').meta }),
     });
-    await commitDenied(store, record);
+    return commitDenied(store, record, input.expect);
   };
 
   /**
@@ -1380,9 +1385,8 @@ export function createGate(opts: GateOptions): Gate {
     const relay = retry ? undefined : takeRelay(caller, callerMeta, progress, signal);
     let outcome: Awaited<ReturnType<typeof pipeline>>;
     let meta: CallerMeta | undefined;
-    try {
-      meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode, relay);
-      outcome = await pipeline({
+    const decide = () =>
+      pipeline({
         decisionId,
         principal: caller,
         role,
@@ -1393,6 +1397,9 @@ export function createGate(opts: GateOptions): Gate {
         ...(operationId === undefined ? {} : { operationId }),
         ...(meta === undefined ? {} : { meta }),
       });
+    try {
+      meta = callerMeta === undefined ? undefined : judgeCallerMeta(callerMeta, metaRuleOf(name), mode, relay);
+      outcome = await decide();
     } finally {
       relay?.close();
     }
@@ -1408,7 +1415,19 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
-      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call, scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta });
+      for (let attempt = 1; ; attempt += 1) {
+        const stored = storedAnswerOf(outcome.result);
+        const recorded = await recordDenied({
+          principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call,
+          scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta,
+          expect: stored === undefined ? undefined : { [stored.key]: stored.version },
+        });
+        if (stored === undefined || recorded?.ok === true) break;
+        // A run's stored result goes out only once it is on disk, which this record's landing shows: it expects the hold
+        // as it was read. The hold moved: the check-back is made again (it runs nothing). Anything else: not known.
+        if (recorded?.conflict !== `version:${stored.key}` || attempt === CHECK_BACK_ATTEMPTS) return stored.unconfirmed;
+        outcome = await decide();
+      }
     }
     if (outcome.stage === 2) return deny(name);
     if (prompt !== undefined && !retry && outcome.stage === 8) {

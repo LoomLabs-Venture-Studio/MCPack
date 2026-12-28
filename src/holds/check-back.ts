@@ -23,6 +23,17 @@
  *
  * Past its tombstone's end the hold ID is unknown.
  *
+ * **A stored result is handed out only once it is on disk** (21B, PR 5c). What
+ * is read here may be queued, or written by another copy, and not on disk yet:
+ * if that batch then failed, the agent would have the result of a run whose
+ * settlement never happened, and a text saying that usage was given back.
+ * So the result is marked with the hold it was read from
+ * ({@link storedAnswerOf}), and the gate sends it only after the check-back's
+ * own `denied` record has landed in a batch that expects that version. If the
+ * hold moved, the check-back is made again; if the batch fails or isn't on
+ * disk in time, the agent gets the "approved and running" text and can ask
+ * again. Every other answer's record stays best effort.
+ *
  * @since v2.0 (Phase 18)
  */
 import type { CallToolResult } from '@modelcontextprotocol/server';
@@ -79,6 +90,25 @@ export function holdStatusResult(status: StatusName, holdId: string, decisionId:
   };
 }
 
+/** The hold a stored result was read from: its record's key and version, and what the agent gets when that isn't known to be on disk. */
+export interface StoredAnswer {
+  readonly key: string;
+  readonly version: number;
+  readonly unconfirmed: CallToolResult;
+}
+
+const STORED_ANSWERS = new WeakMap<CallToolResult, StoredAnswer>();
+
+/**
+ * Where a check-back's answer was read from, when it is a run's stored result (module comment); undefined for every
+ * other answer, whatever its text says.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function storedAnswerOf(result: CallToolResult): StoredAnswer | undefined {
+  return STORED_ANSWERS.get(result);
+}
+
 /** What stage 3 passes the check-back. `canonicalArgs`: undefined when none were sent, null when they don't parse. */
 export interface CheckBackInput {
   readonly decisionId: string;
@@ -126,19 +156,24 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
     if (hold === undefined) return genericRefusal(decisionId);
 
     const { record } = hold;
+    const running = (): CallToolResult => heldResult(id, decisionId, record.expiresAt, `${HOLD_TEXTS.running} (decision ${decisionId})`);
     switch (record.status) {
       case 'pending':
         if (now >= record.expiresAt) return holdStatusResult('expired', id, decisionId, HOLD_TEXTS.expired);
         return heldResult(id, decisionId, record.expiresAt);
       case 'executing':
-        return heldResult(id, decisionId, record.expiresAt, `${HOLD_TEXTS.running} (decision ${decisionId})`);
+        return running();
       case 'completed':
       case 'failed': {
         const kept = record.resultUntil === undefined || now < record.resultUntil;
         const stored = kept ? await holds.readResult(id, hold) : undefined;
         // Filtered at delivery (21A-24a; contracts draft 3.7): a result sealed before Phase 21 was stored as the tool
         // answered it.
-        if (stored !== undefined) return filterResultMeta(stored);
+        if (stored !== undefined) {
+          const answer = filterResultMeta(stored);
+          STORED_ANSWERS.set(answer, { key: hold.key, version: hold.version, unconfirmed: running() });
+          return answer;
+        }
         return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[neverSent(record) ? 'not_sent' : record.status]);
       }
       case 'refused': {

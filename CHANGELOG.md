@@ -527,6 +527,7 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **Two operators who act on one dead letter at once get the right answer and the right record.** When the first one's run started or ended while the second one's action was being checked, the second could be told `request_deleted`, `request_unreadable` or `over_limits`, and that reason was recorded. A refusal is now recorded only against the hold it was decided on; if the hold has moved, the action is decided again, and the second operator gets `stale_execution`. It never made a second run.
 - **A settlement held up for longer than `journal.durableWaitTimeoutMs` (2 s) is no longer lost.** When a slow disk or another copy's lock kept a settlement waiting that long, MCPack stopped following it. If another copy then wrote the same plan or window first, the usage stayed reserved and there was no final record. Now the caller is still answered after the wait, and the settlement goes on by itself: if its batch lands late, that is all; if it loses, it is made again. Usage is given back or charged once in either case. This covers direct calls, late results and runs on approval. An operator who was told `journal_unavailable` acts again, as before.
 - **`destroy()` waits for such settlements,** within its `timeoutMs`. A copy that a newer configuration replaces waits for them too, for up to 5 s plus `durableWaitTimeoutMs`, before it exits.
+- **A check-back hands out a run's result only once it is on disk.** The agent could get a result, or a text saying that usage was given back, while the batch that recorded it was still waiting for the disk. If that batch then failed, the hold became a dead letter although the agent had its answer. The result now goes out after the check-back's own record has landed, in a batch that only lands if the hold is still as it was read. Otherwise the agent gets the "approved and running" text and can ask again. Every other check-back is answered as before.
 
 #### Known limits
 
@@ -534,6 +535,7 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **Changing a deployment key and the tool server at one start can cost records.** Change them in two steps, the tool server first, and keep the old keys in `retired` ([the manifest](./docs/manifest.md#changing-keys-and-the-tool-server)).
 - **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 - **A few settlements can stay reserved when a copy shuts down** while another copy keeps writing the same plan, or while the journal's lock or the disk is held up past the shutdown's bound. Usage is never given back twice.
+- **While the journal can't be written, a finished run's result can't be collected,** even one that was on disk before: the check-back answers that the call was approved and is running, until the gate is restarted.
 
 ## [1.1.1] - 2026-12-06
 
