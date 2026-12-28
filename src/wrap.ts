@@ -6,7 +6,7 @@ import {
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { MCPackConfig, MCPackHandle } from './types.js';
 import { MCPackEngine } from './core.js';
-import { isToolAllowed, snapshotRoleConfig } from './roles.js';
+import { isToolAllowed, snapshotRoleConfig, warnUnknownConfigKeys } from './roles.js';
 
 // NOTE: Uses low-level Server class. The SDK marks Server as @deprecated
 // in favor of McpServer, but MCPack requires setRequestHandler() for
@@ -17,6 +17,9 @@ import { isToolAllowed, snapshotRoleConfig } from './roles.js';
 type RawHandler = (request: any, extra: any) => Promise<any>;
 
 // ─── Helpers ────────────────────────────────────────────────────────────────────
+
+/** The top-level keys mcpack() reads (`tools` is its fallback when the server lists none). */
+const CONFIG_KEYS = ['tools', 'roles', 'defaultRole', 'index', 'session', 'embeddings'];
 
 /** Upper bound on tools/list pages read at setup, so a server that never stops paginating can't hang mcpack(). */
 const MAX_TOOL_LIST_PAGES = 1000;
@@ -126,6 +129,7 @@ export async function mcpack(
   // caller's config object have no effect.
   const roles = snapshotRoleConfig(config.roles, tools.map((tool) => tool.name));
   const defaultRole = config.defaultRole;
+  warnUnknownConfigKeys(config, CONFIG_KEYS);
 
   // 4. Create engine
   const engine = new MCPackEngine(tools, { ...config, roles, defaultRole });

@@ -24,6 +24,9 @@ import {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
+/** Longest `search_tools` query accepted; scoring cost grows with the query's length. */
+const MAX_QUERY_LENGTH = 1024;
+
 function errorResult(message: string): ToolCallResult {
   return { content: [{ type: 'text', text: message }], isError: true };
 }
@@ -184,6 +187,10 @@ export class MCPackEngine {
     // 1. Validate query parameter (UNCHANGED from v1.0)
     if (!args.query || typeof args.query !== 'string') {
       return errorResult('search_tools requires a "query" string parameter');
+    }
+    // Before anything reads the text: keyword or semantic scoring, the query log, analytics.
+    if (args.query.length > MAX_QUERY_LENGTH) {
+      return errorResult(`search_tools: "query" must be at most ${MAX_QUERY_LENGTH} characters`);
     }
 
     // 2. Resolve session (UNCHANGED from v1.0)

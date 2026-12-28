@@ -68,7 +68,7 @@ Each of the four event types fires at exactly one site in the engine.
 
 Fire on **every** `search_tools` invocation. Record `{ query, role, tools, ts }` where:
 
-- `query`: the caller-provided query string (truncation policy: documented as v1.2 concern WR-06).
+- `query`: the caller-provided query string. Events keep at most 1,024 characters of a query and 256 of a tool name.
 - `role`: the session's bound role at call time, or `""` if undefined.
 - `tools`: the array of tool names returned to the caller (post role-filter, post limit). Snapshot-aliased on read — `record()` copies the array (WR-03 fix).
 - `ts`: `Date.now()` at emission.

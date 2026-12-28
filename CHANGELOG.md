@@ -5,6 +5,23 @@ All notable changes to `@llvs/mcpack` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - Unreleased
+
+Security patch. Update from 1.1.1 or earlier. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no dependencies changed.
+
+### Security
+
+- `search_tools` accepts a `query` of at most 1,024 characters. A longer one gets the error result `search_tools: "query" must be at most 1024 characters`.
+- Analytics keeps at most 256 characters of a tool name and 1,024 of a query. `getAnalytics()` returns longer values cut to those lengths.
+
+### Added
+
+- Setup logs one warning when the configuration has a top-level key MCPack does not read, such as a misspelt `roles`. If `roles` is also absent, the warning says that every caller sees every tool. The server still starts. Check your startup log after updating.
+
+### Documentation
+
+- Over HTTP, use `@modelcontextprotocol/sdk` 1.32.0 or later, and give each HTTP session its own server.
+
 ## [1.1.1] - Unreleased
 
 Hygiene and security patch. The runtime changes are the role-resolution fixes under Security and the `getAnalytics()` and `search_tools` `limit` fixes under Fixed. Read the upgrade note before updating: some configurations that started under 1.1.0 now fail at setup. The peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no runtime dependencies were added or changed; dev dependencies were updated (see Dependencies/CI). `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.

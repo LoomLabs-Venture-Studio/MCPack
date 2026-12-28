@@ -18,7 +18,13 @@ The peer range is `^1.0.0` and the tested floor is **1.0.0**. For v1.1.1, typech
 
 Method, on Node 22: from a clean checkout, `npm ci`, then for each version `npm install --no-save @modelcontextprotocol/sdk@<version>`, `npm run typecheck` and `npm test`. CI repeats this on every pull request for the floor (1.0.0) and the latest 1.x.
 
-The matrix checks MCPack's own use of the SDK. It says nothing about the SDK's security: npm lists high-severity advisories for SDK releases up to 1.31.0, so run the latest 1.x.
+The matrix checks MCPack's own use of the SDK. It says nothing about the SDK's security.
+
+### Serving over HTTP
+
+Use `@modelcontextprotocol/sdk` 1.32.0 or later over HTTP, because npm lists high-severity advisories for earlier releases, some of them in the HTTP server code.
+
+Give each HTTP session its own server: create it, call `mcpack()` or `createMCPackServer()` for it, and call `handle.destroy()` when the session ends. A server shared between sessions can share the record of which schemas were already sent. Each server keeps its own analytics.
 
 ## What's New in v1.1 (Search & Observability)
 

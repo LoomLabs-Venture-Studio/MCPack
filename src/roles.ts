@@ -55,6 +55,24 @@ export function isToolAllowed(
 }
 
 /**
+ * Warn once at setup about top-level config keys MCPack does not read, such as
+ * a misspelt `roles`. A warning, not an error, so that no configuration that
+ * started before stops starting.
+ */
+export function warnUnknownConfigKeys(
+  config: { roles?: RoleConfig },
+  known: readonly string[],
+): void {
+  const unknown = Object.keys(config).filter((key) => !known.includes(key));
+  if (unknown.length === 0) return;
+  const names = unknown.map((key) => JSON.stringify(key)).join(', ');
+  const open = config.roles === undefined ? ' config.roles is not set, so every caller sees every tool.' : '';
+  console.warn(
+    `MCPack: config has the unknown key${unknown.length === 1 ? '' : 's'} ${names}, which MCPack ignores.${open}`,
+  );
+}
+
+/**
  * Copy the role config once at setup, validate the copy and freeze it.
  *
  * mcpack() and createMCPackServer() use the returned copy for every later

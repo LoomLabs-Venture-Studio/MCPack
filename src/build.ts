@@ -11,13 +11,16 @@ import type {
   ToolCallResult,
 } from './types.js';
 import { MCPackEngine } from './core.js';
-import { isToolAllowed, snapshotRoleConfig } from './roles.js';
+import { isToolAllowed, snapshotRoleConfig, warnUnknownConfigKeys } from './roles.js';
 
 // NOTE: Uses low-level Server class. The SDK marks Server as @deprecated
 // in favor of McpServer, but MCPack requires setRequestHandler() for
 // handler interception, which McpServer does not expose.
 
 // ─── Helpers ────────────────────────────────────────────────────────────────────
+
+/** The top-level keys createMCPackServer() reads. */
+const CONFIG_KEYS = ['name', 'version', 'tools', 'roles', 'defaultRole', 'index', 'session', 'embeddings'];
 
 function normalizeResult(value: unknown): any {
   if (value == null) {
@@ -67,6 +70,7 @@ export function createMCPackServer(config: MCPackServerConfig): MCPackServer {
   // caller's config object have no effect.
   const roles = snapshotRoleConfig(config.roles, config.tools.map((tool) => tool.name));
   const defaultRole = config.defaultRole;
+  warnUnknownConfigKeys(config, CONFIG_KEYS);
 
   // 3. defaultRole validation
   if (defaultRole && roles && !Object.hasOwn(roles, defaultRole)) {

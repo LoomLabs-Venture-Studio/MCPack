@@ -8,6 +8,23 @@ import type {
 } from './types.js';
 import { isToolAllowed, resolveRoleAccess } from './roles.js';
 
+/** Most characters of a caller's tool name and search query kept per event. */
+const MAX_TOOL_NAME_LENGTH = 256;
+const MAX_QUERY_LENGTH = 1024;
+
+/**
+ * The first `max` characters of `text`, one fewer rather than half a surrogate
+ * pair. The result is a copy: V8 can make slice() a view that keeps the whole
+ * original string in memory.
+ */
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  const next = text.charCodeAt(max);
+  const splitsPair = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+  return JSON.parse(JSON.stringify(text.slice(0, splitsPair ? max - 1 : max))) as string;
+}
+
 /**
  * In-memory bounded store for tool-usage analytics events.
  *
@@ -49,19 +66,8 @@ export class AnalyticsStore {
    * Pre-push check guarantees `events.length <= maxEvents` always (Pitfall 4
    * mitigation — no transient overshoot).
    *
-   * WR-06 note (v1.2 concern): `maxEvents` bounds event COUNT but not event
-   * SIZE. A noisy or malformed agent calling `tools/call` with a multi-MB
-   * `name` argument (or `search_tools` with a multi-MB `query`) creates events
-   * that retain those strings until eviction. With maxEvents=10000, a 1MB
-   * query in every event consumes ~10GB of resident memory. This interacts
-   * badly with the in-memory durability model: a single noisy day can OOM the
-   * host process even though `maxEvents` looks bounded.
-   *
-   * Phase 9 does NOT enforce per-field length caps — the typical MCP traffic
-   * envelope stays well under reasonable lengths and trusted hosts won't see
-   * this. v1.2 will add per-field truncation at emission time (e.g.,
-   * `tool: name.slice(0, 256)`, `query: query.slice(0, 1024)`) as
-   * defense-in-depth for hosts running MCPack against untrusted agent traffic.
+   * `maxEvents` bounds the event count; each event's tool name and query are
+   * cut to a fixed length, so their size is bounded too.
    *
    * @param event - One of the four AnalyticsEvent variants.
    */
@@ -69,7 +75,11 @@ export class AnalyticsStore {
     if (this.events.length >= this.maxEvents) {
       this.events.shift();
     }
-    this.events.push(event);
+    this.events.push(
+      event.type === 'call' || event.type === 'denial'
+        ? { ...event, tool: truncate(event.tool, MAX_TOOL_NAME_LENGTH) }
+        : { ...event, query: truncate(event.query, MAX_QUERY_LENGTH) },
+    );
   }
 
   /**
