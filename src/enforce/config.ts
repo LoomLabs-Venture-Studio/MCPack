@@ -223,8 +223,13 @@ function readDeclaredPrograms(value: unknown): readonly DeclaredProgram[] {
   );
 }
 
+/** An own member, or undefined; also for one that can't be read, whose error may hold what the operator wrote. */
 function member(value: unknown, key: string): unknown {
-  return typeof value === 'object' && value !== null && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+  try {
+    return typeof value === 'object' && value !== null && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

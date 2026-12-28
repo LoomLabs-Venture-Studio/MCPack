@@ -300,14 +300,14 @@ export function readSecretFiles(upstream: ProxyUpstream): SecretFileRead[] {
         const code = (error as { code?: unknown } | null)?.code;
         throw refuse(`can't be read (${typeof code === 'string' ? code : 'error'})`);
       }
-      if (!('bytes' in read)) throw refuse(checkedFileReason(read));
+      if (!has(read, 'bytes')) throw refuse(checkedFileReason(read));
       const bytes = read.bytes;
       if (bytes.length > SECRET_FILE_MAX_BYTES) {
         bytes.fill(0);
         throw refuse('is over 4,096 bytes');
       }
       const secret = secretValue(bytes);
-      if ('reason' in secret) {
+      if (has(secret, 'reason')) {
         bytes.fill(0);
         throw refuse(secret.reason);
       }
@@ -414,7 +414,8 @@ export async function createProxyBackend(
     command: upstream.command,
     args: upstream.args,
     env: childEnv,
-    ...(upstream.cwd === undefined ? {} : { cwd: upstream.cwd }),
+    // Own, also when there is none: an inherited `cwd` is never the directory.
+    cwd: Object.hasOwn(upstream, 'cwd') ? upstream.cwd : undefined,
     ...opts.transport,
   });
   const inner = new ClientClass({ ...PROXY_CLIENT_INFO });
