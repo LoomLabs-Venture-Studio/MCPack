@@ -8,7 +8,6 @@ import { createServer as createTcpServer, connect as connectTcp } from 'node:net
 import type { AddressInfo, Socket } from 'node:net';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
-import { TLSSocket } from 'node:tls';
 import { inspect } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
@@ -25,6 +24,7 @@ import { runMcpackCli } from '../src/journal/tool.js';
 import { createMCPackProxy, startProxy } from '../src/proxy.js';
 import type { MCPackProxyConfig, MCPackServer } from '../src/types.js';
 import { makeCertificates } from './support/certificates.js';
+import { ELSEWHERE, connectedTo } from './support/connected-to.js';
 import { HEALTHY_IO, degrade, enforceFixture } from './support/enforce.js';
 import { startHttpsUpstream } from './support/https-upstream.js';
 import type { Fault } from './support/https-upstream.js';
@@ -35,7 +35,6 @@ const os = createRequire(import.meta.url)('node:os') as typeof import('node:os')
 
 const TOKEN = 'MARKER-credential-0123456789';
 const SESSION = 'MARKER-session-0123456789';
-const ELSEWHERE = '203.0.113.7';
 
 const REMOTE_LINE =
   'MCPack: upstream "remote" is a remote server: MCPack can\'t see what code it runs, or whether an agent can call it without the gate. See docs/enforce-mode.md.';
@@ -74,6 +73,7 @@ beforeEach(() => {
 afterEach(async () => {
   vi.useRealTimers();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  connectedTo(undefined);
   vi.restoreAllMocks();
   syncBuiltinESMExports();
   // The canary: no line has the credential, the session ID, the URL or the server's words.
@@ -83,16 +83,6 @@ afterAll(() => {
   certificates.remove();
   rmSync(dir, { recursive: true, force: true });
 });
-
-/** The address every TLS connection reports as its server's, until the test ends or `undefined` is given. Its own is then no loopback address. */
-function connectedTo(address: string | undefined): void {
-  const reported = { remoteAddress: address, localAddress: '198.51.100.9' };
-  for (const [name, value] of Object.entries(reported)) {
-    if (address === undefined) delete (TLSSocket.prototype as unknown as Record<string, unknown>)[name];
-    else Object.defineProperty(TLSSocket.prototype, name, { get: () => value, configurable: true });
-  }
-  if (address !== undefined) cleanups.push(() => connectedTo(undefined));
-}
 
 const status =
   (code: number): Fault =>
@@ -690,6 +680,8 @@ describe('HU-E3: the address rule', () => {
       const upstream = await server({ wrong: lets, ...(method === 'initialize' ? { right: moves } : {}) }, method === 'initialize' ? {} : { [method]: moves });
       expect(await refusal(start(entry(upstream.url)))).toBe(localRefusal(WRONG));
       expect(upstream.messages('tools/list')).toEqual([]);
+      // The login test's session got its DELETE; the real one's would have led here.
+      expect(upstream.messages('DELETE')).toHaveLength(1);
     }
   });
 
@@ -732,6 +724,22 @@ describe('HU-E3: the address rule', () => {
     connectedTo(ELSEWHERE);
     expect(await call(surface)).toBe('done');
     expect(lines).not.toContainEqual(expect.stringContaining("didn't refuse"));
+  });
+
+  it('a session opened after a 404, on a connection that leads to this machine: nothing is sent, and the call says so', async () => {
+    connectedTo(ELSEWHERE);
+    let ended = false;
+    const upstream = await server({}, { ok: (sent) => (ended ? void sent.response.end(sent.answer) : ((ended = true), status(404)(sent))) });
+    const surface = await start(entry(upstream.url));
+    expect(await call(surface)).toBe('Tool "ok" failed: the tool server answered HTTP 404 instead of a result; the call may have run.');
+    const before = upstream.received.length;
+    connectedTo(undefined);
+    expect(await call(surface)).toBe(NOT_SENT);
+    expect(upstream.received).toHaveLength(before);
+    connectedTo(ELSEWHERE);
+    expect(await call(surface)).toBe('done');
+    // The login test's two, and one for each session.
+    expect(upstream.messages('initialize')).toHaveLength(4);
   });
 
   it('a server that passed the login test on this machine may be here or elsewhere at any time', async () => {
