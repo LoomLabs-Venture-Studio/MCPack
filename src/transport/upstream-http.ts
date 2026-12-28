@@ -35,7 +35,7 @@ import { createSecureContext, rootCertificates } from 'node:tls';
 import type { ConnectionOptions, SecureContext, TLSSocket } from 'node:tls';
 import type { JSONRPCMessage, JSONRPCRequest, RequestId, Transport } from '@modelcontextprotocol/server';
 import { bodyReader, forClient, readMessage } from './upstream-messages.js';
-import { SESSION_HEADER, SessionIds, UpstreamSecrets, withheldAnswer } from './upstream-secrets.js';
+import { SESSION_HEADER, SessionsInUse, UpstreamSecrets, withheldAnswer } from './upstream-secrets.js';
 import type { UpstreamSecretHeader } from './upstream-secrets.js';
 import { UPSTREAM_MAX_MESSAGE_BYTES } from './upstream-stdio.js';
 
@@ -88,7 +88,7 @@ export class UpstreamShared {
    * resumed: Node gives a connection only a session that the agent kept, and a transport's agent keeps none.
    */
   readonly secureContext: SecureContext;
-  readonly sessions = new SessionIds();
+  readonly sessions = new SessionsInUse();
 
   /** `ca` as in {@link UpstreamHttpOptions}. */
   constructor(ca?: readonly string[]) {

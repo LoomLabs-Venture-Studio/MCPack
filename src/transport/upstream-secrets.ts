@@ -5,7 +5,7 @@
  * them. They are in `#` fields, so printing it never shows them.
  *
  * It serves one session, as its transport does. The IDs of all the sessions in
- * use are in one {@link SessionIds}, so that a message on any of them is
+ * use are in one {@link SessionsInUse}, so that a message on any of them is
  * searched for every one.
  *
  * The search finds the exact value inside one string or object key. It doesn't
@@ -68,7 +68,7 @@ function searchFor(value: string): (text: string) => boolean {
  * The IDs of the sessions that one backend has in use (§4.3): the current one's, that of one being opened, and that of
  * one replaced on which a call still runs. A server may give two of them the same ID.
  */
-export class SessionIds {
+export class SessionsInUse {
   readonly #used = new Map<string, { sessions: number; readonly finds: ((text: string) => boolean) | undefined }>();
 
   add(id: string): void {
@@ -100,10 +100,10 @@ export class UpstreamSecrets {
   /** One search for each credential. */
   readonly #credentials: ReadonlyArray<(text: string) => boolean>;
   /** This session's own ID and those of the others in use. */
-  readonly #sessions: SessionIds;
+  readonly #sessions: SessionsInUse;
   #session: string | undefined;
 
-  constructor(headers: readonly UpstreamSecretHeader[], sessions = new SessionIds()) {
+  constructor(headers: readonly UpstreamSecretHeader[], sessions = new SessionsInUse()) {
     this.#headers = [...headers];
     this.#credentials = headers.map(({ value }) => searchFor(value));
     this.#sessions = sessions;
