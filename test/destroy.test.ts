@@ -1337,7 +1337,8 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
   }, 60_000);
 
   // 22-15. The drain's bound: 5 s plus the journal's durable wait, once every call and run has an outcome.
-  const WAIT = 300;
+  // A reservation must be on disk within the wait, with each flush taking up to 1 s.
+  const WAIT = 4_000;
   const BOUND = 5_000 + WAIT;
   /**
    * A copy with `slow` called and still working, then a copy of generation 2 beside it: when the first one exited, from
@@ -1400,17 +1401,17 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     d.answer();
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(await d.outcomes()).toHaveLength(2);
-  }, 60_000);
+  }, 90_000);
 
   it('the generation drain: a tool past its handler timeout that answers within the bound has its late record written, and the copy exits then', async () => {
     const d = await superseded(200);
     setTimeout(d.answer, 1_000);
     await d.exited();
-    // The bound would have ended more than 4 s after the answer.
+    // The bound would have ended about 8 s after the answer.
     expect(d.exitedAfterAnswer()).toBeGreaterThanOrEqual(0);
-    expect(d.exitedAfterAnswer()).toBeLessThan(3_000);
+    expect(d.exitedAfterAnswer()).toBeLessThan(6_000);
     expect(await d.outcomes()).toEqual(['quota.uncertain_timeout', 'quota.completed_late']);
-  }, 60_000);
+  }, 90_000);
 
   it('the generation drain: a success whose record the journal\'s lock holds back, its caller answered already, is written before the exit', async () => {
     const d = await superseded(60_000, async (_, { told, answer, hold }) => {
@@ -1419,10 +1420,11 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
       expect(textOf(await told)).toBe('done');
     });
     // Past the drain's other waits and the journal's close bound, well inside the drain's own.
-    setTimeout(() => d.hold(false), 2_500);
-    expect(await d.exited()).toBeGreaterThanOrEqual(2_500 - 10);
+    const freed = WAIT + 1_000;
+    setTimeout(() => d.hold(false), freed);
+    expect(await d.exited()).toBeGreaterThanOrEqual(freed - 10);
     expect(await d.outcomes()).toEqual(['quota.completed']);
-  }, 60_000);
+  }, 90_000);
 
   it('the generation drain: a tool within its handler timeout is waited for however long it takes, past the bound', async () => {
     const d = await superseded(60_000);
@@ -1431,7 +1433,7 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     expect(await d.exited()).toBeGreaterThanOrEqual(answersAt - 10);
     expect(textOf(await d.told)).toBe('done');
     expect(await d.outcomes()).toEqual(['quota.completed']);
-  }, 60_000);
+  }, 90_000);
 });
 
 describe('§5.1, §9: metrics() after destroy(), with the last values', () => {

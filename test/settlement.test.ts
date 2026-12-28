@@ -687,12 +687,15 @@ describe('a settlement held up for longer than the durable wait', () => {
   // Only MCPack's own code names an operation, so no caller reaches this in 2.0.
   it('a retry\'s claim that lands after its caller was refused: the operation is uncertain again, still charged once, and the next retry runs', async () => {
     let answers = 0;
-    const copy = await startCopy(home(), { durableWaitMs: WAIT, rule: { ...ONCE, sideEffects: 'retryable' }, answer: () => ((answers += 1) === 1 ? new Promise<never>(() => undefined) : Promise.resolve(DONE)) });
+    const copy = await startCopy(home(), { testEndsWaits: true, rule: { ...ONCE, sideEffects: 'retryable' }, answer: () => ((answers += 1) === 1 ? new Promise<never>(() => undefined) : Promise.resolve(DONE)) });
     const plan_handle = await copy.plan();
     const attempt = async () => textOf(await copy.gate.callTool(ALICE, TOOL, { invoice_id: 'inv-1', amount: 2, plan_handle }, new AbortController().signal, { operationId: 'op-1' }));
     expect(await attempt()).toMatch(/^Outcome unknown/);
+    // Its record rides the next flush: on disk before the lock is lost.
+    await copy.gate.settlementsIdle();
+    await copy.store.flush();
     copy.lock.cut = true;
-    expect(await attempt()).toMatch(/^Refused/);
+    expect(await copy.until(attempt())).toMatch(/^Refused/);
     copy.lock.cut = false;
     // The first attempt's record, then the claim's: it was never sent, and the first attempt may have run.
     const records = async () => (await copy.store.readAfter(0, { limit: 1_000_000 })).filter((r) => r.kind === 'evidence' && r.record.phase === 'uncertain');
