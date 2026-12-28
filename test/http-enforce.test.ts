@@ -53,13 +53,13 @@ const WRONG = 'with a wrong credential';
 const certificates = makeCertificates();
 const dir = mkdtempSync(join(os.tmpdir(), 'mcpack-http-enforce-'));
 let files = 0;
-function file(content: string): string {
-  const path = join(dir, `file-${files++}`);
+function file(content: string, ending = ''): string {
+  const path = join(dir, `file-${files++}${ending}`);
   writeFileSync(path, content, { mode: 0o600 });
   return path;
 }
 const token = file(`${TOKEN}\n`);
-const ca = file(certificates.ca);
+const ca = file(certificates.ca, '.pem');
 
 const cleanups: Array<() => unknown> = [];
 /** What went to stderr through the operator log's default, and to stdout, in order. */
@@ -196,7 +196,7 @@ describe('HU-E1: the upstream check and the files', () => {
     const sets = (config: object) => gatePathSets({ config: config as never, enforce: undefined, gate: { platform: 'linux', wsl: false, uid: 0, execPath: '/n', cwd: '/', packageDir: '/p' } });
     const [without, withIt] = [sets({}), sets({ upstreams: [upstream] })];
     expect(withIt.private.slice(without.private.length)).toEqual(['/srv/a', '/srv/a/one', '/srv/b', '/srv/b/two'].map((path) => ({ path, kind: 'leaf' })));
-    expect(withIt.trusted.slice(without.trusted.length)).toEqual([{ path: '/opt/ca.pem', kind: 'leaf', noLink: true }]);
+    expect(withIt.trusted.slice(without.trusted.length)).toEqual([{ path: '/opt/ca.pem', kind: 'leaf', regularFile: true }]);
   });
 
   const GATE = 1990;
@@ -225,6 +225,8 @@ describe('HU-E1: the upstream check and the files', () => {
     ["a CA file that is the gate user's", { '/opt/ca/ca.pem': { type: 'file', uid: GATE, mode: 0o100644 } }, 'owner', '/opt/ca/ca.pem belongs to user 1990, not root'],
     ['a CA file its group can write', { '/opt/ca/ca.pem': { type: 'file', uid: 0, mode: 0o100664 } }, 'mode', '/opt/ca/ca.pem is writable by group or others'],
     ['a linked CA file', { '/opt/ca/ca.pem': LINK }, 'owner', '/opt/ca/ca.pem is a symbolic link'],
+    ['a directory as the CA file', { '/opt/ca/ca.pem': { type: 'directory', uid: 0, mode: 0o40755 } }, 'owner', "/opt/ca/ca.pem can't be examined (not a regular file)"],
+    ['a FIFO as the CA file', { '/opt/ca/ca.pem': { type: 'fifo', uid: 0, mode: 0o10644 } }, 'owner', "/opt/ca/ca.pem can't be examined (not a regular file)"],
     ["a CA file under the gate user's directory", { '/opt/ca': { type: 'directory', uid: GATE, mode: 0o40755 } }, 'owner', '/opt/ca belongs to user 1990'],
   ];
 
@@ -251,6 +253,13 @@ describe('HU-E1: the upstream check and the files', () => {
     expect([failed.code, failed.out]).toEqual([1, expect.stringContaining(`${id} fail (${bad[id]!.detail})`)]);
   });
 
+  it("a CA file with a slash behind it is refused by the check, as startup can't open it", async () => {
+    for (const end of ['/', '/.', '//']) {
+      expect(check(entry(URL_, { secretHeaders: undefined, caFile: `/opt/ca/ca.pem${end}` }), enforce, machine()).owner).toMatchObject({ status: 'fail', detail: `/opt/ca/ca.pem${end} can't be examined (not a regular file)` });
+      expect(await refusal(start(entry(URL_, { caFile: `${ca}${end}` }), { watch: true }))).toMatch(/the CA file \(.*\) can't be read \(ENOTDIR\); see/);
+    }
+  });
+
   it('--ca takes an absolute path', async () => {
     let out = '';
     const sink = { write: (text: string) => ((out += text), true) };
@@ -261,13 +270,13 @@ describe('HU-E1: the upstream check and the files', () => {
   it("startup's own read refuses what the check can't have seen: a linked CA file or credential, a mode, in both modes", async () => {
     const upstream = await server();
     const link = (target: string): string => {
-      const path = join(dir, `link-${files++}`);
+      const path = join(dir, `link-${files++}.pem`);
       symlinkSync(target, path);
       return path;
     };
     const open = file(`${TOKEN}\n`);
     chmodSync(open, 0o640);
-    const writable = file(certificates.ca);
+    const writable = file(certificates.ca, '.pem');
     chmodSync(writable, 0o664);
     const secret = (path: string) => ({ secretHeaders: { Authorization: { scheme: 'Bearer', file: path } } });
     for (const watch of [false, true]) {

@@ -54,7 +54,8 @@ export function fixtureLookup(user: string): EnforceUserRead {
  * - 21A-12a's path reads (`owner`, `mode`): on Linux outside WSL, as user 0, every path a directory of that user's with
  *   mode 0700 and nothing in it, so both sets pass ({@link degrade} breaks one). 21A-13b: a path ending
  *   `.js`, `.mjs` or `.cjs`, or `/bin/node`, is a regular file of that user's (mode 0700), so a proxy upstream's Node and
- *   entry point are files; and a command's first bytes are an ELF header.
+ *   entry point are files; and a command's first bytes are an ELF header. A path ending `.pem` (an HTTP upstream's
+ *   CA file) is one too.
  * - 21A-13a's `launcher` reads: the process started exactly as {@link enforceFixture}'s launcher says (its working
  *   directory, `/usr/bin/node` and the script with no Node option, `PATH` and `HOME` only), the script a regular file.
  * - 21A-13b's `upstream` read: a command's first bytes, an ELF header. A proxy test's upstream (`process.execPath` and
@@ -77,7 +78,7 @@ export const HEALTHY_IO_SOURCE = String.raw`({
   lookupUser: ((users) => (user) => users.find((account) => account.name === user || String(account.uid) === user) ?? 'missing')(${JSON.stringify(FIXTURE_USERS)}),
   processUser: () => ({ name: 'mcpack-gate', uid: 1990 }),
   pathFacts: { platform: 'linux', wsl: false, uid: 0 },
-  lstat: (path) => (/(?:\.m?js|\.cjs|\/bin\/node)$/.test(path) ? { type: 'file', uid: 0, mode: 0o100700 } : { type: 'directory', uid: 0, mode: 0o40700 }),
+  lstat: (path) => (/(?:\.m?js|\.cjs|\.pem|\/bin\/node)$/.test(path) ? { type: 'file', uid: 0, mode: 0o100700 } : { type: 'directory', uid: 0, mode: 0o40700 }),
   readdir: () => [],
   commandHeader: () => new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]),
   launch: () => ({

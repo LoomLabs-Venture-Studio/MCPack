@@ -247,7 +247,7 @@ const httpUpstreamFiles: PathContributor = ({ config }, builder) => {
 
 /** A CA file in the trusted set: the gate's own (`caFile`), or `mcpack enforce check --ca`'s. */
 export function caFilePath(path: string): TrustedPath {
-  return { path, kind: 'leaf', noLink: true };
+  return { path, kind: 'leaf', regularFile: true };
 }
 
 /**

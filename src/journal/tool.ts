@@ -214,7 +214,7 @@ Options:
                 tree and each --upstream-code root included); repeat --path
                 and --upstream-code for each
   --ca <file>   enforce check: a remote upstream's CA file (caFile), which
-                must be root's and not a link
+                must be root's, a regular file and not a link
   -h, --help    Print this help
   --version     Print the version
 
