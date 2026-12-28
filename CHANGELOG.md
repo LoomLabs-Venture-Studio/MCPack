@@ -537,7 +537,7 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 
 #### Changed
 
-- **The journal is refused on Docker Desktop's shared folders.** A folder of your computer mounted into a container (`fakeowner`) passed the filesystem check, and locks there got stuck. Startup now refuses it like a network filesystem. Put `journal.dir` on a named volume. See [the journal](./docs/journal.md#refused-filesystems).
+- **The journal is refused on Docker Desktop's shared folders.** A folder of your computer mounted into a container (`fakeowner`) passed the filesystem check, and locks there got stuck. Startup now refuses it like a network filesystem. Put `journal.dir` in a folder on a named volume. See [the journal](./docs/journal.md#refused-filesystems).
 
 ## [1.1.1] - 2026-12-06
 

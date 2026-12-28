@@ -316,7 +316,7 @@ describe('Filesystem checks (D-19-13, §11.1)', () => {
     [FS_MAGIC.CEPH_SUPER_MAGIC, 'Ceph'],
     [FS_MAGIC.AFS_SUPER_MAGIC, 'AFS'],
     [FS_MAGIC.AFS_FS_MAGIC, 'AFS'],
-    [FS_MAGIC.FAKEOWNER_MAGIC, 'Docker Desktop shared folder, fakeowner'],
+    [FS_MAGIC.FAKEOWNER_MAGIC, 'Docker Desktop shared folder, fakeowner; a named volume works'],
     // f_type sign-extended from 32 bits (CIFS, SMB2) is the same filesystem.
     [FS_MAGIC.CIFS_SUPER_MAGIC | 0, 'CIFS'],
     [FS_MAGIC.SMB2_SUPER_MAGIC | 0, 'SMB2'],

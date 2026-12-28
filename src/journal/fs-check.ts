@@ -60,7 +60,7 @@ const REFUSED: ReadonlyMap<number, string> = new Map([
   [FS_MAGIC.CEPH_SUPER_MAGIC, 'Ceph'],
   [FS_MAGIC.AFS_SUPER_MAGIC, 'AFS'],
   [FS_MAGIC.AFS_FS_MAGIC, 'AFS'],
-  [FS_MAGIC.FAKEOWNER_MAGIC, 'Docker Desktop shared folder, fakeowner'],
+  [FS_MAGIC.FAKEOWNER_MAGIC, 'Docker Desktop shared folder, fakeowner; a named volume works'],
 ]);
 
 /** The §11.1 refusal for a network or virtual filesystem. */
