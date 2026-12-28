@@ -19,8 +19,10 @@ import { runApprovalConnector } from '../src/approver/connector.js';
 import type { DeadLetterAction } from '../src/approvals/dead-letter.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
+import { EvidenceBuffer, guardApprovals } from '../src/evidence/buffer.js';
 import { HOLD_WEBHOOK_HEADERS, holdWebhookSignature } from '../src/events/webhook.js';
 import { createGate } from '../src/gate.js';
+import type { GateOptions } from '../src/gate.js';
 import { holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -30,11 +32,13 @@ import type { PlanHoldRecord } from '../src/plans/plan-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import { journalSlotStore } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
-import type { HoldEvent } from '../src/state/store.js';
+import type { CallerEvidenceRecord, HoldEvent } from '../src/state/store.js';
 import type { ToolDefinition } from '../src/types.js';
 import { textOf } from './support/counting-upstream.js';
 import { key, lockTable, person, ring } from './support/journal-gate.js';
+import { testProofVerifier } from './support/proof-verifier.js';
 
 const TOOL = 'issue_refund';
 const SCHEMA: StrictSchema = { type: 'object', properties: { amount: { type: 'integer', minimum: 0 } }, required: ['amount'] };
@@ -83,12 +87,16 @@ function deployment() {
   const table = lockTable();
   /** The runs of each hold, over every copy. */
   const runs = new Map<string, number>();
-  const start = async (durableWaitTimeoutMs = SHORT, answer: () => Answer = () => 'refunded') => {
+  const start = async (durableWaitTimeoutMs = SHORT, answer: () => Answer = () => 'refunded', options: { readonly gate?: Partial<GateOptions>; readonly served?: boolean } = {}) => {
     const roles = snapshotRoleConfig({ agent: { tools: [TOOL] }, finance: { tools: [] }, ops: { tools: [] }, lead: { tools: [] } }, [TOOL], { mode: 'enforce', allowAll: false });
     const definitions = [{ name: TOOL, description: 'Refund', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[];
     const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
-    // `sync`: this copy's flushes wait for it before their fsync, and count in `syncing`.
-    const state: { cut: boolean; dead: boolean; failsFsync: boolean; sync?: Promise<void> | undefined; syncing: number } = { cut: false, dead: false, failsFsync: false, syncing: 0 };
+    // `sync`: this copy's flushes wait for it before their fsync, and count in `syncing`; `write`: the same before their
+    // writes, in `writes`. `late`: its clock is this many ms ahead. `reads`: called before each read of the gate's.
+    const state: {
+      cut: boolean; dead: boolean; failsFsync: boolean; sync?: Promise<void> | undefined; syncing: number; write?: Promise<void> | undefined; writes: number;
+      late: number; reads?: ((key: string) => unknown) | undefined;
+    } = { cut: false, dead: false, failsFsync: false, syncing: 0, writes: 0, late: 0 };
     const writing = new Set<Promise<unknown>>();
     const alive = <A extends unknown[], T>(run: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => {
       if (state.dead) throw Object.assign(new Error('EIO'), { code: 'EIO' });
@@ -102,13 +110,19 @@ function deployment() {
       if (state.failsFsync) throw Object.assign(new Error('EIO'), { code: 'EIO' });
       return nodeRawFs.fsync(fd);
     };
-    const fileOps = createFileOps({ ...nodeRawFs, write: alive(nodeRawFs.write), fsync: alive(fsync) });
+    const write: typeof nodeRawFs.write = async (...args) => {
+      state.writes += 1;
+      await state.write;
+      return nodeRawFs.write(...args);
+    };
+    const fileOps = createFileOps({ ...nodeRawFs, write: alive(write), fsync: alive(fsync) });
     const locks = table.provider();
+    const clock = createGateClock({ wall: () => Date.now() + state.late });
     const store = createFileStateStore({
       dir: await prepareJournalDir(join(dir, 'journal'), { fileOps }),
       fileOps,
       locks: { ...locks, tryExclusive: (name) => !((state.cut || state.dead) && name === 'write') && locks.tryExclusive(name) },
-      clock: createGateClock(),
+      clock,
       setting: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' },
       identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
       policyHash: policyHash(rb),
@@ -118,6 +132,9 @@ function deployment() {
     });
     await store.open();
     const engine = new MCPackEngine(definitions, { roles });
+    // `served`: the gate's commits and its approvals go through the guards that a served copy has for a failed journal.
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
+    const gateStore = options.served === true ? journalSlotStore({ store }, clock, buffer) : store;
     const gate = createGate({
       engine,
       roles,
@@ -134,11 +151,12 @@ function deployment() {
       schemas: new Map([[TOOL, SCHEMA]]),
       rulebook: rb,
       policyHash: policyHash(rb),
-      store,
+      store: { ...gateStore, get: async (name, o) => (await state.reads?.(name), gateStore.get(name, o)) },
       contentKey: () => keys.content,
       principalKey: () => keys.principal,
       requestKey: () => keys.request,
       holdSweepMs: 0,
+      ...options.gate,
     });
     const stop = async (): Promise<void> => {
       gate.destroy();
@@ -154,7 +172,7 @@ function deployment() {
       locks.close();
     };
     const call = async (tool: string, args: Record<string, unknown>) => textOf(await gate.callTool(AGENT, tool, args, new AbortController().signal));
-    const { approvals } = gate;
+    const approvals = options.served === true ? guardApprovals(gate.approvals, buffer) : gate.approvals;
     return {
       gate,
       store,
@@ -173,6 +191,11 @@ function deployment() {
       async act(by: 1 | 2, holdId: string, action: DeadLetterAction['action'], executionId: string) {
         const { statementDigest } = await this.record(holdId);
         return approvals.act(operator(by, action), holdId, { action, executionId, statementDigest, ...(action === 'settle_not_done' ? { reason: 'no effect seen' } : {}) });
+      },
+      /** Operator `by`, without the override role, settles `executionId` as not done, with a proof. */
+      async prove(by: 1 | 2, holdId: string, executionId: string) {
+        const { statementDigest } = await this.record(holdId);
+        return approvals.act(operator(by), holdId, { action: 'settle_not_done', executionId, statementDigest, proofRef: 'ref-1' });
       },
       /** What an approver and an operator are shown of the hold. */
       async shown(holdId: string) {
@@ -422,6 +445,75 @@ describe('an answer that a hold is decided', () => {
     expect(await deliver()).toBe(204);
     await by.gate.workIdle();
     expect([presented.length, (await by.record(holdId)).status, d.runs.get(holdId)]).toEqual([4, 'completed', 1]);
+  }, TIMEOUT);
+});
+
+describe('an answer that a hold is expired', () => {
+  /** Past the time of every hold made under {@link brief}. */
+  const OVER = 61_000;
+  /** Copies `a` and `b` that can decide a hold with a minute left, and `other`. */
+  const brief = async (waits: readonly [number, number], options?: { readonly served?: boolean }) => {
+    const d = deployment();
+    const [other, a, b] = [await d.start(LONG), await d.start(waits[0], undefined, options), await d.start(waits[1])];
+    const { plan_handle } = await other.declare({ expires_in_seconds: 60 });
+    return { d, other, a, b, plan_handle, holdId: await other.hold(plan_handle) };
+  };
+
+  it("journal_unavailable while another copy's approval, made in time, is on its way to the disk; then it lands and runs", async () => {
+    const { d, other, a, b, holdId } = await brief([SHORT, LONG]);
+    let open!: () => void;
+    b.state.write = new Promise<void>((resolve) => (open = resolve));
+    const { writes } = b.state;
+    const approved = b.decide(FIN1!, holdId, 'approve');
+    await vi.waitFor(() => expect(b.state.writes).toBeGreaterThan(writes), { timeout: 20_000, interval: 1 });
+    a.state.late = b.state.late = OVER;
+    expect(await a.decide(FIN2!, holdId, 'deny')).toEqual(UNAVAILABLE);
+    expect((await a.gate.approvals.get(FIN2!, holdId))?.status).toBe('pending');
+    open();
+    expect(await approved).toEqual({ ok: true, status: 'executing' });
+    await b.gate.workIdle();
+    expect(await a.decide(FIN2!, holdId, 'deny')).toEqual(DECIDED);
+    expect([(await other.record(holdId)).status, d.runs.get(holdId)]).toEqual(['completed', 1]);
+  }, TIMEOUT);
+
+  it("journal_unavailable while another copy's denial, made in time, is still queued; expired once that is on disk", async () => {
+    const { other, a, b, plan_handle, holdId } = await brief([SHORT, SHORT]);
+    const second = await other.hold(plan_handle, 101);
+    a.state.cut = b.state.cut = true;
+    expect(await b.decide(FIN1!, holdId, 'deny')).toEqual(UNAVAILABLE);
+    a.state.late = b.state.late = OVER;
+    for (const id of [holdId, second]) expect(await a.decide(FIN2!, id, 'approve')).toEqual(UNAVAILABLE);
+    b.state.cut = false;
+    await b.store.flush();
+    a.state.cut = false;
+    await a.store.flush();
+    expect([(await other.record(holdId)).status, (await other.record(second)).status]).toEqual(['denied', 'expired']);
+    expect(await a.decide(FIN2!, holdId, 'approve')).toEqual(DECIDED);
+    const third = await brief([LONG, LONG]);
+    third.a.state.late = OVER;
+    expect(await third.a.decide(FIN2!, third.holdId, 'approve')).toEqual({ ok: false, reason: 'expired' });
+    expect((await third.other.record(third.holdId)).status).toBe('expired');
+  }, TIMEOUT);
+
+  it.each([['a gate alone', false], ['a served copy', true]] as const)('journal_unavailable after the disk failed under an approval made in time, which the next copy finds (%s)', async (_, served) => {
+    const { d, a, holdId } = await brief([SHORT, SHORT], { served });
+    a.state.failsFsync = true;
+    expect(await a.decide(FIN1!, holdId, 'approve')).toEqual(UNAVAILABLE);
+    a.state.late = OVER;
+    expect(await a.decide(FIN2!, holdId, 'deny')).toEqual(UNAVAILABLE);
+    await a.kill();
+    expect((await (await d.start(LONG)).record(holdId)).status).toBe('executing');
+  }, TIMEOUT);
+
+  it('a plan hold: the same', async () => {
+    const { other, a } = await brief([SHORT, SHORT]);
+    const holdId = (await other.declare({ limits: { [TOOL]: { max_calls: 6_000 } }, expires_in_seconds: 60 })).hold_id!;
+    a.state.cut = true;
+    a.state.late = OVER;
+    expect(await a.decide(FIN1!, holdId, 'approve')).toEqual(UNAVAILABLE);
+    expect(await other.decide(FIN2!, holdId, 'deny')).toEqual({ ok: true, status: 'denied' });
+    a.state.cut = false;
+    expect(await a.decide(FIN1!, holdId, 'approve')).toEqual(DECIDED);
   }, TIMEOUT);
 });
 

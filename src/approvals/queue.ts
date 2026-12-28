@@ -14,8 +14,9 @@
  *   decide reads as `not_found`. Every refused attempt writes an `approval`
  *   evidence record naming the approver by keyed digest and the rule.
  * - **Only from what is on disk** (`src/approvals/on-disk.ts`): a repeat's
- *   status and `already_decided` wait for the batch they were read from, for
- *   at most the durable wait, then the answer is `journal_unavailable`.
+ *   status and `already_decided` wait for the batch they were read from, and
+ *   `expired` for the batch that ends the hold. Each wait is at most the
+ *   durable wait, then the answer is `journal_unavailable`.
  * - **A call hold, denied:** `denied` in one batch with the `approval` record
  *   and a `hold.decided` event; the stored request and the dedupe entry are
  *   deleted; nothing runs. It keeps counting toward the caller's pending
@@ -671,9 +672,9 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
    * A decision after the hold's expiry, or the last approval of a plan hold
    * whose plan is gone: `expired`, and the hold moves to `expired` in the
    * batch that records the attempt, its sealed request deleted. Undefined when
-   * that batch conflicted: decide again. Past its time the hold is expired
-   * whether or not that batch lands; one that ends for its plan is not, so then
-   * a batch that isn't on disk is answered `journal_unavailable`.
+   * that batch conflicted: decide again. Until that batch is on disk the answer
+   * is `journal_unavailable`, past the hold's time too: another copy's decision,
+   * made in time, can still land first, and an approved call then runs.
    */
   const expire = async (hold: AnyHold, ctx: AttemptContext, rule: string): Promise<ApprovalDecisionResponse | undefined> => {
     let batch: CommitBatch;
@@ -691,12 +692,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       evidence.push(parts.evidence);
       events.push(parts.event);
     }
-    const committed = await store
-      .commit(withRecords(batch, { evidence, events }))
-      .catch((error: unknown) => ({ ok: false as const, conflict: rejectionConflict(error) }));
-    if (!committed.ok && committed.conflict.startsWith('version:')) return undefined;
-    if (!committed.ok && decisionUnavailable(committed.conflict) && ctx.now < decidable(hold).expiresAt) return JOURNAL_UNAVAILABLE;
-    return { ok: false, reason: 'expired' };
+    return commitDecision(batch, { evidence, events }, { ok: false, reason: 'expired' });
   };
 
   // Dead letters (18-12): the same rule AR, with each tool's dead-letter roles.

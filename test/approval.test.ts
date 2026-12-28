@@ -1166,7 +1166,7 @@ describe('decisions when the store conflicts or refuses', () => {
     await expect(f.decide(BOB, reply.hold_id as string, 'approve')).rejects.toThrow(/the state store refused it/);
   });
 
-  it('an expiry batch that conflicts is decided again; one that fails still answers expired', async () => {
+  it('an expiry batch that conflicts is decided again; one the store fails is an error, never told as expired', async () => {
     let mode: 'conflict' | 'reject' = 'conflict';
     let seen = 0;
     const f = fixture({
@@ -1185,7 +1185,7 @@ describe('decisions when the store conflicts or refuses', () => {
     expect(seen).toBe(2);
     expect((await f.record(a)).status).toBe('expired');
     mode = 'reject';
-    expect(await f.decide(BOB, b, 'approve')).toEqual({ ok: false, reason: 'expired' });
+    await expect(f.decide(BOB, b, 'approve')).rejects.toThrow('disk gone');
     expect((await f.record(b)).status).toBe('pending');
   });
 });
