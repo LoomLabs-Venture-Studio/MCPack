@@ -25,9 +25,9 @@ import {
   readPosition,
   SINK_POSITION_KEY,
 } from '../src/evidence/drain.js';
-import { KeptFileUnreadableError } from '../src/journal/compaction.js';
+import { KEPT_FILE, KEPT_FILE_UNKNOWN_LINE, KEPT_FILE_UNRECORDED_LINE, KeptFileUnreadableError, keptFileUnreadableMessage } from '../src/journal/compaction.js';
 import type { DrainStore } from '../src/evidence/drain.js';
-import { CHECKPOINTS_FILE, createFileEvidenceSink, DEFAULT_MAX_FILE_BYTES, evidenceFileName, fileEvidenceSink, fileSinkReopen, fileSinkStartupCheck } from '../src/evidence/file-sink.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink, DEFAULT_MAX_FILE_BYTES, evidenceFileName, EvidenceNumberError, fileEvidenceSink, fileSinkReopen, fileSinkStartupCheck } from '../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
 import {
   DEFAULT_BUFFER_LIMIT_BYTES,
@@ -40,7 +40,8 @@ import type { Checkpoint, EvidenceSink } from '../src/evidence/sink.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
 import { sameGenerationRefusal } from '../src/journal/file-store.js';
 import { dutyKey } from '../src/journal/duties.js';
-import { JournalFailedError } from '../src/journal/fileops.js';
+import { JournalFailedError, nodeRawFs } from '../src/journal/fileops.js';
+import type { RawFs } from '../src/journal/fileops.js';
 import { decodeHeader, HEADER_BYTES } from '../src/journal/format.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { runMcpackCli } from '../src/journal/tool.js';
@@ -386,9 +387,9 @@ describe('SK-4: the file sink rotates, fsyncs before it acknowledges, and its re
   });
 });
 
-/** A record stand-in for the file sink alone (it reads only evidenceSeq). */
+/** A record stand-in for the file sink alone (it reads only evidenceSeq, hash and evidencePrev). */
 function fakeRecord(evidenceSeq: number, pad = 0): EvidenceRecord {
-  return { evidenceSeq, seq: evidenceSeq * 2, pad: 'x'.repeat(pad) } as unknown as EvidenceRecord;
+  return { evidenceSeq, seq: evidenceSeq * 2, pad: 'x'.repeat(pad), hash: `h${evidenceSeq}`, evidencePrev: `h${evidenceSeq - 1}` } as unknown as EvidenceRecord;
 }
 
 /** A FileHandle member, its methods bound to the handle. */
@@ -477,9 +478,9 @@ describe('fileEvidenceSink (§6.3)', () => {
     await other.close();
     await reopen();
     opened.length = 0;
-    // Read again: 3 is held, 4 starts the next file (maxFileBytes kept), through the same I/O.
+    // Read again: 3 is held, and 2 (read once more, to compare); 4 starts the next file (maxFileBytes kept), through the same I/O.
     expect(await sink.write([fakeRecord(2), fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
-    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `a ${evidenceFileName(4)}`, 'r ']);
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `a ${evidenceFileName(4)}`, 'r ']);
     await reopen();
     await sink.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
@@ -519,7 +520,9 @@ describe('fileEvidenceSink (§6.3)', () => {
     mkdirSync(other, { mode: 0o700 });
     writeFileSync(join(other, evidenceFileName(5)), '{"evidenceSeq":5,"torn');
     const torn = fileEvidenceSink({ dir: other });
-    expect(await torn.write([fakeRecord(4), fakeRecord(5)], signal())).toEqual({ ackedThroughSeq: 5 });
+    // 4 is before what the file's name says it starts with, and nowhere in the sink: never acknowledged as held.
+    await expect(torn.write([fakeRecord(4), fakeRecord(5)], signal())).rejects.toThrow("can't tell whether it held the journal's record with evidenceSeq 4");
+    expect(await torn.write([fakeRecord(5)], signal())).toEqual({ ackedThroughSeq: 5 });
     await torn.close();
     expect(sinkRecords(other).map((r) => r.evidenceSeq)).toEqual([5]);
   });
@@ -716,7 +719,7 @@ function standInStore(count: number, pad = 0) {
       records.push({ kind: 'state', seq, key: `k${seq}`, value: 1 } as unknown as JournalRecord);
       seq += 1;
       const evidenceSeq = records.filter((r) => r.kind === 'evidence').length + 1;
-      records.push({ v: 0, kind: 'evidence', record: { evidenceSeq, seq, pad: 'p'.repeat(pad) } } as unknown as JournalRecord);
+      records.push({ v: 0, kind: 'evidence', record: { evidenceSeq, seq, pad: 'p'.repeat(pad), hash: `h${evidenceSeq}`, evidencePrev: `h${evidenceSeq - 1}` } } as unknown as JournalRecord);
     }
   };
   addEvidence(count);
@@ -1065,6 +1068,55 @@ function checkpointCalls() {
     },
   };
 }
+
+describe('evidence numbers used again: the drain (Phase 22)', () => {
+  it('the file sink\'s refusal goes to the operator log at once, and once, however often the growing batch is sent; again when its text changes, or after an acknowledgement', async () => {
+    const lines: string[] = [];
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: (line) => lines.push(line) });
+    const store = standInStore(3);
+    const state = { refuse: true, writes: 0, why: 'a file is away' };
+    const sink = fakeSink(async (batch) => {
+      state.writes += 1;
+      const last = batch[batch.length - 1]!.evidenceSeq;
+      if (state.refuse) throw new EvidenceNumberError(`refused: ${state.why}`);
+      return { ackedThroughSeq: last };
+    });
+    const { drain } = drainOf(store, sink, { buffer });
+    await startBuffer(buffer, store);
+    await drain.start();
+    const refusedMore = async (): Promise<void> => {
+      const from = state.writes;
+      store.addEvidence(1);
+      await vi.waitFor(() => expect(state.writes).toBeGreaterThan(from + 2), { timeout: 30_000, interval: 2 });
+    };
+    await refusedMore();
+    await refusedMore();
+    expect(lines).toEqual(['refused: a file is away']);
+    // The operator put the file back, and the refusal has another cause now: they are told that one too.
+    state.why = 'another record';
+    await refusedMore();
+    await refusedMore();
+    expect(lines).toEqual(['refused: a file is away', 'refused: another record']);
+    expect(drain.status().sinkFailures).toBeGreaterThanOrEqual(4);
+    expect(buffer.ackedEvidenceSeq).toBe(0);
+    state.refuse = false;
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(7), { timeout: 30_000, interval: 2 });
+    state.refuse = true;
+    await refusedMore();
+    expect(lines).toEqual(['refused: a file is away', 'refused: another record', 'refused: another record']);
+  });
+
+  it('any other failure of a sink stays out of the log: its text is the adapter\'s own', async () => {
+    const lines: string[] = [];
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: (line) => lines.push(line) });
+    const store = standInStore(3);
+    const { drain } = drainOf(store, fakeSink(async () => Promise.reject(new Error('sink down: https://user:secret@sink'))), { buffer });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(drain.status().sinkFailures).toBeGreaterThan(2), { timeout: 30_000, interval: 2 });
+    expect(lines).toEqual([]);
+  });
+});
 
 describe('evidence that is gone: the drain (Phase 22)', () => {
   /** A stand-in journal of 8 evidence records whose 3 to 5 no file holds while `gone`, and a drain over it with its lines. */
@@ -1749,6 +1801,255 @@ describe('config.evidence (§6.1)', () => {
   });
 });
 
+// ─── Evidence numbers used again: a served deployment (Phase 22) ──────────────
+
+describe('after an accepted truncation: docs/evidence.md, "Accepting the loss"', () => {
+  const journalOf = (d: Deployment): string => join(d.journalDir, 'journal');
+  const sinkOf = (d: Deployment): string => join(d.journalDir, 'evidence');
+
+  /** Where each batch of the journal starts. */
+  function batchOffsets(bytes: Buffer): number[] {
+    const offsets: number[] = [];
+    for (let at = 0; at < bytes.length; ) {
+      const decoded = decodeHeader(bytes.subarray(at, at + HEADER_BYTES));
+      if (!decoded.ok) throw new Error(`no batch at ${at}`);
+      offsets.push(at);
+      at += HEADER_BYTES + decoded.header.payloadBytes;
+    }
+    return offsets;
+  }
+
+  const stop = async (started: Assembled): Promise<void> => {
+    await started.handle.destroy();
+    await started.journal!.close();
+  };
+
+  const refusalOf = async (starting: Promise<unknown>): Promise<string> => starting.then(() => 'it started', (error: unknown) => (error as Error).message);
+
+  /** Run the accept-truncation command the refused start prints. */
+  async function acceptAsPrinted(d: Deployment): Promise<void> {
+    const line = (await refusalOf(d.start())).split('\n').find((l) => l.trim().startsWith('mcpack journal accept-truncation '))!;
+    let out = '';
+    const io = { stdout: { write: (text: string) => (out += text) }, stderr: { write: (text: string) => (out += text) } };
+    expect(await runMcpackCli([...line.trim().split(' ').slice(1), '--yes'], io), out).toBe(0);
+  }
+
+  it('a cut in the middle: with only checkpoints.jsonl aside the sink refuses, says so once, and calls go on; with the directory aside the gap record and all after it are stored', async () => {
+    const d = await deployment();
+    const first = await d.start();
+    for (let i = 0; i < 12; i += 1) await ping(first, i);
+    const heldThrough = await drained(first);
+    await stop(first);
+    const bytes = readFileSync(journalOf(d));
+    const offsets = batchOffsets(bytes);
+    bytes[offsets[Math.floor(offsets.length / 2)]! + HEADER_BYTES + 5]! ^= 1;
+    writeFileSync(journalOf(d), bytes);
+    await acceptAsPrinted(d);
+    expect(await refusalOf(d.start())).toContain("but the checkpoint store's latest checkpoint is seq");
+
+    // Half of the procedure.
+    renameSync(join(sinkOf(d), CHECKPOINTS_FILE), join(sinkOf(d), `${CHECKPOINTS_FILE}.old`));
+    const lines: string[] = [];
+    const refusing = await d.start({ io: { log: (line) => lines.push(line) } });
+    const gapSeq = (await journalEvidence(refusing)).find((r) => r.phase === 'gap')!.evidenceSeq;
+    expect(gapSeq).toBeLessThan(heldThrough);
+    for (let i = 0; i < 3; i += 1) expect((await ping(refusing, i)).isError).not.toBe(true);
+    await vi.waitFor(() => expect(evidence(refusing).sinkFailures).toBeGreaterThan(3), { timeout: 30_000, interval: 10 });
+    expect(lines.filter((line) => line.includes('holds another record with evidenceSeq'))).toHaveLength(1);
+    expect(evidence(refusing).ackedThroughEvidenceSeq).toBeLessThan(gapSeq);
+    expect(evidence(refusing).bufferBytes).toBeGreaterThan(0);
+    expect(sinkRecords(sinkOf(d)).map((r) => [r.evidenceSeq, r.phase === 'gap'])).toEqual(Array.from({ length: heldThrough }, (_, i) => [i + 1, false]));
+    await stop(refusing);
+
+    // All of it.
+    renameSync(sinkOf(d), `${sinkOf(d)}.before`);
+    const going = await d.start();
+    await ping(going);
+    const head = await drained(going);
+    const now = sinkRecords(sinkOf(d));
+    const from = now[0]!.evidenceSeq;
+    expect(from).toBeLessThanOrEqual(gapSeq);
+    expect(now).toEqual((await journalEvidence(going)).slice(from - 1));
+    expect(now[now.length - 1]!.evidenceSeq).toBe(head);
+    expect(now.find((r) => r.evidenceSeq === gapSeq)).toMatchObject({ phase: 'gap', cause: 'accepted_truncation' });
+    expect(verifyEvidenceChain(now, { setting: SETTING })).toMatchObject({ ok: true });
+    expect(verifyEvidenceChain([...sinkRecords(`${sinkOf(d)}.before`).slice(0, from - 1), ...now], { setting: SETTING })).toMatchObject({ ok: true, records: head });
+  }, 60_000);
+
+  // With journal.kept (docs/journal.md): evidence the sink isn't known to have is only in that file.
+  const keptOf = (d: Deployment): string => join(d.journalDir, KEPT_FILE);
+  const neverRecorded = async (): Promise<void> => Promise.reject(new Error('killed before the position was recorded'));
+
+  /**
+   * A compacted journal whose `journal.kept` waits: the sink stored all of it, but what it got after the first run was
+   * never recorded as acknowledged. `cut`: the snapshot is then cut to its first batch, so the compaction record and the
+   * position are lost, and the operator accepts it. Resolves with the kept file and the last number the sink holds.
+   */
+  async function keptWaits(d: Deployment, cut: boolean): Promise<{ readonly kept: Buffer; readonly heldThrough: number }> {
+    const first = await d.start();
+    await ping(first);
+    // Over 4 MiB of state before `mcpack/` in key order, so both are in the snapshot's second batch.
+    const pad = 'x'.repeat(10_000);
+    for (let i = 0; i < 480; i += 80) {
+      expect(await first.journal!.store()!.commit({ put: Object.fromEntries(Array.from({ length: 80 }, (_, n) => [`aa/${i + n}`, { v: 0, pad }])) })).toEqual({ ok: true });
+    }
+    await drained(first);
+    await stop(first);
+    const second = await d.start({ io: { beforeAck: neverRecorded } });
+    for (let i = 0; i < 3; i += 1) await ping(second, i);
+    await second.journal!.store()!.flush();
+    expect(await second.journal!.store()!.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true, keptFile: true });
+    for (let i = 0; i < 3; i += 1) await ping(second, i);
+    await second.journal!.store()!.flush();
+    const heldThrough = await measured(second);
+    await vi.waitFor(() => expect(sinkRecords(sinkOf(d)).at(-1)!.evidenceSeq).toBe(heldThrough), { timeout: 30_000, interval: 10 });
+    await stop(second);
+    const kept = readFileSync(keptOf(d));
+    if (cut) {
+      const bytes = readFileSync(journalOf(d));
+      writeFileSync(journalOf(d), bytes.subarray(0, batchOffsets(bytes)[1]!));
+      await acceptAsPrinted(d);
+    }
+    return { kept, heldThrough };
+  }
+
+  /** A start whose operator lines are kept. */
+  const startLogged = async (d: Deployment, io: EvidenceIo = {}): Promise<{ readonly gate: Assembled; readonly lines: string[] }> => {
+    const lines: string[] = [];
+    return { gate: await d.start({ io: { ...io, log: (line) => lines.push(line) } }), lines };
+  };
+  const checkpointsAside = (d: Deployment): void => renameSync(join(sinkOf(d), CHECKPOINTS_FILE), join(sinkOf(d), `${CHECKPOINTS_FILE}.old`));
+  const refusals = (lines: readonly string[]): string[] => lines.filter((line) => line.includes('the evidence file sink in'));
+  const numbers = (records: readonly EvidenceRecord[]): number[] => records.map((r) => r.evidenceSeq);
+  const range = (from: number, to: number): number[] => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+  it('a cut inside a compaction snapshot while journal.kept waits: the sink left in place refuses, and the file stays; with the directory aside, what the file still had to send is stored with the gap record, and the file goes', async () => {
+    const d = await deployment();
+    const { kept, heldThrough } = await keptWaits(d, true);
+    expect(await refusalOf(d.start())).toContain('checkpoint');
+
+    checkpointsAside(d);
+    const { gate: refusing, lines } = await startLogged(d);
+    expect(lines).toContain(KEPT_FILE_UNRECORDED_LINE);
+    const gapSeq = (await journalEvidence(refusing)).find((r) => r.phase === 'gap')!.evidenceSeq;
+    expect(gapSeq).toBeLessThanOrEqual(heldThrough);
+    await ping(refusing);
+    await vi.waitFor(() => expect(evidence(refusing).sinkFailures).toBeGreaterThan(3), { timeout: 30_000, interval: 10 });
+    expect(refusals(lines)).toEqual([expect.stringContaining(`holds another record with evidenceSeq ${gapSeq} `)]);
+    const recorded = evidence(refusing).ackedThroughEvidenceSeq;
+    expect(recorded).toBeGreaterThan(0);
+    // The file has evidence after the recorded position: nothing of it counts as sent, though the sink does hold it.
+    expect(recorded).toBeLessThan(gapSeq - 2);
+    await refusing.journal!.compaction()!.tick();
+    expect(readFileSync(keptOf(d)).equals(kept)).toBe(true);
+    expect(numbers(sinkRecords(sinkOf(d)))).toEqual(range(1, heldThrough));
+    await stop(refusing);
+    expect(readFileSync(keptOf(d)).equals(kept)).toBe(true);
+
+    renameSync(sinkOf(d), `${sinkOf(d)}.before`);
+    const { gate: going, lines: after } = await startLogged(d);
+    await ping(going);
+    const head = await drained(going);
+    const now = sinkRecords(sinkOf(d));
+    expect(numbers(now)).toEqual(range(recorded + 1, head));
+    expect(now.find((r) => r.evidenceSeq === gapSeq)).toMatchObject({ phase: 'gap', cause: 'accepted_truncation' });
+    expect(after.filter((line) => line.includes("won't be sent") || line.includes('the evidence file sink'))).toEqual([]);
+    expect(verifyEvidenceChain([...sinkRecords(`${sinkOf(d)}.before`).slice(0, recorded), ...now], { setting: SETTING })).toMatchObject({ ok: true, records: head });
+    await going.journal!.compaction()!.tick();
+    expect(existsSync(keptOf(d))).toBe(false);
+  }, 60_000);
+
+  it.each([
+    ['the snapshot whole', false],
+    ['the snapshot cut', true],
+  ])('a journal.kept that can\'t be read, %s: every start is refused and changes nothing, with the evidence directory in place or aside; readable again, all it had to send reaches the new directory', async (_, cut) => {
+    const d = await deployment();
+    const { kept } = await keptWaits(d, cut);
+    checkpointsAside(d);
+    const unreadable: RawFs = { ...nodeRawFs, open: async (path, ...rest) => (path === keptOf(d) ? Promise.reject(Object.assign(new Error('injected'), { code: 'EACCES' })) : nodeRawFs.open(path, ...rest)) };
+    const journal = readFileSync(journalOf(d));
+    const held = sinkRecords(sinkOf(d));
+    expect(await refusalOf(d.start({ journal: { raw: unreadable } }))).toBe(keptFileUnreadableMessage('EACCES'));
+    expect(sinkRecords(sinkOf(d))).toEqual(held);
+    renameSync(sinkOf(d), `${sinkOf(d)}.before`);
+    expect(await refusalOf(d.start({ journal: { raw: unreadable } }))).toBe(keptFileUnreadableMessage('EACCES'));
+    expect(readFileSync(journalOf(d)).equals(journal)).toBe(true);
+    expect(readFileSync(keptOf(d)).equals(kept)).toBe(true);
+
+    const { gate, lines } = await startLogged(d);
+    const from = evidence(gate).ackedThroughEvidenceSeq + 1;
+    await ping(gate);
+    const head = await drained(gate);
+    const now = sinkRecords(sinkOf(d));
+    expect(numbers(now)).toEqual(range(now[0]!.evidenceSeq, head));
+    expect(now[0]!.evidenceSeq).toBeLessThanOrEqual(from);
+    expect(lines.filter((line) => line.includes("won't be sent"))).toEqual([]);
+    expect(verifyEvidenceChain([...held.slice(0, now[0]!.evidenceSeq - 1), ...now], { setting: SETTING })).toMatchObject({ ok: true, records: head });
+  }, 60_000);
+
+  it('journal.kept away at a start that is killed before the position is on disk, then put back: its evidence is named as not sent, the sink is never asked to vouch for it, and the file stays', async () => {
+    const d = await deployment();
+    const { kept } = await keptWaits(d, false);
+    renameSync(sinkOf(d), `${sinkOf(d)}.before`);
+    renameSync(keptOf(d), join(d.root, 'kept.aside'));
+    const { gate: killed, lines } = await startLogged(d, { beforeAck: neverRecorded });
+    await ping(killed);
+    await vi.waitFor(() => expect(sinkRecords(sinkOf(d)).length).toBeGreaterThan(1), { timeout: 30_000, interval: 10 });
+    await stop(killed);
+    const from = sinkRecords(sinkOf(d))[0]!.evidenceSeq;
+    const missing = lines.filter((line) => line.includes("won't be sent"));
+    expect(missing).toEqual([expect.stringContaining(`to ${from - 1} won't be sent`)]);
+
+    renameSync(join(d.root, 'kept.aside'), keptOf(d));
+    const { gate: back, lines: again } = await startLogged(d);
+    await ping(back);
+    const head = await drained(back);
+    expect(numbers(sinkRecords(sinkOf(d)))).toEqual(range(from, head));
+    expect(evidence(back).sinkFailures).toBe(0);
+    expect(again.filter((line) => line.includes("won't be sent") || line.includes('was sent:'))).toEqual([KEPT_FILE_UNKNOWN_LINE, ...missing]);
+    await back.journal!.compaction()!.tick();
+    expect(readFileSync(keptOf(d)).equals(kept)).toBe(true);
+  }, 60_000);
+
+  it('evidence skipped and a sink that refuses what follows: both are said at each start, the skip is no acknowledgement, and the kept file put back stays, also once the procedure is followed', async () => {
+    const d = await deployment();
+    const { kept, heldThrough } = await keptWaits(d, true);
+    renameSync(keptOf(d), join(d.root, 'kept.aside'));
+    checkpointsAside(d);
+    const { gate: refusing, lines } = await startLogged(d);
+    const inJournal = await journalEvidence(refusing);
+    const from = inJournal[0]!.evidenceSeq;
+    const gapSeq = inJournal.find((r) => r.phase === 'gap')!.evidenceSeq;
+    const both = async (gate: Assembled, said: readonly string[]): Promise<void> => {
+      await vi.waitFor(() => expect(evidence(gate).sinkFailures).toBeGreaterThan(3), { timeout: 30_000, interval: 10 });
+      expect(said.filter((line) => line.includes("won't be sent"))).toEqual([evidenceMissingLine(1, from - 1)]);
+      expect(refusals(said)).toEqual([expect.stringContaining(`holds another record with evidenceSeq ${gapSeq} `)]);
+      expect((await gate.journal!.store()!.get(SINK_POSITION_KEY))?.value).toMatchObject({ evidenceSeq: 0, skipped: { evidenceSeq: from - 1 } });
+      expect(numbers(sinkRecords(sinkOf(d)))).toEqual(range(1, heldThrough));
+    };
+    await both(refusing, lines);
+    await stop(refusing);
+
+    renameSync(join(d.root, 'kept.aside'), keptOf(d));
+    const { gate: again, lines: said } = await startLogged(d);
+    await both(again, said);
+    expect(said).toContain(KEPT_FILE_UNKNOWN_LINE);
+    await again.journal!.compaction()!.tick();
+    await stop(again);
+
+    renameSync(sinkOf(d), `${sinkOf(d)}.before`);
+    const { gate: going, lines: after } = await startLogged(d);
+    await ping(going);
+    const head = await drained(going);
+    // What the file has isn't sent from it any more: it is named, and the file is still there to be read.
+    expect(numbers(sinkRecords(sinkOf(d)))).toEqual(range(from, head));
+    expect(after).toEqual(expect.arrayContaining([KEPT_FILE_UNKNOWN_LINE, evidenceMissingLine(1, from - 1)]));
+    expect(refusals(after)).toEqual([]);
+    await going.journal!.compaction()!.tick();
+    expect(readFileSync(keptOf(d)).equals(kept)).toBe(true);
+  }, 60_000);
+});
+
 // ─── A lost position: a served deployment (Phase 22) ──────────────────────────
 
 it('a cut inside a compaction snapshot that lost the sink\'s position, without journal.kept: the gate starts, says what it can\'t send, and sends the rest, the gap record included', async () => {
@@ -1800,7 +2101,7 @@ describe('readFileSinkRecords (20-CONTRACTS-DRAFT §5.4)', () => {
   it('FR-1: drops a torn last line of the newest file: a write the sink never acknowledged', async () => {
     const dir = join(await tempDir(), 'sink');
     const sink = fileEvidenceSink({ dir, maxFileBytes: 300 });
-    expect(await sink.write([fakeRecord(1, 200), fakeRecord(2, 200), fakeRecord(3, 10)], signal())).toEqual({ ackedThroughSeq: 3 });
+    expect(await sink.write([fakeRecord(1, 200), fakeRecord(2, 150), fakeRecord(3, 10)], signal())).toEqual({ ackedThroughSeq: 3 });
     await sink.close();
     expect(readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort()).toEqual([evidenceFileName(1), evidenceFileName(2)]);
     // Record 4 cut short by a crash: part of its line, with no line end.
