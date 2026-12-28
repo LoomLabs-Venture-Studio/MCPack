@@ -419,13 +419,19 @@ MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, 
 - whether the agent can reach it some other way (the login test below finds some mistakes);
 - whether opening a session or listing its tools has side effects. MCPack does both at every start.
 
-**Its files.** Each `secretHeaders` file and its directory are in the private set: the gate user's, with no group or other access, under directories nobody else can write. `caFile` is in the trusted set: root's, like every directory above it, and not a symbolic link. `owner` and `mode` judge them before the gate reads them. The gate's own read, in both modes, then refuses a link, a file that isn't a regular one, and a wrong owner or mode again (for `caFile` alone it accepts root or the gate's user).
+**Its files.** Each `secretHeaders` file and its directory are in the private set: the gate user's, with no group or other access, under directories nobody else can write. `caFile` is in the trusted set: a regular file, root's like every directory above it, and not a symbolic link. `owner` and `mode` judge them before the gate reads them. The gate's own read, in both modes, then refuses a link, a file that isn't a regular one, and a wrong owner or mode again (for `caFile` alone it accepts root or the gate's user).
+
+**Name the scheme in `scheme`, not in the file.** In both modes, an `Authorization` file that starts with a scheme, such as `Bearer` and a space, stops the start. The login test puts a random value in the credential's place and keeps `scheme`. With the scheme in the file it would send no scheme, and a server that takes any token would refuse that for its form alone, and pass.
+
+```
+MCPack: upstream "<id>": the file of secretHeaders.<name> starts with an authentication scheme; name it in scheme and keep only the credential in the file.
+```
 
 ### The login test
 
-A server that accepts calls without the right credential can be called around the gate. So at each start, before the real session opens, MCPack sends it two `initialize` requests: one without the secret headers, and one with a random value in each. Both carry the plain `headers`, and neither has the real credential. **The server must answer HTTP 401 or 403 to both.** The first request that gets another answer, or none, ends the test, and a session it opened is ended with one `DELETE`.
+A server that accepts calls without the right credential can be called around the gate. So at each start, before the real session opens, MCPack sends it two `initialize` requests: one without the secret headers, and one with a random value in each. Both carry the plain `headers`, and neither has the real credential. **The server must answer HTTP 401 or 403 to both.** The first request that gets another answer, or none within 10 seconds (its connection included), ends the test, and a session it opened is ended with one `DELETE`.
 
-**On this machine** means the address the connection really has, not the name: a loopback or unspecified address, the connection's own local address, or any address of the machine's network interfaces.
+**On this machine** means the address the connection really has, not the name: a loopback or unspecified address, the connection's own local address, or any address of the machine's network interfaces. A connection whose own local address is a loopback address counts too.
 
 | | On this machine | Elsewhere |
 |---|---|---|
@@ -441,16 +447,19 @@ MCPack: upstream "<id>" didn't refuse a request <without a credential or with a 
 
 The first two are refusals, the third is the warning. **Someone has to read the warning:** the gate runs.
 
-The address is checked again on every later connection. If the server didn't pass the test and its name now leads to this machine, nothing is sent, and the call is answered as not sent.
+**A pass counts only where it happened.** The address is checked again on every later connection. If one leads to this machine, nothing is sent unless both requests of the test were refused on this machine: the start is refused, or later the call is answered as not sent. So if a server passes elsewhere and its name then leads to this machine, its calls stay unsent until the gate restarts and the test passes here.
 
 **What the test misses:**
 
+- a server that accepts any value of the right form: any session cookie, any key with a known beginning, or a token whose signature it doesn't check. In a header other than `Authorization`, MCPack can't tell a scheme from the credential either: name it in `scheme`;
 - a server that checks the credential when a session opens, but not on each call;
 - another, unprotected way into the same server;
 - a server in a container reached by the container's own address, or behind a router's or load balancer's address: it looks like another machine. Publish the container's port on `127.0.0.1` and use that address;
+- a gate in a container or a virtual machine: the machine it runs on looks like another one;
+- some addresses of a network interface that is down or has no carrier, such as its second one, because Node doesn't list them;
 - an agent that has a valid credential of its own.
 
-**What it costs.** The test, the session and the tool list share 30 seconds. A server that stays silent instead of refusing uses that time up, and the start is refused, wherever the server is; a lower `idleTimeoutMs` ends the wait sooner. Each start makes one login attempt with a wrong credential, which some services count. In watch mode the test doesn't run and no address is checked, because there the agent usually shares the gate's user.
+**What it costs.** The test, the session and the tool list share 30 seconds. A server that stays silent instead of refusing takes 10 of them (a lower `idleTimeoutMs` ends the wait sooner), and counts as one that didn't refuse. Each start makes one login attempt with a wrong credential, which some services count. An answer such as 400 or 429 to it doesn't count as a refusal, so a gate that restarts in a loop can fail to start against a server on this machine that limits logins. In watch mode the test doesn't run and no address is checked, because there the agent usually shares the gate's user.
 
 ## `mcpack enforce check`
 
@@ -462,7 +471,7 @@ mcpack enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <
 ```
 
 - **Which user it judges.** Without `--gate-user`, the user running it, which must not be root (`root` fails). With `--gate-user`, that account, whoever runs the command: `root` judges its ID, `privileges` its groups (`id -Gn <user>`), `owner` and `mode` its ID, `sudo` the grants that let another user run as it. The capability sets belong to a process, so for another account they're `not run here`.
-- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must not be a link; give its credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
+- **What it runs:** `root`, `privileges`, `owner`, `mode`, `sudo`, `wsl`. Paths: `--journal`, `--keys`, `--manifest`, `--path` are private; `--wrapper`, `--service-file`, `--script` (with its code tree), `--upstream-code` and `--ca` are trusted. `--ca` is a [remote tool server's](#a-remote-tool-server) `caFile`, which must be a regular file and not a link; give its credential files with `--path`. `sudo` is judged against `--wrapper`; without it, any grant is "something other than the launcher".
 - **What it can't run:** `ancestor_user`, `launcher`, `upstream`, `developer_approver` and `declaration` are about the gate's own process and configuration. It prints them as `not run here`, a word only this command prints.
 - **It reads declarations from `config.enforce` only, and has no flag to give one.** So on WSL `wsl` fails there unless the configuration the gate reads declares `windowsSideTrusted`.
 - **Unprivileged, `sudo` reads `unreadable`.** The gate's user (and any ordinary user) can't read `/etc/sudoers`. `unreadable` is listed and isn't a failure. Run as root, it reads `sudoers`. `--policy-root <dir>` reads `sudoers`, its includes, `doas.conf`, `nsswitch.conf` and `sudo.conf` from `<dir>/etc/` instead, to audit a staged policy, and must name an existing directory.

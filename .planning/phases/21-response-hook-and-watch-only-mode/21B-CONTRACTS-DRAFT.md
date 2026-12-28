@@ -279,6 +279,8 @@ Each failure refuses startup with `MCPack: upstream "<id>": secret file <n> (<pa
 - `starts or ends with a space`;
 - `already starts with its scheme`: the content starts with the entry's `scheme`, compared without regard to case, followed by a space (0x20). With the scheme `Bearer`, `bearer abc` is refused and `Bearer9f…` is not.
 
+*Added by the lead after QA of PR 8, 2026-12-28:* an `Authorization` or `Proxy-Authorization` entry without a `scheme`, whose file's value starts with one (a word and a space, RFC 9110), refuses startup in both modes with `MCPack: upstream "<id>": the file of secretHeaders.<name> starts with an authentication scheme; name it in scheme and keep only the credential in the file.`, because §5.3's second request would otherwise be refused for its form alone.
+
 ### 1.5 The CA file
 
 It isn't secret, but whoever can change it decides whom the gate trusts. It is opened once without following a link (`O_NOFOLLOW`), and must be a regular file of at most 256 KiB, owned by root or the gate's user, and not writable by group or others. In enforce mode it must be root's (§5.2). On Windows the owner and mode rules are skipped, as for the key file.
@@ -382,6 +384,7 @@ Names are resolved by the operating system for every connection, and MCPack does
 |---|---|---|
 | Name lookup, TCP and TLS together | 10 s | *Not sent* |
 | Startup in total: the login test (§5.3), `initialize`, every page of `tools/list` | 30 s | Startup is refused |
+| Each request of the login test (§5.3), its connection included *(added by the lead after QA of PR 8, 2026-12-28)* | 10 s | No answer |
 | A new session in total (§3.6) | 30 s | The attempt fails |
 | Response headers | 16 KiB | *Unknown* |
 | Response body: one JSON answer, or a whole event stream | 10 MiB, as a stdio message | *Unknown* |
@@ -696,7 +699,7 @@ In enforce mode only, at startup, after the credential is read and before the re
 
 **The login test.** With `secretHeaders`, MCPack sends two `initialize` requests to the server, one after the other. Both have the plain `headers`. The first has no secret header. The second has each secret header with its scheme and 64 random hex digits in place of its value. **The server must answer 401 or 403 to both.** If either opens a session, MCPack ends it with one `DELETE`.
 
-**On this machine** means that the connection's remote address, without an IPv4-in-IPv6 prefix or a zone, is a loopback address (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), the socket's own local address, or any address in `os.networkInterfaces()`, read for that connection.
+**On this machine** means that the connection's remote address, without an IPv4-in-IPv6 prefix or a zone, is a loopback address (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), the socket's own local address, or any address in `os.networkInterfaces()`, read for that connection. *Added by the lead after QA of PR 8, 2026-12-28:* so does a connection whose own local address is a loopback address.
 
 | | On this machine | Elsewhere |
 |---|---|---|
@@ -704,7 +707,7 @@ In enforce mode only, at startup, after the credential is read and before the re
 | The login test fails or gets no answer | Startup is refused | The second line of §7.6. If the real session then can't open, startup is refused as usual |
 | The login test passes | Starts | Starts |
 
-**On every later connection,** if the test didn't pass at startup and the address is now on this machine, the exchange ends before anything is written (§2.1, step 2): *not sent*, `untrusted`. So a name that later points at the machine doesn't get past the rule.
+**On every later connection,** if the test didn't pass at startup and the address is now on this machine, the exchange ends before anything is written (§2.1, step 2): *not sent*, `untrusted`. So a name that later points at the machine doesn't get past the rule. *Added by the lead after QA of PR 8, 2026-12-28:* a pass counts only for the side it happened on, so a connection to this machine needs both requests to have been refused on this machine, and otherwise ends the same way (at startup with §2.7's refusal).
 
 **The test finds some mistakes, not all.** It misses: a server that checks `initialize` but not `tools/call`; another, unprotected endpoint; a server in a container reached by the container's own address, which isn't one of the machine's; an address that belongs to a router or load balancer; and an agent with a valid credential of its own. `docs/enforce-mode.md` lists them, and says to publish a container's port on `127.0.0.1` and use that. It also says that each start makes one failed login attempt, which some services count.
 
