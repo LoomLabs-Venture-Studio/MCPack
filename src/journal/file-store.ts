@@ -1058,10 +1058,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     const last = seqOf(records[records.length - 1]!);
     headSeq = last;
     noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length, at.time, writerNumber!);
-    if (batch.settled) {
-      if (batch.timedOut) batch.onLate?.();
-      return;
-    }
+    // Its commit was answered before this: its durable wait timed out, or it is `durable: false`.
+    if (batch.timedOut || !batch.durable) batch.onLate?.();
+    if (batch.settled) return;
     batch.settled = true;
     if (batch.durable) metrics.durableWait.add(timer() - batch.queuedAt);
     batch.resolve(Object.freeze({ ok: true, seq: last }));
@@ -1074,10 +1073,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (failure.crossCopy === true) metrics.conflicts.crossCopy += 1;
       else countConflict(failure.conflict);
     }
-    if (batch.settled) {
-      if (batch.timedOut) batch.onLost?.(failure.kind === 'conflict' ? failure.conflict : 'journal_failed');
-      return;
-    }
+    if (batch.timedOut || !batch.durable) batch.onLost?.(failure.kind === 'conflict' ? failure.conflict : 'journal_failed');
+    if (batch.settled) return;
     batch.settled = true;
     if (failure.kind === 'conflict') batch.resolve(conflict(failure.conflict));
     else batch.reject(failure.error);

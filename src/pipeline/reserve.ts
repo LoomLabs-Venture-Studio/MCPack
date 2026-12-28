@@ -17,7 +17,9 @@
  *   so parallel calls can't each pass a check.
  * - **Each target is charged the call's full measure**, so the engine's
  *   "measure plus the window's sum" sees every element's own total.
- * - **After the result:** `completed`, without waiting for `fsync`. No answer
+ * - **After the result:** `completed`, without waiting for `fsync`; one that
+ *   another copy's compaction displaces before its flush is written again on
+ *   the new file (22-15). No answer
  *   within the tool's `handlerTimeoutMs`, or a thrown error: `uncertain`, still
  *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. So is
  *   MCPack's own abort failure when the caller cancels (20-FIX-2,
@@ -492,18 +494,25 @@ function rejectionConflict(error: unknown): string {
  * (the in-memory store) settles both together, and so does a batch refused
  * before it was queued. A rejection becomes `journal_failed` or `error`.
  * `late` settles only after `durable` answered `durable_timeout`: how the
- * batch, still queued then, ended.
+ * batch, still queued then, ended. `rides`: the batch starts no flush
+ * (`durable: false`), and `durable` settles, with no limit, once the flush it
+ * rides wrote it or it lost.
  *
  * @since v2.0 (Phase 19)
  */
-export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () => void): TwoPhaseCommit & { readonly late: Promise<CommitResult> } {
+export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () => void, rides = false): TwoPhaseCommit & { readonly late: Promise<CommitResult> } {
   let markQueued!: (result: CommitResult) => void;
   const queued = new Promise<CommitResult>((resolve) => (markQueued = resolve));
   let markLate!: (result: CommitResult) => void;
   const late = new Promise<CommitResult>((resolve) => (markLate = resolve));
-  const durable = store
+  let inQueue = false;
+  const answered = store
     .commit(batch, {
-      onQueued: (result) => markQueued(result),
+      ...(rides ? { durable: false } : {}),
+      onQueued: (result) => {
+        inQueue = true;
+        markQueued(result);
+      },
       onLate: () => {
         onLate?.();
         markLate({ ok: true });
@@ -511,6 +520,8 @@ export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () =
       onLost: (conflict) => markLate({ ok: false, conflict }),
     })
     .catch((error: unknown): CommitResult => ({ ok: false, conflict: rejectionConflict(error) }));
+  // A batch that rides is answered once it is queued; a store without a queue has applied it by then.
+  const durable = rides ? answered.then((result) => (result.ok && inQueue ? late : result)) : answered;
   void durable.then(markQueued);
   return { queued, durable, late };
 }
@@ -961,11 +972,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
     const batch = withRecords({ expect, put }, { evidence, events: added?.events ?? [] });
     // The answer of a call still in flight, its usage kept, changes only that call's own record, which no other
-    // settlement touches: it starts no flush and rides the next one. Any other batch can lose to another copy's at the
-    // flush, after it was queued, and only a durable commit says so.
+    // settlement touches: it starts no flush and rides the next one. Only a compaction by another copy, which writes
+    // every record again under a new version, makes it lose there (22-15).
     const rides = onQueued !== undefined && mode === 'keep' && (got.value.status === 'reserved' || got.value.status === 'running');
-    if (rides) return { next, landed: Promise.resolve(await store.commit(batch, { durable: false })) };
-    const { queued, durable, late } = commitInTwo(store, batch);
+    const { queued, durable, late } = commitInTwo(store, batch, undefined, rides);
     if ((await queued).ok) onQueued?.();
     return { next, landed: durable, late };
   };
