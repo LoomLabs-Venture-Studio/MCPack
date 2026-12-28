@@ -37,8 +37,8 @@
  * (`{ ok: false, reason }`, whatever its status). D9's fixed answer, HTTP 503
  * `{"error":"journal_unavailable"}` (19-FORMAT-DRAFT §11.2; 19-09), is the
  * refusal it stands for, `{ ok: false, reason: 'journal_unavailable' }`: the
- * gate's journal can't take a decision now, the hold stays pending, and the
- * same decision can be sent again later. Anything else, and any transport
+ * gate's journal couldn't take the decision in time. It may still be recorded,
+ * so get the hold again before sending another. Anything else, and any transport
  * failure, throws an {@link ApproverClientError}.
  *
  * @since v2.0 (Phase 18)

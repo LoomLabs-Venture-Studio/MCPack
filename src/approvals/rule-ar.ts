@@ -87,7 +87,9 @@ export type ApprovalRefusal =
   | 'clock_unavailable'
   /**
    * D9 (19-09; 19-FORMAT-DRAFT §10, §11.2): the journal can't take a decision now (the evidence buffer at its limit, its
-   * disk nearly full, or the journal failed); nothing was read or written, the hold stays pending. Retry later. The
+   * disk nearly full, or the journal failed); nothing was read or written, the hold stays pending. Retry later. Also
+   * the answer when the decision wasn't on disk within the durable wait: it may still be recorded, so look at the hold
+   * before deciding again; an approval recorded that late never runs (`src/approvals/run.ts`). The
    * approver API answers HTTP 503 `{"error":"journal_unavailable"}`.
    */
   | 'journal_unavailable'

@@ -875,7 +875,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
         case 'retry':
           continue;
         case 'refuse': {
-          // The journal couldn't take the run's reservation: nothing is written, the hold stays uncertain (draft 2.7).
+          // The journal couldn't take the run's reservation: the hold stays uncertain (draft 2.7), or, if the batch lands
+          // late, is uncertain again once the run is settled as never sent (`src/approvals/run.ts`).
           if (verdict.reason === 'journal_unavailable') return JOURNAL_UNAVAILABLE;
           const answer = await refusedAsRead(verdict.reason, verdict.rule, settleCtx, { actionDigest: base.actionDigest });
           if (answer !== undefined) return answer;

@@ -11,7 +11,8 @@
  *
  * And settlements that the disk or another copy holds up for longer than the
  * durable wait (PR 5c): each is made once, however its first batch ends, and
- * nobody is told before it is on disk.
+ * nobody is told before it is on disk. An approval held up that long never runs
+ * its call; in processes of their own: `test/multi-copy/late-approval.multi.ts`.
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -27,7 +28,7 @@ import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate } from '../src/gate.js';
 import { HOLD_TEXTS } from '../src/holds/check-back.js';
-import { holdKeyOf } from '../src/holds/hold-store.js';
+import { createHoldStore, holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileStateStore } from '../src/journal/file-store.js';
@@ -759,6 +760,224 @@ describe('a settlement held up for longer than the durable wait', () => {
     await second.gate.settlementsIdle();
     for (const copy of [first, second]) expect(copy.store.journalMetrics().conflicts.crossCopy).toBeGreaterThan(0);
     expect(await first.left()).toEqual({ plan: [NOTHING], windows: [NOTHING, NOTHING], unsettled: 0, final: { 'quota.failed': 48 }, decisions: 48 });
+  }, TEST_TIMEOUT);
+});
+
+/**
+ * An approval's start batch that isn't on disk within the durable wait: the approver is told `journal_unavailable`, and
+ * nothing runs then, however the batch ends (21B, late approvals).
+ */
+describe('an approval that lands after its approver was told journal_unavailable', () => {
+  const UNAVAILABLE = { ok: false, reason: 'journal_unavailable' };
+  // A call that ran before the hold was made stays charged, so usage given back twice would show.
+  const FIRST = { calls: 1, measure: 2 };
+  const WITH_HELD = { calls: 2, measure: 102 };
+
+  /** Two copies on one journal, and a hold that `copy`'s approver decides; `ran`: how often the tool was called for it. */
+  const pending = async (rule: object = {}, answer: () => Promise<CallToolResult> = async () => DONE) => {
+    const at = home();
+    const other = await startCopy(at, { answer, rule, testEndsWaits: true });
+    const copy = await startCopy(at, { answer, rule, testEndsWaits: true });
+    const plan_handle = await copy.plan();
+    expect(await copy.call(ALICE, TOOL, { invoice_id: 'inv-0', amount: 2, plan_handle })).toBe('refunded');
+    const { hold_id: holdId } = JSON.parse(await copy.call(ALICE, TOOL, { invoice_id: 'inv-1', amount: 100, plan_handle })) as { hold_id: string };
+    const decide = async (by: typeof copy, decision: 'approve' | 'deny' = 'approve') =>
+      by.gate.approvals.decide(BOB, holdId, { decision, statementDigest: (await by.hold(holdId)).statementDigest });
+    const checkBack = (by: typeof copy) => by.call(ALICE, TOOL, { hold_id: holdId });
+    const ran = () => copy.invoked() + other.invoked() - 1;
+    /** What the plan and both windows count, as the other copy reads them. */
+    const charged = async (usage: typeof FIRST) => expect(await other.left()).toMatchObject({ plan: [usage], windows: [usage, usage] });
+    /** The other copy's sweep, once the run's deadline has passed. */
+    const sweepLater = () =>
+      createHoldStore({ store: other.store, contentKey: () => keys.content, principalKey: () => keys.principal, requestKey: () => keys.request, now: () => other.gate.now() + 60_000 }).sweep();
+    return { other, copy, holdId, decide, checkBack, ran, charged, sweepLater };
+  };
+
+  /** The hold's evidence and events in the journal, in order, as `phase: rules` and `type: status`. */
+  const story = async (by: Awaited<ReturnType<typeof startCopy>>, holdId: string) => {
+    await by.store.flush();
+    await by.store.catchUp();
+    const evidence: string[] = [];
+    const events: string[] = [];
+    for (const entry of await by.store.readAfter(0, { limit: 1_000_000 })) {
+      const { record } = entry as unknown as { record?: CallerEvidenceRecord };
+      const { event } = entry as unknown as { event?: { holdId: string; type: string; status: string } };
+      if (entry.kind === 'evidence' && record!.holdId === holdId && record!.phase !== 'held') evidence.push(`${record!.phase}: ${record!.rulesFired.join(' ')}`);
+      if (entry.kind === 'event' && event!.holdId === holdId && event!.type !== 'hold.created') events.push(`${event!.type}: ${event!.status}`);
+    }
+    return { evidence, events };
+  };
+
+  const STARTED = ['approval: approval.approved', 'authorized: hold.run'];
+  const NEVER_SENT = 'completed: hold.failed call.not_sent journal.durable_timeout';
+
+  describe.each([['none', {}], ['once', ONCE]] as const)('a tool with sideEffects: %s', (_, rule) => {
+    it.each(['the write lock', 'the disk'])('%s is held up: the hold ends as never sent, its usage given back once, and the tool is never called', async (what) => {
+      const { other, copy, holdId, decide, checkBack, ran, charged } = await pending(rule);
+      const slow = later<void>();
+      if (what === 'the disk') copy.disk.write = slow.promise;
+      else copy.lock.cut = true;
+      expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
+      // A shutdown waits for how the batch ends.
+      let idle = false;
+      void copy.gate.workIdle().then(() => (idle = true));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(idle).toBe(false);
+      copy.disk.write = undefined;
+      copy.lock.cut = false;
+      slow.resolve();
+      await copy.gate.workIdle();
+
+      const hold = await other.hold(holdId);
+      expect(hold).toMatchObject({ status: 'failed', decided: { decision: 'approve' }, executions: [{ attempt: 1, outcome: 'failed', notSent: true }] });
+      await charged(FIRST);
+      expect(await other.left()).toMatchObject({ unsettled: 0, final: { 'hold.failed': 1 } });
+      expect(await story(other, holdId)).toEqual({ evidence: [...STARTED, NEVER_SENT], events: ['hold.decided: executing', 'hold.completed: failed'] });
+      for (const by of [copy, other]) {
+        expect(await checkBack(by)).toMatch(/^Not run: the approval reached the disk too late\. Nothing was sent, and its usage was given back\. This approval is used up: call the tool again to ask for a new one\. \(decision dec_/);
+        expect(await decide(by)).toEqual({ ok: true, status: 'failed' });
+      }
+      expect(ran()).toBe(0);
+    }, TEST_TIMEOUT);
+  });
+
+  it.each([['approve', 'completed', 1, WITH_HELD], ['deny', 'denied', 0, FIRST]] as const)("another copy's %s lands first: the late approval is never written, and that decision stands", async (decision, status, runs, usage) => {
+    const { other, copy, holdId, decide, ran, charged } = await pending();
+    copy.lock.cut = true;
+    expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
+    expect((await other.hold(holdId)).status).toBe('pending');
+    expect(await decide(other, decision)).toEqual({ ok: true, status: decision === 'approve' ? 'executing' : 'denied' });
+    copy.lock.cut = false;
+    await copy.gate.workIdle();
+    await other.gate.workIdle();
+    expect(copy.store.journalMetrics().conflicts.crossCopy).toBeGreaterThan(0);
+    const hold = await other.hold(holdId);
+    expect([hold.status, hold.executions.length, ran()]).toEqual([status, runs, runs]);
+    await charged(usage);
+    expect((await story(other, holdId)).evidence.filter((e) => e.startsWith('approval'))).toHaveLength(1);
+  }, TEST_TIMEOUT);
+
+  it("two copies approve at once, and one loses within the wait: one run, and a shutdown has nothing left to wait for", async () => {
+    const { other, copy, decide, ran, charged } = await pending();
+    const slow = later<void>();
+    other.disk.write = slow.promise;
+    const first = decide(other);
+    await vi.waitFor(() => expect(other.disk.waiting).toBeGreaterThan(0), { timeout: 20_000 });
+    const second = decide(copy);
+    // The second is queued behind the first copy's lock before that copy writes.
+    await vi.waitFor(() => expect(heldWaits.size).toBe(2), { timeout: 20_000 });
+    other.disk.write = undefined;
+    slow.resolve();
+    expect(await first).toEqual({ ok: true, status: 'executing' });
+    expect(await second).toMatchObject({ ok: true });
+    expect(copy.store.journalMetrics().conflicts.crossCopy).toBeGreaterThan(0);
+    await other.gate.workIdle();
+    await copy.gate.workIdle();
+    expect(ran()).toBe(1);
+    await charged(WITH_HELD);
+  }, TEST_TIMEOUT);
+
+  it('it never lands: the hold is still pending, and another copy approves and runs it once', async () => {
+    const { other, copy, holdId, decide, ran, charged } = await pending();
+    copy.lock.cut = true;
+    expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
+    await copy.store.close({ timeoutMs: 50 });
+    await copy.gate.workIdle();
+    expect((await other.hold(holdId)).status).toBe('pending');
+    await charged(FIRST);
+    expect(await decide(other)).toEqual({ ok: true, status: 'executing' });
+    await other.gate.workIdle();
+    expect((await other.hold(holdId)).status).toBe('completed');
+    expect(ran()).toBe(1);
+    await charged(WITH_HELD);
+  }, TEST_TIMEOUT);
+
+  const LATER = [
+    ['nothing else', undefined, 'failed', 0, FIRST, ['hold.completed: failed']],
+    ['the sweep, at the deadline', 'sweep', 'failed', 0, FIRST, ['hold.uncertain: uncertain', 'hold.completed: failed']],
+    ['an operator who settles it as not done', 'settle_not_done', 'not_done', 0, FIRST, ['hold.uncertain: uncertain', 'hold.completed: not_done']],
+    ['an operator who settles it as done', 'settle_done', 'completed', 0, WITH_HELD, ['hold.uncertain: uncertain', 'hold.completed: completed']],
+    ['an operator who runs it again', 'redispatch', 'completed', 1, WITH_HELD, ['hold.uncertain: uncertain', 'hold.decided: executing', 'hold.completed: completed']],
+  ] as const;
+
+  it.each(LATER)('between its landing and its settlement comes %s: at most one run, and its usage is given back once', async (_, act, status, runs, usage, events) => {
+    const { other, copy, holdId, decide, checkBack, ran, charged, sweepLater } = await pending(ONCE);
+    const settling = later<void>();
+    beforeSettling(copy.store, () => settling.promise);
+    copy.lock.cut = true;
+    expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
+    // This copy already reads its own queued approval; the other copy doesn't. Neither runs anything.
+    expect(await copy.until(decide(copy))).toEqual({ ok: true, status: 'executing' });
+    expect(await copy.until(checkBack(copy))).toContain('approved and is running');
+    expect((await other.hold(holdId)).status).toBe('pending');
+    copy.lock.cut = false;
+    await vi.waitFor(async () => expect((await other.hold(holdId)).status).toBe('executing'), { timeout: 20_000 });
+    for (const by of [copy, other]) {
+      expect(await decide(by)).toEqual({ ok: true, status: 'executing' });
+      expect(await checkBack(by)).toContain('approved and is running');
+    }
+    expect(ran()).toBe(0);
+    if (act !== undefined) await sweepLater();
+    if (act !== undefined && act !== 'sweep') {
+      const { status: swept, executions, statementDigest } = await other.hold(holdId);
+      expect(swept).toBe('uncertain');
+      const answer = await other.gate.approvals.act(BOB, holdId, { action: act, executionId: executions[0]!.id, statementDigest, ...(act === 'settle_not_done' ? { reason: 'no effect seen' } : {}) });
+      expect(answer).toMatchObject({ ok: true });
+      await other.gate.workIdle();
+    }
+    settling.resolve();
+    await copy.gate.workIdle();
+    expect((await other.hold(holdId)).status).toBe(status);
+    expect(ran()).toBe(runs);
+    await charged(usage);
+    expect((await story(other, holdId)).events).toEqual(['hold.decided: executing', ...events]);
+    // The settlement is made once: nothing moves after it.
+    await sweepLater();
+    expect((await other.hold(holdId)).status).toBe(status);
+    await charged(usage);
+  }, TEST_TIMEOUT);
+
+  it('the copy closes as it lands: nothing runs, and the hold is uncertain at its deadline, its usage charged', async () => {
+    const { other, copy, holdId, decide, ran, charged, sweepLater } = await pending(ONCE);
+    copy.lock.cut = true;
+    expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
+    copy.gate.startClosing();
+    const closed = copy.store.close({ timeoutMs: 20_000 });
+    copy.lock.cut = false;
+    await closed;
+    await copy.gate.workIdle();
+    expect((await other.hold(holdId)).status).toBe('executing');
+    await sweepLater();
+    expect((await other.hold(holdId)).status).toBe('uncertain');
+    expect(ran()).toBe(0);
+    await charged(WITH_HELD);
+  }, TEST_TIMEOUT);
+
+  it("an operator's run again: the hold is the same dead letter again, only the unsent run's usage is given back, and the operator can run it again", async () => {
+    let answers = 0;
+    // The call before the hold is answered, the first run never, and the run again is.
+    const { other, copy, holdId, decide, ran, charged } = await pending(ONCE, () => ((answers += 1) === 2 ? new Promise<never>(() => undefined) : Promise.resolve(DONE)));
+    expect(await decide(copy)).toEqual({ ok: true, status: 'executing' });
+    await vi.waitFor(async () => expect((await other.hold(holdId)).status).toBe('uncertain'), { timeout: 20_000 });
+    await copy.gate.settlementsIdle();
+    const dead = await other.hold(holdId);
+    const again = () => copy.gate.approvals.act(BOB, holdId, { action: 'redispatch', executionId: dead.executions[0]!.id, statementDigest: dead.statementDigest });
+    copy.lock.cut = true;
+    expect(await copy.until(again())).toEqual(UNAVAILABLE);
+    copy.lock.cut = false;
+    await copy.gate.settlementsIdle();
+    const after = await other.hold(holdId);
+    expect(after).toMatchObject({ status: 'uncertain', deadLetterUntil: dead.deadLetterUntil, executions: [dead.executions[0], { attempt: 2, outcome: 'failed', notSent: true }] });
+    expect(ran()).toBe(1);
+    await charged(WITH_HELD);
+    const { evidence, events } = await story(other, holdId);
+    expect(evidence.slice(-3)).toEqual(['dead_letter: dead_letter.redispatched', 'authorized: hold.run', NEVER_SENT]);
+    expect(events.slice(-2)).toEqual(['hold.decided: executing', 'hold.uncertain: uncertain']);
+
+    expect(await again()).toMatchObject({ ok: true, status: 'executing' });
+    await vi.waitFor(async () => expect((await other.hold(holdId)).status).toBe('completed'), { timeout: 20_000 });
+    expect(ran()).toBe(2);
+    await charged({ calls: 3, measure: 202 });
   }, TEST_TIMEOUT);
 });
 
