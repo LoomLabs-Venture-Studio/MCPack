@@ -421,7 +421,7 @@ MCPack never deletes a `journal.kept` without knowing that its evidence was sent
 
 **An accepted truncation cut the compaction record.** The record that says what the kept file waits for is in the snapshot. When you accept the truncation of a [damaged snapshot](#when-the-compaction-snapshot-is-damaged) that lost it, the next start finds the kept file by the hash of its last record, reads it through, and writes the compaction record and the sink's last recorded position again from it. It says so once (`the journal lost the record of its last compaction …`). Evidence the sink had not acknowledged by that compaction is then sent from the kept file, some of it perhaps again, which a sink skips. The file goes, and compactions run again, once the sink has all of it. Until then the disk use is that of any waiting kept file. There is nothing to do, unless the file is damaged inside: then the start also names the [evidence it can't send](#evidence-that-cant-be-sent).
 
-**The kept file was away or damaged when its evidence was due.** The gate went on after [the evidence it couldn't send](#evidence-that-cant-be-sent) and recorded how far it skipped. If you put the whole file back later, that evidence isn't sent from it any more: the sink holds higher numbers by then, and may take the lower ones for records it has. MCPack says at each start that the file's evidence may not be sent, and treats it as in the next case. (Put back before anything after it was sent, all of it is sent as if the file had never been away.)
+**The kept file was away or damaged when its evidence was due.** The gate went on after [the evidence it couldn't send](#evidence-that-cant-be-sent) and recorded how far it skipped. If you put the whole file back later, that evidence isn't sent from it any more: the sink holds higher numbers by then, and may take the lower ones for records it has. MCPack says at each start that the file's evidence may not be sent, and treats it as in the next case.
 
 **The kept file isn't this journal's, or its end is damaged.** This happens when an older backup is restored, or the journal replaced by hand, beside a `journal.kept`. The gate starts, leaves the file alone and names it at each start. It can't send that file's evidence: nothing shows that those records continue this journal. The next compaction (within about a day) needs the name, so it renames the file `journal.kept-<unix ms>` and says so. From then on MCPack neither reads nor deletes it.
 
@@ -443,8 +443,8 @@ MCPack: warning: evidenceSeq 41 to 62 won't be sent: nothing records that the ev
 ```
 
 - **Check the sink first.** The sink may have them: when the position itself was lost, the line starts at evidenceSeq 1.
-- **If you still have the file,** stop every copy at once and put it back as `journal.kept`. If nothing after those numbers was sent yet, the next start sends them.
-- **Otherwise the gap stays.** [`verifyEvidenceChain`](evidence.md) shows it in the sink's files. Keep the damaged or restored file as the record of that evidence, and read it as described [above](#a-kept-file-whose-evidence-may-not-be-sent).
+- **The gap stays,** also when you still have the file. The gate records that it went past those numbers before it first tries to send what comes after them, whether or not the sink takes that. Put back later, the file is only [kept and named](#a-kept-file-whose-evidence-may-not-be-sent). To have its evidence sent, the whole file must be there before the gate starts.
+- **Keep the file, damaged or whole,** as the record of that evidence, and read it as described [above](#a-kept-file-whose-evidence-may-not-be-sent). [`verifyEvidenceChain`](evidence.md) shows the gap in the sink's files.
 - **In a kept file that is damaged inside,** only the damaged batches are lost: what is before and after them is sent. After a damaged batch header, nothing more of that file can be read.
 
 `ackedThroughEvidenceSeq` in `handle.metrics()` counts skipped evidence as done; the journal records it as skipped.
@@ -455,6 +455,13 @@ A file that is there but can't be read (`EACCES`, `EIO` or another I/O error) sa
 
 1. **Make it readable** and start again: it belongs to the gate's user and has mode 0600. For a failing disk, copy the whole journal directory to a healthy one first.
 2. **Only to go on without the evidence in it,** stop every copy, move the file out of the journal directory, and keep it. The next start names the [evidence it can't send](#evidence-that-cant-be-sent). If the checkpoint store's latest checkpoint is older than the last compaction, that start is refused without the file: see [Recovering from a refusal](evidence.md#recovering-from-a-refusal).
+
+**While the gate runs,** such an error stops nothing but the sending: calls go on, and the evidence waits in the journal, up to the [buffer limit](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9). When the copy that sends evidence can't read the file, it says so once, tries again (after 100 ms at first, then up to about 5 seconds apart), and says once when it goes on. Nothing is skipped meanwhile, and you don't need to restart:
+
+```
+MCPack: warning: journal.kept can't be read (EIO), and evidence the sink hasn't acknowledged is read from it. Nothing after that evidence is sent until it can be read; the gate tries again every few seconds and says when it goes on. See docs/journal.md (When journal.kept can't be read).
+MCPack: journal.kept can be read again; sending evidence goes on.
+```
 
 ## Record sizes
 
