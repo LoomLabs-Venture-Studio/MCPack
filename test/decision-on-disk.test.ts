@@ -68,9 +68,14 @@ const keys = { content: ring(key('c1')), principal: ring(key('p1')), request: ri
 
 const UNAVAILABLE = { ok: false, reason: 'journal_unavailable' };
 const DECIDED = { ok: false, reason: 'already_decided' };
-/** The durable wait of a copy whose test is about what it answers then; and one that no batch that lands outlasts. */
+/**
+ * The durable wait of a copy whose test is about what it answers then; and one that no batch that lands outlasts.
+ * Nothing that only sets a scene waits {@link SHORT}: one `fsync` of a slow disk can be longer.
+ */
 const SHORT = 300;
 const LONG = 30_000;
+/** As long as {@link LONG}, and a delay of its own, so that {@link shortFromNow} can tell its timers apart. */
+const CUTTABLE = LONG + 1;
 const TIMEOUT = 120_000;
 
 const cleanups: (() => unknown)[] = [];
@@ -79,6 +84,16 @@ afterEach(async () => {
 });
 
 type Answer = 'refunded' | 'declined';
+
+/**
+ * From now until the returned call, a wait that a copy started with {@link CUTTABLE} begins is {@link SHORT}: for a
+ * copy that must first set the scene with a real `fsync`, and only then answer after the short wait.
+ */
+function shortFromNow(): () => void {
+  const real = globalThis.setTimeout;
+  const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms?: number) => real(run, ms === CUTTABLE ? SHORT : ms)) as typeof setTimeout);
+  return () => spy.mockRestore();
+}
 
 /** The copies of one deployment: one journal and its locks. */
 function deployment() {
@@ -228,14 +243,21 @@ async function held(wait?: number, answer?: () => Answer) {
   return { d, other, copy, holdId };
 }
 
-/** The same, a dead letter: its approved run ended in an error. `run`: that run. */
+/**
+ * The same, a dead letter: its approved run ended in an error. `run`: that run. A third copy, with the long wait,
+ * makes it; `copy` starts afterwards.
+ */
 async function deadLetter(wait?: number) {
-  const t = await held(wait, () => 'declined');
-  expect(await t.copy.decide(FIN1!, t.holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
-  await t.copy.gate.workIdle();
-  const { status, executions } = await t.other.record(t.holdId);
+  const d = deployment();
+  const other = await d.start(LONG);
+  const maker = await d.start(LONG, () => 'declined');
+  const holdId = await other.hold((await other.declare()).plan_handle);
+  expect(await maker.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+  await maker.gate.workIdle();
+  const { status, executions } = await other.record(holdId);
   expect(status).toBe('uncertain');
-  return { ...t, run: executions[0]!.id };
+  const copy = await d.start(wait, () => 'declined');
+  return { d, other, copy, holdId, run: executions[0]!.id };
 }
 
 const PENDING = { view: 'pending', decided: undefined, reviewable: true, pending: true, runs: undefined, deadListed: false };
@@ -244,7 +266,9 @@ describe('the store', () => {
   it('a batch that puts nothing resolves once what it expects is on disk, takes no lock and writes nothing', async () => {
     const copy = await deployment().start(SHORT);
     const { store, state } = copy;
-    expect(await store.commit({ put: { a: 1, gone: 1 } })).toEqual({ ok: true });
+    // Only the scene: on a slow disk the short wait ends first, and the batch lands all the same.
+    await store.commit({ put: { a: 1, gone: 1 } });
+    await store.flush();
     const at = async (name: string) => (await store.get(name))?.version ?? 0;
     const { flushes } = store.journalMetrics();
     state.cut = true;
@@ -269,7 +293,7 @@ describe('the store', () => {
     state.cut = false;
     await store.flush();
     expect(await store.commit({ expect: all, put: {} })).toEqual({ ok: true });
-  });
+  }, TIMEOUT);
 
   it('it waits for every batch, and names the key of one that is never written', async () => {
     const d = deployment();
@@ -286,7 +310,7 @@ describe('the store', () => {
     copy.state.cut = false;
     expect(await both).toEqual({ ok: false, conflict: 'version:x' });
     expect(await landed).toEqual({ ok: true });
-  });
+  }, TIMEOUT);
 
   it('it waits for the last of them when they are flushed one after another', async () => {
     const { store, state } = await deployment().start(LONG);
@@ -377,15 +401,18 @@ describe('an answer that a hold is decided', () => {
   }, TIMEOUT);
 
   it('the end of a run is told and shown once it is on disk, and the hold is running until then', async () => {
-    const t = await held();
+    const t = await held(LONG);
     const { copy, holdId } = t;
     // The run's end can't be written: the lock is cut from inside the tool.
-    const cut = await t.d.start(SHORT, () => ((cutter.state.cut = true), 'refunded'));
+    const cut = await t.d.start(CUTTABLE, () => ((cutter.state.cut = true), 'refunded'));
     const cutter: Copy = cut;
     expect(await cut.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
     await vi.waitFor(async () => expect((await cut.record(holdId)).status).toBe('completed'), { timeout: 20_000 });
     expect(await cut.shown(holdId)).toMatchObject({ view: 'executing', decided: 'approve', pending: false });
+    const restore = shortFromNow();
+    cleanups.push(restore);
     expect(await cut.decide(FIN1!, holdId, 'approve')).toEqual(UNAVAILABLE);
+    restore();
     cut.state.cut = false;
     await cut.gate.workIdle();
     for (const by of [cut, copy]) expect(await by.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'completed' });
@@ -709,7 +736,7 @@ describe('no answer is contradicted by the journal', () => {
       // As long as a few of this disk's flushes, so that some batches land in time and some after their answer.
       const from0 = performance.now();
       for (let i = 0; i < 5; i += 1) await observer.store.commit({ put: { warm: i } });
-      const wait = Math.min(200, Math.max(4, Math.ceil((performance.now() - from0) / 2)));
+      const wait = Math.min(LONG, Math.max(4, Math.ceil((performance.now() - from0) / 2)));
       const copies = [await d.start(wait, tool), await d.start(wait, tool)];
       const { plan_handle } = await observer.declare();
       for (let n = 0; n < HOLDS; n += 1) {

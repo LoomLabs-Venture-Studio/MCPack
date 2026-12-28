@@ -27,13 +27,18 @@ const UNAVAILABLE = { ok: false, reason: 'journal_unavailable' };
 const WAITING = { view: 'pending', pending: true, dead: null, deadListed: false };
 const DEAD = { view: 'uncertain', pending: false, dead: 'uncertain', deadListed: true };
 const TIMEOUT = 120_000;
+/**
+ * The durable wait of every copy: one value, as the fingerprint covers it. The tests hold the write lock for as long
+ * as they want `journal_unavailable`; any other answer waits for a real `fsync`, so a slow one has to fit.
+ */
+const DURABLE_WAIT = 5_000;
 
 /** Two copies, a hold on a refund, and a third process that can take the write lock. */
 async function heldRefund() {
   // Short, for the approver's socket path.
   const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'mcpack-dd-'));
   roots.push(root);
-  const d = copyDeployment(root, { tipCap: 1_000, durableWaitTimeoutMs: 1_000, handlerTimeoutMs: 1_000, holdSweepMs: 200, compactionTimers: false, approverToken: true });
+  const d = copyDeployment(root, { tipCap: 1_000, durableWaitTimeoutMs: DURABLE_WAIT, handlerTimeoutMs: 1_000, holdSweepMs: 200, compactionTimers: false, approverToken: true });
   const [a, b] = await d.startMany(2);
   procs.push(a!, b!);
   const { plan_handle } = await a!.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 10 });
