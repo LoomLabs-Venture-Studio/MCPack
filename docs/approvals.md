@@ -137,7 +137,9 @@ A refusal's body is `{ "ok": false, "reason": "…" }`; the listener's own refus
 
 Usually nothing was recorded, and the hold is as it was. But when the disk or the write lock held the decision up for longer than `journal.durableWaitTimeoutMs`, it may still be recorded after the answer. **An approval recorded that late never runs the tool**, unless the approver decides again and that decision is taken. Get the hold before you decide again.
 
-MCPack tells and shows only what is on disk. While the first decision waits for the disk, the hold is still shown and listed as it was, and an [approval connector](#approval-connectors) presents it again when the delivery is retried. Whoever decides meanwhile, you or another approver, waits for it too, for at most `journal.durableWaitTimeoutMs`: if it lands, you get the hold's status and the other approver `already_decided`; if it never does, the new decision is taken afresh; if it is still waiting, the answer is `journal_unavailable` again.
+MCPack tells and shows only what is on disk. While the first decision waits for the disk, the hold is still shown and listed as it was, and an [approval connector](#approval-connectors) presents it again when the delivery is retried. Whoever decides meanwhile, you or another approver, waits for it too, for at most `journal.durableWaitTimeoutMs`: if it lands, you get the hold's status and the other approver `already_decided`; if it is lost, the new decision is taken afresh and waits for the disk in its turn; if it is still waiting, the answer is `journal_unavailable` again. That limit is for each wait: an answer can take several times as long when the decisions before it are lost one after another.
+
+`expired` is told in the same way, only once it is on disk. Until then the answer is `journal_unavailable`, even past the hold's time, because an approval that another copy took in time can still be recorded, and the call then runs.
 
 | Status | What it means |
 |---|---|
@@ -145,6 +147,7 @@ MCPack tells and shows only what is on disk. While the first decision waits for 
 | `executing` | An approval was recorded: yours, too late to run, or another approver's, which is running. Get the hold again in a few seconds. |
 | `failed` | Your approval was recorded too late. The tool was not called, and the usage is given back. The approval is used up: the agent has to ask again. If the copy stops before this is on disk, the hold becomes `uncertain` instead, still charged. (`failed` is also how another approver's run ends when a tool without side effects returns an error. The view doesn't tell the two apart; the hold's `completed` evidence record has `call.not_sent` when nothing was sent.) |
 | `denied`, `refused`, or `approved` for a plan | The decision was recorded, and stands. |
+| `expired` | The hold ended before a decision was recorded. The agent has to ask again. |
 | `completed` | Another approver's approval ran. |
 | `uncertain` | The copy that took the approval stopped before it could settle it, or another approver's run has no known outcome. It is a [dead letter](#dead-letters-and-the-override-role). |
 
@@ -204,7 +207,7 @@ proofVerifiers: {
 },
 ```
 
-Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below).
+Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below). The verifier isn't asked once the stored request is gone, because the idempotency key went with it; the action's evidence record then has no `proofVerified`.
 
 ### `developerApprover`
 

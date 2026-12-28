@@ -151,7 +151,7 @@ export interface CommitOptions {
   /**
    * 21B (PR 5c): called when such a batch ends without reaching the disk, with the conflict that ended it: nothing of it
    * was written. `journal_failed` when the journal failed or closed first: then it isn't known. Each such batch ends
-   * with exactly one call of `onLate` or `onLost`.
+   * with exactly one call of `onLate` or `onLost`. A batch that puts nothing never calls either: it writes nothing.
    */
   readonly onLost?: (conflict: string) => void;
 }

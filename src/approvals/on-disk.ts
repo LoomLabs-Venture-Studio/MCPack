@@ -9,7 +9,8 @@
  * the hold is then pending again for another approver. So before an answer
  * says what was read (a repeat's status, `already_decided`, a dead letter's
  * settled or newer run), {@link whetherOnDisk} waits for the batch that made
- * it, for at most the durable wait.
+ * it, for at most the durable wait. When that batch is lost, the decision is
+ * made afresh, and waits for its own batch as any decision does.
  *
  * Only this copy's queued batches are waited for. A batch that another copy
  * appended and hasn't flushed yet counts as on disk here; the store's commit
