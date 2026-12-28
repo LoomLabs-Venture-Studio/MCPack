@@ -18,6 +18,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EXECUTION_META_KEY, IDEMPOTENCY_META_KEY } from '../src/backend.js';
 import { canonicalise } from '../src/canonical.js';
+import { keyedDigest } from '../src/crypto/digest.js';
 import { HTTP_LIST_MAX_TOOLS, HTTP_PROTOCOL_VERSIONS, createHttpBackend } from '../src/http-backend.js';
 import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
@@ -26,6 +27,7 @@ import { configFingerprint, fingerprintInput, upstreamBinding } from '../src/man
 import { HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, createMCPackProxy, readUpstreams, startProxy } from '../src/proxy.js';
 import { PROXY_CONFIG_KEYS, servingSurface, startAssembled } from '../src/serve.js';
 import type { Rulebook } from '../src/rulebook/types.js';
+import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
 import { WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { MCPackProxyConfig, MCPackServer } from '../src/types.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -39,6 +41,19 @@ import { createStdioPair } from './support/line-transport.js';
 
 // The real fingerprint and binding, recorded: what startup made of an HTTP upstream (HU-F1), and the text it was made of.
 const made = vi.hoisted(() => ({ texts: [] as string[] }));
+// Every set of files the proxy read, to see that their bytes were zeroed.
+const reads = vi.hoisted(() => [] as import('../src/http-upstream.js').HttpUpstreamFiles[]);
+vi.mock('../src/http-upstream.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/http-upstream.js')>();
+  return {
+    ...actual,
+    readHttpUpstreamFiles: (...args: Parameters<typeof actual.readHttpUpstreamFiles>) => {
+      const read = actual.readHttpUpstreamFiles(...args);
+      reads.push(read);
+      return read;
+    },
+  };
+});
 vi.mock('../src/manifest/fingerprint.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/manifest/fingerprint.js')>();
   return {
@@ -285,6 +300,11 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
       { initialize: ({ response, answer }) => void response.setHeader('Mcp-Session-Id', 'MARKER session').end(answer) },
       `${U} gave a session ID that isn't 1 to 1,024 visible ASCII characters.`,
     ],
+    [
+      'the credential as the session ID',
+      { initialize: ({ response, answer }) => void response.setHeader('Mcp-Session-Id', TOKEN).end(answer) },
+      REPEATS,
+    ],
     ['a failed first page', { 'tools/list': status(500) }, page(1, 'HTTP 500')],
     ['a 401 on a page', { 'tools/list': status(401) }, page(1, 'HTTP 401')],
     ['a failed later page', { 'tools/list': pages((at) => (at === 0 ? { tools: [tool('a')], nextCursor: '1' } : rpcError(-32000))) }, page(2, 'JSON-RPC error -32000')],
@@ -307,6 +327,77 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
     expect(await refusal(start(entry(upstream.url)))).toBe(text);
     await vi.waitFor(() => expect(upstream.open()).toBe(0));
   }, 60_000);
+
+  // The credential went with `initialize`, so neither failure may say that nothing was sent.
+  it('a server that stops listening after it answered initialize', async () => {
+    const upstream = await server({
+      initialize: ({ response, answer }) => {
+        upstream.server.close();
+        response.setHeader('Connection', 'close').end(answer);
+      },
+    });
+    expect(await refusal(start(entry(upstream.url)))).toBe(handshake('no usable answer'));
+    expect(upstream.messages('initialize')).toHaveLength(1);
+    expect(upstream.messages('notifications/initialized')).toEqual([]);
+  });
+
+  it('a certificate that stops being trusted after initialize was answered', async () => {
+    const upstream = await server({
+      initialize: ({ response, answer }) => {
+        // New connections get the other certificate.
+        (upstream.server as unknown as import('node:https').Server).setSecureContext(certificates.untrusted);
+        response.setHeader('Connection', 'close').end(answer);
+      },
+    });
+    expect(await refusal(start(entry(upstream.url)))).toBe(handshake('no usable answer'));
+    expect(upstream.messages('notifications/initialized')).toEqual([]);
+  });
+
+  it('a silent server is given up after idleTimeoutMs, not the default', async () => {
+    const upstream = await server({ 'tools/list': listOf(tool('silent')), silent: () => {} });
+    const client = await connect(await start(entry(upstream.url, { idleTimeoutMs: 1_000 })));
+    const from = performance.now();
+    expect((await client.callTool({ name: 'silent', arguments: {} })).isError).toBe(true);
+    expect(performance.now() - from).toBeGreaterThan(900);
+  }, 30_000);
+
+  it('the credential bytes read from the files are zeroed, after a start and after a refusal', async () => {
+    const upstream = await server({ 'tools/list': listOf(tool('ok')) });
+    const refused = await server({ initialize: status(401) });
+    reads.length = 0;
+    await start(entry(upstream.url));
+    await refusal(start(entry(refused.url)));
+    expect(reads).toHaveLength(2);
+    for (const { secretHeaders, caBytes } of reads) {
+      for (const bytes of [...secretHeaders.map((read) => read.bytes), caBytes!]) {
+        expect(bytes.length).toBeGreaterThan(0);
+        expect(bytes.every((byte) => byte === 0)).toBe(true);
+      }
+    }
+  });
+
+  it('an inherited scheme is not sent', async () => {
+    const upstream = await server({ 'tools/list': listOf(tool('ok')) });
+    const read = readUpstreams([entry(upstream.url, { secretHeaders: { Authorization: { file: token } } })], { http: true }) as HttpUpstream;
+    const readFiles = readHttpUpstreamFiles(read);
+    Object.defineProperty(Object.prototype, 'scheme', { value: 'MARKER-inherited', configurable: true });
+    try {
+      const proxied = await createHttpBackend(read, readFiles, { identity: { name: 'n', version: '1' }, peerMissing: PROXY_PEER_MISSING });
+      await proxied.backend.close?.();
+    } finally {
+      delete (Object.prototype as { scheme?: string }).scheme;
+    }
+    expect(upstream.received[0]!.headers.authorization).toBe(TOKEN);
+  });
+
+  it('a gate that cannot be assembled closes the backend', async () => {
+    const closed = vi.spyOn(UpstreamHttpTransport.prototype, 'close');
+    // `search_tools` is MCPack's own name, so assembly refuses the list after the handshake.
+    const upstream = await server({ 'tools/list': listOf(tool('search_tools')) });
+    expect(await refusal(start(entry(upstream.url)))).toContain('search_tools');
+    expect(closed).toHaveBeenCalled();
+    closed.mockRestore();
+  });
 
   it('401 without a secret header asks for one', async () => {
     expect(await startRefusal({ initialize: status(401) }, { secretHeaders: undefined })).toBe(`${U} needs a credential (HTTP 401): name it in secretHeaders.`);
@@ -465,6 +556,45 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     for (const text of made.texts) expect(text).not.toMatch(/MARKER|https:\/\/127|BEGIN CERTIFICATE/);
   }, 60_000);
 
+  it('the HTTP route digests headers sorted by name and the CA file under its own label (§5.4)', () => {
+    const route = {
+      transport: 'http' as const,
+      url: 'https://example.com/mcp',
+      headers: [{ name: 'X-B', value: 'b' }, { name: 'X-A', value: 'a' }],
+      secretHeaders: [{ name: 'X-Two', path: '/two' }, { name: 'Authorization', path: '/one', scheme: 'Bearer' }],
+      caFile: '/ca.pem',
+      idleTimeoutMs: 5_000,
+    };
+    const one = Buffer.from('first-secret\n');
+    const two = Buffer.from('second-secret\n');
+    const caBytes = Buffer.from('ca-bytes');
+    const options = { secretFiles: [{ name: 'X-Two', path: '/two', bytes: two }, { name: 'Authorization', path: '/one', bytes: one }], upstreamCa: caBytes };
+    const assembled = {
+      config: {},
+      identity: { issuers: new Map(), resources: {}, allowStaticOverHttp: false, authorizationServers: [] },
+      toolSource: { upstream: 'remote', route },
+    } as unknown as Parameters<typeof fingerprintInput>[0];
+    const digest = (label: string, bytes: Uint8Array) => keyedDigest(KEYS.content as never, label, bytes);
+    const expected = {
+      upstream: 'remote',
+      transport: 'http',
+      url: route.url,
+      headers: [{ name: 'x-a', value: 'a' }, { name: 'x-b', value: 'b' }],
+      secretHeaders: [
+        { name: 'authorization', scheme: 'Bearer', file: '/one', digest: digest('mcpack-secret-file-v1', one) },
+        { name: 'x-two', scheme: null, file: '/two', digest: digest('mcpack-secret-file-v1', two) },
+      ],
+      ca: { path: '/ca.pem', digest: digest('mcpack-upstream-ca-v1', caBytes) },
+      idleTimeoutMs: 5_000,
+    };
+    expect(fingerprintInput(assembled, KEYS as never, options).routes).toEqual(
+      digest('mcpack-fingerprint-route-v1', Buffer.from(canonicalise(expected), 'utf8')),
+    );
+    const sorted = { ...route, headers: [...route.headers].reverse(), secretHeaders: [...route.secretHeaders].reverse() };
+    const binding = (value: typeof route) => upstreamBinding({ upstream: 'remote', route: value } as never, KEYS as never, options).current;
+    expect(binding(sorted)).toEqual(binding(route));
+  });
+
   it("the stdio route's fingerprint and binding are unchanged, against stored values", () => {
     const source = {
       upstream: 'local',
@@ -599,7 +729,10 @@ describe('HU-M1: _meta and progress over HTTP', () => {
         const { progressToken } = message.params!._meta as { progressToken: number };
         const step = (progress: number) => ({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress, total: 2, message: 'MARKER-note' } });
         const result = { content: [{ type: 'text', text: 'done' }], _meta: { [EXECUTION_META_KEY]: 'exe_server', 'example.com/page': 'p' } };
-        sse(response, step(1), step(2), json(message, result));
+        // The result goes in a later read than the progress: SDK 2.4.0 and 2.5.0 can lose progress read with it.
+        response.setHeader('Content-Type', 'text/event-stream');
+        response.write([step(1), step(2)].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
+        setTimeout(() => response.end(`data: ${json(message, result)}\n\n`), 50);
       },
     });
     const client = await connect(await start(entry(upstream.url)));

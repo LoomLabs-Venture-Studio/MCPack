@@ -145,8 +145,8 @@ export async function createHttpBackend(
   const secretHeaders = files.secretHeaders.map(({ name, value, ...rest }) => ({
     name,
     value,
-    // An own member only: the read is a bare object, and an inherited `scheme` would be sent.
-    ...(Object.hasOwn(rest, 'scheme') ? { scheme: rest.scheme! } : {}),
+    // Always an own member, `undefined` without one: the transport reads it, and would send an inherited one.
+    scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
   }));
   const transport = new UpstreamHttpTransport({
     url: upstream.url,
@@ -159,7 +159,13 @@ export async function createHttpBackend(
   const connecting = connectClientBackend(inner, transport, {
     noTools: `MCPack: no tools found on upstream ${q(id)}.`,
     defaultServerInfo: opts.identity,
-    connectError: (error) => handshakeFailure(id, secretHeaders.length > 0, error),
+    // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.
+    connectError: (error) =>
+      handshakeFailure(
+        id,
+        secretHeaders.length > 0,
+        error instanceof UpstreamNotSentError && inner.getServerVersion() !== undefined ? new UpstreamUnknownError() : error,
+      ),
     listTools: (client) => strictToolList(client, id),
   });
   let timer: NodeJS.Timeout | undefined;
