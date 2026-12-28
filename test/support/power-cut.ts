@@ -36,12 +36,14 @@ export interface DiskView {
   readonly io: FileSinkIo;
   /** Successful fsyncs, by path, in order. */
   readonly synced: string[];
-  /** Every later fsync of a path that ends with `suffix` waits; resolves once one does. */
+  /** Descriptors closed while an fsync ran on them: their number may be another file's by the time it does. */
+  readonly closedUnderSync: string[];
+  /** Every later fsync of a path that ends with `suffix` waits; `reached` resolves once one does. */
   hold(suffix: string): { readonly reached: Promise<void>; release(): void };
   /** The next fsync of a path that ends with `suffix` fails with EIO. */
   failSync(suffix: string): void;
-  /** No call of this process answers any more. */
-  kill(): void;
+  /** Every call from now on fails and changes nothing, a held fsync included; resolves once those in flight ended, as a process ends. */
+  kill(): Promise<void>;
 }
 
 export class PowerCut {
@@ -82,20 +84,28 @@ export class PowerCut {
 
   view(): DiskView {
     let dead = false;
-    const never = new Promise<never>(() => undefined);
+    let die!: (error: Error) => void;
+    const killed = new Promise<never>((_, reject) => (die = reject));
+    killed.catch(() => undefined);
     const holds: { suffix: string; reached: () => void; gate: Promise<void> }[] = [];
     const failing: string[] = [];
     const synced: string[] = [];
-    const open = new Map<number, { readonly path: string; readonly inode: Inode | null; seen: number }>();
+    const closedUnderSync: string[] = [];
+    const syncing: number[] = [];
+    const inFlight = new Set<Promise<void>>();
+    const open = new Map<number, { readonly path: string; readonly inode: Inode | null; seen: number; readonly close: () => Promise<void> }>();
 
     const alive = async <T>(run: () => Promise<T>): Promise<T> => {
-      if (dead) return never;
-      const value = await run();
-      return dead ? never : value;
+      if (dead) return killed;
+      const running = run();
+      const ended = running.then(() => undefined, () => undefined);
+      inFlight.add(ended);
+      const value = await running.finally(() => inFlight.delete(ended));
+      return dead ? killed : value;
     };
-    const opened = (fd: number, path: string, existed: boolean): void => {
+    const opened = (fd: number, path: string, existed: boolean, close: () => Promise<void>): void => {
       const inode = fstatSync(fd).isDirectory() ? null : this.#inode(path, !existed);
-      open.set(fd, { path, inode, seen: inode?.errors ?? 0 });
+      open.set(fd, { path, inode, seen: inode?.errors ?? 0, close });
     };
     const wrote = (fd: number, data: Uint8Array, at: number | null): void => {
       const inode = open.get(fd)!.inode!;
@@ -112,6 +122,10 @@ export class PowerCut {
       for (const range of inode.dirty) range.splice(0, 2, Math.min(range[0], length), Math.min(range[1], length));
     };
     const sync = async (fd: number): Promise<void> => {
+      syncing.push(fd);
+      await syncNow(fd).finally(() => syncing.splice(syncing.indexOf(fd), 1));
+    };
+    const syncNow = async (fd: number): Promise<void> => {
       const file = open.get(fd)!;
       const { path, inode } = file;
       const names = inode === null ? this.#listed(path) : undefined;
@@ -119,11 +133,11 @@ export class PowerCut {
       const [live, dirty] = inode === null ? [Buffer.alloc(0), []] : [inode.live, [...inode.dirty]];
       for (const hold of holds.filter(({ suffix }) => path.endsWith(suffix))) {
         hold.reached();
-        await hold.gate;
+        await Promise.race([hold.gate, killed]);
       }
       await new Promise((resolve) => setImmediate(resolve));
       // The process is gone; its writes are still in the page cache, for another one's fsync.
-      if (dead) return never;
+      if (dead) return killed;
       if (inode !== null) inode.dirty = inode.dirty.filter((range) => !dirty.includes(range));
       const at = failing.findIndex((suffix) => path.endsWith(suffix));
       if (at >= 0) {
@@ -137,7 +151,8 @@ export class PowerCut {
       }
       if (inode === null) this.#names.set(path, names!);
       else {
-        const disk = Buffer.alloc(live.length);
+        // Another fsync may have ended meanwhile with more of the file; a truncation shrinks it.
+        const disk = Buffer.alloc(Math.min(Math.max(live.length, inode.disk.length), inode.live.length));
         inode.disk.copy(disk);
         for (const [from, to] of dirty) live.copy(disk, from, from, to);
         inode.disk = disk;
@@ -152,11 +167,12 @@ export class PowerCut {
         alive(async () => {
           const existed = exists(path);
           const fd = await nodeRawFs.open(path, flags, mode);
-          opened(fd, path, existed);
+          opened(fd, path, existed, () => nodeRawFs.close(fd));
           return fd;
         }),
       close: (fd) =>
         alive(() => {
+          if (syncing.includes(fd)) closedUnderSync.push(open.get(fd)!.path);
           open.delete(fd);
           return nodeRawFs.close(fd);
         }),
@@ -183,7 +199,7 @@ export class PowerCut {
           const existed = exists(path);
           const handle = await fsp.open(path, flags, mode);
           const { fd } = handle;
-          opened(fd, path, existed);
+          opened(fd, path, existed, () => handle.close());
           const seam: Partial<Record<keyof FileHandle, unknown>> = {
             write: (data: string | Uint8Array, offset = 0, length?: number, position?: number) =>
               alive(async () => {
@@ -206,6 +222,7 @@ export class PowerCut {
       raw,
       io,
       synced,
+      closedUnderSync,
       hold(suffix) {
         let reached!: () => void;
         let release!: () => void;
@@ -221,7 +238,13 @@ export class PowerCut {
         };
       },
       failSync: (suffix) => void failing.push(suffix),
-      kill: () => void (dead = true),
+      async kill() {
+        dead = true;
+        die(new Error('the process was killed'));
+        await Promise.all(inFlight);
+        for (const { close } of open.values()) void close().catch(() => undefined);
+        open.clear();
+      },
     };
   }
 }
