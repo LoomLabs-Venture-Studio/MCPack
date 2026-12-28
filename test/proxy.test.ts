@@ -1698,7 +1698,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     expect(lines).toEqual(['MCPack: upstream "tracker" also offers resources, prompts and instructions; MCPack serves only its tools.']);
   }, SPAWN_TIMEOUT);
 
-  it('prints no line for an upstream with only tools', async () => {
-    expect(await offers(offering({}))).toEqual([]);
+  it('prints no line for an upstream with only tools and empty instructions', async () => {
+    expect(await offers(offering({}, ''))).toEqual([]);
   }, SPAWN_TIMEOUT);
 });
