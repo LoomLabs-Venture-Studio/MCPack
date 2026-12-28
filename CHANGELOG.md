@@ -437,6 +437,11 @@ Phase 19 (the full tables are in [`docs/manifest.md`](./docs/manifest.md#refusal
 - The checkpoint store's refusals (`MCPack: the journal ends at seq …, but the checkpoint store's latest checkpoint is seq …: …` and the others): see [`docs/evidence.md`](./docs/evidence.md#recovering-from-a-refusal).
 - `MCPack: config.evidence needs config.journal: …` and the other `MCPack: config.evidence.… …` messages: fix the named field.
 
+### Release rehearsal (Phase 22)
+
+- `node scripts/release-check.mjs` packs the three packages (or takes `.tgz` files or versions on npm), checks what they hold, installs them in an empty project with the SDK peers at their floor and at the latest 2.x, starts a server, calls a tool, runs both commands and compiles a TypeScript user. `--release <version>` also fails on a version, date or status note that was left over. CI runs it without `--release`. It publishes nothing.
+- The docs build is strict, with pinned tools (`scripts/docs-requirements.txt`), and the site's `site_url` has the path's real case.
+
 ### Phase 21A (in progress): the separate-OS-user check and watch mode
 
 Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/watch-mode.md). The contract is `docs/contracts.md` (ADR-004 v1), which states every item below as built. Each item names its Appendix B entries (B-21A-n). Breaking changes come first, by who they hit.

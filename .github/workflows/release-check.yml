@@ -1,0 +1,52 @@
+name: Release check
+
+# The release rehearsal (scripts/release-check.mjs): pack the three packages,
+# check what they hold, install them in an empty project on the engines floor
+# with the SDK floor and the latest 2.x, start a server, call a tool, run both
+# commands, compile a TypeScript user, and build the docs strictly. Publishes
+# nothing and uses no secrets.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rehearsal:
+    name: rehearsal (Node 22.13.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # The adapter has no lockfile; installed as ci.yml's embeddings job does it.
+      - name: Install the embeddings adapter's dependencies
+        working-directory: packages/mcpack-embeddings
+        run: npm install --no-audit --no-fund --legacy-peer-deps
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install the docs tools
+        run: pip install -r scripts/docs-requirements.txt
+
+      - name: Release rehearsal
+        run: node scripts/release-check.mjs --sdk both --docs
