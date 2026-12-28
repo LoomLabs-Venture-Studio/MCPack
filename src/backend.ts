@@ -374,8 +374,9 @@ export const httpStatusWords = (status: number): string => `the tool server answ
 /**
  * The marked failure for a rejection of the HTTP upstream's transport, or undefined for any other error. After the gate's
  * own abort a call that wasn't sent is an ordinary one without an answer: the gate settles it without the transport.
+ * Also for a call that got no session to be sent on (`http-sessions.ts`).
  */
-function httpUpstreamFailure(name: string, error: unknown, aborted: boolean): CallToolResult | undefined {
+export function httpUpstreamFailure(name: string, error: unknown, aborted: boolean): CallToolResult | undefined {
   let reason: NotSentReason | undefined;
   let status: number | undefined;
   try {
@@ -720,7 +721,7 @@ function joinWords(words: readonly string[]): string {
  *    it wasn't sent ({@link isNotSent}) or its status ({@link httpStatusOf}).
  *
  * A server that offers more than tools (resources, prompts, completions, logging, instructions) is named once on
- * stderr, after setup: MCPack serves only the tools.
+ * stderr, after setup, if it has a `subject`: MCPack serves only the tools.
  *
  * Any failure during setup closes `inner` (and so its transport). The
  * backend's `close` closes `inner`.
@@ -732,7 +733,10 @@ export async function connectClientBackend(
   transport: Transport,
   opts: {
     readonly fallbackTools?: readonly ToolDefinition[] | undefined;
-    /** What the startup line calls the server: `the wrapped server`, or `upstream "<id>"`. */
+    /**
+     * What the startup line calls the server: `the wrapped server`, or `upstream "<id>"`. None, and no line, for a later
+     * session of an HTTP upstream: the line is for startup only.
+     */
     readonly subject?: string;
     readonly noTools: string;
     readonly defaultServerInfo: { readonly name: string; readonly version: string };
@@ -795,9 +799,9 @@ export async function connectClientBackend(
       },
       close: () => inner.close(),
     };
-    const unserved = unservedOffers(inner);
+    const unserved = opts.subject === undefined ? [] : unservedOffers(inner);
     if (unserved.length > 0) {
-      console.error(`MCPack: ${opts.subject ?? 'the server'} also offers ${joinWords(unserved)}; MCPack serves only its tools.`);
+      console.error(`MCPack: ${opts.subject} also offers ${joinWords(unserved)}; MCPack serves only its tools.`);
     }
     return { backend, toolDefinitions, serverInfo };
   } catch (error: unknown) {
