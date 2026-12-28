@@ -1749,7 +1749,7 @@ MCPack: watch mode (config.enforce isn't given): this copy records what enforce 
 
 ### 13.5 The mode across copies and generations **[PUBLIC, STABLE]**
 
-- **The fingerprint** is `fingerprint: 2`. It adds the `mode`, a digest of `config.enforce`, the evidence member (the sink's `name` and `destination`, and for the file sink its directory; the checkpoint store's `destination`, whether it was declared and its `location`; the effective D9 limits and the effective durable wait), each secret file's keyed digest, and the values of the environment a proxy forwards (kept as a keyed digest; no value is stored). Copies of one generation must agree on all of it, so a copy whose mode, `config.enforce` or evidence setup differs is refused as another configuration.
+- **The fingerprint** is `fingerprint: 2`. It adds the `mode`, a digest of `config.enforce`, the evidence member (the sink's `name` and `destination`, and for the file sink its directory; the checkpoint store's `destination`, whether it was declared and its `location`; the effective D9 limits and the effective durable wait), each secret file's keyed digest, and the values of the environment a proxy forwards (kept as a keyed digest; no value is stored). Copies of one generation must agree on all of it, so a copy whose mode, `config.enforce` or evidence setup differs is refused as another configuration. An HTTP upstream (Phase 21B, not yet accepted by the public entry) has its own form of the route, keyed like the stdio one: the URL, the plain headers, each secret header's name, scheme, file path and keyed digest, the CA file's path and keyed digest, and the effective `idleTimeoutMs`; the stdio form keeps its bytes.
 - **Two copies of one generation in different modes:** the second is refused. **A new generation of the other mode** supersedes the older copies as any new generation does: each learns of it at its next catch-up, drains, and exits 75 once its dispatched calls settle. A watch copy has no handler timeout, so a superseded watch copy exits only when its calls settle.
 - **The generation fence** has four parts:
   1. **Supersession on either form of a writer record.** A copy learns of a newer generation from a `writer` record, or from the `mcpack/writers` record a compaction writes in its place, after every catch-up.
@@ -2313,6 +2313,7 @@ It differs from the running drain:
 
 **Step 8, the duty stops, then the journal and the backend.**
 - **The duty stops** begun in step 1 are awaited until start + D. A stop still pending then isn't waited for, with one exception: a compaction already running is awaited to its end, even past start + D. It can't be interrupted, and the store can't close under it. Its tick may first wait on the checkpoint store's `latest`, for up to its read timeout of 10,000 ms.
+- **Settlements still being written** (the disk or another copy holds them up) are awaited too, within `timeoutMs`: until start + D.
 - **Then the journal and the backend close, together.** Both run even after start + D.
 
 The two closes:

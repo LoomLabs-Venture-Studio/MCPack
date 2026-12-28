@@ -278,7 +278,13 @@ class Exchange {
     if (question === undefined) return this.onAccepted(response);
     if (question.method === 'initialize') {
       const id = response.headers[SESSION_HEADER.toLowerCase()];
-      if (id !== undefined && !this.#settings.secrets.keepSession(id)) return this.end(new UpstreamUnknownError(undefined, 'bad_session'));
+      const { secrets, onWithheld } = this.#settings;
+      if (id !== undefined && !secrets.keepSession(id)) {
+        // A server that gives the credential back as its session ID repeated it.
+        const repeated = secrets.areIn(id);
+        if (repeated) onWithheld?.();
+        return this.end(new UpstreamUnknownError(undefined, repeated ? 'withheld' : 'bad_session'));
+      }
     }
     const reader = bodyReader(response.headers);
     if (reader === undefined) return this.fail();

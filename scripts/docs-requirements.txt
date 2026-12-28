@@ -1,0 +1,5 @@
+# The docs site's build tools, pinned. Used by .github/workflows/docs.yml and release-check.yml.
+mkdocs==1.6.1
+mkdocs-material==9.8.3
+pymdown-extensions==14.0.1
+Markdown==3.11.5
