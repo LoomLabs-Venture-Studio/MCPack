@@ -79,7 +79,7 @@ import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusAsk, CallerStatusCheck } from './caller-status.js';
 import { createDeadLetters } from './dead-letter.js';
 import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView, ProofVerifier } from './dead-letter.js';
-import { whetherOnDisk } from './on-disk.js';
+import { VIEW_READS_AGAIN, whetherOnDisk } from './on-disk.js';
 import { actorRules, approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
 import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold } from './rule-ar.js';
 import { finalRules } from './run.js';
@@ -243,8 +243,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const ruleOf = (tool: string) => (opts.rulebook !== undefined && Object.hasOwn(opts.rulebook.tools, tool) ? opts.rulebook.tools[tool] : undefined);
 
   /** The hold, call or plan, unless unknown or past its tombstone. `onDisk`: for a view, not for a decision. */
-  const readHold = async (ring: LoadedKeyRing, holdId: string, now: number, how: Pick<ReadOptions, 'onDisk'> = {}): Promise<AnyHold | undefined> => {
-    const key = holdKeyOf(ring, holdId);
+  const readHold = async (key: string, now: number, how: Pick<ReadOptions, 'onDisk'> = {}): Promise<AnyHold | undefined> => {
     const found = await store.get<CallHoldRecord | PlanHoldRecord>(key, { ...how, fresh: true });
     if (found === undefined) return undefined;
     const record = found.value;
@@ -629,7 +628,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         const unread = { holdId: String(holdId), hold: undefined, ring, approver, role, decisionId, now, decision: request.decision };
         return refused('clock_unavailable', 'approval.clock_unavailable', unread);
       }
-      const hold = typeof holdId === 'string' ? await readHold(ring, holdId, now) : undefined;
+      const hold = typeof holdId === 'string' ? await readHold(holdKeyOf(ring, holdId), now) : undefined;
       const base = { holdId: String(holdId), hold, ring, approver, role, decisionId, now, decision: request.decision };
       if (hold === undefined) return refused('not_found', 'approval.unknown_hold', base);
       const verdict = ruleAR({
@@ -744,14 +743,27 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     return { selfApproval: !asApproval.ok && asApproval.reason === 'self_approval' };
   };
 
+  /**
+   * The hold's view, if the approver may see it. A hold and its request are two reads: one that is pending without its
+   * statement was decided between them, so it is read again ({@link VIEW_READS_AGAIN}).
+   */
+  const viewFor = async (ring: LoadedKeyRing, approver: Principal, role: string | undefined, holdId: string, read: AnyHold | undefined, now: number): Promise<HoldView | undefined> => {
+    let hold = read;
+    for (let again = 0; ; again += 1) {
+      const seen = hold === undefined ? undefined : visibility(ring, approver, role, hold);
+      if (hold === undefined || seen === undefined) return undefined;
+      const view = await readHoldView({ holds, resource }, holdId, hold, seen.selfApproval);
+      if (view.status !== 'pending' || view.statement !== undefined || again === VIEW_READS_AGAIN) return view;
+      hold = await readHold(hold.kind === 'plan' ? hold.key : hold.read.key, now, { onDisk: true });
+    }
+  };
+
   const get: ApprovalQueue['get'] = async (given, holdId) => {
     const approver = principalAtEntry(given, 'a caller of handle.approvals');
     if (typeof holdId !== 'string' || !isUsablePrincipal(approver)) return undefined;
     const ring = holds.contentKey();
-    const hold = await readHold(ring, holdId, holds.now(), { onDisk: true });
-    if (hold === undefined) return undefined;
-    const seen = visibility(ring, approver, roleFor(approver), hold);
-    return seen === undefined ? undefined : readHoldView({ holds, resource }, holdId, hold, seen.selfApproval);
+    const now = holds.now();
+    return viewFor(ring, approver, roleFor(approver), holdId, await readHold(holdKeyOf(ring, holdId), now, { onDisk: true }), now);
   };
 
   const list: ApprovalQueue['list'] = async (given, filter) => {
@@ -779,8 +791,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         record.kind === 'plan'
           ? { kind: 'plan', key, version: entry.version, record }
           : { kind: 'call', read: { key, version: entry.version, record } };
-      const seen = visibility(ring, approver, role, hold);
-      if (seen === undefined) continue;
+      if (visibility(ring, approver, role, hold) === undefined) continue;
       if (views.length === limit) return { holds: views, next: last! };
       let holdId: string;
       try {
@@ -789,7 +800,10 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         // Its ID is sealed under a request key this copy lacks: it can't be named here.
         continue;
       }
-      views.push(await readHoldView({ holds, resource }, holdId, hold, seen.selfApproval));
+      const view = await viewFor(ring, approver, role, holdId, hold, now);
+      // Read again, it may no longer be one the filter asks for.
+      if (view === undefined || (status !== undefined && view.status !== status)) continue;
+      views.push(view);
       last = position;
     }
     return { holds: views };

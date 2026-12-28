@@ -98,7 +98,7 @@ import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINE
 import type { ApprovalEvidence, EvidenceRecord, HoldEvent, HoldStatus, ReadOptions } from '../state/store.js';
 import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusCheck } from './caller-status.js';
-import { whetherOnDisk } from './on-disk.js';
+import { VIEW_READS_AGAIN, whetherOnDisk } from './on-disk.js';
 import { actorRules, approverKeyOf, attestationRefusal } from './rule-ar.js';
 import type { ApprovalRefusal } from './rule-ar.js';
 import { finalRules, openStoredRequest } from './run.js';
@@ -541,15 +541,24 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     });
   };
 
+  /** The view, if the operator may see it; read again when the hold was settled between its reads: `uncertain`, but its request gone before its retention ended. */
+  const viewFor = async (ring: LoadedKeyRing, operator: Principal, role: string | undefined, holdId: string, first: DeadHold | undefined, now: number): Promise<DeadLetterView | undefined> => {
+    let read = first;
+    for (let again = 0; ; again += 1) {
+      if (read === undefined || !operatorRules(ring, operator, role, read.record, false).ok) return undefined;
+      const view = await viewOf(ring, holdId, read);
+      if (view.status !== 'uncertain' || view.request !== undefined || read.record.tombstoneUntil !== undefined || again === VIEW_READS_AGAIN) return view;
+      read = await readDeadLetter(holdId, now, ON_DISK);
+    }
+  };
+
   const deadLetter: DeadLetters['deadLetter'] = async (given, holdId) => {
     // Draft §7: only the checked copy from here on; one that fails is answered as an unusable operator.
     const operator = principalAtEntry(given, 'a caller of handle.approvals');
     if (typeof holdId !== 'string' || !isUsablePrincipal(operator)) return undefined;
     const now = holds.now();
     const ring = holds.contentKey();
-    const read = await readDeadLetter(holdId, now, ON_DISK);
-    if (read === undefined || !operatorRules(ring, operator, opts.roleOf(operator), read.record, false).ok) return undefined;
-    return viewOf(ring, holdId, read);
+    return viewFor(ring, operator, opts.roleOf(operator), holdId, await readDeadLetter(holdId, now, ON_DISK), now);
   };
 
   const deadLetters: DeadLetters['deadLetters'] = async (given, filter) => {
@@ -579,7 +588,9 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
         // Its ID is sealed under a request key this copy lacks: it can't be named here.
         continue;
       }
-      items.push(await viewOf(ring, holdId, { key, version: entry.version, record, until: record.deadLetterUntil }));
+      const view = await viewFor(ring, operator, role, holdId, { key, version: entry.version, record, until: record.deadLetterUntil }, now);
+      if (view?.status !== 'uncertain') continue;
+      items.push(view);
       last = position;
     }
     return { items };

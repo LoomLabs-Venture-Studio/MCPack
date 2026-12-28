@@ -21,6 +21,13 @@ import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import type { StateStore } from '../state/store.js';
 
 /**
+ * How often a view is read again, at most, when its hold was decided between two of its reads; then it is shown as read.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export const VIEW_READS_AGAIN = 3;
+
+/**
  * Whether what was read at the versions in `expect` is on disk:
  *
  * - `on_disk`: it is, at once when none of it was queued;

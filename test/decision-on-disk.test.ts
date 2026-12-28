@@ -517,6 +517,49 @@ describe('an answer that a hold is expired', () => {
   }, TIMEOUT);
 });
 
+describe('a view whose hold is decided between its reads', () => {
+  /** Runs `then` once, when the copy is about to read the hold's request: after it read the hold itself. */
+  const between = (copy: Copy, holdId: string, then: () => Promise<unknown>): void => {
+    copy.state.reads = async (name) => {
+      if (name !== requestKeyOf(holdKeyOf(keys.content, holdId))) return;
+      copy.state.reads = undefined;
+      await then();
+    };
+  };
+
+  it.each(['get', 'list', "list of 'pending'"] as const)('a hold (%s): shown as it is after the decision', async (how) => {
+    const { other, copy, holdId } = await held(LONG);
+    between(copy, holdId, () => other.decide(FIN3!, holdId, 'deny'));
+    const { approvals } = copy.gate;
+    const seen = how === 'get' ? [(await approvals.get(FIN1!, holdId))!] : (await approvals.list(FIN1!, how === 'list' ? {} : { status: 'pending' })).holds;
+    expect(copy.state.reads).toBeUndefined();
+    expect(seen.map((v) => [v.status, v.decided?.decision])).toEqual(how === "list of 'pending'" ? [] : [['denied', 'deny']]);
+  }, TIMEOUT);
+
+  it('a dead letter, alone and in the list', async () => {
+    const { other, copy, holdId, run } = await deadLetter(LONG);
+    const second = await other.hold((await other.declare()).plan_handle, 101);
+    expect(await copy.decide(FIN1!, second, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await copy.gate.workIdle();
+    between(copy, holdId, () => other.act(1, holdId, 'settle_done', run));
+    expect((await copy.gate.approvals.deadLetter(operator(1), holdId))?.status).toBe('completed');
+    const secondRun = (await other.record(second)).executions[0]!.id;
+    between(copy, second, () => other.act(1, second, 'settle_done', secondRun));
+    expect((await copy.gate.approvals.deadLetters(operator(1))).items).toEqual([]);
+    expect(copy.state.reads).toBeUndefined();
+  }, TIMEOUT);
+
+  it('one whose request is gone though it is pending is read again three times, then shown as read', async () => {
+    const { copy, holdId } = await held(LONG);
+    const holdKey = holdKeyOf(keys.content, holdId);
+    expect(await copy.store.commit({ put: { [requestKeyOf(holdKey)]: null } })).toEqual({ ok: true });
+    let reads = 0;
+    copy.state.reads = (name) => void (reads += name === holdKey ? 1 : 0);
+    const view = await copy.gate.approvals.get(FIN1!, holdId);
+    expect([view?.status, view?.statement, reads]).toEqual(['pending', undefined, 4]);
+  }, TIMEOUT);
+});
+
 describe("an answer about a dead letter's action", () => {
   const ACTIONS = [
     ['settle_done', 'completed'],
