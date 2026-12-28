@@ -84,11 +84,14 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-/** The address every TLS connection reports as its server's, until the test ends or `undefined` is given. */
+/** The address every TLS connection reports as its server's, until the test ends or `undefined` is given. Its own is then no loopback address. */
 function connectedTo(address: string | undefined): void {
-  if (address === undefined) return void delete (TLSSocket.prototype as { remoteAddress?: string }).remoteAddress;
-  Object.defineProperty(TLSSocket.prototype, 'remoteAddress', { get: () => address, configurable: true });
-  cleanups.push(() => connectedTo(undefined));
+  const reported = { remoteAddress: address, localAddress: '198.51.100.9' };
+  for (const [name, value] of Object.entries(reported)) {
+    if (address === undefined) delete (TLSSocket.prototype as unknown as Record<string, unknown>)[name];
+    else Object.defineProperty(TLSSocket.prototype, name, { get: () => value, configurable: true });
+  }
+  if (address !== undefined) cleanups.push(() => connectedTo(undefined));
 }
 
 const status =
@@ -610,13 +613,26 @@ describe('HU-E3: the address rule', () => {
     expect(isOnThisMachine({ remoteAddress, localAddress: '198.51.100.9' })).toBe(here);
   });
 
+  it.each<[string, boolean]>([
+    ['127.0.0.1', true],
+    ['127.9.9.9', true],
+    ['::1', true],
+    ['::ffff:127.0.0.1', true],
+    ['198.51.100.9', false],
+  ])("from the socket's own address %s to an address Node doesn't list: %s", (localAddress, here) => {
+    interfaces('192.0.2.10');
+    expect(isOnThisMachine({ remoteAddress: ELSEWHERE, localAddress })).toBe(here);
+  });
+
   it('reads the interfaces for each connection, and does not judge without an address', () => {
     interfaces('192.0.2.10');
     const at = { remoteAddress: '192.0.2.20', localAddress: '192.0.2.10' };
     expect(isOnThisMachine(at)).toBe(false);
     interfaces('192.0.2.10', '192.0.2.20');
     expect(isOnThisMachine(at)).toBe(true);
-    for (const odd of [undefined, '', 'localhost']) expect(() => isOnThisMachine({ ...at, remoteAddress: odd })).toThrow();
+    for (const odd of [undefined, '', 'localhost']) {
+      for (const localAddress of ['192.0.2.10', '127.0.0.1']) expect(() => isOnThisMachine({ localAddress, remoteAddress: odd })).toThrow();
+    }
     expect(() => isOnThisMachine({ ...at, localAddress: undefined })).toThrow();
   });
 

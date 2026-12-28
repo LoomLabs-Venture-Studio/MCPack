@@ -40,16 +40,22 @@ function parsed(address: string | undefined): [string, 'ipv4' | 'ipv6'] {
 
 /**
  * Whether a connection leads to this machine (§5.3): its remote address is a loopback address, unspecified, the
- * socket's own local address, or an address of a network interface, read now. `BlockList` compares an IPv4 address
- * written as IPv6 (`::ffff:127.0.0.1`) as IPv4. It judges the address the socket is connected to, never a name. Throws
- * when there is no address to judge: `allowPeer`'s caller then ends the exchange with nothing written.
+ * socket's own local address, or an address of a network interface, read now; or its local address is a loopback
+ * address, which the system gives only to a connection that stays here, also to an address that Node doesn't list.
+ * `BlockList` compares an IPv4 address written as IPv6 (`::ffff:127.0.0.1`) as IPv4. It judges the address the socket is
+ * connected to, never a name. Throws when there is no address to judge: `allowPeer`'s caller then ends the exchange with
+ * nothing written.
  */
 export function isOnThisMachine({ remoteAddress, localAddress }: Pick<Socket, 'remoteAddress' | 'localAddress'>): boolean {
+  const [remote, local] = [parsed(remoteAddress), parsed(localAddress)];
   const own = new BlockList();
   own.addSubnet('127.0.0.0', 8, 'ipv4');
-  for (const address of ['::1', '0.0.0.0', '::', localAddress]) own.addAddress(...parsed(address));
+  own.addAddress('::1', 'ipv6');
+  if (own.check(...local)) return true;
+  own.addAddress(...local);
+  for (const address of ['0.0.0.0', '::']) own.addAddress(...parsed(address));
   for (const addresses of Object.values(networkInterfaces())) for (const { address } of addresses ?? []) own.addAddress(...parsed(address));
-  return own.check(...parsed(remoteAddress));
+  return own.check(...remote);
 }
 
 export interface LoginGuardOptions {
