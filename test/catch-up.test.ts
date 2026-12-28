@@ -606,6 +606,35 @@ describe('catch-up puts a copy in the failed state', () => {
     expect(readFileSync(s.path)).toEqual(Buffer.concat(batches));
   });
 
+  it('a copy stopped partway through a replaced file, in an unlocked read or under the lock, still reads the records it took from the new file', async () => {
+    for (const locked of [false, true]) {
+      const s = await shared();
+      const a = await s.open();
+      const b = await s.open();
+      // The sink has everything, so B's compaction keeps no evidence and the new file is shorter than the old one.
+      expect(await b.store.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1e9 } } })).toEqual(OK);
+      for (let i = 0; i < 6; i += 1) expect(await b.store.commit(withRecords({ put: { [`k${i}`]: i } }, { evidence: [sampleEvidence(`dec_${i}`)] }))).toEqual(OK);
+      await a.store.catchUp();
+      a.locks.paused = locked;
+      const queued = locked ? a.store.commitQueued({ put: { z: 1 } }) : undefined;
+      if (queued !== undefined) await vi.waitFor(() => expect(a.locks.pausedTries).toBeGreaterThan(0));
+      expect(await b.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+      const late = sampleEvidence('dec_late');
+      expect(await b.store.commit(withRecords({ put: { after: 1 } }, { evidence: [late] }))).toEqual(OK);
+      const size = statSync(s.path).size;
+      appendFileSync(s.path, await nextBatch(s.path, 3));
+
+      a.locks.paused = false;
+      if (queued === undefined) await a.store.catchUp();
+      else expect(await codeOf(queued.durable)).toBe('JOURNAL_NEWER_FORMAT');
+      expect(a.store.journalMetrics()).toMatchObject({ state: 'failed', bytes: size });
+      expect((await a.store.get('after'))?.value).toBe(1);
+      expect((await a.store.get(evidenceKey(late)))?.value).toMatchObject({ decisionId: 'dec_late' });
+      expect((await a.store.readAfter(0)).length).toBe((await b.store.readAfter(0)).length);
+      await a.store.close();
+    }
+  });
+
   it('22-14: a new file whose first batch is not whole yet still drops the view: it is of the file that was replaced', async () => {
     const s = await shared();
     const a = await s.open();
