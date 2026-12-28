@@ -16,19 +16,54 @@ The adapter itself needs Node.js 18 or later. MCPack 2.0 needs Node.js 22.13 or 
 
 ## Usage
 
+Both examples are ES modules (`"type": "module"`) and serve one tool over stdio. The call to MCPack differs between 1.1.x and 2.0.
+
+### With MCPack 1.1.x (what npm installs today)
+
+MCPack 1.1.x works with MCP SDK 1.x: `npm install @modelcontextprotocol/sdk@1`.
+
 ```ts
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { mcpack } from '@llvs/mcpack';
 import { createMiniLMProvider } from '@llvs/mcpack-embeddings';
 
-const { handle, serveStdio } = await mcpack(server, {
-  roles,                  // your roles (or allowAll: true)
+const server = new McpServer({ name: 'deals', version: '1.0.0' });
+server.registerTool('get_deals', { description: 'List open deals' }, async () => ({
+  content: [{ type: 'text', text: 'no open deals' }],
+}));
+
+// Pass the McpServer's inner Server, after every tool is registered.
+await mcpack(server.server, {
+  roles: { advisor: ['get_deals'] },
+  defaultRole: 'advisor',
+  embeddings: { provider: await createMiniLMProvider() },
+});
+await server.connect(new StdioServerTransport());
+```
+
+### With MCPack 2.0 (not released yet)
+
+MCPack 2.0 works with MCP SDK 2.x: `npm install @modelcontextprotocol/server @modelcontextprotocol/client` (the client is needed to wrap a server).
+
+```ts
+import { McpServer } from '@modelcontextprotocol/server';
+import { mcpack } from '@llvs/mcpack';
+import { createMiniLMProvider } from '@llvs/mcpack-embeddings';
+
+const server = new McpServer({ name: 'deals', version: '1.0.0' });
+server.registerTool('get_deals', { description: 'List open deals' }, async () => ({
+  content: [{ type: 'text', text: 'no open deals' }],
+}));
+
+const { serveStdio } = await mcpack(server, {
+  roles: { advisor: { tools: ['get_deals'] } },
   defaultRole: 'advisor', // the stdio caller's role
   embeddings: { provider: await createMiniLMProvider() },
 });
+// Serve through MCPack, not server.connect().
 await serveStdio();
 ```
-
-With `@llvs/mcpack` 2.0, `mcpack()` returns `{ handle, serveStdio, createHttpListener }` and serves your server itself; see the core package's README.
 
 That's the full surface. `createMiniLMProvider()` returns a function typed as `EmbeddingProvider`: `(texts: string[]) => Promise<number[][]>`. Pass it to `MCPackConfig.embeddings.provider` and `@llvs/mcpack` handles the rest — startup index build, hybrid scoring, build-pending fallback, error handling.
 
