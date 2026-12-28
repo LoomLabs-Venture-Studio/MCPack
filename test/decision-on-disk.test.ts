@@ -87,7 +87,8 @@ function deployment() {
     const roles = snapshotRoleConfig({ agent: { tools: [TOOL] }, finance: { tools: [] }, ops: { tools: [] }, lead: { tools: [] } }, [TOOL], { mode: 'enforce', allowAll: false });
     const definitions = [{ name: TOOL, description: 'Refund', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[];
     const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
-    const state = { cut: false, dead: false, failsFsync: false };
+    // `sync`: this copy's flushes wait for it before their fsync, and count in `syncing`.
+    const state: { cut: boolean; dead: boolean; failsFsync: boolean; sync?: Promise<void> | undefined; syncing: number } = { cut: false, dead: false, failsFsync: false, syncing: 0 };
     const writing = new Set<Promise<unknown>>();
     const alive = <A extends unknown[], T>(run: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => {
       if (state.dead) throw Object.assign(new Error('EIO'), { code: 'EIO' });
@@ -96,6 +97,8 @@ function deployment() {
       return done.finally(() => writing.delete(done));
     };
     const fsync = async (fd: number): Promise<void> => {
+      state.syncing += 1;
+      await state.sync;
       if (state.failsFsync) throw Object.assign(new Error('EIO'), { code: 'EIO' });
       return nodeRawFs.fsync(fd);
     };
@@ -261,6 +264,29 @@ describe('the store', () => {
     expect(await both).toEqual({ ok: false, conflict: 'version:x' });
     expect(await landed).toEqual({ ok: true });
   });
+
+  it('it waits for the last of them when they are flushed one after another', async () => {
+    const { store, state } = await deployment().start(LONG);
+    const gates = [0, 1].map(() => {
+      let open!: () => void;
+      return { shut: new Promise<void>((resolve) => (open = resolve)), open };
+    });
+    const reached = (n: number) => vi.waitFor(() => expect(state.syncing).toBe(n), { timeout: 20_000, interval: 1 });
+    state.syncing = 0;
+    state.sync = gates[0]!.shut;
+    const first = store.commit({ put: { a: 1 } });
+    await reached(1);
+    const second = store.commit({ put: { b: 1 } });
+    let settled = false;
+    const asked = store.commit({ expect: { a: (await store.get('a'))!.version, b: (await store.get('b'))!.version }, put: {} }).finally(() => (settled = true));
+    state.sync = gates[1]!.shut;
+    gates[0]!.open();
+    expect(await first).toEqual({ ok: true });
+    await reached(2);
+    expect(settled).toBe(false);
+    gates[1]!.open();
+    expect([await second, await asked]).toEqual([{ ok: true }, { ok: true }]);
+  }, TIMEOUT);
 });
 
 describe('an answer that a hold is decided', () => {
@@ -444,11 +470,22 @@ describe("an answer about a dead letter's action", () => {
     expect([await acted, await asked]).toEqual([DECIDED, DECIDED]);
   }, TIMEOUT);
 
-  it('a request that a queued batch deletes is not told as deleted', async () => {
+  it('a last attempt that is only queued is not told as spent', async () => {
+    const { copy, other, holdId, run } = await deadLetter();
+    const record = await copy.record(holdId);
+    copy.state.cut = true;
+    const executions = Array.from({ length: 8 }, (_, i) => ({ ...record.executions[0]!, attempt: i + 1, id: i === 7 ? run : `exe_${i}` }));
+    void copy.store.commit({ put: { [holdKeyOf(keys.content, holdId)]: { ...record, executions } } }).catch(() => undefined);
+    expect(await copy.act(1, holdId, 'redispatch', run)).toEqual(UNAVAILABLE);
+    expect(await other.act(1, holdId, 'redispatch', run)).toMatchObject({ ok: true, status: 'executing' });
+  }, TIMEOUT);
+
+  it('a request that a queued batch deletes is not told as deleted, and is still shown', async () => {
     const { copy, other, holdId, run } = await deadLetter();
     copy.state.cut = true;
     void copy.store.commit({ put: { [requestKeyOf(holdKeyOf(keys.content, holdId))]: null } }).catch(() => undefined);
     expect(await copy.act(1, holdId, 'redispatch', run)).toEqual(UNAVAILABLE);
+    expect((await copy.gate.approvals.deadLetter(operator(1), holdId))?.request).toMatchObject({ tool: TOOL });
     expect(await other.act(1, holdId, 'redispatch', run)).toMatchObject({ ok: true, status: 'executing' });
   }, TIMEOUT);
 });

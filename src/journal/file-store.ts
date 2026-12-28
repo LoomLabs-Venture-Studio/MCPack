@@ -2205,17 +2205,16 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   async function* scan(prefix: string, opts: ScanOptions = {}): AsyncIterable<readonly [string, Versioned<unknown>]> {
     ensureOpen();
     if (opts.fresh === true) await catchUp();
-    const onDisk = opts.onDisk === true;
     const keys = new Set<string>();
     for (const key of view.keys()) if (key.startsWith(prefix)) keys.add(key);
-    if (!onDisk) for (const key of pending.keys()) if (key.startsWith(prefix)) keys.add(key);
+    for (const key of pending.keys()) if (key.startsWith(prefix)) keys.add(key);
     for (const key of evidence.keys()) if (key.startsWith(prefix)) keys.add(key);
     for (const key of outbox.keys()) if (key.startsWith(prefix)) keys.add(key);
     const sorted = [...keys].sort();
     let left = opts.limit ?? sorted.length;
     for (const key of sorted) {
       if (left <= 0) return;
-      const entry = await read(key, onDisk);
+      const entry = await read(key, opts.onDisk);
       if (entry === undefined) continue;
       left -= 1;
       yield [key, entry] as const;
