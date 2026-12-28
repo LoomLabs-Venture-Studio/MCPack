@@ -1,0 +1,173 @@
+/**
+ * The sessions of an HTTP upstream (Phase 21B contracts §3.6, §3.7). One transport and one client serve one session, and
+ * at most one session is the current one. When the server ends it, with a 404 or a 400, the call that met that is
+ * *unknown* and never repeated; the next call opens a new session, shared by every call that arrives meanwhile. A call
+ * keeps the session it started with, so nothing here sends a call: it chooses the session, once for each call.
+ *
+ * @since v2.0 (Phase 21)
+ */
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { httpStatusOf, httpUpstreamFailure } from './backend.js';
+import type { ToolBackend } from './backend.js';
+import { UpstreamNotSentError } from './transport/upstream-http.js';
+import type { UpstreamHttpTransport } from './transport/upstream-http.js';
+
+/** A 400 ends no session when another 400 ended one less than this ago (§3.6). */
+export const SESSION_BAD_REQUEST_MS = 60_000;
+
+/** A new transport, and the backend over it once the session is open: the handshake done, the whole tool list read and compared. */
+export interface SessionOpening {
+  readonly transport: UpstreamHttpTransport;
+  /**
+   * Rejects within a fixed time if there will be no session. An {@link UpstreamNotSentError} says why (`tools_changed`
+   * only for a list that was read to its end and differs); any other error means that the server answered, and not well.
+   */
+  readonly backend: Promise<ToolBackend>;
+}
+
+export interface HttpSessionsOptions {
+  readonly open: () => SessionOpening;
+  /** Told once, when the tools have changed. */
+  readonly onToolsChanged: () => void;
+  /** A steady clock, in milliseconds. */
+  readonly now: () => number;
+}
+
+interface Session {
+  readonly transport: UpstreamHttpTransport;
+  readonly backend: ToolBackend;
+  /** The calls that run on it. */
+  calls: number;
+  /** The server has ended it. It stays the current one until another takes its place. */
+  ended: boolean;
+}
+
+export class HttpSessions implements ToolBackend {
+  #current: Session;
+  /** The new session that is being opened. */
+  #attempt: Promise<Session> | undefined;
+  /** Every transport that may have a connection open, but for a `DELETE`. */
+  readonly #transports = new Set<UpstreamHttpTransport>();
+  /** What still goes on for a session that isn't used any more. */
+  readonly #endings = new Set<Promise<void>>();
+  /** When a 400 last ended a session. */
+  #badRequestAt = -Infinity;
+  /** The server lists other tools than at startup: no call is sent until a restart. */
+  #toolsChanged = false;
+  #closed = false;
+  #closing: Promise<void> | undefined;
+  readonly #options: HttpSessionsOptions;
+
+  constructor(first: { readonly transport: UpstreamHttpTransport; readonly backend: ToolBackend }, options: HttpSessionsOptions) {
+    this.#options = options;
+    this.#current = { ...first, calls: 0, ended: false };
+    this.#transports.add(first.transport);
+  }
+
+  async call(...[name, args, ctx, callerKeys]: Parameters<ToolBackend['call']>): Promise<CallToolResult> {
+    let session: Session;
+    try {
+      // With a session open there is no `await` here: nothing comes between choosing it and counting the call.
+      session = this.#closed || this.#current.ended ? await this.#next(ctx.signal) : this.#current;
+    } catch (error: unknown) {
+      // Whatever went wrong while a session was opened, this call was never sent.
+      const unsent = error instanceof UpstreamNotSentError ? error : new UpstreamNotSentError('session');
+      return httpUpstreamFailure(name, unsent, ctx.signal.aborted)!;
+    }
+    session.calls++;
+    try {
+      const result = await session.backend.call(name, args, ctx, callerKeys);
+      this.#answered(session, httpStatusOf(result));
+      return result;
+    } finally {
+      session.calls--;
+      this.#retire(session);
+    }
+  }
+
+  /**
+   * In one step: nothing new is opened, an attempt in progress is abandoned, and every connection of every session is
+   * destroyed. Then the current session gets one `DELETE`, also when the server ended it and none has taken its place
+   * (a 400 doesn't say for sure that it did). Within the 2 s of that `DELETE`. Safe to call more than once.
+   */
+  close(): Promise<void> {
+    this.#closing ??= this.#stop();
+    return this.#closing;
+  }
+
+  async #stop(): Promise<void> {
+    this.#closed = true;
+    const closed = [...this.#transports].map((transport) => transport.close());
+    // The `DELETE` of an attempt that failed before this began earlier, so its 2 s are over sooner.
+    await Promise.all([...closed, this.#current.transport.endSession(), ...this.#endings]);
+  }
+
+  /** The session after the one the server ended. Rejects if there is none, or `signal` aborts first. */
+  #next(signal: AbortSignal): Promise<Session> {
+    if (this.#closed || signal.aborted) return Promise.reject(new UpstreamNotSentError('unreachable'));
+    if (this.#toolsChanged) return Promise.reject(new UpstreamNotSentError('tools_changed'));
+    // Cleared before any call that waits for it goes on, so the call after a failure tries again.
+    this.#attempt ??= this.#open().finally(() => (this.#attempt = undefined));
+    const attempt = this.#attempt;
+    return new Promise((resolve, reject) => {
+      // A caller that gives up leaves the attempt to the others.
+      const gaveUp = (): void => reject(new UpstreamNotSentError('unreachable'));
+      const done = (): void => signal.removeEventListener('abort', gaveUp);
+      signal.addEventListener('abort', gaveUp, { once: true });
+      attempt.finally(done).then(resolve, reject);
+    });
+  }
+
+  async #open(): Promise<Session> {
+    const { transport, backend } = this.#options.open();
+    this.#transports.add(transport);
+    try {
+      const session: Session = { transport, backend: await backend, calls: 0, ended: false };
+      // It can have finished in the moment the backend closed. Its client then has no connection, and a call through it
+      // would count as one that may have run.
+      if (this.#closed) throw new UpstreamNotSentError('unreachable');
+      const old = this.#current;
+      this.#current = session;
+      this.#retire(old);
+      return session;
+    } catch (error: unknown) {
+      // Abandoned: `close` has closed its transport too, and only the current session gets a `DELETE`.
+      if (this.#closed) throw new UpstreamNotSentError('unreachable');
+      this.#finish(transport, transport.endSession());
+      if (error instanceof UpstreamNotSentError && error.reason === 'tools_changed') {
+        this.#toolsChanged = true;
+        this.#options.onToolsChanged();
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * A 404 or a 400 to a call ends the session that call was sent on, if that one had an ID. Only that one: a session that
+   * was replaced had ended before, so a late answer from it changes nothing.
+   */
+  #answered(session: Session, status: number | undefined): void {
+    if ((status !== 404 && status !== 400) || session.ended || !session.transport.hasSession) return;
+    if (status === 400) {
+      const now = this.#options.now();
+      if (now - this.#badRequestAt < SESSION_BAD_REQUEST_MS) return;
+      this.#badRequestAt = now;
+    }
+    session.ended = true;
+  }
+
+  /** Closes a session that another has replaced, once no call runs on it and its last cancel notice is out. */
+  #retire(session: Session): void {
+    if (session === this.#current || session.calls > 0 || this.#closed) return;
+    const { transport } = session;
+    this.#finish(transport, transport.idle().then(() => transport.close()));
+  }
+
+  #finish(transport: UpstreamHttpTransport, ending: Promise<void>): void {
+    const done = ending.then(() => {
+      this.#transports.delete(transport);
+      this.#endings.delete(done);
+    });
+    this.#endings.add(done);
+  }
+}

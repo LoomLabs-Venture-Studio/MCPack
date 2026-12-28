@@ -374,8 +374,9 @@ export const httpStatusWords = (status: number): string => `the tool server answ
 /**
  * The marked failure for a rejection of the HTTP upstream's transport, or undefined for any other error. After the gate's
  * own abort a call that wasn't sent is an ordinary one without an answer: the gate settles it without the transport.
+ * Also for a call that got no session to be sent on (`http-sessions.ts`).
  */
-function httpUpstreamFailure(name: string, error: unknown, aborted: boolean): CallToolResult | undefined {
+export function httpUpstreamFailure(name: string, error: unknown, aborted: boolean): CallToolResult | undefined {
   let reason: NotSentReason | undefined;
   let status: number | undefined;
   try {
