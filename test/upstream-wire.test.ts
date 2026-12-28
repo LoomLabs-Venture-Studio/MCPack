@@ -309,6 +309,24 @@ describe("HU-W2: the server's own messages on a call's stream", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('the replies that wait go out in the order the server asked', async () => {
+    const held: Array<{ id: unknown; release: () => void }> = [];
+    const silent = await serve(certificates.good, {
+      reply: ({ response, message }) => void held.push({ id: message.id, release: () => response.writeHead(202).end() }),
+    });
+    const { transport } = await open(silent.url);
+    const replies = [1, 2, 3, 4, 5, 6, 7].map((id) => transport.send({ jsonrpc: '2.0', id, result: {} }));
+    await until(() => held.length === 4);
+    // One place at a time comes free, so each one that waited arrives alone.
+    for (const [at, id] of [5, 6, 7].entries()) {
+      held[at]!.release();
+      await until(() => held.length === 5 + at);
+      expect(held.at(-1)!.id).toBe(id);
+    }
+    for (const reply of held.slice(3)) reply.release();
+    await Promise.all(replies);
+  });
+
   it('64 replies wait, of 1 MiB together; one over either is dropped, and none that waits keeps its sender waiting', async () => {
     expect([UPSTREAM_MAX_WAITING_REPLIES, UPSTREAM_MAX_WAITING_LENGTH]).toEqual([64, 1_048_576]);
     const silent = await serve(certificates.good, { reply: () => {} });
