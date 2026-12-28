@@ -384,7 +384,7 @@ Setup errors and how to fix them (`…` stands for the names and values each mes
 - `MCPack: config has the unknown key "…"; it accepts …`: fix the misspelt key, or remove it. In wrap mode this includes `name` and `version`.
 - `MCPack: config must be an object, but it is …`, `MCPack: config.tools must be an array of tool definitions, but it is …` and `MCPack: config.tools[…] must be a tool definition object, …` (or its `.name`, `.description` or `.inputSchema`): pass a config object, and tool definitions with a string `name`.
 - `MCPack: config.name is required`, `MCPack: config.version is required` and `MCPack: config.tools is empty. Provide at least one tool definition.` (build mode): as in 1.1.
-- `MCPack: handle ttlMs must be a positive finite number`: set `session.ttl` to a positive number of milliseconds, or leave it out.
+- `MCPack: config.session.ttl must be a positive finite number of milliseconds`: set `session.ttl` to a positive number of milliseconds, or leave it out.
 - `MCPack: config.stdio has the unknown key "…"; …`, `MCPack: config.stdio.maxMessageBytes must be a positive integer, but it is …` and `MCPack: config.stdio.implicitSession must be true or false, but it is …`: fix `config.stdio`.
 - `MCPack: config.mode is "watch", but watch-only mode is not available yet. …`: leave `mode` out, or set `'enforce'`.
 - `MCPack: use identity.static.role instead of defaultRole when identity is configured.`: move the role into `identity.static`.
@@ -393,7 +393,7 @@ Setup errors and how to fix them (`…` stands for the names and values each mes
 - `MCPack: stdio serving needs identity.static or defaultRole. …` (from `serveStdio()`): configure a static principal for stdio, or serve over HTTP.
 - `MCPack: serveStdio options.input must be a readable stream, but it is …` (or `options.output … writable stream`): pass streams, or leave the option out to use stdin and stdout.
 - `MCPack: HTTP serving needs identity.verifier and identity.resources.mcp.` (from `createHttpListener()`): configure a token verifier and the endpoint's audience URL.
-- `MCPack: the static principal is not allowed over HTTP without explicit enablement …` and `MCPack: enforce mode never runs the static principal over HTTP, even with identity.allowStaticOverHttp: true. …`: configure `identity.verifier` for HTTP; keep the static principal for stdio.
+- `MCPack: the static principal is never run over HTTP, in any mode…`: configure `identity.verifier` for HTTP; keep the static principal for stdio.
 - `MCPack: HTTP serving requires the optional peer dependency @modelcontextprotocol/node. …` and `MCPack: wrap mode requires the optional peer dependency @modelcontextprotocol/client. …`: install the package the message names.
 - `MCPack: mcpack() needs an SDK 2.x Server or McpServer (an object with connect(transport)).`: pass an SDK 2.x server. For an SDK 1.x server, stay on MCPack 1.1.x.
 - `MCPack: tools/list page … failed: …` and `MCPack: no tools found on server. …` (wrap mode): fix the wrapped server's tool listing, and register its tools before calling `mcpack()`.

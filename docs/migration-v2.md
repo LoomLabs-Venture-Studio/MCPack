@@ -129,14 +129,7 @@ With a `defaultRole` you get this text instead:
 
 <!-- message: http-default-role -->
 ```text
-MCPack: the static principal is not allowed over HTTP without explicit enablement (identity.allowStaticOverHttp: true). Over HTTP, callers present verified tokens (identity.verifier).
-```
-
-Don't follow its first sentence: setting the flag only changes the refusal to this one. HTTP needs `identity.verifier`.
-
-<!-- message: http-static-flag -->
-```text
-MCPack: the static principal is never run over HTTP, in any mode, even with identity.allowStaticOverHttp: true. Configure identity.verifier so HTTP callers present verified tokens.
+MCPack: the static principal is never run over HTTP, in any mode. Configure identity.verifier so HTTP callers present verified tokens.
 ```
 
 ## Who the caller is on stdio
@@ -263,11 +256,11 @@ A key MCPack doesn't know is refused; 1.1 ignored it. This catches misspellings:
 MCPack: config has the unknown key "defaultrole"; it accepts …
 ```
 
-`session.ttl` must be a positive number (1.1 accepted `0`). The message doesn't name the setting:
+`session.ttl` must be a positive number of milliseconds (1.1 accepted `0`):
 
 <!-- message: bad-ttl -->
 ```text
-MCPack: handle ttlMs must be a positive finite number
+MCPack: config.session.ttl must be a positive finite number of milliseconds
 ```
 
 MCPack reads the configuration's own properties only. A configuration built as a class instance with getters is read as if those keys were missing, so the first missing one is refused:

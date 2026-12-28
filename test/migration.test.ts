@@ -128,14 +128,6 @@ const cases: Record<string, () => Promise<string>> = {
   'wrap-name': () => refusalOf(() => mcpack(server(), { name: 'x', allowAll: true } as any)),
   'http-no-identity': () => refusalOf(async () => (await build(old({ allowAll: true }))).createHttpListener()),
   'http-default-role': () => refusalOf(async () => (await build(viewer())).createHttpListener()),
-  'http-static-flag': () =>
-    refusalOf(async () => {
-      const identity = {
-        static: { role: 'viewer', issuer: 'local', tenant: 'local', subject: 'me', userKey: 'me', clientId: 'cli' },
-        allowStaticOverHttp: true,
-      };
-      await (await build(viewer({ defaultRole: undefined, identity }))).createHttpListener();
-    }),
   'stdio-no-principal': () =>
     refusalOf(async () => connect(await build(old({ roles: { viewer: ['get_deals'] } })))),
   'no-roles': () => refusalOf(() => build(old())),

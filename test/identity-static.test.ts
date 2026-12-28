@@ -176,18 +176,18 @@ describe('SR-7: the static principal is held to the identity limits (draft §7)'
 // ─── SR-2 to SR-4: where the static principal may run ───
 
 describe('SR-2 to SR-4: assertStaticAllowed', () => {
-  it('SR-2: over HTTP without explicit enablement the static principal is refused (TM-03)', () => {
-    refusal(
-      () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: false }),
-      'not allowed over HTTP without explicit enablement',
-      'allowStaticOverHttp',
-    );
+  it('SR-2: over HTTP the static principal is refused (TM-03), and nothing tells the caller to set the flag', () => {
+    const run = () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: false });
+    refusal(run, 'the static principal is never run over HTTP, in any mode', 'identity.verifier');
+    expect(run).not.toThrow('allowStaticOverHttp');
   });
 
   it('SR-3: over HTTP with allowStaticOverHttp: true the static principal is still refused, in every mode (A-13)', () => {
     refusal(
       () => assertStaticAllowed({ transport: 'http', endpoint: 'mcp', allowStaticOverHttp: true }),
       'the static principal is never run over HTTP, in any mode',
+      'even with identity.allowStaticOverHttp: true',
+      'identity.verifier',
     );
   });
 
@@ -196,7 +196,8 @@ describe('SR-2 to SR-4: assertStaticAllowed', () => {
       transport: 'http',
       endpoint: 'mcp',
     }) as Parameters<typeof assertStaticAllowed>[0];
-    refusal(() => assertStaticAllowed(input), 'not allowed over HTTP without explicit enablement');
+    refusal(() => assertStaticAllowed(input), 'the static principal is never run over HTTP, in any mode');
+    expect(() => assertStaticAllowed(input)).not.toThrow('allowStaticOverHttp');
   });
 
   it.each([
