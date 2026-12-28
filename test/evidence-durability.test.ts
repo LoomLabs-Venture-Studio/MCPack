@@ -380,6 +380,37 @@ describe('the drain sends only what is on disk in the journal', () => {
     expect(b.store.onDiskSeq).toBe(b.store.headSeq);
   });
 
+  it("the drain's flush beside a commit's: both hear of an error, for each has a descriptor of its own", async () => {
+    const d = await deployment();
+    const a = await d.start();
+    const held = a.disk.hold(d.file);
+    const writing = a.write();
+    await held.reached;
+    const flushing = a.store.flushRead().then(() => 'flushed', () => 'failed');
+    await vi.waitFor(() => expect(held.waiting).toBe(2));
+    a.disk.failSync(d.file);
+    held.release();
+    expect([await writing, await flushing, a.store.journalMetrics().state]).toEqual([false, 'failed', 'failed']);
+  });
+
+  it("two flushes for the drain never run at once, and one of another file than the copy follows says nothing", async () => {
+    const d = await deployment();
+    const a = await d.start();
+    copyFileSync(d.file, `${d.file}.other`);
+    const b = await d.start({ open: (path, flags, mode) => nodeRawFs.open(path === d.file && flags === 'r' ? `${path}.other` : path, flags, mode), close: nodeRawFs.close, read: nodeRawFs.read, write: nodeRawFs.write, fsync: nodeRawFs.fsync });
+    await a.write();
+    await b.store.catchUp();
+    await b.store.flushRead();
+    expect(b.store.onDiskSeq).toBeLessThan(b.store.headSeq);
+    const held = a.disk.hold(d.file);
+    const flushes = [a.store.flushRead(), a.store.flushRead()];
+    await held.reached;
+    await pause(20);
+    expect(held.waiting).toBe(1);
+    held.release();
+    await Promise.all(flushes);
+  });
+
   it('neither the final drain, the stop nor the loss of the duty waits for a flush that began before and hangs', async () => {
     const ends: ((drain: EvidenceDrain) => Promise<unknown>)[] = [
       (drain) => drain.finish({ deadline: performance.now() + 100 }),

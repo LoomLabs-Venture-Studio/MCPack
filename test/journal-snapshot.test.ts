@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Digest } from '../src/crypto/digest.js';
 import type { Checkpoint } from '../src/evidence/sink.js';
-import { catchUpFresh, catchUpLocked } from '../src/journal/catch-up.js';
+import { catchUpFresh, catchUpLocked, closeBoth } from '../src/journal/catch-up.js';
 import type { CatchUpOptions, JournalCursor } from '../src/journal/catch-up.js';
 import { JournalChain, JournalChainError, prepareRecord } from '../src/journal/chain.js';
 import { COMPACTION_KEY, JOURNAL_CHAIN_OPTIONS, KEPT_FILE, KEPT_FILE_UNRECORDED_LINE, readCompactionRecord, SNAPSHOT_TEMP_FILE } from '../src/journal/compaction.js';
@@ -203,7 +203,7 @@ describe('a copy that reloads the journal after a compaction', () => {
     const last = b.batches[3]!;
     const whole = await behind(dirWith(b.bytes()).path);
     expect(await catchUp(whole.cursor, whole.options)).toEqual({ batches: 4, replaced: true, gap: null });
-    await ops.close(whole.cursor.fd);
+    await closeBoth(ops, whole.cursor);
     for (const bytes of [cut(b.bytes(), last.offset), cut(b.bytes(), last.offset + 9), flipByte(b.bytes(), last.offset + HEADER_BYTES), nulOut(b.bytes(), last.offset, last.length)]) {
       const { dir, path } = dirWith(bytes);
       const { cursor, options } = await behind(path);
@@ -211,7 +211,7 @@ describe('a copy that reloads the journal after a compaction', () => {
       expect(error).toMatchObject({ name: 'CatchUpError', code: 'JOURNAL_DAMAGED', message: expect.stringMatching(NOT_WHOLE) });
       expect(readFileSync(path).equals(bytes)).toBe(true);
       expect(readdirSync(join(dir, 'quarantine'))).toEqual([]);
-      await ops.close(cursor.fd);
+      await closeBoth(ops, cursor);
     }
   });
 
@@ -232,12 +232,12 @@ describe('a copy that reloads the journal after a compaction', () => {
     const { cursor, options } = await behind(path, { fileOps: createFileOps(fault.raw) });
     expect(await catchUpFresh(cursor, options)).toEqual({ batches: 4, replaced: true, gap: null });
     expect(cursor).toMatchObject({ offset: small.size, identity: { ino: statSync(path).ino } });
-    await ops.close(cursor.fd);
+    await closeBoth(ops, cursor);
   });
 
   it.each([
-    ['the second stat throws', (_: number): never => { throw sysError('EIO', 'stat'); }, /EIO/, 1],
-    ['the file is replaced each time it is looked at', (n: number) => ({ dev: 1, ino: n, size: 0 }), /replaced each time catch-up opened it \(10 tries\)/, 10],
+    ['the second stat throws', (_: number): never => { throw sysError('EIO', 'stat'); }, /EIO/, 2],
+    ['the file is replaced each time it is looked at', (n: number) => ({ dev: 1, ino: n, size: 0 }), /replaced each time catch-up opened it \(10 tries\)/, 20],
   ] as const)('%s: it gives up with an error and closes every file it opened', async (_, later, message, opened) => {
     const { path } = dirWith(smallSnapshot(0).bytes());
     const fault = faultFs();
