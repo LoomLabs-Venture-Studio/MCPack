@@ -178,7 +178,7 @@ Commands:
       exist. POSIX only.
   enforce check [--gate-user <name|uid>] [--policy-root <dir>] [--journal <dir>] [--keys <file>]
                 [--manifest <file>] [--wrapper <file>] [--service-file <file>] [--script <file>]
-                [--upstream-code <p>]... [--path <p>]... [--json]
+                [--upstream-code <p>]... [--path <p>]... [--ca <file>] [--json]
       A dry run, before the first start, of the checks on accounts and files
       that enforce mode makes at startup: root, privileges, owner, mode, sudo
       and wsl, for the user running it (which must not be root) or, with
@@ -214,6 +214,8 @@ Options:
                 enforce check: paths that must be root's (the script's code
                 tree and each --upstream-code root included); repeat --path
                 and --upstream-code for each
+  --ca <file>   enforce check: a remote upstream's CA file (caFile), which
+                must be root's, a regular file and not a link
   -h, --help    Print this help
   --version     Print the version
 
@@ -326,6 +328,7 @@ const OPTIONS = {
   script: { type: 'string' },
   'upstream-code': { type: 'string', multiple: true },
   path: { type: 'string', multiple: true },
+  ca: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
 } as const;
@@ -417,6 +420,7 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
         'script',
         'upstream-code',
         'path',
+        'ca',
         'json',
       ],
       required: new Map(),
@@ -621,6 +625,7 @@ async function enforceCheck(values: Values, ctx: Ctx): Promise<number> {
     ...(values.script === undefined ? {} : { script: values.script }),
     ...(values['upstream-code'] === undefined ? {} : { upstreamCode: values['upstream-code'] }),
     ...(values.path === undefined ? {} : { path: values.path }),
+    ...(values.ca === undefined ? {} : { ca: values.ca }),
   };
   const outcome = runEnforceCheckCommand(args, ctx.io.checkReads);
   if (outcome.kind === 'refused') return ctx.fail(outcome.message, outcome.code);

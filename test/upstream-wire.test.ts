@@ -47,7 +47,7 @@ async function play(fault: Fault, options: Partial<UpstreamHttpOptions> = {}) {
 /** The SDK's client on a transport of its own, connected. */
 async function connect(faults: Record<string, Fault>, options: Partial<UpstreamHttpOptions> = {}) {
   const upstream = await serve(certificates.good, faults);
-  const transport = new UpstreamHttpTransport({ url: upstream.url, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000, ...options });
+  const transport = new UpstreamHttpTransport({ url: upstream.url, allowPeer: undefined, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000, ...options });
   const client = new Client({ name: 'test', version: '1' }, { supportedProtocolVersions: ['2025-06-18', '2025-03-26'] });
   cleanups.push(() => client.close());
   await client.connect(transport);

@@ -19,6 +19,7 @@ import { PROXY_PEER_MISSING, readUpstreams, startProxy } from '../src/proxy.js';
 import { UpstreamHttpTransport, UpstreamShared } from '../src/transport/upstream-http.js';
 import { SessionsInUse, UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { MCPackProxyConfig } from '../src/types.js';
+import { ELSEWHERE, connectedTo } from './support/connected-to.js';
 import { HEALTHY_IO } from './support/enforce.js';
 import type { Fault } from './support/https-upstream.js';
 import { createStdioPair } from './support/line-transport.js';
@@ -45,6 +46,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => void printed.push(args.map(String).join(' ')));
 });
 afterEach(() => {
+  connectedTo(undefined);
   for (const upstream of servers.splice(0)) {
     const received = upstream.messages('tools/call').map((message) => (message.params!.arguments as { n: number }).n);
     expect(received.length, 'a call was received twice').toBe(new Set(received).size);
@@ -66,10 +68,11 @@ const listOf =
 
 /**
  * A server that gives the session IDs `sid(1)`, `sid(2)` and so on. A call on a session in `refuses` gets that status; one of
- * `held` waits in `waiting`; a session's tool list is `lists[n]` if there is one.
+ * `held` waits in `waiting`; a session's tool list is `lists[n]` if there is one. An `initialize` without the credential,
+ * as enforce mode's login test sends two, gets `login`.
  */
-async function sessions(options: { ids?: (n: number) => string | undefined; offers?: object; faults?: Record<string, Fault> } = {}) {
-  const { ids = sid, offers = {}, faults = {} } = options;
+async function sessions(options: { ids?: (n: number) => string | undefined; offers?: object; faults?: Record<string, Fault>; login?: Fault } = {}) {
+  const { ids = sid, offers = {}, faults = {}, login = status(401) } = options;
   let opened = 0;
   const refuses = new Map<string | undefined, number>();
   const lists: Record<number, Fault> = {};
@@ -80,7 +83,9 @@ async function sessions(options: { ids?: (n: number) => string | undefined; offe
     (sent) =>
       refuses.has(idOf(sent)) ? status(refuses.get(idOf(sent))!)(sent) : fault(sent);
   const upstream = await serve(certificates.good, {
-    initialize: ({ response, answer }) => {
+    initialize: (sent) => {
+      const { response, answer, headers } = sent;
+      if (headers.authorization !== `Bearer ${TOKEN}`) return login(sent);
       const id = ids(++opened);
       if (id !== undefined) response.setHeader('Mcp-Session-Id', id);
       response.end(answer.replace('{"tools":{}}', JSON.stringify({ tools: {}, ...offers })));
@@ -120,7 +125,7 @@ const textOf = (result: CallToolResult): string => (result.content[0] as { text:
  * The backend alone. `call` gives what the gate would see of the result. On its clock a second passes each time it is read,
  * so no attempt to open a session waits; the tests of that wait give a clock of their own.
  */
-async function backend(url: string, options: { now?: () => number; importClient?: () => Promise<unknown> } = {}) {
+async function backend(url: string, options: Partial<Pick<Parameters<typeof createHttpBackend>[2], 'now' | 'importClient' | 'enforce'>> = {}) {
   const read = readUpstreams([entry(url)], { http: true }) as HttpUpstream;
   const now = (): number => (seconds += 1) * 1_000;
   const built = await createHttpBackend(read, readHttpUpstreamFiles(read), { identity: { name: 'test', version: '1' }, peerMissing: PROXY_PEER_MISSING, now, ...options });
@@ -754,6 +759,148 @@ describe('HU-S4: late answers, and calls that give up', () => {
     const notices = server.upstream.received.filter(({ body }) => body.includes('notifications/cancelled'));
     expect(notices.map(({ headers }) => headers['mcp-session-id'])).toEqual([sid(1)]);
     expect(await gate.call('ok')).toBe('done');
+  });
+});
+
+// ─── Enforce mode ──────────────────────────────────────────────────────────────
+
+describe('HU-E3 on a session opened after a 404: every connection keeps the address rule', () => {
+  const enforce = { log: (line: string) => void printed.push(line) };
+  const UNTRUSTED = 'not sent: untrusted';
+
+  /** An enforce start against a server that passed the login test elsewhere, and that has ended the first session. */
+  async function ended(options: Parameters<typeof sessions>[0] = {}, now?: () => number) {
+    connectedTo(ELSEWHERE);
+    const create = vi.spyOn(Agent.prototype, 'createConnection');
+    const server = await sessions(options);
+    let arrived = 0;
+    server.upstream.server.on('connection', () => arrived++);
+    const gate = await backend(server.upstream.url, { enforce, ...(now === undefined ? {} : { now }) });
+    await end(server, gate);
+    let [connections, received] = [0, 0];
+    const mark = (): void => void ([connections, received] = [create.mock.calls.length, server.upstream.received.length]);
+    /**
+     * Waits until MCPack has made `made` connections since `mark`, the server has seen every one and all but `open` have
+     * closed. Then gives how many requests the server received since `mark`: none can still be on its way.
+     */
+    const receivedOver = async (made: number, open = 0): Promise<number> => {
+      await until(() => create.mock.calls.length - connections === made && arrived === create.mock.calls.length && server.upstream.open() === open);
+      return server.upstream.received.length - received;
+    };
+    mark();
+    return { server, gate, mark, receivedOver };
+  }
+
+  it('its initialize: nothing is written, the calls that wait are not sent, and the next attempt starts a second later', async () => {
+    let now = 0;
+    const { server, gate, receivedOver } = await ended({}, () => now);
+    connectedTo(undefined);
+    fakeTimers();
+    expect(await Promise.all([gate.call('ok'), gate.call('ok'), gate.call('ok')])).toEqual(Array(3).fill(UNTRUSTED));
+    for (const attempts of [1, 2]) {
+      const waiting = [gate.call('ok'), gate.call('ok')];
+      vi.advanceTimersByTime(999);
+      expect([await settled(waiting[0]!), await receivedOver(attempts)]).toEqual(['pending', 0]);
+      now += 1_000;
+      vi.advanceTimersByTime(1);
+      expect(await Promise.all(waiting)).toEqual([UNTRUSTED, UNTRUSTED]);
+    }
+    expect([await receivedOver(3), server.opened()]).toEqual([0, 1]);
+    now += 1_000;
+    connectedTo(ELSEWHERE);
+    expect([await gate.call('ok'), server.opened()]).toEqual(['done', 2]);
+  });
+
+  it.each([
+    [1, 'initialize'],
+    [2, 'notifications/initialized'],
+    [3, 'the first page of tools/list'],
+  ])('what follows request %i of its opening, %s: neither the next one nor the DELETE is written, and the calls are not sent', async (last) => {
+    const { server, gate, mark, receivedOver } = await ended();
+    server.lists[2] = listOf(TOOLS, { nextCursor: '1' });
+    const { received } = server.upstream;
+    const from = received.length;
+    server.upstream.server.on('request', () => received.length === from + last && connectedTo(undefined));
+    expect(await Promise.all([gate.call('ok'), gate.call('ok')])).toEqual([UNTRUSTED, UNTRUSTED]);
+    expect([await receivedOver(last + 2), server.deleted()]).toEqual([last, []]);
+    // The address decided, not the session: elsewhere the next one opens.
+    mark();
+    connectedTo(ELSEWHERE);
+    expect([await gate.call('ok'), server.opened(), await receivedOver(4)]).toEqual(['done', 3, 4]);
+  });
+
+  it('its calls, a cancel notice, a reply to the server and the DELETE at the close: none is written', async () => {
+    let ask = (): void => {};
+    let answerIt = (): void => {};
+    const { server, gate, mark, receivedOver } = await ended({
+      faults: {
+        asks: ({ response, answer }) => {
+          response.setHeader('Content-Type', 'text/event-stream');
+          ask = () => void response.write('data: {"jsonrpc":"2.0","id":7,"method":"ping"}\n\n');
+          answerIt = () => void response.end(`data: ${answer}\n\n`);
+        },
+      },
+    });
+    const patience = new AbortController();
+    const [held, asking] = [gate.call('held', {}, patience.signal), gate.call('asks')];
+    await until(() => server.waiting.length === 1 && server.on(sid(2)).length === 2);
+    ask();
+    // Elsewhere the reply arrives.
+    await until(() => server.upstream.messages().length === 1 && server.upstream.open() === 2);
+
+    connectedTo(undefined);
+    mark();
+    expect([await gate.call('ok'), await receivedOver(1, 2)]).toEqual([UNTRUSTED, 0]);
+    patience.abort(new Error('gave up'));
+    expect([await held, await receivedOver(2, 1)]).toEqual(['unknown', 0]);
+    ask();
+    expect(await receivedOver(3, 1)).toBe(0);
+    answerIt();
+    expect(await asking).toBe('done');
+    // None of it ended the session.
+    connectedTo(ELSEWHERE);
+    expect([await gate.call('ok'), server.opened()]).toEqual(['done', 2]);
+    connectedTo(undefined);
+    mark();
+    await gate.close();
+    expect([await receivedOver(1), server.deleted()]).toEqual([0, []]);
+  });
+
+  it('the DELETE of one that a 400 ended and another replaced is not written', async () => {
+    const { server, gate, mark, receivedOver } = await ended();
+    const last = gate.call('held');
+    await until(() => server.waiting.length === 1);
+    await end(server, gate, 400);
+    expect([await gate.call('ok'), server.opened()]).toEqual(['done', 3]);
+    await until(() => server.upstream.open() === 1);
+    connectedTo(undefined);
+    mark();
+    server.waiting[0]!.answer();
+    expect(await last).toBe('done');
+    expect([await receivedOver(1), server.deleted()]).toEqual([0, []]);
+  });
+
+  it('after a login test passed on this machine, a later session may be here or elsewhere, and is not tested again', async () => {
+    const server = await sessions();
+    const gate = await backend(server.upstream.url, { enforce });
+    for (const address of [undefined, ELSEWHERE]) {
+      await end(server, gate);
+      connectedTo(address);
+      expect(await gate.call('ok')).toBe('done');
+    }
+    expect([server.opened(), server.upstream.messages('initialize').length, printed]).toEqual([3, 2 + 3, []]);
+  });
+
+  it("the login test shares the sessions' TLS context, not their IDs: an answer may contain that of a login session", async () => {
+    connectedTo(ELSEWHERE);
+    const LOGIN = 'MARKER-login-session-1';
+    const made = vi.spyOn(Agent.prototype, 'createConnection');
+    const server = await sessions({ login: ({ response, answer }) => void response.setHeader('Mcp-Session-Id', LOGIN).end(answer) });
+    const gate = await backend(server.upstream.url, { enforce });
+    expect(server.deleted()).toEqual([LOGIN]);
+    expect([await gate.call('echo', { text: LOGIN }), await gate.call('echo', { text: sid(1) })]).toEqual([LOGIN, WITHHELD_TEXT]);
+    const contexts = new Set(made.mock.calls.map(([options]) => (options as unknown as { secureContext?: object }).secureContext));
+    expect([...contexts]).toEqual([expect.any(Object)]);
   });
 });
 

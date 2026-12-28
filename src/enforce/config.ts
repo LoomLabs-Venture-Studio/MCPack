@@ -237,7 +237,8 @@ function member(value: unknown, key: string): unknown {
  * mode of use, before anything starts: given without `config.upstreams`, or with an entry whose `upstream` is no
  * upstream's `id`, it refuses (`MCPack: config.enforce.declaredPrograms…`). `upstreams` is the configuration
  * snapshot's, before `readUpstreams` judges its shape: an entry that isn't an object with a string `id` names nothing
- * here, so a declaration can't apply to it.
+ * here, so a declaration can't apply to it. One that names an HTTP upstream refuses too (21B contracts §1.3): MCPack
+ * starts no program for it.
  *
  * @since v2.0 (Phase 21)
  */
@@ -246,9 +247,11 @@ export function checkDeclaredUpstreams(enforce: EnforceSnapshot | undefined, ups
   if (declared === undefined) return;
   const path = 'config.enforce.declaredPrograms';
   if (upstreams === undefined) fail(path, "is given, but config.upstreams isn't: only a proxy upstream's program can be declared.");
-  const ids = new Set((Array.isArray(upstreams) ? upstreams : []).map((upstream) => member(upstream, 'id')));
+  const transports = new Map((Array.isArray(upstreams) ? upstreams : []).map((upstream) => [member(upstream, 'id'), member(upstream, 'transport')]));
   declared.forEach((entry, index) => {
-    if (!ids.has(entry.upstream)) fail(`${path}[${index}].upstream`, `names ${shown(entry.upstream)}, which is no config.upstreams entry's id.`);
+    const at = `${path}[${index}].upstream`;
+    if (!transports.has(entry.upstream)) fail(at, `names ${shown(entry.upstream)}, which is no config.upstreams entry's id.`);
+    if (transports.get(entry.upstream) === 'http') fail(at, 'names an upstream MCPack reaches by URL: only a program MCPack starts can be declared.');
   });
 }
 

@@ -38,7 +38,7 @@ export async function serve(identity = certificates.good, faults: Record<string,
 
 /** A started transport that trusts the test CA. `answers` is what it handed on. */
 export async function open(url: string, options: Partial<UpstreamHttpOptions> = {}): Promise<{ transport: UpstreamHttpTransport; answers: JSONRPCMessage[] }> {
-  const defaults = { headers: [{ name: 'X-Plain', value: 'MARKER-plain' }], secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000 };
+  const defaults = { headers: [{ name: 'X-Plain', value: 'MARKER-plain' }], secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000, allowPeer: undefined };
   const transport = new UpstreamHttpTransport({ url, ...defaults, ...options });
   const answers: JSONRPCMessage[] = [];
   transport.onmessage = (message) => void answers.push(message);

@@ -290,10 +290,14 @@ const HANDSHAKE_NEEDLES: readonly string[] = ['sessionid', 'clientinfo', 'getcli
  * - `PROXY_CLIENT_INFO` in `src/proxy.ts`: the name and version MCPack's proxy
  *   client *sends* to the upstream, and the fallback server info when the
  *   upstream gives none. Nothing reads it back.
+ * - `clientInfo` in `src/http-login.ts`: the same name and version in the
+ *   `initialize` requests that the login test writes itself (21B contracts
+ *   §5.3). That file only sends them, to the upstream; it never sees a caller.
  */
 const HANDSHAKE_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['src/backend.ts', new Set(['WRAP_CLIENT_INFO'])],
   ['src/proxy.ts', new Set(['PROXY_CLIENT_INFO'])],
+  ['src/http-login.ts', new Set(['clientInfo'])],
 ]);
 
 /**

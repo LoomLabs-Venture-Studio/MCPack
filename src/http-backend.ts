@@ -17,6 +17,7 @@ import { ProtocolError } from '@modelcontextprotocol/server';
 import type { Client } from '@modelcontextprotocol/client';
 import { MAX_TOOL_LIST_PAGES, connectClientBackend, loadClientClass } from './backend.js';
 import type { ClientBackend } from './backend.js';
+import { LoginGuard } from './http-login.js';
 import { HttpSessions } from './http-sessions.js';
 import type { HttpUpstream, HttpUpstreamFiles } from './http-upstream.js';
 import { manifestToolPins } from './manifest/manifest.js';
@@ -31,7 +32,10 @@ import type { ToolDefinition } from './types.js';
  */
 export const HTTP_PROTOCOL_VERSIONS: readonly string[] = Object.freeze(['2025-06-18', '2025-03-26']);
 
-/** The handshake and every page of the tool list together (§2.6), at startup and for each later session. */
+/**
+ * The handshake and every page of the tool list together (§2.6), at startup and for each later session. In enforce mode
+ * the login test is part of the start, and of its time.
+ */
 export const HTTP_STARTUP_MS = 30_000;
 
 /** All pages of one tool list together (§2.6): their size as JSON, and how many tools. */
@@ -167,8 +171,9 @@ async function inTime<T>(work: Promise<T>, tooSlow: () => Error, end: () => Prom
 /**
  * Connect to `upstream` with the files already read from it: the handshake and the whole tool list within
  * {@link HTTP_STARTUP_MS}, then wrap mode's client half ({@link connectClientBackend}) for the calls, on whatever session
- * is open ({@link HttpSessions}). Any refusal ends the session, if the server gave one, and still comes within that
- * limit. The credential stays in the transports for the life of the backend.
+ * is open ({@link HttpSessions}). In enforce mode the login test comes first, in the same time, and every connection of
+ * every session keeps the address rule (`src/http-login.ts`). Any refusal ends the session, if the server gave one, and
+ * still comes within that limit. The credential stays in the transports for the life of the backend.
  */
 export async function createHttpBackend(
   upstream: HttpUpstream,
@@ -178,6 +183,8 @@ export async function createHttpBackend(
     readonly identity: { readonly name: string; readonly version: string };
     readonly peerMissing: string;
     readonly importClient?: () => Promise<unknown>;
+    /** Enforce mode, with the operator log: absent in watch mode, where neither the login test nor the address rule runs. */
+    readonly enforce?: { readonly log: (line: string) => void };
     /** A steady clock, in milliseconds; default `performance.now()`. */
     readonly now?: () => number;
   },
@@ -191,9 +198,18 @@ export async function createHttpBackend(
     scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
   }));
   const shared = new UpstreamShared(files.ca);
+  /** One for all sessions: what the login test finds at startup decides about each later connection too. */
+  const guard = Object.hasOwn(opts, 'enforce')
+    ? new LoginGuard(upstream, {
+        secureContext: shared.secureContext,
+        identity: opts.identity,
+        protocolVersion: HTTP_PROTOCOL_VERSIONS[0]!,
+        log: opts.enforce!.log,
+      })
+    : undefined;
   /**
-   * One session's own transport and client. `connectError` also gets whether `initialize` was answered. Only the first
-   * session has a `subject`: what the server offers besides tools is said once.
+   * One session's own transport and client; `run` opens the session. `connectError` also gets whether `initialize` was
+   * answered. Only the first session has a `subject`: what the server offers besides tools is said once.
    */
   const connect = (
     connectError: (error: unknown, answered: boolean) => Error,
@@ -206,16 +222,18 @@ export async function createHttpBackend(
       secretHeaders,
       shared,
       idleTimeoutMs: upstream.idleTimeoutMs,
+      allowPeer: guard?.allowPeer,
     });
     const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
-    const connecting = connectClientBackend(inner, transport, {
-      ...(subject === undefined ? {} : { subject }),
-      noTools: `MCPack: no tools found on upstream ${q(id)}.`,
-      defaultServerInfo: opts.identity,
-      connectError: (error) => connectError(error, inner.getServerVersion() !== undefined),
-      listTools,
-    });
-    return { transport, connecting };
+    const run = (): Promise<ClientBackend> =>
+      connectClientBackend(inner, transport, {
+        ...(subject === undefined ? {} : { subject }),
+        noTools: `MCPack: no tools found on upstream ${q(id)}.`,
+        defaultServerInfo: opts.identity,
+        connectError: (error) => connectError(error, inner.getServerVersion() !== undefined),
+        listTools,
+      });
+    return { transport, run };
   };
   const first = connect(
     // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.
@@ -223,18 +241,30 @@ export async function createHttpBackend(
     (client) => strictToolList(client, id, pageFailure),
     `upstream ${q(id)}`,
   );
+  const start = async (): Promise<ClientBackend> => {
+    if (guard === undefined) return first.run();
+    await guard.test();
+    const opened = await first.run();
+    guard.opened();
+    return opened;
+  };
   const built = await inTime(
-    first.connecting,
+    start(),
     () => refusal(id, ' did not finish its handshake and tool list within 30 s.'),
     // Ends every exchange, so a start that was too slow fails too; its own refusal is not used.
-    () => first.transport.endSession(),
-  );
+    () => {
+      guard?.stop();
+      return first.transport.endSession();
+    },
+  ).catch((error: unknown) => {
+    throw guard?.refusal() ?? error;
+  });
   const sessions = new HttpSessions(
     { transport: first.transport, backend: built.backend },
     {
       // A later session: a failure stays what it is, for the reason that the calls which wait for it get.
       open: () => {
-        const { transport, connecting } = connect(
+        const { transport, run } = connect(
           (error) => error as Error,
           async (client) => {
             const listed = await strictToolList(client, id, (_id, _page, error) => error);
@@ -242,7 +272,7 @@ export async function createHttpBackend(
             return listed;
           },
         );
-        const backend = inTime(connecting, () => new UpstreamNotSentError('session')).then((opened) => opened.backend);
+        const backend = inTime(run(), () => new UpstreamNotSentError('session')).then((opened) => opened.backend);
         return { transport, backend };
       },
       onToolsChanged: () =>

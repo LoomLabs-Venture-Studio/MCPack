@@ -47,7 +47,10 @@ const URL_CHARS = /^[\x21-\x5b\x5d-\x7e]+$/;
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,64}$/;
 const HEADER_VALUE = /^[\x20-\x7e]{1,1024}$/;
 const PRINTABLE = /^[\x20-\x7e]*$/;
-const SCHEME = /^[A-Za-z][A-Za-z0-9-]{0,31}$/;
+const SCHEME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+
+/** The headers whose value is a scheme, a space and the credential (RFC 9110 §11.4). */
+const AUTHORIZATION = /^(proxy-)?authorization$/i;
 
 /** The headers MCPack or HTTP itself sets (§1.2), by lower-case name, with the spelling a refusal uses. */
 const RESERVED: ReadonlyMap<string, string> = new Map(
@@ -240,7 +243,7 @@ function readSecretHeader(name: string, value: unknown, at: string): HttpUpstrea
   const scheme = keys.includes('scheme') ? readOnce(value, 'scheme', label) : undefined;
   if (scheme === undefined) return bare({ name, path });
   if (typeof scheme !== 'string' || !SCHEME.test(scheme)) {
-    throw new Error(`${at}: scheme must be a letter followed by up to 31 letters, digits or "-", such as "Bearer".`);
+    throw new Error(`${at}: scheme must be a letter followed by up to 31 letters, digits, "-" or "_", such as "Bearer".`);
   }
   return bare({ name, path, scheme });
 }
@@ -426,6 +429,10 @@ function parseCaPem(bytes: Buffer): { certificates: string[] } | { reason: strin
  * Read an HTTP upstream's files: each secret header's, in the order given, then the CA file. A failure refuses startup
  * with the file's number or kind, its path and fixed text, and zeroes what was already read. The caller zeroes the
  * returned bytes.
+ *
+ * An `Authorization` value with a space and no `scheme` is refused too, in both modes: it may bring its own scheme,
+ * however written. The login test (`http-login.ts`) would replace the scheme along with the credential, so a server that takes any token of that scheme would refuse the
+ * test's request for its form alone, and pass.
  */
 export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles {
   const reads: SecretHeaderRead[] = [];
@@ -436,6 +443,12 @@ export function readHttpUpstreamFiles(upstream: HttpUpstream): HttpUpstreamFiles
       const read = readSecretHeaderFile(header.path, header.scheme);
       if (has(read, 'reason')) throw refuse(`secret file ${index + 1}`, header.path, read.reason);
       reads.push(bare({ ...header, ...read }));
+      if (header.scheme === undefined && AUTHORIZATION.test(header.name) && read.value.includes(' ')) {
+        // The name is one of two, so it may be shown; of the value nothing at all.
+        throw new Error(
+          `MCPack: upstream ${JSON.stringify(upstream.id)}: the file of secretHeaders.${header.name} starts with an authentication scheme; name it in scheme and keep only the credential in the file.`,
+        );
+      }
     }
     const { caFile } = upstream;
     if (caFile === undefined) return bare({ secretHeaders: Object.freeze(reads) });

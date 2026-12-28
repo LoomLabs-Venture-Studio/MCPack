@@ -5,10 +5,11 @@
  * The private set (the gate user's, no group or other access): the journal directory and every entry below it (its
  * `JOURNAL_SUBDIRS` included); `fileKeyProvider`'s key-file directory, and the key file's macOS ACLs; the manifest;
  * `config.enforce.paths`; a reference file sink's directory and its entries when it lies outside the journal; and
- * each proxy upstream's `secretFiles` and their directories (21A-13a, through {@link PATH_CONTRIBUTORS}).
+ * each proxy upstream's `secretFiles` or `secretHeaders` files and their directories (21A-13a and 21B, through
+ * {@link PATH_CONTRIBUTORS}).
  *
  * The trusted set (root's, not writable by group or others): `process.execPath`; `launcher.wrapper` and
- * `serviceFile`; each `PATH` directory of `launcher.env`; each proxy upstream's absolute `command`; and the code trees,
+ * `serviceFile`; each `PATH` directory of `launcher.env`; each proxy upstream's absolute `command` or `caFile`; and the code trees,
  * walked in full: the script's directory and MCPack's own package directory, with every existing `node_modules` in
  * each and in each of their ancestors up to `/` and each ancestor's `package.json`; CommonJS's global folders
  * (`$HOME/.node_modules`, `$HOME/.node_libraries`, `<prefix>/lib/node`) when present; and the code trees that depend on
@@ -227,6 +228,29 @@ const upstreamSecretFiles: PathContributor = ({ config }, builder) => {
 };
 
 /**
+ * An HTTP upstream's files (21B contracts §5.2), judged as {@link upstreamSecretFiles} judges a stdio upstream's: each
+ * credential file and its directory are the gate user's; the CA file is root's and not a link, as startup's own read
+ * of it wants (`src/http-upstream.ts`).
+ */
+const httpUpstreamFiles: PathContributor = ({ config }, builder) => {
+  const upstreams = member(config, 'upstreams');
+  for (const upstream of Array.isArray(upstreams) ? upstreams : []) {
+    const headers = member(upstream, 'secretHeaders');
+    for (const name of typeof headers === 'object' && headers !== null ? Object.keys(headers) : []) {
+      const path = nonEmpty(member(member(headers, name), 'file'));
+      if (path !== undefined) builder.addPrivatePaths([{ path: posix.dirname(path), kind: 'leaf' }, { path, kind: 'leaf' }]);
+    }
+    const ca = nonEmpty(member(upstream, 'caFile'));
+    if (ca !== undefined) builder.addTrustedRoots([caFilePath(ca)]);
+  }
+};
+
+/** A CA file in the trusted set: the gate's own (`caFile`), or `mcpack enforce check --ca`'s. */
+export function caFilePath(path: string): TrustedPath {
+  return { path, kind: 'leaf', regularFile: true };
+}
+
+/**
  * Each proxy upstream's code trees and operands (21A-13b; draft §1.3 "A proxy upstream's launch chain", §1.4): the
  * `upstreamCode` roots and the directories of the files it names, the entry point and its directory, the selected
  * Node's `<prefix>/lib/node`, the CommonJS global folders under the upstream's `HOME`, a declared program and its `code`
@@ -240,7 +264,7 @@ const upstreamLaunchPaths: PathContributor = ({ upstream }, builder) => {
 };
 
 /**
- * Everything that adds to the sets, in the order judged. 21A-13a and 21A-13b each add one entry here.
+ * Everything that adds to the sets, in the order judged. 21A-13a, 21A-13b and 21B each add one entry here.
  *
  * @since v2.0 (Phase 21)
  */
@@ -248,6 +272,7 @@ export const PATH_CONTRIBUTORS: readonly PathContributor[] = Object.freeze([
   gatePrivatePaths,
   gateTrustedPaths,
   upstreamSecretFiles,
+  httpUpstreamFiles,
   upstreamLaunchPaths,
 ]);
 

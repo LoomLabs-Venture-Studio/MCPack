@@ -627,8 +627,8 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
 // ─── Enforce mode: the gate over createHttpBackend ─────────────────────────────
 
 /**
- * Enforce mode with an HTTP upstream can't pass the separate-OS-user check before PR 8, so the gate is assembled as
- * `startProxy` assembles it.
+ * The gate as `startProxy` assembles it, but without enforce mode's login test and address rule: this server has no
+ * login (test/http-enforce.test.ts has those).
  */
 async function enforced(url: string, extra: Record<string, unknown>, internal: Record<string, unknown>) {
   const read = readUpstreams([entry(url)], { http: true }) as HttpUpstream;

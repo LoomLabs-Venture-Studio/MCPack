@@ -108,12 +108,16 @@ export interface UpstreamHttpOptions {
   readonly secretHeaders?: readonly UpstreamSecretHeader[];
   /** The CA certificates to trust, as PEM; the list built into Node when absent. */
   readonly ca?: readonly string[];
-  /** Shared with the backend's other transports, in place of `ca`; the transport's own when absent. */
-  readonly shared?: UpstreamShared;
+  /** Shared with the backend's other transports, in place of `ca`; the transport's own when absent, as are its `sessions`. */
+  readonly shared?: Pick<UpstreamShared, 'secureContext'> & Partial<Pick<UpstreamShared, 'sessions'>>;
   /** How long an exchange that was sent may go without receiving a byte. */
   readonly idleTimeoutMs: number;
-  /** Asked once a connection's certificate is trusted. Anything but `true`, a throw included, ends the exchange as *not sent*. */
-  readonly allowPeer?: (socket: TLSSocket) => boolean;
+  /**
+   * Asked once a connection's certificate is trusted. Anything but `true`, a throw included, ends the exchange as *not
+   * sent*. Required, if only as `undefined` (watch mode): a transport made without enforce mode's address rule
+   * (`http-login.ts`) by mistake would send to any address.
+   */
+  readonly allowPeer: ((socket: TLSSocket) => boolean) | undefined;
   /** Told of each message from the server that repeated a credential or the ID of a session in use, and was withheld. */
   readonly onWithheld?: () => void;
   /** Default {@link UPSTREAM_CONNECT_TIMEOUT_MS}. */
