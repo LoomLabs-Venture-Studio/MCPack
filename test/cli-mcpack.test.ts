@@ -45,7 +45,7 @@ import { canonicalise } from '../src/canonical.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
 import { encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
-import { discardListAfter, JournalDamagedError, recover } from '../src/journal/recover.js';
+import { TORN_TAIL_MAX_BYTES, discardListAfter, JournalDamagedError, recover } from '../src/journal/recover.js';
 import { checkpointDigest } from '../src/evidence/checkpoint.js';
 import type { Checkpoint } from '../src/evidence/sink.js';
 import {
@@ -400,7 +400,7 @@ describe('journal accept-truncation', () => {
   it('a gap with no complete batch after the cut names the bytes, not a seq range', async () => {
     // Garbage after the last batch, more than one batch long: not a torn tail.
     const b = smallJournal(2);
-    const bytes = Buffer.concat([b.bytes(), Buffer.alloc(4 * 1024 * 1024 + 1, 0xab)]);
+    const bytes = Buffer.concat([b.bytes(), Buffer.alloc(TORN_TAIL_MAX_BYTES + 1, 0xab)]);
     const { dir, path } = journalDir(bytes);
     const refusal = await rejection<JournalDamagedError>(recover(path, ops));
     expect(refusal.discard.batches).toEqual([]);
@@ -409,7 +409,7 @@ describe('journal accept-truncation', () => {
     expect(run.stdout).toContain('Accepting a truncation discards no acknowledged batches:\n  0 calls, 0 holds, 0 approvals, 0 quota changes.\n');
     expect(run.stdout).toContain(`a gap record at seq ${b.chain.headSeq + 1} names the discarded bytes.`);
     const gap = (await batchesOf(path)).at(-1)!.records[0] as EvidenceEnvelope;
-    expect(gap.record).toMatchObject({ phase: 'gap', lastGoodSeq: b.chain.headSeq, discardedBytes: 4 * 1024 * 1024 + 1 });
+    expect(gap.record).toMatchObject({ phase: 'gap', lastGoodSeq: b.chain.headSeq, discardedBytes: TORN_TAIL_MAX_BYTES + 1 });
     expect(gap.record).not.toHaveProperty('discarded');
   });
 
