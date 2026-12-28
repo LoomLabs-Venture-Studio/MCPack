@@ -236,7 +236,9 @@ Follow this when the journal goes on without records the sink already has: after
    ```
 
    It holds the old evidence files and `checkpoints.jsonl`. Moving only `checkpoints.jsonl` isn't enough: the gate starts, and then the sink refuses the new records. If that happened, stop every copy and move the directory now; nothing is lost, the evidence is still in the journal.
-4. **Start the gate.** It makes a new `evidence/`, anchors the journal as it is in a new `checkpoints.jsonl`, and sends the evidence after the last position the journal holds, with the truncation's `gap` record.
+
+   Leave `journal.kept` in the journal directory, if there is one: it can hold evidence that was never sent.
+4. **Start the gate.** It makes a new `evidence/`, anchors the journal as it is in a new `checkpoints.jsonl`, and sends the evidence after the last position the journal holds, with the truncation's `gap` record. What is only in `journal.kept` is sent first, from that file.
 
 **A `fileEvidenceSink` you configured:** move its directory aside in the same way and leave `dir` in the configuration as it is (another `dir` is another configuration, which needs a higher `deployment.generation`). The next start is refused once more, because a store you configured is now empty: the refusal prints the seq to give in `enableCheckpointsAtSeq`, [as above](#enabling-checkpoints-for-an-existing-journal). **Another sink:** give it an empty place for its records and, if it keeps checkpoints, an empty store, as its operator allows; then confirm with `enableCheckpointsAtSeq`.
 
@@ -252,7 +254,10 @@ verifyEvidenceChain(now, { setting, ...(before && { after: { evidenceSeq: before
 
 From 15 on, the old files hold the lost history. A few of those numbers can be in both directories with the same record: the drain sent them again.
 
-**When the truncation cut a compaction snapshot,** the journal may no longer say what the sink acknowledged. The gate then sends from the first evidence record the journal holds, and logs that number (`the journal no longer says what the evidence sink has acknowledged, …`, [below](#messages)). Check that the old directory goes up to the record before it. If it doesn't, what is missing was in the journal that the compaction replaced: look for it in `journal.kept` or in a backup.
+**When the truncation cut a compaction snapshot,** the journal may no longer say what the sink acknowledged.
+
+- **With its `journal.kept` in place,** the gate takes the sink's last recorded position from that file and sends everything after it. The file goes once the new directory has all of it ([more](journal.md#a-kept-file-whose-evidence-may-not-be-sent)).
+- **Without that file, or with a damaged one,** the gate names the numbers it can't send (`evidenceSeq 1 to 61 won't be sent: …`, [more](journal.md#evidence-that-cant-be-sent)) and sends the rest. Check that the old directory has the numbers it names. What it lacks was in the journal that the compaction replaced: look for it in a copy of `journal.kept` or in a backup.
 
 ### `checkpoints.jsonl`
 
@@ -354,7 +359,7 @@ D9 is the same in [watch mode](watch-mode.md): when evidence can't be written, a
 | D9, at run time | `MCPack: evidence can't be written (buffer at its limit); gated calls are refused.` (once a minute per cause) |
 | Another record under a number the file sink holds, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence holds another record with evidenceSeq 61 than the journal has, so it stored and acknowledged nothing of this batch: the journal's evidence went back (an accepted truncation, a restored backup or a new journal), and its new records reuse numbers the sink's files hold. The evidence stays in the journal, and calls go on until the buffer is full. Stop every copy, move that directory aside and keep it, then start again: see docs/evidence.md, "Accepting the loss".` (once, until the text changes or the sink acknowledges something again; `sinkFailures` counts every try) |
 | A record the file sink should hold is in none of its files, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence can't tell whether it held the journal's record with evidenceSeq 61: its files go past that number, but none has the record, so it stored and acknowledged nothing of this batch. If old evidence files were moved away, put the one with that record back until the sink has caught up. If the journal's evidence went back (…), see docs/evidence.md, "Accepting the loss".` (as above) |
-| The journal lost the sink's position | `MCPack: warning: the journal no longer says what the evidence sink has acknowledged, and its first evidence record is evidenceSeq 62: sending starts there. Check that the sink holds the evidence before it (docs/evidence.md, "Accepting the loss").` (at each start until the sink acknowledges something) |
+| Evidence that can't be read any more, at startup or at run time | `MCPack: warning: evidenceSeq 1 to 61 won't be sent: nothing records that the evidence sink acknowledged it, and it couldn't be read from the journal or from journal.kept (…). Sending goes on at evidenceSeq 62. …` [What to do](journal.md#evidence-that-cant-be-sent) |
 | The store didn't answer | `MCPack: the checkpoint store didn't answer within 10 s; the gate won't start without comparing the journal with it.` |
 | The store's read failed | `MCPack: the checkpoint store's read failed (…); the gate won't start without comparing the journal with it.` |
 | Not a checkpoint | `MCPack: the checkpoint store's latest checkpoint isn't a valid checkpoint (…); the gate won't start without comparing the journal with it.` |
