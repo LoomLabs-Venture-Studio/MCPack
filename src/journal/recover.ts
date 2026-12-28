@@ -28,7 +28,8 @@
  * arguments and other strings a caller chose are in the payload as they are,
  * and a checksum has no key, so a valid one proves nothing about who wrote the
  * bytes. {@link BatchReader.findHeader} therefore also needs a byte that no
- * text holds ({@link TEXT_BYTE_MIN}).
+ * text holds ({@link TEXT_BYTE_MIN}), and so does a newer format's header in
+ * any place ({@link isNewerFormat}).
  *
  * {@link recover} copies a torn tail to `quarantine/torn-<first seq>-<unix
  * ms>.bin` and `fsync`s the copy, then truncates the journal, `fsync`s it and
@@ -79,9 +80,12 @@ const SCAN_CHUNK = 1024 * 1024;
 
 /**
  * The lowest byte a record's text can hold: canonical JSON escapes every
- * control character, and everything else in it is a space or above. The search
- * for headers needs a byte below it where a header keeps the high half of its
- * format number (byte 5), so it finds every format up to 8,191 and no text:
+ * control character, and everything else in it is a space or above. A header
+ * is taken for one only with a byte below it where it keeps the high half of
+ * its format number (byte 5), so every format up to 8,191 is found and no
+ * text is. Old payload can sit anywhere, right after the last good batch too
+ * (an offline write stopped between its flush and its cut), so no place is
+ * trusted on a checksum alone. For the search:
  * - in a payload, a marker can only be inside a string, and at least the
  *   string's closing quote and a bracket come after it, so bytes 4 and 5 are
  *   text, never the length before the next record;
@@ -592,10 +596,20 @@ interface NewerBatch {
   readonly offset: number;
 }
 
-/** The newer format a header names, if it does. Its checksum is valid ({@link decodeHeader}), so it was written so. */
+/**
+ * Whether a header's format number is a newer MCPack's: above what this
+ * version writes, and one no text spells (below 8,192, {@link TEXT_BYTE_MIN}).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function isNewerFormat(format: number): boolean {
+  return format > FORMAT_VERSION && format >>> 8 < TEXT_BYTE_MIN;
+}
+
+/** The newer format a header names, if it does. Its checksum is valid ({@link decodeHeader}). */
 function newerFormatIn(decoded: DecodedHeader | null, offset: number): NewerBatch | null {
   if (decoded === null || decoded.ok || decoded.problem !== 'format' || decoded.fields === undefined) return null;
-  return decoded.fields.format > FORMAT_VERSION ? { format: decoded.fields.format, offset } : null;
+  return isNewerFormat(decoded.fields.format) ? { format: decoded.fields.format, offset } : null;
 }
 
 /**
@@ -675,7 +689,7 @@ async function judgeTail(journalPath: string, reader: BatchReader, invalid: Inva
   const afterSeq = chain.headSeq;
   // A newer MCPack's batch is neither a torn tail nor damage: no discard list, no digest, nothing to accept (21A, §4).
   // Behind damage or a torn tail too: a newer batch that follows is never cut by a truncation.
-  // The batch's own header, in its place after the last good batch, needs only its checksum: no payload reaches there.
+  // The batch's own header is judged first: one of a newer format is that, however long the tail.
   const own = newerFormatIn(invalid.decoded, at);
   if (own !== null) return { torn: false, newer: own };
   const { batches, newer } = await batchesFrom(reader, at);

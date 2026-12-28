@@ -49,8 +49,8 @@ import { statSync } from 'node:fs';
 import { JournalChain } from './chain.js';
 import type { ChainOptions } from './chain.js';
 import type { FileOps } from './fileops.js';
-import { decodeHeader, decodePayload, FORMAT_VERSION, HEADER_BYTES } from './format.js';
-import { JournalDamagedError, JournalNewerFormatError, recover } from './recover.js';
+import { decodeHeader, decodePayload, HEADER_BYTES } from './format.js';
+import { JournalDamagedError, isNewerFormat, JournalNewerFormatError, recover } from './recover.js';
 import type { GapInput, RecoveredBatch } from './recover.js';
 
 /**
@@ -338,7 +338,7 @@ async function readComplete(
     const decoded = decodeHeader(head);
     if (!decoded.ok) {
       // `format` comes only from a header whose checksum is valid, so a half-written one never gets here (module comment).
-      if (decoded.problem === 'format' && decoded.fields !== undefined && decoded.fields.format > FORMAT_VERSION) {
+      if (decoded.problem === 'format' && decoded.fields !== undefined && isNewerFormat(decoded.fields.format)) {
         throw asCatchUpError(new JournalNewerFormatError(decoded.fields.format, at));
       }
       break;

@@ -49,7 +49,7 @@ One directory per deployment, given as `journal.dir` (§6). It is created with m
 
 ## 2. The journal file **[DOCUMENTED]** (format 1)
 
-The journal is a sequence of **batches**. A batch is valid only as a whole. All integers are little-endian.
+The journal is a sequence of **batches**. A batch is valid only as a whole. All integers are little-endian. A later format's number stays below 8,192: recovery tells a newer header from a record's text by it. (2026-12-28; PR #48)
 
 ### 2.1 Batch header (44 bytes)
 

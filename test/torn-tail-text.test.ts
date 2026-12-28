@@ -22,6 +22,7 @@ import { createFileOps, type FileOps } from '../src/journal/fileops.js';
 import { encodeRecord, HEADER_BYTES } from '../src/journal/format.js';
 import { discardListAfter, inspectJournal, JournalDamagedError, JournalNewerFormatError, recover, type JournalReport } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
+import { faultFs } from './support/fault-fs.js';
 import { LIKE_A_HEADER } from './support/header-text.js';
 import { callRecord, digestTag, eventRecord, flipByte, JournalBuilder, keyedTag, nulOut, SETTING, smallJournal, stateRecord, withHeader, withNewerBatch, type BuiltBatch } from './support/journal-builder.js';
 
@@ -264,6 +265,43 @@ describe('every way of reading a journal', () => {
   });
 });
 
+describe('an offline write stopped between its flush and its cut', () => {
+  it('leaves old payload right after the new batch: at every alignment that is damage, which accept-truncation then accepts', { timeout: 60_000 }, async () => {
+    const kinds = new Set<string>();
+    for (let pad = 0; pad < HEADER_BYTES; pad += 1) {
+      const b = smallJournal(1);
+      const goal = (i: number) => stateRecord(`plan/p${i}`, { v: 2, goal: 'p'.repeat(pad) + LIKE_A_HEADER.repeat(40), status: 'approved', tools: ['pay'] });
+      const hurt = b.add([goal(1), callRecord(SETTING, 'dec_a')]);
+      b.add([goal(2)]);
+      const { dir, path } = onDisk(flipByte(b.bytes(), hurt.offset + 60));
+      const before = await inspectJournal(path, ops);
+      const accept = async (report: JournalReport, fileOps: FileOps): Promise<number> => {
+        const sink = { write: () => true };
+        const argv = ['journal', 'accept-truncation', dir, '--after-seq', String(report.damage!.afterSeq), '--discard-digest', report.discardDigest!, '--yes'];
+        return runMcpackCli(argv, { stdout: sink, stderr: sink, now: () => NOW, fileOps });
+      };
+      // The gap batch is written and flushed; the cut fails.
+      expect(await accept(before, createFileOps(faultFs().fail('ftruncate', 'EIO').raw))).not.toBe(MCPACK_EXIT.ok);
+      const stopped = readFileSync(path);
+      await expect(recover(path, ops), `pad ${pad}`).rejects.toBeInstanceOf(JournalDamagedError);
+      expect(readFileSync(path)).toEqual(stopped);
+      const report = await inspectJournal(path, ops);
+      kinds.add(report.damage!.kind);
+      // Another copy's read stops there too, without calling it a newer MCPack's.
+      const fd = await ops.open(path, 'r');
+      const { dev, ino } = statSync(path);
+      const cursor: JournalCursor = { fd, identity: { dev, ino }, offset: 0, chain: JournalChain.empty() };
+      await catchUpFresh(cursor, { path, fileOps: ops, now: () => NOW, onBatch: () => undefined, onReplaced: () => undefined });
+      expect(cursor.offset).toBe(report.damage!.offset);
+      await ops.close(fd);
+      expect(await accept(report, ops), `pad ${pad}`).toBe(MCPACK_EXIT.ok);
+      expect(await recover(path, ops)).toMatchObject({ status: 'clean' });
+    }
+    // One alignment puts the text's header exactly at the new batch's end.
+    expect(kinds).toContain('format');
+  });
+});
+
 describe('what the search is for', () => {
   it("a newer MCPack's batch is found behind a torn or damaged batch full of such text, whatever its number to 8,191", async () => {
     for (const format of [3, 31, 32, 255, 256, 0x1f7e, 0x1fff]) {
@@ -283,9 +321,11 @@ describe('what the search is for', () => {
         expect(readFileSync(path)).toEqual(Buffer.from(left));
       }
     }
-    // In its own place, right after the last good batch, any number is a newer MCPack's.
-    const { bytes, newer } = withNewerBatch(smallJournal(1), 0xffff);
-    expect((await inspect(bytes)).damage).toMatchObject({ kind: 'newer_format', offset: newer.offset });
+    // In its own place too, a number that text can spell (8,192 and up) is damage, not a newer MCPack's.
+    for (const [format, kind] of [[0x1fff, 'newer_format'], [0x2000, 'format'], [0xffff, 'format']] as const) {
+      const { bytes, newer } = withNewerBatch(smallJournal(1), format);
+      expect((await inspect(bytes)).damage).toMatchObject({ kind, offset: newer.offset });
+    }
   });
 
   it('whole batches that start inside what a readable header claims, because bytes are missing, are all listed; so is a newer one found there', async () => {
