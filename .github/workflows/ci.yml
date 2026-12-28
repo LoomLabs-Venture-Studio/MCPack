@@ -397,18 +397,52 @@ jobs:
       # peer chain @llvs/mcpack -> @modelcontextprotocol/sdk -> zod
       # ("Cannot read properties of null (reading 'edgesOut')"). The adapter only
       # imports types from @llvs/mcpack; the SDK and zod are audited by the core job.
+      #
+      # onnxruntime-node's install script downloads from a server outside npm,
+      # which can time out. A failed install is tried again, three times at most.
       - name: Install
-        run: npm install --no-audit --no-fund --legacy-peer-deps
+        run: |
+          for attempt in 1 2 3; do
+            if npm install --no-audit --no-fund --legacy-peer-deps; then
+              exit 0
+            fi
+            echo "npm install failed (attempt $attempt of 3)"
+            if [ "$attempt" -lt 3 ]; then sleep 15; fi
+          done
+          exit 1
 
-      - name: Typecheck
+      # The adapter's peer is ^1.1.0 || ^2.0.0: it is checked against npm's
+      # 1.1.x (the dev dependency) and then against the core of this commit.
+      # Only the typecheck reads core: the adapter imports its types alone.
+      - name: Core from npm is 1.1.x
+        run: |
+          node -e "const v = require('./node_modules/@llvs/mcpack/package.json').version; console.log(v); process.exit(v.startsWith('1.1.') ? 0 : 1)"
+
+      - name: Typecheck (npm's 1.1.x)
         run: npm run typecheck
 
       # Model download tests stay off (RUN_MODEL_TESTS unset).
-      - name: Tests
+      - name: Tests (npm's 1.1.x)
         run: npm test
 
       - name: Audit
         run: npm audit --audit-level=high
+
+      - name: Pack this commit's core
+        working-directory: .
+        run: npm run build && npm pack --pack-destination "$RUNNER_TEMP/core"
+
+      # dist/conformance is in 2.0 and not in 1.1.x, so the swap is checked.
+      - name: Install the packed core
+        run: |
+          npm install --no-audit --no-fund --no-save --legacy-peer-deps "$RUNNER_TEMP"/core/llvs-mcpack-*.tgz
+          test -f node_modules/@llvs/mcpack/dist/conformance/index.d.ts
+
+      - name: Typecheck (this commit's core)
+        run: npm run typecheck
+
+      - name: Tests (this commit's core)
+        run: npm test
 
   # SC2: the end-to-end example, without credentials (examples/e2e; D-20-08,
   # Q10). It runs in watch mode (the agent and the gate share a user): a plan,

@@ -10,7 +10,9 @@ Local MiniLM embedding adapter for [`@llvs/mcpack`](https://github.com/LoomLabs-
 npm install @llvs/mcpack @llvs/mcpack-embeddings
 ```
 
-`@llvs/mcpack` is declared as a peer dependency at `^1.1.0`. Install both packages together; the adapter is opt-in and is NOT a runtime dependency of core.
+`@llvs/mcpack` is declared as a peer dependency at `^1.1.0 || ^2.0.0` (from adapter 1.2.0; 1.1.0 accepts only 1.x). Install both packages together; the adapter is opt-in and is NOT a runtime dependency of core.
+
+The adapter itself needs Node.js 18 or later. MCPack 2.0 needs Node.js 22.13 or later, so with 2.0 that is the floor.
 
 ## Usage
 
