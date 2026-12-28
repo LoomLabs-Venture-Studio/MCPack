@@ -108,6 +108,7 @@ import type {
   TwoPhaseCommit,
 } from '../state/store.js';
 import { JournalFailedError } from '../journal/fileops.js';
+import { parseKeyedDigest } from '../journal/format.js';
 import { D9_CAUSE_RULES, decisionUnavailable, evidenceUnavailable, rejectionConflict as rejectedWith } from '../evidence/buffer.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
@@ -857,6 +858,19 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   }
 
   /**
+   * Tells which windows had ended when the content key changed: named under a retired key, and not on the list of what
+   * the change carried (Q5 (a)). Nothing reads one again and the journal takes no write of it, so there is nothing to
+   * give back or charge.
+   */
+  const endedBeforeKeyChange = async (charges: readonly WindowCharge[]): Promise<(key: string) => boolean> => {
+    const active = opts.contentKey().active.id;
+    const old = (key: string): boolean => parseKeyedDigest(key.slice(key.indexOf('/') + 1))?.keyId !== active;
+    if (!charges.some((charge) => old(charge.key))) return () => false;
+    const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+    return (key) => old(key) && !carried.has(key);
+  };
+
+  /**
    * One try, up to the batch being queued: `shares` when it changes usage and doesn't hold the turn for the plan and
    * windows it names, else the record as changed and how the batch ends (`landed`). Undefined when there is nothing
    * to settle.
@@ -901,7 +915,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         }
       }
       // Only the windows the operation was charged to, in the buckets it was charged in (SP-3).
+      const gone = await endedBeforeKeyChange(charged);
       for (const charge of charged) {
+        if (gone(charge.key)) continue;
         const found = await store.get<WindowRecord>(charge.key, { fresh: true });
         if (found === undefined && mode === 'release') continue;
         const window = addTo(

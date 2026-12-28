@@ -54,7 +54,7 @@ import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
 import type { HashSetting } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
-import { ALICE, BOB, journalEvidence, journalHome, json, key, lockTable, memoryLocks, OPS, person, ring, RULEBOOK as RULEBOOK_GATE, startGate, T0 } from './support/journal-gate.js';
+import { ALICE, BOB, journalEvidence, journalHome, json, key, LEAD, lockTable, memoryLocks, OPS, person, ring, RULEBOOK as RULEBOOK_GATE, startGate, T0 } from './support/journal-gate.js';
 import { textOf } from './support/counting-upstream.js';
 import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
 import { smallJournal, withNewerBatch } from './support/journal-builder.js';
@@ -465,6 +465,35 @@ describe('dead letters across a switch', () => {
     expect((await g.record(second, ring(C1)))!.status).toBe('completed');
     await g.close();
     void holdKeyOf;
+  });
+
+  it("a dead letter whose usage windows ended before a content-key switch is settled as not done: only what still counts is given back, once", async () => {
+    const h = await home();
+    // The dead letter counts in a window of a day, which ends before the switch, and in a cap of 30 days, which goes on.
+    const rulebook = {
+      ...RULEBOOK_GATE,
+      tools: { ...RULEBOOK_GATE.tools, issue_refund: { ...RULEBOOK_GATE.tools['issue_refund'], deadLetter: { role: 'ops', overrideRole: 'lead' } } },
+      rollingCaps: [...RULEBOOK_GATE.rollingCaps!, { id: 'refunds-month', tools: ['issue_refund'], windowSeconds: 30 * 86_400, calls: 50 }],
+    } as Rulebook;
+    let g = await startGate(h, { keys: before(), rulebook });
+    const holdId = await g.deadLetter();
+    const counted = async (prefix: string): Promise<number> => {
+      let calls = 0;
+      for await (const [, entry] of g.store.scan(prefix)) for (const [, n] of (entry.value as { buckets: [number, number, number][] }).buckets) calls += n;
+      return calls;
+    };
+    expect([await counted('usage/'), await counted('rolling/')]).toEqual([1, 1]);
+    await g.close();
+    h.clock.t += 2 * DAY;
+    g = await startGate(h, { keys: contentSwitched(), rulebook });
+    expect(await g.act(LEAD, holdId, { action: 'settle_not_done', reason: 'the processor shows no charge' }, ring(C1))).toEqual({ ok: true, status: 'not_done' });
+    // The window that ended is left as it was: nothing reads it, and the next compaction drops it.
+    expect([await counted('usage/'), await counted('rolling/')]).toEqual([1, 0]);
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched(), rulebook });
+    expect((await g.record(holdId, ring(C1)))!.status).toBe('not_done');
+    await g.close();
+    await records(h);
   });
 
   it('RD-10 (full): a pre-switch dead letter carried across a hash-method switch is settled, compacted and restarted; the journal verifies', async () => {
