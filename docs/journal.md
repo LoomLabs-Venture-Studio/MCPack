@@ -54,6 +54,7 @@ Not configurable: the 5 s clock tolerance between copies, the reserved disk spac
   journal.damaged-<unix ms>         only after `mcpack journal restore`: the replaced journal, kept for forensics
   journal.restore.tmp               only while `mcpack journal restore` runs: the verified copy of the backup
   journal.kept                      only after a compaction: the replaced journal, until it is no longer needed
+  journal.kept-<unix ms>            only after a compaction met a journal.kept whose evidence may not be sent: yours to check and move away
   journal.compact.tmp               only while a compaction writes its snapshot
   quarantine/                       bytes cut from the journal (a repaired torn tail, an accepted truncation)
   locks/                            lock files; only MCPack's lock module opens anything here
@@ -125,7 +126,7 @@ In this order, refusing with an `MCPack: …` message at the first problem:
 2. creates or checks the directory and its subdirectories;
 3. opens the lock files and takes the shared presence lock, then checks in a child process that the locks hold (on Node 22, Node prints an `ExperimentalWarning` for SQLite, which the locks use; it is harmless);
 4. measures `fsync` (unless `fsyncProbe: 'off'`);
-5. reads the journal from the start, batch by batch, verifying every checksum and both hash chains, and restores the gate's clock to the highest time it holds (since the last clock reset, if there was one);
+5. refuses an empty or missing journal when a `journal.kept` is there ([what to do](#when-the-journal-is-empty-or-missing)); without one, this is a first start and the journal is created. Then reads the journal from the start, batch by batch, verifying every checksum and both hash chains, and restores the gate's clock to the highest time it holds (since the last clock reset, if there was one);
 6. repairs a torn last batch (a crash during a write), copying the cut bytes to `quarantine/` and recording a `gap` record; **any other damage refuses startup** and prints both ways to recover (see [Recovering a damaged journal](#recovering-a-damaged-journal));
 7. when the evidence sink keeps checkpoints, compares the journal with the checkpoint store's latest checkpoint, read before the journal's write lock is taken, and refuses on any mismatch (see [evidence](evidence.md#the-startup-check));
 8. compares this copy's configuration generation and fingerprint with the journal's (below); a copy whose keys or hash method differ from the journal's [switches](#switching-keys-or-the-hash-method) them;
@@ -330,6 +331,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | Without keys | `MCPack: config.journal needs config.keys: …` |
 | An offline command is running | `MCPack: the journal is in use by an offline command (mcpack journal …) or a copy switching keys; start again when it has finished.` |
 | A damaged journal | `MCPack: the journal is damaged and the gate won't start.`, followed by where, what a truncation would discard, and the commands for both ways to recover. |
+| An empty or missing journal beside `journal.kept` | `MCPack: the journal is empty, but its journal.kept (the journal from before the last compaction) is there, so this isn't a first start and the gate won't start: …` (or `… is missing, …`). [What to do](#when-the-journal-is-empty-or-missing) |
 | A newer generation started (at run time) | `MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
 | A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
 | A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
@@ -347,6 +349,9 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A checkpoint older than a kept file that starts after it | The same refusal, naming the kept file: `… and its journal.kept file starts after it too (at seq 1342, a snapshot) and no alarm_gap record in it names seq 1201–1341, so the journal can't be compared with it. …` (or `… and it holds more than one alarm_gap record`, or `… and its alarm_gap record names another stretch than seq 1201–1341`) |
 | A checkpoint right before a kept file's snapshot, which that snapshot doesn't continue | The same refusal: `… and its journal.kept file starts right after it (at seq 1342, a snapshot) and that snapshot doesn't link to it, so the journal can't be compared with it. …` (or `… and that snapshot's evidence chain doesn't link to it`, or `… and that snapshot restates another hash setting`) |
 | A kept file that couldn't be deleted | `MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (…). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.` |
+| A kept file whose compaction record an accepted truncation cut (at startup, once) | `MCPack: warning: the journal lost the record of its last compaction (an accepted truncation), so it isn't known whether the evidence in journal.kept was sent. The file stays until the evidence sink has all of it: …` Nothing to do ([why](#a-kept-file-whose-evidence-may-not-be-sent)) |
+| A kept file MCPack can't place (at each start) | `MCPack: warning: journal.kept isn't the journal that this one's last compaction replaced, or can't be read, so it isn't known whether its evidence was sent. It stays; the next compaction renames it journal.kept-<unix ms>. …` |
+| Such a file renamed (at run time) | `MCPack: warning: compaction renamed journal.kept to journal.kept-1700000000000, as it isn't known whether its evidence was sent. MCPack neither reads nor deletes that file, deleted data in it included: check it, then move it away. …` |
 | A kept file past its deadline | `MCPack: warning: compaction's kept file (journal.kept) is past its raw-data deadline, but the evidence sink has acknowledged evidence only through … of the … it holds; …` |
 | Compaction skipped for lack of space | `MCPack: warning: compaction is due but skipped: the journal's filesystem has 90 MiB free, and compaction needs the journal's size (100.4 MiB) plus 128 MiB. The journal keeps growing until there is room; with under 64 MiB free, gated calls are refused. Free some space or move the journal to a larger disk. This warning repeats at most once an hour while it lasts.` |
 | A compaction that failed (at run time) | `MCPack: warning: the journal couldn't be compacted (EACCES). It keeps growing, and deleted data stays in the file until a compaction succeeds; MCPack keeps trying. See docs/journal.md (compaction).` (at the first failure, then at most once an hour while it lasts; calls go on). In the brackets is a file error's code, `chain rule …` or `internal error`. For a code, fix the disk or the journal directory's permissions; if the copy also says it stopped writing the journal, restart it. Otherwise run `mcpack journal verify`, keep watching the disk's free space, and report the line: it is a fault in MCPack. `metrics().journal.lastCompactionAt` is the last compaction this copy made. |
@@ -379,9 +384,28 @@ The kept file is deleted only while the journal's write lock is held, and only b
 MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (EIO: i/o error, unlink). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.
 ```
 
+A kept file found at a start, by a settle or by the next compaction is deleted only when the two files themselves show that nothing is lost: it is the journal that this one's snapshot replaced (its last record is the one the snapshot continues) and the compaction record says nothing waits for it, or the journal holds its last record, and so everything in it. Any other one stays ([below](#a-kept-file-whose-evidence-may-not-be-sent)).
+
 **At startup,** when the checkpoint store's latest checkpoint is older than the snapshot, the gate compares it with `journal.kept` (which must verify up to the snapshot and reproduce the snapshot's records exactly) or with an `alarm_gap` record naming exactly the stretch after it. Otherwise startup is refused. A backup of the journal directory taken with its `journal.kept` file restores cleanly. If the checkpoint store stayed unreachable past a kept file's raw-data deadline, that kept file was deleted after an `alarm_gap` record named the stretch that can no longer be verified, and a later compaction may have run while the store was still away. A restart before the store catches up then verifies the newer kept file and accepts the one `alarm_gap` record in it, which must name exactly the stretch from the store's latest checkpoint to the earlier snapshot. Anything else (no such record, two of them, another stretch) is refused as before. A store that stopped exactly at the end of the journal an earlier snapshot replaced is accepted too: the kept file's first record, that snapshot, must continue both hash chains from the store's checkpoint and restate its hash setting, and the kept file must still reproduce the current snapshot.
 
 A crash during compaction leaves either the old journal (and `journal.compact.tmp`, removed at the next start) or the new one; a crash between the hard link and the rename leaves two names on the old file, and startup removes the extra one. No crash leaves part of a snapshot: a journal that ends inside the snapshot it opens with is damaged, and refused ([what to do](#when-the-compaction-snapshot-is-damaged)).
+
+### A kept file whose evidence may not be sent
+
+MCPack never deletes a `journal.kept` without knowing that its evidence was sent. Two cases need more than the rules above.
+
+**An accepted truncation cut the compaction record.** The record that says what the kept file waits for is in the snapshot. When you accept the truncation of a [damaged snapshot](#when-the-compaction-snapshot-is-damaged) that lost it, the next start finds the kept file by its last record, reads it through, and writes the compaction record and the sink's last recorded position again from it. It says so once (`the journal lost the record of its last compaction …`). Evidence the sink had not acknowledged by that compaction is then sent from the kept file, some of it perhaps again, which a sink skips. The file goes, and compactions run again, once the sink has all of it. Until then the disk use is that of any waiting kept file. There is nothing to do.
+
+**The kept file isn't this journal's, or can't be read.** This happens when an older backup is restored, or the journal replaced by hand, beside a `journal.kept`, and when the kept file itself is damaged. The gate starts, leaves the file alone and names it at each start. It can't send that file's evidence: those records don't continue this journal. The next compaction (within about a day) needs the name, so it renames the file `journal.kept-<unix ms>` and says so. From then on MCPack neither reads nor deletes it.
+
+- **Check it.** Copy it as `journal` into a new directory: `mcpack journal verify` there prints its evidence range, and the second command its last evidence record. Look for that record in your sink by its `decisionId` and `phase`, not by `evidenceSeq` alone: after a restore, the same number can belong to another record. MCPack has no command that sends an old file's evidence, so if the sink lacks some, keep the file as the record of it.
+
+  ```
+  mcpack journal verify /var/lib/mcpack/recovery
+  LC_ALL=C grep -aoE '"kind":"evidence","record":[ -~]*' /var/lib/mcpack/recovery/journal | tail -n 1
+  ```
+
+- **Then move it away.** It is as large as the journal it was, it holds sealed requests and results that were deleted since, and **no limit applies to these files**: one is added each time a compaction meets a kept file it can't place.
 
 ## Record sizes
 
@@ -456,6 +480,8 @@ mcpack journal restore /var/lib/mcpack/payments --from /backups/payments-2026-12
 2. shows the backup, the current journal and what will happen, and asks for "yes" (or takes `--yes`);
 3. keeps the current journal as `journal.damaged-<unix ms>`, for forensics, and puts the copy in its place, `fsync`ing the directory. A `journal` exists at every step, so an interruption never leaves a partial one.
 
+A `journal.kept` is left as it is. The next start deletes it if nothing in it is lost with it, as when the restored journal holds all of it; otherwise it [stays, and may hold evidence that wasn't sent](#a-kept-file-whose-evidence-may-not-be-sent).
+
 Everything recorded after the backup was taken is gone. A checkpoint store that holds a checkpoint after the backup's last seq will still refuse startup, by design: the backup is older than evidence already anchored outside the journal.
 
 ### Option 2: accept the listed truncation
@@ -476,6 +502,23 @@ The gap record's batch carries writer number 0 and the gate's time (the system c
 **Writer 0 is reserved for offline operator tools.** Every batch the gate writes carries the writer number of the copy that wrote it, and a `writer` record names that copy; copies number themselves from 1. Batches the `mcpack` command writes carry 0, with no `writer` record, so a reader can tell them apart from any copy's.
 
 **When the first batch is damaged** (for example, after a CRLF conversion), a truncation would keep nothing: the refusal and `verify` say Option 2 isn't available and offer a new history instead, and `accept-truncation` refuses `--after-seq 0` (exit 1). Restore a backup, or, to start a new history, stop every copy and move the journal directory away.
+
+### When the journal is empty or missing
+
+A journal that was compacted is never empty, so an empty or missing `journal` beside a `journal.kept` was lost (a failing disk, an incomplete copy, a deleted file). The gate refuses to start and changes nothing, and `mcpack journal verify` prints the same and exits 3:
+
+```
+MCPack: the journal is empty, but its journal.kept (the journal from before the last compaction) is there, so this isn't a first start and the gate won't start: a new history would forget every plan, hold and quota, and the evidence in journal.kept may not have been sent. Nothing was changed. Stop every copy, then restore journal.kept or a backup, or, if the loss is accepted, move the journal directory away to start a new history. See docs/journal.md (When the journal is empty or missing).
+```
+
+Stop every copy, copy the whole journal directory somewhere safe, then:
+
+1. **Restore the newest you have:** a backup taken after the last compaction ([Option 1](#option-1-restore-a-backup)), or else `journal.kept`, with the commands in step 1 [below](#when-the-compaction-snapshot-is-damaged). What was recorded after either is gone, and its warning about holds applies: a hold run since then is waiting again and could run twice.
+2. **Only to give up what was recorded,** move the whole journal directory away, `journal.kept` and `evidence/` included, and start: that is a new history. Don't move `journal.kept` alone: the default file sink, still in `evidence/`, holds the old history, so its checkpoints refuse the start, and it would take the new records' numbers for records it has ([why](#option-2-accept-the-listed-truncation)).
+
+A checkpoint store with a checkpoint later than what you restored refuses the next start, by design: see [Recovering from a refusal](evidence.md#recovering-from-a-refusal).
+
+Without a `journal.kept`, an empty or missing journal can't be told from a first start, and only a checkpoint store refuses it ([evidence](evidence.md#the-startup-check)).
 
 ### When the compaction snapshot is damaged
 
@@ -509,7 +552,7 @@ The discard list can't name what those records held, so it may be empty although
    mv /var/lib/mcpack/payments/evidence/checkpoints.jsonl /var/lib/mcpack/payments/evidence/checkpoints.jsonl.old
    ```
 
-   Then start the gate. A start that succeeds may delete `journal.kept`.
+   Then start the gate. A `journal.kept` that is still waiting stays until the sink has its evidence, also when the compaction record was cut ([how](#a-kept-file-whose-evidence-may-not-be-sent)).
 
 A restore can be refused by the checkpoint store in the same way, when a checkpoint is later than the restored journal. The same section applies.
 
@@ -570,7 +613,7 @@ Without `--yes`, `restore`, `accept-truncation` and `clock-reset` ask for "yes" 
 | 0 | Done, or verified clean |
 | 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`; `clock-reset` with nothing to reset, an empty journal, or an incomplete last batch; `keys init` when something is at the path, or on Windows) |
 | 2 | Usage error |
-| 3 | Damage, mismatch or invalid input found (`verify`, including a checkpoint the journal diverges from, `restore`'s backup, `clock-reset` on a damaged journal, `manifest hash` and `check`) |
+| 3 | Damage, mismatch or invalid input found (`verify`, including a checkpoint the journal diverges from and an empty or missing journal beside a `journal.kept`, `restore`'s backup, `clock-reset` on a damaged journal, `manifest hash` and `check`) |
 | 4 | I/O or permission error (a missing journal or file included, and `keys init`'s missing directory) |
 
 Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal, a manifest or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore`, `accept-truncation` and `clock-reset` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
@@ -613,7 +656,7 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
 | `seq`, `evidenceSeq` | `{ first, last }` of the valid batches read; `null` when none is valid |
 | `settings` | The hash-setting history: the file's first setting, then each switch from the seq it applies (`reason` is `first`, `restatement` or `switch`) |
 | `tail` | `{ offset, bytes, afterSeq }` of an incomplete last batch, or `null` |
-| `damage` | `null`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
+| `damage` | `null`, or (for an empty journal beside a `journal.kept`) `kind` `journal_lost` with startup's refusal in `description` and no `discard`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
 | `writers` | Every writer record in the valid batches read, in order: `seq`, `writer`, `generation` (or `null`), `mode` and `enforcement` (`{ checked, failed }`, or `null` for a record written before Phase 21) |
 
 ### `manifest hash` and `manifest check`

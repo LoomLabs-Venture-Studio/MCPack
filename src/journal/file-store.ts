@@ -1612,9 +1612,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const startupKept = async (): Promise<readonly UnchainedRecord[]> => {
     if (batches.length === 0) return [];
     const standing = await keptStanding();
-    const record = readCompactionRecord(view.get(COMPACTION_KEY)?.value);
-    if (standing === 'settled' || (standing === 'in_journal' && record?.kept == null)) await removeDurably(keptPath);
-    const opening = record === undefined ? await openingRestatement() : null;
+    if (standing === 'settled' || standing === 'in_journal') await removeDurably(keptPath);
+    const opening = readCompactionRecord(view.get(COMPACTION_KEY)?.value) === undefined ? await openingRestatement() : null;
     const lost = opening === null ? undefined : await lostCompactionState({ path: keptPath, fileOps, opening, standing });
     if (lost?.recovered === true) log(KEPT_FILE_UNRECORDED_LINE);
     else if (standing === 'unknown' || standing === 'unrecorded') log(KEPT_FILE_UNKNOWN_LINE);

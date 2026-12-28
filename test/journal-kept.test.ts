@@ -200,7 +200,9 @@ describe('an empty or missing journal beside journal.kept', () => {
     expect((await cli('journal', 'clock-reset', h.dir, '--yes')).code).toBe(how === 'empty' ? 1 : 4);
     untouched();
 
-    expect(await restoreFrom(h, keptOf(h))).toMatchObject({ code: 0, out: expect.stringContaining('journal.kept was left as it is') });
+    const restored = await restoreFrom(h, keptOf(h));
+    expect(restored).toMatchObject({ code: 0, out: expect.stringContaining('journal.kept was left as it is') });
+    expect(restored.out).toContain(how === 'empty' ? 'The journal now: empty.' : 'The journal now: none.');
     const store = await opened(h);
     // The journal holds all of it now, so the copy goes, without a word.
     expect(existsSync(keptOf(h))).toBe(false);
@@ -356,7 +358,10 @@ describe("a kept file that isn't this journal's", () => {
 
   it('after an older backup is restored it stays, named at each start; the next compaction renames it, over no other file, and MCPack never touches it again', async () => {
     const { h, kept, unsent } = await restoredOlder({ waiting: false });
-    await (await opened(h)).close();
+    // The journal goes on past the kept file's last seq, with other records there.
+    const first = await opened(h);
+    for (let i = 0; i < 10; i += 1) await put(first, { i });
+    await first.close();
     const store = await opened(h, { wallNow: () => 1_700_000_000_000 });
     expect(h.logs).toEqual([KEPT_FILE_UNKNOWN_LINE, KEPT_FILE_UNKNOWN_LINE]);
     expect(readFileSync(keptOf(h)).equals(kept)).toBe(true);
@@ -391,25 +396,39 @@ describe("a kept file that isn't this journal's", () => {
     await store.close();
   });
 
-  it.each([
-    ['text', () => Buffer.from('not a journal')],
-    ['nothing', () => Buffer.alloc(0)],
-    ['the replaced journal without its last byte', (bytes: Buffer) => bytes.subarray(0, -1)],
-    ['the replaced journal with a bit of its last batch flipped', (bytes: Buffer) => Buffer.from(bytes.map((b, i) => (i === bytes.length - 5 ? b ^ 1 : b)))],
-  ])('one that ends in %s proves nothing: it stays, though the record says nothing waits', async (_, change) => {
+  /** A journal compacted once, its kept file waiting: always the same number of records. */
+  async function compacted(): Promise<{ readonly h: JournalHome; readonly store: FileStateStore; readonly kept: Buffer }> {
     const h = await home();
     const store = await opened(h);
     await evidence(store);
     expect(await compactNow(store)).toMatchObject({ done: true, keptFile: true });
-    const kept = readFileSync(keptOf(h));
+    return { h, store, kept: readFileSync(keptOf(h)) };
+  }
+
+  it.each([
+    ['text', () => Buffer.from('not a journal')],
+    ['no bytes', () => Buffer.alloc(0)],
+    ['the replaced journal without its last byte', (bytes: Buffer) => bytes.subarray(0, -1)],
+    ['the replaced journal with a bit of its last batch flipped', (bytes: Buffer) => Buffer.from(bytes.map((b, i) => (i === bytes.length - 5 ? b ^ 1 : b)))],
+    [
+      'another journal that ends at the same seq',
+      async () => {
+        const other = await compacted();
+        await other.store.close();
+        return other.kept;
+      },
+    ],
+  ])('one that is %s proves nothing: it stays, though the record says nothing waits', async (_, change) => {
+    const { h, store, kept } = await compacted();
     await drained(store);
     await look(store, h);
     expect(existsSync(keptOf(h))).toBe(false);
     await store.close();
-    writeFileSync(keptOf(h), change(kept));
+    const changed = await change(kept);
+    writeFileSync(keptOf(h), changed);
     await (await opened(h)).close();
     expect(h.logs).toEqual([KEPT_FILE_UNKNOWN_LINE]);
-    expect(readFileSync(keptOf(h)).equals(change(kept))).toBe(true);
+    expect(readFileSync(keptOf(h)).equals(changed)).toBe(true);
     // The whole one is the file the record settled.
     writeFileSync(keptOf(h), kept);
     await (await opened(h)).close();

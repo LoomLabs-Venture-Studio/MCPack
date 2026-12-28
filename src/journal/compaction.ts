@@ -1118,17 +1118,12 @@ export async function lostCompactionState(input: {
   readonly standing: KeptFileStanding | null;
 }): Promise<{ readonly recovered: boolean; readonly records: readonly UnchainedRecord[] }> {
   const { opening } = input;
-  const before = (first: OpeningRestatement): unknown => ({ v: 0, evidenceSeq: first.evidenceSeq - 1, seq: first.seq - 1 });
-  const position = (value: unknown): UnchainedRecord => ({ kind: 'state', key: SINK_KEY, value });
   if (input.standing === 'unrecorded') {
     let sent: unknown = null;
     const report = await inspectJournal(input.path, input.fileOps, {
       chainOptions: JOURNAL_CHAIN_OPTIONS,
       onBatch: ({ records }) => {
-        // A journal's first record is a checkpoint (chain.ts): its own first evidence, until a position is recorded.
-        const first = records[0]!;
-        if (sent === null && first.kind === 'evidence') sent = before(first.record as unknown as OpeningRestatement);
-        for (const r of records) if (r.kind === 'state' && r.key === SINK_KEY && r.value !== null) sent = r.value;
+        for (const r of records) if (r.kind === 'state' && r.key === SINK_KEY) sent = r.value;
       },
     }).catch(() => null);
     if (report?.damage === null && report.head === opening.prev) {
@@ -1141,10 +1136,13 @@ export async function lostCompactionState(input: {
         checkpoints: false,
       };
       const value: CompactionRecord = { v: 0, at: opening.ts, restatementSeq: opening.seq, throughSeq: opening.seq, eventsFloor: 0, kept };
-      return { recovered: true, records: [{ kind: 'state', key: COMPACTION_KEY, value }, position(sent)] };
+      // No position: the sink never acknowledged anything, which only a file that starts at seq 1 can say (a second
+      // compaction waits until the sink has the first one's evidence), so the drain starts at its first record.
+      const position: UnchainedRecord[] = sent === null ? [] : [{ kind: 'state', key: SINK_KEY, value: sent }];
+      return { recovered: true, records: [{ kind: 'state', key: COMPACTION_KEY, value }, ...position] };
     }
   }
-  return { recovered: false, records: [position(before(opening))] };
+  return { recovered: false, records: [{ kind: 'state', key: SINK_KEY, value: { v: 0, evidenceSeq: opening.evidenceSeq - 1, seq: opening.seq - 1 } }] };
 }
 
 /**

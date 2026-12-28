@@ -1326,6 +1326,7 @@ export const RESTORE_TEMP_FILE = 'journal.restore.tmp';
 
 /** One line about a journal's state, for the restore's plan. */
 function stateText(report: JournalReport, verified: Verified): string {
+  if (report.bytes === 0) return 'empty';
   if (isNewerFormat(report)) return report.message!.replace(/^MCPack: /, '');
   if (report.damage !== null) return `damaged at byte offset ${report.damage.offset} (${report.damage.description})`;
   const summary = summaryLine(verified).replace(/^journal: /, '');
