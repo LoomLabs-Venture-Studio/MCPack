@@ -38,8 +38,8 @@ interface Session {
   readonly backend: ToolBackend;
   /** The calls that run on it. */
   calls: number;
-  /** The server has ended it. It stays the current one until another takes its place. */
-  ended: boolean;
+  /** The status with which the server ended it. It stays the current one until another takes its place. */
+  ended: 404 | 400 | undefined;
 }
 
 export class HttpSessions implements ToolBackend {
@@ -60,7 +60,7 @@ export class HttpSessions implements ToolBackend {
 
   constructor(first: { readonly transport: UpstreamHttpTransport; readonly backend: ToolBackend }, options: HttpSessionsOptions) {
     this.#options = options;
-    this.#current = { ...first, calls: 0, ended: false };
+    this.#current = { ...first, calls: 0, ended: undefined };
     this.#transports.add(first.transport);
   }
 
@@ -68,7 +68,7 @@ export class HttpSessions implements ToolBackend {
     let session: Session;
     try {
       // With a session open there is no `await` here: nothing comes between choosing it and counting the call.
-      session = this.#closed || this.#current.ended ? await this.#next(ctx.signal) : this.#current;
+      session = this.#closed || this.#current.ended !== undefined ? await this.#next(ctx.signal) : this.#current;
     } catch (error: unknown) {
       // Whatever went wrong while a session was opened, this call was never sent.
       const unsent = error instanceof UpstreamNotSentError ? error : new UpstreamNotSentError('session');
@@ -98,7 +98,7 @@ export class HttpSessions implements ToolBackend {
   async #stop(): Promise<void> {
     this.#closed = true;
     const closed = [...this.#transports].map((transport) => transport.close());
-    // The `DELETE` of an attempt that failed before this began earlier, so its 2 s are over sooner.
+    // A `DELETE` for another session began before this, so its 2 s are over sooner.
     await Promise.all([...closed, this.#current.transport.endSession(), ...this.#endings]);
   }
 
@@ -122,7 +122,7 @@ export class HttpSessions implements ToolBackend {
     const { transport, backend } = this.#options.open();
     this.#transports.add(transport);
     try {
-      const session: Session = { transport, backend: await backend, calls: 0, ended: false };
+      const session: Session = { transport, backend: await backend, calls: 0, ended: undefined };
       // It can have finished in the moment the backend closed. Its client then has no connection, and a call through it
       // would count as one that may have run.
       if (this.#closed) throw new UpstreamNotSentError('unreachable');
@@ -147,24 +147,31 @@ export class HttpSessions implements ToolBackend {
    * was replaced had ended before, so a late answer from it changes nothing.
    */
   #answered(session: Session, status: number | undefined): void {
-    if ((status !== 404 && status !== 400) || session.ended || !session.transport.hasSession) return;
+    if ((status !== 404 && status !== 400) || session.ended !== undefined || !session.transport.hasSession) return;
     if (status === 400) {
       const now = this.#options.now();
       if (now - this.#badRequestAt < SESSION_BAD_REQUEST_MS) return;
       this.#badRequestAt = now;
     }
-    session.ended = true;
+    session.ended = status;
   }
 
-  /** Closes a session that another has replaced, once no call runs on it and its last cancel notice is out. */
+  /**
+   * Closes a session that another has replaced, once no call runs on it and its last cancel notice is out. One that a 400
+   * ended may still be open at the server, so it gets a `DELETE`; not when that would end another session in use, which
+   * the server gave the same ID, and not once the backend closes (§3.7).
+   */
   #retire(session: Session): void {
     if (session === this.#current || session.calls > 0 || this.#closed) return;
     const { transport } = session;
-    this.#finish(transport, transport.idle().then(() => transport.close()));
+    const close = (): Promise<void> => (session.ended === 400 && !this.#closed && !transport.sharesSession ? transport.endSession() : transport.close());
+    this.#finish(transport, transport.idle().then(close));
   }
 
+  /** The ID of a session is searched for until its `ending` is done. */
   #finish(transport: UpstreamHttpTransport, ending: Promise<void>): void {
     const done = ending.then(() => {
+      transport.forgetSession();
       this.#transports.delete(transport);
       this.#endings.delete(done);
     });

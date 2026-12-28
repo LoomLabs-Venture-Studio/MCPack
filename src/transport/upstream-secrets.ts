@@ -4,9 +4,9 @@
  * holds them, adds them to a request, and searches the server's messages for
  * them. They are in `#` fields, so printing it never shows them.
  *
- * It serves one session, as its transport does. So a session's ID is searched
- * for in that session's messages, for as long as a call runs there, and not
- * in those of the session that replaced it.
+ * It serves one session, as its transport does. The IDs of all the sessions in
+ * use are in one {@link SessionIds}, so that a message on any of them is
+ * searched for every one.
  *
  * The search finds the exact value inside one string or object key. It doesn't
  * find one that the server encodes, splits or reverses, one printed as a JSON
@@ -64,34 +64,78 @@ function searchFor(value: string): (text: string) => boolean {
   };
 }
 
+/**
+ * The IDs of the sessions that one backend has in use (§4.3): the current one's, that of one being opened, and that of
+ * one replaced on which a call still runs. A server may give two of them the same ID.
+ */
+export class SessionIds {
+  readonly #used = new Map<string, { sessions: number; readonly finds: ((text: string) => boolean) | undefined }>();
+
+  add(id: string): void {
+    const used = this.#used.get(id);
+    if (used === undefined) this.#used.set(id, { sessions: 1, finds: id.length >= SEARCHED_SESSION_MIN ? searchFor(id) : undefined });
+    else used.sessions++;
+  }
+
+  /** Once for each {@link add}: the last one ends the search for it. */
+  remove(id: string): void {
+    const used = this.#used.get(id);
+    if (used !== undefined && --used.sessions === 0) this.#used.delete(id);
+  }
+
+  /** How many sessions in use have this ID. */
+  count(id: string): number {
+    return this.#used.get(id)?.sessions ?? 0;
+  }
+
+  /** Whether the text contains one that is long enough to search for. */
+  areIn(text: string): boolean {
+    for (const { finds } of this.#used.values()) if (finds?.(text) === true) return true;
+    return false;
+  }
+}
+
 export class UpstreamSecrets {
   readonly #headers: readonly UpstreamSecretHeader[];
   /** One search for each credential. */
   readonly #credentials: ReadonlyArray<(text: string) => boolean>;
+  /** This session's own ID and those of the others in use. */
+  readonly #sessions: SessionIds;
   #session: string | undefined;
-  /** The search for the session ID, if it is long enough. */
-  #findsSession: ((text: string) => boolean) | undefined;
 
-  constructor(headers: readonly UpstreamSecretHeader[]) {
+  constructor(headers: readonly UpstreamSecretHeader[], sessions = new SessionIds()) {
     this.#headers = [...headers];
     this.#credentials = headers.map(({ value }) => searchFor(value));
+    this.#sessions = sessions;
   }
 
   /**
-   * Keeps the session ID, in place of an earlier one; false, and nothing changes, if it isn't 1 to 1,024 visible ASCII
-   * characters or contains a credential. It isn't compared with the earlier one: a server may give the same ID again, or
+   * Keeps this session's ID, in place of an earlier one; false, and nothing changes, if it isn't 1 to 1,024 visible ASCII
+   * characters or contains a credential. It isn't compared with the IDs in use: a server may give the same one again, or
    * a longer one that contains it.
    */
   keepSession(id: unknown): boolean {
-    if (typeof id !== 'string' || !SESSION_SHAPE.test(id) || this.#credentials.some((finds) => finds(id))) return false;
+    if (typeof id !== 'string' || !SESSION_SHAPE.test(id) || this.repeatsCredential(id)) return false;
+    this.forgetSession();
     this.#session = id;
-    this.#findsSession = id.length >= SEARCHED_SESSION_MIN ? searchFor(id) : undefined;
+    this.#sessions.add(id);
     return true;
+  }
+
+  /** The session is over, here and at the server as far as MCPack can tell it: its ID isn't searched for any more. */
+  forgetSession(): void {
+    if (this.#session !== undefined) this.#sessions.remove(this.#session);
+    this.#session = undefined;
   }
 
   /** Whether the server gave a session ID that was kept. */
   get hasSession(): boolean {
     return this.#session !== undefined;
+  }
+
+  /** Whether the server gave another session in use the same ID. */
+  get sharesSession(): boolean {
+    return this.#session !== undefined && this.#sessions.count(this.#session) > 1;
   }
 
   /** Only for the step that writes the request: Node prints the headers a request has before it under `NODE_DEBUG`. */
@@ -100,7 +144,7 @@ export class UpstreamSecrets {
     if (this.#session !== undefined) request.setHeader(SESSION_HEADER, this.#session);
   }
 
-  /** Whether a string or an object key anywhere in a parsed JSON value contains one of them. */
+  /** Whether a string or an object key anywhere in a parsed JSON value contains a credential or the ID of a session in use. */
   areIn(json: unknown): boolean {
     const open: unknown[] = [json];
     while (open.length > 0) {
@@ -119,8 +163,13 @@ export class UpstreamSecrets {
     return false;
   }
 
+  /** Whether the text contains a credential; a session ID doesn't count. */
+  repeatsCredential(text: string): boolean {
+    return this.#credentials.some((finds) => finds(text));
+  }
+
   #isIn(text: string): boolean {
-    return this.#credentials.some((finds) => finds(text)) || this.#findsSession?.(text) === true;
+    return this.repeatsCredential(text) || this.#sessions.areIn(text);
   }
 }
 

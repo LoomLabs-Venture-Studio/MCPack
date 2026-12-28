@@ -585,6 +585,7 @@ Something behind the server, such as a load balancer that retries, can still run
 
 - **Only its own session.** The answer ends the session its request was sent on, compared by object, and only if that is still the current one. A late 404 from an old session changes nothing.
 - **At most one new session a minute because of a 400.** A second 400 within 60 s of the last such ending leaves the session in place.
+- **A replaced session that a 400 ended gets one `DELETE`** when its last call is done, because a 400 doesn't say that the server ended it; one that a 404 ended gets none, and neither does one whose ID the server also gave to another session in use, or one still there when the backend closes (§3.7). *(Added by the lead after QA of PR 7, 2026-12-28.)*
 - **The call that met it** is *unknown*, as every HTTP refusal, and is never repeated.
 
 **The next call opens a new session,** and calls that arrive meanwhile wait for the same attempt: a new transport and client, `initialize`, and every page of `tools/list`, in 30 s together.
@@ -654,6 +655,7 @@ Some servers print request headers in an error or a debugging tool. MCPack searc
 The text: `The tool answered, but its reply contained a credential that belongs to MCPack, so the reply is withheld. Do not call the tool again to see it; tell the operator.`
 
 - Each withheld message adds one to `metrics().upstream.withheld`. The first in a minute prints an operator line (§7.6).
+- Every message, on whichever session it comes, is searched for the ID of every session in use: the current one, one being opened, and an old one until its last call has ended and its `DELETE` or close is done; a new session's own ID is compared only with the credentials when it is kept, so a server may give the same ID again. *(Added by the lead after QA of PR 7, 2026-12-28.)*
 - A session ID is searched for only if it has at least 16 characters: a shorter one would match ordinary text. A credential has at least 8 (§1.4).
 - The walk is iterative and stops at 256 levels (§2.6). **Probed:** 9.8 MiB searched for nine values in 30 ms.
 

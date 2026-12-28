@@ -15,13 +15,13 @@ import { createHttpBackend } from '../src/http-backend.js';
 import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
 import { PROXY_PEER_MISSING, readUpstreams, startProxy } from '../src/proxy.js';
-import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
-import { UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
+import { UpstreamHttpTransport, UpstreamShared } from '../src/transport/upstream-http.js';
+import { SessionIds, UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { MCPackProxyConfig } from '../src/types.js';
 import { HEALTHY_IO } from './support/enforce.js';
 import type { Fault } from './support/https-upstream.js';
 import { createStdioPair } from './support/line-transport.js';
-import { certificates, cleanups, initialize, open, outcome, serve, settled, until, withSession } from './support/upstream-http-kit.js';
+import { certificates, cleanups, initialize, open, outcome, serve, settled, turn, until, withSession } from './support/upstream-http-kit.js';
 
 const TOKEN = 'MARKER-credential-0123456789';
 const dir = mkdtempSync(join(tmpdir(), 'mcpack-http-sessions-'));
@@ -112,12 +112,17 @@ async function sessions(options: { ids?: (n: number) => string | undefined; faul
 }
 
 let calls = 0;
+let seconds = 0;
 const textOf = (result: CallToolResult): string => (result.content[0] as { text: string }).text;
 
-/** The backend alone. `call` gives what the gate would see of the result. */
+/**
+ * The backend alone. `call` gives what the gate would see of the result. On its clock a second passes each time it is read,
+ * so no attempt to open a session waits; the tests of that wait give a clock of their own.
+ */
 async function backend(url: string, options: { now?: () => number; importClient?: () => Promise<unknown> } = {}) {
   const read = readUpstreams([entry(url)], { http: true }) as HttpUpstream;
-  const built = await createHttpBackend(read, readHttpUpstreamFiles(read), { identity: { name: 'test', version: '1' }, peerMissing: PROXY_PEER_MISSING, ...options });
+  const now = (): number => (seconds += 1) * 1_000;
+  const built = await createHttpBackend(read, readHttpUpstreamFiles(read), { identity: { name: 'test', version: '1' }, peerMissing: PROXY_PEER_MISSING, now, ...options });
   cleanups.push(() => built.backend.close!());
   const call = (name: string, args: object = {}, signal: AbortSignal = new AbortController().signal) => {
     const n = ++calls;
@@ -166,13 +171,30 @@ describe('the DELETE of a session', () => {
     expect(without.received).toHaveLength(1);
   });
 
-  it('a new session ID is compared with the credentials only, and the one before is no longer searched for', () => {
-    const secrets = new UpstreamSecrets([{ name: 'x', value: TOKEN }]);
-    for (const id of [sid(1), sid(1), `${sid(1)}-longer`]) expect([secrets.keepSession(id), secrets.areIn(`it is ${id}`)]).toEqual([true, true]);
-    expect(secrets.areIn(sid(1))).toBe(false);
-    expect([secrets.keepSession(`${TOKEN}-1`), secrets.keepSession('a b'), secrets.areIn(`${sid(1)}-longer`)]).toEqual([false, false, true]);
-    // A short one takes its place too.
-    expect([secrets.keepSession('short'), secrets.areIn(`short ${sid(1)}-longer`), secrets.areIn(TOKEN)]).toEqual([true, false, true]);
+  it('a new session ID is compared with the credentials only; the ID of every session is searched for until that one is over', () => {
+    const ids = new SessionIds();
+    const [one, same, longer, short] = Array.from({ length: 4 }, () => new UpstreamSecrets([{ name: 'x', value: TOKEN }], ids)) as [UpstreamSecrets, UpstreamSecrets, UpstreamSecrets, UpstreamSecrets];
+    expect([one.keepSession(sid(1)), one.sharesSession, same.keepSession(sid(1)), one.sharesSession, same.sharesSession]).toEqual([true, false, true, true, true]);
+    expect([longer.keepSession(`${sid(1)}-longer`), longer.sharesSession, short.keepSession('short')]).toEqual([true, false, true]);
+    expect([one, same, longer, short].map((each) => [each.areIn(sid(1)), each.areIn('short'), each.areIn(TOKEN)])).toEqual(Array(4).fill([true, false, true]));
+    expect([longer.keepSession(`${TOKEN}-1`), longer.keepSession('a b'), longer.hasSession]).toEqual([false, false, true]);
+    // Two sessions had it: it is searched for until both are over, however often one is.
+    for (const over of [one, one, longer]) over.forgetSession();
+    expect([one.hasSession, same.sharesSession, short.areIn(sid(1))]).toEqual([false, false, true]);
+    same.forgetSession();
+    expect([short.areIn(`${sid(1)}-longer`), short.areIn(TOKEN)]).toEqual([false, true]);
+  });
+
+  it('a new session ID that is refused for its form counts as that, also when it contains the ID of a session in use', async () => {
+    const shared = new UpstreamShared([certificates.ca]);
+    const withheld = vi.fn();
+    const outcomes: string[] = [];
+    for (const id of [sid(1), `${sid(1)} x`]) {
+      const upstream = await serve(certificates.good, withSession(id));
+      const { transport } = await open(upstream.url, { shared, onWithheld: withheld });
+      outcomes.push(await outcome(transport.send(initialize)));
+    }
+    expect([outcomes, withheld.mock.calls.length]).toEqual([['answered', 'unknown bad_session'], 0]);
   });
 });
 
@@ -192,7 +214,9 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     expect([server.opened(), server.upstream.messages('tools/list').length]).toEqual([2, 2]);
     expect(server.on(sid(1))).toEqual([met - 1, met]);
     expect(server.on(sid(2)).sort((a, b) => a - b)).toEqual([...together.map(({ n }) => n), calls]);
-    expect([server.deleted(), printed]).toEqual([[], []]);
+    // A 404 says that the session is over. A 400 doesn't, so that one gets a `DELETE`.
+    await until(() => server.deleted().length === (code === 400 ? 1 : 0) && server.upstream.open() === 0);
+    expect([server.deleted(), printed]).toEqual([code === 400 ? [sid(1)] : [], []]);
   });
 
   it('a second 400 within a minute opens none; one a minute later does, and so does a 404 at any time', async () => {
@@ -210,6 +234,7 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     now += 1;
     await end(server, gate, 400);
     expect([await gate.call('ok'), server.opened()]).toEqual(['done', 3]);
+    now += 1_000;
     await end(server, gate, 404);
     expect([await gate.call('ok'), server.opened()]).toEqual(['done', 4]);
     expect(server.on(sid(4))).toEqual([calls]);
@@ -247,11 +272,17 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     await until(() => server.waiting.length === 3);
     expect([server.opened(), server.on(sid(2)), server.upstream.open()]).toEqual([2, [later.n], 3]);
     expect(closes).not.toHaveBeenCalled();
-    for (const { answer } of server.waiting) answer();
+    server.waiting[0]!.answer();
+    server.waiting[2]!.answer();
+    await until(() => server.upstream.open() === 1);
+    expect([closes.mock.calls.length, server.deleted()]).toEqual([0, []]);
+    server.waiting[1]!.answer();
     expect(await Promise.all([...running, later])).toEqual(['done', 'done', 'done']);
     expect(server.on(sid(1)).sort((a, b) => a - b)).toEqual([...running.map(({ n }) => n), later.n - 1]);
-    await until(() => server.upstream.open() === 0 && closes.mock.calls.length === 1);
-    expect(server.deleted()).toEqual([]);
+    const deleted = code === 400 ? [sid(1)] : [];
+    await until(() => server.deleted().length === deleted.length && server.upstream.open() === 0 && closes.mock.calls.length === 1);
+    expect(server.deleted()).toEqual(deleted);
+    expect(await gate.call('ok')).toBe('done');
   });
 
   it.each<[string, (n: number) => string]>([
@@ -267,19 +298,70 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     expect(await gate.call('echo', { text: ids(2) })).toBe(WITHHELD_TEXT);
   });
 
-  it("each session's replies are searched for its own ID, the old one's as long as a call runs there", async () => {
-    let answerOld = (): void => {};
-    const late: Fault = ({ response, answer }) => void (answerOld = () => void response.end(answer.replace('done', `it is ${sid(1)}`)));
-    const server = await sessions({ faults: { late, 'tools/list': listOf([...TOOLS, tool('late')]) } });
+  it('a 400 on a session whose ID the server gave again: no DELETE while another session has that ID', async () => {
+    const server = await sessions({ ids: () => sid(1) });
+    const gate = await backend(server.upstream.url);
+    server.refuses.set(sid(1), 400);
+    expect(await gate.call('ok')).toBe('unknown 400');
+    server.refuses.clear();
+    const closes = vi.spyOn(UpstreamHttpTransport.prototype, 'close');
+    expect([await gate.call('ok'), server.opened()]).toEqual(['done', 2]);
+    await until(() => closes.mock.calls.length === 1 && server.upstream.open() === 0);
+    expect(server.deleted()).toEqual([]);
+    // The ID is still in use, so it is still searched for.
+    expect(await gate.call('echo', { text: sid(1) })).toBe(WITHHELD_TEXT);
+    await gate.close();
+    expect(server.deleted()).toEqual([sid(1)]);
+  });
+
+  it.each([404, 400])("after a %i, a reply on any session is searched for the ID of every session in use, the old one's until its last call and its DELETE are over", async (code) => {
+    const late: Array<(text: string) => void> = [];
+    let ended = (): void => {};
+    const server = await sessions({
+      faults: {
+        late: ({ response, answer }) => void late.push((text) => void response.end(answer.replace('done', text))),
+        'tools/list': listOf([...TOOLS, tool('late')]),
+        DELETE: ({ headers, response }) => (headers['mcp-session-id'] === sid(1) ? void (ended = () => void response.end()) : void response.end()),
+      },
+    });
+    const gate = await backend(server.upstream.url);
+    const shows = async (text: string): Promise<boolean> => (await gate.call('echo', { text: `it is ${text}` })) !== WITHHELD_TEXT;
+    const old = [gate.call('late'), gate.call('late')];
+    await until(() => late.length === 2);
+    await end(server, gate, code);
+    expect([await shows(sid(2)), await shows(sid(1)), await shows(TOKEN)]).toEqual([false, false, false]);
+    late[0]!(`the current one is ${sid(2)}`);
+    await until(() => server.upstream.open() === 1);
+    expect(await shows(sid(1))).toBe(false);
+    late[1]!('done');
+    expect((await Promise.all(old)).sort()).toEqual([WITHHELD_TEXT, 'done']);
+    if (code === 400) {
+      await until(() => server.deleted().length === 1);
+      expect(await shows(sid(1))).toBe(false);
+      ended();
+    }
+    await until(() => server.upstream.open() === 0);
+    await turn();
+    expect([await shows(sid(1)), await shows(sid(2))]).toEqual([true, false]);
+  });
+
+  it('a session being opened has its ID searched for on the old one', async () => {
+    const late: Array<() => void> = [];
+    const server = await sessions({
+      faults: { late: ({ response, answer }) => void late.push(() => void response.end(answer.replace('done', sid(2)))), 'tools/list': (sent) => (server.lists[server.opened()] ?? listOf([...TOOLS, tool('late')]))(sent) },
+    });
     const gate = await backend(server.upstream.url);
     const old = gate.call('late');
-    await until(() => server.on(sid(1)).length === 1);
+    await until(() => late.length === 1);
     await end(server, gate);
-    expect(await gate.call('echo', { text: `it is ${sid(2)}` })).toBe(WITHHELD_TEXT);
-    expect(await gate.call('echo', { text: `it is ${sid(1)}` })).toBe(`it is ${sid(1)}`);
-    expect(await gate.call('echo', { text: `it is ${TOKEN}` })).toBe(WITHHELD_TEXT);
-    answerOld();
+    let list = (): void => {};
+    server.lists[2] = (sent) => void (list = () => listOf([...TOOLS, tool('late')])(sent));
+    const next = gate.call('ok');
+    await until(() => server.upstream.messages('tools/list').length === 2);
+    late[0]!();
     expect(await old).toBe(WITHHELD_TEXT);
+    list();
+    expect(await next).toBe('done');
   });
 });
 
@@ -465,6 +547,22 @@ describe('HU-S3: destroy()', () => {
     expect(server.deleted()).toEqual([sid(2), sid(1)]);
   });
 
+  it('a close while a session that a 400 ended still sends its last cancel notice: only the current session gets a DELETE', async () => {
+    const server = await sessions({ faults: { 'notifications/cancelled': () => {} } });
+    const gate = await backend(server.upstream.url);
+    const patience = new AbortController();
+    const old = gate.call('held', {}, patience.signal);
+    await until(() => server.waiting.length === 1);
+    await end(server, gate, 400);
+    expect(await gate.call('ok')).toBe('done');
+    patience.abort(new Error('gave up'));
+    expect(await old).toBe('unknown');
+    await until(() => server.upstream.messages('notifications/cancelled').length === 1);
+    await gate.close();
+    await until(() => server.upstream.open() === 0);
+    expect(server.deleted()).toEqual([sid(2)]);
+  });
+
   it('a start that is refused ends its session, whether the list or the assembly is at fault', async () => {
     for (const [list, words] of [[status(500), 'tools/list page 1 failed (HTTP 500)'], [listOf([tool('search_tools')]), 'search_tools']] as const) {
       const server = await sessions();
@@ -491,7 +589,7 @@ describe('HU-S4: late answers, and calls that give up', () => {
     expect(await old.find(({ n }) => n === first!.n)).toBe(`unknown ${code}`);
     expect([await gate.call('ok'), server.opened()]).toEqual(['done', 2]);
     // Nor did a late 400 start the minute: one on the new session ends it.
-    now += 1;
+    now += 1_000;
     await end(server, gate, 400);
     for (const { refuse } of rest) refuse(code);
     expect(await Promise.all(old)).toEqual(Array(3).fill(`unknown ${code}`));

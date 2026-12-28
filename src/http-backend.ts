@@ -21,7 +21,7 @@ import { HttpSessions } from './http-sessions.js';
 import type { HttpUpstream, HttpUpstreamFiles } from './http-upstream.js';
 import { manifestToolPins } from './manifest/manifest.js';
 import type { HttpRoute } from './manifest/manifest.js';
-import { UpstreamHttpTransport, UpstreamNotSentError, UpstreamUnknownError } from './transport/upstream-http.js';
+import { UpstreamHttpTransport, UpstreamNotSentError, UpstreamShared, UpstreamUnknownError } from './transport/upstream-http.js';
 import { UPSTREAM_MAX_MESSAGE_BYTES } from './transport/upstream-stdio.js';
 import type { ToolDefinition } from './types.js';
 
@@ -184,13 +184,14 @@ export async function createHttpBackend(
     // Always an own member, `undefined` without one: the transport reads it, and would send an inherited one.
     scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
   }));
+  const shared = new UpstreamShared(files.ca);
   /** One session's own transport and client. `connectError` also gets whether `initialize` was answered. */
   const connect = (connectError: (error: unknown, answered: boolean) => Error, listTools: (client: Client) => Promise<ToolDefinition[]>) => {
     const transport = new UpstreamHttpTransport({
       url: upstream.url,
       headers: upstream.headers,
       secretHeaders,
-      ...(files.ca === undefined ? {} : { ca: files.ca }),
+      shared,
       idleTimeoutMs: upstream.idleTimeoutMs,
     });
     const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
