@@ -17,7 +17,7 @@ import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
 import { PROXY_PEER_MISSING, readUpstreams, startProxy } from '../src/proxy.js';
 import { UpstreamHttpTransport, UpstreamShared } from '../src/transport/upstream-http.js';
-import { SessionIds, UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
+import { SessionsInUse, UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { MCPackProxyConfig } from '../src/types.js';
 import { HEALTHY_IO } from './support/enforce.js';
 import type { Fault } from './support/https-upstream.js';
@@ -173,7 +173,7 @@ describe('the DELETE of a session', () => {
   });
 
   it('a new session ID is compared with the credentials only; the ID of every session is searched for until that one is over', () => {
-    const ids = new SessionIds();
+    const ids = new SessionsInUse();
     const [one, same, longer, short] = Array.from({ length: 4 }, () => new UpstreamSecrets([{ name: 'x', value: TOKEN }], ids)) as [UpstreamSecrets, UpstreamSecrets, UpstreamSecrets, UpstreamSecrets];
     expect([one.keepSession(sid(1)), one.sharesSession, same.keepSession(sid(1)), one.sharesSession, same.sharesSession]).toEqual([true, false, true, true, true]);
     expect([longer.keepSession(`${sid(1)}-longer`), longer.sharesSession, short.keepSession('short')]).toEqual([true, false, true]);
