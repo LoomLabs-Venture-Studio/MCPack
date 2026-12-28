@@ -34,6 +34,16 @@
  *   even while the sink is down. A burst of commits wakes the drain once,
  *   after a short delay (100 ms), off the calls' path; a 1 s poll catches
  *   what no commit announced (records the journal wrote itself).
+ * - **On disk first** (Phase 22). A record is sent only once it is known to
+ *   be on disk in the journal (`FileStateStore.onDiskSeq`): the read above
+ *   returns another copy's batch before that copy's `fsync`, and after a power
+ *   cut the sink would hold numbers the journal uses again. When some of what
+ *   is to be sent isn't known to be, the drain flushes the journal itself
+ *   (`flushRead`), at most once a second and never under the write lock;
+ *   between two flushes it sends what is known, or looks again. A failed flush
+ *   stops the copy, as the journal writer's does, so nothing is sent until a
+ *   restart. The position, the checkpoints and the final drain follow: they
+ *   name only what was sent. The final drain doesn't wait for the second.
  * - **Pacing.** The sink is written at most once a second, unless half a
  *   batch (512 KiB) or more is waiting: a sink that `fsync`s (the file sink does) then
  *   rarely shares the disk with the journal's own group commit, which every
@@ -106,6 +116,9 @@ const DEFAULT_POLL_MS = 1_000;
 /** The sink is written at most this often, unless a full batch waits. */
 const DEFAULT_SEND_INTERVAL_MS = 1_000;
 
+/** The drain flushes the journal at most this often. */
+const DEFAULT_FLUSH_INTERVAL_MS = 1_000;
+
 /** Backoff after a failed write, read or acknowledgement. */
 const DEFAULT_BACKOFF = Object.freeze({ min: 100, max: 5_000 });
 
@@ -144,6 +157,10 @@ export interface DrainStore extends FenceStore {
   readonly headSeq: number;
   /** Catch up on other copies' batches (plan 19-12: every poll, so the meter is the deployment's). */
   catchUp?(): Promise<void>;
+  /** The last seq known to be on disk; without it (a stand-in that has no disk), every record read counts as on disk. */
+  readonly onDiskSeq?: number;
+  /** Flush the journal as far as this copy has read it, so that {@link onDiskSeq} covers it. */
+  flushRead?(): Promise<void>;
 }
 
 /**
@@ -210,6 +227,7 @@ export interface DrainOptions {
   readonly delayMs?: number;
   readonly pollMs?: number;
   readonly sendIntervalMs?: number;
+  readonly flushIntervalMs?: number;
   readonly backoffMs?: { readonly min: number; readonly max: number };
   /** Internal (tests, SK-1): runs after the sink acknowledged, before the position is recorded. */
   readonly beforeAck?: (evidenceSeq: number) => Promise<void>;
@@ -442,6 +460,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   const delayMs = options.delayMs ?? DEFAULT_DELAY_MS;
   const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
   const sendIntervalMs = options.sendIntervalMs ?? DEFAULT_SEND_INTERVAL_MS;
+  const flushIntervalMs = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
   const backoff = options.backoffMs ?? DEFAULT_BACKOFF;
 
   let position: Position = { evidenceSeq: 0, seq: 0 };
@@ -471,6 +490,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   let retryAfter = 0;
   let paced: ReturnType<typeof setTimeout> | undefined;
   let sentAt = Number.NEGATIVE_INFINITY;
+  let flushedAt = Number.NEGATIVE_INFINITY;
   let wait = backoff.min;
   let inFlight: AbortController | undefined;
   /**
@@ -674,6 +694,40 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     }
   };
 
+  /** Try to send again in `ms`, unless a try is due already. */
+  const sendIn = (ms: number): void => {
+    if (paced !== undefined) return;
+    paced = setTimeout(() => {
+      paced = undefined;
+      void pump();
+    }, ms);
+    paced.unref();
+  };
+
+  /**
+   * How many of the window's records, from its start, are known to be on disk (module comment), after a flush of the
+   * journal when that isn't all of them and one is due: at most one every {@link flushIntervalMs}, or, with `deadline`
+   * (the final drain), at once.
+   */
+  const onDisk = async (deadline?: number): Promise<number> => {
+    const known = (): number => {
+      const beyondDisk = window.findIndex((r) => r.seq > (store.onDiskSeq ?? Number.POSITIVE_INFINITY));
+      return beyondDisk < 0 ? window.length : beyondDisk;
+    };
+    if (known() === window.length || store.flushRead === undefined) return known();
+    const due = deadline === undefined ? flushedAt + flushIntervalMs - performance.now() : 0;
+    if (due <= 0) {
+      flushedAt = performance.now();
+      const flushing = store.flushRead();
+      if (!(await settlesBy(flushing, deadline ?? Number.POSITIVE_INFINITY))) return 0;
+      await flushing;
+    } else if (known() === 0) {
+      // This copy's own next flush may cover it before then.
+      sendIn(Math.min(due, delayMs));
+    }
+    return known();
+  };
+
   /**
    * Send the window once; true when it moved the position. With `deadline` (the final drain, 20-11a): no pacing
    * or backoff here (the final drain waits itself), and the write's timeout is the smaller of `sinkTimeoutMs` and
@@ -704,13 +758,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       const full = beyond || windowBytes >= DRAIN_BATCH_BYTES / 2;
       const remaining = sentAt + sendIntervalMs - performance.now();
       if (!full && remaining > 0) {
-        if (paced === undefined) {
-          paced = setTimeout(() => {
-            paced = undefined;
-            void pump();
-          }, remaining);
-          paced.unref();
-        }
+        sendIn(remaining);
         return false;
       }
     }
@@ -727,11 +775,13 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       skipping = undefined;
       if (stopped || !sending()) return false;
     }
+    const sendable = await onDisk(deadline);
+    if (sendable === 0 || !sending()) return false;
     const timeoutMs = deadline === undefined ? options.sinkTimeoutMs : Math.min(options.sinkTimeoutMs, deadline - performance.now());
-    // Nothing is sent once the drain stopped (a refill or a reopen may have run across the stop).
+    // Nothing is sent once the drain stopped (a refill, a reopen or a flush may have run across the stop).
     if (timeoutMs <= 0 || stopped) return false;
     sentAt = performance.now();
-    const batch = window.slice();
+    const batch = window.slice(0, sendable);
     const last = batch[batch.length - 1]!;
     const controller = new AbortController();
     inFlight = controller;
