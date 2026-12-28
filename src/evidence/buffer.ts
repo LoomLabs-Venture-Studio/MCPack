@@ -310,6 +310,12 @@ export class EvidenceBuffer {
     this.#head = evidenceSeq;
   }
 
+  /** Count from after `evidenceSeq`: the drain calls it before anything is measured, when the position was lost. */
+  startAfter(evidenceSeq: number): void {
+    this.#acked = evidenceSeq;
+    this.#head = evidenceSeq;
+  }
+
   /** The sink's acknowledgement through `evidenceSeq` is recorded: those records leave the buffer. Never moves back. */
   ack(evidenceSeq: number): void {
     const through = Math.min(evidenceSeq, this.#head);

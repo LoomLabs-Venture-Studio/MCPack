@@ -40,7 +40,10 @@
  *   means a replay, which the sink skips (idempotent by `evidenceSeq`).
  *   Only then do the records leave the buffer (`EvidenceBuffer.ack`).
  * - **After a restart** the drain reads the stored position and sends again
- *   from there.
+ *   from there. A journal whose compaction snapshot was cut (an accepted
+ *   truncation) may have lost the position and no longer hold the evidence
+ *   before the snapshot: the drain then starts at the first evidence record
+ *   there is, and says so ({@link positionLostLine}).
  * - **Checkpoints** (19-13). When the sink keeps them, each recorded
  *   acknowledgement is handed to the checkpointer
  *   (`src/evidence/checkpoint.ts`), which anchors the last acknowledged
@@ -315,6 +318,19 @@ export function readPosition(entry: Versioned<unknown> | undefined): Position {
 }
 
 /**
+ * The operator line when the journal has lost the drain's position, and the evidence before `evidenceSeq` with it
+ * **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function positionLostLine(evidenceSeq: number): string {
+  return (
+    `MCPack: warning: the journal no longer says what the evidence sink has acknowledged, and its first evidence record is evidenceSeq ${evidenceSeq}: ` +
+    `sending starts there. Check that the sink holds the evidence before it (docs/evidence.md, "Accepting the loss").`
+  );
+}
+
+/**
  * Resolves with the write's answer, or rejects past `ms` (the controller is
  * aborted then) or once the controller is aborted (20-11a: a sink that
  * ignores its signal holds no send; the stops still wait for the write
@@ -461,6 +477,12 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         if (record.kind !== 'evidence') continue;
         const evidence = record.record as unknown as EvidenceRecord;
         if (evidence.evidenceSeq <= buffer.headEvidenceSeq) continue;
+        if (buffer.headEvidenceSeq === 0 && evidence.evidenceSeq > 1) {
+          // No position, and a journal that doesn't start at the first evidence record (module comment).
+          position = { evidenceSeq: evidence.evidenceSeq - 1, seq: 0 };
+          buffer.startAfter(position.evidenceSeq);
+          buffer.say(positionLostLine(evidence.evidenceSeq));
+        }
         const bytes = sizeOf(evidence);
         buffer.observe(evidence.evidenceSeq, bytes);
         keep(evidence, bytes);

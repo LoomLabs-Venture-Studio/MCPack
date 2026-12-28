@@ -16,7 +16,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { createMCPackServer } from '../src/build.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
-import { createEvidenceDrain, DRAIN_BATCH_BYTES, readPosition, SINK_POSITION_KEY } from '../src/evidence/drain.js';
+import { createEvidenceDrain, DRAIN_BATCH_BYTES, positionLostLine, readPosition, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainStore } from '../src/evidence/drain.js';
 import { CHECKPOINTS_FILE, createFileEvidenceSink, DEFAULT_MAX_FILE_BYTES, evidenceFileName, EvidenceNumberError, fileEvidenceSink, fileSinkReopen, fileSinkStartupCheck } from '../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
@@ -1102,6 +1102,24 @@ describe('evidence numbers used again: the drain (Phase 22)', () => {
     await vi.waitFor(() => expect(drain.status().sinkFailures).toBeGreaterThan(2), { timeout: 30_000, interval: 2 });
     expect(lines).toEqual([]);
   });
+
+  it('without a position, over a journal that starts later, it sends from the first evidence record there is, and says so once', async () => {
+    const lines: string[] = [];
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: (line) => lines.push(line) });
+    const whole = standInStore(8);
+    // What a compaction left: nothing before evidence record 6.
+    const store: typeof whole = Object.assign(Object.create(whole) as typeof whole, {
+      readAfter: async (seq: number, opts?: { readonly limit?: number }) => whole.readAfter(Math.max(seq, 10), opts),
+    });
+    const sink = fakeSink();
+    const { drain } = drainOf(store, sink, { buffer });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(8), { timeout: 30_000, interval: 2 });
+    expect(sink.seen.flat()).toEqual([6, 7, 8]);
+    expect(buffer.bytes).toBe(0);
+    expect(lines).toEqual([positionLostLine(6)]);
+  });
 });
 
 describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step 6)', () => {
@@ -1676,6 +1694,39 @@ describe('after an accepted truncation: docs/evidence.md, "Accepting the loss"',
     expect(now.find((r) => r.evidenceSeq === gapSeq)).toMatchObject({ phase: 'gap', cause: 'accepted_truncation' });
     expect(verifyEvidenceChain(now, { setting: SETTING })).toMatchObject({ ok: true });
     expect(verifyEvidenceChain([...sinkRecords(`${sinkOf(d)}.before`).slice(0, from - 1), ...now], { setting: SETTING })).toMatchObject({ ok: true, records: head });
+  }, 60_000);
+
+  it('a cut inside a compaction snapshot that lost the drain\'s position: the gate starts, says where sending starts, and the gap record is stored', async () => {
+    const d = await deployment();
+    const first = await d.start();
+    await ping(first);
+    // Over 4 MiB of state before `mcpack/` in key order, so the position is in the snapshot's second batch.
+    const store = first.journal!.store()!;
+    const pad = 'x'.repeat(10_000);
+    for (let i = 0; i < 480; i += 80) {
+      expect(await store.commit({ put: Object.fromEntries(Array.from({ length: 80 }, (_, n) => [`aa/${i + n}`, { v: 0, pad }])) })).toEqual({ ok: true });
+    }
+    const heldThrough = await drained(first);
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    await stop(first);
+    const bytes = readFileSync(journalOf(d));
+    writeFileSync(journalOf(d), bytes.subarray(0, batchOffsets(bytes)[1]!));
+    await acceptAsPrinted(d);
+
+    renameSync(sinkOf(d), `${sinkOf(d)}.before`);
+    const lines: string[] = [];
+    const going = await d.start({ io: { log: (line) => lines.push(line) } });
+    await ping(going);
+    await drained(going);
+    const now = sinkRecords(sinkOf(d));
+    const from = now[0]!.evidenceSeq;
+    expect(from).toBeGreaterThan(1);
+    expect(lines).toContain(positionLostLine(from));
+    expect(now.map((r) => r.phase)).toContain('gap');
+    expect(verifyEvidenceChain(now, { setting: SETTING })).toMatchObject({ ok: true });
+    const before = sinkRecords(`${sinkOf(d)}.before`);
+    expect(before.length).toBeGreaterThanOrEqual(heldThrough);
+    expect(verifyEvidenceChain([...before.slice(0, from - 1), ...now], { setting: SETTING })).toMatchObject({ ok: true });
   }, 60_000);
 });
 
