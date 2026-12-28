@@ -28,6 +28,9 @@ import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { MCPackConfig, MCPackServer } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
 
+/** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
+const SLOW_TEST_TIMEOUT = 30_000;
+
 const dirs: string[] = [];
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 
@@ -309,7 +312,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
     expect(fullLog).toEqual([expect.stringMatching(/^MCPack: enforce mode: /), d9AlertLine('buffer')]);
     expect(full.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 3, refusedD9: 3 });
     expect(full.handle.metrics().decisions).toEqual(full.gate.decisionMetrics());
-  });
+  }, SLOW_TEST_TIMEOUT);
 });
 
 describe('the registry and the sample window', () => {
