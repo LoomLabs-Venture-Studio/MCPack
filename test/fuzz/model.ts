@@ -55,6 +55,16 @@ function read(text: string): { broken?: RawScanReason; members: [name: string, v
   return { broken, members };
 }
 
+/** The value of a body that is UTF-8, JSON and breaks no rule of the raw scan; undefined for any other. */
+export function plainJson(bytes: Buffer): unknown {
+  try {
+    const value: unknown = JSON.parse(bytes.toString('utf8'));
+    return isUtf8(bytes) && read(bytes.toString('utf8')).broken === undefined ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The `id` a refusal of this message repeats, by the signed rules 1 and 4 to 7 (draft 6.2); null for none. */
 function echoed(members: readonly [string, string][]): string | null {
   const values = (name: string): string[] => members.filter(([key]) => key === `"${name}"`).map(([, value]) => value);
