@@ -40,6 +40,21 @@ export function escapeForDisplay(s: string): string {
 }
 
 /**
+ * JSON text with every invisible character written as JSON's own `\uXXXX` escape: safe to print, and it still parses
+ * to the same value, so an entry that MCPack prints can be pasted into a file.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function jsonForDisplay(value: unknown): string {
+  return (JSON.stringify(value) ?? 'null').replace(INVISIBLE, (ch) =>
+    ch
+      .split('')
+      .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
+      .join(''),
+  );
+}
+
+/**
  * The canonical request as JSON text with every invisible character written
  * as a visible escape: what an approval screen renders (`HoldView.requestDisplay`).
  *
