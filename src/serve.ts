@@ -49,7 +49,7 @@ import { configKeyProvider } from './keys/config-provider.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS, loadDeploymentKeys } from './keys/provider.js';
 import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing } from './keys/provider.js';
 import type { Digest } from './crypto/digest.js';
-import { normaliseRulebook, policyHash } from './rulebook/validate.js';
+import { normaliseRulebook, policyHash, rulebookUsesSessions } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
 import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, UpstreamBinding } from './manifest/fingerprint.js';
@@ -636,8 +636,9 @@ export interface AssembleInternals {
   /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
   readonly holdSweepMs?: number;
   /**
-   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions. Only MCPack's own tests build
-   * this input, until sessions are switched on.
+   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions, keep sessions when they or an
+   * engine's response hook are there, and run the hook. Only MCPack's own tests build this input, until sessions are
+   * switched on.
    */
   readonly sessionRulebook?: boolean;
 }
@@ -822,6 +823,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
   // refuses startup, so admission's own check of it is only a guard.
   if (gated) assertHoldsFit(names, Object.keys(roles ?? {}), rulebook, config.riskEngine !== undefined);
+  // In use (21C contracts §2.1) with a label, a session condition or the engine's response hook; else nothing of a session exists.
+  const usesSessions = sessions && (riskEngine?.evaluateResponse !== undefined || rulebookUsesSessions(rulebook));
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
   const toolSource: ToolSource = Object.freeze({
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
@@ -927,6 +930,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     policyHash: rulebookHash ?? policyHash(null),
     mode,
     riskEngine,
+    ...(usesSessions ? { sessions: { log: (line: string) => log(line) } } : {}),
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
     callerStatus,
@@ -1048,6 +1052,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
       records: () => ({ ...(journalSlot.store?.recordMetrics() ?? { sizeP99Bytes: 0, nearCap: 0 }), ...gate.recordMetrics() }),
     },
   );
+
+  if (gate.responseMetrics !== undefined) metrics.register('responses', gate.responseMetrics);
 
   const log = (line: string): void => (evidenceIo.log ?? ((text: string) => console.error(text)))(line);
   const handle: MCPackHandle = Object.freeze({
@@ -1440,7 +1446,7 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
     version,
     evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
     ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
-    // Kept, and called by nothing yet: 21C's PR 9 switches the response hook on.
+    // Kept; called only with the internal option `sessionRulebook` until sessions are switched on (21C).
     ...(evaluateResponse === undefined ? {} : { evaluateResponse: (ctx: ResponseContext, signal: AbortSignal) => evaluateResponse.call(engine, ctx, signal) }),
   });
 }
@@ -1755,6 +1761,8 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   const stops = stopTakingWork(c);
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
   if (timeoutMs > 0) await step(c, 'waiting for the work in flight', () => within(runsBy, workIdle(c)));
+  // A response hook that still runs ends here, and its answer is settled as unchecked (21C contracts §6.5).
+  c.gate.endChecks();
   // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink. The
   // final drain owns its deadline (20-RV-4): it sends until then, and commits the position of a write the sink
   // acknowledged before it, even a moment after; the shutdown waits for it until start + D at most.

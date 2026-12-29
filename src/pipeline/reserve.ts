@@ -76,10 +76,10 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { httpStatusOf, httpStatusWords, isNoAnswer, isNotSent, NOT_SENT_WORDS } from '../backend.js';
+import { httpStatusOf, httpStatusWords, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
-import type { Principal } from '../contracts.js';
+import type { Principal, SessionView } from '../contracts.js';
 import { DEFAULT_HASH_ALG, keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
@@ -95,6 +95,7 @@ import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, principalDigest } from '../plans/plan-store.js';
 import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
+import { sessionView } from '../session/record.js';
 import type { SessionChange } from '../session/record.js';
 import { joinSession, readSession, sessionNames } from '../session/store.js';
 import type { SessionNames, SessionRead } from '../session/store.js';
@@ -324,8 +325,10 @@ export interface SessionUse {
   readonly checksAnswers: boolean;
   /** The retired principal key under which startup found live sessions. */
   readonly olderKeyId?: string | undefined;
-  /** Called once for each answer that wasn't given: its record failed, or wasn't on disk when the wait ended. */
+  /** Called once for each answer that wasn't given: its record failed, or wasn't on disk when the wait ended. What it throws is ignored. */
   withheld?(why: 'failed' | 'slow', call: StagedCall): void;
+  /** Called when a session couldn't be read although the journal hasn't failed and the gate isn't closing. What it throws is ignored. */
+  unreadable?(error: unknown): void;
 }
 
 /**
@@ -402,6 +405,11 @@ export interface Quotas {
     readonly now: number;
   }): Promise<boolean | 'unavailable'>;
   /**
+   * The person's session as it stands now, this call's tool and data classes included: what the response hook sees (21C
+   * contracts §1.4). Undefined when it can't be read. Absent when sessions aren't in use.
+   */
+  sessionNow?(call: StagedCall): Promise<SessionView | undefined>;
+  /**
    * Release an `uncertain` operation's usage (an operator action, recorded as
    * evidence with the operator's keyed digest). False when there is no such
    * operation or it isn't `uncertain`.
@@ -416,6 +424,24 @@ export interface Quotas {
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 const ignore = (): void => undefined;
+/** Tell an operator, or count: a failure there changes nothing for the caller. */
+const tell = (say: () => void): void => {
+  try {
+    say();
+  } catch {
+    // Nobody else to tell.
+  }
+};
+
+/** A `completed` record's scores (21C contracts §5.1): what the answer scored, the 16 highest, equal ones by name. */
+function highestScores(scores: Readonly<Record<string, number>> | undefined): Readonly<Record<string, number>> | undefined {
+  const names = Object.keys(scores ?? {});
+  if (scores === undefined || names.length === 0) return undefined;
+  names.sort((a, b) => scores[b]! - scores[a]! || (a < b ? -1 : 1));
+  const kept = Object.create(null) as Record<string, number>;
+  for (const name of names.slice(0, PERSISTED_LIMITS.scores).sort()) kept[name] = scores[name]!;
+  return Object.freeze(kept);
+}
 
 /** The states a late result settles as completed; `released` is charged again. */
 const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved', 'running', 'uncertain', 'released']);
@@ -980,7 +1006,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const read = await readSession(store, names, { now: clock });
       return read.kind === 'read' ? read : { kind: 'failed', conflict: `session_damaged:${read.problem}` };
     } catch (error: unknown) {
-      return { kind: 'failed', conflict: rejectionConflict(error) };
+      const conflict = rejectionConflict(error);
+      // A closed store at shutdown is no surprise.
+      if (conflict !== 'journal_failed' && opts.closing?.() !== true) tell(() => sessions?.unreadable?.(error));
+      return { kind: 'failed', conflict };
     }
   };
   const personOf = (call: StagedCall): SessionNames => {
@@ -1150,12 +1179,14 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   /**
    * The session part an answer of the tool has, if any (21C contracts §2.4): always when the engine checks answers, else
    * only when it came more than an hour after its dispatch joined. A gate time before the dispatch's counts as late, and
-   * so does a dispatch that joined nothing. MCPack's own texts never have one.
+   * so does a dispatch that joined nothing. MCPack's own texts never have one, a withheld answer's included.
    */
   const sessionPart = (call: StagedCall, settlement: Settlement, joinedAt: number | undefined, now: number, completed: () => EvidenceRecord): Change['session'] => {
-    if (sessions === undefined || settlement.kind !== 'result' || isNoAnswer(settlement.result)) return undefined;
+    if (sessions === undefined || settlement.kind !== 'result' || isNoAnswer(settlement.result) || isWithheld(settlement.result)) return undefined;
+    const { scores, unscreened } = settlement.found ?? {};
+    const found = { ...(scores === undefined ? {} : { scores }), ...(unscreened === undefined ? {} : { unscreened }) };
     const late = joinedAt === undefined || now < joinedAt || now - joinedAt > REJOIN_AFTER_MS;
-    return sessions.checksAnswers || late ? { names: personOf(call), change: { ...reachOf(call), ...settlement.found }, completed } : undefined;
+    return sessions.checksAnswers || late ? { names: personOf(call), change: { ...reachOf(call), ...found }, completed } : undefined;
   };
 
   /**
@@ -1176,7 +1207,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const answer = Promise.race([ended, slow]).then((landed) => {
       clearTimeout(timer);
       if (landed === true) return result;
-      sessions?.withheld?.(landed === 'slow' ? 'slow' : 'failed', call);
+      tell(() => sessions?.withheld?.(landed === 'slow' ? 'slow' : 'failed', call));
       return fixed(ruleOf(call.tool)?.sideEffects === 'none' ? QUOTA_TEXTS.withheldNoEffects : QUOTA_TEXTS.withheld, call.decisionId);
     });
     return { answer, ended };
@@ -1200,11 +1231,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     joinedAt?: number,
   ): Reserved['settle'] => {
     const note =
-      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[], toolError = false) =>
+      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[], toolError = false, scores?: Readonly<Record<string, number>>) =>
       (): EvidenceRecord =>
         evidence(ring, {
           phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash, outcome, rule, planId, now,
           facts: factsOf(ring, call),
+          scores,
           ...(also === undefined ? {} : { also }),
           ...(toolError ? { toolError } : {}),
         });
@@ -1259,8 +1291,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         const result = await kept(settlement.result);
         const change = (op: OperationRecord): OperationRecord | undefined => (mine(op) ? { ...op, status: failed ? 'failed' : 'completed', result, keepUntil: settled } : undefined);
         const usage = (): UsageChange => (failed ? 'release' : 'keep');
-        const completed = note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now, undefined, toolErrorOf(settlement.result));
-        const session = sessionPart(call, settlement, joinedAt, now, completed);
+        const { found } = settlement;
+        const completed = note(
+          'completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now, found?.rules, toolErrorOf(settlement.result), highestScores(found?.scores),
+        );
+        const session = sessionPart(call, settlement, joinedAt, now, () => fitted(completed(), 'denied'));
         if (session !== undefined) {
           const waiting = answerOnDisk(call, settlement.result, { opKey, change, usage, now, drop: settledAway, session });
           answer(await waiting.answer);
@@ -1356,11 +1391,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // 2026-12-19): the one stage 6 found usable, set on the call once the plan check and the rolling caps passed. A
     // tool without a rulebook entry never has one, so an enforce call on this path still names none.
     const planId = call.plan?.id ?? null;
-    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean; readonly rule?: string }): EvidenceRecord =>
+    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown; readonly toolError?: boolean; readonly rule?: string; readonly also?: readonly string[] | undefined; readonly scores?: Readonly<Record<string, number>> | undefined }): EvidenceRecord =>
       evidence(ring, {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
         outcome: 'allow', planId, now, facts: watch?.wouldBe?.stage === 'arguments' ? null : factsOf(ring, call), ...args,
-        // Stage 7's scores belong to the call's `authorized` record, not to its `completed` (hook point for 21C).
+        // Stage 7's scores belong to the call's `authorized` record; its `completed` has the answer's own.
         ...(phase === 'authorized'
           ? {
               scores: call.scores,
@@ -1398,8 +1433,14 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         const toolError = settlement.kind === 'result' && settlement.result.isError === true && !isNoAnswer(settlement.result);
         const unsent = settlement.kind === 'result' && isNotSent(settlement.result) !== undefined;
         const now = clock();
-        const completed = record('completed', now, { ...(toolError ? { toolError } : {}), ...(unsent ? { rule: 'call.not_sent' } : {}) });
-        const session = sessionPart(call, settlement, joinedAt, now, () => completed);
+        // The settlement has no rule of its own on this path, so the hook's first one leads.
+        const [first, ...also] = (settlement.kind === 'result' ? settlement.found?.rules : undefined) ?? [];
+        const completed = record('completed', now, {
+          ...(toolError ? { toolError } : {}),
+          ...(unsent ? { rule: 'call.not_sent' } : first === undefined ? {} : { rule: first, also }),
+          ...(settlement.kind === 'result' ? { scores: highestScores(settlement.found?.scores) } : {}),
+        });
+        const session = sessionPart(call, settlement, joinedAt, now, () => fitted(completed, 'denied'));
         if (session !== undefined && settlement.kind === 'result') {
           return answerOnDisk(call, settlement.result, { opKey: undefined, change: () => undefined, usage: () => 'keep', now, session }).answer;
         }
@@ -1762,7 +1803,14 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return end !== undefined && decisionUnavailable(end.conflict) ? 'unavailable' : false;
   };
 
+  const sessionNow = async (call: StagedCall): Promise<SessionView | undefined> => {
+    const read = await readPerson(personOf(call));
+    // Joined again, as its settlement will be: a session that ended while the tool ran shows this call all the same.
+    return read.kind === 'read' ? sessionView(joinSession(read, reachOf(call)).record, read.now) : undefined;
+  };
+
   return {
+    ...(sessions === undefined ? {} : { sessionNow }),
     hooks: Object.freeze({
       reconcile,
       usage,

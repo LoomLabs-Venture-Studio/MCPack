@@ -1,0 +1,119 @@
+/**
+ * What a gate does with a tool's answer while sessions are in use (21C contracts §1.4, §5.3, §6.5): the one copy, the
+ * response hook on it, the counts of `metrics().responses` and the operator's lines. Direct calls only; runs on approval
+ * come later, and so does the switch: no public entry point sets sessions up yet.
+ *
+ * Nothing here changes, delays past its limit or loses an answer, whatever the hook, a count or the log does. No text
+ * from an answer is in a count or a line.
+ *
+ * @since v2.0 (Phase 21)
+ */
+import { isCallToolResult } from '@modelcontextprotocol/server';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { isNoAnswer, isWithheld } from '../backend.js';
+import type { SessionView } from '../contracts.js';
+import { jsonForDisplay } from '../display.js';
+import type { MCPackMetrics } from '../metrics.js';
+import type { SessionUse } from '../pipeline/reserve.js';
+import type { AnswerCheck, Settlement, StagedCall } from '../pipeline/stages.js';
+import { copyAnswer } from './projection.js';
+import { inTime, runResponseHook, TIME_UP, uncheckedAnswer } from './response.js';
+import type { RespondingEngine, ResponseCheck } from './response.js';
+
+/** An operator line of each kind is printed at most this often, on the steady clock. */
+export const ANSWER_LINE_MS = 60_000;
+
+/** @since v2.0 (Phase 21) */
+export interface AnswerOptions {
+  /** The engine with the hook; undefined when only labels or session conditions are in use: then no answer is copied or checked. */
+  readonly engine: RespondingEngine | undefined;
+  /** The person's session now, with this call's tool; undefined when it can't be read. */
+  sessionNow(call: StagedCall): Promise<SessionView | undefined>;
+  log(line: string): void;
+}
+
+/** @since v2.0 (Phase 21) */
+export interface Answers {
+  /** For the pipeline; undefined without the hook. */
+  readonly check: AnswerCheck | undefined;
+  /** For the quotas. */
+  readonly use: SessionUse;
+  metrics(): NonNullable<MCPackMetrics['responses']>;
+  /** The end of shutdown's step 2: a check that runs ends as `response_timeout`, and so does every later one, without the hook. */
+  endChecks(): void;
+}
+
+/** @since v2.0 (Phase 21) */
+export function createAnswers({ engine, sessionNow, log }: AnswerOptions): Answers {
+  const counts = { checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 };
+  const printed = new Map<string, number>();
+  const say = (kind: string, line: string): void => {
+    const now = performance.now();
+    if (now - (printed.get(kind) ?? -Infinity) < ANSWER_LINE_MS) return;
+    printed.set(kind, now);
+    try {
+      log(line);
+    } catch {
+      // A log that throws changes nothing.
+    }
+  };
+
+  /** The checks that run, each by what ends it. */
+  const running = new Set<() => void>();
+  let ended = false;
+
+  const checkOnce = async (hook: RespondingEngine, call: StagedCall, copy: CallToolResult | undefined): Promise<ResponseCheck> => {
+    if (call.context === undefined) return uncheckedAnswer('response_skipped');
+    if (copy === undefined) return uncheckedAnswer('response_error');
+    try {
+      // A limit of its own, so that a journal that can't be read doesn't hold the answer; it isn't part of the hook's time.
+      const session = ended ? TIME_UP : await inTime(sessionNow(call), running);
+      if (ended || session === TIME_UP) return uncheckedAnswer('response_timeout');
+      if (session === undefined) return uncheckedAnswer('response_error');
+      return await runResponseHook(hook, { ...call.context, session }, copy, running);
+    } catch {
+      return uncheckedAnswer('response_error');
+    }
+  };
+
+  const checkAndCount = async (hook: RespondingEngine, call: StagedCall, result: CallToolResult, copy: CallToolResult | undefined): Promise<Settlement> => {
+    const { scores, rules, unscreened } = await checkOnce(hook, call, copy);
+    if (unscreened === undefined) counts.checked += 1;
+    else {
+      counts.unscreened += 1;
+      say('unscreened', `MCPack: an answer couldn't be checked (${unscreened}, tool ${jsonForDisplay(call.tool)}); rules on unscreened answers apply to that person for up to 48 hours.`);
+    }
+    return { kind: 'result', result: copy ?? result, found: { scores, rules, ...(unscreened === undefined ? {} : { unscreened }) } };
+  };
+
+  return Object.freeze({
+    check:
+      engine === undefined
+        ? undefined
+        : (call: StagedCall, result: CallToolResult) => {
+            // MCPack's own answers, known by identity. Nobody else holds them, so they need no copy.
+            if (isNoAnswer(result) || isWithheld(result)) return undefined;
+            // Taken at once, before the tool's code runs again. A copy that isn't a tool's answer any more is none.
+            const copy = copyAnswer(result);
+            return checkAndCount(engine, call, result, isCallToolResult(copy) ? copy : undefined);
+          },
+    use: Object.freeze({
+      checksAnswers: engine !== undefined,
+      withheld: (why: 'failed' | 'slow', call: StagedCall) => {
+        counts[why === 'slow' ? 'withheldSlow' : 'withheldFailed'] += 1;
+        const reason = why === 'slow' ? 'not on disk after 10 seconds' : 'the journal failed';
+        say('withheld', `MCPack: an answer was withheld (${reason}, tool ${jsonForDisplay(call.tool)}, decision ${call.decisionId}).`);
+      },
+      unreadable: (error: unknown) => {
+        // The kind of error only: its message may quote what was read.
+        const kind = error instanceof Error ? error.name : typeof error;
+        say('unreadable', `MCPack: a person's session couldn't be read, though the journal works (${jsonForDisplay(kind)}); calls and answers that need it are refused or withheld.`);
+      },
+    }),
+    metrics: () => ({ ...counts }),
+    endChecks: () => {
+      ended = true;
+      for (const stop of [...running]) stop();
+    },
+  });
+}
