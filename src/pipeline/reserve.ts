@@ -118,7 +118,8 @@ import type {
 } from '../state/store.js';
 import { JournalFailedError } from '../journal/fileops.js';
 import { parseKeyedDigest } from '../journal/format.js';
-import { D9_CAUSE_RULES, decisionUnavailable, evidenceUnavailable, rejectionConflict as rejectedWith } from '../evidence/buffer.js';
+import { D9_CAUSE_RULES, decisionUnavailable, evidenceUnavailable, refusedForGood, rejectionConflict as rejectedWith } from '../evidence/buffer.js';
+import type { RefusedForGood } from '../evidence/buffer.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
 import { enforceView, MAX_RESERVE_ATTEMPTS, onceFor } from './stages.js';
@@ -389,7 +390,8 @@ export interface Quotas {
    * long as another writer's batch comes first. False when `change` or
    * `extra` declines, or the batch can't commit; `'unavailable'` when the journal
    * couldn't take it (a D9 cause, a newer generation, a durable wait that timed
-   * out, a failed journal). `throughTimeouts` (a run's own settlement, which
+   * out, a failed journal); the conflict itself when the journal refuses what is
+   * in the batch, which trying again doesn't change. `throughTimeouts` (a run's own settlement, which
    * nobody waits for): a durable wait that timed out doesn't end it; once the
    * batch has landed it is done, and once it has lost it is tried again.
    */
@@ -400,7 +402,7 @@ export interface Quotas {
     usage(before: OperationRecord): UsageChange;
     extra(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
     readonly now: number;
-  }): Promise<boolean | 'unavailable'>;
+  }): Promise<boolean | 'unavailable' | RefusedForGood>;
   /**
    * Release an `uncertain` operation's usage (an operator action, recorded as
    * evidence with the operator's keyed digest). False when there is no such
@@ -1759,7 +1761,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       return rejectedWith(error) === 'journal_failed' ? 'unavailable' : false;
     }
     if (end?.kind === 'landed') return true;
-    return end !== undefined && decisionUnavailable(end.conflict) ? 'unavailable' : false;
+    if (end === undefined) return false;
+    return decisionUnavailable(end.conflict) ? 'unavailable' : refusedForGood(end.conflict) ? end.conflict : false;
   };
 
   return {

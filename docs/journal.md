@@ -521,7 +521,7 @@ Changing the active content key, the principal key or the hash method is a **swi
    After a switch a person's carried counters still count against the admission limits and the creation rate, and the bucket the new key's record keeps is the lowest of the two. A compaction drops a counter the carried list doesn't name.
 4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
 
-A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request (a finished hold without one, or one an earlier content-key change left behind, keeps its old pseudonym), and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup. Otherwise the content, principal and request keys can change in any order, together or one start after another.
+A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request (a finished hold without one, or one an earlier content-key change left behind, keeps its old pseudonym), and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Settle your dead letters before you change the principal key: one whose retention has ended keeps its old pseudonym, and can't be settled afterwards. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup. Otherwise the content, principal and request keys can change in any order, together or one start after another.
 
 ### Which key changes cost a record
 

@@ -1376,7 +1376,7 @@ describe('the sweep and an execution past its deadline (19-FIX-duties I-2)', () 
   };
 
   /** The run's own settlement at its handler timeout (`src/approvals/run.ts`, a tool with side effects): the operation and the execution in one batch. */
-  const timeoutSettles = (f: HoldFixture, run: Running): Promise<boolean | 'unavailable'> =>
+  const timeoutSettles = (f: HoldFixture, run: Running): ReturnType<HoldFixture['quotas']['settleOperation']> =>
     f.quotas.settleOperation({
       opKey: run.opKey,
       now: f.now(),

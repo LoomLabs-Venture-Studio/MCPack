@@ -73,7 +73,7 @@ import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { DEFAULT_HASH_ALG } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
-import { escapeForDisplay } from '../display.js';
+import { escapeForDisplay, jsonForDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
 import { actionKeyOf, decidingIndex, finalTimes, requestKeyOf, resultKeyOf, fittingArgHash } from '../holds/hold-store.js';
 import type {
@@ -91,7 +91,9 @@ import type { LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, requesterOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
-import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
+import { decisionUnavailable, refusedForGood, rejectionConflict } from '../evidence/buffer.js';
+import type { RefusedForGood } from '../evidence/buffer.js';
+import { parseKeyedDigest } from '../journal/format.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
@@ -241,6 +243,15 @@ export const DEAD_LETTER_PAGE = 50;
 export const DEAD_LETTER_PAGE_MAX = 100;
 /** Compare-and-set passes of one action before it gives up, as for a decision. */
 export const DEAD_LETTER_ATTEMPTS = 128;
+
+/**
+ * The operator line of a settlement the journal refuses for what is in it. `replacedKey`: the principal key the hold
+ * names its caller under, when that is no longer the active one, which is then why.
+ */
+export function settleRefusedLine(tool: string, conflict: RefusedForGood, replacedKey?: string): string {
+  const why = replacedKey === undefined ? '' : `: it names the caller under the principal key "${replacedKey}", which has been replaced`;
+  return `MCPack: a dead letter of ${jsonForDisplay(tool)} can't be settled: the journal refuses the record (${conflict})${why}. Trying again doesn't help.`;
+}
 
 /** The answer when the journal can't take an action (D9, a newer generation, an unresolved commit): the hold is unchanged. */
 const JOURNAL_UNAVAILABLE: DeadLetterActionResponse = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
@@ -707,6 +718,18 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
   };
 
   /**
+   * A settlement the journal refuses for what is in it: answered at once, since a new try gets the same answer, with one
+   * operator line. No refusal says that a record is invalid, so that one is an error, as for any batch the store refuses.
+   */
+  const cantSettle = async (ctx: Context & { readonly read: DeadHold }, conflict: RefusedForGood): Promise<DeadLetterActionResponse> => {
+    const { tool, principalKey } = ctx.read.record;
+    const named = parseKeyedDigest(principalKey)?.keyId;
+    console.warn(settleRefusedLine(tool, conflict, conflict === 'record_invalid' && named !== holds.principalKey().active.id ? named : undefined));
+    if (conflict === 'record_invalid') throw new Error('MCPack: the action could not be recorded: the state store refused it.');
+    return refused('record_too_large', 'record_too_large', ctx);
+  };
+
+  /**
    * Settle one execution: the hold, the execution's operation and its usage,
    * the action log and the records, in one compare-and-set batch. Undefined
    * when the hold or the operation moved meanwhile: act again from a fresh read.
@@ -756,6 +779,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       if (committed.ok) return { ok: true, status: next.status };
       if (committed.conflict.startsWith('version:')) return undefined;
       if (decisionUnavailable(committed.conflict)) return JOURNAL_UNAVAILABLE;
+      if (refusedForGood(committed.conflict)) return cantSettle(ctx, committed.conflict);
       throw new Error('MCPack: the action could not be recorded: the state store refused it.');
     }
     // An uncertain execution's operation is still reserved (they change together, and nothing but
@@ -771,6 +795,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       extra: async () => ((await asDecided(key, version)) && (await asDecided(actionKeyOf(key), log.version)) ? parts : undefined),
     });
     if (ok === 'unavailable') return JOURNAL_UNAVAILABLE;
+    if (typeof ok === 'string') return cantSettle(ctx, ok);
     return ok ? { ok: true, status: next.status } : undefined;
   };
 

@@ -271,6 +271,14 @@ rulebook: {
 
 Each action carries the hold's `statementDigest` and the execution it acts on: a digest that no longer matches is refused (`stale_statement`), and so is an execution that is no longer the one to act on (`stale_execution`). The `DeadLetterView` (the request, the caller, the execution history and the idempotency key) is served only to the tool's dead-letter roles, in their tenant.
 
+When the journal refuses a settlement for what is in its record, trying again doesn't help. The answer comes at once: `record_too_large` when it is too large, otherwise 503 `unavailable` (`handle.approvals.act` rejects). The hold stays as it was, and MCPack says why on stderr:
+
+```
+MCPack: a dead letter of "issue_refund" can't be settled: the journal refuses the record (record_invalid): it names the caller under the principal key "p1", which has been replaced. Trying again doesn't help.
+```
+
+That one is a dead letter whose stored request was already gone when [the principal key changed](journal.md#switching-keys-or-the-hash-method).
+
 ## Hold events
 
 ### Configuration

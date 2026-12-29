@@ -2067,6 +2067,40 @@ describe('an operator action the journal can not take answers journal_unavailabl
     expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
   });
 
+  // With and without the execution's operation record: the settlement goes through the quotas, or is the hold's alone.
+  it.each([
+    ['record_too_large', true],
+    ['batch_too_large', true],
+    ['record_too_large', false],
+    ['batch_too_large', false],
+  ] as const)('%s (operation kept: %s): a settlement the journal refuses for its size is tried once, answered record_too_large (413) and recorded; the operator is told', async (cause, kept) => {
+    let tried = 0;
+    const f = fixture({
+      wrap: (memory) =>
+        around(memory, async (batch) => {
+          if (!armed.on || !Object.keys(batch.put).some((k) => k.startsWith('hold/'))) return undefined;
+          tried += 1;
+          return { ok: false, conflict: cause };
+        }),
+    });
+    const { holdId } = await f.deadLetter();
+    const before = await f.record(holdId);
+    if (!kept) await f.memory.commit({ put: { [before.executions[0]!.opKey]: null } });
+    await f.fresh();
+    armed.on = true;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'record_too_large' });
+      expect(tried).toBe(1);
+      expect(warn.mock.calls).toEqual([[`MCPack: a dead letter of "issue_refund" can't be settled: the journal refuses the record (${cause}). Trying again doesn't help.`]]);
+      expect(await f.fresh('dead_letter')).toEqual([expect.objectContaining({ outcome: 'deny', rulesFired: ['record_too_large'], holdId })]);
+      expect((await route(f, holdId, { action: 'settle_done' })).status).toBe(413);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await f.record(holdId)).toEqual(before);
+  });
+
   it('a refusal that only writes evidence is still written by a superseded copy', async () => {
     const f = fixture({ wrap: failing('superseded') });
     const { holdId } = await f.deadLetter();

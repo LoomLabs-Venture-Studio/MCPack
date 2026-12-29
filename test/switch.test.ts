@@ -14,6 +14,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { settleRefusedLine } from '../src/approvals/dead-letter.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { readStartupAnchor } from '../src/evidence/checkpoint.js';
@@ -466,6 +467,39 @@ describe('dead letters across a switch', () => {
     expect((await g.record(second, ring(C1)))!.status).toBe('completed');
     await g.close();
     void holdKeyOf;
+  });
+
+  // The record names the caller under the replaced key, which the journal refuses (ADR-004 decision 9), and nothing left
+  // says who that was. How such a hold is settled is open; until then the operator hears why, once, and nothing is retried.
+  it.each([
+    ['settle_done', OPS, { action: 'settle_done', resultRef: 'ref-1' }],
+    ['settle_not_done, an override', LEAD, { action: 'settle_not_done', reason: 'the processor shows no charge' }],
+  ] as const)('a dead letter past its retention, swept, then a principal-key switch: %s is refused at once with the cause, not retried as a hold that moved', async (_, operator, action) => {
+    const h = await home();
+    const rulebook = { ...RULEBOOK_GATE, tools: { ...RULEBOOK_GATE.tools, issue_refund: { ...RULEBOOK_GATE.tools['issue_refund'], deadLetter: { role: 'ops', overrideRole: 'lead' } } } } as Rulebook;
+    let g = await startGate(h, { keys: before(), rulebook });
+    const holdId = await g.deadLetter();
+    g.advance(8 * DAY);
+    await g.sweep();
+    await g.close();
+    g = await startGate(h, { keys: principalSwitched(), rulebook });
+    expect(g.switched).toMatchObject({ recomputed: 0, notRecomputed: 1 });
+    const was = await g.record(holdId);
+    const commit = vi.spyOn(g.store, 'commit');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(g.act(operator, holdId, action)).rejects.toThrow('MCPack: the action could not be recorded: the state store refused it.');
+      expect(warn.mock.calls).toEqual([[settleRefusedLine('issue_refund', 'record_invalid', 'p1')]]);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(commit.mock.calls.filter(([batch]) => Object.keys(batch.put).some((k) => k.startsWith('hold/')))).toHaveLength(1);
+    commit.mockRestore();
+    expect(await g.record(holdId)).toEqual(was);
+    await g.close();
+    const { chain, verifyExit, verifyErr } = await journalEvidence(h, before());
+    expect(chain).toMatchObject({ ok: true, setting: { principalKeyId: 'p2' } });
+    expect([verifyExit, verifyErr]).toEqual([0, '']);
   });
 
   it("a dead letter whose usage windows ended before a content-key switch is settled as not done: only what still counts is given back, once", async () => {
