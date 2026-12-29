@@ -620,6 +620,7 @@ describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/
   /** Each declaration the elsewhere blocks hold, by name, with its text and every block that holds it. */
   const shownWhole = new Map<string, string[]>();
   const unnamed: string[] = [];
+  const overloadsIn = new Map<string, number>();
   for (const [index, block] of elsewhereBlocks.entries()) {
     const file = ts.createSourceFile('block.ts', block, ts.ScriptTarget.Latest, true);
     if (file.statements.length === 0) unnamed.push(`elsewhere block ${index + 1} declares nothing`);
@@ -629,7 +630,12 @@ describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/
         unnamed.push(`elsewhere block ${index + 1}: a statement that declares no name`);
         continue;
       }
-      shownWhole.set(name, [...(shownWhole.get(name) ?? []), contractText(block, statement, file)]);
+      const text = contractText(block, statement, file);
+      const before = shownWhole.get(name) ?? [];
+      // A function's overloads stand together in one block and are one declaration.
+      const overload = ts.isFunctionDeclaration(statement) && overloadsIn.get(name) === index;
+      shownWhole.set(name, overload ? [`${before[0]!}\n${text}`] : [...before, text]);
+      overloadsIn.set(name, index);
     }
   }
   const shownMembers = membersBlocks.flatMap(({ symbol, paths }) => paths.map((path) => [symbol, ...path].join('.')));
@@ -648,6 +654,13 @@ describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/
     const problems: string[] = [];
     for (const [name, [shown]] of shownWhole) {
       const found = elsewhere.get(name) ?? [];
+      // An overloaded function: its signatures without a body, in one file, are what callers see.
+      const signatures = found.filter((d) => ts.isFunctionDeclaration(d.statement) && d.statement.body === undefined);
+      if (signatures.length > 0 && found.every((d) => d.path === signatures[0]!.path && ts.isFunctionDeclaration(d.statement))) {
+        const joined = signatures.map((d) => contractText(d.text, d.statement, d.file)).join('\n');
+        if (normalise(shown!) !== normalise(joined)) problems.push(`${name}: differs from ${signatures[0]!.path}`);
+        continue;
+      }
       if (found.length !== 1) {
         problems.push(`${name}: ${found.length === 0 ? 'no exported declaration in src/ outside contracts.ts' : `declared in ${found.map((d) => d.path).join(', ')}`}`);
         continue;

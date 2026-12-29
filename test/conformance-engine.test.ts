@@ -55,8 +55,8 @@ describe('the package (draft §3.1)', () => {
     expect(PKG.exports['./conformance']).toEqual({ types: './dist/conformance/index.d.ts', import: './dist/conformance/index.js' });
   });
 
-  it('SUITE_VERSION is 1 and CONTRACTS is adr004-v1, typed number and string (D-20-07)', () => {
-    expect(SUITE_VERSION).toBe(1);
+  it('SUITE_VERSION is 2 and CONTRACTS is adr004-v1, typed number and string (D-20-07)', () => {
+    expect(SUITE_VERSION).toBe(2);
     expect(CONTRACTS).toBe('adr004-v1');
     expectTypeOf(SUITE_VERSION).toEqualTypeOf<number>();
     expectTypeOf(CONTRACTS).toEqualTypeOf<string>();
@@ -242,7 +242,7 @@ describe('the report (draft §3.2, open item 2)', () => {
       check('C', 'advisory', () => { order.push('C'); return { status: 'fail', message: 'advisory only' }; }),
     ]);
     expect(order).toEqual(['A', 'B', 'C']);
-    expect(report).toMatchObject({ suiteVersion: 1, contracts: 'adr004-v1', kind: 'risk_engine', subject: 'e@1', ok: true, notChecked: [] });
+    expect(report).toMatchObject({ suiteVersion: 2, contracts: 'adr004-v1', kind: 'risk_engine', subject: 'e@1', ok: true, notChecked: [] });
     expect(report.results.map((r) => [r.id, r.level, r.status])).toEqual([['A', 'required', 'pass'], ['B', 'required', 'skip'], ['C', 'advisory', 'fail']]);
     expect(report.results[0]!.measurements).toEqual({ p99Ms: 1.23456 });
     for (const r of report.results) expect(Math.round(r.ms * 1000) / 1000).toBe(r.ms);
@@ -274,7 +274,7 @@ describe('the report (draft §3.2, open item 2)', () => {
     ]);
     const lines = formatReport(report).split('\n');
     expect(lines).toHaveLength(5);
-    expect(lines[0]).toBe('evil\\u{202e}engine@1: not ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(lines[0]).toBe('evil\\u{202e}engine@1: not ok (risk_engine; conformance suite 2, adr004-v1)');
     expect(lines[1]).toMatch(/^FAIL {8}F1 determinism, required, [\d.]+ ms: context 3: bad\\u\{200b\}thing$/);
     expect(lines[2]).toMatch(/^NOT CHECKED S3 determinism, required, [\d.]+ ms: no fault hook$/);
     expect(lines[3]).toMatch(/^PASS {8}D1 determinism, required, [\d.]+ ms$/);
@@ -293,8 +293,8 @@ const failing = (report: ConformanceReport): string[] => report.results.filter((
 const result = (report: ConformanceReport, id: string): CheckResult => report.results.find((r) => r.id === id)!;
 const statuses = (report: ConformanceReport): Record<string, string> => Object.fromEntries(report.results.map((r) => [r.id, r.status]));
 
-const ORDER = ['D1', 'D2', 'D3', 'D5', 'D4', 'F1', 'F2', 'F3', 'F4', 'F5', 'PD1', 'PD2', 'PD3', 'PF1', 'PF2', 'PF3'];
-const ADVISORY = ['D4', 'D5', 'F4', 'F5'];
+const ORDER = ['D1', 'D2', 'D3', 'D5', 'D4', 'F1', 'F2', 'F3', 'F4', 'F5', 'PD1', 'PD2', 'PD3', 'PF1', 'PF2', 'PF3', 'RD1', 'RD2', 'RF1', 'RF2', 'RF3', 'RF4'];
+const ADVISORY = ['D4', 'D5', 'F4', 'F5', 'RF3'];
 
 /**
  * A variant of the sample engine with some members replaced. Like the sample
@@ -330,7 +330,7 @@ const SAMPLE_MUST_NOT_ALLOW_PLANS = [
 describe('checkRiskEngine: the reference engines (ROADMAP SC1)', () => {
   it('the package entry exports exactly §3.2\'s names', () => {
     expect(Object.keys(conformance).sort()).toEqual([
-      'CONTRACTS', 'SUITE_VERSION', 'callContext', 'checkCheckpointStore', 'checkEvidenceSink', 'checkRiskEngine', 'formatReport', 'planContext',
+      'CONTRACTS', 'SUITE_VERSION', 'callContext', 'checkCheckpointStore', 'checkEvidenceSink', 'checkRiskEngine', 'formatReport', 'planContext', 'responseContext',
       'sampleEvidenceRecords',
     ]);
   });
@@ -351,7 +351,7 @@ describe('checkRiskEngine: the reference engines (ROADMAP SC1)', () => {
       roles: ['lead', 'owner'], mustNotAllow: SAMPLE_MUST_NOT_ALLOW, mustNotAllowPlans: SAMPLE_MUST_NOT_ALLOW_PLANS, repeats: 3, seed: 7, label: 'mine',
     });
     expect(full).toMatchObject({ subject: 'mine', ok: true, notChecked: [] });
-    expect(Object.values(statuses(full)).every((s) => s === 'pass')).toBe(true);
+    expect(Object.entries(statuses(full)).filter(([id]) => !/^R[DF]/.test(id)).every(([, s]) => s === 'pass')).toBe(true);
   });
 
   it('the built-in rule engine over RE-5\'s corpus: ok, nothing unchecked; the plan checks don\'t apply', async () => {
@@ -363,6 +363,7 @@ describe('checkRiskEngine: the reference engines (ROADMAP SC1)', () => {
       F4: 'pass',
       F5: 'pass',
       PD1: 'skip', PD2: 'skip', PD3: 'skip', PF1: 'skip', PF2: 'skip', PF3: 'skip',
+      RD1: 'skip', RD2: 'skip', RF1: 'skip', RF2: 'skip', RF3: 'skip', RF4: 'skip',
     });
     expect(result(report, 'PD1').message).toBe('not run: the engine has no evaluatePlan');
     // Only the built-in engine may fire core's rule IDs: a copy with its name and version fails F1.
@@ -633,7 +634,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
   it('formatReport escapes a BiDi control in an engine\'s name', async () => {
     const report = await checkRiskEngine(createSampleEngine({ name: 'evil\u202eengine' }), { contexts: [callContext()], plans: [planContext()] });
     const text = formatReport(report);
-    expect(text.split('\n')[0]).toBe('evil\\u{202e}engine@1.0.0: ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(text.split('\n')[0]).toBe('evil\\u{202e}engine@1.0.0: ok (risk_engine; conformance suite 2, adr004-v1)');
     expect(text).not.toContain('\u202e');
     expect(text.split('\n')).toHaveLength(1 + ORDER.length);
   });

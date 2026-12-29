@@ -173,6 +173,20 @@ export interface ReadOptions {
 }
 
 /**
+ * One key as {@link StateStore.getMany} read it. **[INTERNAL]**
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface KeyRead {
+  /** What `expect` must name for this key; 0 when it is absent. */
+  readonly version: number;
+  /** Undefined when it is absent. */
+  readonly value: unknown;
+  /** This copy wrote what was read, an absence (a deletion) included, and it isn't on disk yet: it may never be. */
+  readonly queued: boolean;
+}
+
+/**
  * Options of {@link StateStore.scan} (D-19-16): `fresh` and `onDisk` as in
  * {@link ReadOptions}.
  *
@@ -234,6 +248,13 @@ export interface StateStore {
   open(): Promise<RecoveryReport>;
   /** May be one catch-up behind other copies; `fresh` catches up first. A stale read can only make a later commit conflict. */
   get<T>(key: string, opts?: ReadOptions): Promise<Versioned<T> | undefined>;
+  /**
+   * Several state keys at one instant, in the order given: after at most one catch-up, and with nothing in between, so a
+   * batch that moves a value from one key to another is seen whole or not at all. `fresh` as in {@link get}; without it,
+   * a miss catches up first, as there. A copy whose journal failed answers what it has, as there: only a commit tells.
+   * It refuses the keys of evidence records and outbox entries. @since v2.0 (Phase 21)
+   */
+  getMany(keys: readonly string[], opts?: Pick<ReadOptions, 'fresh'>): Promise<readonly KeyRead[]>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
   /** `timeoutMs`: how long a durable store may wait for its write lock and queued batches before it stops waiting, releases what it can and returns (20-RV-10: the shutdown's time left); default the store's own bound. */

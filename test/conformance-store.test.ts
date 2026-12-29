@@ -135,7 +135,7 @@ describe('checkCheckpointStore: the references pass (SC1)', () => {
     expect(statusOf(report, 'R4')).toMatchObject({ status: 'skip', message: "doesn't apply to a local store, which has no credentials" });
     expect(files.refused.count).toBeGreaterThanOrEqual(2);
     expect(files.refused.torn).toBe(1);
-    expect(formatReport(report).split('\n')[0]).toBe('local checkpoint store: ok (checkpoint_store; conformance suite 1, adr004-v1)');
+    expect(formatReport(report).split('\n')[0]).toBe('local checkpoint store: ok (checkpoint_store; conformance suite 2, adr004-v1)');
   });
 
   it('a local store in memory passes too', async () => {

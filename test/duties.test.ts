@@ -1933,6 +1933,7 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
       durability: 'durable',
       sharing: 'host',
       open: async () => ({ status: 'clean', headSeq: 0 }) as never,
+      getMany: async () => [],
       get: async <T>(key: string) => {
         if (holds.has(key)) return { version: 1, value: holds.get(key) } as Versioned<T>;
         return undefined;
@@ -2000,6 +2001,7 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
       durability: 'durable',
       sharing: 'host',
       open: async () => ({ status: 'clean', headSeq: 0 }) as never,
+      getMany: async () => [],
       get: async <T>(key: string) => (holds.has(key) ? ({ version: 1, value: holds.get(key) } as Versioned<T>) : (state.get(key) as Versioned<T> | undefined)),
       commit: async (batch) => {
         commits.push(batch);

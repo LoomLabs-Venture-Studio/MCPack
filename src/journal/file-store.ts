@@ -127,13 +127,14 @@ import { SampleWindow, round3 } from '../metrics.js';
 import type { MCPackMetrics } from '../metrics.js';
 import { createGateClock } from '../state/memory-store.js';
 import type { GateClock } from '../state/memory-store.js';
-import { buildGateEvidence, EVIDENCE_PREFIX, evidenceKey, OUTBOX_PREFIX, UNCHAINED } from '../state/records.js';
+import { assertStateKeys, buildGateEvidence, EVIDENCE_PREFIX, evidenceKey, OUTBOX_PREFIX, UNCHAINED } from '../state/records.js';
 import type {
   CommitBatch,
   CommitOptions,
   CommitResult,
   EvidenceRecord,
   HashSetting,
+  KeyRead,
   ReadOptions,
   RecoveryReport,
   ScanOptions,
@@ -1005,6 +1006,13 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (entry === undefined) return undefined;
     return (entry.read ??= deepFreeze({ version: entry.version, value: entry.value }));
   };
+
+  /** State keys at one instant ({@link StateStore.getMany}): no `await` between them. */
+  const readStates = (keys: readonly string[]): readonly KeyRead[] =>
+    keys.map((key) => {
+      const entry = readState(key, false);
+      return Object.freeze({ version: entry?.version ?? 0, value: entry?.value, queued: pending.has(key) });
+    });
 
   const read = async (key: string, onDisk = false): Promise<Versioned<unknown> | undefined> => {
     if (key.startsWith(EVIDENCE_PREFIX)) return readEvidence(key);
@@ -2486,6 +2494,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       // another copy just approved, a hold it just made), so a miss catches up first: one stat when nothing is new.
       await catchUp();
       return (await read(key, opts?.onDisk)) as Versioned<T> | undefined;
+    },
+    async getMany(keys: readonly string[], opts?: Pick<ReadOptions, 'fresh'>): Promise<readonly KeyRead[]> {
+      ensureOpen();
+      assertStateKeys(keys);
+      const found = opts?.fresh === true ? undefined : readStates(keys);
+      if (found?.every((key) => key.version !== 0) === true) return found;
+      await catchUp();
+      return readStates(keys);
     },
     commit,
     commitQueued,
