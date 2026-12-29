@@ -791,7 +791,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const wall = input.journalIo?.wall;
   const journalClock = journalConfig === undefined ? undefined : createGateClock(wall === undefined ? {} : { wall });
   const journalSlot: JournalSlot = {
-    ...(journalConfig === undefined ? {} : { unreadableSessions: createUnreadableSessions(evidenceIo.log ?? ((line: string) => console.error(line))) }),
+    ...(journalConfig === undefined ? {} : { unreadableSessions: createUnreadableSessions(evidenceIo.log ?? ((line: string) => console.error(line)), (id) => contentKeySlot.principal?.byId(id) !== undefined) }),
   };
   const journalStore =
     journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);

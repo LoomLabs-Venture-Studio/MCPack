@@ -543,6 +543,8 @@ The time in the refusal is when the last of those sessions ends. It doesn't move
 
 **A session record that can't be read** (damaged, or edited by hand) refuses its person's calls, since nobody can say what they reached. The copy that holds the `sweep` duty deletes the record once it has seen it unchanged for 24 hours and a minute; then the person starts with an empty session. Another copy that takes the duty over, or a restart, begins that day anew. A compaction before then keeps the record. Each copy logs a line at startup, and the sweeping copy at most once an hour. The line has a count and names nobody.
 
+At startup such a record counts as a live session of its principal key when that key is loaded, so its person is refused and not forgotten. If that makes a start refuse a second key change, serve with the configuration from before that change until the record is deleted. When its key isn't loaded, it refuses no start, since with a lost key no copy could start any more to delete it. Then no call reads the record, its person starts with an empty session, and the line at startup adds: `Of these, under principal keys that aren't loaded: 1. Calls of those people aren't refused: they start with an empty session.`
+
 ### Which key changes cost a record
 
 In proxy mode, a start with [another tool server or credential](proxy.md#when-the-tool-server-or-its-credential-changes) ends every waiting hold and open plan, each with its own evidence record. After some key changes that record can't be made. The item is ended all the same, since a start that refused would refuse every time. It then has no record and no `hold.expired` event, and still counts toward its person's limits as an expired one does.

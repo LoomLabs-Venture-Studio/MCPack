@@ -35,18 +35,23 @@ export function sessionSpent(value: unknown, now: number): boolean {
 
 const spentAt = (record: SessionRecord, now: number): boolean => record.reset !== now && sessionEnded(record, now);
 
+/** The ID of the principal key that a session's name is made with. */
+const keyIdOf = (key: string): string | undefined => parseKeyedDigest(key.slice(SESSION_PREFIX.length))?.keyId;
+
 /** How often, at most, a running copy says that there are session records nobody can read. */
 const UNREADABLE_LINE_EVERY_MS = 3_600_000;
 
 /**
- * The operator line for session records that aren't ones MCPack writes **[DOCUMENTED]**: how many, never whose.
+ * The operator line for session records that aren't ones MCPack writes **[DOCUMENTED]**: how many, never whose, and how
+ * many of them no call reads, since the principal key in their name isn't loaded.
  *
  * @since v2.0 (Phase 21)
  */
-export function unreadableSessionsLine(count: number): string {
+export function unreadableSessionsLine(count: number, notLoaded = 0): string {
   return (
     `MCPack: warning: session records in the journal that can't be read: ${count}. Calls of the people they belong to are refused until the sweep ` +
-    'deletes the records, once it has seen them unchanged for 24 hours and a minute.'
+    'deletes the records, once it has seen them unchanged for 24 hours and a minute.' +
+    (notLoaded === 0 ? '' : ` Of these, under principal keys that aren't loaded: ${notLoaded}. Calls of those people aren't refused: they start with an empty session.`)
   );
 }
 
@@ -62,14 +67,22 @@ export interface UnreadableSessions {
   spent(found: ReadonlyMap<string, unknown>, now: number): ReadonlySet<string>;
 }
 
-/** `timer`: a steady clock in ms, for the line's hour. @since v2.0 (Phase 21) */
-export function createUnreadableSessions(log: (line: string) => void, timer: () => number = () => performance.now()): UnreadableSessions {
+/**
+ * `loaded`: whether a principal key with this ID is loaded. `timer`: a steady clock in ms, for the line's hour.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function createUnreadableSessions(log: (line: string) => void, loaded: (keyId: string) => boolean, timer: () => number = () => performance.now()): UnreadableSessions {
   let seen = new Map<string, { readonly value: unknown; readonly since: number }>();
   let told: number | undefined;
   const tell = (keys: readonly string[]): void => {
     if (keys.length === 0) return;
     told = timer();
-    log(unreadableSessionsLine(keys.length));
+    const read = keys.filter((key) => {
+      const id = keyIdOf(key);
+      return id !== undefined && loaded(id);
+    });
+    log(unreadableSessionsLine(keys.length, keys.length - read.length));
   };
   return Object.freeze({
     tell,
@@ -230,6 +243,10 @@ export interface SessionKeyCheck {
  * The one older principal key that live sessions still use, for `sessionNames`; undefined when there is none.
  * Checked at every start, before it writes anything (§6.3).
  *
+ * A record that isn't one MCPack writes counts as a live session of its key when that key is loaded, so that it is read,
+ * and its person refused, not forgotten; the earliest a sweep deletes it is a session's length from now. When its key
+ * isn't loaded it refuses nothing: with a lost key, no copy could start any more to delete it.
+ *
  * @throws When a live session's key isn't loaded, or has other bytes, and when live sessions need two older keys: with
  *   either, somebody's session would be lost without a word.
  * @since v2.0 (Phase 21)
@@ -238,20 +255,26 @@ export async function olderSessionKey(store: Pick<StateStore, 'scan'>, { ring, j
   type Users = { readonly id: string; count: number; until: number };
   const missing = new Map<string, Users>();
   const older = new Map<string, Users>();
-  for await (const [key, { value }] of store.scan(SESSION_PREFIX, { fresh: true })) {
-    const id = parseKeyedDigest(key.slice(SESSION_PREFIX.length))?.keyId;
-    const record = parseSession(value);
-    if (record === undefined) unreadable?.(key);
-    if (id === undefined || record === undefined) continue;
-    const live = reset === undefined ? record : lowerSession(record, reset);
-    if (live === null || sessionEnded(live, now)) continue;
-    const loaded = ring.byId(id)?.checkValue === live.keyCheck;
-    if (loaded && id === ring.active.id) continue;
-    const group = loaded ? older : missing;
+  const add = (group: Map<string, Users>, id: string, until: number): void => {
     const users = group.get(id) ?? { id, count: 0, until: 0 };
     group.set(id, users);
     users.count += 1;
-    users.until = Math.max(users.until, sessionEndsAt(live));
+    users.until = Math.max(users.until, until);
+  };
+  for await (const [key, { value }] of store.scan(SESSION_PREFIX, { fresh: true })) {
+    const id = keyIdOf(key);
+    const record = parseSession(value);
+    if (record === undefined) unreadable?.(key);
+    if (id === undefined) continue;
+    const held = ring.byId(id);
+    if (record === undefined) {
+      if (held !== undefined && id !== ring.active.id) add(older, id, sessionEndsAt({ lastActivity: now }));
+      continue;
+    }
+    const live = reset === undefined ? record : lowerSession(record, reset);
+    if (live === null || sessionEnded(live, now)) continue;
+    const loaded = held?.checkValue === live.keyCheck;
+    if (!loaded || id !== ring.active.id) add(loaded ? older : missing, id, sessionEndsAt(live));
   }
   const lastFirst = (users: Iterable<Users>): Users[] => [...users].sort((a, b) => b.until - a.until);
   const time = (ms: number): string => new Date(ms).toISOString();

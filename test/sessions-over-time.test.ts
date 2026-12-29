@@ -145,7 +145,7 @@ describe('SS-7: session records that nobody can read', () => {
   function sweeper(store: StateStore) {
     const log: string[] = [];
     const steady = { t: 0 };
-    const unreadable = createUnreadableSessions((line) => log.push(line), () => steady.t);
+    const unreadable = createUnreadableSessions((line) => log.push(line), (id) => id === 'p1', () => steady.t);
     return { log, steady, unreadable, sweep: (now: number) => sweepSessions(store, { now, unreadable }) };
   }
 
@@ -198,8 +198,11 @@ describe('SS-7: session records that nobody can read', () => {
     await store.commit(put([[keyOf('a'), damaged('a')], [keyOf('b'), damaged('b')]]));
     const { log, steady, sweep, unreadable } = sweeper(store);
     unreadable.tell([]);
-    unreadable.tell(['x']);
+    unreadable.tell([keyOf('x')]);
     expect(log.splice(0)).toEqual([unreadableSessionsLine(1)]);
+    // Those no call reads: under a principal key that isn't loaded, or under a name that MCPack doesn't give.
+    unreadable.tell([keyOf('x'), keyOf('y', ring(P2)), `${SESSION_PREFIX}z`]);
+    expect(log.splice(0)).toEqual([`${unreadableSessionsLine(3)} Of these, under principal keys that aren't loaded: 2. Calls of those people aren't refused: they start with an empty session.`]);
     await sweep(T0);
     steady.t = HOUR - 1;
     await sweep(T0 + 5 * HOUR);
@@ -301,6 +304,26 @@ describe('SS-7: the principal keys of live sessions, checked at startup', () => 
       `MCPack: the principal key can't change again yet: 2 sessions still use "p1", from before the last change, until ${until(T0)}.`,
     );
     expect(await check(sessions, three, { journalKeyId: 'p2', now: ENDED })).toBe('p2');
+  });
+
+  it('a record that nobody can read counts as a live session of its key when that key is loaded, and refuses nothing when it is not', async () => {
+    const damaged = [['a', old, T0 - 40 * DAY]] as const;
+    const with1 = async (sessions: readonly (readonly [string, LoadedKeyRing, number])[], keys: LoadedKeyRing, more: Partial<Parameters<typeof olderSessionKey>[1]> = {}) => {
+      const store = createMemoryStateStore();
+      const entries = [...sessions, ...damaged].map(([person, under, at]) => [keyOf(person, under), session(at, nameOf(person, under), at < T0 - DAY ? { v: 9 as 0 } : {})] as const);
+      await store.commit(put([...entries, [`${SESSION_PREFIX}no-key`, 'x']]));
+      const unreadable: string[] = [];
+      const key = await olderSessionKey(store, { ring: keys, journalKeyId: 'p2', now: T0 + HOUR, unreadable: (at) => unreadable.push(at), ...more }).catch((error: Error) => error.message);
+      return { key, unreadable: unreadable.length };
+    };
+    // Under a loaded older key it is read, so its person is refused and not forgotten; under the active one too.
+    expect(await with1([], both)).toEqual({ key: 'p1', unreadable: 2 });
+    expect(await with1([], old)).toEqual({ key: undefined, unreadable: 2 });
+    // A key that is lost: the start goes on, whatever else is there.
+    expect(await with1([], ring(P2))).toEqual({ key: undefined, unreadable: 2 });
+    expect(await with1([['b', both, T0]], ring(P3, [P2]))).toEqual({ key: 'p2', unreadable: 2 });
+    // It needs an older key as a live one does: until a sweep could delete it, a day and a minute from now.
+    expect((await with1([['b', both, T0]], three)).key).toBe(`MCPack: the principal key can't change again yet: 1 sessions still use "p1", from before the last change, until ${until(T0 + HOUR)}.`);
   });
 
   it('with a clock reset waiting, sessions count as the reset will leave them, at the time it gives', async () => {
@@ -665,6 +688,11 @@ describe('served starts', () => {
     copy.time.t += 60_001;
     await vi.waitFor(async () => expect(await keysOf(copy.store)).toEqual([keyOf('b')]), { timeout: 30_000, interval: 20 });
     expect(lines(copy.log)).toEqual([unreadableSessionsLine(1)]);
+    // The principal key is lost, with a damaged record under it: the start goes on and says so.
+    await copy.store.commit(put([[keyOf('a'), 'damaged'], [keyOf('b'), null]]));
+    await copy.stop();
+    copy = await d.start(ring(P2), copy.time.t);
+    expect(lines(copy.log)).toEqual([unreadableSessionsLine(1, 1)]);
     await copy.stop();
   });
 

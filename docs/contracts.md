@@ -624,7 +624,7 @@ export interface SessionView {
 
 - **It ends 24 hours, and up to one more minute, after its last activity** on the gate's clock. The minute is there because activity is only written when the stored time is more than 60 seconds old. The next activity starts an empty session. There is no reset, and no setting in 2.0.
 - **After a clock reset** (`mcpack journal clock-reset`) no session, mark or stored answer lasts longer than it could from the time of the request. That holds for a second request with an earlier time too: what the first one lowered is lowered again, so no stored answer outlives its session.
-- **A stored record that isn't one MCPack writes** (damaged, or edited by hand) refuses its person's calls. When it hasn't changed for 24 hours and a minute, the sweep deletes it, as it does an ended session. The operator gets a line, without a name.
+- **A stored record that isn't one MCPack writes** (damaged, or edited by hand) refuses its person's calls. When it hasn't changed for 24 hours and a minute, the sweep deletes it, as it does an ended session. The operator gets a line, without a name. At startup it counts as a live session of its principal key when that key is loaded; otherwise the line says how many such records there are.
 - **Activity** is a tool's dispatch, the record of an answer the session has something to remember about, and the hand-out of a stored answer. Each joins the tool and its data classes to the session, and starts a new one if the old one ended. A refused call isn't activity.
 - **The same in watch and enforce mode.** What watch mode recorded still counts after a change to enforce.
 - **The view is frozen at every depth** and leaves out the call being judged. `PlanContext` has none.
