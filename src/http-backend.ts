@@ -93,9 +93,15 @@ function handshakeFailure(id: string, hasSecrets: boolean, error: unknown): Erro
   return refusal(id, ` did not complete the MCP initialize handshake (${status === undefined ? 'no usable answer' : `HTTP ${status}`}).`);
 }
 
+/** A tool list over its bounds, in one page or in several (§2.7). */
+function overLimits(id: string): Error {
+  return refusal(id, ": tools/list is over MCPack's limits (10 MiB, 1,000 pages or 2,000 tools).");
+}
+
 /** A page of the tool list that failed at startup (§2.7). */
 function pageFailure(id: string, page: number, error: unknown): Error {
   if (error instanceof UpstreamUnknownError && error.problem === 'withheld') return repeatsSecret(id);
+  if (error instanceof UpstreamUnknownError && error.problem === 'too_large') return overLimits(id);
   let what = 'no usable answer';
   if (error instanceof UpstreamUnknownError && error.status !== undefined) what = `HTTP ${error.status}`;
   else if (ProtocolError.isInstance(error)) what = `JSON-RPC error ${Number((error as { code?: unknown }).code)}`;
@@ -114,7 +120,6 @@ async function strictToolList(
   /** The SDK's own limit for each request; default 60 s. */
   timeout?: number,
 ): Promise<ToolDefinition[]> {
-  const overLimits = (): Error => refusal(id, ": tools/list is over MCPack's limits (10 MiB, 1,000 pages or 2,000 tools).");
   const tools = new Map<string, ToolDefinition>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
@@ -130,17 +135,17 @@ async function strictToolList(
       throw failed(id, page, error);
     }
     bytes += Buffer.byteLength(q(result), 'utf8');
-    if (bytes > HTTP_LIST_MAX_BYTES) throw overLimits();
+    if (bytes > HTTP_LIST_MAX_BYTES) throw overLimits(id);
     for (const tool of result.tools) {
       const seen = tools.get(tool.name);
       if (seen === undefined) tools.set(tool.name, tool);
       else if (!isDeepStrictEqual(seen, tool)) throw refusal(id, ': tools/list gives one tool name two different definitions.');
     }
-    if (tools.size > HTTP_LIST_MAX_TOOLS) throw overLimits();
+    if (tools.size > HTTP_LIST_MAX_TOOLS) throw overLimits(id);
     const next: unknown = result.nextCursor;
     if (typeof next !== 'string' || next === '') return [...tools.values()];
     if (cursors.has(next)) throw refusal(id, ": tools/list repeats a page cursor, so its list can't be read to the end.");
-    if (page === MAX_TOOL_LIST_PAGES) throw overLimits();
+    if (page === MAX_TOOL_LIST_PAGES) throw overLimits(id);
     cursors.add(next);
     cursor = next;
   }
@@ -205,7 +210,7 @@ export class HttpListError extends Error {
 
 /** A page without an answer: a JSON-RPC error, a malformed list or a repeated credential can't be pinned. */
 function pageStatus(error: unknown): 'invalid' | 'io' {
-  if (error instanceof UpstreamUnknownError) return error.problem === 'withheld' ? 'invalid' : 'io';
+  if (error instanceof UpstreamUnknownError) return error.problem === 'withheld' || error.problem === 'too_large' ? 'invalid' : 'io';
   return ProtocolError.isInstance(error) || (SdkError.isInstance(error) && error.code === SdkErrorCode.InvalidResult) ? 'invalid' : 'io';
 }
 

@@ -271,6 +271,43 @@ describe('HU-P1: exit 3, for an answer that can not be pinned', () => {
   });
 });
 
+describe('HU-P1: the 10 MiB limit of a tool list, in one page and in two', () => {
+  const MAX = 10 * 1024 * 1024;
+  /** A tool whose description makes `body` of it `size` bytes long. */
+  const padded = (name: string, size: number, body: (tools: unknown[]) => string) =>
+    tool(name, { description: 'x'.repeat(size - body([tool(name, { description: '' })]).length) });
+
+  async function check(run: { code: number; stdout: string; stderr: string }, over: number): Promise<void> {
+    if (over <= 0) return expect(run).toMatchObject({ code: MCPACK_EXIT.ok, stderr: '' });
+    expect(run).toMatchObject({ code: MCPACK_EXIT.invalid, stdout: '' });
+    expect(run.stderr).toContain("tools/list is over MCPack's limits (10 MiB, 1,000 pages or 2,000 tools).");
+  }
+
+  // One page is limited by its response body, envelope included.
+  it.each([-1, 0, 1])('one page: the limit %i bytes', async (over) => {
+    const upstream = await server({
+      'tools/list': ({ response, message }) => {
+        const body = (tools: unknown[]) => answer(message, { tools });
+        response.end(body([padded('a', MAX + over, body)]));
+      },
+    });
+    await check(await pins(upstream.url), over);
+  });
+
+  // Several pages are limited by the sum of their results.
+  it.each([-1, 0, 1])('two pages: the limit %i bytes', async (over) => {
+    const upstream = await server({
+      'tools/list': ({ response, message }) => {
+        const first = message.params?.cursor === undefined;
+        const result = (tools: unknown[]) => ({ tools, ...(first ? { nextCursor: '2' } : {}) });
+        const size = first ? MAX / 2 : MAX / 2 + over;
+        response.end(answer(message, result([padded(first ? 'a' : 'b', size, (tools) => JSON.stringify(result(tools)))])));
+      },
+    });
+    await check(await pins(upstream.url), over);
+  });
+});
+
 describe("a server's tool name in a startup message is escaped", () => {
   const name = 'a\u202eb';
   const shown = 'a\\u202eb';

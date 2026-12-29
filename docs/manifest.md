@@ -132,7 +132,7 @@ It reads the URL, the headers and the files by the same rules as the gate, conne
 | `--ca <file>` | The entry's `caFile`. |
 | `--timeout-ms N` | The limit for the whole run, from the first connection to the last page. Default 30,000; 1 to 600,000. Each connection still has 10 s. |
 
-`--url` can't be combined with `--tools`, `--env` or a command after `--`. A bad URL, header or option is a usage error (exit 2): it names the option and its number, never what you typed, and nothing is read or sent. A file that can't be read is refused with its path. Other refusals are startup's (in [proxy mode](proxy.md#a-remote-tool-server)) without the `MCPack: ` prefix, and never have the server's words.
+`--url` can't be combined with `--tools`, `--env` or a command after `--`. A bad URL, header or option is a usage error (exit 2): it names the option and its number, never what you typed, and nothing is read or sent. A file that can't be read is refused with its path. Other refusals are startup's (in [proxy mode](proxy.md#a-remote-tool-server)) without the `MCPack: ` prefix, and never have the server's words. A server without tools prints `[]` and exits 0, but a gate refuses to start on it.
 
 **Build and wrap mode: `manifestToolPins`.** The tools are in your code, so compute their pins there:
 
@@ -160,7 +160,7 @@ Both refuse a list a deployment couldn't start with, naming the tool by its posi
 |---|---|
 | 0 | Printed |
 | 2 | Usage error (two forms at once, no `--`, a repeated `--upstream`, a bad `--upstream`, `--env` or `--timeout-ms`, or a bad `--url`, header or header option) |
-| 3 | Something can't be pinned: a refused tool (above), a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With `--url` also a repeated cursor, two definitions for one name, a list over its limits, or a repeated credential |
+| 3 | Something can't be pinned: a refused tool (above), a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With `--url` also a repeated cursor, two definitions for one name, a list over its limits (one page's whole response body counts towards the 10 MiB), or a repeated credential |
 | 4 | The command couldn't start or didn't answer within `--timeout-ms`, or the `--tools` file couldn't be read. With `--url`: a file that can't be read or trusted, or a connection, certificate, redirect, HTTP status or timeout problem (an HTTP status counts whatever the body says) |
 
 Unlike startup, `manifest pins` never takes a failed first page of `tools/list` for an empty list. When the upstream answers with a JSON-RPC error, the refusal prints the upstream's own message, escaped like every line `mcpack` prints and cut to 256 bytes (ending with "…" when cut).

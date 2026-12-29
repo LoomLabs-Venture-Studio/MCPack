@@ -146,8 +146,11 @@ export class UpstreamNotSentError extends Error {
   }
 }
 
-/** The answer to anything but a `tools/call` repeated a credential or a session ID; `initialize` gave a session ID that MCPack refuses. */
-export type AnswerProblem = 'withheld' | 'bad_session';
+/**
+ * The answer to anything but a `tools/call` repeated a credential or a session ID; `initialize` gave a session ID that
+ * MCPack refuses; a request's response body was over {@link UPSTREAM_MAX_MESSAGE_BYTES}.
+ */
+export type AnswerProblem = 'withheld' | 'bad_session' | 'too_large';
 
 /** The server may have the message, and gave no usable answer. `status` is the HTTP status it answered with instead, if it did. */
 export class UpstreamUnknownError extends Error {
@@ -354,7 +357,7 @@ class Exchange {
     let size = 0;
     response.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > UPSTREAM_MAX_MESSAGE_BYTES) this.fail();
+      if (size > UPSTREAM_MAX_MESSAGE_BYTES) this.end(new UpstreamUnknownError(undefined, 'too_large'));
       else this.take(question, () => reader.read(chunk));
     });
     response.on('end', () => {

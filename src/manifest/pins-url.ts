@@ -47,7 +47,6 @@ function named<T>(at: string, check: () => T): T {
       // `checkHeaderName` names the option itself: its own words for the entry give way to `at`.
       .replace(/^MCPack: --[a-z-]+ (entry \d+ |(?=can't ))/, `${at} `)
       .replace(/^MCPack: /, '')
-      .replace('name it in secretHeaders', 'name its file with --secret-header or --bearer')
       .replace('name it in secretHeaders', 'name its file with --secret-header or --bearer');
     throw new Error(text);
   }
