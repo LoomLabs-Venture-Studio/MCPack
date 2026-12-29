@@ -1149,7 +1149,7 @@ describe('the checkpoint file answers only with what is on disk', () => {
   const lineOf = (cp: Checkpoint): string => `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`;
   const seqsOf = (text: string): number[] => (parseCheckpointsFile(text) as { checkpoints: readonly Checkpoint[] }).checkpoints.map((cp) => cp.seq);
 
-  it('after a flush that failed, the store answers only from the lines before, appends nothing and says so once; the line stays, and another copy goes on from it', async () => {
+  it('after a flush that failed, the store appends nothing and says so once; the line stays, and every copy, this one too, answers from the last one', async () => {
     const [second, third] = [cpAt(2, first), cpAt(3, cpAt(2, first))];
     for (const how of ['first', 'later', 'directory'] as const) {
       const { dir, view, sink, again } = await sinkAlone();
@@ -1165,7 +1165,7 @@ describe('the checkpoint file answers only with what is on disk', () => {
       for (const then of ['at once', 'reopened', 'closed']) {
         if (then === 'reopened') await fileSinkReopen(sink)!();
         if (then === 'closed') await sink.close();
-        await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
+        expect(await store.latest(signal())).toEqual(failing);
         for (const cp of [failing, next]) await expect(store.append(cp, signal())).rejects.toThrow('adds none until it is restarted');
         expect(readFileSync(file, 'utf8')).toBe(left);
       }
@@ -1175,7 +1175,7 @@ describe('the checkpoint file answers only with what is on disk', () => {
       expect(await other.latest(signal())).toEqual(failing);
       expect(await other.append(next, signal())).toEqual({ ok: true });
       expect(readFileSync(file, 'utf8')).toBe(left + lineOf(next));
-      await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
+      expect(await store.latest(signal())).toEqual(next);
     }
   });
 
@@ -1286,7 +1286,8 @@ describe('the checkpoint file answers only with what is on disk', () => {
       const other = again(failing.io).checkpoints!;
       failing.failSync(CHECKPOINTS_FILE);
       await expect(answer(other)).rejects.toThrow('EIO');
-      await expect(answer(other)).rejects.toThrow('may not be on disk');
+      if (ask === 'latest') expect(await answer(other)).toEqual(first);
+      else await expect(answer(other)).rejects.toThrow('may not be on disk');
     }
   });
 
@@ -1332,8 +1333,7 @@ describe('the checkpoint file answers only with what is on disk', () => {
     expect(await cut.store.latest(signal())).toEqual(first);
     appendFileSync(cut.file, 'x');
     cut.view.failSync(CHECKPOINTS_FILE);
-    await expect(cut.store.latest(signal())).rejects.toThrow('EIO');
-    await expect(cut.store.latest(signal())).rejects.toThrow('may not be on disk');
+    expect(await cut.store.latest(signal())).toEqual(first);
     expect(cut.said).toHaveLength(1);
 
     const drain = new AbortController();
@@ -1349,16 +1349,6 @@ describe('the checkpoint file answers only with what is on disk', () => {
     expect(readFileSync(given.file, 'utf8')).toBe(lineOf(first));
     expect(await given.store.append(cpAt(2, first), signal())).toEqual({ ok: true });
     expect(given.said).toEqual([]);
-  });
-
-  it('a file whose flush failed stays refused, whatever is appended to it', async () => {
-    const { dir, view, sink, again } = await sinkAlone();
-    await sink.checkpoints!.append(first, signal());
-    const store = again().checkpoints!;
-    view.failSync(CHECKPOINTS_FILE);
-    await expect(store.latest(signal())).rejects.toThrow('EIO');
-    appendFileSync(join(dir, CHECKPOINTS_FILE), lineOf(cpAt(2, first)));
-    await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
   });
 
   it('a line is appended only to the file that was read, as it was read', async () => {

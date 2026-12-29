@@ -266,8 +266,8 @@ function fileChanged(name: string): Error {
 function checkpointsDoubtful(path: string, error: unknown): string {
   return (
     `MCPack: warning: a flush of the checkpoint file ${escapeForDisplay(path)} failed (${escapeForDisplay(error instanceof Error ? error.message : String(error))}), ` +
-    'so its last lines may not be on disk. This copy adds no more checkpoints until it is restarted. Until then, unless another copy adds them, new records have no checkpoint, ' +
-    'and compaction\'s journal.kept waits for one, for at most 24 hours. Once the disk is well, restart this copy: see docs/evidence.md, "The file sink".'
+    'so its last lines may not be on disk. This copy adds no more checkpoints until it is restarted: unless another copy adds them, new records have none. ' +
+    'Once the disk is well, restart this copy: see docs/evidence.md, "The file sink".'
   );
 }
 
@@ -1058,17 +1058,17 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   // without its "\n" is an append that never completed, so never acknowledged: `latest` ignores it and the next
   // append cuts it first.
   //
-  // What is answered is on disk (22; "What a failed fsync may have lost", module comment). A whole line is never cut:
-  // `latest` needs no lock, so another copy may have answered from it as soon as it was there. So when a flush of
-  // the file or of its name fails, this instance is in doubt about what is after the lines before it, and stays so for
-  // as long as the process runs: it answers only while the file's whole lines end with those, appends nothing, and says
-  // so once ({@link onCheckpointDoubt}). Nothing is mended in place, and no copy is made as of an evidence file, for
-  // this one is never rotated. A write that failed or stopped partway is no such case: no flush reported a loss, so the
-  // next append cuts what has no line end, and a line that did get there whole is flushed like another process's.
-  // Lines this instance didn't write may be of a process that died before its `fsync`, or before the directory's: both
-  // are flushed before the first answer from them. So one case stays open: an `fsync` failed, and another copy, or a
-  // new process without a reboot, goes on from that line. Its flush succeeds, and a power cut can still take that line
-  // and what follows it.
+  // A whole line is never cut: `latest` needs no lock, so another copy may have answered from it as soon as it was
+  // there. Lines this instance didn't write may be of a process that died before its `fsync`, or before the
+  // directory's: both are flushed before the first answer from them.
+  // When a flush of the file or of its name fails, no later one tells what is on disk (22; "What a failed fsync may
+  // have lost", module comment). From then on this instance appends nothing for as long as the process runs, and says
+  // so once ({@link onCheckpointDoubt}). `latest` goes on answering from the last whole line, as every other copy does:
+  // compaction must not work from an older one than the next start finds. Nothing is mended in place, and no copy is
+  // made as of an evidence file, for this one is never rotated. So one case stays open: a power cut can still take that
+  // line and what follows it, though this copy, another one or a new process has gone on from it.
+  // A write that failed or stopped partway is no such case: no flush reported a loss, so the next append cuts what has
+  // no line end, and a line that did get there whole is flushed like another process's.
 
   const checkpointsPath = join(dir, CHECKPOINTS_FILE);
 
@@ -1078,22 +1078,21 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   /** The file as this instance last flushed it, with its name. */
   let flushedCheckpoints: BigIntStats | undefined;
-  /** Where the lines end that are known to be on disk, once a flush of the file failed. */
-  let doubtful: number | undefined;
+  /** Whether a flush of the file failed. */
+  let doubtful = false;
 
-  /** Flush the file, whose lines through `known` are on disk, and with `name` its name too. */
-  const flush = async (handle: FileHandle, known: number, name: boolean): Promise<void> => {
+  /** Flush the file, and with `name` its name too. In doubt it is tried all the same, but tells nothing. */
+  const flush = async (handle: FileHandle, name: boolean): Promise<void> => {
     try {
       await handle.sync();
       if (name) await syncDir(io, dir);
     } catch (error: unknown) {
-      if (doubtful === undefined) CHECKPOINT_DOUBT.get(sink)?.(checkpointsDoubtful(checkpointsPath, error));
-      doubtful = known;
+      if (doubtful) return;
+      doubtful = true;
+      CHECKPOINT_DOUBT.get(sink)?.(checkpointsDoubtful(checkpointsPath, error));
       throw error;
     }
   };
-
-  const inDoubt = (): Error => new Error(`MCPack: a flush of ${CHECKPOINTS_FILE} failed, so its last lines may not be on disk; this process adds none until it is restarted.`);
 
   /**
    * The last complete line and where the file's complete lines end; null when the file is missing or holds none.
@@ -1111,7 +1110,6 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     try {
       const file = await handle.stat({ bigint: true });
       const end = await wholeLinesEnd(handle, Number(file.size));
-      if (doubtful !== undefined && end > doubtful) throw inDoubt();
       const from = Math.max(0, end - TAIL_BYTES);
       const bytes = await readRange(handle, from, end);
       // The last non-empty complete line (blank lines hold no checkpoint).
@@ -1134,7 +1132,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
       }
       if (!untouched(flushedCheckpoints, file)) {
-        await flush(handle, 0, true);
+        await flush(handle, true);
         flushedCheckpoints = file;
       }
       return { latest: value as Checkpoint, end, file };
@@ -1164,7 +1162,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const append = async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
     signal.throwIfAborted();
-    if (doubtful !== undefined) throw inDoubt();
+    if (doubtful) throw new Error(`MCPack: a flush of ${CHECKPOINTS_FILE} failed, so its last lines may not be on disk; this process adds none until it is restarted.`);
     const found = await tail();
     // Rule 1: the store serves the deployment of the chain it holds (learned from its first append); it reads that
     // from the same latest the chain rule judges against, before anything is written.
@@ -1183,13 +1181,12 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         // An append that never completed, and that no reader answers from: cut it, so the new line starts on a line of its own.
         signal.throwIfAborted();
         await truncate(handle, found.end);
-        await flush(handle, found.end, false);
+        await flush(handle, false);
         file = await handle.stat({ bigint: true });
       }
-      const before = Number(file.size);
-      await writeAll({ handle, bytes: before }, `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`, signal);
+      await writeAll({ handle, bytes: Number(file.size) }, `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`, signal);
       const written = await handle.stat({ bigint: true });
-      await flush(handle, before, !untouched(flushedCheckpoints, file));
+      await flush(handle, !untouched(flushedCheckpoints, file));
       flushedCheckpoints = written;
     } finally {
       await handle.close().catch(() => undefined);
