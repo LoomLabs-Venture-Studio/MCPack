@@ -20,6 +20,7 @@ import { cuts, messageBytes, mutate, split } from './generate.js';
 import type { Random } from './generate.js';
 import { check, exactly, judge } from './model.js';
 import { answersIn, exchange } from './wire.js';
+import type { Answer as WireAnswer } from './wire.js';
 
 /** The size limit of every edge here: past the first buffer's 16 KiB, so the buffers grow. */
 const LIMIT = 20_000;
@@ -351,9 +352,9 @@ interface Expected {
   readonly signedIn: boolean;
   /** The message the SDK gets; `status` and `body` are then the SDK's to choose. */
   readonly deliver?: { readonly id?: unknown; readonly method?: string; readonly params?: Readonly<Record<string, unknown>> };
-  /** The callers a tool may run for: more than one only when `Authorization` is repeated. */
-  readonly callers?: readonly Principal[];
-  /** A repeated header that nothing written decides on: one of these refusals is right too. */
+  /** Who a tool runs for. */
+  readonly caller?: Principal;
+  /** For a repeated header: these refusals are right too. */
   readonly also?: readonly Expected[];
 }
 
@@ -364,8 +365,9 @@ function lines(q: HttpRequest, name: 'Host' | 'Origin' | 'Authorization'): strin
   return (q.again?.before ? [...other, first] : [first, ...other]).filter((value) => value !== '');
 }
 
-/** What is right for this answer: the refusal of `also` with its status, else `e`. */
-const taken = (e: Expected, answer: { status: number } | undefined): Expected => e.also?.find(({ status }) => status === answer?.status) ?? e;
+/** What is right for this answer: `e` if the answer is its own, else the refusal of `also` with its status, which ends the connection as each of them does. */
+const taken = (e: Expected, answer: WireAnswer | undefined): Expected =>
+  answer === undefined || (answer.status === e.status && e.body.test(answer.body)) || answer.headers.connection !== 'close' ? e : (e.also?.find(({ status }) => status === answer.status) ?? e);
 
 /** The checks of the edge in their signed order, on what the tables say. `bytes`: the body as its framing cuts it. */
 function checksOf(q: HttpRequest, bytes: Buffer, declared: number | undefined, unreadable = false): Expected {
@@ -383,29 +385,36 @@ function checksOf(q: HttpRequest, bytes: Buffer, declared: number | undefined, u
   if (TYPES[q.type] !== true) return plain(415, 'Unsupported Media Type: Content-Type must be application/json');
   if (declared !== undefined && declared > LIMIT) return refuse(413, TOO_LARGE_ANSWER);
   const unauthorized = refuse(401, '{"error":"invalid_token","error_description":"The access token is invalid."}', 'later');
-  // Which of two `Authorization` lines counts isn't written down: either caller, or a refusal.
-  const callers = auths.map((auth) => AUTHS[auth]).filter((principal) => principal !== undefined && principal !== false);
-  if (callers.length === 0) return unauthorized;
+  // The first `Authorization` line is the caller's, or the request is refused: a later line never signs anybody in,
+  // never changes who the caller is, and never rescues a bad first line. Node's documented rule for `message.headers`
+  // (a repeated `authorization` or `host` is discarded); RFC 9110 5.3 lets no sender repeat a field that is no list.
+  const caller = AUTHS[auths[0]!];
+  if (caller === undefined || caller === false) return unauthorized;
   const signedIn = (): Expected => {
     if (bytes.length > LIMIT) return refuse(413, TOO_LARGE_ANSWER, 'later', true);
     if (unreadable) return refuse(400, UNREADABLE_ANSWER, false, true);
     if (bytes.length === 0) return refuse(400, EMPTY_ANSWER, false, true);
     const verdict = judge(bytes, hookRefuses(bytes));
     if ('refuse' in verdict) return { status: 400, body: verdict.refuse, closes: false, signedIn: true };
-    return { status: 0, body: /(?:)/, closes: false, signedIn: true, deliver: verdict.deliver as Expected['deliver'], callers };
+    return { status: 0, body: /(?:)/, closes: false, signedIn: true, deliver: verdict.deliver as Expected['deliver'], caller };
   };
   return { ...signedIn(), also: auths.length > 1 ? [unauthorized] : [] };
 }
 
 /**
- * {@link checksOf}, with what a repeated header also allows. A second `Host` line after a good one, and two origins that
- * are both allowed, aren't decided by anything written: served, or refused. The metadata path asks for no origin.
+ * {@link checksOf}, with what a repeated header also allows. RFC 9112 3.2 asks for 400 on a second `Host` line, which
+ * the Node face doesn't answer today: a refusal (400 or 403) is right, and the usual answer only when the first line is
+ * an allowed host. Two origins that are both allowed may be served or refused. The metadata path asks for no origin.
  */
 function expected(q: HttpRequest, bytes: Buffer, declared: number | undefined, unreadable = false): Expected {
   const e = checksOf(q, bytes, declared, unreadable);
-  const repeated = lines(q, 'Host').length > 1 || (q.target !== METADATA && lines(q, 'Origin').length > 1);
+  const hosts = lines(q, 'Host').length > 1;
+  const origins = q.target !== METADATA && lines(q, 'Origin').length > 1;
   const forbidden: Expected = { status: 403, body: exactly(FORBIDDEN_ANSWER), closes: 'now', signedIn: false };
-  return repeated ? { ...e, also: [...(e.also ?? []), forbidden] } : e;
+  // The 400 has no signed text.
+  const bad: Expected = { status: 400, body: /(?:)/, closes: 'now', signedIn: false };
+  const more = [...(hosts || origins ? [forbidden] : []), ...(hosts ? [bad] : [])];
+  return more.length === 0 ? e : { ...e, also: [...(e.also ?? []), ...more] };
 }
 
 /** Whether the message is a plain call of `probe`, which must run; the SDK judges any other. */
@@ -425,11 +434,10 @@ function checkAnswer(answer: { status: number; body: string }, e: Expected): voi
 function checkRuns(must: readonly Expected[], may: readonly Expected[] = []): void {
   const left = [...seen.runs];
   const take = (e: Expected): boolean => {
-    const at = e.deliver === undefined ? -1 : left.findIndex(({ args, who }) => e.callers!.includes(who!) && isDeepStrictEqual(args, e.deliver!.params?.arguments));
+    const at = e.deliver === undefined ? -1 : left.findIndex(({ args, who }) => who === e.caller && isDeepStrictEqual(args, e.deliver!.params?.arguments));
     return at >= 0 && left.splice(at, 1).length === 1;
   };
-  // Those with one possible caller take their runs first.
-  for (const e of must.filter(isCall).sort((a, b) => a.callers!.length - b.callers!.length)) check(take(e), 'a valid call runs for its own caller with the arguments sent', { runs: seen.runs, expected: e.deliver, callers: e.callers });
+  for (const e of must.filter(isCall)) check(take(e), 'a valid call runs for its own caller with the arguments sent', { runs: seen.runs, expected: e.deliver, caller: e.caller });
   for (const e of [...must.filter((m) => !isCall(m)), ...may]) take(e);
   check(left.length === 0, 'nothing else ran', left);
 }
@@ -472,8 +480,9 @@ async function runHttp(c: HttpCase): Promise<void> {
   const held = last < 0 ? undefined : Buffer.concat(sent.slice(0, last + 1)).length;
   const { received, reset } = await exchange(http.place, Buffer.concat([...sent, LAST]), c.cuts, false, held);
   const { answers, continues } = answersIn(received);
-  // `must`: answered in turn. `may`: sent with a request whose answer ends the connection, and behind it, so it may have
-  // been looked at before that answer was decided. `never`: sent after that answer, so it must not run.
+  // `must`: answered in turn. `may`: behind a request whose answer ends the connection, and sent with it: Node hands over
+  // what came in one write together, so it may run, though its answer never leaves. `never`: sent after that answer
+  // had arrived, so it is never signed in and never runs.
   const [must, may, never]: [Expected[], Expected[], Expected[]] = [[], [], []];
   let [closes, flood] = [false, false];
   for (const [n, q] of requests.entries()) {
@@ -503,7 +512,7 @@ async function runHttp(c: HttpCase): Promise<void> {
   const looked = [...must, ...may, ...never];
   const asked = looked.filter((e, n) => e.signedIn && requests[n]!.expect).length;
   check(continues <= asked, 'only a caller who signed in is asked for a body', { continues, asked });
-  check(seen.signIns <= looked.length, 'each request signs in once at most', seen.signIns);
+  check(seen.signIns <= must.length + may.length, 'each request signs in once at most, and none sent after a closing answer', seen.signIns);
   // A request behind a closing answer may be scanned, and so recorded, though nothing of it runs or is answered.
   if (may.length + never.length === 0 && !flood) checkRecords(answers.map((answer) => answer.body));
 }

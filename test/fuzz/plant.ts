@@ -26,6 +26,8 @@ interface Fault {
 
 /** The model and `src/` disagree on one message. */
 const MODEL = /the answer is the signed one|gets its one signed answer|messages delivered are the ones|nothing else ran/;
+/** The same, or a call ran for somebody else. */
+const MODEL_OR_CALLER = new RegExp(`${MODEL.source}|runs for its own caller`);
 /** The connection is let go of while the client still sends. */
 const RESET = /taken, not reset/;
 const FAULTS: readonly Fault[] = [
@@ -42,10 +44,11 @@ const FAULTS: readonly Fault[] = [
   { name: 'token: the tool is told the token', file: 'transport/http-edge', from: 'delete headers.authorization;', to: '', found: /holds a secret/ },
   { name: 'closing: one request after the last answer is served', file: 'transport/http-edge', from: 'if (later !== undefined) {', to: 'if (later !== undefined && later > 0) {', found: /signs in once|nothing is answered|nothing else ran/ },
   { name: 'continue: a body is asked for before sign-in', file: 'transport/http-edge', from: 'const target = req.url;', to: 'const target = req.url; if (awaitingContinue.has(req)) res.writeContinue();', found: /asked for a body/ },
-  { name: 'caller: a connection keeps its first caller', file: 'transport/http-edge', from: 'const auth = await authenticateCaller(req.headers.authorization);', to: 'let auth = await authenticateCaller(req.headers.authorization); if (auth !== undefined) { const kept = req.socket as unknown as { first?: AuthInfo }; auth = kept.first ??= auth; }', found: /runs for its own caller|nothing else ran/ },
+  { name: 'caller: a connection keeps its first caller', file: 'transport/http-edge', from: 'const auth = await authenticateCaller(req.headers.authorization);', to: 'let auth = await authenticateCaller(req.headers.authorization); if (auth !== undefined) { const kept = req.socket as unknown as { first?: AuthInfo }; auth = kept.first ??= auth; }', found: MODEL_OR_CALLER },
   { name: 'host: a proxy header wins', file: 'transport/http-edge', from: 'host: req.headers.host,', to: "host: (req.headers['x-forwarded-host'] as string | undefined) ?? req.headers.host,", found: MODEL },
   { name: 'host: the first of a list is taken', file: 'transport/http-edge', from: 'host: req.headers.host,', to: "host: req.headers.host?.split(',')[0],", found: MODEL },
   { name: 'origin: the first of two lines is taken', file: 'transport/http-edge', from: 'origin: req.headers.origin,', to: "origin: req.headers.origin?.split(', ')[0],", found: MODEL },
+  { name: 'caller: the last of repeated Authorization lines counts', file: 'transport/http-edge', from: 'const auth = await authenticateCaller(req.headers.authorization);', to: 'const auth = await authenticateCaller(req.headersDistinct.authorization?.at(-1));', found: MODEL_OR_CALLER },
   { name: 'closing: a 401 lets go of the connection', file: 'transport/http-edge', from: "if (answer.headers.connection === 'close') lingerOnClose(req.socket);", to: "if (answer.headers.connection === 'close' && answer !== CHALLENGE) lingerOnClose(req.socket);", found: RESET },
   { name: 'closing: a 413 in mid-read lets go of the connection', file: 'transport/http-edge', from: 'lingerOnClose(req.socket);\n  writeAnswer(res, TOO_LARGE);', to: 'writeAnswer(res, TOO_LARGE);', found: RESET },
   { name: 'text: a second low surrogate passes', file: 'transport/raw-scan', from: 'unit <= 0xdbff && bytes', to: 'bytes', found: MODEL },
