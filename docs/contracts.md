@@ -1955,6 +1955,36 @@ interface MCPackMetrics {
 }
 ```
 
+Phase 21C adds `responses`. It is `null` in this build: no entry point puts sessions in use yet (§3.6).
+
+<!-- contract: MCPackMetrics members: responses -->
+```ts
+interface MCPackMetrics {
+  /**
+   * Tools' answers and sessions (docs/contracts.md §3.5, §3.6), since this copy started; null when sessions aren't in use.
+   * Each counts answers, once each.
+   * @since v2.0 (Phase 21)
+   */
+  readonly responses: null | {
+    /** Answers the hook checked in time, with well-formed output. */
+    readonly checked: number;
+    /** Answers that left a mark on the session. */
+    readonly unscreened: number;
+    /** Answers not shown to the caller because their record failed. */
+    readonly withheldFailed: number;
+    /** Answers not shown to the caller because their record wasn't on disk when the wait ended. It may have landed later. */
+    readonly withheldSlow: number;
+  };
+}
+```
+
+`checked` and `unscreened` are counted when a check ends, the other two when the caller gets §3.6's fixed text. Without the hook the first two stay 0. Two operator lines go with them **[DOCUMENTED]**, each at most once a minute, the tool's name escaped:
+
+- `MCPack: an answer couldn't be checked (<reason>, tool "<name>"); rules on unscreened answers apply to that person for up to 48 hours.`
+- `MCPack: an answer was withheld (<the journal failed | not on disk after 10 seconds>, tool "<name>", decision <id>).`
+
+Neither is printed when the cause is a damaged session record: a copy prints one line about each such record instead, without a name. The counts are the same.
+
 - **`copy.mode`** is this copy's mode, and **`copy.enforcement`** the report of the separate-OS-user check (§13.4): `checked` and the IDs that `failed`.
 - **`decisions.wouldDeny` and `decisions.wouldHold`** count forwarded calls that enforce mode would have denied or held; `decisions.allowed` counts every forwarded call, so these are counted beside it, not instead. `decisions.held` stays 0 in watch mode. A call forwarded under `clock.unavailable` is in neither `clock.refusals` nor `decisions.refusedClock`.
 - **`plans.wouldDeny` and `plans.wouldHold`** count approved plans that enforce mode would have denied or held; `plans.held` stays 0 in watch.
