@@ -235,6 +235,10 @@ describe('release-check: the packed packages', () => {
     ['the README has a relative link', (f) => (f.oidc.files['README.md'] = '[docs](docs/a.md)\n'), 'has no relative link'],
     ["the package has a tag, which beats the upload's", (f) => (f.oidc.pkg.tag = 'latest'), 'package.json has no "tag": it is "latest"'],
     ['a folder becomes commands', (f) => (f.oidc.pkg.directories = { bin: 'dist' }), 'package.json has no "directories": it is {"bin":"dist"}'],
+    ['every dependency is bundled', (f) => (f.embeddings.pkg.bundleDependencies = true), 'no optional or bundled dependencies: bundleDependencies'],
+    ['every dependency is bundled, by the other name', (f) => (f.embeddings.pkg.bundledDependencies = true), 'no optional or bundled dependencies: bundledDependencies'],
+    ["a command's path is in a list", (f) => (f.core.pkg.bin.mcpack = ['dist/bin/mcpack.js']), '@llvs/mcpack: commands'],
+    ['the package names a manual page', (f) => (f.oidc.pkg.man = ['./dist/index.js']), 'package.json has no "man": it is ["./dist/index.js"]'],
     ['the package has a setting for its upload', (f) => (f.oidc.pkg.publishConfig = { access: 'public', tag: 'latest' }), 'publishConfig is at most {"access":"public"}'],
     ['the adapter refuses the core', (f) => (f.embeddings.pkg.peerDependencies['@llvs/mcpack'] = '^1.1.0'), 'accepts core 2.0.0'],
   ];
@@ -276,7 +280,7 @@ describe('release-check: the packed packages', () => {
     // Beyond the files' bytes: a mode.
     const core = entriesOf(fixtures().core);
     const executable = core.map((e) => (e.name === 'package/dist/bin/mcpack.js' ? { ...e, mode: 0o755 } : e));
-    expectOneFailure(checkCore(gzip(tar(executable)), ['--same-as', local]), 'same files as the local pack: dist/bin/mcpack.js differs');
+    expectOneFailure(checkCore(gzip(tar(executable)), ['--same-as', local]), 'same files as the local pack: dist/bin/mcpack.js differs in mode only (755, 644 in the local pack)');
   });
 
   /** The guide's own commands, as somebody in a hurry would paste them. */
@@ -406,6 +410,7 @@ describe('release-check: a tarball that npm pack would not write', () => {
     ['a file that others may write to', () => added({ name: 'package/dist/a.js', mode: 0o666, body: OTHER }), A],
     ['a wrong header checksum', () => added({ name: 'package/dist/a.js', body: OTHER, checksum: 1 }), A],
     ['a size past the end', () => added({ name: 'package/dist/a.js', size: '7777777777 \0' }), A],
+    ['a size of 8^10 bytes', () => added({ name: 'package/dist/a.js', size: '10000000000 ' }), '"package/dist/a.js" says it has 8^10 bytes or more'],
     ['a size below nothing', () => added({ name: 'package/dist/a.js', size: '-000002000 \0', body: OTHER }), A],
     ['a size that is not octal', () => added({ name: 'package/dist/a.js', size: `\x80${'\0'.repeat(11)}` }), A],
     ['an entry after the end', () => gzip(Buffer.concat([tar(good()), tar([{ name: 'package/dist/a.js', body: OTHER }])])), NO_END],
