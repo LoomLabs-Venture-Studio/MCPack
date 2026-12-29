@@ -14,7 +14,9 @@
  *   before and after the read, so a file compaction replaced mid-read is read
  *   again. With `--checkpoints <file>` (19-13) it also compares the journal
  *   with a local `checkpoints.jsonl`, read first and line by line, and
- *   reports the first checkpoint it diverges from (exit 3).
+ *   reports the first checkpoint it diverges from (exit 3). Evidence of phases
+ *   this version doesn't know is counted and named on a line of its own, and in
+ *   each discarded batch that holds some; it doesn't change the exit code.
  * - `journal restore <dir> --from <backup dir> [--yes]`: copies the backup's
  *   journal next to the journal, `fsync`s it, verifies the copy, then keeps
  *   the current journal as `journal.damaged-<unix ms>` (a hard link) and
@@ -105,9 +107,9 @@ import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } 
 import { journalLostMessage, KEPT_FILE, KeptFileUnreadableError, lastKeptRecord } from './compaction.js';
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
 import { createFileOps, type FileOps } from './fileops.js';
-import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
+import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, isUnknownPhase, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { openJournalLocks } from './locks.js';
-import { discardListAfter, inspectJournal, newerFormatMessage, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { discardListAfter, inspectJournal, newerFormatMessage, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────
@@ -318,6 +320,8 @@ const OPTIONS = {
   env: { type: 'string', multiple: true },
   'timeout-ms': { type: 'string' },
   tools: { type: 'string' },
+  /** `manifest pins` from a URL isn't built (21B PR 10): taken only to say so. */
+  url: { type: 'string' },
   'gate-user': { type: 'string' },
   'policy-root': { type: 'string' },
   journal: { type: 'string' },
@@ -400,7 +404,7 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
     {
       operand: null,
       afterTerminator: true,
-      options: ['upstream', 'env', 'timeout-ms', 'tools', 'json'],
+      options: ['upstream', 'env', 'timeout-ms', 'tools', 'url', 'json'],
       required: new Map([['upstream', 'the upstream the tools are pinned under (local, wrap or the proxy upstream\'s ID)']]),
       run: (_operand, v, ctx, command) => manifestPins(v, command, ctx),
     },
@@ -541,6 +545,10 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
 
 /** `manifest pins`'s own usage rules: one form, then each value's (none is repeated in a message). */
 function pinsUsage(values: Values, command: readonly string[] | undefined): string | undefined {
+  // Never the value: a URL may hold a credential.
+  if (values.url !== undefined) {
+    return "manifest pins can't read a server's tools from a URL yet; save the array of tools from its tools/list to a file and use --tools, or start the gate and paste the entries it prints";
+  }
   if (values.tools !== undefined) {
     if (command !== undefined) return '--tools and a command after -- are the two forms of manifest pins; give one of them';
     for (const option of ['env', 'timeout-ms'] as const) {
@@ -903,6 +911,11 @@ export interface JournalVerifyJson {
   readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | JournalDamage | null;
   /** Every writer record in the valid batches read, in order (21A-10; §1.8). */
   readonly writers: readonly JournalVerifyWriter[];
+  /**
+   * The evidence records in the valid batches read whose phase this version
+   * doesn't know, and at most 8 of their phases, sorted; an additive key.
+   */
+  readonly unknownPhases: { readonly records: number; readonly phases: readonly string[] };
   /** Only with `--checkpoints` (19-13): the comparison with the checkpoints file. */
   readonly checkpoints?: JournalVerifyCheckpointsJson;
 }
@@ -965,7 +978,7 @@ export const JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS: readonly string[] = Object.fr
  *
  * @since v2.0 (Phase 19)
  */
-export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage', 'writers']);
+export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage', 'writers', 'unknownPhases']);
 
 /** How often verify reads again when the journal was replaced (compaction) during a read. */
 const VERIFY_ATTEMPTS = 3;
@@ -976,6 +989,26 @@ interface Verified {
   readonly start: { readonly seq: number; readonly evidenceSeq: number } | null;
   /** The writer records read, in order (21A-10). */
   readonly writers: readonly JournalVerifyWriter[];
+  /** Evidence records of phases this version doesn't know: how many, and which. */
+  readonly later: LaterEvidence;
+}
+
+interface LaterEvidence {
+  readonly records: number;
+  readonly phases: ReadonlySet<string>;
+}
+
+/** How many phase names a line, and `--json`, give: a file can hold any number of them. */
+const PHASE_NAMES_SHOWN = 8;
+const shownPhases = (phases: ReadonlySet<string>): string[] => [...phases].sort().slice(0, PHASE_NAMES_SHOWN);
+
+/** "evidence of phases this version doesn't know: 4 records (response)". Such a phase is `[a-z_]` only, 32 at most. */
+function laterText({ records, phases }: LaterEvidence): string {
+  const more = phases.size - PHASE_NAMES_SHOWN;
+  return (
+    `evidence of phases this version doesn't know: ${plural(records, 'record', 'records')} ` +
+    `(${shownPhases(phases).join(', ')}${more > 0 ? ` and ${n(more)} more` : ''})`
+  );
 }
 
 /** One read of the journal, or `null` when the file at `path` was replaced during it. `matcher` sees every record read. */
@@ -983,6 +1016,8 @@ async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatche
   const before = await ops.stat(path);
   let start: Verified['start'] = null;
   const writers: JournalVerifyWriter[] = [];
+  let laterRecords = 0;
+  const phases = new Set<string>();
   const report = await inspectJournal(path, ops, {
     onBatch: ({ header, records }) => {
       // The file's first record is a checkpoint, an evidence record (§2.4).
@@ -990,6 +1025,10 @@ async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatche
       start ??= { seq: header.firstSeq, evidenceSeq: head?.kind === 'evidence' ? head.record.evidenceSeq : 0 };
       for (const record of records) {
         matcher?.observe(record);
+        if (record.kind === 'evidence' && isUnknownPhase(record.record.phase)) {
+          laterRecords += 1;
+          phases.add(record.record.phase);
+        }
         if (record.kind === 'writer') {
           writers.push({
             seq: record.seq,
@@ -1003,10 +1042,10 @@ async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatche
     },
   });
   const after = await ops.stat(path);
-  return before.dev === after.dev && before.ino === after.ino ? { report, start, writers } : null;
+  return before.dev === after.dev && before.ino === after.ino ? { report, start, writers, later: { records: laterRecords, phases } } : null;
 }
 
-function verifyJson({ report, start, writers }: Verified): JournalVerifyJson {
+function verifyJson({ report, start, writers, later }: Verified): JournalVerifyJson {
   return {
     records: report.records,
     batches: report.batches,
@@ -1021,6 +1060,7 @@ function verifyJson({ report, start, writers }: Verified): JournalVerifyJson {
           ? report.damage
           : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard },
     writers,
+    unknownPhases: { records: later.records, phases: shownPhases(later.phases) },
   };
 }
 
@@ -1097,7 +1137,12 @@ function discardLines(list: DiscardList): string[] {
     plural(distinct(batches, (b) => b.approvals), 'approval', 'approvals'),
     plural(distinct(batches, (b) => b.quotaChanges), 'quota change', 'quota changes'),
   ].join(', ');
-  return [`Accepting a truncation ${discards}`, `  ${counts}.`];
+  const later = batches.flatMap((b) => unknownPhasesOf(b));
+  return [
+    `Accepting a truncation ${discards}`,
+    `  ${counts}.`,
+    ...(later.length === 0 ? [] : [`  ${laterText({ records: later.length, phases: new Set(later) })}.`]),
+  ];
 }
 
 /** Each discarded batch, with the IDs it recorded. */
@@ -1112,8 +1157,10 @@ function batchLines(list: DiscardList): string[] {
       ['quota changes', b.quotaChanges],
     ];
     const listed = groups.filter(([, ids]) => ids.length > 0);
-    if (listed.length === 0) lines.push('    no calls, holds, approvals or quota changes');
+    const later = unknownPhasesOf(b);
+    if (listed.length === 0 && later.length === 0) lines.push('    no calls, holds, approvals or quota changes');
     for (const [label, ids] of listed) lines.push(`    ${label}: ${ids.join(', ')}`);
+    if (later.length > 0) lines.push(`    ${laterText({ records: later.length, phases: new Set(later) })}`);
   }
   return lines;
 }
@@ -1148,6 +1195,7 @@ function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
 function verifyText(root: string, verified: Verified): string[] {
   const { report } = verified;
   const lines = [summaryLine(verified), ...verified.writers.map(writerLine)];
+  if (verified.later.records > 0) lines.push(`${laterText(verified.later)}; only their common fields, hashes and links were checked`);
   // A newer format, or a lost journal, goes to stderr in journalVerify, in place of the damage and option lines.
   if (report.damage !== null && report.discard === null) return lines;
   if (report.damage === null) {

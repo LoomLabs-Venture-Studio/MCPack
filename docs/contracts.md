@@ -31,6 +31,7 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
   - A format's `v` changes only on a breaking change to that format.
 - **Unknown fields.**
   - Readers of evidence records, hold events and `metrics()` must ignore fields they don't know.
+  - Readers of evidence records must also accept a phase they don't know (§9.1).
   - `Checkpoint` is the exception: it is closed (§9.6).
 
 ### 0.3 Where the contract lives
@@ -73,7 +74,7 @@ The conformance suite is versioned (§14.1). Phase 21C raises its version when i
 | Holds, approvals and dead letters: `ApprovalQueue`, `HoldView`, `HoldStatement`, `SignedAction`, `DeadLetterView`, `ProofVerifier`, `CallerStatusCheck` and the types beside them | [PUBLIC, STABLE]; `Hold`, `Plan`, `PlanStatus`, `ApprovalGrant` [INTERNAL] | Types, `@llvs/mcpack`; [docs/approvals.md](approvals.md) | §6 |
 | The approver API, `createApproverClient`, `MCPackApproverListener.whenActive` | [PUBLIC, STABLE] | `@llvs/mcpack`; routes `/v0/` | §7 |
 | `HoldEvent`, `verifyHoldWebhook` | [PUBLIC, STABLE] | `@llvs/mcpack` | §8 |
-| `EvidenceRecord` and its member types | [PUBLIC, STABLE]; rule IDs and fact names [DOCUMENTED] | Types, `@llvs/mcpack` (`CALLER_PHASES`, `GATE_PHASES`, `EvidenceBase` and `ToolRef` are in `src/contracts.ts`) | §9.1–§9.3, §9.9 |
+| `EvidenceRecord` and its member types, `EvidenceWireRecord`, `UnknownPhaseRecord`, `isKnownEvidenceRecord` | [PUBLIC, STABLE]; rule IDs and fact names [DOCUMENTED] | Types and a function, `@llvs/mcpack` (`CALLER_PHASES`, `GATE_PHASES`, `EvidenceBase` and `ToolRef` are in `src/contracts.ts`) | §9.1–§9.3, §9.9 |
 | `EvidenceSink`, `CheckpointStore`, `Checkpoint` | [PUBLIC, STABLE]; `Checkpoint` closed | Types, `@llvs/mcpack`; reference: `fileEvidenceSink` | §9.4–§9.6 |
 | `verifyEvidenceChain`, `readFileSinkRecords` | [PUBLIC, STABLE] | `@llvs/mcpack` | §9.7, §15.4 |
 | `HashAlg`, `Digest`, `KeyedDigest`, `HashSetting` | [PUBLIC, STABLE] | Types, `@llvs/mcpack` (`HASH_ALGS` in `src/contracts.ts`) | §10 |
@@ -927,7 +928,7 @@ interface ToolRule {
 - MCP-reserved keys (rule 4): the upstream hop's own `io.modelcontextprotocol/serverInfo`, `related-task` and the rest; the SDK sets the outer hop's own;
 - **host-action keys:** a key whose last non-empty `/`-separated segment, lowercased, is `www_authenticate` or `www-authenticate`, a bare `www_authenticate` included; trailing slashes are skipped, so `x/www_authenticate/` and `a/b/www-authenticate//` are removed too. Some hosts start an authorization flow on `mcp/www_authenticate`. This list is [DOCUMENTED] and only grows.
 
-`structuredContent` is the tool's data and is untouched. A result with nothing to remove is returned as the same object, and a `_meta` left with no key stays `{}`. MCPack adds nothing to a result's `_meta` and records nothing about it. Whether a result is MCPack's own failure (§6.3, "What is no answer") is read before the filter, so a tool's text that looks like a gate failure is still the tool's answer. This is not a screen: a tool can still put any value in its text; removing a key only stops a host's action on it.
+`structuredContent` is the tool's data and is untouched (but a reply from an HTTP upstream that repeats a credential or the session ID is withheld whole; [proxy mode](proxy.md#the-credential-file)). A result with nothing to remove is returned as the same object, and a `_meta` left with no key stays `{}`. MCPack adds nothing to a result's `_meta` and records nothing about it. Whether a result is MCPack's own failure (§6.3, "What is no answer") is read before the filter, so a tool's text that looks like a gate failure is still the tool's answer. This is not a screen: a tool can still put any value in its text; removing a key only stops a host's action on it.
 
 **What the record says [PUBLIC, STABLE].** `CallerEvidenceRecord.meta` (`MetaEvidence`, §9.1) is the gate's account of the request's `_meta`, per evidence profile (enforced where every record is committed):
 
@@ -1484,8 +1485,31 @@ export type GateEvidenceRecord = EvidenceBase &
       }
   );
 
-/** Every evidence record: a caller record or a gate record. Sinks receive these objects exactly. */
+/** Every evidence record this version knows: a caller record or a gate record. Sinks receive these objects exactly, and those of a later version's phases (`EvidenceWireRecord`). */
 export type EvidenceRecord = CallerEvidenceRecord | GateEvidenceRecord;
+
+/** A stored record of a phase this version doesn't know: only its base fields are typed. @since v2.0 (Phase 21) */
+export type UnknownPhaseRecord = Omit<EvidenceBase, 'phase'> & { readonly phase: string } & { readonly [field: string]: unknown };
+
+/** What a sink, or a reader of stored evidence, may meet. @since v2.0 (Phase 21) */
+export type EvidenceWireRecord = EvidenceRecord | UnknownPhaseRecord;
+```
+
+**Phases a later version adds** (A-21C-11, signed 2026-12-28). A minor release may add a phase; `CALLER_PHASES`, `GATE_PHASES` and `EvidencePhase` gain it then. A copy of that release can write such records to a journal it shares with a copy of this one, and they reach the same sink.
+
+- **Readers accept** a phase of 1 to 32 characters of `[a-z_]` that they don't know: `verifyEvidenceChain`, startup's recovery, another copy's catch-up, compaction, the drain and `mcpack journal verify`. They check the fields of `EvidenceBase`, the hash over the whole record and its place in both chains, keep every field as stored, and act on none. A phase written any other way (another case, another character, longer) is refused as malformed, not taken for a later one.
+- **They don't check its other fields,** the hash tags among them: a later phase may have an `approval` or `facts` of its own. A record of a known phase is checked in full.
+- **Writers stay strict.** A copy writes only the phases it knows. State, event and writer records gain no such rule.
+- **Analytics ignore it.** So do the counts of calls, holds and approvals in a damaged journal's discard list.
+- **`EvidenceRecord` stays closed,** so a `switch` over the known phases stays exhaustive. What a sink receives, and what a reader of stored evidence meets, is an `EvidenceWireRecord`. Narrow it with the guard:
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * True when this version knows the record's phase. It looks at the phase only: give it a record that a sink received or
+ * that `verifyEvidenceChain` accepted. Comparing `record.phase` yourself doesn't narrow the type. @since v2.0 (Phase 21)
+ */
+export function isKnownEvidenceRecord(record: EvidenceWireRecord): record is EvidenceRecord;
 ```
 
 **What `argHash` covers.** Every `argHash` is a keyed hash under the content key, but not every one hashes the same input. Three forms are in use, and two records' `argHash` values are comparable only when they are of the same form:
@@ -1559,6 +1583,10 @@ readonly toolError?: true;
  * `evidence.sinkTimeoutMs`, throws or rejects is a failure: the drain aborts
  * `signal` and sends the same records again later, with backoff.
  *
+ * A record can be of a phase this version doesn't know, when a later one wrote
+ * it to the same journal. Store it as given, like any other
+ * (docs/contracts.md §9.4 rule 4); `isKnownEvidenceRecord` tells them apart.
+ *
  * @since v2.0 (Phase 19)
  */
 export interface EvidenceSink {
@@ -1571,7 +1599,7 @@ export interface EvidenceSink {
    * @since v2.0 (Phase 21)
    */
   readonly destination: string;
-  write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  write(batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Present only when the sink keeps checkpoints. Without it there is no tamper evidence, and a switch isn't anchored outside. */
   readonly checkpoints?: CheckpointStore;
   close(): Promise<void>;
@@ -1603,6 +1631,8 @@ The same text, with `config.evidence.sink.checkpoints.destination`, is the check
 3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time, even when their writes start at the same moment (I4 starts two at once). A record is a replay only if it is the record the storage holds under that number: the same `hash`. A sink acknowledges a number only when it holds that record. When it holds another record, or can't tell, `write` rejects, and nothing of the batch is stored or acknowledged. (These three sentences: 2026-12-28, PR #46.) Each copy of a deployment opens its own instance, and the drain moves between them. Reading what the storage holds and appending must therefore be one step, not two.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
    - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§9.1, §9.3, §9.10) (O3).
+   - Nor a record of a phase it doesn't know (§9.1). A sink whose `write` is typed for `EvidenceRecord[]` still compiles, but it can be handed one at run time. A sink that gives `write`'s batch no type of its own gets `EvidenceWireRecord[]`, and calls `isKnownEvidenceRecord` before it reads a known phase's fields. A sink that leaves the batch's type out and passes the batch on, or collects its records, as `EvidenceRecord[]` needs the wider type `EvidenceWireRecord`.
+   - Don't filter with `isKnownEvidenceRecord` in a sink: the records left out are lost, though acknowledged.
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
    - `ts` may go down between records (a clock reset, O2). Order follows `evidenceSeq`, never `ts`.
 5. **Fails closed.**
@@ -1741,6 +1771,12 @@ export interface Checkpoint {
 
 `verifyEvidenceChain(records, { setting })` takes the records a sink holds (`Iterable<unknown>`) and checks their shapes and hash chains under the deployment's hash setting; it reads every method `HashAlg` names (§10). It is how a reader, and the conformance suite (O1–O3), checks what a sink returns. `readFileSinkRecords` (§15.4) reads the reference sink's files in the order it takes them.
 
+It accepts a record of a phase this version doesn't know (§9.1). What it can't see:
+- whether such a record's own fields make sense, or were made with the right key;
+- the state and event records between two evidence records. The journal's own check, `mcpack journal verify`, reads those.
+
+Its result doesn't say how many such records it accepted. Count them with the guard: once the result is `ok`, `(records as EvidenceWireRecord[]).filter((r) => !isKnownEvidenceRecord(r)).length`. `mcpack journal verify` prints their number and phases for a journal.
+
 ### 9.8 D9, as a sink sees it
 
 When the buffer (the evidence in the journal the sink hasn't acknowledged) nears its limit, the disk runs low or the journal fails, MCPack refuses the calls that would run or be held, and records the refusals while the journal still takes writes (a failed journal takes none). Nothing the journal accepted is ever dropped: the buffer is the journal itself, and the sink gets every record once it is back. For a sink this means:
@@ -1843,7 +1879,9 @@ Unknown configuration keys are refused at startup.
 
 ### 13.1 `handle.metrics()` **[PUBLIC, STABLE]**
 
-`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20; `v` stays `1`:
+`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20, and `upstream` in Phase 21; `v` stays `1`:
+
+`upstream` is `null` except for a proxy gate with an HTTP upstream. There it holds counts since this copy started: `answered` (calls with the tool's own answer, a withheld one included), `refused` (an HTTP status from 400 to 499), `notSent`, `unknown` (every other call without an answer), `sessions` (opened, the first included) and `withheld` (messages that repeated a credential or the session ID). The first four count each `tools/call` once; a call the gate cancelled is `unknown` if it was sent and `notSent` if not.
 
 <!-- contract: MCPackMetrics members: clock.recordsLost duties -->
 ```ts
@@ -1941,6 +1979,8 @@ MCPack writes operator lines to stderr, each starting `MCPack: `. Software shoul
 | A kept file that can't be read while the gate runs, once, and once when it can be again | `MCPack: warning: journal.kept can't be read (EIO), and evidence the sink hasn't acknowledged is read from it. Nothing after that evidence is sent until it can be read; the gate tries again every few seconds and says when it goes on. …`, then `MCPack: journal.kept can be read again; sending evidence goes on.` |
 | Another record under a number the file sink holds, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence holds another record with evidenceSeq 61 than the journal has, so it stored and acknowledged nothing of this batch: the journal's evidence went back (an accepted truncation, a restored backup or a new journal), and its new records reuse numbers the sink's files hold. The evidence stays in the journal, and calls go on until the buffer is full. Stop every copy, move that directory aside and keep it, then start again: see docs/evidence.md, "Accepting the loss".` (once, until the text changes or the sink acknowledges something again; `sinkFailures` counts every try) |
 | A record the file sink should hold is in none of its files, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence can't tell whether it held the journal's record with evidenceSeq 61: its files go past that number, but none has the record, so it stored and acknowledged nothing of this batch. If old evidence files were moved away, put the one with that record back until the sink has caught up. If the journal's evidence went back (…), see docs/evidence.md, "Accepting the loss".` (as above) |
+
+For an HTTP upstream, the lines in [proxy mode](proxy.md#operator-lines) are part of v1 too.
 
 The kept file is compaction's replaced journal, `journal.kept`; `journal.md` says what to do about each of its lines.
 
@@ -2557,7 +2597,7 @@ The two closes:
 - **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs. That is safe for a sink that conforms to rule 3 (§9.4): one that is idempotent against what its storage holds now, across instances open at the same time, including writes that overlap. MCPack's file sink is protected across processes by the drain's lock, not by itself (within one process its instances take turns, for the evidence files and for the checkpoint file), so it is not safe in this one case: a local write, or a checkpoint append to its `checkpoints.jsonl`, that hangs past this bound while another copy appends to the same files. A cross-process lock for the file sink is planned.
 - **The backend:**
   - proxy mode stops a stdio upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL`;
-  - proxy mode with an HTTP upstream (not switched on yet) destroys every open connection of every session at once, and gives up a new session that was being opened. If the server gave a session ID, it then sends one `DELETE` for the current session, waits at most 2,000 ms and ignores the answer. That is less than the 4,000 ms below;
+  - proxy mode with an HTTP upstream destroys every open connection of every session at once, and gives up a new session that was being opened. If the server gave a session ID, it then sends one `DELETE` for the current session, waits at most 2,000 ms and ignores the answer. That is less than the 4,000 ms below;
   - wrap mode closes the in-memory client;
   - build mode has nothing to close.
 

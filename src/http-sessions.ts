@@ -10,6 +10,7 @@
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { httpStatusOf, httpUpstreamFailure } from './backend.js';
 import type { ToolBackend } from './backend.js';
+import type { UpstreamMonitor } from './http-monitor.js';
 import { UpstreamNotSentError } from './transport/upstream-http.js';
 import type { UpstreamHttpTransport } from './transport/upstream-http.js';
 
@@ -30,8 +31,8 @@ export interface SessionOpening {
 
 export interface HttpSessionsOptions {
   readonly open: () => SessionOpening;
-  /** Told once, when the tools have changed. */
-  readonly onToolsChanged: () => void;
+  /** Counts the calls and tells the operator about sessions. */
+  readonly monitor: UpstreamMonitor;
   /** A steady clock, in milliseconds. */
   readonly now: () => number;
 }
@@ -71,7 +72,11 @@ export class HttpSessions implements ToolBackend {
     this.#transports.add(first.transport);
   }
 
-  async call(...[name, args, ctx, callerKeys]: Parameters<ToolBackend['call']>): Promise<CallToolResult> {
+  call(...params: Parameters<ToolBackend['call']>): Promise<CallToolResult> {
+    return this.#options.monitor.counted(() => this.#call(...params));
+  }
+
+  async #call(...[name, args, ctx, callerKeys]: Parameters<ToolBackend['call']>): Promise<CallToolResult> {
     let session: Session;
     try {
       // With a session open there is no `await` here: nothing comes between choosing it and counting the call.
@@ -144,6 +149,7 @@ export class HttpSessions implements ToolBackend {
   }
 
   async #open(): Promise<Session> {
+    const since = this.#options.monitor.mark();
     const { transport, backend } = this.#options.open();
     this.#transports.add(transport);
     try {
@@ -153,6 +159,7 @@ export class HttpSessions implements ToolBackend {
       if (this.#closed) throw new UpstreamNotSentError('unreachable');
       const old = this.#current;
       this.#current = session;
+      this.#options.monitor.reopened(old.ended, since);
       this.#retire(old);
       return session;
     } catch (error: unknown) {
@@ -161,8 +168,9 @@ export class HttpSessions implements ToolBackend {
       this.#finish(transport, transport.endSession());
       if (error instanceof UpstreamNotSentError && error.reason === 'tools_changed') {
         this.#toolsChanged = true;
-        this.#options.onToolsChanged();
+        this.#options.monitor.toolsChanged();
       }
+      this.#options.monitor.sessionFailed(error);
       throw error;
     }
   }

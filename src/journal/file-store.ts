@@ -1208,7 +1208,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           if (item.key !== evidenceKey(item.value as unknown as EvidenceRecord)) return settledBoth(conflict('record_invalid'));
           const probe = { v: 0, kind: 'evidence', record: { ...item.value, seq: 1, prev: zero, evidenceSeq: 1, evidencePrev: zero, hash: zero } };
           // A malformed gate tag, `meta`'s included, or a `meta` past its limit is a writer bug (21A-23; draft 3.5).
-          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, activeSetting) !== null || metaTooLarge(item.value)) {
+          if (!checkRecordShape(probe, 'writer').ok || evidenceTagMismatch(item.value, activeSetting) !== null || metaTooLarge(item.value)) {
             return settledBoth(conflict('record_invalid'));
           }
           if (DECIDING_PHASES.has(String(item.value['phase']))) decides = true;

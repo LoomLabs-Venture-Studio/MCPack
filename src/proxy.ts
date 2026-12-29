@@ -10,7 +10,6 @@ import { modeOf } from './enforce/config.js';
 import { launchSensitive } from './enforce/names.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
-import { describeValue } from './roles.js';
 import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotForStartup, startAssembled } from './serve.js';
 import type { AssembleInternals } from './serve.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
@@ -26,14 +25,6 @@ import type { MCPackConfig, MCPackProxyConfig, MCPackServer } from './types.js';
  */
 export const PROXY_PEER_MISSING =
   'MCPack: proxy mode requires the optional peer dependency @modelcontextprotocol/client. Install it with: npm install @modelcontextprotocol/client';
-
-/**
- * The refusal of an HTTP upstream (D-18-09): stdio upstreams only in this
- * release.
- *
- * @since v2.0 (Phase 18)
- */
-export const HTTP_UPSTREAM_REFUSED = 'MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.';
 
 /**
  * The name and version the proxy's client sends to the upstream, and the
@@ -185,10 +176,8 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
  * - a missing or non-array `upstreams`;
  * - any number of entries but one: several upstreams arrive in v2.x;
  * - an entry that is not an object;
- * - `transport: 'http'`, with {@link HTTP_UPSTREAM_REFUSED}, before anything
- *   else about the entry; any other transport but `'stdio'`. With `http`
- *   (internal, until HTTP upstreams are switched on) an HTTP entry is judged
- *   by `readHttpUpstream` instead;
+ * - a `transport` other than `'stdio'` or `'http'`. An `'http'` entry is judged
+ *   by `readHttpUpstream`, and what follows is for a stdio one;
  * - an unknown key;
  * - an `id` that is not a lowercase letter followed by up to 63 lowercase
  *   letters, digits, `-` or `_`;
@@ -204,10 +193,7 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
  *
  * @since v2.0 (Phase 18)
  */
-export function readUpstreams(value: unknown): ProxyUpstream;
-export function readUpstreams(value: unknown, options: { readonly http: boolean }): ProxyUpstream | HttpUpstream;
-export function readUpstreams(value: unknown, options?: { readonly http: boolean }): ProxyUpstream | HttpUpstream {
-  const http = options?.http === true;
+export function readUpstreams(value: unknown): ProxyUpstream | HttpUpstream {
   if (value === undefined) {
     throw new Error("MCPack: proxy mode needs config.upstreams, holding exactly one upstream: [{ id, transport: 'stdio', command }].");
   }
@@ -229,16 +215,10 @@ export function readUpstreams(value: unknown, options?: { readonly http: boolean
   const copy = Object.create(null) as Record<string, unknown>;
   for (const key of ownKeysOnce(entry, label)) copy[key] = readOnce(entry, key, `${label}[${JSON.stringify(key)}]`);
 
-  // The transport first: an HTTP upstream gets its own answer, whatever else its entry holds.
+  // The transport first: each has its own keys.
   const transport = copy.transport;
-  if (transport === 'http') {
-    if (!http) throw new Error(HTTP_UPSTREAM_REFUSED);
-    return readHttpUpstream(copy, label);
-  }
-  if (transport !== 'stdio') {
-    if (http) throw new Error(`MCPack: ${label}.transport must be 'stdio' or 'http', but it is ${kindOf(transport)}.`);
-    throw new Error(`MCPack: ${label}.transport must be 'stdio', but it is ${describeValue(transport)}.`);
-  }
+  if (transport === 'http') return readHttpUpstream(copy, label);
+  if (transport !== 'stdio') throw new Error(`MCPack: ${label}.transport must be 'stdio' or 'http', but it is ${kindOf(transport)}.`);
   for (const key of Object.keys(copy)) {
     if (!UPSTREAM_KEYS.includes(key)) {
       throw new Error(
@@ -464,11 +444,12 @@ export async function createProxyBackend(
 // ─── Entry Point ────────────────────────────────────────────────────────────────
 
 /**
- * Put MCPack in front of one MCP server that it starts itself: proxy mode
- * (D-18-09; ADR-002 §2). Async, like `createMCPackServer` (D-18-28).
+ * Put MCPack in front of one MCP server: one that it starts itself, or a
+ * remote one that it reaches over HTTPS. Proxy mode (D-18-09; ADR-002 §2).
+ * Async, like `createMCPackServer` (D-18-28).
  *
  * `config` is the shared configuration (roles, identity, rulebook, keys…)
- * plus `upstreams`, holding exactly one stdio upstream:
+ * plus `upstreams`, holding exactly one upstream. A stdio one:
  *
  * ```ts
  * const proxy = await createMCPackProxy({
@@ -479,11 +460,14 @@ export async function createProxyBackend(
  * await proxy.serveStdio();
  * ```
  *
+ * A remote one is `{ id, transport: 'http', url, headers?, secretHeaders?, caFile?, idleTimeoutMs? }`
+ * (docs/proxy.md): MCPack connects in place of starting it, and steps 2 and the stopping below are a stdio upstream's.
+ *
  * 1. The configuration's own keys are read once, and the top-level keys and
  *    the upstream entry are checked before anything is started: an unknown
  *    key (`name`, `version` and `tools` included: they come from the
  *    upstream), any number of upstreams but one ("several upstreams arrive
- *    in v2.x"), an HTTP upstream, or a bad entry is refused with `MCPack: …`.
+ *    in v2.x"), or a bad entry is refused with `MCPack: …`.
  * 2. The upstream is started without a shell, with `PATH` plus only the
  *    variables named in its `env` (D-18-30) and those its `secretFiles`
  *    give, read by MCPack after the separate-OS-user check (21A-13a), its
@@ -510,7 +494,7 @@ export async function createProxyBackend(
  * `upstream`. An upstream that exits after startup is not restarted:
  * every call then fails as `Tool "<name>" failed: …`.
  *
- * @param config - The shared settings plus `upstreams: [{ id, transport: 'stdio', command, args?, env?, cwd? }]`
+ * @param config - The shared settings plus `upstreams`: one `UpstreamConfig` or `HttpUpstreamConfig`
  * @returns `{ handle, serveStdio, createHttpListener, createApproverListener }`
  * @since v2.0 (Phase 18)
  */
@@ -519,25 +503,12 @@ export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPa
 }
 
 /**
- * What {@link startProxy} takes beyond `assemble`'s seams.
- *
- * @internal
- */
-export interface ProxyInternals extends AssembleInternals {
-  /**
-   * Accept an HTTP upstream (21B) instead of refusing it. No public entry passes it: HTTP upstreams are switched on once
-   * sessions and the enforce check are in.
-   */
-  readonly httpUpstreams?: boolean;
-}
-
-/**
  * {@link startProxy} for an HTTP upstream, after the check (21B contracts §5.7, steps 3 to 8). The files are read once,
  * where `secretFiles` are, and their bytes are kept until the fingerprint and the binding are made, then zeroed. In
  * enforce mode the operator line about a remote server is printed before anything is sent to it (§5.1), on stderr:
  * stdout is the protocol's.
  */
-async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, internal: ProxyInternals): Promise<MCPackServer> {
+async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, internal: AssembleInternals): Promise<MCPackServer> {
   const files = readHttpUpstreamFiles(upstream);
   const log = internal.evidenceIo?.log ?? ((line: string) => console.error(line));
   const enforce = modeOf(snapshot) === 'enforce';
@@ -546,6 +517,7 @@ async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, in
     const proxied = await createHttpBackend(upstream, files, {
       identity: PROXY_CLIENT_INFO,
       peerMissing: PROXY_PEER_MISSING,
+      log,
       ...(enforce ? { enforce: { log } } : {}),
     });
     try {
@@ -562,6 +534,7 @@ async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, in
           ...(files.caBytes === undefined ? {} : { ca: files.caBytes }),
         },
       });
+      assembled.metrics.register('upstream', proxied.metrics);
       return servingSurface(await startAssembled(assembled));
     } catch (error: unknown) {
       await proxied.backend.close?.();
@@ -584,13 +557,11 @@ async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, in
  * @internal
  * @since v2.0 (Phase 21)
  */
-export async function startProxy(config: MCPackProxyConfig, internal: ProxyInternals = {}): Promise<MCPackServer> {
+export async function startProxy(config: MCPackProxyConfig, internal: AssembleInternals = {}): Promise<MCPackServer> {
   const snapshot = snapshotForStartup(config, PROXY_CONFIG_KEYS);
-  // An own property only, so nothing inherited switches it on.
-  const http = Object.hasOwn(internal, 'httpUpstreams') && internal.httpUpstreams === true;
   let upstream: ProxyUpstream | HttpUpstream;
   try {
-    upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams, { http });
+    upstream = readUpstreams((snapshot as { readonly upstreams?: unknown }).upstreams);
   } catch (error: unknown) {
     // Only a failed read has a cause. Under the entry, its label and the getter's error may hold a credential
     // (21B contracts §1.2): the snapshot keeps a `Map`, an `Error` and the like by reference.

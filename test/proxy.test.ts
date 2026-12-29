@@ -30,7 +30,6 @@ import type { Principal } from '../src/contracts.js';
 import { configFingerprint } from '../src/manifest/fingerprint.js';
 import {
   createProxyBackend,
-  HTTP_UPSTREAM_REFUSED,
   PROXY_PEER_MISSING,
   readSecretFiles,
   readUpstreams,
@@ -39,6 +38,7 @@ import {
   startProxy,
   upstreamEnv,
 } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
 import { runEnforceCheck } from '../src/enforce/check.js';
 import type { KeyProvider, KeyPurpose } from '../src/keys/provider.js';
 import { HEALTHY_IO, assembleEnforcing, enforceFixture } from './support/enforce.js';
@@ -418,25 +418,18 @@ describe('PX-5: a secret in MCPack\'s environment never reaches the upstream unl
 
 // ─── PX-4 ──────────────────────────────────────────────────────────────────────
 
-describe('PX-4: HTTP upstreams are refused in this release', () => {
-  it('PX-4: an HTTP upstream is refused with the exact message, before anything else about its entry; nothing is started', async () => {
-    const http = { id: 'remote', transport: 'http', url: 'https://mcp.example.com/mcp' };
-    await expect(createMCPackProxy({ allowAll: true, upstreams: [http] } as unknown as MCPackProxyConfig)).rejects.toThrow(
-      new Error(HTTP_UPSTREAM_REFUSED),
-    );
-    expect(HTTP_UPSTREAM_REFUSED).toBe('MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.');
-    // Even without an ID, or with keys only an HTTP upstream would have.
-    expect(() => readUpstreams([{ transport: 'http' }])).toThrow(new Error(HTTP_UPSTREAM_REFUSED));
-    expect(() => readUpstreams([{ transport: 'http', headers: {}, id: 'Bad ID' }])).toThrow(new Error(HTTP_UPSTREAM_REFUSED));
+describe('PX-4: the transport of an upstream', () => {
+  it('PX-4: an HTTP upstream is judged by its own keys', () => {
+    expect(() => readUpstreams([{ transport: 'http', command: 'x' }])).toThrow(/has an unknown key \(key 2\); with transport 'http'/);
   });
 
   it.each([
-    ['sse', "the string \"sse\""],
+    ['sse', 'a string'],
     [undefined, 'undefined'],
-    [1, 'number 1'],
+    [1, 'a number'],
   ])('PX-4: any other transport (%s) is refused: stdio only', (transport, described) => {
     expect(() => readUpstreams([{ ...upstream().config, transport }])).toThrow(
-      `MCPack: config.upstreams[0].transport must be 'stdio', but it is ${described}.`,
+      `MCPack: config.upstreams[0].transport must be 'stdio' or 'http', but it is ${described}.`,
     );
   });
 });
@@ -490,7 +483,7 @@ describe('the upstream entry is validated before anything is started', () => {
         return process.execPath;
       },
     });
-    expect(readUpstreams([entry]).command).toBe(process.execPath);
+    expect((readUpstreams([entry]) as ProxyUpstream).command).toBe(process.execPath);
     expect(reads).toBe(1);
     const throwing = { ...base() };
     Object.defineProperty(throwing, 'args', { enumerable: true, get: () => { throw new Error('boom'); } });
@@ -500,12 +493,12 @@ describe('the upstream entry is validated before anything is started', () => {
   });
 
   it('returns a frozen copy, with duplicate env names kept once and cwd only when given', () => {
-    const read = readUpstreams([{ ...base(), env: ['A', 'B', 'A'], cwd: dir }]);
+    const read = readUpstreams([{ ...base(), env: ['A', 'B', 'A'], cwd: dir }]) as ProxyUpstream;
     expect(read.env).toEqual(['A', 'B']);
     expect(read.cwd).toBe(dir);
     expect(Object.isFrozen(read) && Object.isFrozen(read.args) && Object.isFrozen(read.env)).toBe(true);
     expect('cwd' in readUpstreams([base()])).toBe(false);
-    expect(readUpstreams([{ ...base(), args: undefined }]).args).toEqual([]);
+    expect((readUpstreams([{ ...base(), args: undefined }]) as ProxyUpstream).args).toEqual([]);
   });
 });
 
@@ -576,7 +569,7 @@ interface Enforced {
  */
 async function enforced(up: Upstream): Promise<Enforced> {
   const store = createTestMemoryStateStore();
-  const proxied = await createProxyBackend(readUpstreams([up.config]));
+  const proxied = await createProxyBackend((readUpstreams([up.config]) as ProxyUpstream));
   cleanups.push(() => proxied.backend.close?.());
   const assembled = await startAssembled(
     assembleEnforcing(
@@ -697,7 +690,7 @@ describe('20-RV-5 (#3): a result the upstream sends that the client SDK finds in
 
   it("is the upstream's answer: the backend doesn't mark it as no answer, and a direct call of a tool with a rulebook entry is completed, not uncertain", async () => {
     const up = upstream({ invalid: 'issue_refund' });
-    const proxied = await createProxyBackend(readUpstreams([up.config]));
+    const proxied = await createProxyBackend((readUpstreams([up.config]) as ProxyUpstream));
     cleanups.push(() => proxied.backend.close?.());
     const ctx = Object.freeze({ toolName: 'issue_refund', principal: testPrincipal(), role: 'agent', signal: new AbortController().signal });
     const answered = await proxied.backend.call('issue_refund', { invoice_id: 'inv-1', amount: 1 }, ctx);
@@ -853,10 +846,10 @@ describe('startup failures stop the upstream and echo nothing it was started wit
 
   it('without the client package, proxy mode is refused before anything is started', async () => {
     const up = upstream();
-    await expect(createProxyBackend(readUpstreams([up.config]), { importClient: () => Promise.reject(new Error('missing')) })).rejects.toThrow(
+    await expect(createProxyBackend((readUpstreams([up.config]) as ProxyUpstream), { importClient: () => Promise.reject(new Error('missing')) })).rejects.toThrow(
       PROXY_PEER_MISSING,
     );
-    await expect(createProxyBackend(readUpstreams([up.config]), { importClient: async () => ({}) })).rejects.toThrow(PROXY_PEER_MISSING);
+    await expect(createProxyBackend((readUpstreams([up.config]) as ProxyUpstream), { importClient: async () => ({}) })).rejects.toThrow(PROXY_PEER_MISSING);
     expect(existsSync(up.log)).toBe(false);
   });
 });
@@ -896,7 +889,7 @@ describe('the upstream\'s lifecycle', () => {
 
   it('an upstream that ignores the end of its stdin and SIGTERM is killed; close resolves once its PID is gone (a short grace for stdin, a long one for SIGTERM, so a slow child has time to log it)', async () => {
     const up = upstream({ mode: 'stubborn' });
-    const proxied = await createProxyBackend(readUpstreams([up.config]), { transport: { closeGraceMs: 150, termGraceMs: 5_000 } });
+    const proxied = await createProxyBackend((readUpstreams([up.config]) as ProxyUpstream), { transport: { closeGraceMs: 150, termGraceMs: 5_000 } });
     const pid = pidOf(up.log);
     expect(proxied.transport.pid).toBe(pid);
     await proxied.backend.close?.();
@@ -1089,7 +1082,7 @@ describe('21A-03: the environment the upstream was started with reaches the fing
     setEnv(NAME, 'value-one');
     const up = upstream({ env: [NAME, 'PX_FP_UNSET'] });
     delete process.env['PX_FP_UNSET'];
-    const proxied = await createProxyBackend(readUpstreams([up.config]));
+    const proxied = await createProxyBackend((readUpstreams([up.config]) as ProxyUpstream));
     cleanups.push(() => proxied.backend.close?.());
     expect(proxied.forwardedEnv).toEqual(upstreamEnv([NAME, 'PX_FP_UNSET']));
     expect(Object.keys(proxied.forwardedEnv)[0]).toBe('PATH');
@@ -1295,7 +1288,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
 
   it('an object with no prototype is a plain object', () => {
     const files = Object.assign(Object.create(null) as Record<string, string>, { A_TOKEN: '/x/token' });
-    const read = readUpstreams([{ ...upstream().config, secretFiles: files }]);
+    const read = readUpstreams([{ ...upstream().config, secretFiles: files }]) as ProxyUpstream;
     expect(read.secretFiles).toEqual([{ name: 'A_TOKEN', path: '/x/token' }]);
   });
 
@@ -1346,7 +1339,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
   it('the transport keeps no secret once the child has spawned, and forwardedEnv never had one', async () => {
     const value = secretValue();
     const up = upstream();
-    const proxied = await createProxyBackend(readUpstreams([up.config]), { secrets: [{ name: 'UPSTREAM_TOKEN', value }] });
+    const proxied = await createProxyBackend((readUpstreams([up.config]) as ProxyUpstream), { secrets: [{ name: 'UPSTREAM_TOKEN', value }] });
     cleanups.push(() => proxied.backend.close?.());
     expect(proxied.forwardedEnv).toEqual(upstreamEnv([]));
     const kept = (proxied.transport as unknown as { options: { env: Record<string, string> } }).options.env;
@@ -1394,7 +1387,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
 
   it('a path is shown escaped; a read that fails without a code says error', () => {
     const odd = join(privateDir(), 'to\u202eken');
-    expect(() => readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: odd })]))).toThrow(
+    expect(() => readSecretFiles((readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: odd })]) as ProxyUpstream))).toThrow(
       `MCPack: upstream "payments": secret file for UPSTREAM_TOKEN (${odd.replace('\u202e', '\\u{202e}')}) can't be read (ENOENT); see docs/proxy.md.`,
     );
     // fs's own lstatSync, swapped for one read (the built-in module's exports synced both ways), throws without a code.
@@ -1406,19 +1399,19 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     }) as typeof fsModule.lstatSync;
     syncBuiltinESMExports();
     try {
-      expect(() => readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: path })]))).toThrow(
+      expect(() => readSecretFiles((readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: path })]) as ProxyUpstream))).toThrow(
         `MCPack: upstream "payments": secret file for UPSTREAM_TOKEN (${path}) can't be read (error); see docs/proxy.md.`,
       );
     } finally {
       fsModule.lstatSync = original;
       syncBuiltinESMExports();
     }
-    expect(readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: path })]))[0]!.value).toBe('value');
+    expect(readSecretFiles((readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: path })]) as ProxyUpstream))[0]!.value).toBe('value');
   });
 
   it('the contents: up to 4,096 bytes; one trailing \\n or \\r\\n removed; any other line break, a NUL or bytes that aren\'t UTF-8 refused; the files read earlier are zeroed on a refusal', () => {
     const read = (content: string | Uint8Array): string => {
-      const [first] = readSecretFiles(readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: secretFile(content) })]));
+      const [first] = readSecretFiles((readUpstreams([withSecrets(upstream(), { UPSTREAM_TOKEN: secretFile(content) })]) as ProxyUpstream));
       return first!.value;
     };
     const refused = (content: string | Uint8Array): string => {
@@ -1450,7 +1443,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     // Two files, the second refused: the first one's bytes are zeroed before the refusal leaves.
     const first = secretFile('first-value');
     const second = secretFile('x\ny');
-    const upstreamEntry = readUpstreams([withSecrets(upstream(), { A_TOKEN: first, B_TOKEN: second })]);
+    const upstreamEntry = readUpstreams([withSecrets(upstream(), { A_TOKEN: first, B_TOKEN: second })]) as ProxyUpstream;
     const fills = vi.spyOn(Buffer.prototype, 'fill');
     expect(() => readSecretFiles(upstreamEntry)).toThrow(/secret file for B_TOKEN .* holds a NUL or a line break/);
     expect(fills.mock.calls.filter(([value]) => value === 0)).toHaveLength(2);
@@ -1464,7 +1457,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
       values[name] = secretValue();
       files[name] = secretFile(values[name]!);
     }
-    const reads = readSecretFiles(readUpstreams([withSecrets(upstream(), files)]));
+    const reads = readSecretFiles((readUpstreams([withSecrets(upstream(), files)]) as ProxyUpstream));
     expect(reads.map((read) => [read.name, read.value])).toEqual(Object.entries(values));
     const up = upstream();
     const report = await ENV_REPORT(await connect(await proxy({ ...config(up), upstreams: [withSecrets(up, files)] })));
@@ -1512,8 +1505,8 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     for (const [files, kind] of [[[path], 'an array'], ['TOKEN', 'a string'], [null, 'null'], [7, 'a number']] as const) {
       expect(read(files), kind).toThrow(`MCPack: config.upstreams[0].secretFiles must be an object of variable names to absolute paths, but it is ${kind}.`);
     }
-    expect(readUpstreams([upstream().config]).secretFiles).toEqual([]);
-    const parsed = readUpstreams([{ ...upstream().config, secretFiles: { B: '/b', A: '/a' } }]);
+    expect((readUpstreams([upstream().config]) as ProxyUpstream).secretFiles).toEqual([]);
+    const parsed = readUpstreams([{ ...upstream().config, secretFiles: { B: '/b', A: '/a' } }]) as ProxyUpstream;
     expect(parsed.secretFiles).toEqual([{ name: 'B', path: '/b' }, { name: 'A', path: '/a' }]);
     expect(Object.isFrozen(parsed.secretFiles)).toBe(true);
     expect(Object.isFrozen(parsed.secretFiles[0])).toBe(true);
@@ -1535,7 +1528,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
       expect(() => readUpstreams([{ ...upstream().config, secretFiles: { TOKEN: '/t' } }])).toThrow(
         'MCPack: upstream "payments": secretFiles is POSIX only; on Windows a file\'s mode and owner don\'t say who can read it.',
       );
-      expect(readUpstreams([{ ...upstream().config, secretFiles: {} }]).secretFiles).toEqual([]);
+      expect((readUpstreams([{ ...upstream().config, secretFiles: {} }]) as ProxyUpstream).secretFiles).toEqual([]);
     } finally {
       Object.defineProperty(process, 'platform', descriptor);
     }

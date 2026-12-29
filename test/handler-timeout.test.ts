@@ -43,6 +43,7 @@ import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { operationKeyOf, QUOTA_TEXTS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
 import { createProxyBackend, readUpstreams } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -248,7 +249,7 @@ async function wrapUpstream(tool: string, behaviour: Behaviour): Promise<Upstrea
 async function proxyUpstream(tool: string, behaviour: Behaviour): Promise<Upstream> {
   const log = join(dir, `${randomBytes(6).toString('hex')}.log`);
   const flag = behaviour === 'never' ? `--hang=${tool}` : `--late=${tool}`;
-  const proxied = await createProxyBackend(readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, flag] }]));
+  const proxied = await createProxyBackend((readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, flag] }]) as ProxyUpstream));
   cleanups.push(async () => {
     await proxied.backend.close?.();
     const pid = events(log).find((event) => event.event === 'start')?.pid;
