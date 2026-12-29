@@ -145,7 +145,7 @@ const USAGE_LABEL = 'mcpack-usage-window-v1';
 const TARGET_LABEL = 'mcpack-target-v1';
 const ROLLING_LABEL = 'mcpack-rolling-cap-v1';
 const OPERATION_LABEL = 'mcpack-operation-v1';
-const CALL_ARGS_LABEL = 'mcpack-call-args-v1';
+export const CALL_ARGS_LABEL = 'mcpack-call-args-v1';
 const OPERATOR_LABEL = 'mcpack-operator-v1';
 const IDEMPOTENCY_LABEL = 'mcpack-idempotency-key-v1';
 

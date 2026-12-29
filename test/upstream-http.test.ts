@@ -183,7 +183,7 @@ describe('HU-T5: the bounds of one connection', () => {
     const faults = { headersAt: headers(16_383), headersOver: headers(16_384), bodyAt: body(10_485_760), bodyOver: body(10_485_761) };
     const { transport } = await open((await serve(certificates.good, faults)).url);
     const outcomes = await Promise.all(Object.keys(faults).map((name, id) => outcome(transport.send(call(name, id)))));
-    expect(outcomes).toEqual(['answered', 'unknown', 'answered', 'unknown']);
+    expect(outcomes).toEqual(['answered', 'unknown', 'answered', 'unknown too_large']);
   });
 });
 

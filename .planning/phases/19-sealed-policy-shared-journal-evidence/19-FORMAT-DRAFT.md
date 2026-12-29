@@ -2,6 +2,7 @@
 
 **Amended** by 20-01 (signed 2026-12-11), built in 20-08: §3.5 "Order and late results" added, and §3.2's comment on `principalKey` reworded.
 **Amended** 2026-12-28 (piece 22-23, approved by the user that day): the `handover` lock in §1, its messages in §11.1 and §11.2. The rules for the version that takes it are in ADR-001 §4.7 item 13.
+**Amended** by A-21C-11 (signed 2026-12-28; `21C-CONTRACTS-DRAFT.md` §7.2), built in PR #61: the list of phases is closed for writers only (§3.4).
 **Status:** SIGNED OFF by the board on 2026-12-09 (plan 19-02), after a section-by-section walk-through. Changes at sign-off: §2.5 option (a) CRC-32; §9 exit codes aligned with `mcpack-approve` (0 done, 1 refused, 2 usage error, 3 damage, 4 I/O); §10 adds `verifyEvidenceChain` only (`memoryCheckpointStore` dropped). Board-visible items 7 (`node:sqlite`'s ExperimentalWarning) and 8 (the CI additions) accepted. Written 2026-12-09, after the board's answers to Q1–Q9 (`19-CONTEXT.md`).
 **What this is:** every on-disk format, configuration key, public type, command and message Phase 19 commits to. Code follows this text. A change after sign-off goes back to the board.
 
@@ -218,6 +219,8 @@ No `principalKey`, `role`, tool, arguments, `outcome` or `rulesFired` (they were
  "evidencePrev":"sha384:…","evidenceSeq":3122,"hash":"sha384:…","phase":"clock","policyHash":"sha384:4b1d…",
  "prev":"sha384:…","seq":10430,"ts":1765270065000,"v":0}
 ```
+
+**The list of phases is closed for writers, not for readers** (2026-12-28; A-21C-11). A reader accepts a phase it doesn't know if it is 1 to 32 characters of `[a-z_]`. It checks §3.1's fields, the hash over the whole record and both chains, keeps every field as stored, acts on none, and doesn't check the record's other tags. A copy writes only the phases it knows. The other record kinds (§2.3) stay closed on both sides.
 
 `EvidencePhase` is the union of both lists (13 values). `HashSetting` is `{ alg, contentKeyId, principalKeyId }` (ADR-004).
 

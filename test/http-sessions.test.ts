@@ -125,8 +125,8 @@ const textOf = (result: CallToolResult): string => (result.content[0] as { text:
  * The backend alone. `call` gives what the gate would see of the result. On its clock a second passes each time it is read,
  * so no attempt to open a session waits; the tests of that wait give a clock of their own.
  */
-async function backend(url: string, options: Partial<Pick<Parameters<typeof createHttpBackend>[2], 'now' | 'importClient' | 'enforce'>> = {}) {
-  const read = readUpstreams([entry(url)], { http: true }) as HttpUpstream;
+async function backend(url: string, options: Partial<Pick<Parameters<typeof createHttpBackend>[2], 'now' | 'importClient' | 'enforce' | 'log'>> = {}) {
+  const read = readUpstreams([entry(url)]) as HttpUpstream;
   const now = (): number => (seconds += 1) * 1_000;
   const built = await createHttpBackend(read, readHttpUpstreamFiles(read), { identity: { name: 'test', version: '1' }, peerMissing: PROXY_PEER_MISSING, now, ...options });
   cleanups.push(() => built.backend.close!());
@@ -143,6 +143,12 @@ async function backend(url: string, options: Partial<Pick<Parameters<typeof crea
   };
   return { ...built, call, close: () => built.backend.close!() };
 }
+/** The lines of §7.6 about sessions. */
+const ENDED = (code: number): string => `MCPack: upstream "remote" ended the session (HTTP ${code}); a new one is open.`;
+const FAILED = (what: string): string => `MCPack: upstream "remote" could not open a new session (${what}); calls are answered as not sent until it can.`;
+const AGAIN = 'MCPack: upstream "remote" answers again.';
+const WITHHELD = `MCPack: upstream "remote" repeated MCPack's credential or session ID in a reply; the reply was withheld. Change the credential, and ask the server's owner to stop printing it.`;
+
 /** Ends the current session with a call that gets this status. */
 async function end(server: Awaited<ReturnType<typeof sessions>>, gate: Awaited<ReturnType<typeof backend>>, code = 404): Promise<void> {
   server.refuses.set(sid(server.opened()), code);
@@ -222,7 +228,7 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     expect(server.on(sid(2)).sort((a, b) => a - b)).toEqual([...together.map(({ n }) => n), calls]);
     // A 404 says that the session is over. A 400 doesn't, so that one gets a `DELETE`.
     await until(() => server.deleted().length === (code === 400 ? 1 : 0) && server.upstream.open() === 0);
-    expect([server.deleted(), printed]).toEqual([code === 400 ? [sid(1)] : [], []]);
+    expect([server.deleted(), printed]).toEqual([code === 400 ? [sid(1)] : [], [ENDED(code)]]);
   });
 
   it('a second 400 within a minute opens none; one a minute later does, and so does a 404 at any time', async () => {
@@ -260,7 +266,7 @@ describe('HU-S1: a 404 or a 400 on an open session', () => {
     const line = 'MCPack: upstream "remote" also offers resources and prompts; MCPack serves only its tools.';
     expect(printed).toEqual([line]);
     await end(server, gate);
-    expect([await gate.call('ok'), server.opened(), printed]).toEqual(['done', 2, [line]]);
+    expect([await gate.call('ok'), server.opened(), printed]).toEqual(['done', 2, [line, ENDED(404)]]);
   });
 
   it('a server that gives no session ID has nothing to end, and gets no DELETE', async () => {
@@ -482,13 +488,13 @@ describe('HU-S2: the tools of a new session', () => {
     expect(await gate.call('ok')).toBe('not sent: tools_changed');
   });
 
-  it.each<[string, Fault]>([
-    ['a failed first page', status(500)],
-    ['a first page with other tools, and a failed second one', (sent) => (sent.message.params?.cursor === undefined ? listOf([tool('other')], { nextCursor: '1' })(sent) : sent.tcp.destroy())],
-    ['a list that never ends', listOf([tool('other')], { nextCursor: '1' })],
-    ["a list that repeats the session's ID", (sent) => listOf([tool('ok', { description: sid(2) })])(sent)],
-    ['a list that is refused with a 404', status(404)],
-  ])('%s is no change: the calls that wait are not sent, that session gets one DELETE, and the next call tries again', async (_name, list) => {
+  it.each<[string, Fault, string[]]>([
+    ['a failed first page', status(500), [FAILED('HTTP 500')]],
+    ['a first page with other tools, and a failed second one', (sent) => (sent.message.params?.cursor === undefined ? listOf([tool('other')], { nextCursor: '1' })(sent) : sent.tcp.destroy()), [FAILED('no usable answer')]],
+    ['a list that never ends', listOf([tool('other')], { nextCursor: '1' }), [FAILED('no usable answer')]],
+    ["a list that repeats the session's ID", (sent) => listOf([tool('ok', { description: sid(2) })])(sent), [WITHHELD, FAILED('no usable answer')]],
+    ['a list that is refused with a 404', status(404), [FAILED('HTTP 404')]],
+  ])('%s is no change: the calls that wait are not sent, that session gets one DELETE, and the next call tries again', async (_name, list, lines) => {
     const server = await sessions();
     const gate = await backend(server.upstream.url);
     await end(server, gate);
@@ -497,7 +503,7 @@ describe('HU-S2: the tools of a new session', () => {
     expect(await Promise.all(together)).toEqual(Array(2).fill('not sent: session'));
     expect([await gate.call('ok'), server.opened(), server.on(sid(3))]).toEqual(['done', 3, [calls]]);
     await until(() => server.deleted().length === 1 && server.upstream.open() === 0);
-    expect([server.deleted(), server.on(sid(2)), printed]).toEqual([[sid(2)], [], []]);
+    expect([server.deleted(), server.on(sid(2)), printed]).toEqual([[sid(2)], [], [...lines, ENDED(404), AGAIN]]);
   });
 
   it('a handshake that fails says why; without a session ID there is no DELETE', async () => {
@@ -572,7 +578,7 @@ describe('HU-S3: destroy()', () => {
     // The session of the attempt gets none.
     expect([server.deleted(), server.opened(), server.on(sid(3))]).toEqual([[sid(2)], 3, []]);
     expect(await gate.call('ok')).toBe('not sent: unreachable');
-    expect(printed).toEqual([]);
+    expect(printed).toEqual([ENDED(404)]);
   });
 
   it.each<[string, readonly object[]]>([
@@ -678,7 +684,7 @@ describe('HU-S3: destroy()', () => {
     for (const [list, words] of [[status(500), 'tools/list page 1 failed (HTTP 500)'], [listOf([tool('search_tools')]), 'search_tools']] as const) {
       const server = await sessions();
       server.lists[1] = list;
-      await expect(startProxy({ allowAll: true, upstreams: [entry(server.upstream.url)] } as unknown as MCPackProxyConfig, { httpUpstreams: true, enforceIo: HEALTHY_IO })).rejects.toThrow(words);
+      await expect(startProxy({ allowAll: true, upstreams: [entry(server.upstream.url)] } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO })).rejects.toThrow(words);
       expect(server.deleted()).toEqual([sid(1)]);
     }
   });
@@ -791,6 +797,24 @@ describe('HU-E3 on a session opened after a 404: every connection keeps the addr
     return { server, gate, mark, receivedOver };
   }
 
+  it('the operator is told that it now answers from this machine, on the current session and on a new one', async () => {
+    const LINE = 'MCPack: upstream "remote" now answers from this machine, where its login wasn\'t confirmed; calls are answered as not sent. See docs/enforce-mode.md.';
+    const lines: string[] = [];
+    connectedTo(ELSEWHERE);
+    const server = await sessions();
+    const gate = await backend(server.upstream.url, { enforce, log: (line) => void lines.push(line) });
+    connectedTo(undefined);
+    expect([await gate.call('ok'), lines]).toEqual([UNTRUSTED, [LINE]]);
+    connectedTo(ELSEWHERE);
+    expect(await gate.call('ok')).toBe('done');
+    await end(server, gate);
+    connectedTo(undefined);
+    lines.length = 0;
+    expect(await gate.call('ok')).toBe(UNTRUSTED);
+    // The same line within a minute on the backend's clock is not repeated; no other line stands in for it.
+    expect(lines.filter((line) => line !== LINE)).toEqual([]);
+  });
+
   it('its initialize: nothing is written, the calls that wait are not sent, and the next attempt starts a second later', async () => {
     let now = 0;
     const { server, gate, receivedOver } = await ended({}, () => now);
@@ -888,7 +912,8 @@ describe('HU-E3 on a session opened after a 404: every connection keeps the addr
       connectedTo(address);
       expect(await gate.call('ok')).toBe('done');
     }
-    expect([server.opened(), server.upstream.messages('initialize').length, printed]).toEqual([3, 2 + 3, []]);
+    // The second 404 is within a minute of the first line.
+    expect([server.opened(), server.upstream.messages('initialize').length, printed]).toEqual([3, 2 + 3, [ENDED(404)]]);
   });
 
   it("the login test shares the sessions' TLS context, not their IDs: an answer may contain that of a login session", async () => {
@@ -908,7 +933,7 @@ describe('HU-E3 on a session opened after a 404: every connection keeps the addr
 
 it('through the whole gate: the texts, the bound of destroy(), and no credential or session ID in a text, a line or a metric', async () => {
   const server = await sessions({ faults: { DELETE: () => {} } });
-  const surface = await startProxy({ allowAll: true, upstreams: [entry(server.upstream.url)] } as unknown as MCPackProxyConfig, { httpUpstreams: true, enforceIo: HEALTHY_IO });
+  const surface = await startProxy({ allowAll: true, upstreams: [entry(server.upstream.url)] } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO });
   cleanups.push(() => surface.handle.destroy());
   const pair = createStdioPair();
   const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
@@ -942,7 +967,7 @@ it('through the whole gate: the texts, the bound of destroy(), and no credential
   expect(took).toBeGreaterThan(1_900);
   expect(took).toBeLessThan(4_200);
   await running;
-  expect(printed).toEqual([LINE]);
+  expect(printed).toEqual([FAILED('HTTP 500'), ENDED(404), AGAIN, LINE]);
   expect(server.deleted()).toEqual([sid(2), sid(4), sid(3)]);
   expect(inspect([results, printed, surface, surface.handle.metrics()], { depth: 12, showHidden: true })).not.toContain('MARKER');
 }, 30_000);

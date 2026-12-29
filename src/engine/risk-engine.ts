@@ -110,6 +110,11 @@ export const ENGINE_OUTPUT_PROBLEMS = Object.freeze({
   approverRole:
     'hold.approverRole is not a string of 1 to 64 UTF-8 bytes, without a lone surrogate, that is not an Object.prototype member name',
   approverRoleNotConfigured: 'hold.approverRole is not one of the configured roles',
+  // The response hook's own (readResponseOutput).
+  decides: 'outcome or hold is present, and the call already ran',
+  tooManyRules: 'rulesFired has more than 256 rules',
+  tooManyScores: 'scores has more than 256 names',
+  negativeScore: 'a score is below 0',
   unreadable: 'reading the output threw',
 } as const);
 
@@ -173,6 +178,36 @@ function readHit(hit: unknown, builtIn: boolean): RuleHit {
   return Object.freeze({ id, ...(severity ? { severity } : {}), ...(detail !== undefined ? { detail } : {}) });
 }
 
+/** `rulesFired`, each hit read once; more than `most` are refused before any is read. */
+function readRules(rawRules: unknown, builtIn: boolean, most = Infinity): RuleHit[] {
+  if (!Array.isArray(rawRules)) refuse(ENGINE_OUTPUT_PROBLEMS.rulesFired);
+  const rules: RuleHit[] = [];
+  const count = rawRules.length;
+  if (count > most) refuse(ENGINE_OUTPUT_PROBLEMS.tooManyRules);
+  for (let i = 0; i < count; i += 1) rules.push(readHit(rawRules[i], builtIn));
+  return rules;
+}
+
+/** `scores` in sorted key order, each read once; more than `most` are refused before any is read. */
+function readScores(rawScores: unknown, most = Infinity): [string, number][] {
+  if (typeof rawScores !== 'object' || rawScores === null || Array.isArray(rawScores)) refuse(ENGINE_OUTPUT_PROBLEMS.scores);
+  const scores: [string, number][] = [];
+  const keys = Object.keys(rawScores);
+  if (keys.length > most) refuse(ENGINE_OUTPUT_PROBLEMS.tooManyScores);
+  for (const key of keys.sort()) {
+    if (!idOk(key)) refuse(ENGINE_OUTPUT_PROBLEMS.scoreKey);
+    const v: unknown = (rawScores as Record<string, unknown>)[key];
+    if (typeof v !== 'number' || !Number.isFinite(v)) refuse(ENGINE_OUTPUT_PROBLEMS.scoreValue);
+    scores.push([key, v]);
+  }
+  return scores;
+}
+
+/** What a reading that threw says: a getter or a proxy trap that throws makes the output malformed too. */
+function malformed(error: unknown): { readonly ok: false; readonly problem: EngineOutputProblem } {
+  return { ok: false, problem: error instanceof Malformed ? error.problem : ENGINE_OUTPUT_PROBLEMS.unreadable };
+}
+
 /** With outcome 'hold': the engine's hold, each field read once. */
 function readHold(rawHold: unknown, roles: ReadonlySet<string> | undefined): EngineOutput['hold'] {
   if (rawHold === undefined) return undefined;
@@ -212,27 +247,44 @@ export function readEngineOutput(raw: unknown, engine: RiskEngine, roles?: Reado
     if (typeof raw !== 'object' || raw === null) refuse(ENGINE_OUTPUT_PROBLEMS.notObject);
     const { outcome, rulesFired: rawRules, scores: rawScores, hold: rawHold } = raw as Partial<Decision>;
     if (!OUTCOMES.includes(outcome as Outcome)) refuse(ENGINE_OUTPUT_PROBLEMS.outcome);
-    if (!Array.isArray(rawRules)) refuse(ENGINE_OUTPUT_PROBLEMS.rulesFired);
-    const builtIn = isBuiltInRuleEngine(engine);
-    const rules: RuleHit[] = [];
-    const count = rawRules.length;
-    for (let i = 0; i < count; i += 1) rules.push(readHit(rawRules[i], builtIn));
-    if (typeof rawScores !== 'object' || rawScores === null || Array.isArray(rawScores)) refuse(ENGINE_OUTPUT_PROBLEMS.scores);
-    const scores: [string, number][] = [];
-    for (const key of Object.keys(rawScores).sort()) {
-      if (!idOk(key)) refuse(ENGINE_OUTPUT_PROBLEMS.scoreKey);
-      const v: unknown = (rawScores as Record<string, unknown>)[key];
-      if (typeof v !== 'number' || !Number.isFinite(v)) refuse(ENGINE_OUTPUT_PROBLEMS.scoreValue);
-      scores.push([key, v]);
-    }
+    const rules = readRules(rawRules, isBuiltInRuleEngine(engine));
+    const scores = readScores(rawScores);
     const hold = outcome === 'hold' ? readHold(rawHold, roles) : undefined;
     return {
       ok: true,
       output: Object.freeze({ outcome: outcome as Outcome, rules, scores, ...(hold !== undefined ? { hold } : {}) }),
     };
   } catch (error: unknown) {
-    // A getter or a proxy trap that throws makes the output malformed too.
-    return { ok: false, problem: error instanceof Malformed ? error.problem : ENGINE_OUTPUT_PROBLEMS.unreadable };
+    return malformed(error);
+  }
+}
+
+/** The most rules, and the most scores, a hook's output may have [DOCUMENTED] (docs/contracts.md §3.5): 2.x may raise it. */
+export const RESPONSE_OUTPUT_ENTRIES = 256;
+
+/** @since v2.0 (Phase 21) */
+export type ResponseOutputReading =
+  | { readonly ok: true; readonly output: Pick<EngineOutput, 'rules' | 'scores'> }
+  | { readonly ok: false; readonly problem: EngineOutputProblem };
+
+/**
+ * Read what a response hook returned, as {@link readEngineOutput} reads a decision, with three differences
+ * (docs/contracts.md §3.5): an `outcome` or a `hold` is malformed, a score below 0 is malformed, and so are more than
+ * {@link RESPONSE_OUTPUT_ENTRIES} rules or scores. No engine may use a reserved rule ID here. Never throws.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function readResponseOutput(raw: unknown): ResponseOutputReading {
+  try {
+    if (typeof raw !== 'object' || raw === null) refuse(ENGINE_OUTPUT_PROBLEMS.notObject);
+    const { outcome, hold, rulesFired, scores: rawScores } = raw as Partial<Decision>;
+    if (outcome !== undefined || hold !== undefined) refuse(ENGINE_OUTPUT_PROBLEMS.decides);
+    const rules = readRules(rulesFired, false, RESPONSE_OUTPUT_ENTRIES);
+    const scores = readScores(rawScores, RESPONSE_OUTPUT_ENTRIES);
+    if (scores.some(([, value]) => value < 0)) refuse(ENGINE_OUTPUT_PROBLEMS.negativeScore);
+    return { ok: true, output: Object.freeze({ rules, scores }) };
+  } catch (error: unknown) {
+    return malformed(error);
   }
 }
 

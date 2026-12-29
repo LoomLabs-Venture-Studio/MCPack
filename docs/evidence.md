@@ -45,7 +45,7 @@ All are optional fields: a reader ignores one it doesn't know ([contracts, §9](
 
 **Don't rotate, move or replace evidence files by hand while MCPack runs.** The file sink doesn't notice a replaced file and keeps appending to the old one. Compaction and the sink's own checkpoint file are MCPack's to manage. In every mode the file sink holds its directory and files to the key file's rules (not a link, the right type, owned by the user running MCPack, no group or other access); one that fails refuses startup with `MCPack: the evidence file sink's <directory|file> <path> <reason>; see docs/evidence.md.` (the reasons are `is a symlink`, `is not a directory`, `is not a regular file`, `is readable or writable by group or others (mode <octal>)` and `is not owned by the user running MCPack`).
 
-The record union is exported as the type `EvidenceRecord` (with `CallerEvidenceRecord` and `GateEvidenceRecord`).
+The record union is exported as the type `EvidenceRecord` (with `CallerEvidenceRecord` and `GateEvidenceRecord`). Stored records are `EvidenceWireRecord`s: one of these, or a record of a phase this version doesn't know. `isKnownEvidenceRecord(record)` tells them apart, for a record that a sink received or that `verifyEvidenceChain` accepted.
 
 ### Order of records
 
@@ -57,6 +57,7 @@ Read records in `evidenceSeq` order: it is the order in which the gate decided t
 - **A tool error after the run was marked uncertain.** A run whose handler timed out, or whose copy was found dead, is a dead letter. If the tool then answers with an error, late or on time, the gate adds one `uncertain` record with the rule `hold.after_uncertain` (and `hold.earlier_execution` when the operator has run it again since). The execution's `errorClass` becomes `tool_error`, and the error is kept for the operator if it is the hold's latest execution and its dead letter hasn't expired. Nothing else changes: no second `hold.uncertain` event, and the dead letter's retention doesn't start again. Each execution raises at most one `hold.uncertain` event. In wrap and proxy mode the handler timeout cancels the request upstream, so no answer comes after it: the execution stays `uncertain` with `handler_timeout`. A build-mode handler that throws the gate's own abort reason (`ctx.signal.reason`, as `ctx.signal.throwIfAborted()` does) gives no answer either; any other error it throws is a tool error.
 - **A result after an operator settled the run.** Late or on time, it adds one `completed` record with the rule `hold.after_settled_done` or `hold.after_settled_not_done`, and nothing else: the hold, the execution and what was charged stay as the operator settled them. The one exception is a success after "not done", which contradicts the settlement: the execution becomes `completed` (and the hold too, its result kept for the agent's check-back, when it is the latest execution), the call is charged again, a `hold.completed` event is raised, and the record carries `settlement.contradicted` instead.
 - **Fields you don't know:** ignore them. Later 2.0 phases add optional fields, first `toolError: true` on `completed` records.
+- **A `phase` you don't know:** a later 2.x release may add one, written as 1 to 32 characters of `a`-`z` and `_`. Such a record has the common fields and its place in both chains; ignore the rest of it. MCPack does the same: it keeps the record as it is, sends it to the sink and acts on nothing in it. A phase written any other way is refused as malformed.
 
 ## How evidence travels
 
@@ -142,7 +143,7 @@ With several copies of a deployment on one machine, one copy sends evidence at a
 ```ts
 interface EvidenceSink {
   readonly name: string;
-  write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  write(batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   readonly checkpoints?: CheckpointStore;
   close(): Promise<void>;
 }
@@ -153,7 +154,8 @@ interface EvidenceSink {
 - A `write` that throws, rejects, takes longer than `sinkTimeoutMs` (the `signal` is aborted then) or acknowledges nothing new counts as a failure, and the same records are sent again later. An acknowledgement lower than an earlier one is ignored; one past the batch's last record counts as that record.
 - `close` is called when the server shuts down.
 - **`checkpoints`**, optional, is a `CheckpointStore`; give one only if your store follows its rules (next section).
-- The records are the evidence record union of the format (`EvidenceRecord`: caller records and gate records). Under the `facts` profile (the default), a caller record carries the rulebook's declared facts in clear; under `raw`, the call's arguments too. Send them only where that is acceptable.
+- **Store every record as given,** with the fields and the `phase` you don't know. Call `isKnownEvidenceRecord` before you read more than the common fields, and don't filter with it: the records left out are lost, though acknowledged.
+- The records are the evidence record union of the format (`EvidenceRecord`: caller records and gate records), and, once a later version shares the journal, records of its phases. Under the `facts` profile (the default), a caller record carries the rulebook's declared facts in clear; under `raw`, the call's arguments too. Send them only where that is acceptable.
 
 ## Checkpoints and tamper evidence
 

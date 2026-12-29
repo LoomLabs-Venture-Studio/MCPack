@@ -631,7 +631,7 @@ describe('config.riskEngine', () => {
     b.handle.destroy();
     for (const bad of [null, {}, { name: 'x', version: '1' }, { name: 'x', version: 1, evaluateCall: () => 1 }, { ...custom, evaluatePlan: 3 }]) {
       expect(() => assembleEnforcing({ allowAll: true, riskEngine: bad as unknown as RiskEngine }, input())).toThrow(
-        'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
+        'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function and, when given, an evaluateResponse function.',
       );
     }
   });

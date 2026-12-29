@@ -31,6 +31,7 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
   - A format's `v` changes only on a breaking change to that format.
 - **Unknown fields.**
   - Readers of evidence records, hold events and `metrics()` must ignore fields they don't know.
+  - Readers of evidence records must also accept a phase they don't know (§9.1).
   - `Checkpoint` is the exception: it is closed (§9.6).
 
 ### 0.3 Where the contract lives
@@ -43,15 +44,16 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. Phase 21B (remote tool servers) and Phase 21C (the response hook) are not. These are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
 
-1. **Data-class labels and session conditions on tool rules.** 21C adds them to the rulebook's types. The hook (§3.5) and the session (§3.6) are settled: their types are stated there and marked [PUBLIC, STABLE]. Sessions are per person (`userKey`).
-2. **The cross-tool-rules adapter's** name and shape. 21C.
-3. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
+1. **The cross-tool-rules adapter's** name and shape. 21C.
+2. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
 
 Three items that stood here before 21A are settled by it:
 
 - **Watch-mode evidence.** A watch record shows "enforce would have refused or held this" with `wouldBe` and `cumulativeSkipped` (§9.10). D9 refuses a call in watch mode as in enforce mode, so there is no watch-branch `gap` record (§9.8). Watch mode charges no quota (§9.10, `docs/watch-mode.md`).
 - **The separate-OS-user check's report.** The check, its report lines, its writer-record field and its metric are in §13.4.
 - **What a record's `argHash` covers.** One form for every record of a held call (§9.1).
+
+The hook (§3.5), the session (§3.6) and the rulebook's data classes and session conditions (§3.6) are settled: their types are stated there and marked [PUBLIC, STABLE]. Sessions are per person (`userKey`).
 
 The conformance suite is versioned (§14.1). Phase 21C raises its version when it adds checks for the response hook.
 
@@ -65,13 +67,14 @@ The conformance suite is versioned (§14.1). Phase 21C raises its version when i
 | `RiskEngine` and its types (`Outcome`, `Severity`, `RuleHit`, `Decision`, `CallContext`) | [PUBLIC, STABLE] | Types, `@llvs/mcpack` | §3 |
 | The response hook: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `RESPONSE_TIMEOUT_MS` | [PUBLIC, STABLE]; numbers of the limits [DOCUMENTED] | Types and a value, `@llvs/mcpack` | §3.5 |
 | Sessions: `SessionView`, `UnscreenedMark`, `UnscreenedReason`, `SESSION_IDLE_MS` | [PUBLIC, STABLE]; numbers of names, the wait and its texts [DOCUMENTED] | Types and a value, `@llvs/mcpack` | §3.6 |
+| Data classes and session conditions: `SessionCondition`, `ToolRule.dataClasses` | [PUBLIC, STABLE]; the startup refusals [DOCUMENTED] | Types, `@llvs/mcpack` | §3.6 |
 | `RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS` | [PUBLIC, STABLE] | Values, `@llvs/mcpack` | §3.4 |
 | `RESERVED_TOOLS`, `CallToolArguments`, reserved arguments, refusal texts | [PUBLIC, STABLE]; prose [DOCUMENTED] | `CallToolArguments` type, `@llvs/mcpack`; `RESERVED_TOOLS` in `src/contracts.ts` | §4 |
 | `Limits`, `PlanView`, `PlanRequest`, `PlanContext` | [PUBLIC, STABLE] | Types, `@llvs/mcpack` | §5 |
 | Holds, approvals and dead letters: `ApprovalQueue`, `HoldView`, `HoldStatement`, `SignedAction`, `DeadLetterView`, `ProofVerifier`, `CallerStatusCheck` and the types beside them | [PUBLIC, STABLE]; `Hold`, `Plan`, `PlanStatus`, `ApprovalGrant` [INTERNAL] | Types, `@llvs/mcpack`; [docs/approvals.md](approvals.md) | §6 |
 | The approver API, `createApproverClient`, `MCPackApproverListener.whenActive` | [PUBLIC, STABLE] | `@llvs/mcpack`; routes `/v0/` | §7 |
 | `HoldEvent`, `verifyHoldWebhook` | [PUBLIC, STABLE] | `@llvs/mcpack` | §8 |
-| `EvidenceRecord` and its member types | [PUBLIC, STABLE]; rule IDs and fact names [DOCUMENTED] | Types, `@llvs/mcpack` (`CALLER_PHASES`, `GATE_PHASES`, `EvidenceBase` and `ToolRef` are in `src/contracts.ts`) | §9.1–§9.3, §9.9 |
+| `EvidenceRecord` and its member types, `EvidenceWireRecord`, `UnknownPhaseRecord`, `isKnownEvidenceRecord` | [PUBLIC, STABLE]; rule IDs and fact names [DOCUMENTED] | Types and a function, `@llvs/mcpack` (`CALLER_PHASES`, `GATE_PHASES`, `EvidenceBase` and `ToolRef` are in `src/contracts.ts`) | §9.1–§9.3, §9.9 |
 | `EvidenceSink`, `CheckpointStore`, `Checkpoint` | [PUBLIC, STABLE]; `Checkpoint` closed | Types, `@llvs/mcpack`; reference: `fileEvidenceSink` | §9.4–§9.6 |
 | `verifyEvidenceChain`, `readFileSinkRecords` | [PUBLIC, STABLE] | `@llvs/mcpack` | §9.7, §15.4 |
 | `HashAlg`, `Digest`, `KeyedDigest`, `HashSetting` | [PUBLIC, STABLE] | Types, `@llvs/mcpack` (`HASH_ALGS` in `src/contracts.ts`) | §10 |
@@ -409,7 +412,7 @@ export interface RiskEngine {
    - An engine must not read the wall clock (`Date.now`, `new Date()`) or keep state between calls that changes a decision. It may read `ctx.now`.
    - Why it matters: a run on approval evaluates the stored request again (§3.2).
 2. **Read-only input.** An engine must not change the context. Core may pass deep-frozen objects; the suite does (§14.4 D1).
-3. **Time limit: 5,000 ms** (§3.2). An engine should stop work when `signal` aborts. The limit is cooperative: the engine runs in the gate's process, and code that never yields holds the whole gate, its timers and its shutdown, until it returns. The same holds for the response hook (§3.5).
+3. **Time limit: 5,000 ms** (§3.2). An engine should stop work when `signal` aborts. The limit is cooperative: the engine runs in the gate's process, and code that never yields holds the whole gate, its timers and its shutdown, until it returns. A listener on `signal` must not throw or reject: Node ends the process, as for any uncaught error of the engine's own code. The same holds for the response hook (§3.5).
 4. **Throws and malformed output fail closed** (`engine.error`). Well-formed means:
    - `outcome` is `allow`, `deny` or `hold`.
    - `rulesFired` is an array of `{ id, severity?, detail? }`:
@@ -470,7 +473,7 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 
 ### 3.5 The response hook **[PUBLIC, STABLE]**
 
-**Not in use yet.** This build has the types only. MCPack doesn't call `evaluateResponse`, and drops it from a configured engine at startup. The rest of this section says what 2.0 will do.
+**Not in use yet.** MCPack keeps `evaluateResponse` with a configured engine at startup, but this build never calls it. The rest of this section says what 2.0 will do.
 
 A risk engine with `evaluateResponse` (a detector) looks at a tool's answer after the call ran. It can only raise a score.
 
@@ -526,18 +529,32 @@ export const RESPONSE_TIMEOUT_MS = 1_000;
 
 **The projection** is built from the copy, once, and deep-frozen. The order, what is counted and how a cut is made are **[PUBLIC, STABLE]**. The numbers are **[DOCUMENTED]**: 2.x may raise them, never lower them.
 
-- **Order:** the first 64 parts of `content`, then `structuredContent`, then `_meta`. A part's `type` is kept when it has 1 to 32 characters, a `mimeType` up to 128 bytes, a `uri` up to 1,024.
+- **Order:** the first 64 parts of `content`, then `structuredContent`, then `_meta`. A part's `type` is kept when it is 1 to 32 characters of `[a-z0-9_-]` (otherwise it is `unknown`), a `mimeType` up to 128 bytes, a `uri` up to 1,024.
 - **The budget is 65,536 bytes in all.** Counted: the UTF-8 bytes of every text, `mimeType`, `uri`, key and string kept, and 8 for every number, boolean, `null`, object and array. When it is spent, nothing more is added.
 - **Text** is cut to 8,192 bytes, or to what is left of the budget, between code points. A lone surrogate becomes U+FFFD first.
 - **In `structured` and `meta`:** at most 8 levels and 4,096 values together; a string is cut at 8,192 bytes; a member whose key is over 1,024 bytes is left out; a value past the 8th level is left out with its key. Members and items come in their own order, so a cut array or object is a prefix. Objects have no prototype.
-- **Bounded:** after the copy, MCPack counts before it visits. It never lists the parts, keys or items past a limit.
+- **Bounded:** after the copy, MCPack counts before it visits. It never reads a part, member or item past a limit. JavaScript collects an object's keys once when a loop over them starts, which costs less than the copy did.
 - **Base64 size:** `floor(length × 3 / 4)`, less one for each `=` among the last two characters. Exact for well-formed data without white space, an estimate otherwise.
-- **Anything cut or left out sets `truncated`.** It isn't a mark on the session: the engine sees it and decides.
+- **`truncated` is false only when the projection shows everything the answer holds.** Anything cut or left out sets it. It isn't a mark on the session: the engine sees it and decides.
+
+**How a cut is made.**
+
+- **Order inside a part:** `text`, then `mimeType`, then `uri`. A part itself costs nothing, and neither do `type` and `bytes`.
+- **The first thing that doesn't fit the budget ends the projection,** later parts, `structured` and `meta` included, so what was added is a prefix. A budget of exactly 0 is spent: even an empty part is left out.
+- **Too long for its own limit** (a `mimeType`, a `uri` or a key) is another matter: it is left out, `truncated` is set, and the projection goes on.
+- **Levels and values:** `structured` and `meta` are each level 1 and count as values. A number or string inside a level-8 object is level 9, so it is left out.
+- **Keys** are cleaned like text: a lone surrogate becomes U+FFFD. Of two keys that are then equal, the first stays. A member that is skipped (its key is too long, or equals an earlier one) still counts as one of the 4,096 values.
+- **What sets `truncated` for a part:** anything it holds that the projection doesn't show. A member it has no field for sets it, so every link does (it has a `name`), as do `annotations` and a part's `_meta`. So does the data of an image or audio, or a resource's `blob`, when it isn't empty: its size is shown, its bytes are not. A resource whose `text` isn't a string shows 0 bytes even if it also has a `blob`, and sets it.
+- **Not marked:** a lone surrogate shown as U+FFFD doesn't set `truncated`.
+- **The answer's own members:** an `isError` that is there and isn't a boolean is shown as `false` and sets `truncated`. An `_meta` that isn't an object is left out and sets it.
+- **An answer whose JSON form has no `content` array** counts as one that can't be copied.
 
 **Running it.**
 
 - `RESPONSE_TIMEOUT_MS` is measured on the steady clock until the output has been read and checked. Then MCPack aborts `signal` and ignores a later answer. It isn't configurable in 2.0, and it is cooperative (§3.3 rule 3).
-- **The output is checked** as §3.3 rule 4 checks a decision, with three differences: a score below 0 is malformed; `outcome` or `hold` present is malformed; more than 256 rules or 256 scores is malformed (**[DOCUMENTED]** numbers). A hit's `severity` is checked and has no effect.
+- **The output is checked** as §3.3 rule 4 checks a decision, with three differences: a score below 0 is malformed; `outcome` or `hold` present is malformed; more than 256 rules or 256 scores is malformed (**[DOCUMENTED]** numbers). A hit's `severity` is checked and has no effect. An `outcome` or `hold` that is `undefined` counts as absent.
+- A very large answer holds the gate's thread too, while it is copied and projected, as detector code does. So it can make other answers' checks end as `response_timeout`.
+- A listener on `signal` must not throw or reject: Node ends the process (§3.3 rule 3).
 - **It never blocks the answer:**
 
 | What happened | The answer | The session | Rule ID |
@@ -627,6 +644,73 @@ For a tool with `sideEffects: 'none'`, from the third sentence on: `This tool ch
 **Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited.
 
 **Groups of agents [DOCUMENTED].** Give each agent its own identity, so each has its own role, and give the agents of one job or owner one `userKey` through a person resolver, so that what one reads and another sends is one session. The cost: one agent's unchecked answer or high score counts for the whole group. Agents with different `userKey`s share nothing.
+
+#### Data classes and session conditions **[PUBLIC, STABLE]**
+
+**Not in use yet.** MCPack's entry points refuse a rulebook with `dataClasses` or a session condition, with the unknown-key refusal. The rest of this part says what 2.0 will do.
+
+A tool's rule says what its answers carry, and `denyIf` and `hold.when` can act on what the person's session holds:
+
+```js
+tools: {
+  read_customer: { needsPlan: false, sideEffects: 'none', dataClasses: ['pii'] },
+  send_email: {
+    needsPlan: false,
+    effect: 'sends an email',
+    hold: { approverRole: 'privacy', when: [{ id: 'after_pii', session: 'reached', dataClass: 'pii' }] },
+  },
+  delete_account: { needsPlan: true, denyIf: [{ id: 'after_bad_answer', session: 'unscreened' }] },
+}
+```
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * A condition on the person's session, in `denyIf` and `hold.when` beside argument conditions. `session` names its kind,
+ * and later versions may add kinds. @since v2.0 (Phase 21)
+ */
+export type SessionCondition =
+  /** An earlier call reached this data class, or the session's set of classes is full. */
+  | { readonly id: string; readonly session: 'reached'; readonly dataClass: string }
+  /** An earlier answer wasn't checked, for any reason, and its mark hasn't ended. */
+  | { readonly id: string; readonly session: 'unscreened' };
+```
+
+<!-- contract: ToolRule members: denyIf dataClasses -->
+```ts
+interface ToolRule {
+  /** Argument hard rules (stage 7), generic refusal; at most 16. */
+  readonly denyIf?: readonly (Condition | SessionCondition)[];
+  /** What this tool's answers carry: labels (docs/contracts.md §3.6). Dispatching the tool adds them to the person's session. @since v2.0 (Phase 21) */
+  readonly dataClasses?: readonly string[];
+}
+```
+
+<!-- contract: HoldRule members: when -->
+```ts
+interface HoldRule {
+  /** Any match holds (OR with the threshold); at most 16. */
+  readonly when?: readonly (Condition | SessionCondition)[];
+}
+```
+
+- **A hit** in `denyIf` is `critical`, in `hold.when` `high`, as for argument conditions. A hold still needs an `effect`, and a session condition in `when` is enough for it. The limit of 16 conditions per list and unique IDs per tool apply.
+- **`reached`** holds when an earlier call reached the class, and also when the session's set of classes is full. **`unscreened`** holds while a mark hasn't ended; no `full` flag affects it.
+- **Both look at earlier calls only.** A call doesn't see its own tool's labels or its own answer.
+- **A label counts from the configuration that has it,** and so does a hook. Labelling a tool today says nothing about its answers from yesterday, or from a copy still finishing under the old configuration.
+- **`dataClasses` is sorted** in the normalised rulebook and absent when not given, so a rulebook without the new keys has the same policy hash as before.
+
+Startup refusals **[DOCUMENTED]** (2.x may raise the numbers, never lower them). `<path>` is the entry's place in the rulebook.
+
+| Text after `MCPack: ` | When |
+|---|---|
+| `<path>.dataClasses must be 1 to 8 different labels, each 1 to 64 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit` | A bad list |
+| `the rulebook names <n> data classes; at most 32 are allowed` | Too many in all |
+| `<path>.session must be "reached" or "unscreened"` | Another kind |
+| `<path> must have exactly the keys id, session and dataClass` (for `unscreened`: `id and session`) | A key missing or too many, an argument condition's keys included |
+| `<path>.dataClass is "<label>", which no tool's dataClasses lists` | A typo would never fire |
+
+One warning, not a refusal, since marks may still stand from before: `MCPack: warning: <path> can't fire for new answers: the risk engine has no evaluateResponse.` For an `unscreened` condition without the hook.
 
 ## 4. The wire surface
 
@@ -858,7 +942,7 @@ interface ToolRule {
 - MCP-reserved keys (rule 4): the upstream hop's own `io.modelcontextprotocol/serverInfo`, `related-task` and the rest; the SDK sets the outer hop's own;
 - **host-action keys:** a key whose last non-empty `/`-separated segment, lowercased, is `www_authenticate` or `www-authenticate`, a bare `www_authenticate` included; trailing slashes are skipped, so `x/www_authenticate/` and `a/b/www-authenticate//` are removed too. Some hosts start an authorization flow on `mcp/www_authenticate`. This list is [DOCUMENTED] and only grows.
 
-`structuredContent` is the tool's data and is untouched. A result with nothing to remove is returned as the same object, and a `_meta` left with no key stays `{}`. MCPack adds nothing to a result's `_meta` and records nothing about it. Whether a result is MCPack's own failure (§6.3, "What is no answer") is read before the filter, so a tool's text that looks like a gate failure is still the tool's answer. This is not a screen: a tool can still put any value in its text; removing a key only stops a host's action on it.
+`structuredContent` is the tool's data and is untouched (but a reply from an HTTP upstream that repeats a credential or the session ID is withheld whole; [proxy mode](proxy.md#the-credential-file)). A result with nothing to remove is returned as the same object, and a `_meta` left with no key stays `{}`. MCPack adds nothing to a result's `_meta` and records nothing about it. Whether a result is MCPack's own failure (§6.3, "What is no answer") is read before the filter, so a tool's text that looks like a gate failure is still the tool's answer. This is not a screen: a tool can still put any value in its text; removing a key only stops a host's action on it.
 
 **What the record says [PUBLIC, STABLE].** `CallerEvidenceRecord.meta` (`MetaEvidence`, §9.1) is the gate's account of the request's `_meta`, per evidence profile (enforced where every record is committed):
 
@@ -1415,8 +1499,31 @@ export type GateEvidenceRecord = EvidenceBase &
       }
   );
 
-/** Every evidence record: a caller record or a gate record. Sinks receive these objects exactly. */
+/** Every evidence record this version knows: a caller record or a gate record. Sinks receive these objects exactly, and those of a later version's phases (`EvidenceWireRecord`). */
 export type EvidenceRecord = CallerEvidenceRecord | GateEvidenceRecord;
+
+/** A stored record of a phase this version doesn't know: only its base fields are typed. @since v2.0 (Phase 21) */
+export type UnknownPhaseRecord = Omit<EvidenceBase, 'phase'> & { readonly phase: string } & { readonly [field: string]: unknown };
+
+/** What a sink, or a reader of stored evidence, may meet. @since v2.0 (Phase 21) */
+export type EvidenceWireRecord = EvidenceRecord | UnknownPhaseRecord;
+```
+
+**Phases a later version adds** (A-21C-11, signed 2026-12-28). A minor release may add a phase; `CALLER_PHASES`, `GATE_PHASES` and `EvidencePhase` gain it then. A copy of that release can write such records to a journal it shares with a copy of this one, and they reach the same sink.
+
+- **Readers accept** a phase of 1 to 32 characters of `[a-z_]` that they don't know: `verifyEvidenceChain`, startup's recovery, another copy's catch-up, compaction, the drain and `mcpack journal verify`. They check the fields of `EvidenceBase`, the hash over the whole record and its place in both chains, keep every field as stored, and act on none. A phase written any other way (another case, another character, longer) is refused as malformed, not taken for a later one.
+- **They don't check its other fields,** the hash tags among them: a later phase may have an `approval` or `facts` of its own. A record of a known phase is checked in full.
+- **Writers stay strict.** A copy writes only the phases it knows. State, event and writer records gain no such rule.
+- **Analytics ignore it.** So do the counts of calls, holds and approvals in a damaged journal's discard list.
+- **`EvidenceRecord` stays closed,** so a `switch` over the known phases stays exhaustive. What a sink receives, and what a reader of stored evidence meets, is an `EvidenceWireRecord`. Narrow it with the guard:
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * True when this version knows the record's phase. It looks at the phase only: give it a record that a sink received or
+ * that `verifyEvidenceChain` accepted. Comparing `record.phase` yourself doesn't narrow the type. @since v2.0 (Phase 21)
+ */
+export function isKnownEvidenceRecord(record: EvidenceWireRecord): record is EvidenceRecord;
 ```
 
 **What `argHash` covers.** Every `argHash` is a keyed hash under the content key, but not every one hashes the same input. Three forms are in use, and two records' `argHash` values are comparable only when they are of the same form:
@@ -1490,6 +1597,10 @@ readonly toolError?: true;
  * `evidence.sinkTimeoutMs`, throws or rejects is a failure: the drain aborts
  * `signal` and sends the same records again later, with backoff.
  *
+ * A record can be of a phase this version doesn't know, when a later one wrote
+ * it to the same journal. Store it as given, like any other
+ * (docs/contracts.md §9.4 rule 4); `isKnownEvidenceRecord` tells them apart.
+ *
  * @since v2.0 (Phase 19)
  */
 export interface EvidenceSink {
@@ -1502,7 +1613,7 @@ export interface EvidenceSink {
    * @since v2.0 (Phase 21)
    */
   readonly destination: string;
-  write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  write(batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Present only when the sink keeps checkpoints. Without it there is no tamper evidence, and a switch isn't anchored outside. */
   readonly checkpoints?: CheckpointStore;
   close(): Promise<void>;
@@ -1534,6 +1645,8 @@ The same text, with `config.evidence.sink.checkpoints.destination`, is the check
 3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time, even when their writes start at the same moment (I4 starts two at once). A record is a replay only if it is the record the storage holds under that number: the same `hash`. A sink acknowledges a number only when it holds that record. When it holds another record, or can't tell, `write` rejects, and nothing of the batch is stored or acknowledged. (These three sentences: 2026-12-28, PR #46.) Each copy of a deployment opens its own instance, and the drain moves between them. Reading what the storage holds and appending must therefore be one step, not two.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
    - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§9.1, §9.3, §9.10) (O3).
+   - Nor a record of a phase it doesn't know (§9.1). A sink whose `write` is typed for `EvidenceRecord[]` still compiles, but it can be handed one at run time. A sink that gives `write`'s batch no type of its own gets `EvidenceWireRecord[]`, and calls `isKnownEvidenceRecord` before it reads a known phase's fields. A sink that leaves the batch's type out and passes the batch on, or collects its records, as `EvidenceRecord[]` needs the wider type `EvidenceWireRecord`.
+   - Don't filter with `isKnownEvidenceRecord` in a sink: the records left out are lost, though acknowledged.
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
    - `ts` may go down between records (a clock reset, O2). Order follows `evidenceSeq`, never `ts`.
 5. **Fails closed.**
@@ -1672,6 +1785,12 @@ export interface Checkpoint {
 
 `verifyEvidenceChain(records, { setting })` takes the records a sink holds (`Iterable<unknown>`) and checks their shapes and hash chains under the deployment's hash setting; it reads every method `HashAlg` names (§10). It is how a reader, and the conformance suite (O1–O3), checks what a sink returns. `readFileSinkRecords` (§15.4) reads the reference sink's files in the order it takes them.
 
+It accepts a record of a phase this version doesn't know (§9.1). What it can't see:
+- whether such a record's own fields make sense, or were made with the right key;
+- the state and event records between two evidence records. The journal's own check, `mcpack journal verify`, reads those.
+
+Its result doesn't say how many such records it accepted. Count them with the guard: once the result is `ok`, `(records as EvidenceWireRecord[]).filter((r) => !isKnownEvidenceRecord(r)).length`. `mcpack journal verify` prints their number and phases for a journal.
+
 ### 9.8 D9, as a sink sees it
 
 When the buffer (the evidence in the journal the sink hasn't acknowledged) nears its limit, the disk runs low or the journal fails, MCPack refuses the calls that would run or be held, and records the refusals while the journal still takes writes (a failed journal takes none). Nothing the journal accepted is ever dropped: the buffer is the journal itself, and the sink gets every record once it is back. For a sink this means:
@@ -1774,7 +1893,9 @@ Unknown configuration keys are refused at startup.
 
 ### 13.1 `handle.metrics()` **[PUBLIC, STABLE]**
 
-`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20; `v` stays `1`:
+`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20, and `upstream` in Phase 21; `v` stays `1`:
+
+`upstream` is `null` except for a proxy gate with an HTTP upstream. There it holds counts since this copy started: `answered` (calls with the tool's own answer, a withheld one included), `refused` (an HTTP status from 400 to 499), `notSent`, `unknown` (every other call without an answer), `sessions` (opened, the first included) and `withheld` (messages that repeated a credential or the session ID). The first four count each `tools/call` once; a call the gate cancelled is `unknown` if it was sent and `notSent` if not.
 
 <!-- contract: MCPackMetrics members: clock.recordsLost duties -->
 ```ts
@@ -1872,6 +1993,8 @@ MCPack writes operator lines to stderr, each starting `MCPack: `. Software shoul
 | A kept file that can't be read while the gate runs, once, and once when it can be again | `MCPack: warning: journal.kept can't be read (EIO), and evidence the sink hasn't acknowledged is read from it. Nothing after that evidence is sent until it can be read; the gate tries again every few seconds and says when it goes on. …`, then `MCPack: journal.kept can be read again; sending evidence goes on.` |
 | Another record under a number the file sink holds, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence holds another record with evidenceSeq 61 than the journal has, so it stored and acknowledged nothing of this batch: the journal's evidence went back (an accepted truncation, a restored backup or a new journal), and its new records reuse numbers the sink's files hold. The evidence stays in the journal, and calls go on until the buffer is full. Stop every copy, move that directory aside and keep it, then start again: see docs/evidence.md, "Accepting the loss".` (once, until the text changes or the sink acknowledges something again; `sinkFailures` counts every try) |
 | A record the file sink should hold is in none of its files, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence can't tell whether it held the journal's record with evidenceSeq 61: its files go past that number, but none has the record, so it stored and acknowledged nothing of this batch. If old evidence files were moved away, put the one with that record back until the sink has caught up. If the journal's evidence went back (…), see docs/evidence.md, "Accepting the loss".` (as above) |
+
+For an HTTP upstream, the lines in [proxy mode](proxy.md#operator-lines) are part of v1 too.
 
 The kept file is compaction's replaced journal, `journal.kept`; `journal.md` says what to do about each of its lines.
 
@@ -2490,7 +2613,7 @@ The two closes:
 - **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs. That is safe for a sink that conforms to rule 3 (§9.4): one that is idempotent against what its storage holds now, across instances open at the same time, including writes that overlap. MCPack's file sink is protected across processes by the drain's lock, not by itself (within one process its instances take turns, for the evidence files and for the checkpoint file), so it is not safe in this one case: a local write, or a checkpoint append to its `checkpoints.jsonl`, that hangs past this bound while another copy appends to the same files. A cross-process lock for the file sink is planned.
 - **The backend:**
   - proxy mode stops a stdio upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL`;
-  - proxy mode with an HTTP upstream (not switched on yet) destroys every open connection of every session at once, and gives up a new session that was being opened. If the server gave a session ID, it then sends one `DELETE` for the current session, waits at most 2,000 ms and ignores the answer. That is less than the 4,000 ms below;
+  - proxy mode with an HTTP upstream destroys every open connection of every session at once, and gives up a new session that was being opened. If the server gave a session ID, it then sends one `DELETE` for the current session, waits at most 2,000 ms and ignores the answer. That is less than the 4,000 ms below;
   - wrap mode closes the in-memory client;
   - build mode has nothing to close.
 
@@ -2525,10 +2648,16 @@ Then the promise resolves.
 ```
 mcpack manifest pins --upstream <id> [--env NAME]... [--timeout-ms N] [--json] -- <command> [args...]
 mcpack manifest pins --tools <file> --upstream <local|wrap|id> [--json]
+mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secret-header <Name>[:<scheme>]=<file>]... [--header <Name>=<value>]... [--ca <file>] [--timeout-ms N] [--json]
 ```
 
 - **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable). It lists the command's tools through every page of `tools/list`, prints the manifest's `tools` array, and stops the command. `--timeout-ms` is a whole number from 1 to 600,000 (default 30,000).
 - **The second form** reads a JSON array of tools in their `tools/list` wire form: `{ name, description?, inputSchema? }`, other members ignored. It covers build mode (`local`) and wrap mode (`wrap`).
+- **The third form** is for a remote server over HTTPS. `--secret-header Authorization:Token=/path` sends `Authorization: Token <content>`; without `:<scheme>` the file's content is sent as it is; `--bearer <file>` is short for `Authorization:Bearer`. The URL, headers and files follow proxy mode's rules, and the connection and the list are read through the same code as the gate. No login test runs and no tool is called: it opens a session, lists every page and ends the session.
+  - `--timeout-ms` limits the whole run, from the first connection through `initialize` to the last page of the list. The 10 s limit on each connection stays. In the first form it stays a limit per request.
+  - `--url` can't be combined with `--tools`, `--env` or a command after `--`. `--bearer`, `--secret-header`, `--header` and `--ca` need `--url`.
+  - Exit 2, before any file is read: a bad URL; a `--secret-header` that is malformed (no `=`, a bad name, scheme or path), names a reserved header or one already given (`--bearer` and `--header` count, letter case doesn't) or is one of more than 8, `--bearer` included; and a `--header` that breaks proxy mode's rules or is one of more than 16. The message names the option and its number, never what was typed.
+  - Other refusals are proxy mode's startup texts without the `MCPack: ` prefix. A file's refusal names its path.
 - **Output.**
   - Plain: a JSON array sorted by name, one entry per line, ready to paste into `tools`.
   - `--json`: `{ "upstream": "<id>", "tools": [...] }`.
@@ -2538,8 +2667,8 @@ mcpack manifest pins --tools <file> --upstream <local|wrap|id> [--json]
   |---|---|
   | 0 | Printed |
   | 2 | Usage error |
-  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list |
-  | 4 | The command couldn't start or didn't answer within `--timeout-ms` (default 30,000), or the `--tools` file couldn't be read |
+  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With `--url` also a repeated cursor, two definitions for one name, a list over its limits, or a repeated credential |
+  | 4 | The command couldn't start or didn't answer within `--timeout-ms` (default 30,000), or the `--tools` file couldn't be read. With `--url`: a file that can't be read or trusted, or a connection, certificate, redirect, HTTP status or timeout problem (an HTTP status counts before the body is looked at) |
 
 **Code helper** (main entry):
 
