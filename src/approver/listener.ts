@@ -55,8 +55,8 @@
  * 6. the route, as the authenticated principal.
  *
  * An answer given before the body is read to its end closes the connection,
- * which lingers briefly so a client still sending gets it; a request behind it
- * on that connection isn't served (`../transport/linger.ts`).
+ * which lingers briefly so a client still sending gets it; a request that
+ * arrives after the answer isn't served (`../transport/linger.ts`).
  *
  * **The developer approver** (D-18-21, ADR-004 decision 10): a static
  * approver principal whose bearer token is read once at startup from a file
@@ -569,7 +569,7 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
         connectionsCheckingInterval: Math.min(1_000, Math.ceil(options.headersTimeout / 2)),
       },
       (req, res) => {
-        // Behind an answer that closes the connection: not served, authenticated or counted.
+        // Arrived after an answer that closes the connection: not served, authenticated or counted.
         if (ignoredAsClosing(req.socket)) return;
         const left = input.answers?.begin(() => res.headersSent);
         begun.add(res);

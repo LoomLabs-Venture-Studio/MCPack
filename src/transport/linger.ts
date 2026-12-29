@@ -39,7 +39,8 @@ const MAX_REQUESTS_WHILE_CLOSING = 8;
  * (FIN after the answer) while Node keeps reading and discarding the unread body,
  * and it is destroyed when the client closes or after {@link LINGER_MS}. Nothing is
  * buffered. Node keeps parsing what arrives meanwhile, so the socket is also marked
- * as closing: any later request on it is never served ({@link ignoredAsClosing}).
+ * as closing: a request that arrives after the answer isn't served
+ * ({@link ignoredAsClosing}).
  */
 export function lingerOnClose(socket: Socket): void {
   closing.set(socket, 0);
