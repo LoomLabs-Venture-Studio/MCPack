@@ -411,7 +411,7 @@ export interface RiskEngine {
    - An engine must not read the wall clock (`Date.now`, `new Date()`) or keep state between calls that changes a decision. It may read `ctx.now`.
    - Why it matters: a run on approval evaluates the stored request again (§3.2).
 2. **Read-only input.** An engine must not change the context. Core may pass deep-frozen objects; the suite does (§14.4 D1).
-3. **Time limit: 5,000 ms** (§3.2). An engine should stop work when `signal` aborts. The limit is cooperative: the engine runs in the gate's process, and code that never yields holds the whole gate, its timers and its shutdown, until it returns. The same holds for the response hook (§3.5).
+3. **Time limit: 5,000 ms** (§3.2). An engine should stop work when `signal` aborts. The limit is cooperative: the engine runs in the gate's process, and code that never yields holds the whole gate, its timers and its shutdown, until it returns. A listener on `signal` must not throw or reject: Node ends the process, as for any uncaught error of the engine's own code. The same holds for the response hook (§3.5).
 4. **Throws and malformed output fail closed** (`engine.error`). Well-formed means:
    - `outcome` is `allow`, `deny` or `hold`.
    - `rulesFired` is an array of `{ id, severity?, detail? }`:
@@ -528,18 +528,32 @@ export const RESPONSE_TIMEOUT_MS = 1_000;
 
 **The projection** is built from the copy, once, and deep-frozen. The order, what is counted and how a cut is made are **[PUBLIC, STABLE]**. The numbers are **[DOCUMENTED]**: 2.x may raise them, never lower them.
 
-- **Order:** the first 64 parts of `content`, then `structuredContent`, then `_meta`. A part's `type` is kept when it has 1 to 32 characters, a `mimeType` up to 128 bytes, a `uri` up to 1,024.
+- **Order:** the first 64 parts of `content`, then `structuredContent`, then `_meta`. A part's `type` is kept when it is 1 to 32 characters of `[a-z0-9_-]` (otherwise it is `unknown`), a `mimeType` up to 128 bytes, a `uri` up to 1,024.
 - **The budget is 65,536 bytes in all.** Counted: the UTF-8 bytes of every text, `mimeType`, `uri`, key and string kept, and 8 for every number, boolean, `null`, object and array. When it is spent, nothing more is added.
 - **Text** is cut to 8,192 bytes, or to what is left of the budget, between code points. A lone surrogate becomes U+FFFD first.
 - **In `structured` and `meta`:** at most 8 levels and 4,096 values together; a string is cut at 8,192 bytes; a member whose key is over 1,024 bytes is left out; a value past the 8th level is left out with its key. Members and items come in their own order, so a cut array or object is a prefix. Objects have no prototype.
-- **Bounded:** after the copy, MCPack counts before it visits. It never lists the parts, keys or items past a limit.
+- **Bounded:** after the copy, MCPack counts before it visits. It never reads a part, member or item past a limit. JavaScript collects an object's keys once when a loop over them starts, which costs less than the copy did.
 - **Base64 size:** `floor(length × 3 / 4)`, less one for each `=` among the last two characters. Exact for well-formed data without white space, an estimate otherwise.
-- **Anything cut or left out sets `truncated`.** It isn't a mark on the session: the engine sees it and decides.
+- **`truncated` is false only when the projection shows everything the answer holds.** Anything cut or left out sets it. It isn't a mark on the session: the engine sees it and decides.
+
+**How a cut is made.**
+
+- **Order inside a part:** `text`, then `mimeType`, then `uri`. A part itself costs nothing, and neither do `type` and `bytes`.
+- **The first thing that doesn't fit the budget ends the projection,** later parts, `structured` and `meta` included, so what was added is a prefix. A budget of exactly 0 is spent: even an empty part is left out.
+- **Too long for its own limit** (a `mimeType`, a `uri` or a key) is another matter: it is left out, `truncated` is set, and the projection goes on.
+- **Levels and values:** `structured` and `meta` are each level 1 and count as values. A number or string inside a level-8 object is level 9, so it is left out.
+- **Keys** are cleaned like text: a lone surrogate becomes U+FFFD. Of two keys that are then equal, the first stays. A member that is skipped (its key is too long, or equals an earlier one) still counts as one of the 4,096 values.
+- **What sets `truncated` for a part:** anything it holds that the projection doesn't show. A member it has no field for sets it, so every link does (it has a `name`), as do `annotations` and a part's `_meta`. So does the data of an image or audio, or a resource's `blob`, when it isn't empty: its size is shown, its bytes are not. A resource whose `text` isn't a string shows 0 bytes even if it also has a `blob`, and sets it.
+- **Not marked:** a lone surrogate shown as U+FFFD doesn't set `truncated`.
+- **The answer's own members:** an `isError` that is there and isn't a boolean is shown as `false` and sets `truncated`. An `_meta` that isn't an object is left out and sets it.
+- **An answer whose JSON form has no `content` array** counts as one that can't be copied.
 
 **Running it.**
 
 - `RESPONSE_TIMEOUT_MS` is measured on the steady clock until the output has been read and checked. Then MCPack aborts `signal` and ignores a later answer. It isn't configurable in 2.0, and it is cooperative (§3.3 rule 3).
-- **The output is checked** as §3.3 rule 4 checks a decision, with three differences: a score below 0 is malformed; `outcome` or `hold` present is malformed; more than 256 rules or 256 scores is malformed (**[DOCUMENTED]** numbers). A hit's `severity` is checked and has no effect.
+- **The output is checked** as §3.3 rule 4 checks a decision, with three differences: a score below 0 is malformed; `outcome` or `hold` present is malformed; more than 256 rules or 256 scores is malformed (**[DOCUMENTED]** numbers). A hit's `severity` is checked and has no effect. An `outcome` or `hold` that is `undefined` counts as absent.
+- A very large answer holds the gate's thread too, while it is copied and projected, as detector code does. So it can make other answers' checks end as `response_timeout`.
+- A listener on `signal` must not throw or reject: Node ends the process (§3.3 rule 3).
 - **It never blocks the answer:**
 
 | What happened | The answer | The session | Rule ID |

@@ -59,7 +59,7 @@ describe('RP-1: parts', () => {
     expect(show('x\ud800')).toEqual(['x\ufffd', false]);
   });
 
-  it('every kind of part, as it is described; nothing is cut, so truncated is false', () => {
+  it('every kind of part, as it is described; the data left out sets truncated', () => {
     const p = project(
       [
         text('h\u00e9'),
@@ -84,7 +84,7 @@ describe('RP-1: parts', () => {
       partCount: 6,
       structured: { ok: true },
       meta: { 'a/b': 1 },
-      truncated: false,
+      truncated: true,
     });
   });
 
@@ -102,6 +102,25 @@ describe('RP-1: parts', () => {
     ['a _meta that is not an object', [], { _meta: [1] }],
   ])('what has no field in the projection sets truncated: %s', (_name, content, rest) => {
     expect(project(content, rest).truncated).toBe(true);
+  });
+
+  it.each<[string, (data: string) => unknown]>([
+    ['image', (data) => ({ type: 'image', data, mimeType: 'a/b' })],
+    ['audio', (data) => ({ type: 'audio', data, mimeType: 'a/b' })],
+    ['resource blob', (data) => ({ type: 'resource', resource: { uri: 'x:y', blob: data } })],
+  ])('the data of an %s is left out, so any of it sets truncated; none does not', (_name, part) => {
+    expect(project([part('')])).toMatchObject({ parts: [{ bytes: 0 }], truncated: false });
+    for (const [data, bytes] of [['QQ==', 1], ['QUI=', 2], ['I', 0]] as const) {
+      expect(project([part(data)])).toMatchObject({ parts: [{ bytes }], truncated: true });
+    }
+  });
+
+  it.each([['IGNORE'], [1], [0], [null], [{ note: 'x' }]])('an isError of %j is shown as false and sets truncated', (isError) => {
+    expect(project([], { isError })).toMatchObject({ isError: false, truncated: true });
+  });
+
+  it.each([[true], [false]])('an isError of %j is shown as it is, and sets nothing', (isError) => {
+    expect(project([], { isError })).toMatchObject({ isError, truncated: false });
   });
 
   it('base64 sizes: exact for well-formed data, an estimate from the length otherwise', () => {
@@ -169,7 +188,7 @@ describe('RP-1: the budget of 65,536 bytes', () => {
     ['meta', 8 + 3 + 8, [], { _meta: { 'a/b': 1 } }],
     ['structured, then meta', 8 + 8 + 1 + 8, [], { structuredContent: {}, _meta: { a: 1 } }],
     ['a text', 5, [text('ab\u4e2d')], {}],
-    ['a mimeType', 3, [{ type: 'image', data: 'aaaa', mimeType: 'a/b' }], {}],
+    ['a mimeType', 3, [{ type: 'resource_link', mimeType: 'a/b' }], {}],
     ['a uri after a mimeType', 3 + 4, [{ type: 'resource_link', uri: 'x:yz', mimeType: 'a/b' }], {}],
     ['a lone surrogate, as U+FFFD', 3, [text('\ud800')], {}],
   ])('%s costs %i bytes: it fits in that, and not in one less', (_name, cost, content, rest) => {
@@ -247,6 +266,35 @@ describe('RP-1: structured and meta', () => {
   });
 });
 
+describe('RP-1: a skipped member counts as a value', () => {
+  /** `n` keys that are too long, then one that fits. With `structuredContent` itself, 4,096 values hold 4,095 members. */
+  const afterSkipped = (n: number) =>
+    project([], {
+      structuredContent: Object.fromEntries([...Array.from({ length: n }, (_, i) => [`${'k'.repeat(1_024)}${i}`, 0]), ['last', 1]]),
+    });
+
+  it.each([
+    [4_093, { last: 1 }],
+    [4_094, { last: 1 }],
+    [4_095, {}],
+  ])('after %i skipped keys', (n, structured) => {
+    const p = afterSkipped(n);
+    expect([p.structured, p.truncated]).toEqual([structured, true]);
+  });
+
+  it('so does a key equal to an earlier one after U+FFFD, and meta shares the count', () => {
+    // 1,024 lone low surrogates, one name: the first is kept, 1,023 are skipped. Then 3,071 members are left.
+    const equal = Object.fromEntries(Array.from({ length: 1_024 }, (_, i) => [String.fromCharCode(0xdc00 + i), 0]));
+    const members = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, 1]));
+    const kept = (n: number) => {
+      const p = project([], { structuredContent: { ...equal, ...members(n) } });
+      return Object.keys(p.structured as object).length;
+    };
+    expect([kept(3_070), kept(3_071), kept(3_072)]).toEqual([3_071, 3_072, 3_072]);
+    expect(project([], { structuredContent: equal, _meta: members(3_071) }).meta).toEqual(members(3_070));
+  });
+});
+
 describe('RP-1: the work is bounded before anything is read', () => {
   /** `target`, counting the members and items that are read. */
   const counting = <T extends object>(target: T): [T, () => number] => {
@@ -266,6 +314,15 @@ describe('RP-1: the work is bounded before anything is read', () => {
     const [members, memberReads] = counting(wide(100_000));
     project([], { structuredContent: members });
     expect(memberReads()).toBe(4_095);
+  });
+
+  it('members that are skipped end the loop too', () => {
+    let looked = 0;
+    const keys = Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`${'k'.repeat(1_024)}${i}`, 0]));
+    const counted = new Proxy(keys, { getOwnPropertyDescriptor: (t, k) => ((looked += 1), Reflect.getOwnPropertyDescriptor(t, k)) });
+    project([], { structuredContent: counted });
+    // A Proxy is asked twice for each member the loop reaches: by `for…in` and by `Object.hasOwn`.
+    expect(looked).toBeLessThanOrEqual(2 * 4_096);
   });
 
   it('a long string is never encoded past its limit', () => {

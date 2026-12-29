@@ -93,9 +93,10 @@ function base64Bytes(data: string): number {
  * thing that doesn't fit the budget spends it, so what was added is always a prefix. A part's `type` and size cost
  * nothing: there are at most 64 of each.
  *
- * `truncated` is set by everything of the answer that the projection doesn't show, a member it has no field for
- * included (a link's `description`, a part's `annotations` or `_meta`): the agent will see it, and the detector
- * didn't. Binary data is described by its size, so it alone doesn't set it.
+ * `truncated` is false only when the projection shows everything the answer holds: the agent gets all of it, so
+ * anything a detector didn't see has to say so. Two examples. An image (or audio, or a resource's `blob`) with data
+ * sets it: its size is shown, its bytes are not. A link sets it: it has a `name`, and the projection has no field for
+ * that (the same for `annotations` or a part's `_meta`). A lone surrogate shown as U+FFFD doesn't set it.
  *
  * @since v2.0 (Phase 21)
  */
@@ -171,6 +172,8 @@ export function projectAnswer(copy: CallToolResult): ResultProjection {
     } else if (typeof data === 'string') {
       shown.push(dataName!);
       bytes = base64Bytes(data);
+      // Only its size is shown, so any data at all is left out (also one too short to make a byte).
+      if (data !== '') truncated = true;
     }
     const hasMimeType = dataName !== undefined || type === 'resource' || type === 'resource_link';
     const hasUri = type === 'resource' || type === 'resource_link';
@@ -220,8 +223,10 @@ export function projectAnswer(copy: CallToolResult): ResultProjection {
       }
       const name = cutText(key, LIMITS.keyBytes);
       // Two keys that differ only in lone surrogates have one name here: the first keeps it.
+      // A skipped member counts as a value, so the loop ends after 4,096 members whatever they are.
       if (name.cut || name.kept in members) {
         truncated = true;
+        values -= 1;
         continue;
       }
       if (name.bytes > left) {
@@ -248,9 +253,11 @@ export function projectAnswer(copy: CallToolResult): ResultProjection {
   const givenMeta = own(answer, '_meta');
   const meta = isObject(givenMeta) ? (keepValue(givenMeta, 1) as Readonly<Record<string, unknown>> | undefined) : undefined;
   noteOthers(answer, ['content', 'structuredContent', 'isError', ...(isObject(givenMeta) ? ['_meta'] : [])]);
+  const isError = own(answer, 'isError');
+  if (isError !== undefined && typeof isError !== 'boolean') truncated = true;
 
   return Object.freeze({
-    isError: own(answer, 'isError') === true,
+    isError: isError === true,
     parts: Object.freeze(parts),
     partCount: list.length,
     ...(structured === undefined ? {} : { structured }),
