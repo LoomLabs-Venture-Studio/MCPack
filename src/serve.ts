@@ -42,6 +42,8 @@ import type { EnforceCheckResult } from './enforce/check.js';
 import type { EnforceSnapshot } from './enforce/config.js';
 import type { EnforceIo } from './enforce/io.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
+import { ANSWER_WAIT_MS, createAnswers } from './transport/answers.js';
+import type { Answers } from './transport/answers.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
 import { configKeyProvider } from './keys/config-provider.js';
@@ -886,7 +888,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const eventSlot: HoldEventSlot = { store, destroyed: false };
   // The tool calls in flight are counted (19-08; 20-11a: with or without a journal), so a copy that drains, or
   // shuts down, finishes them first.
-  const shutdown: ShutdownState = { listeners: new Set(), dispatched: createWorkCount() };
+  const shutdown: ShutdownState = { listeners: new Set(), dispatched: createWorkCount(), answers: createAnswers() };
   const backend: ToolBackend = Object.freeze({
     // Every argument goes on as given, the caller's forwarded `_meta` keys included (21A-21b).
     call: (...call: Parameters<ToolBackend['call']>) => {
@@ -1546,6 +1548,8 @@ interface ShutdownState {
   readonly listeners: Set<MCPackApproverListener>;
   /** Tool calls dispatched to the backend that haven't answered (19-08's count; 20-11a: with or without a journal). */
   readonly dispatched: WorkCount;
+  /** Every caller's answer that hasn't left this process (22-23). */
+  readonly answers: Answers;
 }
 
 /** Each assembled gate's shutdown state. */
@@ -1736,7 +1740,8 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   // Step 1: at once.
   const stops = stopTakingWork(c);
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
-  if (timeoutMs > 0) await step(c, 'waiting for the work in flight', () => within(runsBy, workIdle(c)));
+  let idle = false;
+  if (timeoutMs > 0) await step(c, 'waiting for the work in flight', async () => void (idle = await within(runsBy, workIdle(c))));
   // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink. The
   // final drain owns its deadline (20-RV-4): it sends until then, and commits the position of a write the sink
   // acknowledged before it, even a moment after; the shutdown waits for it until start + D at most.
@@ -1781,6 +1786,15 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
     late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);
+  // Step 9 (22-23): the answers made leave the process, until start + D, and no longer than a caller that doesn't read is
+  // waited for. Last, so that no reader keeps the journal's locks from the next copy. A tool still running past step 2's
+  // deadline has no answer to wait for; what the closes settled (a decision's batch) is being written one turn later.
+  if (timeoutMs > 0) {
+    if (!idle) await new Promise<void>((resolve) => setImmediate(resolve));
+    await within(Math.min(endBy, performance.now() + ANSWER_WAIT_MS), c.shutdown.answers.left(!idle));
+  }
+  // A drain waits for them itself (startDrain).
+  if (slot?.draining === undefined) c.shutdown.answers.end();
 }
 
 // ─── The journal (19-07) ────────────────────────────────────────────────────────
@@ -2056,7 +2070,7 @@ async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Pro
  * writes nothing that lets a call run or holds it, and decides no approval or
  * dead-letter action (`journal_unavailable`). It logs `line`, given the runs in flight, finishes
  * the tool calls it already dispatched and every run on approval's outcome,
- * flushes and closes the journal, and exits ({@link SUPERSEDED_EXIT_CODE}):
+ * flushes and closes the journal, lets the callers read their answers (22-23), and exits ({@link SUPERSEDED_EXIT_CODE}):
  * two rulebooks must not decide side by side. A tool past its handler timeout
  * has its outcome (`uncertain`), so it holds the exit back only for the bound
  * its late answer gets (22-15).
@@ -2069,7 +2083,7 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
   const io = journal.io;
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
   // The tool calls the gate dispatched that haven't answered (19-08; counted with or without a journal since 20-11a).
-  const dispatched = SHUTDOWNS.get(assembled.gate)!.dispatched;
+  const { dispatched, answers } = SHUTDOWNS.get(assembled.gate)!;
   log(line(dispatched.count));
   const taken = assembled.gate.takenIdle();
   const done = (async (): Promise<void> => {
@@ -2087,7 +2101,11 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
       // bound (a duty stop still running then, such as a sink write that ignores its abort, isn't waited for longer).
       await within(performance.now() + journal.config.durableWaitTimeoutMs, resigning).catch(() => undefined);
       await assembled.handle.destroy({ timeoutMs: 0 });
+      // 22-23: the locks are free now, so the next copy goes on while the callers read. What was asked before this moment
+      // is answered or refused, and the answer has left this process, or its caller doesn't read.
+      await within(performance.now() + ANSWER_WAIT_MS, answers.left());
     } finally {
+      answers.end();
       (io.exit ?? ((code: number) => process.exit(code)))(SUPERSEDED_EXIT_CODE);
     }
   })();
@@ -3144,6 +3162,7 @@ class ConnectionStdioTransport extends MCPackStdioTransport {
  */
 export function servingSurface(assembled: Assembled): ServingSurface {
   const { gate, engine, runtime, identity, mode, stdio } = assembled;
+  const answers = SHUTDOWNS.get(gate)?.answers;
 
   const serveStdio = async (opts?: StdioServeOptions): Promise<{ close(): Promise<void> }> => {
     const streams = readOptions(opts, STDIO_SERVE_KEYS, 'serveStdio options');
@@ -3172,7 +3191,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       input,
       output,
       // A message the scan refuses is recorded as the stdio principal's tool-less denial (19-05; carry C6).
-      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason) },
+      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason), ...(answers === undefined ? {} : { answers }) },
       release,
     );
     if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.quotaKey, { pinned: true });
@@ -3215,6 +3234,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       scan: noopScan,
       // A body the scan refuses is recorded as the verified caller's tool-less denial (19-05; carry C6).
       onScanRefused: (principal, reason) => gate.scanRefused(principal, reason),
+      answers,
       allowedHosts: options.allowedHosts as readonly string[] | undefined,
       allowedOrigins: options.allowedOrigins as readonly string[] | undefined,
       maxBodyBytes: options.maxBodyBytes as number | undefined,
@@ -3269,6 +3289,9 @@ export function servingSurface(assembled: Assembled): ServingSurface {
         mode === 'enforce' && (assembled.journal === undefined || journalSocketPath(assembled.journal.config.dir) === undefined)
           ? APPROVER_SOCKET_UNDER_TMPDIR
           : undefined,
+      // 22-23: as long as a drain gives what is in flight.
+      answers,
+      answerBoundMs: ANSWER_WAIT_MS + (assembled.journal?.config.durableWaitTimeoutMs ?? 0),
     };
     // 20-11a (draft §5.1 step 1): a closing copy starts no listener; one that started meanwhile is closed.
     if (gate.isClosing()) throw new Error(LISTENER_AFTER_DESTROY);
