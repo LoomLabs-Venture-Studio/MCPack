@@ -1,6 +1,6 @@
 # Phase 21C: Contracts draft: response hook, sessions, guarantees and the freeze
 
-**Status:** DRAFT, reviewed; ready for the board to sign. No code is written from it before that.
+**Status:** SIGNED by the board on 2026-12-28 ("sign 21C"), with option (a) in all three decisions. Three independent reviews, a revision, and one independent re-check came first, all by AI models (`21C-REVIEW-RULINGS.md`). A change to this text goes back to the board.
 **What this is:** every contract 21C adds before its code. Where code and signed text disagree later, the code changes, or the question goes back to the board.
 **Code baseline:** `fa84bc4` on `main` (21A, and 21B's PRs 1 to 5b). File and line references are to that commit.
 **Reads with:** `ROADMAP.md` (Phase 21C), `21-CONTEXT.md` (answers Q8 to Q11 and Q13), `21A-CONTRACTS-DRAFT.md`, `21B-CONTRACTS-DRAFT.md`, `AGENT-IDENTITY-SPIKE.md`, `docs/contracts.md` (ADR-004 v1, "v1" below).
@@ -42,7 +42,7 @@ Once any agent of a person has read a customer, that person's emails wait for ap
 
 ## Decisions for the board
 
-**Three questions remain. Decision 1 needs an answer.** For the other two: if the board signs without answering, the recommendation applies.
+**Answered on 2026-12-28: (a) in all three.** The questions stay here as they were put.
 
 ### Decision 1. Recognising copied values ("fingerprints"): in 2.0, or in 2.1?
 
