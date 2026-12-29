@@ -5,7 +5,7 @@
  * `tool-user.ts` checks it. The commands that write the server's files and that check the layout are the page's own, read
  * from it and run, so the page and the job can't part.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -36,6 +36,17 @@ export function pageChecks(): readonly PageCheck[] {
     const [prints, commands] = [true, false].map((wanted) => lines.filter((line) => line.startsWith('#> ') === wanted)) as [string[], string[]];
     return { role: `check ${title![0]}`, what: title!.slice(3), commands: `${setup}${commands.join('\n')}`, prints: prints.map((line) => line.slice(3)) };
   });
+}
+
+/** Runs a part's commands as the page's root shell would, and says what they printed otherwise than `prints`, or that they timed out. */
+export function pageProblems(commands: string, prints: readonly string[], limitMs: number): readonly string[] {
+  // The PATH of a root shell under the grant's secure_path.
+  const run = spawnSync('/bin/bash', ['-c', commands], { encoding: 'utf8', timeout: limitMs, killSignal: 'SIGKILL', cwd: '/', env: { PATH: '/usr/bin:/bin' } });
+  const printed = run.stdout.trimEnd().split('\n');
+  if ((run.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') return [`timed out after ${limitMs / 1000} s, having printed:`, ...printed];
+  if (printed.join('\n') === prints.join('\n')) return [];
+  const only = (label: string, lines: readonly string[], others: readonly string[]): string[] => lines.filter((line) => !others.includes(line)).map((line) => `${label}: ${line}`);
+  return [...only('printed', printed, prints), ...only('not printed', prints, printed), `exit ${String(run.status)} ${run.stderr.trim()}`];
 }
 
 /** Below the ports the system gives to clients, so no other connection has it by chance. */

@@ -579,7 +579,7 @@ Then [check it](#check-it-then-start-it), with these options in place of the std
 **6. The rest of the layout.** That command doesn't look at the account, the service, its folder, or copies of the credential. Check those in the root shell, with the service running. The CI job runs these same commands. Each part must print exactly its `#>` lines; anything more or less is a mistake in the layout. Only the `ExecStartEx` line differs: it has your server's command. Its program must be the Node you ran `mcpack enforce check` with, and its code under the `--upstream-code` path, because that command judged both:
 
 ```sh
-places="/etc /home /opt/mcpack-node /opt/mcpack-gate /opt/mcpack-tool /srv /run /tmp /var/tmp /dev/shm"
+places="/etc /home/* /opt/mcpack-node /opt/mcpack-gate /opt/mcpack-tool /srv/* /srv/mcpack-gate/private /run /run/lock /run/user/* /tmp /var/tmp /dev/shm"
 users=$(getent passwd | cut -d: -f1)
 # 1. The service is the file above and nothing more, only root can change it, and its process has no other group
 systemctl show mcpack-tool | grep -E '^(Exec[A-Za-z]*Ex|Environment[A-Za-z]*|PassEnvironment|User|Group|SupplementaryGroups|AmbientCapabilities|CapabilityBoundingSet|NoNewPrivileges|FragmentPath|DropInPaths|NeedDaemonReload)=' | sed 's/ ; start_time=.*//' | sort
@@ -593,12 +593,16 @@ ps -o user:20=,group:20=,supgrp:80= -p "$(systemctl show -P MainPID mcpack-tool)
 #> User=mcpack-tool
 #> mcpack-tool mcpack-tool mcpack-tool
 # 2. The credential and the server's key are in their own files only, which only their owners can open, and the CA's key is gone
-{ cat /srv/mcpack-tool/token; grep -xE '.{64}' /srv/mcpack-tool/key.pem; } | grep -rlsFf - $places /proc/[0-9]*/cmdline /proc/[0-9]*/environ | sort
-grep -rlsF 'PRIVATE KEY-----' $places | while read -r file; do
-  [ "$(openssl pkey -in "$file" -passin pass: -pubout 2>/dev/null)" != "$(openssl x509 -in /opt/mcpack-gate/tool-ca.pem -noout -pubkey)" ] || echo "the CA's key: $file"
-done
+moduli=$(for file in /opt/mcpack-gate/tool-ca.pem /srv/mcpack-tool/cert.pem; do for from in 1 3 5; do
+  openssl x509 -in "$file" -noout -modulus | cut -d= -f2 | cut -c "$from-" | basenc --base16 -d | basenc --base64 -w 32 | grep -xE '.{32}'
+done; done)
+{ grep -lsF -f /srv/mcpack-tool/token /proc/[0-9]*/cmdline
+  find $places /proc/[0-9]*/environ -xdev \( -fstype nfs -o -fstype nfs4 -o -fstype cifs -o -fstype smb3 \) -prune -o -type f -size -1024k -print0 2>/dev/null |
+    xargs -0 -P 8 grep -lsF -f /srv/mcpack-tool/token -e "${moduli:?the certificates have no RSA key}"; } | sort -u
 ls -ld /root /srv /srv/mcpack-gate /srv/mcpack-gate/private /srv/mcpack-gate/private/tool-token /srv/mcpack-tool /srv/mcpack-tool/key.pem /srv/mcpack-tool/token | awk '{ print $1, $3, $4, $NF }'
+#> /opt/mcpack-gate/tool-ca.pem
 #> /srv/mcpack-gate/private/tool-token
+#> /srv/mcpack-tool/cert.pem
 #> /srv/mcpack-tool/key.pem
 #> /srv/mcpack-tool/token
 #> drwx------ root root /root
@@ -627,7 +631,9 @@ openssl verify -no-CApath -no-CAstore -purpose sslserver -verify_ip 127.0.0.1 -C
 #> /srv/mcpack-tool/cert.pem: OK
 ```
 
-A `+` after a mode means an access list: someone else was let in. If your grant is a `doas` line, part 3 prints that instead. It doesn't list another account's rule to act as anybody: such an account is an administrator, and can do all of this anyway. `/root` isn't searched for copies, only shown to be closed.
+A `+` after a mode means an access list: someone else was let in. If your grant is a `doas` line, part 3 prints that instead. It doesn't list another account's rule to act as anybody: such an account is an administrator, and can do all of this anyway.
+
+Part 2 finds a key by its public number (the modulus), which its certificate holds too. So it lists the two certificates, and would list a copy of one, which is harmless. It took about 25 seconds with 400,000 files in `/home`. **It doesn't search:** files of 1 MiB or more; network folders (NFS, SMB), and other file systems mounted inside the folders of `places` (add their paths there); keys that are encrypted or in a binary format; any other folder. `/root` isn't searched either, only shown to be closed.
 
 **Who can do what:**
 

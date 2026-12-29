@@ -25,7 +25,7 @@ import { describe, expect, it } from 'vitest';
 import { IDENTITY, UPSTREAM_FILES, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
-import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
+import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, pageProblems, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -442,6 +442,12 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     expect(page).toContain(`\nExecStart=${PAGE_COMMAND}\n`);
     expect(checks[0]!.prints[0]).toContain(`argv[]=${PAGE_COMMAND} ;`);
   });
+
+  it('a part of the page that prints something else says which lines, and one that runs too long says so', () => {
+    expect(pageProblems('echo one; echo two', ['one', 'two'], 30_000)).toEqual([]);
+    expect(pageProblems('echo one; echo three', ['one', 'two'], 30_000)).toEqual(['printed: three', 'not printed: two', 'exit 0 ']);
+    expect(pageProblems('echo one; exec sleep 60', ['one', 'two'], 2000)).toEqual(['timed out after 2 s, having printed:', 'one']);
+  }, 60_000);
 
   it('the documented account is the one the job creates, and the documented URL names the address', () => {
     expect(page).toContain('sudo useradd --system --user-group --home-dir /srv/mcpack-tool --no-create-home --shell /usr/sbin/nologin mcpack-tool\n');

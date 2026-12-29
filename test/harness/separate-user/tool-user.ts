@@ -45,7 +45,7 @@ import {
   until,
 } from './enforce-example.js';
 import type { Account, Ctx, Proc } from './enforce-example.js';
-import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, installCertificates, pageChecks, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
+import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, installCertificates, pageChecks, pageProblems, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const PROBE = join(dirname(THIS_FILE), 'tool-probe.mjs');
@@ -226,7 +226,7 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
     what: "the CA's private key was kept",
     apply: () => installCertificates('', (script) => replaceOnce(script, 'rm ca-key.pem ', 'rm '), (dir) => copyFileSync(join(dir, 'ca-key.pem'), FAULT_CA_KEY)),
     undo: () => rmSync(FAULT_CA_KEY, { force: true }),
-    fails: ['check 2', "The credential and the server's key", `printed: the CA's key: ${FAULT_CA_KEY}`],
+    fails: ['check 2', "The credential and the server's key", `printed: ${FAULT_CA_KEY}`],
   },
   'second-ca-trusted': {
     what: "the gate's CA file holds a second certificate",
@@ -405,12 +405,10 @@ function checkLayout(ctx: Ctx): void {
  */
 function checkAsThePageSays(ctx: Ctx): void {
   for (const { role, what, commands, prints } of pageChecks()) {
-    // The PATH of a root shell under the grant's secure_path.
-    const run = spawnSync('/bin/bash', ['-c', commands], { encoding: 'utf8', timeout: 5 * WAIT_MS, cwd: '/', env: { PATH: '/usr/bin:/bin' } });
-    const expected = prints.map((line) => line.replace(PAGE_COMMAND, () => toolCommand(ctx.node, TOOL)));
-    const printed = run.stdout.trimEnd().replaceAll(ctx.secrets.tool, '<the credential>').split('\n');
-    const only = (label: string, lines: readonly string[], others: readonly string[]): string[] => lines.filter((line) => !others.includes(line)).map((line) => `${label}: ${line}`);
-    check(printed.join('\n') === expected.join('\n'), role, `${what} (the page's own commands)`, [...only('printed', printed, expected), ...only('not printed', expected, printed), run.stderr].join('\n'));
+    const start = performance.now();
+    const problems = pageProblems(commands, prints.map((line) => line.replace(PAGE_COMMAND, () => toolCommand(ctx.node, TOOL))), 2 * WAIT_MS);
+    const seconds = ((performance.now() - start) / 1000).toFixed(1);
+    check(problems.length === 0, role, `${what} (the page's own commands, ${seconds} s)`, problems.join('\n').replaceAll(ctx.secrets.tool, '<the credential>'));
   }
 }
 
