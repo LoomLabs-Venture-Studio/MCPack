@@ -146,13 +146,13 @@ export interface SessionKeyCheck {
 
 /**
  * The one older principal key that live sessions still use, for `sessionNames`; undefined when there is none.
- * Checked at every start, before it serves and before it writes a key switch (§6.3).
+ * Checked at every start, before it writes anything (§6.3).
  *
  * @throws When a live session's key isn't loaded, or has other bytes, and when live sessions need two older keys: with
  *   either, somebody's session would be lost without a word.
  * @since v2.0 (Phase 21)
  */
-export async function olderSessionKey(store: StateStore, { ring, journalKeyId, now, reset }: SessionKeyCheck): Promise<string | undefined> {
+export async function olderSessionKey(store: Pick<StateStore, 'scan'>, { ring, journalKeyId, now, reset }: SessionKeyCheck): Promise<string | undefined> {
   type Users = { readonly id: string; count: number; until: number };
   const missing = new Map<string, Users>();
   const older = new Map<string, Users>();

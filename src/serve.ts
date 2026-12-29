@@ -2194,6 +2194,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
           ...(journal.evidence.enableCheckpointsAtSeq === undefined ? {} : { enableAtSeq: journal.evidence.enableCheckpointsAtSeq }),
         });
   const log = EVIDENCE_IO.get(assembled.gate)?.log;
+  let older: string | undefined;
   const makeStore = (startupCheck: Awaited<ReturnType<typeof readAnchor>>): FileStateStore =>
     createFileStateStore({
       dir,
@@ -2205,6 +2206,11 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       policyHash: assembled.policyHash ?? policyHash(null),
       durableWaitTimeoutMs: config.durableWaitTimeoutMs,
       ...(startupCheck === undefined ? {} : { startupCheck }),
+      // 21C contracts §6.3: before this copy's writer record, so that a start it refuses stops no copy that serves, and
+      // before a key switch is written.
+      checkState: async (state, journalSetting) => {
+        older = await checkSessionKeys(state, journal.clock, keys.principal, journalSetting.principalKeyId);
+      },
       // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
       // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
       onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
@@ -2238,8 +2244,6 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     report = await store.open({ switching });
   }
   slot.store = store;
-  // 21C contracts §6.3: before a key switch is written, and before anything is served.
-  const older = await checkSessionKeys(store, journal.clock, keys.principal);
   const keySlot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (keySlot !== undefined && older !== undefined) keySlot.olderSessionKey = older;
   if (switching) {
@@ -2429,9 +2433,8 @@ export function clockResetRefusal(dir: string, failed: string): string {
  * performed only later in the start, so the sessions are judged as it will leave them, at the time it will give.
  * Otherwise one that ends before the old mark would keep a start waiting until the mark, not until the time it names.
  */
-async function checkSessionKeys(store: FileStateStore, clock: JournalSetup['clock'], ring: LoadedKeyRing): Promise<string | undefined> {
-  const journalKeyId = store.activeSetting.principalKeyId;
-  const request = (await store.get(CLOCK_RESET_KEY, { fresh: true }))?.value;
+async function checkSessionKeys(store: Pick<StateStore, 'get' | 'scan'>, clock: JournalSetup['clock'], ring: LoadedKeyRing, journalKeyId: string): Promise<string | undefined> {
+  const request = (await store.get(CLOCK_RESET_KEY))?.value;
   const mark = clock.now();
   if (!isPendingClockReset(request)) return olderSessionKey(store, { ring, journalKeyId, now: mark });
   const to = request.requestedAt;

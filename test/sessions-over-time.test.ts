@@ -396,9 +396,8 @@ describe('served starts', () => {
     const bytes = readFileSync(join(d.dir, 'journal'));
     const end = (at: number): string => new Date(sessionEndsAt({ lastActivity: at })).toISOString();
     await expect(d.start(ring(P2), T0 + 2 * HOUR)).rejects.toThrow(`MCPack: 2 sessions still need the principal key "p1", until ${end(T0 + HOUR)}. Keep it in config.keys until then.`);
-    // The refused start wrote no key switch: the old configuration's setting is still the journal's.
-    expect(readFileSync(join(d.dir, 'journal')).subarray(0, bytes.length)).toEqual(bytes);
-    expect(readFileSync(join(d.dir, 'journal')).subarray(bytes.length).toString('latin1')).not.toContain('"p2"');
+    // The refused start wrote nothing, a key switch least of all.
+    expect(readFileSync(join(d.dir, 'journal')).equals(bytes)).toBe(true);
 
     copy = await d.start(both, T0 + 2 * HOUR);
     const names = sessionNames(both, ALICE.userKey, 'p1');
