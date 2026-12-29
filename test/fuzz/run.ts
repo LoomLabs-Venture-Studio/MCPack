@@ -3,6 +3,7 @@
  *
  *   npm run fuzz                              the pull-request run: seed 1, a set count of cases for each target
  *   npm run fuzz -- --seed 7 --minutes 20     for a time, every target in turn
+ *   npm run fuzz -- --target approver         only one target: raw, approver
  *   npm run fuzz -- --seed 7 --only raw:1234  one case again; `--save f.json` also writes it, and a file put in saved/ always runs
  *
  * `--quiet`, for a public log, prints no input and no detail: the seed and the case are enough to see it at home.
@@ -23,16 +24,18 @@ interface Target {
 }
 /** Counting starts before the code under test loads. */
 const coverage = await startCoverage();
-const TARGETS = { raw: (await import('./raw.js')).raw } as Readonly<Record<string, Target>>;
+const TARGETS = { raw: (await import('./raw.js')).raw, approver: (await import('./approver.js')).approver } as Readonly<Record<string, Target>>;
 /** Cases in the pull-request run. */
-const COUNTS: Readonly<Record<string, number>> = { raw: 40_000 };
+const COUNTS: Readonly<Record<string, number>> = { raw: 40_000, approver: 4_000 };
 /** How long a case may take before it counts as a hang. A usual one takes under a millisecond. */
 const HANG_MS = 60_000;
 
 const text = { type: 'string' } as const;
-const { values: args } = parseArgs({ options: { seed: { ...text, default: '1' }, cases: text, minutes: text, only: text, save: text, quiet: { type: 'boolean', default: false } } });
+const { values: args } = parseArgs({ options: { seed: { ...text, default: '1' }, cases: text, minutes: text, target: text, only: text, save: text, quiet: { type: 'boolean', default: false } } });
 const only = /^(\w+):(\d+)$/.exec(args.only ?? '');
+const targets = Object.keys(TARGETS).filter((name) => args.target === undefined || name === args.target);
 // A run that tries nothing must not pass.
+if (targets.length === 0) throw new Error(`--target takes one of ${Object.keys(TARGETS).join(', ')}`);
 for (const value of [args.cases, args.minutes]) if (value !== undefined && !(Number(value) > 0)) throw new Error('--cases and --minutes take a number above 0');
 if (args.only !== undefined && TARGETS[only?.[1] ?? ''] === undefined) throw new Error(`--only takes a target and a case number, such as raw:12; targets: ${Object.keys(TARGETS).join(', ')}`);
 
@@ -99,11 +102,11 @@ if (only !== null) {
   }
   say(`${files.length} saved cases: no finding`);
   const until = performance.now() + Number(args.minutes ?? Infinity) * 60_000;
-  const done = Object.fromEntries(Object.keys(TARGETS).map((name) => [name, 0]));
+  const done = Object.fromEntries(targets.map((name) => [name, 0]));
   const left = (name: string): boolean => performance.now() < until && done[name]! < Number(args.cases ?? (args.minutes === undefined ? COUNTS[name] : Infinity));
   while (Object.keys(done).some(left)) {
-    // A few hundred of each in turn, so a run cut short has tried them all.
-    for (const name of Object.keys(done)) for (let n = 0; n < 500 && left(name); n += 1) await runMade(name, done[name]!++);
+    // A share of each in turn, so a run cut short has tried them all.
+    for (const name of Object.keys(done)) for (let n = 0; n < COUNTS[name]! / 80 && left(name); n += 1) await runMade(name, done[name]!++);
   }
   say(`${Object.entries(done).map(([name, count]) => `${count} ${name} cases`).join(', ')}: no finding\n${await coverage()}`);
 }
