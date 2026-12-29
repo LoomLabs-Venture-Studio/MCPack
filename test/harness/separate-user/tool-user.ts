@@ -13,8 +13,9 @@
  * Only on a CI runner as root (CI=true, user 0): it starts and stops a service and changes installed files.
  */
 import { spawnSync } from 'node:child_process';
-import { X509Certificate, createPublicKey } from 'node:crypto';
-import { appendFileSync, chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { X509Certificate } from 'node:crypto';
+import { appendFileSync, chmodSync, chownSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
@@ -44,7 +45,7 @@ import {
   until,
 } from './enforce-example.js';
 import type { Account, Ctx, Proc } from './enforce-example.js';
-import { TOOL_PORT, TOOL_SERVICE, TOOL_URL, installCertificates, replaceOnce, toolLayoutOf } from './tool-layout.js';
+import { PAGE_COMMAND, TOOL_PORT, TOOL_SERVICE, TOOL_URL, installCertificates, pageChecks, replaceOnce, toolCommand, toolLayoutOf } from './tool-layout.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const PROBE = join(dirname(THIS_FILE), 'tool-probe.mjs');
@@ -76,6 +77,11 @@ interface ToolFault {
 const edit = (path: string, change: (text: string) => string): void => writeFileSync(path, change(readFileSync(path, 'utf8')));
 const ownData = (user = 'mcpack-tool'): string => must('/usr/bin/chown', '-R', `${user}:${user}`, TOOL.data);
 const FAULT_GRANT = '/etc/sudoers.d/mcpack-tool-fault';
+const FAULT_SOCKET = '/run/mcpack-fault-docker.sock';
+const FAULT_COPY = '/srv/mcpack-gate/tool-token.bak';
+/** Where the page makes the CA. */
+const FAULT_CA_KEY = '/dev/shm/ca-key.pem';
+const DROP_IN = `${TOOL.unit}.d`;
 const grant = (line: string) => ({
   apply: (): void => writeFileSync(FAULT_GRANT, `${line}\n`, { mode: 0o440 }),
   undo: (): void => rmSync(FAULT_GRANT, { force: true }),
@@ -86,17 +92,100 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
     what: "mcpack-tool is in the gate's group",
     apply: () => void must('/usr/sbin/usermod', '-aG', 'mcpack-gate', 'mcpack-tool'),
     undo: () => void must('/usr/bin/gpasswd', '-d', 'mcpack-tool', 'mcpack-gate'),
-    fails: ['account', 'mcpack-tool is in no group but its own', 'its groups: mcpack-tool mcpack-gate'],
+    fails: ['check 1', 'The service is the file above', 'printed: mcpack-tool mcpack-tool mcpack-tool,mcpack-gate'],
+  },
+  'agent-in-tool-group': {
+    what: "the agent is in mcpack-tool's group",
+    apply: () => void must('/usr/sbin/usermod', '-aG', 'mcpack-tool', 'mcpack-agent'),
+    undo: () => void must('/usr/bin/gpasswd', '-d', 'mcpack-agent', 'mcpack-tool'),
+    fails: ['check 3', 'Nobody acts as mcpack-tool', 'printed: uid(mcpack-agent) gid(mcpack-agent) groups(mcpack-agent)(mcpack-tool)'],
   },
   'tool-has-grant': {
     what: 'mcpack-tool has a sudo grant',
     ...grant('mcpack-tool ALL=(root) NOPASSWD: /usr/bin/id'),
-    fails: ['account', 'mcpack-tool has no sudo grant', 'NOPASSWD: /usr/bin/id'],
+    fails: ['check 3', 'Nobody acts as mcpack-tool', 'printed: mcpack-tool: (root) NOPASSWD: /usr/bin/id'],
   },
   'agent-becomes-tool': {
-    what: 'the agent may act as mcpack-tool',
-    ...grant('mcpack-agent ALL=(mcpack-tool) NOPASSWD: ALL'),
-    fails: ['account', 'no other account can act as mcpack-tool', 'can: mcpack-agent'],
+    what: 'the agent may run one command as mcpack-tool',
+    ...grant('mcpack-agent ALL=(mcpack-tool) NOPASSWD: /usr/bin/cat'),
+    fails: ['check 3', 'Nobody acts as mcpack-tool', 'printed: mcpack-agent: (mcpack-tool) NOPASSWD: /usr/bin/cat'],
+  },
+  'agent-becomes-tool-by-doas': {
+    what: 'a doas rule lets the agent act as mcpack-tool',
+    apply: () => writeFileSync('/etc/doas.conf', 'permit nopass mcpack-agent as mcpack-tool\n'),
+    undo: () => rmSync('/etc/doas.conf', { force: true }),
+    fails: ['check 3', 'Nobody acts as mcpack-tool', 'printed: permit nopass mcpack-agent as mcpack-tool'],
+  },
+  'tool-has-a-password': {
+    what: 'mcpack-tool has a password',
+    apply: () => void must('/usr/sbin/usermod', '-p', '$6$fault$fault', 'mcpack-tool'),
+    undo: () => void must('/usr/sbin/usermod', '-p', '!', 'mcpack-tool'),
+    fails: ['check 3', 'Nobody acts as mcpack-tool', 'printed: mcpack-tool P'],
+  },
+  'container-runtime-open': {
+    what: "every user can open a container runtime's socket",
+    apply: () => {
+      createServer().listen(FAULT_SOCKET).unref();
+      chmodSync(FAULT_SOCKET, 0o666);
+    },
+    undo: () => rmSync(FAULT_SOCKET, { force: true }),
+    fails: ['check 3', 'Nobody acts as mcpack-tool', `printed: ${FAULT_SOCKET}`],
+  },
+  'drop-in-adds-a-group': {
+    what: 'a drop-in file puts the server in another group',
+    apply: () => {
+      mkdirSync(DROP_IN);
+      writeFileSync(join(DROP_IN, 'fault.conf'), '[Service]\nSupplementaryGroups=mcpack-admins\n');
+    },
+    undo: () => rmSync(DROP_IN, { recursive: true, force: true }),
+    fails: ['check 1', 'The service is the file above', 'printed: SupplementaryGroups=mcpack-admins'],
+  },
+  'drop-in-directory-writable': {
+    what: 'anyone can add to the service file',
+    apply: () => {
+      mkdirSync(DROP_IN);
+      chmodSync(DROP_IN, 0o777);
+    },
+    undo: () => rmSync(DROP_IN, { recursive: true, force: true }),
+    fails: ['check 1', 'The service is the file above', `printed: ${DROP_IN}`],
+  },
+  'root-runs-the-tools-program': {
+    what: 'before the server starts, root runs a program that mcpack-tool can change',
+    apply: () => {
+      writeFileSync(join(TOOL.data, 'prepare.sh'), '#!/bin/sh\n', { mode: 0o700 });
+      edit(TOOL.unit, (text) => replaceOnce(text, 'ExecStart=', `ExecStartPre=+${join(TOOL.data, 'prepare.sh')}\nExecStart=`));
+    },
+    fails: ['check 1', 'The service is the file above', `printed: ExecStartPreEx={ path=${join(TOOL.data, 'prepare.sh')}`],
+  },
+  'code-in-the-tools-directory': {
+    what: 'the service runs code that mcpack-tool can change',
+    apply: () => {
+      must('/usr/bin/cp', '-a', TOOL.code, join(TOOL.data, 'app'));
+      ownData();
+      edit(TOOL.unit, (text) => replaceOnce(text, TOOL.server, join(TOOL.data, 'app/https-upstream.mjs')));
+    },
+    fails: ['check 1', 'The service is the file above', `argv[]=/opt/mcpack-node/bin/node ${join(TOOL.data, 'app/https-upstream.mjs')} `],
+  },
+  'credential-in-the-service-file': {
+    what: 'the service file, which every user can read, holds the credential',
+    apply: ({ secrets }) => edit(TOOL.unit, (text) => replaceOnce(text, 'NoNewPrivileges=yes', `NoNewPrivileges=yes\nEnvironment=TOKEN=${secrets.tool}`)),
+    fails: ['check 1', 'The service is the file above', 'printed: Environment=TOKEN=<the credential>'],
+  },
+  'credential-copied': {
+    what: "a copy of the credential lies beside the gate's private directory",
+    apply: () => void must('/usr/bin/install', '-m', '0644', TOOL.token, FAULT_COPY),
+    undo: () => rmSync(FAULT_COPY, { force: true }),
+    fails: ['check 2', "The credential and the server's key", `printed: ${FAULT_COPY}`],
+  },
+  'server-key-copied': {
+    what: "a copy of the server's private key lies beside its code",
+    apply: () => void must('/usr/bin/install', '-m', '0644', TOOL.key, join(TOOL.code, 'key.pem')),
+    fails: ['check 2', "The credential and the server's key", `printed: ${join(TOOL.code, 'key.pem')}`],
+  },
+  'access-list-on-the-credential': {
+    what: 'an access list lets another account read the credential',
+    apply: () => void must('/usr/bin/setfacl', '-m', 'u:nobody:r', TOOL.token),
+    fails: ['check 2', "The credential and the server's key", `printed: -rw-r-----+ mcpack-tool mcpack-tool ${TOOL.token}`],
   },
   'code-writable': {
     what: "anyone can write the server's code",
@@ -116,33 +205,43 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
   'listens-everywhere': {
     what: 'the server listens on every address',
     apply: () => edit(TOOL.server, (text) => replaceOnce(text, "'127.0.0.1', () =>", "'0.0.0.0', () =>")),
-    fails: ['address', 'the server listens on 127.0.0.1 only', 'listens on 00000000,'],
+    fails: ['check 4', 'The server listens on its one address', 'printed: tcp 0.0.0.0:'],
+  },
+  'second-listener': {
+    what: 'the server also listens on a second port',
+    apply: () => edit(TOOL.server, (text) => replaceOnce(text, "const port = option('port');", "const port = option('port');\n(await import('node:net')).createServer().listen(17444, '127.0.0.1').unref();")),
+    fails: ['check 4', 'The server listens on its one address', 'printed: tcp 127.0.0.1:17444'],
   },
   'url-localhost': {
     what: 'the gate names localhost',
     apply: ({ layout }) => edit(join(layout.gateDir, 'deployment.json'), (text) => replaceOnce(text, TOOL_URL, TOOL_URL.replace('127.0.0.1', 'localhost'))),
-    fails: ['address', 'the server listens on 127.0.0.1 only', 'https://localhost:'],
+    fails: ['address', "the gate's URL has the address the server listens on", 'https://localhost:'],
   },
   'certificate-can-sign': {
     what: "the server's certificate can sign others",
-    apply: () => {
-      installCertificates('', (script) => replaceOnce(script, 'CA:FALSE', 'CA:TRUE'));
-      ownData();
-    },
+    apply: () => installCertificates('', (script) => replaceOnce(script, 'CA:FALSE', 'CA:TRUE')),
     fails: ['cert', "the server's certificate", 'CA true'],
   },
   'ca-key-kept': {
     what: "the CA's private key was kept",
-    apply: () => {
-      installCertificates('', (script) => replaceOnce(script, 'rm ca-key.pem ', 'rm '), (dir) => copyFileSync(join(dir, 'ca-key.pem'), join(TOOL.data, 'ca-key.pem')));
-      ownData();
-    },
-    fails: ['cert', "the CA's private key is gone", join(TOOL.data, 'ca-key.pem')],
+    apply: () => installCertificates('', (script) => replaceOnce(script, 'rm ca-key.pem ', 'rm '), (dir) => copyFileSync(join(dir, 'ca-key.pem'), FAULT_CA_KEY)),
+    undo: () => rmSync(FAULT_CA_KEY, { force: true }),
+    fails: ['check 2', "The credential and the server's key", `printed: the CA's key: ${FAULT_CA_KEY}`],
+  },
+  'second-ca-trusted': {
+    what: "the gate's CA file holds a second certificate",
+    apply: () => appendFileSync(TOOL.ca, selfSigned().cert),
+    fails: ['check 5', 'The gate trusts one certificate', 'printed: 2'],
   },
   'server-lets-anyone-in': {
     what: 'the server asks for no credential',
     apply: () => edit(TOOL.server, (text) => replaceOnce(text, '!authorised(request.headers.authorization)', 'false')),
-    fails: ['TU-4', 'mcpack-agent calls the server directly', 'without a credential {"status":200}'],
+    fails: ['TU-4', 'mcpack-agent calls the server directly', 'without a credential {"status":[200,200]}'],
+  },
+  'credential-asked-once': {
+    what: 'the server asks for the credential only when a client connects',
+    apply: () => edit(TOOL.server, (text) => replaceOnce(text, '!authorised(request.headers.authorization)', "request.headers['mcp-protocol-version'] === undefined && !authorised(request.headers.authorization)")),
+    fails: ['TU-4', 'mcpack-agent calls the server directly', 'without a credential {"status":[401,200]}'],
   },
   'tool-as-gate-user': {
     what: "the server runs as the gate's user, as a stdio upstream does",
@@ -248,25 +347,6 @@ function listeners(port: number): readonly string[] {
       .map((fields) => fields[1]!.slice(0, -suffix.length)),
   );
 }
-const LOOPBACK_HEX = '0100007F';
-
-/** Every file under `dirs` (packages left out) that holds the private key of `ca`. */
-function privateKeysOf(ca: X509Certificate, dirs: readonly string[]): readonly string[] {
-  return dirs.flatMap((dir) =>
-    readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) return entry.name === 'node_modules' ? [] : privateKeysOf(ca, [path]);
-      if (!entry.isFile()) return [];
-      try {
-        if (statSync(path).size > 16_384) return [];
-        const text = readFileSync(path, 'utf8');
-        return text.includes('PRIVATE KEY') && createPublicKey(text).equals(ca.publicKey) ? [path] : [];
-      } catch {
-        return []; // Gone since the listing (in /tmp), or it only mentions a key.
-      }
-    }),
-  );
-}
 
 /** Starts the service and waits until something listens on its port. */
 async function startServer(): Promise<void> {
@@ -292,17 +372,6 @@ async function received(proc: Proc): Promise<{ connections: number; bytes: numbe
 /** The layout as installed, before anything uses it. */
 function checkLayout(ctx: Ctx): void {
   const { layout } = ctx;
-  const groups = must('/usr/bin/id', '-Gn', 'mcpack-tool');
-  const members = must('/usr/bin/getent', 'group', 'mcpack-tool').split(':')[3] ?? '';
-  check(groups === 'mcpack-tool' && members === '', 'account', 'mcpack-tool is in no group but its own, and that group has no other member', `its groups: ${groups}; other members: ${members}`);
-  const grants = spawnSync('/usr/bin/sudo', ['-n', '-l', '-U', 'mcpack-tool'], { encoding: 'utf8', timeout: WAIT_MS });
-  check(/is not allowed to run sudo/.test(grants.stdout), 'account', 'mcpack-tool has no sudo grant (sudo -l -U mcpack-tool)', `${grants.stdout}${grants.stderr}`);
-  const become = OTHERS.filter((account) => {
-    const argv = asAccount(ctx, account, ['/usr/bin/sudo', '-n', '-u', 'mcpack-tool', '/usr/bin/true']);
-    return spawnSync(argv[0]!, argv.slice(1), { timeout: WAIT_MS }).status === 0;
-  });
-  check(become.length === 0, 'account', `no other account can act as mcpack-tool (sudo -u mcpack-tool, tried as ${OTHERS.join(', ')})`, `can: ${become.join(', ')}`);
-
   // MCPack's own check, with the paths of the tool server beside the gate's.
   const args = ['--gate-user', 'mcpack-gate', '--journal', TOOL.journal, '--keys', join(layout.priv, 'keys.json'), '--manifest', TOOL.manifest];
   args.push('--path', TOOL.gateToken, '--ca', TOOL.ca, '--wrapper', layout.launcher, '--script', join(layout.gateDir, 'gate.mjs'));
@@ -318,8 +387,7 @@ function checkLayout(ctx: Ctx): void {
   );
 
   const { url } = (JSON.parse(readFileSync(join(layout.gateDir, 'deployment.json'), 'utf8')) as { tool: { url: string } }).tool;
-  const addresses = listeners(TOOL_PORT);
-  check(addresses.join() === LOOPBACK_HEX && url === TOOL_URL, 'address', "the server listens on 127.0.0.1 only, and the gate's URL has that address, not a name", `it listens on ${addresses.join(', ')}, and the gate's URL is ${url}`);
+  check(url === TOOL_URL, 'address', "the gate's URL has the address the server listens on, not a name", `it is ${url}`);
 
   const cert = new X509Certificate(readFileSync(TOOL.cert));
   const ca = new X509Certificate(readFileSync(TOOL.ca));
@@ -329,8 +397,21 @@ function checkLayout(ctx: Ctx): void {
     "the server's certificate is for the address 127.0.0.1 and for serverAuth only, can't sign another, and is signed by the CA the gate trusts",
     `CA ${String(cert.ca)}, ${String(cert.subjectAltName)}, uses ${String(cert.keyUsage)}, signed by it: ${String(cert.verify(ca.publicKey))}`,
   );
-  const keys = privateKeysOf(ca, [TOOL.code, TOOL.data, layout.gateDir, layout.home, layout.secretsDir, '/tmp']);
-  check(keys.length === 0, 'cert', "the CA's private key is gone: it is in none of the layout's folders, nor in /tmp", keys.join('\n'));
+}
+
+/**
+ * What `mcpack enforce check` doesn't look at: the page's own commands for it (docs/enforce-mode.md, step 6), each part
+ * against the lines the page says it prints. Last in the leg, so a fault that TU-1 to TU-4 catch fails there.
+ */
+function checkAsThePageSays(ctx: Ctx): void {
+  for (const { role, what, commands, prints } of pageChecks()) {
+    // The PATH of a root shell under the grant's secure_path.
+    const run = spawnSync('/bin/bash', ['-c', commands], { encoding: 'utf8', timeout: 5 * WAIT_MS, cwd: '/', env: { PATH: '/usr/bin:/bin' } });
+    const expected = prints.map((line) => line.replace(PAGE_COMMAND, () => toolCommand(ctx.node, TOOL)));
+    const printed = run.stdout.trimEnd().replaceAll(ctx.secrets.tool, '<the credential>').split('\n');
+    const only = (label: string, lines: readonly string[], others: readonly string[]): string[] => lines.filter((line) => !others.includes(line)).map((line) => `${label}: ${line}`);
+    check(printed.join('\n') === expected.join('\n'), role, `${what} (the page's own commands)`, [...only('printed', printed, expected), ...only('not printed', expected, printed), run.stderr].join('\n'));
+  }
 }
 
 /** TU-1 and TU-2, while the gate `pid` runs. */
@@ -411,9 +492,9 @@ async function legToolUser(ctx: Ctx, fault: ToolFault | undefined): Promise<void
   const direct = (credential: string, input?: string): string => JSON.stringify(probe(ctx, 'mcpack-agent', ['call', TOOL_URL, TOOL.ca, credential], input));
   const [without, wrong, right] = [direct('none'), direct('wrong'), direct('stdin', secrets.tool)];
   check(
-    without === '{"status":401}' && wrong === '{"status":401}' && right === '{"status":200}',
+    without === '{"status":[401,401]}' && wrong === without && right === '{"status":[200,200]}',
     'TU-4',
-    'mcpack-agent calls the server directly: HTTP 401 without a credential and with a wrong one (200 with the right one, which it can\'t read)',
+    'mcpack-agent calls the server directly, to connect and to list its tools: HTTP 401 without a credential and with a wrong one (200 with the right one, which it can\'t read)',
     `without a credential ${without}, with a wrong one ${wrong}, with the right one ${right}`,
   );
 
@@ -486,6 +567,7 @@ async function legToolUser(ctx: Ctx, fault: ToolFault | undefined): Promise<void
   await startServer();
   const after = await lookup();
   check(ran(after) && deliveries().length === 5, 'TU-4', 'the server is back, and so are its calls', after);
+  checkAsThePageSays(ctx);
 
   // ── The record ──────────────────────────────────────────────────────────────
   await agent.request({ op: 'close' });

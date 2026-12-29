@@ -662,10 +662,11 @@ jobs:
       - name: Build (the gate runs the built package)
         run: npm run build
 
-      - name: OpenDoas (required; the doas rows are never skipped)
+      # acl: one of the tool-user leg's faults puts an access list on a file (setfacl).
+      - name: OpenDoas (required; the doas rows are never skipped) and acl
         run: |
           sudo apt-get update
-          sudo apt-get install -y opendoas
+          sudo apt-get install -y opendoas acl
           test -u /usr/bin/doas
           ls -l /usr/bin/doas /usr/bin/sudo /usr/bin/setpriv /usr/bin/perl
 

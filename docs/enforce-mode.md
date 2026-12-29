@@ -471,7 +471,7 @@ The first two are refusals, the third is the warning. **Someone has to read the 
 
 A tool server on the gate's machine can run as a third account, `mcpack-tool`. MCPack doesn't start it: the system's service manager does, and the gate reaches it by HTTPS on `127.0.0.1`. Then a hijacked tool server can't read the gate's keys, credential file, manifest or journal, can't write the journal, and can't read the gate's environment or memory, list its open files or signal it.
 
-The `separate-user` CI job builds this layout on Ubuntu 24.04 with the example's HTTPS server, starts a gate in enforce mode on it, and checks the paths, the five steps and what the agent and the tool server can do, with the real accounts. **The gate itself checks only part of it:** its own files, the CA file, and that the server refuses a missing and a wrong credential. It can't see which user the server runs as.
+The `separate-user` CI job builds this layout on Ubuntu 24.04 with the example's HTTPS server, starts a gate in enforce mode on it, and checks the paths, the steps below and what the agent and the tool server can do, with the real accounts. **The gate itself checks only part of it:** its own files, the CA file, and that the server refuses a missing and a wrong credential. It can't see which user the server runs as.
 
 It adds to [the reference layout](#the-reference-layout):
 
@@ -511,7 +511,7 @@ rm cert.pem key.pem tool-ca.pem
 
 `CA:FALSE` matters: a server certificate that is itself a CA could sign others. Here and in the next step each user writes its own files, because root would follow a link that the owner of `/srv/mcpack-tool` put there, and change a file somewhere else.
 
-After 365 days the certificate has expired, and MCPack sends the server nothing. **To renew it, first stop the service** (`systemctl stop mcpack-tool`). Then repeat this step with a new CA, raise `deployment.generation`, start the service, and restart the gate. It ends no waiting approval.
+After 365 days the certificate has expired, and MCPack sends the server nothing. **To renew it, first stop the service** (`systemctl stop mcpack-tool`). Then repeat this step with a new CA, raise `deployment.generation`, start the service, restart the gate, and run the checks below again. It ends no waiting approval.
 
 **3. The credential.** 32 random bytes, in one file for each user. In the same root shell:
 
@@ -572,7 +572,60 @@ Then [check it](#check-it-then-start-it), with these options in place of the std
 --path /srv/mcpack-gate/private/tool-token --ca /opt/mcpack-gate/tool-ca.pem --upstream-code /opt/mcpack-tool --service-file /etc/systemd/system/mcpack-tool.service
 ```
 
-`owner` and `mode` must pass. The command doesn't look at `/srv/mcpack-tool` or at the account: check those with `sudo stat -c '%a %U:%G %n' /srv/mcpack-tool /srv/mcpack-tool/*`, `id mcpack-tool` and `sudo -l -U mcpack-tool`.
+`owner` and `mode` must pass.
+
+**6. The rest of the layout.** That command doesn't look at the account, the service, its folder, or copies of the credential. Check those in the root shell, with the service running. The CI job runs these same commands. Each part must print exactly its `#>` lines; anything more or less is a mistake in the layout. Only the `ExecStartEx` line differs: it has your server's command. Its program must be the Node you ran `mcpack enforce check` with, and its code under the `--upstream-code` path, because that command judged both:
+
+```sh
+places="/etc /home /opt/mcpack-node /opt/mcpack-gate /opt/mcpack-tool /srv /run /tmp /var/tmp /dev/shm"
+users=$(getent passwd | cut -d: -f1)
+# 1. The service is the file above and nothing more, only root can change it, and its process has no other group
+systemctl show mcpack-tool | grep -E '^(Exec[A-Za-z]*Ex|Environment[A-Za-z]*|PassEnvironment|User|Group|SupplementaryGroups|AmbientCapabilities|CapabilityBoundingSet|NoNewPrivileges|FragmentPath|DropInPaths|NeedDaemonReload)=' | sed 's/ ; start_time=.*//' | sort
+find /etc/systemd /run/systemd /usr/lib/systemd -path '*/mcpack-tool.service*' ! -type l \( ! -user root -o -perm /022 \)
+ps -o user:20=,group:20=,supgrp:80= -p "$(systemctl show -P MainPID mcpack-tool)" | tr -s ' '
+#> ExecStartEx={ path=/opt/mcpack-node/bin/node ; argv[]=/opt/mcpack-node/bin/node /opt/mcpack-tool/server.js ; flags=
+#> FragmentPath=/etc/systemd/system/mcpack-tool.service
+#> Group=mcpack-tool
+#> NeedDaemonReload=no
+#> NoNewPrivileges=yes
+#> User=mcpack-tool
+#> mcpack-tool mcpack-tool mcpack-tool
+# 2. The credential and the server's key are in their own files only, which only their owners can open, and the CA's key is gone
+{ cat /srv/mcpack-tool/token; grep -xE '.{64}' /srv/mcpack-tool/key.pem; } | grep -rlsFf - $places /proc/[0-9]*/cmdline /proc/[0-9]*/environ | sort
+grep -rlsF 'PRIVATE KEY-----' $places | while read -r file; do
+  [ "$(openssl pkey -in "$file" -passin pass: -pubout 2>/dev/null)" != "$(openssl x509 -in /opt/mcpack-gate/tool-ca.pem -noout -pubkey)" ] || echo "the CA's key: $file"
+done
+ls -ld /root /srv /srv/mcpack-gate /srv/mcpack-gate/private /srv/mcpack-gate/private/tool-token /srv/mcpack-tool /srv/mcpack-tool/key.pem /srv/mcpack-tool/token | awk '{ print $1, $3, $4, $NF }'
+#> /srv/mcpack-gate/private/tool-token
+#> /srv/mcpack-tool/key.pem
+#> /srv/mcpack-tool/token
+#> drwx------ root root /root
+#> drwxr-xr-x root root /srv
+#> drwxr-xr-x root root /srv/mcpack-gate
+#> drwx------ mcpack-gate mcpack-gate /srv/mcpack-gate/private
+#> -rw------- mcpack-gate mcpack-gate /srv/mcpack-gate/private/tool-token
+#> drwx------ mcpack-tool mcpack-tool /srv/mcpack-tool
+#> -rw------- mcpack-tool mcpack-tool /srv/mcpack-tool/key.pem
+#> -rw------- mcpack-tool mcpack-tool /srv/mcpack-tool/token
+# 3. Nobody acts as mcpack-tool and it acts as nobody: no shared ID or group, no password, no sudo or doas rule, no open container runtime
+for user in $users; do id "$user"; done | grep mcpack-tool | sed 's/[=,][0-9]*//g'
+passwd -S mcpack-tool | cut -d ' ' -f 1,2
+{ for user in $users; do sudo -l -U "$user" | sed -n "s/^ *(/$user: (/p"; done; cat /etc/doas.conf 2>/dev/null; } | grep -wE "mcpack-[a-z]+|$(id -u mcpack-tool)"
+find /run -type s -perm /002 -regex '.*\(docker\|containerd\|podman\|crio\).*'
+#> uid(mcpack-tool) gid(mcpack-tool) groups(mcpack-tool)
+#> mcpack-tool L
+#> mcpack-agent: (mcpack-gate) NOPASSWD: /usr/local/sbin/mcpack-gate-launcher ""
+# 4. The server listens on its one address and nowhere else
+ss -Hlntuxp | grep -F "$(pgrep -u mcpack-tool | sed 's/.*/pid=&,/')" | awk '{ print $1, $5 }'
+#> tcp 127.0.0.1:17443
+# 5. The gate trusts one certificate, and it signed the server's
+grep -c -- '-----BEGIN' /opt/mcpack-gate/tool-ca.pem
+openssl verify -no-CApath -no-CAstore -purpose sslserver -verify_ip 127.0.0.1 -CAfile /opt/mcpack-gate/tool-ca.pem /srv/mcpack-tool/cert.pem
+#> 1
+#> /srv/mcpack-tool/cert.pem: OK
+```
+
+A `+` after a mode means an access list: someone else was let in. If your grant is a `doas` line, part 3 prints that instead. It doesn't list another account's rule to act as anybody: such an account is an administrator, and can do all of this anyway. `/root` isn't searched for copies, only shown to be closed.
 
 **Who can do what:**
 

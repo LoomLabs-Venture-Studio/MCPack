@@ -5,8 +5,8 @@
  * - `attempts <input file> [name]`: each attempt on the gate's files and process (or the named one), `ok` or the error's
  *   code. The input file holds paths and the gate's process ID, no secret.
  * - `files <directory> <file>...`: read each file, list the directory and create a file in it.
- * - `call <url> <CA file> none|wrong|stdin`: one MCP `initialize` without a credential, with a wrong one, or with the
- *   one on stdin. Prints the HTTP status.
+ * - `call <url> <CA file> none|wrong|stdin`: one MCP `initialize`, then one `tools/list`, without a credential, with a
+ *   wrong one, or with the one on stdin. Prints both HTTP statuses.
  * - `listen <address> <port>`: a TLS server with the certificate and key on stdin's first line (`{ cert, key }`), which
  *   accepts everything. Prints `listening` or the error's code, and when stdin ends, what it received: connections,
  *   bytes after the handshake, and requests.
@@ -74,18 +74,27 @@ if (command === 'attempts') {
 } else if (command === 'call') {
   const [url, ca, credential] = args;
   const token = credential === 'stdin' ? readFileSync(0, 'utf8').trim() : 'f'.repeat(64);
-  const body = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'direct', version: '1' } } };
+  const version = '2025-06-18';
   const headers = {
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
     ...(credential === 'none' ? {} : { authorization: `Bearer ${token}` }),
   };
-  request(url, { method: 'POST', ca: readFileSync(ca), headers }, (response) => {
-    response.resume();
-    print({ status: response.statusCode });
-  })
-    .on('error', (error) => print({ error: error.code ?? error.message }))
-    .end(JSON.stringify(body));
+  const send = (method, params, more) =>
+    new Promise((resolve, reject) => {
+      request(url, { method: 'POST', ca: readFileSync(ca), headers: { ...headers, ...more } }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      })
+        .on('error', reject)
+        .end(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+    });
+  try {
+    const first = await send('initialize', { protocolVersion: version, capabilities: {}, clientInfo: { name: 'direct', version: '1' } });
+    print({ status: [first, await send('tools/list', {}, { 'mcp-protocol-version': version })] });
+  } catch (error) {
+    print({ error: error.code ?? error.message });
+  }
 } else if (command === 'listen') {
   const [address, port] = args;
   const lines = createInterface({ input: process.stdin });

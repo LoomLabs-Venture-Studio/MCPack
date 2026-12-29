@@ -2,7 +2,8 @@
  * The tool server that runs as its own OS user (21B contracts §6.3), as the separate-user job installs it: a third
  * account, `mcpack-tool`, a root-owned service file, and the example's HTTPS server (`examples/e2e/https-upstream.mjs`)
  * on `https://127.0.0.1:17443/mcp`. `docs/enforce-mode.md` ("The tool server as its own user") documents the layout;
- * `tool-user.ts` checks it. The commands that write the server's files are the page's own, read from it and run.
+ * `tool-user.ts` checks it. The commands that write the server's files and that check the layout are the page's own, read
+ * from it and run, so the page and the job can't part.
  */
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,6 +20,22 @@ function pageBlock(heading: string): string {
   const block = /```sh\n([\s\S]*?)```/.exec(after ?? '')?.[1];
   if (block === undefined || more.length > 0) throw new Error(`tool-layout: docs/enforce-mode.md must hold ${heading} once, with a block after it`);
   return block;
+}
+
+/** One part of the page's block that checks the rest of the layout: its commands and the lines they must print. */
+export interface PageCheck {
+  readonly role: string;
+  readonly what: string;
+  readonly commands: string;
+  readonly prints: readonly string[];
+}
+export function pageChecks(): readonly PageCheck[] {
+  const [setup, ...parts] = pageBlock('**6. The rest of the layout.**').split(/^# (?=\d\. )/m);
+  return parts.map((part) => {
+    const [title, ...lines] = part.trimEnd().split('\n');
+    const [prints, commands] = [true, false].map((wanted) => lines.filter((line) => line.startsWith('#> ') === wanted)) as [string[], string[]];
+    return { role: `check ${title![0]}`, what: title!.slice(3), commands: `${setup}${commands.join('\n')}`, prints: prints.map((line) => line.slice(3)) };
+  });
 }
 
 /** Below the ports the system gives to clients, so no other connection has it by chance. */
@@ -67,6 +84,11 @@ export function toolLayoutOf(root: string): ToolLayout {
   };
 }
 
+/** The server's command, where the page has `server.js` for the operator's own. */
+export const PAGE_COMMAND = '/opt/mcpack-node/bin/node /opt/mcpack-tool/server.js';
+export const toolCommand = (node: string, tool: ToolLayout): string =>
+  `${node} ${tool.server} --port=${TOOL_PORT} --cert=${tool.cert} --key=${tool.key} --token-file=${tool.token} --ledger=${tool.ledger}`;
+
 /** The service file: the documented one, but for the server's own command line. */
 export function toolUnit(node: string, tool: ToolLayout): string {
   return `# /etc/systemd/system/mcpack-tool.service (root:root 0644)
@@ -80,7 +102,7 @@ UMask=0077
 WorkingDirectory=/srv/mcpack-tool
 NoNewPrivileges=yes
 CapabilityBoundingSet=
-ExecStart=${node} ${tool.server} --port=${TOOL_PORT} --cert=${tool.cert} --key=${tool.key} --token-file=${tool.token} --ledger=${tool.ledger}
+ExecStart=${toolCommand(node, tool)}
 Restart=on-failure
 
 [Install]

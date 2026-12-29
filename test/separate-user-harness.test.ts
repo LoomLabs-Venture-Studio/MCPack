@@ -8,7 +8,8 @@
  * - every script refuses to run for real outside a CI runner as root (exit 2), whatever it was asked;
  * - the dry runs print what the job would do and change nothing outside the staging root;
  * - the tool server as its own user (21B contracts §6.3): the documented service file and certificate commands are the
- *   ones the job installs and runs, and every documented claim's check has a fault that must fail it;
+ *   ones the job installs and runs, root never writes in the tool server's directory, and every documented claim's check,
+ *   the page's own commands among them, has a fault that must fail it;
  * - the job itself runs every leg, skips nothing (no `continue-on-error`, no `|| true`) and has the self-test;
  * - on Linux, a full dry run: the installer places the files under a staging root, and the flow (an approval through
  *   the TLS proxy, the failover, the ledger and the auditor) and the declared program pass through MCPack's check seam;
@@ -24,7 +25,7 @@ import { describe, expect, it } from 'vitest';
 import { IDENTITY, UPSTREAM_FILES, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
-import { TOOL_FILES, TOOL_URL, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
+import { PAGE_COMMAND, TOOL_FILES, TOOL_URL, pageChecks, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
 import { FAULTS } from './harness/separate-user/tool-user.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -434,6 +435,14 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     for (const line of writes) expect(line).toMatch(/sudo -u (mcpack-(?:tool|gate)) sh -c 'cd \/srv\/\1(?:\/private)? && rm -f (\S+) && umask 077 && cat > \2'/);
   });
 
+  it("the page's checks of the rest of the layout are five, and the service they expect is the documented one", () => {
+    const checks = pageChecks();
+    expect(checks.map(({ role }) => role)).toEqual(['check 1', 'check 2', 'check 3', 'check 4', 'check 5']);
+    for (const { commands, prints } of checks) expect([commands.includes('#>'), prints.length > 0]).toEqual([false, true]);
+    expect(page).toContain(`\nExecStart=${PAGE_COMMAND}\n`);
+    expect(checks[0]!.prints[0]).toContain(`argv[]=${PAGE_COMMAND} ;`);
+  });
+
   it('the documented account is the one the job creates, and the documented URL names the address', () => {
     expect(page).toContain('sudo useradd --system --user-group --home-dir /srv/mcpack-tool --no-create-home --shell /usr/sbin/nologin mcpack-tool\n');
     expect(page).toContain(TOOL_URL);
@@ -455,18 +464,27 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     expect(provenBy('TU-3')).toEqual(['delivers-twice']);
   });
 
-  it('TU-4: the job tries the server and its port as the agent, and two faults must fail it', () => {
-    expect(provenBy('TU-4')).toEqual(['server-lets-anyone-in', 'agent-certificate-trusted']);
+  it('TU-4: the job tries the server and its port as the agent, and three faults must fail it', () => {
+    expect(provenBy('TU-4')).toEqual(['server-lets-anyone-in', 'credential-asked-once', 'agent-certificate-trusted']);
   });
 
-  it('the job checks the account, the files, the address, the certificate and the service, with a fault for each', () => {
-    expect(['account', 'code', 'address', 'cert', 'server', 'files'].map(provenBy)).toEqual([
-      ['tool-in-gate-group', 'tool-has-grant', 'agent-becomes-tool'],
+  it('the job checks the files, the address, the certificate and the service, with a fault for each', () => {
+    expect(['code', 'address', 'cert', 'server', 'files'].map(provenBy)).toEqual([
       ['code-writable', 'service-file-writable', 'ca-writable'],
-      ['listens-everywhere', 'url-localhost'],
-      ['certificate-can-sign', 'ca-key-kept'],
+      ['url-localhost'],
+      ['certificate-can-sign'],
       ['tool-may-gain-privileges'],
       ['tool-directory-open'],
+    ]);
+  });
+
+  it("the job runs the page's own checks of the service, the credential, the account, the listener and the CA file, with faults for each", () => {
+    expect(pageChecks().map(({ role }) => provenBy(role))).toEqual([
+      ['tool-in-gate-group', 'drop-in-adds-a-group', 'drop-in-directory-writable', 'root-runs-the-tools-program', 'code-in-the-tools-directory', 'credential-in-the-service-file'],
+      ['credential-copied', 'server-key-copied', 'access-list-on-the-credential', 'ca-key-kept'],
+      ['agent-in-tool-group', 'tool-has-grant', 'agent-becomes-tool', 'agent-becomes-tool-by-doas', 'tool-has-a-password', 'container-runtime-open'],
+      ['listens-everywhere', 'second-listener'],
+      ['second-ca-trusted'],
     ]);
   });
 });
