@@ -2457,7 +2457,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
 | O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, once each and in `evidenceSeq` order (`readBack` is not sorted before it is judged), and pass `verifyEvidenceChain` |
-| O4 | record_ordering | Records of a phase the version doesn't know (`conformance_probe`, every tenth record), with an unknown field, are stored and read back unchanged, once each and in `evidenceSeq` order |
+| O4 | record_ordering | Records of a phase the version doesn't know (`conformance_probe`, every tenth record), with an unknown field, are stored and read back unchanged, once each and in `evidenceSeq` order. Such a record is sent first, in the middle, last and alone in a batch |
 | S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is a whole number no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
 | S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn, in order, passing `verifyEvidenceChain` |
 | S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n: each record once, unchanged, in order, passing `verifyEvidenceChain` |

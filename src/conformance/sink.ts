@@ -93,6 +93,12 @@ const DEFAULT_BACKLOG_BYTES = 3 * MIB;
 const RECORDS = 24;
 /** O1–O3 write in batches of this many. */
 const BATCH = 5;
+/** O4's records: its probes are those at evidenceSeq 10, 20, 30 and 40. */
+const UNKNOWN_RECORDS = 44;
+/** Where O4's batches end, so that a probe is last (10), first (20), in the middle (30) and alone (40) in its batch. */
+const UNKNOWN_BATCH_ENDS: readonly number[] = [5, 10, 15, 19, 24, 27, 32, 37, 39, 40, UNKNOWN_RECORDS];
+/** O1–O3's batch ends. */
+const BATCH_ENDS: readonly number[] = Array.from({ length: Math.ceil(RECORDS / BATCH) }, (_, b) => Math.min(RECORDS, (b + 1) * BATCH));
 /** I5's writes, as evidenceSeq ranges: new, overlapping, stale, new. */
 const I5_WRITES: readonly (readonly [number, number])[] = [[1, 4], [3, 9], [1, 2], [10, 16]];
 /** O2: how far ts goes back at the middle record. */
@@ -609,14 +615,13 @@ async function neverAhead(run: CheckRun, records: readonly EvidenceWireRecord[])
   );
 }
 
-/** Write `records` in batches of five, close, and read back. */
-async function inBatches(run: CheckRun, records: readonly EvidenceWireRecord[]): Promise<readonly unknown[] | string> {
+/** Write `records` in the batches that end at `ends`, close, and read back. */
+async function inBatches(run: CheckRun, records: readonly EvidenceWireRecord[], ends: readonly number[]): Promise<readonly unknown[] | string> {
   const sink = await run.open();
   if (typeof sink === 'string') return sink;
-  const total = Math.ceil(records.length / BATCH);
-  for (let b = 0; b < total; b += 1) {
-    const written = await run.write(sink, records.slice(b * BATCH, (b + 1) * BATCH));
-    if (written.threw) return `batch ${b + 1} of ${total} rejected`;
+  for (const [b, end] of ends.entries()) {
+    const written = await run.write(sink, records.slice(b === 0 ? 0 : ends[b - 1], end));
+    if (written.threw) return `batch ${b + 1} of ${ends.length} rejected`;
   }
   await run.close(sink);
   return run.readBack();
@@ -624,14 +629,14 @@ async function inBatches(run: CheckRun, records: readonly EvidenceWireRecord[]):
 
 /** O1 and O2: readBack is 1..n in order, and passes verifyEvidenceChain. */
 async function ordered(run: CheckRun, records: readonly EvidenceWireRecord[]): Promise<CheckOutcome> {
-  const back = await inBatches(run, records);
+  const back = await inBatches(run, records, BATCH_ENDS);
   if (typeof back === 'string') return failed(back);
   return verdict(inOrder(back, records.length) ?? chained(back));
 }
 
 /** O3: records with an unknown field come back exactly as written (unchanged, once each, in order), and pass verifyEvidenceChain. */
-async function unchanged(run: CheckRun, records: readonly EvidenceWireRecord[]): Promise<CheckOutcome> {
-  const back = await inBatches(run, records);
+async function unchanged(run: CheckRun, records: readonly EvidenceWireRecord[], ends: readonly number[] = BATCH_ENDS): Promise<CheckOutcome> {
+  const back = await inBatches(run, records, ends);
   if (typeof back === 'string') return failed(back);
   return verdict(exactly(back, records));
 }
@@ -905,7 +910,7 @@ export async function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkC
   const plain = sample(0, false);
   const stepped = sample(STEP_BACK_MS, false);
   const probed = sample(0, true);
-  const unknownPhase = withProbePhase(chainSample({ count: RECORDS, seed, setting: SETTING, clockStepBackMs: 0, probeField: true })).records;
+  const unknownPhase = withProbePhase(chainSample({ count: UNKNOWN_RECORDS, seed, setting: SETTING, clockStepBackMs: 0, probeField: true })).records;
   const checks: CheckSpec[] = [
     spec('I1', 'idempotent_ack', guarded(suite, 'I1', (run) => sameTwice(run, plain))),
     spec('I2', 'idempotent_ack', guarded(suite, 'I2', (run) => twoWrites(run, plain, 8, [5, 12], 'the overlapping batch'))),
@@ -915,7 +920,7 @@ export async function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkC
     spec('O1', 'record_ordering', guarded(suite, 'O1', (run) => ordered(run, plain))),
     spec('O2', 'record_ordering', guarded(suite, 'O2', (run) => ordered(run, stepped))),
     spec('O3', 'record_ordering', guarded(suite, 'O3', (run) => unchanged(run, probed))),
-    spec('O4', 'record_ordering', guarded(suite, 'O4', (run) => unchanged(run, unknownPhase))),
+    spec('O4', 'record_ordering', guarded(suite, 'O4', (run) => unchanged(run, unknownPhase, UNKNOWN_BATCH_ENDS))),
     spec('S1', 'fail_closed', guarded(suite, 'S1', (run) => abortedRefuses(run, plain))),
     spec('S2', 'fail_closed', guarded(suite, 'S2', (run) => abortedPartway(run, plain))),
     spec('S3', 'fail_closed', () => (suite.fault === undefined ? { status: 'not_checked', reason: NO_FAULT } : guarded(suite, 'S3', (run) => downRefuses(run, plain))())),
