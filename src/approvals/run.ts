@@ -390,7 +390,7 @@ export function createRunner(opts: RunnerOptions): Runner {
 
     // Check 7 sees the person's session as it is now, not as it was when the call was held (21C contracts §2.5), and the
     // start batch below expects it unchanged. A session that can't be read starts nothing, and the hold stays pending.
-    const session = await quotas.hooks.session?.(base);
+    const session = quotas.hooks.session === undefined ? undefined : await quotas.hooks.session(base);
     if (session?.ok === false) return { kind: 'refuse', reason: 'journal_unavailable', rule: session.rule };
     let context: CallContext | undefined;
 
@@ -587,8 +587,8 @@ export function createRunner(opts: RunnerOptions): Runner {
             ? 'charge'
             : 'keep'
           : usage,
-      extra: async () => {
-        const parts = await holds.executionParts({
+      extra: () => {
+        const parts = holds.executionParts({
           holdId: run.holdId,
           executionId: run.executionId,
           outcome,
@@ -604,8 +604,8 @@ export function createRunner(opts: RunnerOptions): Runner {
           ...(found === undefined ? {} : { found: { rules: found.rules, scores: highestScores(found.scores) } }),
           now,
         });
-        asked = parts?.unchecked === true;
-        return asked ? undefined : parts;
+        if (!unchecked) return parts;
+        return parts.then((made) => ((asked = made?.unchecked === true) ? undefined : made));
       },
     });
     let landed = await settleNow();

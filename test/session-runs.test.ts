@@ -28,22 +28,24 @@ vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
 const HOUR = 3_600_000;
 const FOUND: ResponseOutput = { scores: { injection: 0.9, none: 0 }, rulesFired: [{ id: 'd.injection' }] };
 const RUNNING = 'was approved and is running';
-const asked = { when: [{ id: 'asked', arg: '/q', op: 'eq', value: 'hold' }], approverRole: 'finance' };
+const HELD = { when: [{ id: 'asked', arg: '/q', op: 'eq', value: 'hold' }], approverRole: 'finance' };
 const reached = { id: 'after-customer', session: 'reached', dataClass: 'customer' };
 const RULEBOOK = {
   version: 1, planApproverRole: 'finance', planCaps: {},
   tools: {
-    read_crm: { needsPlan: false, effect: 'read', sideEffects: 'none', dataClasses: ['customer'], hold: asked, handlerTimeoutMs: 400 },
-    pay: { needsPlan: false, effect: 'pay', sideEffects: 'once', dataClasses: ['money'], hold: asked, handlerTimeoutMs: 400, deadLetter: { role: 'finance', overrideRole: 'lead' } },
+    read_crm: { needsPlan: false, effect: 'read', sideEffects: 'none', dataClasses: ['customer'], hold: HELD, handlerTimeoutMs: 400 },
+    pay: { needsPlan: false, effect: 'pay', sideEffects: 'once', dataClasses: ['money'], hold: HELD, handlerTimeoutMs: 400, deadLetter: { role: 'finance', overrideRole: 'lead' } },
     send_email: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { when: [reached], approverRole: 'finance' } },
-    post: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { ...asked, when: [...asked.when, reached] } },
-    wipe: { needsPlan: false, effect: 'wipe', sideEffects: 'once', hold: asked, denyIf: [{ id: 'unsure', session: 'unscreened' }] },
+    post: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { ...HELD, when: [...HELD.when, reached] } },
+    wipe: { needsPlan: false, effect: 'wipe', sideEffects: 'once', hold: HELD, denyIf: [{ id: 'unsure', session: 'unscreened' }] },
   },
 } as unknown as Rulebook;
 const NAMES = Object.keys(RULEBOOK.tools);
 const DEFINITIONS = NAMES.map((name) => ({ name, description: name, inputSchema: { type: 'object', properties: { q: { type: 'string' } } } })) as unknown as readonly ToolDefinition[];
 const REQUEST = ring(key('r1'));
 
+/** Calls so far, over all copies: each answer's name in the file's history. */
+let asked = 0;
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -85,13 +87,12 @@ async function gateOn(d: ReturnType<typeof deployment>, { mode = 'enforce', hook
   });
   cleanups.push(() => gate.destroy());
   const signal = new AbortController().signal;
-  let n = 0;
   const g = {
     copy, gate, checked, lines,
     /** What the tool answers to the next calls, in order; then `<tool> data`. */
     answers: (...next: typeof answers) => void answers.push(...next),
     call: async (tool: string, args: object = {}, who: Principal = ALICE) => {
-      const at = `${tool} ${(n += 1)}`;
+      const at = `${tool} ${(asked += 1)}`;
       const result = await gate.callTool(who, tool, args, signal);
       d.keep(at);
       return { at, text: textOf(result), result };
