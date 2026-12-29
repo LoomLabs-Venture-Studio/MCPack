@@ -34,7 +34,7 @@ import type { Quotas } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack, toConfirm } from './holds/check-back.js';
-import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import { createHoldStore, deadLetterRetentionMs, lowerAnswers } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
 import type { LegacyReport } from './holds/legacy.js';
 import { NO_UPSTREAM_BINDING } from './manifest/fingerprint.js';
@@ -52,6 +52,8 @@ import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
 import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
+import { commitsAtReset, hasSessions, lowerSessions, sweepSessions } from './session/over-time.js';
+import type { ResetGuard, UnreadableSessions } from './session/over-time.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
@@ -334,6 +336,8 @@ export interface GateOptions {
    * epoch record at once. Only with `sweepFence`.
    */
   readonly sweepFenceRefused?: ((fence: Readonly<Record<string, number>>) => void) | undefined;
+  /** Internal (21C contracts §6.3): what this copy's sweep remembers of session records that nobody can read. Undefined: they are left. */
+  readonly unreadableSessions?: UnreadableSessions | undefined;
   /**
    * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
    * that carries authority, `search_tools` and the check-back. It catches up
@@ -446,8 +450,15 @@ export interface Gate {
    * also expects `guard`, the request's version: once another copy processed
    * the request, nothing more is written. Resolves with the plans and holds
    * it expired.
+   *
+   * Then, when the journal holds sessions (21C contracts §6.4): every stored
+   * answer is lowered ({@link lowerAnswers}), and after that every session
+   * ({@link lowerSessions}), so a start that stops in between never leaves an
+   * answer that outlives its session. Each batch has ended before the next is
+   * sent. Rejects when one failed, or isn't known to be on disk in time.
+   * `log`: the operator's, for a reset that takes long.
    */
-  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
+  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: ResetGuard; readonly log?: (line: string) => void }): Promise<number>;
   /**
    * Internal (21A-16b; contracts draft 4, A-26; 21B draft §5.5): the startup pass ({@link runLegacyPass}), run once the
    * journal is open and before serving. Ends every hold and plan made for another tool server or credential
@@ -718,8 +729,8 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 
 /**
  * `store`, with each batch passed through `change` as it is committed: the
- * clock records' retry rides the next batch (D-19-18), and the clock reset's
- * sweep guards every batch with the request's version (19-14). Keeps the
+ * clock records' retry rides the next batch (D-19-18). The clock reset's sweep
+ * commits through `commitsAtReset` and takes the rest from here. Keeps the
  * store's gate clock, which the gate and `notAfter` read.
  *
  * Exported for tests only; never part of the public API.
@@ -984,6 +995,7 @@ export function createGate(opts: GateOptions): Gate {
           engine: hasResponseHook(opts.riskEngine) ? opts.riskEngine : undefined,
           sessionNow: (call) => quotas.sessionNow!(call),
           log: opts.sessions.log,
+          damaged: opts.unreadableSessions?.met,
         });
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
   const quotas: Quotas = createQuotas({
@@ -1081,20 +1093,23 @@ export function createGate(opts: GateOptions): Gate {
             return;
           }
           // D-18-51: nothing expires or is decided while the clock alarm is active; the first tick after it clears sweeps.
-          now();
+          const at = now();
           if (clockState.active) {
             clockState.sweepsPaused += 1;
             return;
           }
           // Its commits carry the duty's fence (19-FIX-duties I-2): a copy that lost the duty commits nothing.
+          const duty = fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) };
           sweeping = holdStore
-            .sweep(fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) })
-            .then(
-              (report) => countSweep(report),
-              () => {
-                sweepCounts.errors += 1;
-              },
-            )
+            .sweep(duty)
+            .then((report) => {
+              countSweep(report);
+              // Then the sessions that have ended (21C contracts §6.4), under the same fence.
+              return sweepSessions(store, { now: at, ...duty, ...(opts.unreadableSessions === undefined ? {} : { unreadable: opts.unreadableSessions }) });
+            })
+            .catch(() => {
+              sweepCounts.errors += 1;
+            })
             .finally(() => {
               sweepCounts.sweeps += 1;
               sweeping = undefined;
@@ -1695,15 +1710,22 @@ export function createGate(opts: GateOptions): Gate {
         });
       });
     },
-    async expireAtMark({ mark, to, guard }) {
+    async expireAtMark({ mark, to, guard, log }) {
       // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
-      const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
+      const { commit, check } = commitsAtReset(store, guard);
+      const guarded: StateStore = { ...changingBatches(store, (batch) => batch), commit };
       // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07). Without
       // the sweep duty's fence (19-FIX-duties I-2): it runs before the duties start, and the request's version guards it.
-      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep();
+      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep({ loweredFrom: mark });
       sweepCounts.sweeps += 1;
       countSweep(report);
-      return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      check(); // The sweep counts an error and goes on.
+      const expired = report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      if (await hasSessions(store)) {
+        await lowerAnswers(store, { mark, to }, guard);
+        await lowerSessions(store, { mark, to }, guard, log);
+      }
+      return expired;
     },
     legacyPass: (stopIfSuperseded) => runLegacyPass({ store, holds: holdStore, now, binding: binding(), stopIfSuperseded }),
     async openCreatedAfter(at) {

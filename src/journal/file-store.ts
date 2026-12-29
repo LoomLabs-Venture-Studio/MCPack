@@ -371,6 +371,12 @@ export interface FileStoreOptions {
    * journal is left as recovery left it.
    */
   readonly startupCheck?: StartupCheck;
+  /**
+   * Runs after `startupCheck.verify`, under the write lock and before this copy writes anything, and refuses startup by
+   * throwing (21C contracts §6.3). A serving copy that reads this copy's `writer` record may drain and exit, so a refusal
+   * that comes from the state has to come before it. `setting` is the journal's: before a startup switch, the one it replaces.
+   */
+  readonly checkState?: (state: Pick<StateStore, 'get' | 'scan'>, setting: HashSetting) => Promise<void>;
 }
 
 /**
@@ -1908,6 +1914,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     node: process.version,
   });
 
+  /** The recovered state, for {@link FileStoreOptions.checkState}: under the write lock nothing is newer. */
+  const recovered: Pick<StateStore, 'get' | 'scan'> = {
+    get: async <T>(key: string) => view.get(key) as Versioned<T> | undefined,
+    async *scan(prefix) {
+      for (const [key, entry] of view) if (key.startsWith(prefix)) yield [key, entry] as const;
+    },
+  };
+
   const open = async (openOptions: { readonly switching?: boolean } = {}): Promise<RecoveryReport> => {
     if (state !== 'new') throw new Error('MCPack: internal: the journal store was already opened.');
     state = 'opening';
@@ -1985,6 +1999,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       }
       collecting = null;
       options.startupCheck?.verify({ status: result.status, headSeq: result.headSeq, evidenceSeq: result.evidenceSeq, ...(beforeJournal ? { beforeJournal } : {}) });
+      await options.checkState?.(recovered, activeSetting);
 
       writerNumber = Math.max(result.maxWriter ?? 0, writers.maxWriter) + 1;
       if (writerNumber > MAX_WRITER) throw new Error('MCPack: the journal has run out of writer numbers; compact or restore it.');

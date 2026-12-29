@@ -132,8 +132,9 @@ In this order, refusing with an `MCPack: …` message at the first problem:
 6. repairs a torn last batch (a crash during a write), copying the cut bytes to `quarantine/` and recording a `gap` record; **any other damage refuses startup** and prints both ways to recover (see [Recovering a damaged journal](#recovering-a-damaged-journal));
 7. when the evidence sink keeps checkpoints, compares the journal with the checkpoint store's latest checkpoint, read before the journal's write lock is taken, and refuses on any mismatch (see [evidence](evidence.md#the-startup-check));
 8. compares this copy's configuration generation and fingerprint with the journal's (below); a copy whose keys or hash method differ from the journal's [switches](#switching-keys-or-the-hash-method) them;
-9. appends this copy's `writer` record;
-10. performs a clock reset an operator requested, if one is waiting (see [Recovering from a clock jump](#recovering-from-a-clock-jump)), anchors the journal's new checkpoint records in the checkpoint store, then serves.
+9. checks that the principal keys that [people's sessions](#peoples-sessions-and-the-principal-key) need are loaded;
+10. appends this copy's `writer` record;
+11. performs a clock reset an operator requested, if one is waiting (see [Recovering from a clock jump](#recovering-from-a-clock-jump)), anchors the journal's new checkpoint records in the checkpoint store, then serves.
 
 ### Configuration generations
 
@@ -208,7 +209,7 @@ Five jobs run in one copy at a time, whichever copy holds that **duty**:
 | `listener` | Listens on the approver socket ([approvals](approvals.md#several-copies)) |
 | `events` | Delivers hold events to webhooks and subscribers ([approvals](approvals.md)) |
 | `drain` | Sends evidence to the sink, and appends checkpoints ([evidence](evidence.md#several-copies)) |
-| `sweep` | Expires plans and holds, and deletes what is past its retention |
+| `sweep` | Expires plans and holds, and deletes what is past its retention and people's sessions that have ended |
 | `compaction` | [Compacts](#compaction) the journal |
 
 - A duty's holder touches its heartbeat file, `duties/<name>.hb`, every second. The other copies read it every second too, and try for the duty every 5 seconds.
@@ -417,6 +418,10 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
 | A weaker hash method | `MCPack: this copy's hash method is sha256, weaker than the journal's sha384: hash method switches are one-way (sha256, then sha384, then sha512). Start with sha384 or a stronger method.` |
 | A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
+| Sessions still need an older principal key ([below](#peoples-sessions-and-the-principal-key)) | `MCPack: 3 sessions still need the principal key "p1", until 2026-12-10T12:01:00.000Z. Keep it in config.keys until then.` |
+| Sessions would need two older principal keys | `MCPack: the principal key can't change again yet: 3 sessions still use "p1", from before the last change, until 2026-12-10T12:01:00.000Z.` |
+| Session records that can't be read ([below](#peoples-sessions-and-the-principal-key)) | `MCPack: warning: session records in the journal that can't be read: 2. Calls of the people they belong to are refused until the sweep deletes the records, once it has seen them unchanged for 24 hours and a minute.` |
+| A clock reset that changes more than 1,000 sessions | `MCPack: the clock reset lowers or deletes 47500 sessions before the gate starts, which can take a while. If this start is stopped, the next one goes on from there.` |
 | A switch without checkpoints | `MCPack: warning: the journal switched from … to …, but the evidence sink keeps no checkpoints, so the switch isn't anchored outside the journal.` |
 | A switch that closed running holds without their record | `MCPack: warning: the hash or key switch closed 2 running holds without an evidence record (the old content key "c1" isn't loaded, or the record couldn't be built).` (the holds are dead letters all the same) |
 | Holds and plans ended without their record | `MCPack: 2 holds and plans were ended without a record of their own, because a deployment key has changed since they were made.` ([which key changes](#which-key-changes-cost-a-record)) |
@@ -441,6 +446,8 @@ The journal only grows, so MCPack compacts it. One copy of the deployment does i
 - the journal file has reached 100 MiB and twice the size of the snapshot it starts with. A file that was never compacted has no snapshot, so only its size counts;
 - an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations; deleting an operation record that kept no result doesn't count);
 - a day has passed since the file started.
+
+The snapshot leaves out what has ended, such as closed plans and sessions past their end.
 
 Comparing the file with its own snapshot means a large live state can't make compaction run at every check: compaction by size waits until at least as much has been written since the snapshot as the snapshot holds. The file stays under 100 MiB or twice the live state, whichever is larger, plus the few seconds of writes before the next check (about 30 MiB at 1,000 calls a second). Compaction wants that much free space plus 128 MiB, and `journal.kept` takes as much again while it waits (below). Without the room, a due compaction is skipped and the journal keeps growing: the gate logs a warning when that starts, then at most once an hour while it lasts. For the usual small live state, allow about 400 MiB for the journal directory. A restart after a crash reads the whole file: about 2 to 2.5 seconds for 100 MiB of gated calls on a fast machine with the file in the page cache, longer on a slower CPU or from a cold disk.
 
@@ -533,6 +540,21 @@ Changing the active content key, the principal key or the hash method is a **swi
 4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
 
 A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request (a finished hold without one, or one an earlier content-key change left behind, keeps its old pseudonym), and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup. Otherwise the content, principal and request keys can change in any order, together or one start after another.
+
+### People's sessions and the principal key
+
+*Sessions are part of 2.0's response hook and session rules, which are still being built: no call writes one yet.*
+
+A person's session is named by a digest under the principal key, and it ends 24 hours, and up to one more minute, after its last activity. After a principal-key change a session is still read under the older key, and its next activity moves it to the new one. Every start checks the sessions that haven't ended before it writes anything to the journal, so a start that this check refuses doesn't stop the copies that serve:
+
+- Their key has to be loaded, with the same bytes: keep the old principal key in the `retired` list for a day after the change. Otherwise the start refuses, and says how many sessions need the key and until when.
+- They can use one older key at a time. A second change within that day is refused, until the sessions from before the first one have ended or moved.
+
+The time in the refusal is when the last of those sessions ends. It doesn't move while you wait. If a clock reset is waiting to be performed, it is the time after the reset.
+
+**A session record that can't be read** (damaged, or edited by hand) refuses its person's calls, since nobody can say what they reached. The copy that holds the `sweep` duty deletes the record once it has seen it unchanged for 24 hours and a minute; then the person starts with an empty session. Another copy that takes the duty over, or a restart, begins that day anew. A compaction before then keeps the record. Each copy logs a line at startup, and the sweeping copy at most once an hour. The line has a count and names nobody.
+
+At startup such a record counts as a live session of its principal key when that key is loaded, so its person is refused and not forgotten. If that makes a start refuse a second key change, serve with the configuration from before that change until the record is deleted. When its key isn't loaded, it refuses no start, since with a lost key no copy could start any more to delete it. Then no call reads the record, its person starts with an empty session, and the line at startup adds: `Of these, under principal keys that aren't loaded: 1. Calls of those people aren't refused: they start with an empty session.`
 
 ### Which key changes cost a record
 
@@ -684,6 +706,7 @@ To recover in minutes instead (board decision Q8 (a)):
 2. With the clock fixed, run `mcpack journal clock-reset <dir>`. It prints the gate's time and the system clock, asks for "yes" (or takes `--yes`), and records a reset request in the journal (a batch under writer 0). It refuses (exit 1) while any copy runs, when the system clock isn't behind the gate's time, and when the journal ends in an incomplete batch (start one copy and stop it to repair the tail, then run it again); a damaged journal exits 3.
 3. Start the gate again. Before it serves, the first copy to start:
    - expires, at the old gate time, every plan and hold that had expired by then: holds get their usual `expired` evidence records and `hold.expired` events, and plans are set to expire at the request's time (when `clock-reset` ran), so nothing comes back to life when the gate's time goes back;
+   - when the journal holds people's sessions, lowers what would otherwise last too long. A session that had ended at the old gate time is deleted. In every other one, no time stays later than the request's time, and a mark for an answer that wasn't checked ends at most 48 hours after it. The stored answer of an approved call can be collected for at most 24 hours after the request's time, so that it doesn't outlive its session;
    - writes a `clock` evidence record, `{ event: 'reset', wall, highWater, stepMs, expiredAtReset }`, and logs `MCPack: clock reset: the gate's time was 2026-12-10T09:00:00.000Z, 79200000 ms ahead of the time it resets to (2026-12-09T11:00:00.000Z). 3 plans and holds that had expired by then stay expired; the gate's time is the system clock again.`;
    - from then on runs on the system clock. Every other copy does the same where it reads the record: at startup, or while catching up. When two copies start at once, one of them performs the reset and the other reads it.
 
@@ -699,9 +722,11 @@ MCPack: warning: 2 plans and 1 hold still open were created during the clock jum
 
 At most 20 IDs of each kind are listed, then how many more. Review them: deny the holds that shouldn't stay open (denying a plan's hold also closes that plan). An approved plan can't be closed by an operator in 2.0: it is used up or expires.
 
+A start that stops half way leaves the rest to the next one, and `clock-reset` can be run again before a start has finished. What was lowered already carries the old gate time and isn't taken for ended. When the second request has an earlier time than the first (the system clock was still wrong), those answers and sessions are lowered again, to the earlier time; otherwise they are left alone.
+
 Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so they refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
 
-If the copy can't complete the reset (the journal refuses its record or fails), it doesn't start: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
+On a slow disk the start waits until each expired plan and hold, each lowered answer and session, and then the reset itself, is on disk, since before that the gate still has the old time. For what takes longer than `durableWaitTimeoutMs` it waits up to a minute more, one minute for the whole reset. If the copy can't complete the reset (the journal refuses a record, fails, or doesn't confirm one in that time), it doesn't start, and the next start goes on where it stopped. The refusal reads: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
 
 ## The `mcpack` command
 

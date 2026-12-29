@@ -10,6 +10,8 @@
  *   copies are untouched.
  * - Flapping: two configurations with one generation, started alternately,
  *   never evict each other: the second always refuses to start.
+ * - Principal keys (21C contracts §6.3): a copy refused because live sessions
+ *   need a key it doesn't load leaves the running copy serving.
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -108,6 +110,30 @@ describe('generations across copies', () => {
       const again = await d.start({ generation: 3, variant: 'a' });
       procs.push(again);
       expect((await again.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+    },
+    60_000,
+  );
+});
+
+describe('SS-7: a start that the check of the sessions\' keys refuses', () => {
+  it(
+    'a newer configuration without the retired principal key that sessions still need refuses, and the copy that serves goes on; its own configuration can start beside it',
+    async () => {
+      const d = copyDeployment(root());
+      const first = await d.start({ generation: 1 });
+      procs.push(first);
+      expect(await first.request('joinSession', { person: 'ann' })).toMatchObject({ ok: true });
+      await first.close();
+      const serving = await d.start({ generation: 2, tweak: { principalKeys: ['p2', 'p1'] } });
+      procs.push(serving);
+      await expect(d.start({ generation: 3, tweak: { principalKeys: ['p2'] } })).rejects.toThrow(/1 sessions still need the principal key "p1", until .* Keep it in config\.keys until then\./);
+      // The running copy reads all that the refused one left in the journal, and still serves.
+      await serving.request('catchUp');
+      expect((await serving.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
+      expect(serving.stderr).not.toContain('started; this copy');
+      const beside = await d.start({ generation: 2, tweak: { principalKeys: ['p2', 'p1'] } });
+      procs.push(beside);
+      expect((await beside.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } })).isError).toBe(false);
     },
     60_000,
   );

@@ -29,6 +29,7 @@
  * epoch ms, and 1 for an exclusive section), `now` (the clock of stamps and
  * stalls, epoch ms), `stalls`
  * (event-loop gaps over 250 ms, epoch ms, with the CPU used meanwhile), `close`;
+ * `joinSession` (a person's session joins a call of `tip` now; 21C);
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `whenActive`
  * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
@@ -170,6 +171,8 @@ export interface CopyTweak {
    * are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
    */
   readonly contentKey?: 'c2';
+  /** 21C: the principal keys, the active one first, then the retired ones; default `['p1']`. */
+  readonly principalKeys?: readonly ('p1' | 'p2')[];
   /**
    * 21B PR 4a: the startup pass that ends another upstream's items, stopped part-way. `killAt`: `SIGKILL` as its n-th
    * batch is about to be written. `holdAfter`: after its n-th batch (its lock released) the copy writes the file
@@ -369,6 +372,8 @@ writeFileSync(temp, JSON.stringify({
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 // 21A-fix1: c2 with c1 retired, for a content-key switch.
+const [activePrincipal, ...retiredPrincipal] = (tweak.principalKeys ?? ['p1']).map((id) => keyOf(id).active);
+const principalKeys = { active: activePrincipal, ...(retiredPrincipal.length > 0 ? { retired: retiredPrincipal } : {}) };
 const contentKeys = tweak.contentKey === 'c2' ? { active: keyOf('c2').active, retired: [keyOf('c1').active] } : keyOf('c1');
 const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'copies|' + subject, userKey: 'copies|' + subject });
 // Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
@@ -457,7 +462,7 @@ try {
       roles: { agent: { tools: '*' }, finance: { tools: '*' }, ops: { tools: '*' } },
       ...(identity === undefined ? { defaultRole: 'agent' } : { identity }),
       roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : undefined),
-      keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: keyOf('p1') },
+      keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: contentKeys, webhook: keyOf('w1'), principal: principalKeys },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: tweak.durableWaitTimeoutMs ?? cfg.durableWaitTimeoutMs },
       ...(evidenceConfig === undefined ? {} : { evidence: evidenceConfig }),
@@ -582,6 +587,11 @@ const ops = {
     );
   },
   holdKey: async ({ holdId }) => holdKeyOf(content, holdId),
+  joinSession: async ({ person }) => {
+    const { joinSession, readSession, sessionNames } = await load('session/store.js');
+    const read = await readSession(store, sessionNames(started.keys.principal, person), started.gate);
+    return store.commit({ expect: read.versions, put: joinSession(read, { tool: 'tip', classes: [] }).put });
+  },
   planKey: async ({ handle }) => planKeyOf(content, handle),
   catchUp: () => store.catchUp(),
   runsIdle: () => started.gate.runsIdle(),
@@ -845,7 +855,7 @@ function writeScripts(root: string): { readonly copy: string; readonly helper: s
 export function copyDeployment(root: string, options: CopyOptions = {}): CopyDeployment {
   if (!existsSync(join(DIST, 'serve.js'))) throw new Error('copy-runner: no dist/ build; run npm run build first.');
   const scripts = writeScripts(root);
-  const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'w1', 'p1'].map((id) => [id, randomBytes(32).toString('base64url')]));
+  const keys = Object.fromEntries(['r1', 's1', 'c1', 'c2', 'w1', 'p1', 'p2'].map((id) => [id, randomBytes(32).toString('base64url')]));
   const journalDir = join(root, 'journal');
   // 19-12: the approver's token file, private (mode 600).
   const tokenFile = options.approverToken === true ? join(root, 'approver.token') : undefined;

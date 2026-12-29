@@ -37,6 +37,11 @@ export interface AnswerCheckOptions {
   /** The person's session now, with this call's tool; undefined when it can't be read, `damaged` when its record is why. */
   sessionNow(call: StagedCall): Promise<SessionView | 'damaged' | undefined>;
   log(line: string): void;
+  /**
+   * Told of each damaged session record a call meets, in place of the line here: with a journal, the memory that the
+   * start and the sweep tell from too (`createUnreadableSessions`), so that one record gives one line.
+   */
+  readonly damaged?: ((record: string) => void) | undefined;
 }
 
 /** @since v2.0 (Phase 21) */
@@ -53,7 +58,7 @@ export interface AnswerChecker {
 }
 
 /** @since v2.0 (Phase 21) */
-export function createAnswerCheck({ engine, sessionNow, log }: AnswerCheckOptions): AnswerChecker {
+export function createAnswerCheck({ engine, sessionNow, log, damaged }: AnswerCheckOptions): AnswerChecker {
   const counts = { checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 };
   const printed = new Map<string, number>();
   /** Whether the line was printed. */
@@ -128,7 +133,8 @@ export function createAnswerCheck({ engine, sessionNow, log }: AnswerCheckOption
       },
       unreadable: (cause: UnreadableSession) => {
         if ('record' in cause) {
-          if (!told.has(cause.record) && say('damaged', DAMAGED_SESSION_LINE)) told.add(cause.record);
+          if (damaged !== undefined) damaged(cause.record);
+          else if (!told.has(cause.record) && say('damaged', DAMAGED_SESSION_LINE)) told.add(cause.record);
           return;
         }
         const { error } = cause;
