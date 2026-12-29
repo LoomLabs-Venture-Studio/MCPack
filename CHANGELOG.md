@@ -444,7 +444,7 @@ Phase 19 (the full tables are in [`docs/manifest.md`](./docs/manifest.md#refusal
 
 ### The publishing job (Phase 22)
 
-- A tag `v<version>` on a commit of `main` starts `.github/workflows/release.yml`: it checks the tag, the versions and the release guard, builds and packs, runs the release rehearsal on those files and uploads them to npm's staging area with a short-lived identity and provenance. A maintainer approves each version on npmjs.com before anyone can install it. Pre-releases go to the tag `next`.
+- A tag `v<version>` on a commit of `main` starts `.github/workflows/release.yml`: it checks the tag, the versions and the release guard, builds and packs, runs the release rehearsal on those files and uploads them to npm's staging area with a short-lived identity and provenance. A maintainer approves each version on npmjs.com before anyone can install it. Pre-releases go to the tag `next`. The run's page lists what was staged, and what was left out and why.
 
 ### The embeddings adapter 1.2.0 (Phase 22)
 

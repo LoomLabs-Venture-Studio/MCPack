@@ -4,9 +4,10 @@
  *
  * - `problems()` reads the workflow and names each rule it breaks. The real
  *   file breaks none, and each change in the table below, which takes one rule
- *   out, is named. It knows the plain YAML that file is written in: anything
- *   it can't place is a problem too, because it compares whole lists of keys,
- *   jobs, steps, actions and commands.
+ *   out, is named. It knows the plain YAML that file is written in, and only
+ *   the parts its rules name: most of `with:`, `env:`, `outputs:` and the shell
+ *   text passes it unread. So the file's SHA-256 is pinned as well, and every
+ *   change fails until somebody has read the whole file again (see `AS_READ`).
  * - The job's own shell steps run here with a stand-in `npm`.
  * - The tag check runs in a made-up repository, against a made-up npm on
  *   loopback. Nothing here reaches npm.
@@ -170,7 +171,29 @@ function problems(file: string): string[] {
   return [...new Set(out)];
 }
 
+/**
+ * The SHA-256 of `release.yml` as it was last read in full. Before you change
+ * it, read the whole file again, not only the change, and answer:
+ * - Can a release start, or reach `stage`, without the tag check, the release
+ *   guard and the rehearsal? Look for `exit 0` and `set +e`, `ref:`,
+ *   `repository:` and `run-id:`, and outputs that are fixed values.
+ * - Does `build` run code of a dependency, of a download or of a cache, or
+ *   touch a tarball between the pack and the checksums?
+ * - Does `stage` run or load anything but npm's upload? Look for a variable
+ *   such as `NODE_OPTIONS` or `BASH_ENV`, a program from the artifact, and
+ *   another host. Could its identity be sent anywhere?
+ * - Is each action's commit the one of the tag in its comment, by the action's
+ *   own repository, and Node's checksum the one nodejs.org gives?
+ * - Is the tag on npm `latest` for a final version alone?
+ * - Are the workflow's name and the environment's still what npm trusts?
+ */
+const AS_READ = 'c5d30cf32842fbaed44d67fe17b13682f98e8c071851c9140b521f9d2d969830';
+
 describe('release.yml: its rules', () => {
+  it('is the file that was last read in full', () => {
+    expect(sha256(WORKFLOW), 'release.yml has changed: read AS_READ in this test before you change the hash').toBe(AS_READ);
+  });
+
   it('breaks none', () => {
     expect(problems(WORKFLOW)).toEqual([]);
   });
@@ -305,7 +328,7 @@ describe('release.yml: what the jobs run', () => {
 
   it('stages each named tarball, and no other file it was handed', () => {
     const root = tarballs({ 'a-2.0.0.tgz': 'core', 'b-2.0.0.tgz': 'oidc', 'c-1.2.0.tgz': 'on npm already' });
-    const { status, calls, summary } = runStep('Stage', root, { FILES: 'a-2.0.0.tgz b-2.0.0.tgz', DIST_TAG: 'latest' });
+    const { status, calls, summary } = runStep('Stage', root, { SUMS, FILES: 'a-2.0.0.tgz b-2.0.0.tgz', DIST_TAG: 'latest' });
     expect(status).toBe(0);
     const flags = '--tag latest --access public --provenance --ignore-scripts --registry https://registry.npmjs.org/';
     expect(calls).toEqual([`stage publish ./release/a-2.0.0.tgz ${flags}`, `stage publish ./release/b-2.0.0.tgz ${flags}`]);
@@ -313,8 +336,20 @@ describe('release.yml: what the jobs run', () => {
     expect(summary).toContain(`- \`a-2.0.0.tgz\` (latest): staged, waiting for approval. SHASUM \`${sha1}\``);
   });
 
+  it.each([
+    ['no name', ''],
+    ['a tarball that has no checksum', 'a-2.0.0.tgz c-1.2.0.tgz'],
+    ['the end of a name that has one', 'a-2.0.0.tgz 2.0.0.tgz'],
+    ['a pattern', '*'],
+  ])('stages nothing when it is given %s', (_what, FILES) => {
+    const root = tarballs({ 'a-2.0.0.tgz': 'core', 'b-2.0.0.tgz': 'oidc', 'c-1.2.0.tgz': 'other', '2.0.0.tgz': 'other' });
+    const { status, calls } = runStep('Stage', root, { SUMS, FILES, DIST_TAG: 'latest' });
+    expect(calls).toEqual([]);
+    expect(status).toBe(1);
+  });
+
   it('on a second run stages what is missing, and still ends red', () => {
-    const { status, calls, summary } = runStep('Stage', tarballs(), { FILES: 'a-2.0.0.tgz b-2.0.0.tgz', DIST_TAG: 'latest' }, 'a-2.0.0');
+    const { status, calls, summary } = runStep('Stage', tarballs(), { SUMS, FILES: 'a-2.0.0.tgz b-2.0.0.tgz', DIST_TAG: 'latest' }, 'a-2.0.0');
     expect(status).toBe(1);
     expect(calls).toHaveLength(2);
     expect(summary).toMatch(/`a-2\.0\.0\.tgz` \(latest\): NOT staged[^]*`b-2\.0\.0\.tgz` \(latest\): staged/);
@@ -338,7 +373,7 @@ interface Case {
   npmStatus?: number;
 }
 
-async function checkTag({ ref = 'refs/tags/v2.0.0', versions = {}, npm = {}, offMain, noMain, npmStatus }: Case): Promise<{ status: number | null; out: string; err: string }> {
+async function checkTag({ ref = 'refs/tags/v2.0.0', versions = {}, npm = {}, offMain, noMain, npmStatus }: Case): Promise<{ status: number | null; out: string; err: string; summary: string }> {
   const repo = tempDir();
   const git = (...args: string[]): void =>
     void execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, stdio: 'ignore' });
@@ -362,13 +397,16 @@ async function checkTag({ ref = 'refs/tags/v2.0.0', versions = {}, npm = {}, off
   servers.push(server);
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   const registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-  const child = spawn(process.execPath, [join(ROOT, 'scripts/release-tag.mjs'), '--registry', registry], { cwd: repo, env: { ...process.env, GITHUB_REF: ref } });
+  const summary = join(repo, 'summary');
+  writeFileSync(summary, '');
+  const env = { ...process.env, GITHUB_REF: ref, GITHUB_STEP_SUMMARY: summary };
+  const child = spawn(process.execPath, [join(ROOT, 'scripts/release-tag.mjs'), '--registry', registry], { cwd: repo, env });
   let out = '';
   let err = '';
   child.stdout.on('data', (d: Buffer) => (out += d));
   child.stderr.on('data', (d: Buffer) => (err += d));
   const status = await new Promise<number | null>((done) => child.on('close', done));
-  return { status, out, err };
+  return { status, out, err, summary: readFileSync(summary, 'utf8') };
 }
 
 const outputs = (version: string, prerelease: boolean, tag: string, files: string): string => `version=${version}\nprerelease=${prerelease}\ndist_tag=${tag}\nfiles=${files}\n`;
@@ -384,11 +422,13 @@ describe('release-tag: what a tag may stage', () => {
     const run = await checkTag({ ref: 'refs/tags/v2.0.0-rc.1', versions: { core: '2.0.0-rc.1', oidc: '2.0.0-rc.1' } });
     expect(run.out).toBe(outputs('2.0.0-rc.1', true, 'next', 'llvs-mcpack-2.0.0-rc.1.tgz llvs-mcpack-oidc-2.0.0-rc.1.tgz'));
     expect(run.err).toContain(`${EMBEDDINGS} is left out: it is not part of a pre-release`);
+    expect(run.summary).toBe(`- \`${EMBEDDINGS}\` is left out: it is not part of a pre-release\n`);
   });
 
   it('leaves out what npm has already', async () => {
     const adapter = await checkTag({ npm: { [EMBEDDINGS]: ['1.1.0', '1.2.0'] } });
     expect(adapter.out).toContain('files=llvs-mcpack-2.0.0.tgz llvs-mcpack-oidc-2.0.0.tgz\n');
+    expect(adapter.summary).toMatch(/^- `@llvs\/mcpack-embeddings 1\.2\.0` is left out: npm has it already, [^\n]*it needs a new number\n$/);
     const second = await checkTag({ npm: { [CORE]: ['1.1.2', '2.0.0'], [EMBEDDINGS]: ['1.2.0'] } });
     expect(second.out).toContain('files=llvs-mcpack-oidc-2.0.0.tgz\n');
   });

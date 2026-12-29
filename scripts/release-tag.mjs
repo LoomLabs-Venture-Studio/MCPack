@@ -21,6 +21,9 @@
  *   The embeddings adapter is left out of a pre-release: npm doesn't install
  *   it beside one, because its peer range `^2.0.0` accepts no pre-release.
  *
+ * What it leaves out, and why, is on stderr and in `$GITHUB_STEP_SUMMARY`, the
+ * run's page.
+ *
  * Every value printed is made of characters it has checked. npm doesn't show
  * staged versions to it: a version staged and not yet approved is refused by
  * npm itself, at the upload.
@@ -30,7 +33,7 @@
  * Usage: node scripts/release-tag.mjs [--registry <url>]
  */
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -45,6 +48,11 @@ const VERSION = new RegExp(`^${NUMBER}\\.${NUMBER}\\.${NUMBER}(-(?:alpha|beta|rc
 
 const isPrerelease = (version) => version.includes('-');
 const say = (text) => process.stderr.write(`release tag: ${text}\n`);
+
+function leaveOut(what, why) {
+  say(`${what} is left out: ${why}`);
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `- \`${what}\` is left out: ${why}\n`);
+}
 
 /** True when `a`'s three numbers are lower than `b`'s; what follows a `-` isn't compared. */
 function lower(a, b) {
@@ -93,13 +101,13 @@ async function main() {
     const own = JSON.parse(readFileSync(join(folder, 'package.json'), 'utf8')).version;
     if (!ownVersion && own !== version) throw new Error(`the tag is v${version}, but ${name} is ${own}`);
     if (ownVersion && prerelease) {
-      say(`${name} is left out: it is not part of a pre-release`);
+      leaveOut(name, 'it is not part of a pre-release');
       continue;
     }
     if (!VERSION.test(own) || isPrerelease(own) !== prerelease) throw new Error(`${name} is ${own}, which is not a final version`);
     const { versions, latest } = await onNpm(name, values.registry);
     if (versions.includes(own)) {
-      say(`${name} ${own} is left out: npm has it already, and a version can't be replaced`);
+      leaveOut(`${name} ${own}`, "npm has it already, and a version can't be replaced. If the package has changed, it needs a new number");
       continue;
     }
     if (!prerelease && latest !== undefined && lower(own, latest)) {

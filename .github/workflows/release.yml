@@ -25,7 +25,9 @@ on:
 
 permissions: {}
 
-# One release at a time; a second one waits.
+# One release at a time. A second one waits, and a third cancels the one that
+# waits. Cancel a run before its tag is moved or deleted: `stage` doesn't look
+# at the tag again.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -178,14 +180,26 @@ jobs:
           tar -xJf node.tar.xz
           echo "$RUNNER_TEMP/$NODE/bin" >> "$GITHUB_PATH"
 
+      # Nothing is uploaded unless every name is one of the compared tarballs.
       # One failed upload doesn't stop the others: on a second run of the same
       # tag, npm refuses what is staged already and takes what is missing.
       - name: Stage
         env:
+          SUMS: ${{ needs.build.outputs.sums }}
           FILES: ${{ needs.build.outputs.files }}
           DIST_TAG: ${{ needs.build.outputs.dist_tag }}
         run: |
           read -ra files <<< "$FILES"
+          if [ "${#files[@]}" = 0 ]; then
+            echo '::error::There is no tarball to stage.'
+            exit 1
+          fi
+          for file in "${files[@]}"; do
+            if [[ $'\n'"$SUMS"$'\n' != *"  $file"$'\n'* ]]; then
+              echo "::error::$file is not one of the build job's tarballs."
+              exit 1
+            fi
+          done
           failed=0
           for file in "${files[@]}"; do
             if npm stage publish "./release/$file" --tag "$DIST_TAG" --access public --provenance --ignore-scripts --registry https://registry.npmjs.org/; then
