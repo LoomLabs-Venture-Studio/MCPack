@@ -30,7 +30,7 @@ import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipelin
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack, storedAnswerOf } from './holds/check-back.js';
-import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import { createHoldStore, deadLetterRetentionMs, lowerAnswers } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
 import type { LegacyReport } from './holds/legacy.js';
 import { NO_UPSTREAM_BINDING } from './manifest/fingerprint.js';
@@ -48,6 +48,7 @@ import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
 import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
+import { hasSessions, lowerSessions, sweepSessions } from './session/over-time.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
@@ -437,6 +438,11 @@ export interface Gate {
    * also expects `guard`, the request's version: once another copy processed
    * the request, nothing more is written. Resolves with the plans and holds
    * it expired.
+   *
+   * Then, when the journal holds sessions (21C contracts §6.4): every stored
+   * answer is lowered ({@link lowerAnswers}), and after that every session
+   * ({@link lowerSessions}), so a start that stops in between never leaves an
+   * answer that outlives its session. Rejects when the journal refuses that.
    */
   expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
   /**
@@ -1035,20 +1041,23 @@ export function createGate(opts: GateOptions): Gate {
             return;
           }
           // D-18-51: nothing expires or is decided while the clock alarm is active; the first tick after it clears sweeps.
-          now();
+          const at = now();
           if (clockState.active) {
             clockState.sweepsPaused += 1;
             return;
           }
           // Its commits carry the duty's fence (19-FIX-duties I-2): a copy that lost the duty commits nothing.
+          const duty = fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) };
           sweeping = holdStore
-            .sweep(fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) })
-            .then(
-              (report) => countSweep(report),
-              () => {
-                sweepCounts.errors += 1;
-              },
-            )
+            .sweep(duty)
+            .then((report) => {
+              countSweep(report);
+              // Then the sessions that have ended (21C contracts §6.4), under the same fence.
+              return sweepSessions(store, { now: at, ...duty });
+            })
+            .catch(() => {
+              sweepCounts.errors += 1;
+            })
             .finally(() => {
               sweepCounts.sweeps += 1;
               sweeping = undefined;
@@ -1652,10 +1661,15 @@ export function createGate(opts: GateOptions): Gate {
       const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
       // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07). Without
       // the sweep duty's fence (19-FIX-duties I-2): it runs before the duties start, and the request's version guards it.
-      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep();
+      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep({ loweredFrom: mark });
       sweepCounts.sweeps += 1;
       countSweep(report);
-      return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      const expired = report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      if (await hasSessions(store)) {
+        await lowerAnswers(store, { mark, to }, guard);
+        await lowerSessions(store, { mark, to }, guard);
+      }
+      return expired;
     },
     legacyPass: (stopIfSuperseded) => runLegacyPass({ store, holds: holdStore, now, binding: binding(), stopIfSuperseded }),
     async openCreatedAfter(at) {

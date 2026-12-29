@@ -93,6 +93,7 @@ import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
+import { olderSessionKey } from './session/over-time.js';
 import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, lowerGenerationRefusal, SwitchNeededError } from './journal/file-store.js';
 import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
 import { createCompactionDuty } from './journal/compaction.js';
@@ -1443,7 +1444,15 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
 }
 
 /** What the gate reads after startup: the key rings (content, request, requestState of 18-17, principal of 19-05) and the upstream binding (21B draft §5.5). */
-type KeySlot = { binding?: UpstreamBinding; ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing; principal?: LoadedKeyRing };
+type KeySlot = {
+  binding?: UpstreamBinding;
+  ring?: LoadedKeyRing;
+  request?: LoadedKeyRing;
+  requestState?: LoadedKeyRing;
+  principal?: LoadedKeyRing;
+  /** The older principal key under which this start found live sessions ({@link olderSessionKey}); the gate reads sessions from a later PR on. */
+  olderSessionKey?: string;
+};
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
@@ -2182,6 +2191,10 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     report = await store.open({ switching });
   }
   slot.store = store;
+  // 21C contracts §6.3: before a key switch is written, and before anything is served.
+  const older = await checkSessionKeys(store, journal.clock, keys.principal);
+  const keySlot = CONTENT_KEY_SLOTS.get(assembled.gate);
+  if (keySlot !== undefined && older !== undefined) keySlot.olderSessionKey = older;
   if (switching) {
     // ADR-004 decision 9 steps 1–2: closing records in bounded batches, then the carried list and the announcement.
     const rulebook = assembled.rulebook;
@@ -2362,6 +2375,20 @@ export function clockResetRefusal(dir: string, failed: string): string {
   );
 }
 
+/**
+ * The check of the live sessions' principal keys at startup ({@link olderSessionKey}). A clock reset that waits is
+ * performed only later in the start, so the sessions are judged as it will leave them, at the time it will give.
+ * Otherwise one that ends before the old mark would keep a start waiting until the mark, not until the time it names.
+ */
+async function checkSessionKeys(store: FileStateStore, clock: JournalSetup['clock'], ring: LoadedKeyRing): Promise<string | undefined> {
+  const journalKeyId = store.activeSetting.principalKeyId;
+  const request = (await store.get(CLOCK_RESET_KEY, { fresh: true }))?.value;
+  const mark = clock.now();
+  if (!isPendingClockReset(request)) return olderSessionKey(store, { ring, journalKeyId, now: mark });
+  const to = request.requestedAt;
+  return olderSessionKey(store, { ring, journalKeyId, now: Math.max(to, mark - (clock.alarm()?.stepMs ?? 0)), reset: { mark, to } });
+}
+
 /** An error's text for a refusal: MCPack's without its prefix and final period. */
 const failureText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/^MCPack: /, '').replace(/\.$/, '');
 
@@ -2372,7 +2399,8 @@ const failureText = (error: unknown): string => (error instanceof Error ? error.
  * request ({@link CLOCK_RESET_KEY}); the first copy to start then:
  * 1. expires, at the old high-water mark, every plan and hold that had
  *    expired by then (`Gate.expireAtMark`: the hold sweep's normal records
- *    and events, and plans moved to the request's time, `requestedAt`);
+ *    and events, and plans moved to the request's time, `requestedAt`), and
+ *    then lowers the stored answers and the sessions, if there are any (21C);
  * 2. writes the `clock` reset record `{ event: 'reset', wall, highWater,
  *    stepMs, expiredAtReset }`, where `wall` is the system clock but never
  *    earlier than the request's time (CL-4: two copies may each do step 1,

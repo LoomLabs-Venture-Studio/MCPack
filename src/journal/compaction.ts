@@ -74,6 +74,7 @@
  *   their grants, actions, dedupe entries and the operation records of their
  *   runs (ADR-004 decision 9; the 19-15 fix);
  * - old-key usage windows that are spent, with their carried entries (Q5);
+ * - sessions that have ended, which the sweep deletes too (21C);
  * - operation records past their retention (`keepUntil`), which the sweep
  *   deletes too (the 19-15 fix; ADR-001 §4.6);
  * - hold events every configured subscriber acknowledged (D-19-23);
@@ -119,6 +120,8 @@ import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, Unc
 import { refusedOnFence } from './duties.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
 import { JournalFailedError } from './fileops.js';
+import { sessionSpent } from '../session/over-time.js';
+import { SESSION_PREFIX } from '../session/store.js';
 import type { FileOps } from './fileops.js';
 import {
   BATCH_MAGIC,
@@ -531,6 +534,9 @@ export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snaps
     } else if (key.startsWith('op/') && isObject(value) && typeof value['keepUntil'] === 'number' && value['keepUntil'] <= at) {
       // An operation record past its retention, which the sweep deletes too (19-15 fix; ADR-001 §4.6). Records
       // without one (a hold's executions) stay with their hold.
+      drop.add(key);
+    } else if (key.startsWith(SESSION_PREFIX) && sessionSpent(value, at)) {
+      // A session that has ended, which the sweep deletes too (21C contracts §6.4). No journal from before 21C holds one.
       drop.add(key);
     }
   }

@@ -1,0 +1,184 @@
+/**
+ * Sessions over time (21C contracts §6.3, §6.4): which ones a sweep or a compaction deletes, the sweep, what a clock
+ * reset does to them, and the check of their principal keys at startup.
+ *
+ * A record that isn't a session ({@link parseSession}) is left alone everywhere: nobody can say when it ends.
+ *
+ * @since v2.0 (Phase 21)
+ */
+import { parseKeyedDigest } from '../journal/format.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
+import type { CommitBatch, StateStore } from '../state/store.js';
+import { lowerSession, parseSession, sessionEnded, sessionEndsAt } from './record.js';
+import type { ClockLowering } from './record.js';
+import { SESSION_PREFIX } from './store.js';
+
+/** The most sessions one sweep deletes; the next one goes on. */
+export const SWEEP_SESSIONS = 1_024;
+
+/** The most sessions, or holds, one batch changes. */
+export const SESSION_BATCH = 64;
+
+/**
+ * Whether a sweep or a compaction at gate time `now` deletes this value: a session that has ended. One that a clock
+ * reset lowered from this very time only looks ended until the gate's clock is lowered too, so it stays.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function sessionSpent(value: unknown, now: number): boolean {
+  const record = parseSession(value);
+  return record !== undefined && record.reset !== now && sessionEnded(record, now);
+}
+
+/** One key to change, at the version it was read with. */
+export interface Change {
+  readonly expect: Readonly<Record<string, number>>;
+  readonly put: CommitBatch['put'];
+}
+
+/** Lost: another batch changed something it expected. Stop: nothing more can or may be written now. */
+type Outcome = 'written' | 'lost' | 'stop';
+
+/** `changes` in batches of {@link SESSION_BATCH}; a batch that loses is tried again one change at a time, and one that loses alone is left. */
+async function inBatches(changes: readonly Change[], commit: (batch: Change) => Promise<Outcome>): Promise<void> {
+  for (let i = 0; i < changes.length; i += SESSION_BATCH) {
+    const part = changes.slice(i, i + SESSION_BATCH);
+    const whole = await commit({ expect: Object.assign({}, ...part.map((c) => c.expect)), put: Object.assign({}, ...part.map((c) => c.put)) });
+    if (whole === 'stop') return;
+    if (whole === 'written' || part.length === 1) continue;
+    for (const change of part) if ((await commit(change)) === 'stop') return;
+  }
+}
+
+const isLost = (conflict: string): boolean => conflict.startsWith('version:') || conflict === 'cross_copy';
+
+/** What the sweep of sessions needs of the sweep duty (`SweepOptions` in src/holds/hold-store.ts). */
+export interface SessionSweepOptions {
+  readonly now: number;
+  readonly fence?: () => Readonly<Record<string, number>> | null;
+  readonly fenceRefused?: (fence: Readonly<Record<string, number>>) => void;
+}
+
+/**
+ * Delete the sessions that have ended, at most {@link SWEEP_SESSIONS}, each at the version read: one renewed meanwhile
+ * stays. Each batch carries the sweep duty's fence, so a copy that lost the duty deletes nothing.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export async function sweepSessions(store: StateStore, { now, fence, fenceRefused }: SessionSweepOptions): Promise<void> {
+  const spent: Change[] = [];
+  for await (const [key, { value, version }] of store.scan(SESSION_PREFIX)) {
+    if (!sessionSpent(value, now)) continue;
+    spent.push({ expect: { [key]: version }, put: { [key]: null } });
+    if (spent.length === SWEEP_SESSIONS) break;
+  }
+  await inBatches(spent, async ({ expect, put }) => {
+    const held = fence === undefined ? {} : fence();
+    if (held === null) return 'stop';
+    const done = await store.commit({ expect: { ...held, ...expect }, put });
+    if (done.ok) return 'written';
+    if (Object.keys(held).some((key) => done.conflict === `version:${key}`)) {
+      fenceRefused?.(held);
+      return 'stop';
+    }
+    return isLost(done.conflict) ? 'lost' : 'stop';
+  });
+}
+
+/** The operator's request at the version read: whoever processes it changes that. */
+export interface ResetGuard {
+  readonly key: string;
+  readonly version: number;
+}
+
+/**
+ * Write what a clock reset changes, each batch expecting `guard` too: the version of the operator's request. Once
+ * another copy has processed the request nothing more is written. Within one reset a change that loses alone was made by
+ * another copy that performs the same reset, so it is done. A batch still queued counts as written: later ones land only
+ * after it.
+ *
+ * @throws When the journal refuses a batch: the start stops, and the next one goes on.
+ */
+export async function writeAtReset(store: StateStore, changes: readonly Change[], guard: ResetGuard): Promise<void> {
+  await inBatches(changes, async ({ expect, put }) => {
+    const done = await store.commit({ expect: { [guard.key]: guard.version, ...expect }, put });
+    if (done.ok || done.conflict === 'durable_timeout') return 'written';
+    if (done.conflict === `version:${guard.key}`) return 'stop';
+    if (isLost(done.conflict)) return 'lost';
+    throw new Error(`the journal refused a batch of sessions or stored answers: ${done.conflict}`);
+  });
+}
+
+/** Whether the journal holds any session record. Without one a clock reset changes no stored answer either: there is nothing it could outlive. */
+export async function hasSessions(store: StateStore): Promise<boolean> {
+  for await (const _ of store.scan(SESSION_PREFIX, { fresh: true })) return true;
+  return false;
+}
+
+/**
+ * The sessions' part of a clock reset ({@link lowerSession}): those that had ended at the old mark are deleted, every
+ * other one is lowered. Every stored answer has to be lowered before.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export async function lowerSessions(store: StateStore, at: ClockLowering, guard: ResetGuard): Promise<void> {
+  const changes: Change[] = [];
+  for await (const [key, { value, version }] of store.scan(SESSION_PREFIX, { fresh: true })) {
+    const record = parseSession(value);
+    if (record === undefined) continue;
+    const lowered = lowerSession(record, at);
+    if (lowered !== record) changes.push({ expect: { [key]: version }, put: { [key]: lowered } });
+  }
+  await writeAtReset(store, changes, guard);
+}
+
+/** What the check of the sessions' principal keys looks at. */
+export interface SessionKeyCheck {
+  /** The principal keys of this start. */
+  readonly ring: LoadedKeyRing;
+  /** The journal's active principal key: before a switch at this start, the one it replaces. */
+  readonly journalKeyId: string;
+  /** Gate time; with a clock reset waiting, the time that reset will give. */
+  readonly now: number;
+  /** A clock reset that this start will perform: the sessions are judged as it leaves them. */
+  readonly reset?: ClockLowering;
+}
+
+/**
+ * The one older principal key that live sessions still use, for `sessionNames`; undefined when there is none.
+ * Checked at every start, before it serves and before it writes a key switch (§6.3).
+ *
+ * @throws When a live session's key isn't loaded, or has other bytes, and when live sessions need two older keys: with
+ *   either, somebody's session would be lost without a word.
+ * @since v2.0 (Phase 21)
+ */
+export async function olderSessionKey(store: StateStore, { ring, journalKeyId, now, reset }: SessionKeyCheck): Promise<string | undefined> {
+  type Users = { readonly id: string; count: number; until: number };
+  const missing = new Map<string, Users>();
+  const older = new Map<string, Users>();
+  for await (const [key, { value }] of store.scan(SESSION_PREFIX, { fresh: true })) {
+    const id = parseKeyedDigest(key.slice(SESSION_PREFIX.length))?.keyId;
+    const record = parseSession(value);
+    if (id === undefined || record === undefined) continue;
+    const live = reset === undefined ? record : lowerSession(record, reset);
+    if (live === null || sessionEnded(live, now)) continue;
+    const loaded = ring.byId(id)?.checkValue === live.keyCheck;
+    if (loaded && id === ring.active.id) continue;
+    const group = loaded ? older : missing;
+    const users = group.get(id) ?? { id, count: 0, until: 0 };
+    group.set(id, users);
+    users.count += 1;
+    users.until = Math.max(users.until, sessionEndsAt(live));
+  }
+  const lastFirst = (users: Iterable<Users>): Users[] => [...users].sort((a, b) => b.until - a.until);
+  const time = (ms: number): string => new Date(ms).toISOString();
+  const [gone] = lastFirst(missing.values());
+  if (gone !== undefined) {
+    throw new Error(`MCPack: ${gone.count} sessions still need the principal key "${gone.id}", until ${time(gone.until)}. Keep it in config.keys until then.`);
+  }
+  if (older.size > 1) {
+    const [last] = lastFirst([...older.values()].filter(({ id }) => id !== journalKeyId));
+    throw new Error(`MCPack: the principal key can't change again yet: ${last!.count} sessions still use "${last!.id}", from before the last change, until ${time(last!.until)}.`);
+  }
+  return [...older.keys()][0];
+}

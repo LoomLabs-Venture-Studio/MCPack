@@ -82,13 +82,18 @@ function byName(entries: Iterable<readonly [string, number]>): Readonly<Record<s
   return Object.freeze(out);
 }
 
+/** The last instant at which a session is live, if nothing else happens in it. */
+export function sessionEndsAt(record: Pick<SessionRecord, 'lastActivity'>): number {
+  return record.lastActivity + SESSION_IDLE_MS + ACTIVITY_SLACK_MS;
+}
+
 /**
  * The one definition of "ended", for the pipeline, the sweep, compaction and the clock reset (§2.1).
  *
  * @since v2.0 (Phase 21)
  */
 export function sessionEnded(record: Pick<SessionRecord, 'lastActivity'>, now: number): boolean {
-  return now - record.lastActivity > SESSION_IDLE_MS + ACTIVITY_SLACK_MS;
+  return now > sessionEndsAt(record);
 }
 
 /** A session that starts at `at`, with nothing in it. */
@@ -198,6 +203,35 @@ export function worthWriting(before: SessionRecord, after: SessionRecord): boole
   const { lastActivity: stored, ...was } = before;
   const { lastActivity, ...is } = after;
   return lastActivity - stored > ACTIVITY_SLACK_MS || (Object.keys(is) as (keyof typeof is)[]).some((part) => is[part] !== was[part]);
+}
+
+/** An operator's clock reset: `mark`, the old high-water mark, and `to`, the time of the request. */
+export interface ClockLowering {
+  readonly mark: number;
+  readonly to: number;
+}
+
+/**
+ * A session after a clock reset (§6.4): null when it had ended at the old mark. In any other one no time stays later
+ * than the request allows, a mark that had ended is gone, and `reset` names the old mark. A session that this reset has
+ * lowered already is returned as it is: at the old mark it would look ended.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function lowerSession(record: SessionRecord, { mark, to }: ClockLowering): SessionRecord | null {
+  if (record.reset === mark) return record;
+  if (sessionEnded(record, mark)) return null;
+  return Object.freeze({
+    ...record,
+    startedAt: Math.min(record.startedAt, to),
+    lastActivity: Math.min(record.lastActivity, to),
+    unscreened: byName(
+      Object.entries(record.unscreened)
+        .filter(([, until]) => until > mark)
+        .map(([reason, until]) => [reason, Math.min(until, to + MARK_MS)] as const),
+    ),
+    reset: mark,
+  });
 }
 
 const FIELDS = Object.keys(emptySession('', 0)).length;
