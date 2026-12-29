@@ -12,9 +12,9 @@
  * it, for at most the durable wait. When that batch is lost, the decision is
  * made afresh, and waits for its own batch as any decision does.
  *
- * Only this copy's queued batches are waited for. A batch that another copy
- * appended and hasn't flushed yet counts as on disk here; the store's commit
- * is the one place that would ask about it ({@link StateStore}).
+ * A batch that another copy appended and may not have flushed is flushed by
+ * this copy, within the same wait: that copy can die before its `fsync`, and a
+ * power cut then takes the decision.
  *
  * @since v2.0 (Phase 21)
  */

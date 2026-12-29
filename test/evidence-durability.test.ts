@@ -374,12 +374,12 @@ describe('the drain sends only what is on disk in the journal', () => {
     await compact(a);
     await b.store.catchUp();
     expect(b.store.headSeq).toBe(a.store.headSeq);
-    // It was of the old file: it says nothing of the new one, nor does a write to that one of its name.
+    // It was of the old file: it says nothing of the new one.
     held.release();
     await flushed;
-    expect(await b.write()).toBe(true);
     expect([b.disk.closedUnderSync, b.store.onDiskSeq < b.store.headSeq, b.store.journalMetrics().state]).toEqual([[], true, 'ok']);
-    await b.store.flushRead();
+    // A write to the new one flushes it, and its name first.
+    expect(await b.write()).toBe(true);
     expect(b.store.onDiskSeq).toBe(b.store.headSeq);
   });
 
