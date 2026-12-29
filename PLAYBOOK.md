@@ -144,10 +144,18 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agents. **Lesson:** never merge a stacked PR before its base, and test each PR on the `main` of that moment: #49 and #51 each passed alone and would have broken each other's types.
 
-**The lead's rulings of 2026-12-28:** a record is a replay only if the sink holds that very record; when it can't tell, it refuses the batch, and the evidence waits in the journal. After a loss, the operator moves the whole evidence directory aside and leaves `journal.kept` where it is. A latency run that passes on a slow runner is no evidence for code the harness doesn't run: #46 changed only the sink, which that harness doesn't have, so the sink was timed on its own.
+**The lead's rulings of 2026-12-28:** a record is a replay only if the sink holds that very record; when it can't tell, it refuses the batch, and the evidence waits in the journal. After a loss, the operator moves the whole evidence directory aside and leaves `journal.kept` where it is. A latency run that passes on a slow runner says little, because the disk's own slowness widens the limit: compare it with runs on normal runners. For #46 the durable cell at 32 callers was 11 to 20 ms with the change and 12 to 14 ms before it.
 
-**Running since 2026-12-28, 07:00** (estimate $20 to $38 with QA): evidence acknowledged only when it is on disk on both sides (Opus); an approver's decision answered only from what is on disk (Opus); tests that fail by chance or on a slow runner, 22-16 (Sonnet).
-**Then:** PR 9, once the board has said yes to the changed text; PRs 10 to 12; the threat list brought up to date with everything merged since 2026-12-27 (each new test read against its row); 22-4 and 22-8 when the machine is quiet. 21C's code waits for the board's signature on its draft (#30).
+**Three pieces started on 2026-12-28, 07:00** (estimated at $20 to $38 with QA; the real cost is more than twice that, because QA found faults that took a second round):
+
+| Work | Result | Agents' cost |
+|---|---|---|
+| Tests that fail by chance or on a slow runner, 22-16 (#54) | Merged; also a test that no raw plan handle is left on disk (TM-13) | $7.57 (engineer) |
+| An approver's decision answered only from what is on disk (#57) | Merged. Opus QA: nothing serious; two rare wrong answers fixed (`expired` told too early; a good proof refused unasked) | $29.30 (engineer $11.29, QA $8.39, fixes $5.27 and $4.35) |
+| Evidence acknowledged only when it is on disk on both sides (#56) | Open. Opus QA on a real ext4: writing lost lines again in place doesn't bring them to the disk (80 of 80 trials lost them). Reworked: a failed batch is taken back, or the file copied; the re-check is running | $42.91 so far (engineer $14.48, QA $15.73, fixes $12.70) |
+
+**After #56, one PR: what is told outside is on disk** (Opus, $10 to $18 or a little more): the agent's check-back, another copy's batch that isn't flushed yet, hold events, and commits into a journal that compaction has just replaced.
+**Then:** PR 9, once the board has said yes to the changed text; PRs 10 to 12; the threat list brought up to date with everything merged since 2026-12-27 (each new test read against its row); 22-4 and 22-8 when the machine is quiet. **21C** (contracts signed by the board on 2026-12-28, #30; $84 to $225): round 1 is PR 1 (shared types, Sonnet) and PR 5 (unknown phases, Opus); the rounds are in §11 of its draft.
 
 **The damaged snapshot, acceptance criteria** (merged 2026-12-28 as #34, which says how each was checked; the fault is under "Carried from QA"):
 - [ ] A journal whose compaction snapshot is incomplete is damage, never a clean file or a torn tail: cut at any batch boundary inside it, cut inside its last batch, one bit flipped there, or that batch overwritten with NUL bytes. Also when the record that says where the snapshot ends is itself in the lost part.

@@ -60,7 +60,7 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once (merged to `main` 2026-12-12, PR #9)
 - [x] **Phase 21A: Separate-user enforcement, watch mode and `_meta`** - Enforce mode only with a separate OS user (else watch, one mode per deployment); watch-only mode; `_meta` forwarded under rules (merged to `main` 2026-12-23, PR #12; the release guard's last switch waits for the judged latency runs)
 - [ ] **Phase 21B: Remote tool servers** - Proxy mode to a remote MCP server over HTTPS; a tool server that runs as its own OS user, without the gate's keys or journal
-- [ ] **Phase 21C: Response hook, sessions and cross-tool rules** - Responses can only raise risk; per-person sessions; cross-tool data flow; the four guarantees; ADR-004 frozen for 2.0.0
+- [ ] **Phase 21C: Response hook, sessions and cross-tool rules** - Responses can only raise risk; per-person sessions; data labels and rules on them; the four guarantees; ADR-004 frozen for 2.0.0
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
 
 ## Phase Details
@@ -343,16 +343,16 @@ Independent-review fixes (D-20-21), three rounds:
 **Plans**: TBD
 
 ### Phase 21C: Response hook, sessions and cross-tool rules
-**Goal**: Responses can raise the risk of a person's session, data copied between tools is caught, the four guarantees are proven, and ADR-004 is final for 2.0.0.
+**Goal**: Responses can raise the risk of a person's session, a rule can act on what a person's agents have already read, the four guarantees are proven, and ADR-004 is final for 2.0.0.
 **Depends on**: Phase 21B
-**Requirements**: REQ-v2-response-hook, REQ-v2-cross-tool-rules, REQ-v2-invariant-properties, REQ-v2-adr004-freeze
-**Board decisions**: answers Q8 to Q11 and Q13 (`21-CONTEXT.md`) apply here; its own contracts draft and review rounds. If its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the fallback (board's call then).
+**Requirements**: REQ-v2-response-hook, REQ-v2-invariant-properties, REQ-v2-adr004-freeze (REQ-v2-cross-tool-rules moved to 2.1: board, 2026-12-28)
+**Board decisions**: answers Q8 to Q11 and Q13 (`21-CONTEXT.md`) apply here; its own contracts draft and review rounds. If its draft doesn't converge, moving cross-tool fingerprinting to 2.1 is the fallback (board's call then). **Signed 2026-12-28** (`21C-CONTRACTS-DRAFT.md`): recognising copied data moves to 2.1; no agent field now; an answer waits at most 10 seconds for the disk when a detector is on, then it is withheld.
 **Agent identity review** (board, 2026-12-16): before ADR-004 is frozen, 21C's contracts draft answers whether `Principal` and the evidence records need an agent field, apart from the person (`userKey`) and quota (`quotaKey`) keys, for agents with their own identity (Anthropic's Workload Authorization Grant and agent identity tokens). Changes of shape land before the freeze; additions can wait for 2.x. Input: `.planning/AGENT-IDENTITY-SPIKE.md`.
 **Success Criteria** (what must be TRUE):
   1. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
   2. The cross-agent data-flow tests pass: grouped agents are caught, the ungrouped gap is shown and documented.
   3. ADR-004 is final for 2.0.0.
-**Plans**: TBD
+**Plans**: 13 PRs, `21C-CONTRACTS-DRAFT.md` §11
 
 ### Phase 22: Hardening, docs and the 2.0.0 release
 **Goal**: The release is audited, documented and published.
@@ -431,7 +431,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 20. Adapter conformance and end-to-end example | v2.0 | 16/16 | Complete; merged to `main` (PR #9) | 2026-12-12 |
 | 21A. Separate-user enforcement, watch mode and `_meta` | v2.0 | 39/39 | Complete; merged to `main` (PR #12) | 2026-12-23 |
 | 21B. Remote tool servers | v2.0 | 5/14 | Contracts signed, building | - |
-| 21C. Response hook, sessions and cross-tool rules | v2.0 | 0/TBD | Not started | - |
+| 21C. Response hook, sessions and cross-tool rules | v2.0 | 0/13 PRs | Contracts signed 2026-12-28; building | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
 
 ## Backlog
