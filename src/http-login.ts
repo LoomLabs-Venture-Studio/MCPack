@@ -6,9 +6,6 @@
  * This file never holds the credential: the login test's requests are made from the configuration's header names and
  * schemes alone.
  *
- * No public entry reaches this yet: proxy mode refuses `transport: 'http'` unless an internal option is given
- * (`src/proxy.ts`).
- *
  * @since v2.0 (Phase 21)
  */
 import { randomBytes } from 'node:crypto';

@@ -122,7 +122,7 @@ const { upstreamCode: _unused, ...enforce } = enforceFixture();
 
 async function start(upstream: Record<string, unknown>, options: { watch?: boolean; io?: EnforceIo } = {}): Promise<MCPackServer> {
   const config = { allowAll: true, upstreams: [upstream], ...(options.watch === true ? {} : { enforce }) } as unknown as MCPackProxyConfig;
-  const surface = await startProxy(config, { httpUpstreams: true, enforceIo: options.io ?? HEALTHY_IO });
+  const surface = await startProxy(config, { enforceIo: options.io ?? HEALTHY_IO });
   cleanups.push(() => surface.handle.destroy());
   return surface;
 }
@@ -287,7 +287,7 @@ describe('HU-E1: the upstream check and the files', () => {
     const text = 'MCPack: config.enforce.declaredPrograms[0].upstream names an upstream MCPack reaches by URL: only a program MCPack starts can be declared.';
     for (const upstream of [entry(URL_), entry('http://MARKER')]) {
       const config = { allowAll: true, upstreams: [upstream], enforce: declared } as unknown as MCPackProxyConfig;
-      expect(await refusal(startProxy(config, { httpUpstreams: true, enforceIo: HEALTHY_IO }))).toBe(text);
+      expect(await refusal(startProxy(config, { enforceIo: HEALTHY_IO }))).toBe(text);
       expect(await refusal(createMCPackProxy(config))).toBe(text);
     }
   });

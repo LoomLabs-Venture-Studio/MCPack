@@ -3,9 +3,6 @@
  * is validated, then its credential and CA files are read. No refusal repeats what the operator typed, except a file's
  * path: a key, a header name or a value may be a credential in the wrong place.
  *
- * No public entry reaches this yet: proxy mode refuses `transport: 'http'` unless an internal option is given
- * (`src/proxy.ts`).
- *
  * @since v2.0 (Phase 21)
  */
 import { X509Certificate } from 'node:crypto';

@@ -152,6 +152,24 @@ export interface MCPackMetrics {
     >
   >;
   readonly approverListener: null | { readonly active: boolean };
+  /**
+   * Proxy mode with an HTTP upstream; null otherwise. Counts since this copy started. The first four count `tools/call`
+   * requests, each once; one the gate cancelled is `unknown` if it was sent and `notSent` if it wasn't.
+   * @since v2.0 (Phase 21)
+   */
+  readonly upstream: null | {
+    /** Calls with the tool's own answer, a withheld one included. */
+    readonly answered: number;
+    /** Calls answered with an HTTP status from 400 to 499. */
+    readonly refused: number;
+    readonly notSent: number;
+    /** Every other call without an answer. */
+    readonly unknown: number;
+    /** Sessions opened, the first included. */
+    readonly sessions: number;
+    /** Messages that repeated a credential or the session ID. */
+    readonly withheld: number;
+  };
   readonly holdEvents: null | {
     readonly readThroughSeq: number;
     readonly unscoped: number;
@@ -263,6 +281,7 @@ export function createMetricsRegistry(at: () => number, required: Pick<MetricsPr
           duties: section('duties'),
           approverListener: section('approverListener'),
           holdEvents: section('holdEvents'),
+          upstream: section('upstream'),
         }),
       );
     },

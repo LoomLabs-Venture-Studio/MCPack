@@ -24,8 +24,6 @@
  *
  * Node 22.23.3's own client refuses a valid certificate for the literal address `::1` (22.13.0 takes it): *not sent*.
  *
- * Nothing public reaches this file yet: `transport: 'http'` is still refused.
- *
  * @since v2.0 (Phase 21)
  */
 import type { ClientRequest, IncomingMessage } from 'node:http';
@@ -120,8 +118,21 @@ export interface UpstreamHttpOptions {
   readonly allowPeer: ((socket: TLSSocket) => boolean) | undefined;
   /** Told of each message from the server that repeated a credential or the ID of a session in use, and was withheld. */
   readonly onWithheld?: () => void;
+  /** Told of each request as it starts; what it returns is told once how that request ended. */
+  readonly onRequest?: (method: string) => (end: RequestEnd) => void;
   /** Default {@link UPSTREAM_CONNECT_TIMEOUT_MS}. */
   readonly connectTimeoutMs?: number;
+}
+
+/** How one request ended (the operator's counts and lines, `http-monitor.ts`). */
+export interface RequestEnd {
+  /** The error the request failed with; absent when its answer was delivered. */
+  readonly error?: UpstreamNotSentError | UpstreamUnknownError;
+  /**
+   * Why the connection was no good, when nothing was sent for that reason: not when the caller gave up or the transport
+   * closed. `address` is the rule of enforce mode (`allowPeer`).
+   */
+  readonly connection?: 'unreachable' | 'untrusted' | 'address';
 }
 
 /** Why a message was never sent. The last two are the backend's: no session to send it on (`http-sessions.ts`). */
@@ -157,7 +168,6 @@ function errorCode(error: unknown): string | undefined {
 
 /** What every exchange of one transport shares. */
 interface ExchangeSettings extends Pick<UpstreamHttpOptions, 'allowPeer' | 'idleTimeoutMs' | 'onWithheld'> {
-  readonly url: URL;
   readonly request: RequestOptions & Pick<ConnectionOptions, 'ALPNProtocols' | 'secureContext'>;
   /** The configured ones and MCPack's own, but for the secret ones. */
   readonly headers: UpstreamHeader[];
@@ -187,10 +197,17 @@ class Exchange {
   /** How many requests the server sent on this one's event stream. */
   private asked = 0;
   private readonly connectTimer: NodeJS.Timeout;
+  /** Why no connection could be used, for {@link RequestEnd}. */
+  #connection: RequestEnd['connection'];
   private idleTimer: NodeJS.Timeout | undefined;
 
   /** `question` is the message if it has an answer. No message: the `DELETE` that ends the session. */
-  constructor(settings: ExchangeSettings, message: JSONRPCMessage | undefined, private readonly question?: JSONRPCRequest) {
+  constructor(
+    settings: ExchangeSettings,
+    message: JSONRPCMessage | undefined,
+    private readonly question?: JSONRPCRequest,
+    private readonly ended_?: (end: RequestEnd) => void,
+  ) {
     // Without a body there is no `Content-Type`: some servers refuse an empty JSON body.
     this.#settings =
       message === undefined
@@ -199,7 +216,7 @@ class Exchange {
     this.done = new Promise((resolve, reject) => {
       this.settle = (error) => (error === undefined ? resolve() : reject(error));
     });
-    this.connectTimer = setTimeout(() => this.fail(), settings.connectTimeoutMs);
+    this.connectTimer = setTimeout(() => this.fail(undefined, 'unreachable', 'unreachable'), settings.connectTimeoutMs);
     this.closed = new Promise((resolve) => {
       try {
         if (message !== undefined) this.body = JSON.stringify(message);
@@ -211,11 +228,12 @@ class Exchange {
     });
   }
 
-  /** Ends it without an answer, and closes the connection. */
-  fail(error?: unknown, reason: NotSentReason = 'unreachable'): void {
+  /** Ends it without an answer, and closes the connection. `connection` only when the connection is what failed. */
+  fail(error?: unknown, reason: NotSentReason = 'unreachable', connection?: RequestEnd['connection']): void {
     // One that has ended may still be held. What it may receive is bounded all the same.
     if (this.ended) return this.release();
     if (this.accepted) return this.end();
+    if (!this.sent) this.#connection = connection;
     this.end(this.sent ? new UpstreamUnknownError() : new UpstreamNotSentError(reason, errorCode(error)));
   }
 
@@ -241,22 +259,32 @@ class Exchange {
     this.ended = true;
     clearTimeout(this.connectTimer);
     clearTimeout(this.idleTimer);
+    let failed = error;
     try {
       if (answer !== undefined) this.#settings.deliver(answer);
-      this.settle(error);
     } catch {
-      this.settle(new UpstreamUnknownError());
+      failed = new UpstreamUnknownError();
+    }
+    this.settle(failed);
+    try {
+      this.ended_?.({
+        ...(failed === undefined ? {} : { error: failed as UpstreamNotSentError | UpstreamUnknownError }),
+        ...(this.#connection === undefined ? {} : { connection: this.#connection }),
+      });
+    } catch {
+      // Counts and lines never change how a request ends.
     }
     if (!this.held) this.release();
   }
 
   /** Starts connecting, without any configured header: Node prints those under `NODE_DEBUG`, and `Expect` would make it send early. */
   private connect(closed: () => void): ClientRequest {
-    const request = httpsRequest(this.#settings.url, this.#settings.request);
+    const request = httpsRequest(this.#settings.request);
     request.on('error', (error) => {
       // Node sets `authorizationError` when it refuses the certificate, and only then.
       const refused = Boolean((request.socket as TLSSocket | null)?.authorizationError);
-      this.fail(error, refused ? 'untrusted' : 'unreachable');
+      const reason = refused ? 'untrusted' : 'unreachable';
+      this.fail(error, reason, reason);
     });
     request.on('close', () => {
       this.fail();
@@ -284,7 +312,8 @@ class Exchange {
     try {
       if (this.ended) return void socket.destroy();
       const { allowPeer, headers, secrets } = this.#settings;
-      if (!socket.authorized || (allowPeer !== undefined && allowPeer(socket) !== true)) return this.fail(undefined, 'untrusted');
+      if (!socket.authorized) return this.fail(undefined, 'untrusted', 'untrusted');
+      if (allowPeer !== undefined && allowPeer(socket) !== true) return this.fail(undefined, 'untrusted', 'address');
       for (const { name, value } of headers) request.setHeader(name, value);
       secrets.addTo(request);
       clearTimeout(this.connectTimer);
@@ -383,6 +412,7 @@ export class UpstreamHttpTransport implements Transport {
 
   readonly #agent = new Agent({ keepAlive: false, maxCachedSessions: 0, proxyEnv: undefined });
   readonly #settings: ExchangeSettings;
+  readonly #onRequest: UpstreamHttpOptions['onRequest'];
   /** The requests that wait for an answer, by ID, for a cancel notice to find. */
   private readonly calls = new Map<RequestId, Exchange>();
   /** Every exchange whose connection hasn't closed. */
@@ -397,9 +427,14 @@ export class UpstreamHttpTransport implements Transport {
 
   constructor(options: UpstreamHttpOptions) {
     const { secureContext, sessions } = options.shared ?? new UpstreamShared(options.ca);
+    const url = new URL(options.url);
     this.#settings = {
-      url: new URL(options.url),
+      // Plain members, never the `URL` itself: under `NODE_DEBUG=https` Node prints what it is given, query string and all.
       request: {
+        protocol: url.protocol,
+        hostname: url.hostname.replace(/^\[(.*)\]$/, '$1'),
+        port: url.port === '' ? 443 : Number(url.port),
+        path: `${url.pathname}${url.search}`,
         method: 'POST',
         agent: this.#agent,
         secureContext,
@@ -416,6 +451,7 @@ export class UpstreamHttpTransport implements Transport {
       idleTimeoutMs: options.idleTimeoutMs,
       deliver: (message) => this.onmessage?.(message),
     };
+    this.#onRequest = options.onRequest;
   }
 
   /** Opens nothing: each message has its own connection. May be called once. */
@@ -441,7 +477,7 @@ export class UpstreamHttpTransport implements Transport {
     if (!('method' in message)) return this.reply(message);
     if (!('id' in message)) return this.exchange(message).done;
     const { id } = message;
-    const call = this.exchange(message, message);
+    const call = this.exchange(message, message, this.#onRequest?.(message.method));
     this.calls.set(id, call);
     try {
       await call.done;
@@ -502,8 +538,8 @@ export class UpstreamHttpTransport implements Transport {
     this.onclose?.();
   }
 
-  private exchange(message?: JSONRPCMessage, request?: JSONRPCRequest): Exchange {
-    const exchange = new Exchange(this.#settings, message, request);
+  private exchange(message?: JSONRPCMessage, request?: JSONRPCRequest, ended?: (end: RequestEnd) => void): Exchange {
+    const exchange = new Exchange(this.#settings, message, request, ended);
     this.open.add(exchange);
     void exchange.closed.then(() => this.open.delete(exchange));
     return exchange;

@@ -6,9 +6,6 @@
  * What happens when the server ends the session, and on close, is in `http-sessions.ts` (§3.6, §3.7); here a session is
  * opened, at startup and later.
  *
- * No public entry reaches this yet: proxy mode refuses `transport: 'http'` unless an internal option is given
- * (`src/proxy.ts`).
- *
  * @since v2.0 (Phase 21)
  */
 import { isDeepStrictEqual } from 'node:util';
@@ -18,6 +15,8 @@ import type { Client } from '@modelcontextprotocol/client';
 import { MAX_TOOL_LIST_PAGES, connectClientBackend, loadClientClass } from './backend.js';
 import type { ClientBackend } from './backend.js';
 import { LoginGuard } from './http-login.js';
+import { UpstreamMonitor } from './http-monitor.js';
+import type { UpstreamMetrics } from './http-monitor.js';
 import { HttpSessions } from './http-sessions.js';
 import type { HttpUpstream, HttpUpstreamFiles } from './http-upstream.js';
 import { manifestToolPins } from './manifest/manifest.js';
@@ -46,6 +45,8 @@ export const HTTP_LIST_MAX_TOOLS = 2_000;
 export interface HttpBackend extends ClientBackend {
   readonly upstream: { readonly id: string };
   readonly route: HttpRoute;
+  /** `handle.metrics().upstream` (§7.5). */
+  readonly metrics: () => UpstreamMetrics;
 }
 
 const q = JSON.stringify;
@@ -185,6 +186,8 @@ export async function createHttpBackend(
     readonly importClient?: () => Promise<unknown>;
     /** Enforce mode, with the operator log: absent in watch mode, where neither the login test nor the address rule runs. */
     readonly enforce?: { readonly log: (line: string) => void };
+    /** The operator log for the lines of §7.6; default `console.error`. */
+    readonly log?: (line: string) => void;
     /** A steady clock, in milliseconds; default `performance.now()`. */
     readonly now?: () => number;
   },
@@ -198,6 +201,8 @@ export async function createHttpBackend(
     scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
   }));
   const shared = new UpstreamShared(files.ca);
+  const now = opts.now ?? (() => performance.now());
+  const monitor = new UpstreamMonitor(id, opts.log ?? ((line) => console.error(line)), now);
   /** One for all sessions: what the login test finds at startup decides about each later connection too. */
   const guard = Object.hasOwn(opts, 'enforce')
     ? new LoginGuard(upstream, {
@@ -223,6 +228,8 @@ export async function createHttpBackend(
       shared,
       idleTimeoutMs: upstream.idleTimeoutMs,
       allowPeer: guard?.allowPeer,
+      onRequest: monitor.onRequest,
+      onWithheld: monitor.onWithheld,
     });
     const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
     const run = (): Promise<ClientBackend> =>
@@ -259,6 +266,7 @@ export async function createHttpBackend(
   ).catch((error: unknown) => {
     throw guard?.refusal() ?? error;
   });
+  monitor.started();
   const sessions = new HttpSessions(
     { transport: first.transport, backend: built.backend },
     {
@@ -275,11 +283,8 @@ export async function createHttpBackend(
         const backend = inTime(run(), () => new UpstreamNotSentError('session')).then((opened) => opened.backend);
         return { transport, backend };
       },
-      onToolsChanged: () =>
-        console.error(
-          `MCPack: upstream ${q(id)} now lists other tools than at startup; every call is refused until a restart. Review them with mcpack manifest pins.`,
-        ),
-      now: opts.now ?? (() => performance.now()),
+      monitor,
+      now,
     },
   );
   const route: HttpRoute = Object.freeze({
@@ -295,5 +300,6 @@ export async function createHttpBackend(
     backend: sessions,
     upstream: Object.freeze({ id }),
     route,
+    metrics: () => monitor.metrics(),
   });
 }
