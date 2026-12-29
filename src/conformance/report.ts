@@ -11,8 +11,8 @@
  */
 import { escapeForDisplay } from '../display.js';
 
-/** The suite's version: 1 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
-export const SUITE_VERSION: number = 1;
+/** The suite's version: 2 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
+export const SUITE_VERSION: number = 2;
 /** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (docs/contracts.md §14.1). Typed `string`, so a later suite can change it. */
 export const CONTRACTS: string = 'adr004-v1';
 

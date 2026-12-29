@@ -2069,14 +2069,14 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
   - Checks run one after another, because D4 replaces `globalThis.Date` for the whole process while it runs.
   - The suite runs core's drain with fast timings of its own (no pacing, short backoff). They aren't options, so the drain's scheduling stays internal.
 - **One process.** Everything runs in the caller's process (§14.6).
-- **Versions.** `SUITE_VERSION` is `1` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check, so the version is unchanged; Phase 21C raises it when it adds response-hook and watch-mode checks.
+- **Versions.** `SUITE_VERSION` is `2` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check. Phase 21C added the response-hook checks (RD1 to RF4) and O4, and raised it from 1 to 2.
 
 ### 14.2 Exports
 
 <!-- contract: elsewhere -->
 ```ts
-/** The suite's version: 1 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
-export const SUITE_VERSION: number = 1;
+/** The suite's version: 2 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
+export const SUITE_VERSION: number = 2;
 
 /** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (docs/contracts.md §14.1). Typed `string`, so a later suite can change it. */
 export const CONTRACTS: string = 'adr004-v1';
@@ -2146,6 +2146,10 @@ The three checks, and the inputs they and an adapter's own tests use:
  * to an engine with `evaluatePlan`, and the advisory checks (D4, D5, F4, F5)
  * never count.
  *
+ * For an engine with `evaluateResponse`, RD1, RD2 and RF1–RF4 follow, over
+ * `responses`; without it they are skipped and don't count. A hook that holds
+ * the thread without yielding can't be stopped, only reported once it returns.
+ *
  * Invalid options, or an `engine` that isn't an object, reject with
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
  * fault: a throw, a hang or malformed output is a check's result.
@@ -2162,7 +2166,7 @@ export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOpt
 
 /**
  * Check an evidence sink against ADR-004 v1 (docs/contracts.md §9.4, §14.4):
- * I1–I5 (idempotent acknowledgements), O1–O3 (record ordering), S1–S3
+ * I1–I5 (idempotent acknowledgements), O1–O4 (record ordering), S1–S3
  * (failing closed) and B1–B2 (draining core's buffer), in that order, each
  * on fresh storage. `open` makes a new instance over the storage named;
  * `options.readBack` reads what a storage holds. Without `options.fault`, S3
@@ -2235,13 +2239,23 @@ export function planContext(partial?: Partial<PlanContext>): PlanContext;
  * - `clockStepBackMs` (default 0, at most a day): `ts` goes back by this much at the middle record, a clock
  *   reset (O2). With a `count` of 1 there is no step; otherwise `ts` only rises.
  * - `probeField` (default false): every caller record carries `"conformanceProbe": 1`, inside both chains (O3).
+ * - `probePhase` (default false): every tenth record is of the phase `conformance_probe`, which no MCPack version
+ *   uses, inside both chains (O4).
  *
  * `count` is a whole number from 1 to 1,000,000. Invalid input throws
  * `MCPack: …`.
  *
  * @since v2.0 (Phase 20)
  */
-export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(
+  count: number,
+  options: SampleRecordOptions & { readonly probePhase: true },
+): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(
+  count: number,
+  options?: SampleRecordOptions & { readonly probePhase?: false },
+): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
 ```
 
 **What `ok` means.**
@@ -2251,6 +2265,7 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
   - C6 and X4 by `location` (§14.4);
   - R4 for a local store, or a store declared to have no credentials;
   - the plan checks for an engine without `evaluatePlan`, but PF3 given `mustNotAllowPlans`;
+  - RD1, RD2 and RF1 to RF4 for an engine without `evaluateResponse`, so an engine written for suite 1 still passes;
   - F3 without `mustNotAllow`, and PF3 without `mustNotAllowPlans`. They test the author's own policy, not the contract, so a missing input is not a gap in the check. Given their input, they are required. Core allows every plan for an engine without `evaluatePlan`, so such an engine given `mustNotAllowPlans` fails PF3.
 - Advisory checks never affect `ok`.
 
@@ -2279,7 +2294,21 @@ export interface RiskEngineCheckOptions {
   readonly stubWallClock?: boolean; // D4; default true; false skips D4 (advisory)
   readonly seed?: number; // default 1
   readonly label?: string;
+  /** RD and RF; default 200 generated (seeded), when the engine has evaluateResponse. */
+  readonly responses?: readonly ResponseContext[];
 }
+```
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * A valid, deep-frozen ResponseContext with fixed defaults (a `callContext`
+ * and a one-part text answer); `partial` replaces members. The caller's
+ * objects are copied, never frozen.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function responseContext(partial?: Partial<ResponseContext>): ResponseContext;
 ```
 
 **`checkEvidenceSink(open, options)`:**
@@ -2379,6 +2408,8 @@ export interface SampleRecordOptions {
   readonly clockStepBackMs?: number;
   /** Add `"conformanceProbe": 1` to every caller record, inside both chains, as O3 uses. No MCPack record ever uses this key. */
   readonly probeField?: boolean;
+  /** Make every tenth record one of a phase no MCPack version uses, `conformance_probe`, inside both chains, as O4 uses. */
+  readonly probePhase?: boolean;
 }
 ```
 
@@ -2407,6 +2438,12 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | F4 *(advisory)* | fail_closed | Called with an already-aborted signal, the engine settles within 100 ms, by rejecting or by resolving with any outcome but `allow`. Core ignores what an aborted call returns, so F4 checks that the engine stops work, not safety |
 | F5 *(advisory)* | fail_closed | No output has more than 16 rules or 16 scores (core would drop the rest, §3.3 rule 6) |
 | PD1–PD3, PF1–PF3 | as D1–D3, F1–F3 | The same over `plans`, through `evaluatePlan`. PF3 uses `mustNotAllowPlans` and runs only when it is given, then also for an engine without `evaluatePlan`, through `runEngine`, which allows every plan for one. The others don't apply to an engine without `evaluatePlan` |
+| RD1 | determinism | With `evaluateResponse`: each response context gives the same output evaluated `repeats` times, and shuffled, 8 at a time |
+| RD2 | determinism | …and as a `structuredClone` (which it doesn't change), and with another `decisionId` |
+| RF1 | fail_closed | The output is well-formed by §3.5: no `outcome` or `hold`, scores of at least 0, at most 256 rules and 256 scores |
+| RF2 | fail_closed | Every call settles, its output read, within `RESPONSE_TIMEOUT_MS`. Measurements (advisory): p50 and p99 ms. A hook that holds the thread without yielding can't be stopped; it fails once it returns |
+| RF3 *(advisory)* | fail_closed | Aborted just after it started, the call settles within 100 ms |
+| RF4 | fail_closed | No score name or rule ID contains a marker word that the answer contained. The suite adds a word of its own (`zq` and 16 hex digits from the seed) around every text of each answer, as a member of `structuredContent` and `_meta`, and as the type of one more part; letter case is ignored. It can't see a name made from the answer in another way, such as a shortened or hashed one. A call with such an answer that doesn't settle within `RESPONSE_TIMEOUT_MS` fails RF4 |
 
 **Evidence sink** (`sampleEvidenceRecords` gives the records: their rule IDs, roles and tool names include text outside ASCII and outside the BMP, and some records are near the 16 KiB record limit; "raw answer" means the sink's own `ackedThroughSeq`, before core clamps it):
 
@@ -2420,6 +2457,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
 | O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, once each and in `evidenceSeq` order (`readBack` is not sorted before it is judged), and pass `verifyEvidenceChain` |
+| O4 | record_ordering | Records of a phase the version doesn't know (`conformance_probe`, every tenth record), with an unknown field, are stored and read back unchanged, once each and in `evidenceSeq` order. Such a record is sent first, in the middle, last and alone in a batch |
 | S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is a whole number no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
 | S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn, in order, passing `verifyEvidenceChain` |
 | S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n: each record once, unchanged, in order, passing `verifyEvidenceChain` |
