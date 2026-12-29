@@ -2,7 +2,8 @@
  * Target B (22-4): the approver API. Each case is a new deployment with holds of its own (real calls and plans, held by
  * the real gate for callers in several tenants) and a few people with tokens, who list, read, decide and settle over the
  * listener's socket or loopback port, at times at the same moment. Every answer must be one that `approver-model.ts`
- * allows; the tool must have run as often as the model says; and the evidence must hold one record for each decision.
+ * allows; the tool must have run as often as the model says; and the evidence must hold, for each decision, the one
+ * record the model names. After some waits the gate's hold sweep runs, as a served gate runs it every minute.
  */
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -23,8 +24,8 @@ import { createGateClock } from '../../src/state/memory-store.js';
 import { createTestMemoryStateStore } from '../../src/state/test-only.js';
 import type { MCPackConfig } from '../../src/types.js';
 import { assembleEnforcing } from '../support/enforce.js';
-import { ISSUERS, LIMIT, PROOF, expected, listed, mayDecide } from './approver-model.js';
-import type { Hold, Outcome, Request, State, Who } from './approver-model.js';
+import { ISSUERS, LIMIT, PROOF, expected, listed, mayDecide, sending, swept } from './approver-model.js';
+import type { Entry, Hold, Outcome, Request, State, Who } from './approver-model.js';
 import { cuts, mutate, render, twist } from './generate.js';
 import type { Json, Random } from './generate.js';
 import { check } from './model.js';
@@ -34,6 +35,8 @@ import type { Answer } from './wire.js';
 
 const TOKEN = 'canary-token-9c2e';
 const APPROVER = 'https://gate.test.invalid/approver';
+/** A sweep interval no other timer has. */
+const SWEEP_MS = 86_399_999;
 const MCP = 'https://gate.test.invalid/mcp';
 /** What a token is for. Only one that names this API, and nothing else, is good here. */
 const AUDIENCES = { good: APPROVER, list: [APPROVER], caller: MCP, both: [APPROVER, MCP], near: `${APPROVER}/`, none: undefined };
@@ -55,7 +58,8 @@ type Step =
   /** Sent at the same moment. They reach the queue together too, each `stagger` promise turns after the one before. */
   | { readonly together: readonly Ask[]; readonly stagger: number }
   | { readonly walk: 'holds' | 'dead-letters'; readonly who: number; readonly limit: number; readonly status: string; readonly between: Ask }
-  | { readonly wait: number }
+  /** `sweep`: run the gate's sweep afterwards. It runs anyway when a dead letter's retention has ended. */
+  | { readonly wait: number; readonly sweep?: boolean }
   | { readonly gate: State['gate'] };
 interface ApproverCase {
   readonly via: 'socket' | 'tcp';
@@ -146,17 +150,24 @@ function makeAsk(r: Random, c: Pick<ApproverCase, 'holds' | 'people'>, on?: numb
 
 function generate(r: Random): ApproverCase {
   const holds = r.list(1, 5, () => ({ caller: makeWho(r, 'agent', 0), tool: r.pick(['pay', 'pay', 'pay', 'send', 'one', 'two']), how: r.pick(['works', 'works', 'fails', 'fails', 'heals'] as const) }));
-  const people = ['finance', 'lead', 'ops', ...r.list(1, 3, () => r.pick(['finance', 'controller', 'lead', 'ops', 'ops-lead', 'ops-lead', 'agent', 'nobody']))].map((role) => makeWho(r, role, 3));
+  // Two operators of one role, so that one often meets what the other did.
+  const people = ['finance', 'lead', 'ops', 'ops', ...r.list(1, 3, () => r.pick(['finance', 'controller', 'lead', 'ops', 'ops-lead', 'ops-lead', 'agent', 'nobody']))].map((role) => makeWho(r, role, 3));
   const c = { holds, people };
   const step = (): Step => {
     const kind = r.int(40);
     // Mostly by people 0 to 2, who have the roles to see something.
     if (kind < 5) return { ...r.pick([{ walk: 'holds', who: 0 }, { walk: 'holds', who: 1 }, { walk: 'dead-letters', who: 2 }, { walk: r.pick(['holds', 'dead-letters']), who: r.int(people.length) }] as const), limit: r.pick([1, 1, 2, 3]), status: r.pick(['', '', 'pending']), between: makeAsk(r, c) };
     // Up to a day the holds wait; a day and more after that, those that ended are gone.
-    if (kind < 7) return { wait: r.pick([DAY - 1, DAY, DAY, 2 * DAY, 3 * DAY]) };
+    // A dead letter's request is kept for 7 days.
+    if (kind < 7) return { wait: r.pick([DAY - 1, DAY, DAY, 2 * DAY, 3 * DAY, 7 * DAY - 1, 7 * DAY, 7 * DAY]), sweep: r.chance(0.5) };
     if (kind < 9) return { gate: r.pick(['late', 'open', 'open', r.chance(0.3) ? 'closing' : 'late']) };
     const on = r.chance(0.5) ? r.int(holds.length) : undefined;
-    return { together: Array.from({ length: r.pick([1, 1, 1, 2, 3]) }, () => makeAsk(r, c, on)), stagger: r.pick([0, 0, 1, 2, 5, 11]) };
+    const together = Array.from({ length: r.pick([1, 1, 1, 2, 3]) }, () => makeAsk(r, c, on));
+    // Another of the same role asks the same, now or afterwards.
+    const [first] = together as [Ask];
+    const twins = [...people.keys()].filter((n) => n !== first.who && people[n]!.role === people[first.who]!.role);
+    if (first.target.endsWith('/action') && twins.length > 0 && r.chance(0.3)) together.push({ ...first, who: r.pick(twins) });
+    return { together, stagger: r.pick([0, 0, 1, 2, 5, 11]) };
   };
   // Now and then every payment is approved first, and some that failed run again, so there are dead letters of every kind.
   const post = (who: number, target: string, members: string): Step => ({ stagger: 0, together: [{ ...plain, who, method: 'POST', target, type: 'application/json', body: `{${members}}` }] });
@@ -164,6 +175,8 @@ function generate(r: Random): ApproverCase {
   const opening = payments.flatMap((n) => [
     post(0, `/v0/holds/{h${n}}/decision`, `"decision":"approve","statementDigest":"{d${n}}"`),
     ...(r.chance(0.3) ? [post(2, `/v0/dead-letters/{h${n}}/action`, `"action":"redispatch","executionId":"{e${n}}","statementDigest":"{d${n}}"`)] : []),
+    // One operator settles, and the other of that role then asks the same.
+    ...(r.chance(0.1) ? [2, 3].map((who) => post(who, `/v0/dead-letters/{h${n}}/action`, `"action":"settle_done","executionId":"{e${n}}","statementDigest":"{d${n}}"`)) : []),
   ]);
   return { via: r.pick(['socket', 'tcp']), callers: r.pick([...Array<'active'>(12).fill('active'), 'inactive', 'unknown'] as const), ...c, steps: [...opening, ...r.list(3, 9, step)] };
 }
@@ -234,9 +247,27 @@ async function startWorld(callers: State['callers']) {
     },
     proofVerifiers: { pay: async ({ proofRef }) => proofRef === PROOF },
   };
-  const assembled = await startAssembled(assembleEnforcing(config, { ...createBuildBackend(tools), serverInfo: { name: 'fuzz', version: '1.0.0' }, store, holdSweepMs: 0 }));
+  // The gate's own sweep, run by hand: its timer is replaced by one that does nothing.
+  let sweep: (() => void) | undefined;
+  const timer = globalThis.setInterval;
+  globalThis.setInterval = ((run: () => void, ms?: number) => {
+    if (ms !== SWEEP_MS) return timer(run, ms);
+    sweep = run;
+    return timer(() => undefined, ms);
+  }) as typeof setInterval;
+  let assembled: Assembled;
+  try {
+    assembled = await startAssembled(assembleEnforcing(config, { ...createBuildBackend(tools), serverInfo: { name: 'fuzz', version: '1.0.0' }, store, holdSweepMs: SWEEP_MS }));
+  } finally {
+    globalThis.setInterval = timer;
+  }
+  check(sweep !== undefined, 'the gate has a hold sweep');
   const signIn = (who: Who, endpoint: 'mcp' | 'approver'): Promise<Principal> => assembled.runtime.authenticate(endpoint, `Bearer ${tokenOf(who, endpoint === 'mcp' ? MCP : APPROVER)}`);
-  return { assembled, store, ran, signIn, queue: assembled.handle.approvals, move: (ms: number) => void (wall += ms), now: () => wall };
+  const swept = async (): Promise<void> => {
+    sweep!();
+    await assembled.gate.sweepIdle();
+  };
+  return { assembled, store, ran, signIn, sweep: swept, read: new Set<string>(), queue: assembled.handle.approvals, move: (ms: number) => void (wall += ms), now: () => wall };
 }
 let world: Awaited<ReturnType<typeof startWorld>>;
 
@@ -344,30 +375,74 @@ function fits(answer: Answer, { status, body }: Outcome): boolean {
   return typeof body === 'function' ? (body as (value: unknown) => boolean)(value) : isDeepStrictEqual(value, body);
 }
 
-/** The state after `sent`, when some order of the requests explains every answer. */
-function explain(s: State, sent: readonly Sent[]): State | undefined {
-  if (sent.length === 0) return s;
+/** The `approval` and `dead_letter` records written since the last look. None may hold a token or an argument. */
+async function written(): Promise<Entry[]> {
+  const entries: Entry[] = [];
+  for await (const [key, { value }] of world.store.scan('evidence/')) {
+    const record = value as { phase: Entry['phase']; outcome: 'allow' | 'deny'; rulesFired: string[]; holdId: string | null; args?: unknown; approval?: { decision: string } };
+    if (world.read.has(key) || !['approval', 'dead_letter'].includes(record.phase)) continue;
+    world.read.add(key);
+    const text = JSON.stringify(record);
+    check(record.args === undefined && !text.includes(TOKEN) && !text.includes('-canary'), 'no record holds a token or an argument', record);
+    entries.push({ phase: record.phase, outcome: record.outcome, decision: record.approval?.decision, rules: record.rulesFired, holdId: record.holdId ?? undefined });
+  }
+  return entries;
+}
+
+/** `left` without one record that is as `want` says, which may leave the outcome or the hold open; undefined without one. */
+function without(left: readonly Entry[], want: Entry): Entry[] | undefined {
+  const at = left.findIndex(
+    (got) => got.phase === want.phase && got.decision === want.decision && isDeepStrictEqual(got.rules, want.rules) &&
+      (want.outcome === undefined || got.outcome === want.outcome) && (want.holdId === undefined || got.holdId === want.holdId),
+  );
+  return at < 0 ? undefined : left.filter((_, n) => n !== at);
+}
+
+/** The state after `sent`, when some order of the requests explains every answer and, with `records`, every record. */
+function explain(s: State, sent: readonly Sent[], records?: readonly Entry[]): State | undefined {
+  if (sent.length === 0) return records === undefined || records.length === 0 ? s : undefined;
   for (const one of sent) {
     for (const outcome of expected(s, one.request).filter((o) => fits(one.answer, o))) {
-      const end = explain(outcome.after, sent.filter((other) => other !== one));
+      const left = records === undefined || outcome.record === undefined ? records : without(records, outcome.record);
+      if (records !== undefined && left === undefined) continue;
+      const end = explain(outcome.after, sent.filter((other) => other !== one), left);
       if (end !== undefined) return end;
     }
   }
   return undefined;
 }
 
-/** Sends them all at once, and checks what came back and what ran. */
-async function together(c: ApproverCase, s: State, { together: asks, stagger: turns }: Extract<Step, { together: unknown }>): Promise<State> {
+/** Sends them all at once, and checks what came back, what ran and what was recorded. */
+async function together(c: ApproverCase, before: State, { together: asks, stagger: turns }: Extract<Step, { together: unknown }>): Promise<State> {
+  const s = sending(before);
   stagger = asks.length > 1 ? turns : undefined;
   const sent = await Promise.all(asks.map((ask) => send(c, s, ask)));
   await world.assembled.gate.runsIdle();
-  const after = explain(s, sent);
-  const told = (): unknown => sent.map(({ request, answer }) => ({ request: { ...request, body: request.body.toString('latin1') }, answer, allowed: expected(s, request).map(({ status, body }) => [status, body ?? '']) }));
-  check(after !== undefined, 'every answer is one the rules allow', after === undefined ? told() : undefined);
+  const records = await written();
+  const after = explain(s, sent, records);
+  const told = (): unknown => sent.map(({ request, answer }) => ({ request: { ...request, body: request.body.toString('latin1') }, answer, allowed: expected(s, request).map(({ status, body, record }) => [status, body ?? '', record ?? '']) }));
+  if (after === undefined) {
+    check(explain(s, sent) !== undefined, 'every answer is one the rules allow', told());
+    check(false, 'each decision and action leaves the record the documents name', { records, sent: told() });
+  }
   const holds = after.holds.map((hold) => ({ ...hold, running: false, executions: world.ran.filter((run) => run.holdId === hold.id).map((run) => run.executionId!) }));
   const right = holds.every((hold) => hold.executions.length === hold.runs.length) && world.ran.every(({ holdId, tool, args }) => holds.some((hold) => hold.id === holdId && hold.tool === tool && isDeepStrictEqual(args, hold.args)));
   check(right, 'the tool ran once for each approval and re-dispatch, with the arguments held', { ran: world.ran, runs: holds.map((hold) => hold.runs) });
   return { ...after, holds };
+}
+
+/**
+ * After a wait. A served gate sweeps every minute, so a hold past its expiry is met both before and after a sweep. A
+ * dead letter past its retention is met only after one: nothing is asked about the time between.
+ */
+async function waited(s: State, sweep: boolean): Promise<State> {
+  const { after, records } = swept(s);
+  if (!sweep && records.length === 0) return s;
+  await world.sweep();
+  const got = await written();
+  const left = records.reduce<readonly Entry[] | undefined>((rest, want) => rest && without(rest, want), got);
+  check(left?.length === 0, 'the sweep records the end of each retention, once', { got, expected: records });
+  return after;
 }
 
 /** Reads a list page by page, with another request after the first page. */
@@ -395,7 +470,7 @@ async function runCase(c: ApproverCase): Promise<void> {
   world = await startWorld(c.callers);
   const holds: Hold[] = [];
   for (const [n, hold] of c.holds.entries()) holds.push(await makeHold(hold, n));
-  let s: State = { holds, now: world.now(), gate: 'open', callers: c.callers, records: 0 };
+  let s: State = { holds, now: world.now(), gate: 'open', callers: c.callers };
   const open = (): void => {
     if (s.gate === 'late') world.move(10_000);
     if (s.gate === 'late') s = { ...s, gate: 'open' };
@@ -406,7 +481,7 @@ async function runCase(c: ApproverCase): Promise<void> {
     else if ('wait' in step) {
       open();
       world.move(step.wait);
-      s = { ...s, now: s.now + step.wait };
+      s = await waited({ ...s, now: s.now + step.wait }, step.sweep === true);
     } else if (s.gate !== 'closing') {
       open();
       if (step.gate === 'closing') world.assembled.gate.startClosing();
@@ -418,15 +493,14 @@ async function runCase(c: ApproverCase): Promise<void> {
       s = { ...s, gate: step.gate };
     }
   }
-  // What each hold came to, asked by someone the case knows nothing of; and one record for each decision and action.
+  // What each hold came to, asked by someone the case knows nothing of; and no record but those looked at.
   for (const hold of s.holds) {
     const who = outsider(hold, hold.roles[0]!);
     const view = await world.queue.get(await world.signIn(who, 'approver'), hold.id);
     check(view?.status === (mayDecide(s, who, hold) ? hold.status : undefined), 'each hold stands where the decisions put it', { view, hold });
   }
-  let records = 0;
-  for await (const [, entry] of world.store.scan('evidence/')) if (['approval', 'dead_letter'].includes((entry.value as { phase?: string }).phase ?? '')) records += 1;
-  check(records === s.records, 'every decision and action is recorded once, refused ones too', { records, expected: s.records });
+  const more = await written();
+  check(more.length === 0, 'every decision and action is recorded once, refused ones too', more);
   await world.assembled.handle.destroy();
 }
 

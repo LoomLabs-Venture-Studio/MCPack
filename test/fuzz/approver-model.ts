@@ -1,7 +1,8 @@
 /**
- * What the approver API must answer (22-4, target B), written from docs/approvals.md, docs/contracts.md §6 and §7, and
- * ADR-003 §5.2 (rule AR) and §5.10 (dead letters), not from `src/`. The state is a list of holds; {@link expected}
- * gives every answer the text allows to one request, each with the state after it.
+ * What the approver API must answer (22-4, target B), written from docs/approvals.md, docs/contracts.md §6 and §7,
+ * ADR-003 §5.2 (rule AR) and §5.10 (dead letters), and, for the records, docs/evidence.md and docs/evidence-rules.md,
+ * not from `src/`. The state is a list of holds; {@link expected} gives every answer the text allows to one request,
+ * each with the state after it and the record it leaves.
  *
  * Where several refusals apply and the text names no order, any of them is accepted. What isn't loose: a hold this
  * principal may not see is `not_found`, a decision with a reason against it changes nothing, and a hold is decided once.
@@ -40,6 +41,12 @@ export interface Hold {
   readonly actions: readonly { readonly who: Who; readonly action: string; readonly at: number; readonly run?: number }[];
   /** A run started at this very moment: whoever looks may see it still going. */
   readonly running: boolean;
+  /** When the dead letter's retention ends, from when its latest run became uncertain. */
+  readonly until?: number;
+  /** The retention ended and the sweep deleted the request. */
+  readonly deleted?: boolean;
+  /** The request was kept when the requests now being answered were sent. */
+  readonly keptAtSend?: boolean;
 }
 export interface State {
   readonly holds: readonly Hold[];
@@ -48,8 +55,19 @@ export interface State {
   readonly gate: 'open' | 'late' | 'closing';
   /** What `config.callerStatus` says of every caller. */
   readonly callers: 'active' | 'inactive' | 'unknown';
-  /** Evidence records of decisions and actions, refused ones included. */
-  readonly records: number;
+}
+
+/** What is compared of an `approval` or `dead_letter` record. */
+export interface Entry {
+  readonly phase: 'approval' | 'dead_letter';
+  /** Left out where no document says. */
+  readonly outcome?: 'allow' | 'deny';
+  /** The decision or action; the sweep's record has none. */
+  readonly decision?: string | undefined;
+  /** The main rule first. */
+  readonly rules: readonly string[];
+  /** Left out where the gate knows no hold, or no dead letter, by the ID asked for. */
+  readonly holdId?: string | undefined;
 }
 
 export interface Request extends Readonly<Record<'via' | 'method' | 'target' | 'host' | 'origin' | 'type', string>> {
@@ -64,9 +82,13 @@ export interface Outcome {
   /** The JSON of the answer, or a test of it. */
   readonly body: unknown;
   readonly after: State;
+  /** The one record it leaves; none without. */
+  readonly record?: Entry;
 }
 
 const DAY = 24 * 3600 * 1000;
+/** `deadLetter.retentionDays`, 7 by default; no rulebook here sets it. */
+const RETENTION = 7 * DAY;
 /** The size limit of every listener here: an attestation of 4 KiB fits. */
 export const LIMIT = 6_000;
 const NAMESPACES: Readonly<Record<string, string>> = { 'https://one.test.invalid': 'a', 'https://two.test.invalid': 'b', 'https://three.test.invalid': 'a' };
@@ -80,11 +102,11 @@ const samePerson = (a: Who, b: Who): boolean => a.issuer === b.issuer && a.perso
 const sameActor = (a: Who, b: Who): boolean => samePerson(a, b) && a.role === b.role;
 
 /** Rule 4: one person, one issuer and subject (a hop without an issuer takes its token's), one client, or no way to tell. */
-function overlap(a: Who, b: Who): boolean {
+function overlap(a: Who, b: Who): 'self_approval' | 'identity_ambiguous' | undefined {
   const members = (w: Who): string[] => [w, ...w.hops].map((m) => `${m.issuer ?? w.issuer} ${m.subject}`);
   const unsure = (x: Who, y: Who): boolean => x.hops.some((hop) => hop.issuer === undefined && [y, ...y.hops].some((m) => m.subject === hop.subject));
-  if (samePerson(a, b) || a.client === b.client || members(a).some((m) => members(b).includes(m))) return true;
-  return a.issuer !== b.issuer && (unsure(a, b) || unsure(b, a));
+  if (samePerson(a, b) || a.client === b.client || members(a).some((m) => members(b).includes(m))) return 'self_approval';
+  return a.issuer !== b.issuer && (unsure(a, b) || unsure(b, a)) ? 'identity_ambiguous' : undefined;
 }
 
 const known = (s: State, hold: Hold | undefined): hold is Hold => hold !== undefined && s.now < hold.goneAt;
@@ -108,7 +130,7 @@ function isHoldView(view: unknown, hold: Hold, who: Who): boolean {
   const waits = view.status === 'pending';
   const { at, ...decided } = (shown.decided ?? {}) as Json;
   const want = {
-    holdId: hold.id, kind: hold.kind, tool: hold.tool, statementDigest: hold.digest, selfApproval: overlap(who, hold.caller),
+    holdId: hold.id, kind: hold.kind, tool: hold.tool, statementDigest: hold.digest, selfApproval: overlap(who, hold.caller) !== undefined,
     status: view.status,
     ...(waits ? { requester: requester(hold.caller) } : {}),
     ...(waits && hold.kind === 'call' ? { request: { tool: hold.tool, args: hold.args } } : {}),
@@ -129,8 +151,9 @@ function isDeadLetterView(view: unknown, hold: Hold): boolean {
   const runs = (view.executions as Json[]).map(({ id, outcome }) => ({ id, end: String(outcome).startsWith('settled') ? 'settled' : outcome }));
   return (
     view.holdId === hold.id && view.tool === hold.tool && view.statementDigest === hold.digest && statusesOf(hold).includes(String(view.status)) &&
-    // The request, the caller and the key stay while it is a dead letter or runs again, and go with the last settlement.
-    kept === ['uncertain', 'executing'].includes(String(view.status)) && kept === (view.idempotencyKey !== undefined) &&
+    // The request, the caller and the key stay while it is a dead letter or runs again, and go with the last settlement
+    // or at the end of the retention.
+    kept === (hold.deleted !== true && ['uncertain', 'executing'].includes(String(view.status))) && kept === (view.idempotencyKey !== undefined) &&
     (!kept || isDeepStrictEqual([view.request, view.caller], [{ tool: hold.tool, args: hold.args }, requester(hold.caller)])) &&
     (hold.running || isDeepStrictEqual(runs, hold.runs.map((end, n) => ({ id: hold.executions[n], end }))))
   );
@@ -160,59 +183,82 @@ function isPage(s: State, route: string, who: Who, value: unknown, page: { statu
 
 // ─── Decisions and actions ─────────────────────────────────────────────────────
 
-const change = (s: State, hold: Hold, to: Partial<Hold>): State => ({ ...s, records: s.records + 1, holds: s.holds.map((h) => (h === hold ? { ...h, ...to } : h)) });
+const change = (s: State, hold: Hold, to: Partial<Hold>): State => ({ ...s, holds: s.holds.map((h) => (h === hold ? { ...h, ...to } : h)) });
 const ended = (s: State, hold: Hold): Partial<Hold> => ({ goneAt: Math.max(s.now, hold.expiresAt) + DAY });
-const refused = (s: State, status: number, reason: string, after = { ...s, records: s.records + 1 }): Outcome => ({ status, body: { ok: false, reason }, after });
 const error = (s: State, status: number, text: string): Outcome => ({ status, body: { error: text }, after: s });
 /** The listener's own refusals: the docs name the status, and say that the body is `{"error":"…"}`. */
 const other = (s: State, status: number): Outcome => ({ status, body: (value: unknown) => isObject(value) && /^[a-z_]+$/.test(String(value.error)) && Object.keys(value).length === 1, after: s });
 
-function attestation(s: State, value: unknown): Outcome[] {
+/** The record of one decision or action: `deny` for a denial and for what is refused, `allow` for what is taken. */
+type Note = (outcome: 'allow' | 'deny', ...rules: string[]) => Entry;
+/** A refusal of the approval queue: its answer, and the record naming the rule. */
+const refused = (s: State, status: number, reason: string, record: Entry, after = s): Outcome => ({ status, body: { ok: false, reason }, after, record });
+
+function attestation(s: State, value: unknown, note: Note, family: string): Outcome[] {
   if (value === undefined || (typeof value === 'string' && /^[\w-]{1,4096}$/.test(value))) return [];
-  return [typeof value === 'string' && /^[\w-]+$/.test(value) ? refused(s, 413, 'attestation_too_large') : refused(s, 400, 'attestation_invalid')];
+  const [status, reason] = typeof value === 'string' && /^[\w-]+$/.test(value) ? [413, 'attestation_too_large'] as const : [400, 'attestation_invalid'] as const;
+  return [refused(s, status, reason, note('deny', `${family}.${reason}`))];
 }
 
 /** The run that an approval or a re-dispatch starts, unless the caller-status hook stands against it. */
-function run(s: State, hold: Hold, to: Partial<Hold>, inactive: Outcome): Outcome {
-  if (s.callers === 'unknown') return refused(s, 503, 'caller_check_unavailable');
+function run(s: State, hold: Hold, to: Partial<Hold>, inactive: Outcome, note: Note, rule: string): Outcome {
+  if (s.callers === 'unknown') return refused(s, 503, 'caller_check_unavailable', note('deny', 'caller.check_unavailable'));
   if (s.callers === 'inactive') return inactive;
   const end = hold.ends[Math.min(hold.runs.length, hold.ends.length - 1)]!;
-  const after = change(s, hold, { ...to, status: end, runs: [...hold.runs, end], running: true, ...(end === 'completed' ? ended(s, hold) : {}) });
-  return { status: 200, body: (value: unknown) => isObject(value) && isDeepStrictEqual({ ...value, newExecutionId: undefined }, { ok: true, status: 'executing', newExecutionId: undefined }), after };
+  const after = change(s, hold, { ...to, status: end, runs: [...hold.runs, end], running: true, ...(end === 'completed' ? ended(s, hold) : { until: s.now + RETENTION }) });
+  return { status: 200, body: (value: unknown) => isObject(value) && isDeepStrictEqual({ ...value, newExecutionId: undefined }, { ok: true, status: 'executing', newExecutionId: undefined }), after, record: note('allow', rule) };
+}
+
+/** Why this principal gets `not_found` for a hold it can't see. The documents name no order, so each that applies. */
+function unseen(s: State, who: Who, hold: Hold | undefined, roles: readonly string[] | undefined, note: Note, family: string): Outcome[] {
+  if (!known(s, hold) || roles === undefined) return [refused(s, 404, 'not_found', { ...note('deny', `${family}.unknown_hold`), holdId: undefined })];
+  return [
+    ...(sameTenant(who, hold.caller) ? [] : [refused(s, 404, 'not_found', note('deny', `${family}.tenant`))]),
+    ...(roles.includes(who.role) ? [] : [refused(s, 404, 'not_found', note('deny', `${family}.role`))]),
+  ];
 }
 
 function decide(s: State, hold: Hold | undefined, who: Who, body: Json): Outcome[] {
+  // The same hold, for where the check below has narrowed `hold` away.
+  const asked = hold;
   const wellFormed = Object.keys(body).every((key) => ['decision', 'statementDigest', 'attestation'].includes(key)) && ['approve', 'deny'].includes(body.decision as string);
   // A closing copy, or a late clock, answers before the hold is read, so the same for every hold.
   if (s.gate === 'closing') return [error(s, 503, 'journal_unavailable'), ...(wellFormed ? [] : [error(s, 400, 'invalid_request')])];
   if (!wellFormed) return [error(s, 400, 'invalid_request')];
-  if (s.gate === 'late') return [refused(s, 503, 'clock_unavailable')];
   const decision = body.decision as 'approve' | 'deny';
+  const note: Note = (outcome, ...rules) => ({ phase: 'approval', outcome, decision, rules, holdId: hold?.id });
+  if (s.gate === 'late') return [refused(s, 503, 'clock_unavailable', { ...note('deny', 'approval.clock_unavailable'), holdId: undefined })];
   const against = typeof body.statementDigest === 'string' ? [] : [error(s, 400, 'invalid_request')];
-  if (!mayDecide(s, who, hold)) return [...against, refused(s, 404, 'not_found')];
-  against.push(...attestation(s, body.attestation));
-  if (decision === 'approve' && overlap(who, hold.caller)) against.push(refused(s, 403, 'self_approval'));
+  if (!mayDecide(s, who, hold)) return [...against, ...unseen(s, who, asked, asked?.roles, note, 'approval')];
+  against.push(...attestation(s, body.attestation, note, 'approval'));
+  const self = overlap(who, hold.caller);
+  if (decision === 'approve' && self !== undefined) against.push(refused(s, 403, 'self_approval', note('deny', `approval.${self}`)));
   if (hold.decisions.some((d) => d.decision === decision && sameActor(d.who, who))) {
     // The same decision again: where the hold stands now, and no second record.
     against.push(...statusesOf(hold).map((status) => ({ status: 200, body: { ok: true, status, ...(hold.refusal === undefined ? {} : { refusal: hold.refusal }) }, after: s })));
   } else if (hold.status !== 'pending' || hold.decisions.some((d) => d.who.role === who.role)) {
-    against.push(refused(s, 409, 'already_decided'), ...(hold.status === 'expired' ? [refused(s, 410, 'expired')] : []));
+    // For a hold that expired both are documented: it is no longer pending, and the decision came after its expiry.
+    against.push(refused(s, 409, 'already_decided', note('deny', 'approval.already_decided')), ...(hold.status === 'expired' ? [refused(s, 410, 'expired', note('deny', 'approval.expired'))] : []));
   } else if (s.now >= hold.expiresAt) {
-    against.push(refused(s, 410, 'expired', change(s, hold, { status: 'expired', ...ended(s, hold) })));
+    against.push(refused(s, 410, 'expired', note('deny', 'approval.expired'), change(s, hold, { status: 'expired', ...ended(s, hold) })));
   } else if (body.statementDigest !== hold.digest) {
-    against.push(refused(s, 409, 'stale_statement'));
+    against.push(refused(s, 409, 'stale_statement', note('deny', 'approval.stale_statement')));
   }
   if (against.length > 0) return against;
 
   const decisions = [...hold.decisions, { who, decision }];
-  const done = (status: string, refusal?: string): Outcome => ({
+  const done = (status: string, record: Entry, refusal?: string): Outcome => ({
     status: 200,
     body: { ok: true, status, ...(refusal === undefined ? {} : { refusal }) },
     after: change(s, hold, { status, decisions, ...(refusal === undefined ? {} : { refusal }), ...(status === 'pending' ? {} : ended(s, hold)) }),
+    record,
   });
-  if (decision === 'deny') return [done('denied')];
-  if (hold.kind === 'plan') return [done(hold.roles.every((role) => decisions.some((d) => d.who.role === role)) ? 'approved' : 'pending')];
-  return [run(s, hold, { decisions }, done('refused', 'caller_inactive'))];
+  if (decision === 'deny') return [done('denied', note('deny', 'approval.denied'))];
+  if (hold.kind === 'plan') {
+    return [hold.roles.every((role) => decisions.some((d) => d.who.role === role)) ? done('approved', note('allow', 'approval.approved')) : done('pending', note('allow', 'approval.approved_partly'))];
+  }
+  // The approval is recorded also when the run's own checks then refuse the run.
+  return [run(s, hold, { decisions }, done('refused', note('allow', 'approval.approved'), 'caller_inactive'), note, 'approval.approved')];
 }
 
 const REFERENCE = /^[A-Za-z0-9._:/-]{1,256}$/;
@@ -221,6 +267,7 @@ const FIELDS: Readonly<Record<string, readonly string[]>> = { settle_done: ['res
 export const PROOF = 'upstream/no-effect';
 
 function act(s: State, hold: Hold | undefined, who: Who, body: Json): Outcome[] {
+  const asked = hold;
   const { action, executionId, resultRef, proofRef, reason } = body as Readonly<Record<string, string | undefined>>;
   const fields = typeof action === 'string' && Object.hasOwn(FIELDS, action) ? ['action', 'executionId', 'statementDigest', 'attestation', ...FIELDS[action]!] : [];
   const wellFormed =
@@ -228,41 +275,75 @@ function act(s: State, hold: Hold | undefined, who: Who, body: Json): Outcome[] 
     [resultRef, proofRef].every((ref) => ref === undefined || (typeof ref === 'string' && REFERENCE.test(ref))) && (reason === undefined || typeof reason === 'string');
   if (s.gate === 'closing') return [error(s, 503, 'journal_unavailable'), ...(wellFormed ? [] : [error(s, 400, 'invalid_request')])];
   if (!wellFormed) return [error(s, 400, 'invalid_request')];
-  if (s.gate === 'late') return [refused(s, 503, 'clock_unavailable')];
+  const note: Note = (outcome, ...rules) => ({ phase: 'dead_letter', outcome, decision: action, rules, holdId: hold?.id });
+  if (s.gate === 'late') return [refused(s, 503, 'clock_unavailable', { ...note('deny', 'dead_letter.clock_unavailable'), holdId: undefined })];
   const against = typeof body.statementDigest === 'string' ? [] : [error(s, 400, 'invalid_request')];
-  if (!mayOperate(s, who, hold)) return [...against, refused(s, 404, 'not_found')];
-  against.push(...attestation(s, body.attestation));
-  if (overlap(who, hold.caller)) against.push(refused(s, 403, 'self_approval'));
+  const wasUncertain = known(s, hold) && (hold.runs[0] === 'uncertain' || hold.runs[0] === 'settled');
+  // A first run of this very moment may not be a dead letter yet.
+  const notYet = hold?.running === true && hold.runs.length === 1 ? unseen(s, who, asked, undefined, note, 'dead_letter') : [];
+  if (!mayOperate(s, who, hold)) return [...against, ...notYet, ...unseen(s, who, asked, wasUncertain ? (asked!.tool === 'pay' ? ['ops', 'ops-lead'] : []) : undefined, note, 'dead_letter')];
+  against.push(...notYet, ...attestation(s, body.attestation, note, 'dead_letter'));
+  const self = overlap(who, hold.caller);
+  if (self !== undefined) against.push(refused(s, 403, 'self_approval', note('deny', `dead_letter.${self}`)));
   const at = hold.executions.indexOf(executionId);
   const latest = at === hold.runs.length - 1;
   const before = hold.actions.find((a) => a.action === action && a.at === at && sameActor(a.who, who));
+  const stale = (why: 'stale_execution' | 'already_decided'): Outcome => refused(s, 409, why, note('deny', `dead_letter.${why}`));
   if (before !== undefined) {
     const again = before.run === undefined ? {} : { newExecutionId: hold.executions[before.run] };
     const same = (status: string) => (value: unknown): boolean => isDeepStrictEqual(value, { ok: true, status, ...again }) || (before.run !== undefined && hold.running);
     against.push(...statusesOf(hold).map((status) => ({ status: 200, body: same(status), after: s })));
   } else if (hold.runs[at] !== 'uncertain' || (action === 'redispatch' && !latest)) {
-    against.push(refused(s, 409, 'stale_execution'), refused(s, 409, 'already_decided'));
-  } else if (body.statementDigest !== hold.digest) {
-    against.push(refused(s, 409, 'stale_statement'));
+    // docs/evidence-rules.md: unknown, still running, or (a run-again) not the latest is stale; finished or settled is decided.
+    const finished = at >= 0 && hold.runs[at] !== 'uncertain';
+    const unfit = !finished || (action === 'redispatch' && !latest) || (latest && hold.running);
+    if (unfit) against.push(stale('stale_execution'));
+    // A settled earlier run named for a run-again is both, and so is a run of this moment: the text names no order.
+    if (finished) against.push(stale('already_decided'));
+  } else {
+    if (body.statementDigest !== hold.digest) against.push(refused(s, 409, 'stale_statement', note('deny', 'dead_letter.stale_statement')));
+    if (action === 'redispatch' && hold.deleted === true) against.push(refused(s, 410, 'request_deleted', note('deny', 'dead_letter.request_deleted')));
   }
   const written = reason !== undefined && reason.trim() !== '' && reason.length <= 500;
-  // A proof is checked with the stored request's key, so it counts only while that is kept: until the hold is final.
-  const proven = proofRef === PROOF && (hold.status === 'uncertain' || hold.running);
-  const override = refused(s, 403, 'override_required');
-  const needsOverride = action === 'settle_not_done' && !(who.role === 'ops-lead' && written);
-  if (needsOverride && !proven) against.push(override);
-  if (against.length > 0) return against;
+  // A proof is checked with the stored request's key, so it counts while that is kept. Among requests sent together it
+  // counts when the request was kept as they were sent, whichever of them then deleted it; and it may be gone by then.
+  const kept = hold.deleted !== true && hold.status === 'uncertain' && !hold.running;
+  const proofs = proofRef !== PROOF ? [false] : kept ? [true] : hold.running || hold.keptAtSend === true ? [true, false] : [false];
+  const overrides = action === 'settle_not_done' && !(who.role === 'ops-lead' && written);
+  const override = refused(s, 403, 'override_required', note('deny', 'dead_letter.override_required'));
+  const needed = overrides && proofs.includes(false) ? [override] : [];
+  if (against.length > 0) return [...against, ...needed];
 
   const actions = [...hold.actions, { who, action: action!, at, ...(action === 'redispatch' ? { run: hold.runs.length } : {}) }];
   if (action === 'redispatch') {
-    return [run(s, hold, { actions }, { status: 200, body: { ok: true, status: 'uncertain', refusal: 'caller_inactive' }, after: change(s, hold, {}) })];
+    const inactive: Outcome = { status: 200, body: { ok: true, status: 'uncertain', refusal: 'caller_inactive' }, after: s, record: note('deny', 'hold.caller_inactive', 'caller.inactive') };
+    return [run(s, hold, { actions }, inactive, note, 'dead_letter.redispatched')];
   }
   // An earlier run's settlement leaves the hold where its latest run put it.
   const status = action === 'settle_done' ? 'completed' : 'not_done';
   const after = change(s, hold, { actions, runs: hold.runs.map((end, n) => (n === at ? 'settled' : end)), ...(latest ? { status, ...ended(s, hold) } : {}) });
-  const settled = (latest ? [status] : statusesOf(hold)).map((now) => ({ status: 200, body: { ok: true, status: now }, after }));
-  // While the later run goes on, the request may be gone by the time the proof is checked.
-  return needsOverride && hold.running ? [...settled, override] : settled;
+  const settled = (...rules: string[]): Outcome[] => (latest ? [status] : statusesOf(hold)).map((now) => ({ status: 200, body: { ok: true, status: now }, after, record: note('allow', ...rules) }));
+  if (action === 'settle_done') return settled('dead_letter.settled_done');
+  return proofs.flatMap((counts) => (counts ? settled('dead_letter.settled_not_done', 'dead_letter.proof_verified') : overrides ? [override] : settled('dead_letter.settled_not_done', 'dead_letter.override')));
+}
+
+// ─── Time ──────────────────────────────────────────────────────────────────────
+
+/** `s` as the requests sent now find it. */
+export const sending = (s: State): State => ({ ...s, holds: s.holds.map((h) => ({ ...h, keptAtSend: h.status === 'uncertain' && h.deleted !== true })) });
+
+/** After the gate's sweep: holds past their time are expired, and dead letters past their retention lose the request. */
+export function swept(s: State): { readonly after: State; readonly records: readonly Entry[] } {
+  const records: Entry[] = [];
+  const holds = s.holds.map((hold): Hold => {
+    if (!known(s, hold)) return hold;
+    if (hold.status === 'pending' && s.now >= hold.expiresAt) return { ...hold, status: 'expired', ...ended(s, hold) };
+    if (hold.status !== 'uncertain' || hold.deleted === true || s.now < hold.until!) return hold;
+    // No document says what outcome the sweep's record has.
+    records.push({ phase: 'dead_letter', rules: ['dead_letter.retention_ended'], holdId: hold.id });
+    return { ...hold, deleted: true, ...ended(s, hold) };
+  });
+  return { after: { ...s, holds }, records };
 }
 
 // ─── A request ─────────────────────────────────────────────────────────────────

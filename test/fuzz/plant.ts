@@ -51,7 +51,8 @@ const FAULTS: readonly Fault[] = [
   { name: "cursor: a dead letters' page skips to the end", file: 'approver/routes', from: 'queue.deadLetters(principal, page)', to: "queue.deadLetters(principal, page.cursor === undefined ? page : { cursor: '~' })", found: /a hold that was there all along/ },
   { name: 'closing: a closed gate answers 409', file: 'approver/routes', from: 'journalUnavailable: jsonAnswer(503,', to: 'journalUnavailable: jsonAnswer(409,', found: ALLOWED },
   { name: 'path: an ID is percent-decoded', file: 'approver/routes', from: 'const holdId = parts[3]!;', to: 'const holdId = decodeURIComponent(parts[3]!).trim();', found: ALLOWED },
-  { name: 'twice: a decision is made two times', file: 'approver/listener', from: '// 6. The route.', to: "if (match.route.name === 'decision') await runRoute(input.queue, principal, match.route, body);", found: /recorded once|is one the rules allow/ },
+  { name: 'twice: a decision is made two times', file: 'approver/listener', from: '// 6. The route.', to: "if (match.route.name === 'decision') await runRoute(input.queue, principal, match.route, body);", found: /recorded once|leaves the record|is one the rules allow/ },
+  { name: 'evidence: a refused attempt is recorded as allowed', file: 'approvals/queue', from: "ctx.decisionId, ctx.now, 'deny', [rule], approval);", to: "ctx.decisionId, ctx.now, 'allow', [rule], approval);", found: /leaves the record/ },
   { name: 'cookie: a token in a cookie signs in', file: 'approver/listener', from: 'await authenticate(req.headers.authorization)', to: "await authenticate(req.headers.authorization ?? req.headers.cookie?.replace(/^token=/, 'Bearer '))", found: ALLOWED },
   { name: 'browser: an Origin passes on the socket', file: 'approver/listener', from: '} else if (req.headers.origin !== undefined) {', to: '} else if (false) {', found: ALLOWED },
 ];
