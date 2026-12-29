@@ -222,7 +222,7 @@ Each PR has its docs and CHANGELOG lines, the lead's review and one QA pass. Cos
 
 Every finding becomes a saved case that runs from then on.
 
-**Time budget:** on each pull request a fixed seed and the saved cases, counted in cases and not in minutes, aimed at 3 minutes (job limit 15). Weekly, 60 minutes with a new seed. On the release candidate, 4 hours with a new seed.
+**Time budget:** on each pull request a fixed seed and the saved cases, counted in cases and not in minutes, aimed at 3 minutes (job limit 15). Weekly, 60 minutes with a new seed, and on the release candidate, 4 hours with a new seed: run by the lead on our own machines, not by GitHub, because a public log would show how to replay a fault before it is fixed.
 
 ## 7. The release, step by step
 
