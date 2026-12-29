@@ -242,7 +242,7 @@ Every finding becomes a saved case that runs from then on.
 12. **Publish the GitHub release** for `v2.0.0`. That deploys the docs. Check that the home, migration, limits and contracts pages load and that nothing says "in progress".
 13. **Close:** check that the 1.1.x end date in `SECURITY.md` is six months from the real release day; `STATE.md`, `ROADMAP.md`, `PLAYBOOK.md`; the milestone.
 
-**First use of the npm setup.** npm drops a new trusted-publisher entry that hasn't published within 2 days, so the board makes it on the day of step 9. Staging needs npm 11.15 or later, which Node 22 doesn't bring, so the job installs it. `mcpack-oidc` isn't on npm yet: staging a new package shows a public placeholder `0.0.0-stage` until it is approved, and PR 3 settles who makes that first upload. (npm's docs, read 2026-12-27; none of it tried yet.)
+**First use of the npm setup.** `22-NPM-RELEASE.md` has it step by step: the setup, release day, a second run, failures, and who makes the first upload of `mcpack-oidc`. It replaces what stood here and lists where npm's rules differ from this plan. In step 9 the lead checks the files that GitHub built, and the board compares their SHASUM on npmjs.com: downloading from staging needs a signed-in account.
 
 **Don't publish from a Mac.** `prepublishOnly` runs the whole test suite, and 19 of its tests fail on macOS though they pass on Linux.
 
