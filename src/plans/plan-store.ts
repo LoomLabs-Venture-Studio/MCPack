@@ -55,6 +55,7 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
+import { isLost, notWritten } from '../session/over-time.js';
 import { buildCallerEvidence, buildHoldEvent, commitDenied, committedBytesOf, fitRecord, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
@@ -458,8 +459,12 @@ export function admissionKeyOfPerson(person: KeyedDigest, prefix: string = USER_
  * after the reset is never below `to`. The admission records' open-plan
  * entries and pending-hold instants in that range move to `to` too, so a
  * person's open plans and pending holds are counted as they were at the
- * mark. Each write expects the version read; one that conflicts is left.
- * Resolves with the plans changed.
+ * mark. Each write expects the version read; one that is lost is left: only
+ * another copy that performs the same reset can have changed the record, and
+ * it moved the same times to the same `to`. Resolves with the plans changed.
+ *
+ * @throws When a write ends in any other way: the plan would be usable again
+ *   after the reset, so the start stops, and the next one goes on.
  *
  * @since v2.0 (Phase 19)
  */
@@ -489,6 +494,7 @@ export async function expirePlansAtReset(store: StateStore, range: { readonly ma
   let changed = 0;
   for (const [index, [key, version, value]] of writes.entries()) {
     const committed = await store.commit({ expect: { [key]: version }, put: { [key]: value } });
+    if (!committed.ok && !isLost(committed.conflict)) throw new Error(notWritten('a plan or a count of plans', committed.conflict));
     if (committed.ok && index < plans) changed += 1;
   }
   return changed;

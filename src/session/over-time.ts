@@ -123,7 +123,8 @@ async function inBatches(changes: readonly Change[], commit: (batch: Change) => 
   }
 }
 
-const isLost = (conflict: string): boolean => conflict.startsWith('version:') || conflict === 'cross_copy';
+/** Whether another batch changed something that this one expected. */
+export const isLost = (conflict: string): boolean => conflict.startsWith('version:') || conflict === 'cross_copy';
 
 /** What the sweep of sessions needs of the sweep duty (`SweepOptions` in src/holds/hold-store.ts). */
 export interface SessionSweepOptions {
@@ -184,7 +185,8 @@ const FELL_WITH_EARLIER = 'earlier_batch_lost';
  *
  * `version:<the request>` means that another copy has processed the request. The journal gives the same answer when an
  * earlier queued batch of this copy was lost: every batch of a reset expects the request, so they fall together
- * (D-19-09's cascade). The request then still waits, and nobody may have made what fell: `earlier_batch_lost`.
+ * (D-19-09's cascade), and nobody may have made what fell. Since every batch of a reset is committed through here, none
+ * is queued behind another. Should it happen all the same, the request still waits: `earlier_batch_lost`.
  *
  * @since v2.0 (Phase 21)
  */
@@ -199,6 +201,40 @@ export async function commitAtReset(store: StateStore, batch: CommitBatch, guard
   if (done.ok || done.conflict !== `version:${guard.key}`) return done;
   const request = await store.get(guard.key, { fresh: true });
   return request?.version === guard.version ? { ok: false, conflict: FELL_WITH_EARLIER } : done;
+}
+
+/** The journal won't take the record itself, now or at the next start. */
+const OF_THE_RECORD: ReadonlySet<string> = new Set(['record_invalid', 'record_too_large', 'batch_too_large']);
+
+/**
+ * {@link commitAtReset} for the hold sweep and the plans' expiry at a clock reset. They write one batch for each hold or
+ * plan, without commit options, and pass over one that isn't written. That is right for a lost one: it has ended before
+ * the next is sent, so only another copy that performs the same reset can have changed that hold or plan, in the same
+ * way. The sweep also leaves a hold whose record the journal won't take, as it always does: a start that refused for it
+ * would refuse for good. After a batch that failed, or isn't known to be on disk in time, nothing more is sent, and
+ * `check` throws: the start stops, and the next one goes on.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function commitsAtReset(store: StateStore, guard: ResetGuard): { readonly commit: (batch: CommitBatch) => Promise<CommitResult>; readonly check: () => void } {
+  let stopped: { readonly error: unknown } | undefined;
+  const check = (): void => {
+    if (stopped !== undefined) throw stopped.error;
+  };
+  return {
+    check,
+    async commit(batch) {
+      check();
+      try {
+        const done = await commitAtReset(store, batch, guard);
+        if (done.ok || isLost(done.conflict) || OF_THE_RECORD.has(done.conflict)) return done;
+        throw new Error(notWritten('a batch of plans or holds', done.conflict));
+      } catch (error: unknown) {
+        stopped = { error };
+        throw error;
+      }
+    },
+  };
 }
 
 /** Why {@link commitAtReset} didn't write `what`, for the refusal of the start. */

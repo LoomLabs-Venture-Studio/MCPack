@@ -48,7 +48,7 @@ import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
 import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
-import { hasSessions, lowerSessions, sweepSessions } from './session/over-time.js';
+import { commitsAtReset, hasSessions, lowerSessions, sweepSessions } from './session/over-time.js';
 import type { ResetGuard, UnreadableSessions } from './session/over-time.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
@@ -445,7 +445,8 @@ export interface Gate {
    * Then, when the journal holds sessions (21C contracts §6.4): every stored
    * answer is lowered ({@link lowerAnswers}), and after that every session
    * ({@link lowerSessions}), so a start that stops in between never leaves an
-   * answer that outlives its session. Rejects when the journal refuses that.
+   * answer that outlives its session. Each batch has ended before the next is
+   * sent. Rejects when one failed, or isn't known to be on disk in time.
    * `log`: the operator's, for a reset that takes long.
    */
   expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: ResetGuard; readonly log?: (line: string) => void }): Promise<number>;
@@ -710,8 +711,8 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 
 /**
  * `store`, with each batch passed through `change` as it is committed: the
- * clock records' retry rides the next batch (D-19-18), and the clock reset's
- * sweep guards every batch with the request's version (19-14). Keeps the
+ * clock records' retry rides the next batch (D-19-18). The clock reset's sweep
+ * commits through `commitsAtReset` and takes the rest from here. Keeps the
  * store's gate clock, which the gate and `notAfter` read.
  *
  * Exported for tests only; never part of the public API.
@@ -1680,12 +1681,14 @@ export function createGate(opts: GateOptions): Gate {
     },
     async expireAtMark({ mark, to, guard, log }) {
       // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
-      const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
+      const { commit, check } = commitsAtReset(store, guard);
+      const guarded: StateStore = { ...changingBatches(store, (batch) => batch), commit };
       // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07). Without
       // the sweep duty's fence (19-FIX-duties I-2): it runs before the duties start, and the request's version guards it.
       const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep({ loweredFrom: mark });
       sweepCounts.sweeps += 1;
       countSweep(report);
+      check(); // The sweep counts an error and goes on.
       const expired = report.expired + (await expirePlansAtReset(guarded, { mark, to }));
       if (await hasSessions(store)) {
         await lowerAnswers(store, { mark, to }, guard);

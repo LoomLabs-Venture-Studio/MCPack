@@ -35,9 +35,9 @@ import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js'
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { changingBatches, createGate } from '../src/gate.js';
-import { holdKeyOf } from '../src/holds/hold-store.js';
+import { holdKeyOf, resultKeyOf } from '../src/holds/hold-store.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
-import { createFileOps } from '../src/journal/fileops.js';
+import { createFileOps, nodeRawFs } from '../src/journal/fileops.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from '../src/journal/file-store.js';
 import { encodeBatch, HEADER_BYTES, type BatchHeader, type JournalRecord } from '../src/journal/format.js';
 import { JournalDamagedError, recover } from '../src/journal/recover.js';
@@ -930,6 +930,138 @@ describe('CL-4: one reset request is processed exactly once', () => {
     await a!.stop();
     await b!.stop();
     expect((await clockRecords(d.path)).filter((r) => r.clock.event === 'reset')).toHaveLength(1);
+  });
+});
+
+describe('a clock reset on a disk that stalls: what had expired stays expired', () => {
+  const TO = T0 + HOUR;
+  /** Three plans, or three plans that wait for an approver, all expired a day later; two copies in the alarm, and the request. */
+  async function expired(what: 'plans' | 'holds', raw?: RawFs) {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    // The same durable wait for every copy (it is in the fingerprint), long enough for a slow machine to declare in.
+    const durableWaitTimeoutMs = 500;
+    const before = await d.start(T0, { durableWaitTimeoutMs });
+    const declared: { readonly status: string; readonly plan_handle?: string; readonly hold_id?: string }[] = [];
+    for (let i = 0; i < 3; i += 1) declared.push(await before.declare(what === 'plans' ? 2 : 10, 6 * 3_600));
+    expect(declared.map(({ status }) => status)).toEqual(Array(3).fill(what === 'plans' ? 'approved' : 'held'));
+    before.wall = T0 + DAY;
+    expect(await before.call('ping')).toBe('pong');
+    await before.stop();
+    const copy = await d.start(TO, { durableWaitTimeoutMs });
+    const other = await d.start(TO, { raw: raw ?? nodeRawFs, durableWaitTimeoutMs });
+    const store = copy.assembled.journal!.store()!;
+    const request: ClockResetRequest = { v: 1, requestedAt: TO, highWater: T0 + DAY, processed: null };
+    // The other copy reads the request once it is written, however long that takes.
+    void store.commit({ put: { [CLOCK_RESET_KEY]: request } });
+    const theirs = other.assembled.journal!.store()!;
+    await vi.waitFor(async () => expect(await theirs.get(CLOCK_RESET_KEY, { fresh: true })).toBeDefined(), { timeout: 30_000 });
+    const reset = (ms = 60_000): Promise<void> => applyClockReset(copy.assembled, { ...copy.assembled.journal!, io: { ...copy.assembled.journal!.io, clockResetWaitMs: ms } }, { store });
+    /** How many of the three the journal holds as expired, at the request's time. */
+    const ended = async (): Promise<number> => {
+      let n = 0;
+      for (const { plan_handle, hold_id } of declared) {
+        if (what === 'plans' ? (await copy.plan(plan_handle!))!.expiresAt <= TO : (await copy.hold(hold_id!))!.status === 'expired') n += 1;
+      }
+      return n;
+    };
+    return { d, copy, store, theirs, other, declared, reset, ended };
+  }
+
+  // The other copy holds the write lock with its first plan or hold at a disk that doesn't answer, and stops after it. `later`: how long
+  // after this copy's first batch was answered `durable_timeout` the disk answers again.
+  it.each([
+    ['plans', 200],
+    ['plans', 3_000],
+    ['holds', 200],
+    ['holds', 3_000],
+  ] as const)('expired %s that only a lost batch would have ended are ended all the same; the disk is back %i ms after a batch timed out', CHILD, async (what, later) => {
+    let release!: () => void;
+    let reached!: () => void;
+    const back = new Promise<void>((resolve) => (release = resolve));
+    const atDisk = new Promise<void>((resolve) => (reached = resolve));
+    let held = false;
+    const raw: RawFs = {
+      ...nodeRawFs,
+      write: async (...args) => {
+        if (held) {
+          reached();
+          await back;
+        }
+        return nodeRawFs.write(...args);
+      },
+    };
+    const { copy, store, theirs, other, declared, reset, ended } = await expired(what, raw);
+    const first = theirs.commit.bind(theirs);
+    vi.spyOn(theirs, 'commit').mockImplementationOnce((batch, options) => {
+      held = true;
+      return first(batch, options);
+    }).mockImplementation(() => new Promise(() => undefined));
+    const guard = { key: CLOCK_RESET_KEY, version: (await theirs.get(CLOCK_RESET_KEY))!.version };
+    void other.assembled.gate.expireAtMark({ mark: T0 + DAY, to: TO, guard }).catch(() => undefined);
+    await atDisk;
+    const commit = store.commit.bind(store);
+    const sent = vi.spyOn(store, 'commit').mockImplementation(async (batch, options) => {
+      const done = await commit(batch, options);
+      if (!done.ok && done.conflict === 'durable_timeout') setTimeout(release, later);
+      return done;
+    });
+    await reset();
+    expect(sent.mock.calls.length).toBeGreaterThan(3);
+    expect(copy.assembled.gate.now()).toBeLessThan(TO + HOUR);
+    expect(await ended()).toBe(3);
+    for (const { plan_handle, hold_id } of declared) {
+      if (what === 'plans') expect(plain(await copy.call('pay', { plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+      else expect(await copy.approve(hold_id!)).toMatchObject({ ok: false });
+    }
+  });
+
+  it.each(['plans', 'holds'] as const)("%s: a batch that failed, or isn't known in time, stops the start with nothing sent after it; the next one goes on", CHILD, async (what) => {
+    const { d, store, reset, ended } = await expired(what);
+    const queued: CommitResult = { ok: false, conflict: 'durable_timeout' };
+    const refused = (why: string): string =>
+      clockResetRefusal(d.dir, `couldn't be completed (the journal failed while plans and holds, stored answers or sessions were lowered: ${why})`);
+    const commit = vi.spyOn(store, 'commit');
+    const run = async (answer: (options: CommitOptions) => CommitResult | Promise<CommitResult>, why: string, ms?: number): Promise<void> => {
+      commit.mockClear();
+      commit.mockImplementation(async (_batch, options) => answer(options!));
+      await expect(reset(ms)).rejects.toThrow(refused(why));
+      expect(commit).toHaveBeenCalledTimes(1);
+    };
+    await run(() => queued, "the journal didn't confirm a batch of plans or holds in time", 30);
+    await run((options) => (setTimeout(() => options.onLost!('journal_failed'), 10), queued), 'the journal failed');
+    await run(() => ({ ok: false, conflict: 'superseded' }), 'the journal refused a batch of plans or holds: superseded');
+    await run(() => Promise.reject(new Error('MCPack: fsync EIO.')), 'fsync EIO');
+    expect(await ended()).toBe(0);
+    commit.mockRestore();
+    await reset();
+    expect(await ended()).toBe(3);
+  });
+
+  it('the last batch of the sweep failed, and there is nothing after it to write: the start stops all the same', async () => {
+    const mark = T0 + DAY;
+    const copy = await deployment().start(mark);
+    const store = copy.assembled.journal!.store()!;
+    const answer = resultKeyOf('hold/x');
+    const hold = { kind: 'call', status: 'completed', executions: [], resultUntil: mark - HOUR, tombstoneUntil: mark + DAY };
+    expect(await store.commit({ put: { 'hold/x': hold, [answer]: 'sealed', ask: 1 } })).toEqual({ ok: true });
+    const guard = { key: 'ask', version: (await store.get('ask'))!.version };
+    vi.spyOn(store, 'commit').mockResolvedValueOnce({ ok: false, conflict: 'superseded' });
+    await expect(copy.assembled.gate.expireAtMark({ mark, to: T0, guard })).rejects.toThrow('the journal refused a batch of plans or holds: superseded');
+    expect(await store.get(answer)).toBeDefined();
+    await copy.assembled.gate.expireAtMark({ mark, to: T0, guard });
+    expect(await store.get(answer)).toBeUndefined();
+  });
+
+  it('a hold whose record the journal will never take is left, as every sweep leaves it: the start goes on; a plan is not', async () => {
+    for (const what of ['holds', 'plans'] as const) {
+      const { store, reset, ended } = await expired(what);
+      const commit = store.commit.bind(store);
+      vi.spyOn(store, 'commit').mockImplementationOnce(async () => ({ ok: false, conflict: 'record_invalid' })).mockImplementation(commit);
+      if (what === 'holds') await reset();
+      else await expect(reset()).rejects.toThrow('the journal refused a plan or a count of plans: record_invalid');
+      expect(await ended()).toBe(what === 'holds' ? 2 : 0);
+    }
   });
 });
 

@@ -2498,9 +2498,9 @@ const failureText = (error: unknown): string => (error instanceof Error ? error.
  *
  * On a slow disk a batch can outlast the durable wait. The start then waits
  * until it has landed or ended without, at most {@link CLOCK_RESET_WAIT_MS}
- * for all of them together, so every batch that lowers an answer or a session
- * has ended before step 2's is committed. It refuses when one failed or isn't
- * known by then: the next start goes on where this one stopped.
+ * for all of them together, so every batch of step 1 has ended before step
+ * 2's is committed. It refuses when one failed or isn't known by then: the
+ * next start goes on where this one stopped.
  *
  * Exported for tests only (CL-4's race, the refusals); never part of the
  * public API.
