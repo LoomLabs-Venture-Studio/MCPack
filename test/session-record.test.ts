@@ -425,6 +425,31 @@ describe('the names, and one read of them', () => {
     expect((await read(store, names, end + 1)).record).toEqual({ ...emptySession(p1.checkValue, end + 1), tools: ['send_email'] });
   });
 
+  it('takes its time after the read, so a session that ends while it is read has ended', async () => {
+    const store = createMemoryStateStore();
+    const names = sessionNames(ring(p1), ALICE.userKey);
+    await write(store, names);
+    const end = T0 + SESSION_IDLE_MS + 60_000;
+    let at = end;
+    const slow: Pick<StateStore, 'getMany'> = {
+      getMany: async (keys, opts) => {
+        const found = await store.getMany(keys, opts);
+        at = end + 1;
+        return found;
+      },
+    };
+    expect(await readSession(slow, names, { now: () => at })).toMatchObject({ now: end + 1, record: undefined });
+  });
+
+  it('a session that starts after one ended under the older key deletes it', async () => {
+    const store = createMemoryStateStore();
+    const names = sessionNames(later, ALICE.userKey, 'p1');
+    await write(store, sessionNames(ring(p1), ALICE.userKey));
+    const ended = await read(store, names, T0 + 30 * HOUR);
+    expect(ended.record).toBeUndefined();
+    expect(joinSession(ended, change()).put).toMatchObject({ [names.older!.key]: null });
+  });
+
   it('after a change of the principal key: read under the older name, moved by the next write in one batch', async () => {
     const store = createMemoryStateStore();
     const names = sessionNames(later, ALICE.userKey, 'p1');
@@ -464,6 +489,8 @@ describe('the names, and one read of them', () => {
     expect(await found({ [names.active.key]: older })).toBe('other_key');
     expect(await found({ [names.older!.key]: active })).toBe('other_key');
     expect(await found({ [names.active.key]: active, [names.older!.key]: older })).toBe('two_sessions');
+    // An ended record with the wrong check value is damage too.
+    expect(await found({ [names.active.key]: older }, T0 + 30 * HOUR)).toBe('other_key');
     // One of them ended: the live one counts, and a write deletes the other.
     const late = { ...active, startedAt: T0 + 30 * HOUR, lastActivity: T0 + 30 * HOUR };
     expect(await found({ [names.active.key]: late, [names.older!.key]: older }, T0 + 30 * HOUR)).toEqual(late);
