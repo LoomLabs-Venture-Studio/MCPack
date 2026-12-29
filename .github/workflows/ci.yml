@@ -669,7 +669,7 @@ jobs:
           test -u /usr/bin/doas
           ls -l /usr/bin/doas /usr/bin/sudo /usr/bin/setpriv /usr/bin/perl
 
-      - name: The accounts (mcpack-gate, mcpack-agent, mcpack-approver, mcpack-admin)
+      - name: The accounts (mcpack-gate, mcpack-tool, mcpack-agent, mcpack-approver, mcpack-admin)
         run: sudo --preserve-env=CI ./test/harness/separate-user/setup-accounts.sh --workspace "$GITHUB_WORKSPACE"
 
       - name: The native query forms (sudo -n -l -U … -u mcpack-gate; doas -C <file> -u mcpack-gate) are accepted
@@ -722,6 +722,14 @@ jobs:
 
       - name: 'Leg declared: a declared program (Perl), its code folders judged'
         run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/enforce-example.ts run --leg declared
+
+      # 21B contracts §6, TU-1 to TU-4. The self-test runs the leg once for each of its faults (one thing in the layout
+      # wrong), each of which must exit 1 with its own FAIL line, and then once more without a fault.
+      - name: 'Leg tool-user: TU-1 to TU-4, a tool server as its own user (mcpack-tool, a system service) behind an enforce start'
+        run: sudo --preserve-env=CI,GITHUB_STEP_SUMMARY "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/tool-user.ts run
+
+      - name: 'Self-test: every fault in the tool-user layout fails the leg, for its own reason'
+        run: sudo --preserve-env=CI "$(command -v node)" --import ./node_modules/tsx/dist/loader.mjs test/harness/separate-user/tool-user.ts self-test
 
   # The macOS spike (plan 21A-25): whether a macOS runner can create a separate account with sysadminctl and run a
   # process as it. Reported in the 21A-25 summary whatever the outcome; it never gates CI (continue-on-error), and the

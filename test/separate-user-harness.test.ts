@@ -7,6 +7,8 @@
  *   builders and answer readers are right, and every compared case gives its expected status through the check's code;
  * - every script refuses to run for real outside a CI runner as root (exit 2), whatever it was asked;
  * - the dry runs print what the job would do and change nothing outside the staging root;
+ * - the tool server as its own user (21B contracts §6.3): the documented service file and certificate commands are the
+ *   ones the job installs and runs, and every documented claim's check has a fault that must fail it;
  * - the job itself runs every leg, skips nothing (no `continue-on-error`, no `|| true`) and has the self-test;
  * - on Linux, a full dry run: the installer places the files under a staging root, and the flow (an approval through
  *   the TLS proxy, the failover, the ledger and the auditor) and the declared program pass through MCPack's check seam;
@@ -22,6 +24,8 @@ import { describe, expect, it } from 'vitest';
 import { IDENTITY, UPSTREAM_FILES, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
+import { TOOL_FILES, TOOL_URL, toolLayoutOf, toolUnit } from './harness/separate-user/tool-layout.js';
+import { FAULTS } from './harness/separate-user/tool-user.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const HARNESS = join(ROOT, 'test/harness/separate-user');
@@ -59,6 +63,10 @@ describe("the example's upstream in a root-owned install (the harness and the li
   }
   const needed = [...importClosure('counting-upstream.mjs')].sort();
 
+  it("the tool server's own directory gets the HTTPS server and every file it imports", () => {
+    expect([...TOOL_FILES].sort()).toEqual([...importClosure('https-upstream.mjs')].sort());
+  });
+
   it('the separate-user layout installs the upstream and every file it imports', () => {
     expect(needed).toContain('counting-tools.mjs');
     expect([...UPSTREAM_FILES].sort()).toEqual(needed);
@@ -84,13 +92,15 @@ describe('the self-check', () => {
 describe('every script refuses to run for real outside a CI runner as root (exit 2)', () => {
   const refusals: [string, string[], RegExp][] = [
     ['setup-accounts.sh', shell('setup-accounts.sh'), /setup-accounts: this creates accounts; it runs only on a CI runner as root/],
-    ['install-fixture.sh', shell('install-fixture.sh'), /install-fixture: this installs into \/usr, \/opt, \/srv and \/etc\/sudoers\.d; it runs only on a CI runner as root/],
+    ['install-fixture.sh', shell('install-fixture.sh'), /install-fixture: this installs into \/usr, \/opt, \/srv and \/etc; it runs only on a CI runner as root/],
     ['prepare-runner.sh proof', shell('prepare-runner.sh', 'proof'), /prepare-runner: proof changes or judges the installed layout; it runs only on a CI runner as root/],
     ['prepare-runner.sh tighten', shell('prepare-runner.sh', 'tighten'), /prepare-runner: tighten changes or judges the installed layout; it runs only on a CI runner as root/],
     ['prepare-runner.sh trees', shell('prepare-runner.sh', 'trees'), /prepare-runner: trees changes or judges the installed layout; it runs only on a CI runner as root/],
     ['policy-vectors.ts --native-forms', tsx('policy-vectors.ts', '--native-forms'), /policy-vectors: --native-forms changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
     ['policy-vectors.ts --run', tsx('policy-vectors.ts', '--run'), /policy-vectors: --run changes \/etc\/sudo\.conf .* it runs only on a CI runner as root/],
     ['enforce-example.ts stage', tsx('enforce-example.ts', 'stage'), /enforce-example: stage installs into \/ unless --dry-run; it runs only on a CI runner as root/],
+    ['tool-user.ts run', tsx('tool-user.ts', 'run'), /tool-user: this starts a service as another account .* it runs only on a CI runner as root/],
+    ['tool-user.ts self-test', tsx('tool-user.ts', 'self-test'), /tool-user: this starts a service as another account .* it runs only on a CI runner as root/],
     ['enforce-example.ts run --leg flow', tsx('enforce-example.ts', 'run', '--leg', 'flow'), /enforce-example: run starts processes as other accounts .* it runs only on a CI runner as root/],
   ];
 
@@ -124,16 +134,17 @@ describe('every script refuses to run for real outside a CI runner as root (exit
 });
 
 describe('the dry runs print what the job would do', () => {
-  it('setup-accounts.sh --dry-run lists the four accounts and the two groups, and runs nothing', () => {
+  it('setup-accounts.sh --dry-run lists the five accounts and the two groups, and runs nothing', () => {
     const result = run(shell('setup-accounts.sh', '--dry-run'));
     expect(result.status).toBe(0);
     const lines = result.stdout.split('\n');
-    for (const account of ['mcpack-gate', 'mcpack-agent', 'mcpack-approver', 'mcpack-admin']) {
+    for (const account of ['mcpack-gate', 'mcpack-tool', 'mcpack-agent', 'mcpack-approver', 'mcpack-admin']) {
       expect(lines.some((line) => line.startsWith('accounts: (dry run, not run) useradd --system ') && line.endsWith(` ${account}`))).toBe(true);
     }
     expect(lines).toContain('accounts: (dry run, not run) groupadd --system mcpack-admins');
     expect(lines).toContain('accounts: (dry run, not run) groupadd --system mcpack-wheel');
     expect(result.stdout).toContain('--home-dir /srv/mcpack-gate --no-create-home --shell /usr/sbin/nologin mcpack-gate');
+    expect(lines).toContain('accounts: (dry run, not run) useradd --system --user-group --home-dir /srv/mcpack-tool --no-create-home --shell /usr/sbin/nologin mcpack-tool');
     expect(result.stdout).toContain('--groups mcpack-admins,mcpack-wheel mcpack-admin');
     expect(lines.filter((line) => line.startsWith('accounts: ') && !line.includes('(dry run, not run)') && !line.includes('no --workspace'))).toEqual([]);
   }, SCRIPT_MS);
@@ -225,6 +236,8 @@ describe('the separate-user job', () => {
       'enforce-example.ts run --leg own-user',
       'enforce-example.ts run --leg service',
       'enforce-example.ts run --leg declared',
+      'tool-user.ts run\n',
+      'tool-user.ts self-test',
     ];
     const at = order.map((step) => text.indexOf(step));
     expect(at.every((index) => index > -1), JSON.stringify(order.filter((_, i) => at[i] === -1))).toBe(true);
@@ -398,6 +411,59 @@ describe('the separate-user job', () => {
   });
 });
 
+describe('the tool server as its own user (21B contracts §6.3)', () => {
+  const page = readFileSync(join(ROOT, 'docs/enforce-mode.md'), 'utf8');
+  const withoutCommand = (unit: string): string => unit.replace(/^ExecStart=.*$/m, 'ExecStart=');
+
+  it('the documented service file is the one the job installs, but for the command', () => {
+    const documented = /```ini\n(# \/etc\/systemd\/system\/mcpack-tool\.service[\s\S]*?)```/.exec(page)?.[1];
+    expect(withoutCommand(documented!)).toBe(withoutCommand(toolUnit('/opt/mcpack-node/bin/node', toolLayoutOf(''))));
+  });
+
+  it('the documented certificate commands are the ones the job runs, in order', () => {
+    const script = readFileSync(join(HARNESS, 'tool-certificates.sh'), 'utf8').split('\n');
+    const commands = script.filter((line) => /^(openssl|printf|rm) /.test(line));
+    expect(commands).toHaveLength(5);
+    expect(page).toContain(`${commands.join('\n')}\n`);
+  });
+
+  it('the documented account is the one the job creates, and the documented URL names the address', () => {
+    expect(page).toContain('sudo useradd --system --user-group --home-dir /srv/mcpack-tool --no-create-home --shell /usr/sbin/nologin mcpack-tool\n');
+    expect(page).toContain(TOOL_URL);
+    expect(page).not.toContain('https://localhost');
+  });
+
+  // The real accounts exist only in the job. These tests keep in it each part of the leg and the faults that prove it:
+  // the self-test runs every fault of the table, and each must fail the leg at its own check.
+  const provenBy = (role: string): string[] => {
+    expect(job('separate-user')).toMatch(/tool-user\.ts run\n[\s\S]*tool-user\.ts self-test\n/);
+    return Object.entries(FAULTS).flatMap(([name, { fails }]) => (fails[0] === role ? [name] : []));
+  };
+
+  it("TU-1 and TU-2: the job tries the gate's keys, journal and process as the tool server, and three faults must fail it", () => {
+    expect(provenBy('TU-1')).toEqual(['tool-as-gate-user', 'tool-with-capabilities', 'gate-directory-open']);
+  });
+
+  it('TU-3: the job approves a held refund on that server, and a second delivery must fail it', () => {
+    expect(provenBy('TU-3')).toEqual(['delivers-twice']);
+  });
+
+  it('TU-4: the job tries the server and its port as the agent, and two faults must fail it', () => {
+    expect(provenBy('TU-4')).toEqual(['server-lets-anyone-in', 'agent-certificate-trusted']);
+  });
+
+  it('the job checks the account, the files, the address, the certificate and the service, with a fault for each', () => {
+    expect(['account', 'code', 'address', 'cert', 'server', 'files'].map(provenBy)).toEqual([
+      ['tool-in-gate-group', 'tool-has-grant', 'agent-becomes-tool'],
+      ['code-writable', 'service-file-writable', 'ca-writable'],
+      ['listens-everywhere', 'url-localhost'],
+      ['certificate-can-sign', 'ca-key-kept'],
+      ['tool-may-gain-privileges'],
+      ['tool-directory-open'],
+    ]);
+  });
+});
+
 describe.runIf(process.platform === 'linux')('a full dry run under a staging root (Linux; build first)', () => {
   it(
     "installs, then the flow and the declared program pass through MCPack's check seam; view-differs fails the flow",
@@ -426,7 +492,7 @@ describe.runIf(process.platform === 'linux')('a full dry run under a staging roo
           /^PASS {2}auditor {3}readFileSinkRecords and verifyEvidenceChain: \d+ records from evidenceSeq 1 through the journal's last/m,
           /^PASS {2}auditor {3}21A-05's four-way argHash line on hold hold_\S+: its held, approval, authorized and completed records carry one argHash/m,
           /^PASS {2}auditor {3}mcpack journal verify --json --checkpoints: no damage, the checkpoints agree; 2 writer records/m,
-          /^PASS {2}secrets {3}none of the 4 secrets appears in any of the \d+ lines the roles printed$/m,
+          /^PASS {2}secrets {3}none of the 5 secrets appears in any of the \d+ lines the roles printed$/m,
         ]) {
           expect(flow.stdout).toMatch(line);
         }

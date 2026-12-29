@@ -51,17 +51,18 @@ import { canonicalise, checkDelivery, checkHoldArgHashes, parseLedger } from '..
 import type { ExpectedDelivery } from '../../../examples/e2e/ledger.js';
 import { LARGE_REFUND, LOOKUP, SMALL_REFUND, UNPLANNED_REFUND, agentOwnKeys } from '../../../examples/e2e/requests.js';
 import { HEALTHY_IO_SOURCE } from '../../support/enforce.js';
+import { TOOL_URL, stageTool, toolLayoutOf } from './tool-layout.js';
 
 // ─── Settings ──────────────────────────────────────────────────────────────────
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const REPO = resolve(HERE, '../../..');
+export const REPO = resolve(HERE, '../../..');
 const THIS_FILE = fileURLToPath(import.meta.url);
 const TSX_LOADER = pathToFileURL(join(REPO, 'node_modules/tsx/dist/loader.mjs')).href;
 const MCPACK_BIN = join(REPO, 'dist/bin/mcpack.js');
 const FIXTURE_LAUNCHER = join(REPO, 'test/fixtures/enforce/mcpack-gate-launcher');
 /** Every wait for another process: a minute, so a slow runner isn't a failure. */
-const WAIT_MS = 60_000;
+export const WAIT_MS = 60_000;
 const POLL_MS = 200;
 const SHA384 = /^sha384:[0-9a-f]{96}$/;
 
@@ -73,7 +74,7 @@ export const IDENTITY = Object.freeze({
   agentPerson: 'agent-person',
 });
 
-const PLAN = {
+export const PLAN = {
   goal: 'Refund invoices inv_1001 and inv_1002 for the separate-user job',
   tools: ['issue_refund'],
   limits: { issue_refund: { max_calls: 2, max_measure: 27_500 } },
@@ -228,6 +229,8 @@ interface Secrets {
   readonly agentMcp: string;
   readonly self: string;
   readonly upstream: string;
+  /** The credential of the tool server that runs as its own user. */
+  readonly tool: string;
 }
 
 function mcpackSync(args: readonly string[]): string {
@@ -344,7 +347,7 @@ function stage(root: string, dry: boolean): void {
       2,
     )}\n`,
   );
-  const secrets: Secrets = { approver: newToken(), agentMcp: newToken(), self: newToken(), upstream: newToken() };
+  const secrets: Secrets = { approver: newToken(), agentMcp: newToken(), self: newToken(), upstream: newToken(), tool: randomBytes(32).toString('hex') };
   privateFile(
     'tokens.json',
     `${JSON.stringify(
@@ -360,6 +363,14 @@ function stage(root: string, dry: boolean): void {
   privateFile('upstream-token', `${secrets.upstream}\n`);
   say(`the private directory: ${layout.priv} (manifest-flow.json, manifest-perl.json, tokens.json: SHA-256 digests only, upstream-token)`);
 
+  // The tool server that runs as its own user (21B §6.3), and its deployment's manifest: the same tools and rules.
+  const tool = toolLayoutOf(at);
+  const toolPackages = packageClosure(REPO, ['@modelcontextprotocol/server', '@modelcontextprotocol/node']);
+  stageTool(tool, { repo: REPO, node: layout.node, token: secrets.tool, packages: toolPackages, normaliseModes });
+  const example = JSON.parse(readFileSync(flowManifest, 'utf8')) as Record<string, unknown>;
+  const toolManifest = privateFile('manifest-tool.json', `${JSON.stringify({ ...example, deployment: { id: 'mcpack-separate-user-tool', generation: 1 } }, null, 2)}\n`);
+  say(`the tool server as its own user: ${tool.code} (its code), ${tool.data} (its certificate, key and credential), ${tool.unit}, ${tool.ca}`);
+
   const hashOf = (file: string): string => mcpackSync(['manifest', 'hash', file]).trim();
   const deployment = {
     profile: 'flow',
@@ -372,6 +383,7 @@ function stage(root: string, dry: boolean): void {
       env: { PATH: '/usr/bin:/bin', HOME: layout.home },
     },
     flow: { manifestHash: hashOf(flowManifest) },
+    tool: { manifestHash: hashOf(toolManifest), url: TOOL_URL },
     perl: { manifestHash: hashOf(perlManifest), program: perlProgram, script: layout.perlScript, code: perlCode },
   };
   writeFileSync(join(layout.gateDir, 'deployment.json'), `${JSON.stringify(deployment, null, 2)}\n`, { mode: 0o644 });
@@ -391,7 +403,7 @@ function stage(root: string, dry: boolean): void {
   say(`the grant, for visudo: ${grant.split('\n').slice(1, 3).join(' / ')}`);
 }
 
-function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefined {
+export function lstatOrUndefined(path: string): ReturnType<typeof lstatSync> | undefined {
   try {
     return lstatSync(path);
   } catch {
@@ -502,18 +514,18 @@ async function approverRole(base: string): Promise<number> {
 
 // ─── The orchestrator's helpers ────────────────────────────────────────────────
 
-class CheckFailed extends Error {}
+export class CheckFailed extends Error {}
 
 /** Everything any role printed, and this run's own lines: scanned for secrets at the end. */
 const LOGS: string[] = [];
 const SUMMARY: string[] = [];
 
-const out = (line: string): void => {
+export const out = (line: string): void => {
   LOGS.push(line);
   process.stdout.write(`${line}\n`);
 };
 
-function check(ok: boolean, role: string, what: string, detail = ''): asserts ok {
+export function check(ok: boolean, role: string, what: string, detail = ''): asserts ok {
   out(`${ok ? 'PASS' : 'FAIL'}  ${role.padEnd(9)} ${what}`);
   SUMMARY.push(`- ${ok ? 'PASS' : '**FAIL**'} ${role}: ${what.replaceAll('|', '\\|')}`);
   if (!ok) {
@@ -522,12 +534,12 @@ function check(ok: boolean, role: string, what: string, detail = ''): asserts ok
   }
 }
 
-function note(role: string, what: string): void {
+export function note(role: string, what: string): void {
   out(`NOTE  ${role.padEnd(9)} ${what}`);
   SUMMARY.push(`- NOTE ${role}: ${what.replaceAll('|', '\\|')}`);
 }
 
-async function until(ready: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<boolean> {
+export async function until(ready: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<boolean> {
   const start = performance.now();
   for (;;) {
     if (await ready()) return true;
@@ -536,7 +548,7 @@ async function until(ready: () => boolean | Promise<boolean>, ms = WAIT_MS): Pro
   }
 }
 
-interface Reply {
+export interface Reply {
   readonly id?: number;
   readonly ok?: boolean;
   readonly error?: string;
@@ -547,7 +559,7 @@ interface Reply {
 }
 
 /** A child process the leg drives: its lines kept (and printed with its name), JSON replies matched by ID. */
-class Proc {
+export class Proc {
   readonly out: string[] = [];
   readonly err: string[] = [];
   readonly replies: Reply[] = [];
@@ -652,9 +664,9 @@ class Proc {
   }
 }
 
-type Account = 'root' | 'mcpack-gate' | 'mcpack-agent' | 'mcpack-approver';
+export type Account = 'root' | 'mcpack-gate' | 'mcpack-tool' | 'mcpack-agent' | 'mcpack-approver';
 
-interface Ctx {
+export interface Ctx {
   readonly layout: Layout;
   readonly dry: boolean;
   readonly fault: Fault | undefined;
@@ -665,13 +677,13 @@ interface Ctx {
 }
 
 /** An argument list run as `account`: through setpriv with a cleared environment on the runner; as this user in the dry run. */
-function asAccount(ctx: Ctx, account: Account, argv: readonly string[]): string[] {
+export function asAccount(ctx: Ctx, account: Account, argv: readonly string[]): string[] {
   const env = ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'HOME=/'];
   if (ctx.dry || account === 'root') return [...env, ...argv];
   return ['/usr/bin/setpriv', `--reuid=${account}`, `--regid=${account}`, '--init-groups', '--', ...env, ...argv];
 }
 
-function startProc(ctx: Ctx, name: string, account: Account, argv: readonly string[], quietOut = false): Proc {
+export function startProc(ctx: Ctx, name: string, account: Account, argv: readonly string[], quietOut = false): Proc {
   const proc = new Proc(name, asAccount(ctx, account, argv), quietOut);
   ctx.procs.push(proc);
   return proc;
@@ -681,7 +693,7 @@ function startProc(ctx: Ctx, name: string, account: Account, argv: readonly stri
 const roleArgv = (ctx: Ctx, args: readonly string[]): string[] => [ctx.node, '--import', TSX_LOADER, THIS_FILE, ...args];
 
 /** An agent copy through the grant: `sudo -n -u mcpack-gate <launcher>` as mcpack-agent (the dry run: the launcher itself). */
-function startAgentThroughGrant(ctx: Ctx, name: string): Proc {
+export function startAgentThroughGrant(ctx: Ctx, name: string): Proc {
   const command = ctx.dry ? [ctx.layout.launcher] : ['/usr/bin/sudo', '-n', '-u', 'mcpack-gate', ctx.layout.launcher];
   return startProc(ctx, name, 'mcpack-agent', roleArgv(ctx, ['--role', 'agent', '--', ...command]), true);
 }
@@ -690,9 +702,9 @@ interface ToolResult {
   readonly content?: readonly { readonly type: string; readonly text?: string }[];
   readonly isError?: boolean;
 }
-const resultOf = (reply: Reply): ToolResult => (reply.ok === true ? ((reply.result ?? {}) as ToolResult) : { isError: true, content: [{ type: 'text', text: `(client error) ${reply.error ?? '?'}` }] });
-const textOf = (result: ToolResult): string => result.content?.find((part) => part.type === 'text')?.text ?? '';
-function bodyOf(result: ToolResult): Record<string, unknown> {
+export const resultOf = (reply: Reply): ToolResult => (reply.ok === true ? ((reply.result ?? {}) as ToolResult) : { isError: true, content: [{ type: 'text', text: `(client error) ${reply.error ?? '?'}` }] });
+export const textOf = (result: ToolResult): string => result.content?.find((part) => part.type === 'text')?.text ?? '';
+export function bodyOf(result: ToolResult): Record<string, unknown> {
   try {
     const value: unknown = JSON.parse(textOf(result));
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -715,7 +727,7 @@ interface Started {
   readonly startupLine: string;
 }
 
-async function gateStarted(proc: Proc, label: string): Promise<Started> {
+export async function gateStarted(proc: Proc, label: string): Promise<Started> {
   const ready = await proc.waitFor('err', (line) => line.startsWith('su-gate: ready pid ') || line.startsWith("su-gate: didn't start"));
   check(ready?.startsWith('su-gate: ready pid ') === true, 'gate', `${label}: started (${proc.name})`, proc.err.join('\n'));
   const metric = await proc.waitFor('err', (line) => line.startsWith('su-gate: metrics().copy '));
@@ -728,7 +740,7 @@ async function gateStarted(proc: Proc, label: string): Promise<Started> {
  * The last evidenceSeq the journal holds, as `mcpack journal verify --json` reads it (complete batches only; it
  * reads and is safe while copies run), or undefined when it holds none or can't be read.
  */
-function journalEvidenceLast(journal: string): number | undefined {
+export function journalEvidenceLast(journal: string): number | undefined {
   const run = spawnSync(process.execPath, [MCPACK_BIN, 'journal', 'verify', journal, '--json'], { encoding: 'utf8', timeout: WAIT_MS });
   try {
     const last = (JSON.parse(run.stdout) as { evidenceSeq?: { last?: unknown } | null }).evidenceSeq?.last;
@@ -739,7 +751,7 @@ function journalEvidenceLast(journal: string): number | undefined {
 }
 
 /** The last evidenceSeq the file sink in `dir` holds (a write in progress, its torn tail, left out), or undefined. */
-async function sinkEvidenceLast(dir: string): Promise<number | undefined> {
+export async function sinkEvidenceLast(dir: string): Promise<number | undefined> {
   try {
     const last = (await readFileSinkRecords(dir)).at(-1) as { evidenceSeq?: unknown } | undefined;
     return typeof last?.evidenceSeq === 'number' ? last.evidenceSeq : undefined;
@@ -783,7 +795,7 @@ const secretValues = (ctx: Ctx): readonly [string, string][] => Object.entries(c
 
 // ─── The legs ──────────────────────────────────────────────────────────────────
 
-function setProfile(ctx: Ctx, profile: 'flow' | 'perl'): void {
+export function setProfile(ctx: Ctx, profile: 'flow' | 'perl' | 'tool'): void {
   const file = join(ctx.layout.gateDir, 'deployment.json');
   const deployment = JSON.parse(readFileSync(file, 'utf8')) as { profile: string };
   deployment.profile = profile;
@@ -858,6 +870,42 @@ async function legInstalled(ctx: Ctx): Promise<void> {
   }
 }
 
+/** A self-signed certificate for 127.0.0.1, generated now (openssl; never written to the repository). */
+export function selfSigned(): { readonly key: string; readonly cert: string } {
+  const tlsDir = mkdtempSync(join(tmpdir(), 'mcpack-su-tls-'));
+  try {
+    execFileSync(
+      '/usr/bin/openssl',
+      ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', join(tlsDir, 'key.pem'), '-out', join(tlsDir, 'cert.pem')],
+      { stdio: 'ignore' },
+    );
+    return { key: readFileSync(join(tlsDir, 'key.pem'), 'utf8'), cert: readFileSync(join(tlsDir, 'cert.pem'), 'utf8') };
+  } finally {
+    rmSync(tlsDir, { recursive: true, force: true });
+  }
+}
+
+type ApproverApi = (method: string, path: string, token: 'approver' | 'agentMcp' | 'self', body?: unknown) => Promise<Reply>;
+
+/** The TLS proxy, as the gate's user, before the approver socket `socket`; and the approver, as mcpack-approver. */
+export async function startApproverSide(ctx: Ctx, socket: string): Promise<{ readonly proxy: Proc; readonly approver: Proc; readonly api: ApproverApi }> {
+  const { secrets } = ctx;
+  const { key, cert } = selfSigned();
+  check(true, 'setup', 'a TLS certificate for 127.0.0.1, generated now (openssl; never written to the repository, passed on stdin)');
+
+  const proxy = startProc(ctx, 'proxy', 'mcpack-gate', [ctx.node, '--import', TSX_LOADER, join(HERE, 'tls-proxy.ts')]);
+  proxy.writeLine({ key, cert, socketPath: socket });
+  const listening = await proxy.waitFor('out', (line) => line.startsWith('tls-proxy: listening on 127.0.0.1:'));
+  check(listening !== undefined, 'proxy', `the TLS proxy runs as ${ctx.dry ? 'this user' : 'mcpack-gate'}: ${listening ?? 'not listening'}; its backend is the gate's approver socket ${socket}`, proxy.out.join('\n'));
+  const url = `https://127.0.0.1:${listening.slice('tls-proxy: listening on 127.0.0.1:'.length)}`;
+  const approver = startProc(ctx, 'approver', 'mcpack-approver', roleArgv(ctx, ['--role', 'approver', '--url', url]), true);
+  approver.writeLine({ ca: cert, tokens: { approver: secrets.approver, agentMcp: secrets.agentMcp, self: secrets.self } });
+  check((await approver.event('ready')) !== undefined, 'approver', `the approver runs as ${ctx.dry ? 'this user' : 'mcpack-approver'}, its tokens and the proxy's certificate on stdin`, approver.err.join('\n'));
+  const api: ApproverApi = (method, path, token, body) =>
+    approver.request({ method, path, token, ...(body === undefined ? {} : { body }) });
+  return { proxy, approver, api };
+}
+
 /** The flow: T-J4 (ii), LA, the approval through TLS, AP-6, the failover, the ledger and the auditor. */
 async function legFlow(ctx: Ctx): Promise<void> {
   const { layout, secrets } = ctx;
@@ -875,32 +923,7 @@ async function legFlow(ctx: Ctx): Promise<void> {
   const deliveries = (): number => parseLedger(ledgerText()).length;
 
   // ── The TLS proxy (as the gate's user) and the approver (as mcpack-approver) ──
-  const tlsDir = mkdtempSync(join(tmpdir(), 'mcpack-su-tls-'));
-  let key: string;
-  let cert: string;
-  try {
-    execFileSync(
-      '/usr/bin/openssl',
-      ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', join(tlsDir, 'key.pem'), '-out', join(tlsDir, 'cert.pem')],
-      { stdio: 'ignore' },
-    );
-    key = readFileSync(join(tlsDir, 'key.pem'), 'utf8');
-    cert = readFileSync(join(tlsDir, 'cert.pem'), 'utf8');
-  } finally {
-    rmSync(tlsDir, { recursive: true, force: true });
-  }
-  check(true, 'setup', 'a TLS certificate for 127.0.0.1, generated now (openssl; never written to the repository, passed on stdin)');
-
-  const proxy = startProc(ctx, 'proxy', 'mcpack-gate', [ctx.node, '--import', TSX_LOADER, join(HERE, 'tls-proxy.ts')]);
-  proxy.writeLine({ key, cert, socketPath: layout.socket });
-  const listening = await proxy.waitFor('out', (line) => line.startsWith('tls-proxy: listening on 127.0.0.1:'));
-  check(listening !== undefined, 'proxy', `the TLS proxy runs as ${ctx.dry ? 'this user' : 'mcpack-gate'}: ${listening ?? 'not listening'}; its backend is the gate's approver socket ${layout.socket}`, proxy.out.join('\n'));
-  const url = `https://127.0.0.1:${listening.slice('tls-proxy: listening on 127.0.0.1:'.length)}`;
-  const approver = startProc(ctx, 'approver', 'mcpack-approver', roleArgv(ctx, ['--role', 'approver', '--url', url]), true);
-  approver.writeLine({ ca: cert, tokens: { approver: secrets.approver, agentMcp: secrets.agentMcp, self: secrets.self } });
-  check((await approver.event('ready')) !== undefined, 'approver', `the approver runs as ${ctx.dry ? 'this user' : 'mcpack-approver'}, its tokens and the proxy's certificate on stdin`, approver.err.join('\n'));
-  const api = (method: string, path: string, token: 'approver' | 'agentMcp' | 'self', body?: unknown): Promise<Reply> =>
-    approver.request({ method, path, token, ...(body === undefined ? {} : { body }) });
+  const { proxy, approver, api } = await startApproverSide(ctx, layout.socket);
 
   // ── Copy A through the grant: enforce (T-J4 (ii)) ──────────────────────────
   const a = startAgentThroughGrant(ctx, 'agent A');
@@ -1388,8 +1411,13 @@ async function runLeg(leg: Leg, root: string, dry: boolean, fault: Fault | undef
     out('enforce-example: run starts processes as other accounts and changes installed files; it runs only on a CI runner as root (CI=true, user 0). Use --dry-run --root <dir> here.');
     return 2;
   }
+  return runBody(leg, contextOf(root, dry, fault), LEGS[leg], fault === undefined ? undefined : { name: fault, what: FAULTS[fault] });
+}
+
+/** What a leg works with: the installed layout, or the dry run's under `root`. */
+export function contextOf(root: string, dry: boolean, fault?: Fault): Ctx {
   const layout = layoutOf(dry ? realpathSync(root) : '');
-  const ctx: Ctx = {
+  return {
     layout,
     dry,
     fault,
@@ -1397,10 +1425,15 @@ async function runLeg(leg: Leg, root: string, dry: boolean, fault: Fault | undef
     node: dry ? process.execPath : layout.node,
     procs: [],
   };
-  out(`enforce-example: leg ${leg}${dry ? ` (dry run under ${layout.root})` : ''}${fault === undefined ? '' : `; self-test ${fault} (${FAULTS[fault]}): this run must fail`}`);
+}
+
+/** Runs a leg's body, stops what it left running, looks for secrets in every line printed, and gives the exit code. */
+export async function runBody(leg: string, ctx: Ctx, body: (ctx: Ctx) => Promise<void>, fault?: { readonly name: string; readonly what: string }): Promise<number> {
+  const { layout, dry } = ctx;
+  out(`enforce-example: leg ${leg}${dry ? ` (dry run under ${layout.root})` : ''}${fault === undefined ? '' : `; self-test ${fault.name} (${fault.what}): this run must fail`}`);
   let code = 0;
   try {
-    await LEGS[leg](ctx);
+    await body(ctx);
   } catch (error) {
     code = 1;
     if (!(error instanceof CheckFailed)) out(`FAIL  ${leg.padEnd(9)} ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
@@ -1418,13 +1451,13 @@ async function runLeg(leg: Leg, root: string, dry: boolean, fault: Fault | undef
     out(`FAIL  secrets   the ${leaked.map(([name]) => name).join(', ')} secret appears in a log line`);
   } else out(`PASS  secrets   none of the ${secretValues(ctx).length} secrets appears in any of the ${LOGS.length} lines the roles printed`);
   const file = process.env.GITHUB_STEP_SUMMARY;
-  if (file !== undefined && file !== '') writeFileSync(file, `### separate-user: ${leg}${fault === undefined ? '' : ` (self-test ${fault})`}\n\n${SUMMARY.join('\n')}\n\n`, { flag: 'a' });
+  if (file !== undefined && file !== '') writeFileSync(file, `### separate-user: ${leg}${fault === undefined ? '' : ` (self-test ${fault.name})`}\n\n${SUMMARY.join('\n')}\n\n`, { flag: 'a' });
   return code;
 }
 
 // ─── Main ──────────────────────────────────────────────────────────────────────
 
-function optionOf(args: readonly string[], name: string): string | undefined {
+export function optionOf(args: readonly string[], name: string): string | undefined {
   const at = args.indexOf(name);
   return at < 0 ? undefined : args[at + 1];
 }
