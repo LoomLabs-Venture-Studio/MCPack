@@ -304,7 +304,7 @@ class DealsTool implements MCPackToolDefinition {
 
 The context is now `{ toolName, principal, role, signal }`. **`sessionId` is gone**, and reading it gives `undefined` without an error (TypeScript refuses it).
 
-2.0 gives a handler nothing that identifies one session. `ctx.principal.userKey` identifies a person at an issuer: all of that person's sessions, clients and agents share it, so state you kept per session is now shared between them. It does not include the tenant; with more than one tenant, key on `JSON.stringify([ctx.principal.tenant, ctx.principal.userKey])`. State that must stay per session needs an ID of your own, passed as a tool argument.
+2.0 gives a handler nothing that identifies one session. `ctx.principal.userKey` identifies a person at an issuer: all of that person's sessions, clients and agents share it, so state you kept per session is now shared between them. It does not include the tenant; with more than one tenant, key on `JSON.stringify([ctx.principal.tenant, ctx.principal.userKey])`. State that must stay per session needs an ID of your own, passed as a tool argument. For what `userKey` is for an agent that signs in as itself, see [agents with their own identity](agent-identity.md).
 
 ```ts
 // Before (1.1)

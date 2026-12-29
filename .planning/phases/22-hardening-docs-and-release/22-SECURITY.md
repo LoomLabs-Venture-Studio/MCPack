@@ -2,8 +2,8 @@
 phase: 22
 slug: hardening-docs-and-release
 status: draft
-threats_total: 129
-threats_covered: 108
+threats_total: 130
+threats_covered: 109
 threats_limit: 9
 threats_planned: 3
 threats_open: 12
@@ -20,7 +20,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 
 - **ID.** TM-01 to TM-73 are the threat model's. TM-101 on are new since. TM-201 to TM-221 are the 21B contracts' section 9, rows 1 to 21.
 - **Status.** `covered`: a test fails without the defence. `limit`: accepted, and in the public docs. `planned`: 21B hasn't built it; the row names the planned test. `open`: something is missing, and the row says what. `threats_open` counts planned and open rows.
-- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (91 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (26 rows).
+- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (92 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (26 rows).
 - A quoted test name is the start of its title.
 
 ## Threat Register
@@ -134,6 +134,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-118 | Docker Desktop's shared folders pass the filesystem check | `statfs` type `fakeowner` is refused as a virtual filesystem (Linux) | `src/journal/fs-check.ts` | `test/journal-io.test.ts` › "IO-4: statfs type %i is refused"; `test/journal-io.test.ts` › "IO-4: the magic numbers are linux/magic.h's". The test fakes `statfs`. That Docker Desktop reports this number was measured by hand, on one version on a Mac; no test or CI job mounts such a folder | read | covered |
 | TM-119 | 2.0 is published before enforce mode is proven | A release switch only the board sets | `scripts/release-guard.mjs` | `test/release-guard.test.ts` › "the repository itself is refused until Phase 21" | mutation | covered |
 | TM-120 | Evidence files are moved while MCPack runs | A newest file replaced under its name is opened again at the next write. Other changes by hand are not promised to be noticed | `src/evidence/file-sink.ts` | `test/evidence-number-reuse.test.ts` › "a newest file replaced under its name"; Limit: `docs/enforce-mode.md` › "the sink doesn't notice a replaced file and keeps appending to the old one". That sentence is older than the reopening, and says more than is now true | read | limit |
+| TM-121 | A newer version and older copies write one journal, or what the older ones had in flight is lost when it takes over | One more lock: a newer version holds it until it is alone; every older copy finishes, records and leaves, and none starts meanwhile | `src/journal/handover.ts`, `src/serve.ts` | `test/multi-copy/handover.multi.ts` › "%s: every answered call has its records"; `test/handover.test.ts` › "a running copy leaves: no new call"; Limit: `docs/journal.md` › "Whoever can write in the journal's directory can take the lock, and so make every copy leave." | mutation | covered |
 
 ### New since the model: watch mode (21A)
 
@@ -198,8 +199,6 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 
 ### New since the first list: merged by 2026-12-28
 
-TM-121 is kept for the handover between versions (22-23, not merged).
-
 | Threat ID | Threat | What stops it | Code | Test, limit or gap | Checked | Status |
 |---|---|---|---|---|---|---|
 | TM-122 | `journal.kept`, the journal before the last compaction, is deleted while its evidence is unsent | It is deleted only when that evidence is known to be in the sink; an empty or missing journal beside it refuses the start | `src/journal/compaction.ts`, `src/journal/file-store.ts`, `src/evidence/drain.ts` | `test/journal-kept.test.ts` › "an empty or missing journal beside journal.kept"; `test/journal-kept.test.ts` › "an accepted truncation that cut the compaction record"; `test/journal-kept.test.ts` › "a kept file away, damaged or unreadable"; `test/journal-kept.test.ts` › "a crash at every step"; Limit: `docs/journal.md` › "nothing records that the evidence sink acknowledged it, and it couldn't be read from the journal or from journal.kept" | read | covered |
@@ -217,7 +216,7 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 
 ## Not judged here
 
-- Of the multi-process suites, only the tests named in TM-15, TM-31 and TM-57 were run and broken.
+- Of the multi-process suites, only the tests named in TM-15, TM-31, TM-57 and TM-121 were run and broken.
 - `mcpack journal clock-reset` and `accept-truncation` used while copies run, and the approval connector example, have no row yet.
 - The tests of the rows marked `read` on 2026-12-28 were read, not run or broken.
 - `mcpack manifest pins --url` and the example over HTTPS (21B PR 10 and 11) aren't merged; TM-214 to TM-216 wait for PR 12.
@@ -230,5 +229,6 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 | 2026-12-27 | 121 | 92 | 29 | Piece 22-10 (an agent; no human read it) |
 | 2026-12-28 | 121 | 93 | 28 | QA of piece 22-10 and its fix round (agents; no human read it) |
 | 2026-12-28 | 129 | 117 | 12 | The list brought up to date with what had merged; tests read, not run (an agent; no human read it) |
+| 2026-12-28 | 130 | 118 | 12 | Piece 22-23 added TM-121 (an agent; no human read it) |
 
 **Approval:** pending

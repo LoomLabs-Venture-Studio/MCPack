@@ -18,6 +18,7 @@ import {
 } from '@modelcontextprotocol/server';
 import type { AuthInfo, McpHandlerRequestOptions, McpServerFactory } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
+import type { Answers } from './answers.js';
 import { principalFromAuthInfo, tokenFreeAuthInfo } from './auth-info.js';
 import { echoRequestId } from './id-echo.js';
 import {
@@ -119,6 +120,11 @@ export interface HttpEdgeOptions {
    * fresh one. Default: none.
    */
   onScanRefused?: (principal: Principal, reason: RawScanReason | 'hook') => string | Promise<string>;
+  /**
+   * Internal (22-23): where the Node face enters its requests, for the shutdown to wait for their answers. The fetch
+   * face doesn't: the caller's own server sends its answers. Default: none.
+   */
+  answers?: Answers | undefined;
   /** Loads `@modelcontextprotocol/node`. Injectable so a missing package can be tested. */
   importNode?: () => Promise<NodeAdapterModule>;
 }
@@ -695,6 +701,8 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       else closing.set(req.socket, later + 1);
       return;
     }
+    const left = opts.answers?.begin(() => res.headersSent);
+    if (left !== undefined) res.once('close', left);
     try {
       const target = req.url;
       const refusal = checkHead({
@@ -718,6 +726,8 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       if (awaitingContinue.has(req)) res.writeContinue();
       const parsedBody = await readNodeBody(req, res, auth);
       if (parsedBody === undefined) return;
+      // A subscription's stream stays open; it is no answer to wait for.
+      if ((parsedBody as { method?: unknown }).method === 'subscriptions/listen') left?.();
       const headers: Record<string, string | string[] | undefined> = { ...req.headers };
       delete headers.authorization;
       const edgeReq: EdgeNodeRequest = {
