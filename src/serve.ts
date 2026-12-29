@@ -15,6 +15,7 @@ import type { ToolBackend } from './backend.js';
 import type { CallContext, GateMode, PlanContext, Principal, ResponseContext } from './contracts.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';
+import { jsonForDisplay } from './display.js';
 import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
 import type { StrictSchema } from './canonical.js';
 import { hasLoneSurrogate } from './canonical.js';
@@ -602,7 +603,7 @@ export function assertUniqueToolNames(names: readonly string[]): void {
   const seen = new Set<string>();
   for (const name of names) {
     if (seen.has(name)) {
-      throw new Error(`MCPack: tool name ${JSON.stringify(name)} appears more than once. Tool names must be unique.`);
+      throw new Error(`MCPack: tool name ${jsonForDisplay(name)} appears more than once. Tool names must be unique.`);
     }
     seen.add(name);
   }
