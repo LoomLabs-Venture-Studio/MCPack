@@ -255,13 +255,17 @@ describe('SS-9: what a clock reset does to one record', () => {
     const lowered = lowerSession(was, { mark, to })!;
     expect(sessionEnded(lowered, mark)).toBe(true);
     expect(lowerSession(lowered, { mark, to: to + HOUR })).toBe(lowered);
+    // A second request with an earlier time lowers the same record again, and drops none of its marks.
+    expect(lowerSession(lowered, { mark, to: to - HOUR })).toEqual({ ...lowered, startedAt: T0 - HOUR, lastActivity: T0 - HOUR, unscreened: { b: to - HOUR + MARK_MS, d: to - HOUR + MARK_MS } });
+    const quiet = { ...lowered, startedAt: T0 - 9 * HOUR, lastActivity: T0 - 2 * HOUR };
+    expect(lowerSession(quiet, { mark, to: to - HOUR })).toEqual({ ...quiet, unscreened: { b: to - HOUR + MARK_MS, d: to - HOUR + MARK_MS } });
     expect(lowerSession(lowered, { mark: mark + 1, to })).toBeNull();
   });
 
   it('a stored answer: one collectable for more than 24 hours after the request is cut to that; an ended one the sweep left is deleted', async () => {
     const store = createMemoryStateStore();
     const hold = (resultUntil: number, more = {}) => ({ kind: 'call', status: 'completed', executions: [], resultUntil, tombstoneUntil: resultUntil + DAY, ...more });
-    const holds = { late: hold(mark + HOUR), exact: hold(to + DAY), ended: hold(mark), done: hold(mark + HOUR, { reset: mark }), noAnswer: hold(mark + HOUR) };
+    const holds = { late: hold(mark + HOUR), exact: hold(to + DAY), ended: hold(mark), done: hold(to + DAY, { reset: mark }), noAnswer: hold(mark + HOUR) };
     const near = { mark: to + HOUR, to };
     await store.commit(put([...Object.entries(holds).map(([id, value]) => [`hold/${id}`, value] as const), ...['late', 'exact', 'ended', 'done'].map((id) => [resultKeyOf(`hold/${id}`), 'sealed'] as const), ['ask', 1]]));
     const guard = { key: 'ask', version: (await store.get('ask'))!.version };
@@ -270,6 +274,12 @@ describe('SS-9: what a clock reset does to one record', () => {
     expect(await is('late')).toEqual({ ...holds.late, resultUntil: to + DAY, reset: mark });
     for (const id of ['done', 'noAnswer', 'ended', 'exact'] as const) expect(await is(id)).toEqual(holds[id]);
     expect(await keysOf(store, 'hold-result/')).toEqual(['done', 'late'].map((id) => resultKeyOf(`hold/${id}`)).sort());
+    // A second request with an earlier time lowers the stamped ones again; the same or a later one leaves them.
+    await lowerAnswers(store, { mark, to: to + HOUR }, guard);
+    expect((await is('late')).resultUntil).toBe(to + DAY);
+    await lowerAnswers(store, { mark, to: to - HOUR }, guard);
+    for (const id of ['late', 'done'] as const) expect(await is(id)).toEqual({ ...holds[id], resultUntil: to - HOUR + DAY, reset: mark });
+    expect(await keysOf(store, 'hold-result/')).toHaveLength(2);
     // At a mark an hour ahead: the answer that can be collected for exactly 24 hours more is left as it is.
     await store.commit(put([[resultKeyOf('hold/exact'), 'sealed']]));
     await lowerAnswers(store, near, guard);

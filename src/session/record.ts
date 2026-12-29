@@ -213,23 +213,22 @@ export interface ClockLowering {
 
 /**
  * A session after a clock reset (§6.4): null when it had ended at the old mark. In any other one no time stays later
- * than the request allows, a mark that had ended is gone, and `reset` names the old mark. A session that this reset has
- * lowered already is returned as it is: at the old mark it would look ended.
+ * than the request allows, a mark that had ended is gone, and `reset` names the old mark. One that this reset has
+ * lowered already only looks ended at the old mark, and so do its marks: it is lowered again when a later request has an
+ * earlier time, and else returned as it is.
  *
  * @since v2.0 (Phase 21)
  */
 export function lowerSession(record: SessionRecord, { mark, to }: ClockLowering): SessionRecord | null {
-  if (record.reset === mark) return record;
-  if (sessionEnded(record, mark)) return null;
+  const again = record.reset === mark;
+  const marks = Object.entries(record.unscreened);
+  if (again && record.lastActivity <= to && marks.every(([, until]) => until <= to + MARK_MS)) return record;
+  if (!again && sessionEnded(record, mark)) return null;
   return Object.freeze({
     ...record,
     startedAt: Math.min(record.startedAt, to),
     lastActivity: Math.min(record.lastActivity, to),
-    unscreened: byName(
-      Object.entries(record.unscreened)
-        .filter(([, until]) => until > mark)
-        .map(([reason, until]) => [reason, Math.min(until, to + MARK_MS)] as const),
-    ),
+    unscreened: byName(marks.filter(([, until]) => again || until > mark).map(([reason, until]) => [reason, Math.min(until, to + MARK_MS)] as const)),
     reset: mark,
   });
 }

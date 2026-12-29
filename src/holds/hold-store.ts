@@ -772,6 +772,7 @@ export interface SweepOptions {
  * Lower the stored answers at a clock reset (21C contracts §6.4), before any session: one that could be collected for
  * more than 24 hours after the request's time can be collected until then, so that it doesn't outlive its session. One
  * that had ended at the old mark doesn't come back: the sweep at that mark deleted it, and if it couldn't, this does.
+ * One that this reset has lowered already only looks ended there; a later request with an earlier time lowers it again.
  *
  * @since v2.0 (Phase 21)
  */
@@ -780,10 +781,10 @@ export async function lowerAnswers(store: StateStore, { mark, to }: ClockLowerin
   const changes: Change[] = [];
   for await (const [key, { value, version }] of store.scan('hold/', { fresh: true })) {
     const hold = value as CallHoldRecord | PlanHoldRecord;
-    if (hold.kind !== 'call' || hold.resultUntil === undefined || hold.reset === mark) continue;
+    if (hold.kind !== 'call' || hold.resultUntil === undefined) continue;
     const result = await store.get(resultKeyOf(key));
     if (result === undefined) continue;
-    if (hold.resultUntil <= mark) {
+    if (hold.resultUntil <= mark && hold.reset !== mark) {
       changes.push({ expect: { [resultKeyOf(key)]: result.version }, put: { [resultKeyOf(key)]: null } });
     } else if (hold.resultUntil > last) {
       changes.push({ expect: { [key]: version }, put: { [key]: { ...hold, resultUntil: last, reset: mark } } });

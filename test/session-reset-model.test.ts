@@ -1,7 +1,7 @@
 /**
  * SS-9 as a model (21C contracts §6.4): a clock reset lowers sessions and stored answers. 10,000 seeded cases run the
  * real steps (`applyClockReset`, the gate's `expireAtMark`) on the memory store: starts that stop before any one of
- * their batches, `clock-reset` run again hours later (never with an earlier time than before), a start after the system clock passed the old mark, two copies at once.
+ * their batches, `clock-reset` run again with a later or an earlier time, a start after the system clock passed the old mark, two copies at once.
  */
 import { afterAll, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
@@ -142,7 +142,7 @@ async function stateOf(store: StateStore): Promise<Map<string, unknown>> {
 
 it('SS-9: what had ended stays ended, everything else is lowered, and no answer outlives its session, wherever a start stops', { timeout: 300_000 }, async () => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-  const seen = { stopped: 0, twice: 0, askedAgain: 0, passed: 0, aDay: 0, lowered: 0, deleted: 0, answers: 0, manyBatches: 0 };
+  const seen = { stopped: 0, twice: 0, askedAgain: 0, askedEarlier: 0, passed: 0, aDay: 0, lowered: 0, deleted: 0, answers: 0, manyBatches: 0 };
   for (let n = 1; n <= CASES; n += 1) {
     const r = random(n);
     const jump = r.one([() => r.between(6_000, DAY), () => DAY + r.between(-2 * MINUTE, 2 * MINUTE), () => r.between(DAY, 60 * DAY)])();
@@ -159,35 +159,43 @@ it('SS-9: what had ended stays ended, everything else is lowered, and no answer 
     expect(whole.finished, `case ${n}`).toBe(true);
 
     const store = await fresh();
-    let asked = ASKED;
+    const asks = [ASKED];
     let wall = ASKED;
     let highest = mark;
     for (let stops = r.between(0, 3); stops > 0; stops -= 1) {
-      const { finished } = await start(store, mark, wall, r.between(0, whole.batches));
+      const { finished } = await start(store, highest, wall, r.between(0, whole.batches));
+      // What this start wrote carries its time: the next one's high-water mark.
+      highest = Math.max(highest, wall);
       if (finished) break;
       seen.stopped += 1;
       wall += r.one([0, r.between(0, HOUR), r.between(0, 30 * HOUR)]);
-      highest = Math.max(highest, wall);
-      if (wall < mark && r.chance(0.5)) {
-        // `mcpack journal clock-reset` again: a new request, the same old mark.
-        asked = wall;
+      // The operator found that the system clock was still wrong when `clock-reset` ran, by up to 30 days.
+      const earlier = r.chance(0.3);
+      if (earlier) wall = Math.min(...asks) - r.one([() => r.between(1, 2 * MINUTE), () => r.between(0, 12 * HOUR), () => r.between(0, 30 * DAY)])();
+      if (earlier || (wall < highest && r.chance(0.5))) {
+        // `mcpack journal clock-reset` again: a new request.
+        const asked = wall;
+        asks.push(asked);
         seen.askedAgain += 1;
-        expect(await store.commit({ put: { [CLOCK_RESET_KEY]: { v: 1, requestedAt: asked, highWater: mark, processed: null } satisfies ClockResetRequest } })).toEqual({ ok: true });
+        if (earlier) seen.askedEarlier += 1;
+        expect(await store.commit({ put: { [CLOCK_RESET_KEY]: { v: 1, requestedAt: asked, highWater: highest, processed: null } satisfies ClockResetRequest } })).toEqual({ ok: true });
       }
     }
     const copies = r.chance(0.2) ? 2 : 1;
     if (copies === 2) seen.twice += 1;
-    expect((await start(store, mark, wall, undefined, copies)).finished, `case ${n}`).toBe(true);
+    expect((await start(store, highest, wall, undefined, copies)).finished, `case ${n}`).toBe(true);
     const request = (await store.get<ClockResetRequest>(CLOCK_RESET_KEY))!.value;
     expect(request.processed, `case ${n}`).not.toBeNull();
+    highest = Math.max(highest, wall);
     const now = request.processed!.at;
     if (highest > mark) seen.passed += 1;
     if (jump > DAY) seen.aDay += 1;
     if (whole.batches > 3) seen.manyBatches += 1;
 
+    const [low, last] = [Math.min(...asks), asks.at(-1)!];
     const after = await stateOf(store);
     // A crash after any batch changes nothing: the same request ends in the same state.
-    if (asked === ASKED && highest === mark) expect([...after].sort(), `case ${n}`).toEqual([...(await stateOf(calm))].sort());
+    if (asks.length === 1 && highest === mark) expect([...after].sort(), `case ${n}`).toEqual([...(await stateOf(calm))].sort());
 
     for (const [key, value] of Object.entries(put)) {
       const what = `case ${n}, ${key}`;
@@ -201,18 +209,18 @@ it('SS-9: what had ended stays ended, everything else is lowered, and no answer 
         }
         if (is === undefined) {
           // Only a system clock that passed the old mark ends more: that is real time.
-          expect(sessionEnded({ lastActivity: Math.min(was.lastActivity, ASKED) }, highest) && highest > mark, `${what}: ${JSON.stringify({ last: was.lastActivity - ASKED, jump, asked: asked - ASKED, highest: highest - ASKED })}`).toBe(true);
+          expect(sessionEnded({ lastActivity: Math.min(was.lastActivity, low) }, highest) && highest > mark, `${what}: ${JSON.stringify({ last: was.lastActivity - ASKED, jump, asks: asks.map((at) => at - ASKED), highest: highest - ASKED })}`).toBe(true);
           continue;
         }
         seen.lowered += 1;
         const { startedAt, lastActivity, unscreened, reset, ...rest } = is;
         expect(was, what).toMatchObject(rest);
         expect(reset, what).toBeGreaterThanOrEqual(mark);
-        expect(startedAt <= lastActivity && lastActivity <= asked && lastActivity >= Math.min(was.lastActivity, ASKED), what).toBe(true);
+        expect(startedAt <= lastActivity && lastActivity <= last && lastActivity >= Math.min(was.lastActivity, low), what).toBe(true);
         for (const [reason, until] of Object.entries(was.unscreened)) {
           if (until <= mark) expect(unscreened[reason], what).toBeUndefined();
-          else if (highest === mark) expect(unscreened[reason], what).toBeGreaterThanOrEqual(Math.min(until, ASKED + MARK_MS));
-          expect(unscreened[reason] ?? 0, what).toBeLessThanOrEqual(Math.min(until, asked + MARK_MS));
+          else if (highest === mark) expect(unscreened[reason], what).toBeGreaterThanOrEqual(Math.min(until, low + MARK_MS));
+          expect(unscreened[reason] ?? 0, what).toBeLessThanOrEqual(Math.min(until, last + MARK_MS));
         }
       } else if (key.startsWith('hold/')) {
         const was = value as Hold;
@@ -220,7 +228,7 @@ it('SS-9: what had ended stays ended, everything else is lowered, and no answer 
         const kept = is !== undefined && after.has(resultKeyOf(key));
         // An answer that had ended doesn't come back; one that was live can still be collected.
         if (was.resultUntil <= mark) expect(kept, what).toBe(false);
-        else if (highest === mark) expect(kept && is.resultUntil >= Math.min(was.resultUntil, ASKED + DAY), what).toBe(true);
+        else if (highest === mark) expect(kept && is.resultUntil >= Math.min(was.resultUntil, low + DAY), what).toBe(true);
         if (!kept || now >= is.resultUntil) continue;
         seen.answers += 1;
         const session = after.get(sessionKey(Number(/h(\d+)-/.exec(key)![1]))) as SessionRecord | undefined;
