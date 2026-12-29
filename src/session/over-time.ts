@@ -37,10 +37,10 @@ export interface Change {
 }
 
 /** Lost: another batch changed something it expected. Stop: nothing more can or may be written now. */
-type Outcome = 'written' | 'lost' | 'stop';
+type BatchEnd = 'written' | 'lost' | 'stop';
 
 /** `changes` in batches of {@link SESSION_BATCH}; a batch that loses is tried again one change at a time, and one that loses alone is left. */
-async function inBatches(changes: readonly Change[], commit: (batch: Change) => Promise<Outcome>): Promise<void> {
+async function inBatches(changes: readonly Change[], commit: (batch: Change) => Promise<BatchEnd>): Promise<void> {
   for (let i = 0; i < changes.length; i += SESSION_BATCH) {
     const part = changes.slice(i, i + SESSION_BATCH);
     const whole = await commit({ expect: Object.assign({}, ...part.map((c) => c.expect)), put: Object.assign({}, ...part.map((c) => c.put)) });
