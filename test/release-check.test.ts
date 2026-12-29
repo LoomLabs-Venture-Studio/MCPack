@@ -234,6 +234,7 @@ describe('release-check: the packed packages', () => {
     ['the LICENSE is empty', (f) => (f.core.files['LICENSE'] = ''), 'LICENSE is not empty'],
     ['the README has a relative link', (f) => (f.oidc.files['README.md'] = '[docs](docs/a.md)\n'), 'has no relative link'],
     ["the package has a tag, which beats the upload's", (f) => (f.oidc.pkg.tag = 'latest'), 'package.json has no "tag": it is "latest"'],
+    ['a folder becomes commands', (f) => (f.oidc.pkg.directories = { bin: 'dist' }), 'package.json has no "directories": it is {"bin":"dist"}'],
     ['the package has a setting for its upload', (f) => (f.oidc.pkg.publishConfig = { access: 'public', tag: 'latest' }), 'publishConfig is at most {"access":"public"}'],
     ['the adapter refuses the core', (f) => (f.embeddings.pkg.peerDependencies['@llvs/mcpack'] = '^1.1.0'), 'accepts core 2.0.0'],
   ];

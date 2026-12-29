@@ -384,9 +384,9 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
   check(more.length === 0, `${name}: no optional or bundled dependencies`, more.join(', '));
   const hooks = ['preinstall', 'install', 'postinstall'].filter((hook) => pkg.scripts?.[hook] !== undefined);
   check(hooks.length === 0, `${name}: no install script`, hooks.join(', '));
-  // What a package can change about its own upload: npm takes a `tag` field before the command's
-  // `--tag next`, and any setting in `publishConfig` that the command doesn't give.
-  check(pkg.tag === undefined, `${name}: package.json has no "tag"`, `it is ${JSON.stringify(pkg.tag)}`);
+  // What a package can change about its own upload: npm takes a `tag` field before the command's `--tag next`,
+  // makes a command of every file in `directories.bin`, and takes any setting in `publishConfig` that the command doesn't give.
+  for (const field of ['tag', 'directories']) check(pkg[field] === undefined, `${name}: package.json has no "${field}"`, `it is ${JSON.stringify(pkg[field])}`);
   const publish = JSON.stringify(pkg.publishConfig ?? {});
   check(['{}', '{"access":"public"}'].includes(publish), `${name}: publishConfig is at most {"access":"public"}`, publish);
 }
