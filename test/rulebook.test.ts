@@ -12,7 +12,7 @@ import { canonicalise } from '../src/canonical.js';
 import { PERSISTED_LIMITS, RESERVED_RULE_PREFIXES } from '../src/contracts.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import { canonicaliseTarget, evaluateCondition, forwardTarget, MAX_ROLLING_CAPS_PER_TOOL, MAX_TARGET_ELEMENTS, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
-import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
+import type { NormalisedCondition, NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
 import { MAX_ADMISSION_ENTRIES, normaliseRulebook, planApproverFor, planCapFor, policyHash } from '../src/rulebook/validate.js';
 import { recordBytesOf } from '../src/state/records.js';
 import type { RulebookContext } from '../src/rulebook/validate.js';
@@ -439,9 +439,9 @@ describe('rulebook: enforce mode and schema checks', () => {
     rb.tools.update_contact.hold.when[0].arg = 'fields/owner'; // a bare name: one key "fields/owner"
     expect(() => load(rb)).toThrow('is "fields/owner", which does not resolve in the inputSchema of tool "update_contact"');
     rb.tools.update_contact.hold.when[0].arg = '/fields/email';
-    expect(load(rb).rb.tools.update_contact!.hold!.when[0]!.arg).toBe('/fields/email');
+    expect(load(rb).rb.tools.update_contact!.hold!.when[0]).toHaveProperty('arg', '/fields/email');
     rb.tools.send_email.hold.when[0].arg = '/to/0';
-    expect(load(rb).rb.tools.send_email!.hold!.when[0]!.arg).toBe('/to/0');
+    expect(load(rb).rb.tools.send_email!.hold!.when[0]).toHaveProperty('arg', '/to/0');
     rb.tools.send_email.hold.when[0].arg = '/to/x';
     expect(() => load(rb)).toThrow('does not resolve');
     rb.tools.send_email.hold.when[0].arg = '';
@@ -728,21 +728,21 @@ describe('rulebook: canonical targets and conditions', () => {
   it('GN-6: conditions on target parts see canonical values (env "Prod" → deploy.prod; branch " MAIN" → push.main)', () => {
     const { rb } = load();
     const deploy = rb.tools.deploy_service!;
-    const prod = deploy.hold!.when[0]!;
+    const prod = deploy.hold!.when[0] as NormalisedCondition;
     expect(evaluateCondition(prod, { service: 'api', env: 'Prod', image: 'registry.internal/api' }, deploy.target)).toBe(true);
     expect(evaluateCondition(prod, { service: 'api', env: ' PROD ', image: 'x' }, deploy.target)).toBe(true);
     expect(evaluateCondition(prod, { service: 'api', env: 'staging', image: 'x' }, deploy.target)).toBe(false);
     // Without the target, the raw value is compared.
     expect(evaluateCondition(prod, { env: 'Prod' })).toBe(false);
     const push = rb.tools.push!;
-    const main = push.hold!.when[1]!;
+    const main = push.hold!.when[1]! as NormalisedCondition;
     expect(evaluateCondition(main, { repo: 'a/b', branch: ' MAIN' }, push.target)).toBe(true);
     expect(evaluateCondition(main, { repo: 'a/b', branch: 'Master' }, push.target)).toBe(true);
     expect(evaluateCondition(main, { repo: 'a/b', branch: 'dev' }, push.target)).toBe(false);
     // A non-target argument with its own canonicalise.
-    const foreign = { ...deploy.denyIf[0]!, canonicalise: ['trim', 'casefold'] as const };
+    const foreign = { ...(deploy.denyIf[0] as NormalisedCondition), canonicalise: ['trim', 'casefold'] as const };
     expect(evaluateCondition({ ...foreign, canonicalise: [...foreign.canonicalise] }, { image: ' REGISTRY.internal/api' })).toBe(false);
-    expect(evaluateCondition(deploy.denyIf[0]!, { image: ' REGISTRY.internal/api' })).toBe(true);
+    expect(evaluateCondition(deploy.denyIf[0] as NormalisedCondition, { image: ' REGISTRY.internal/api' })).toBe(true);
   });
 
   it('measures are read from the arguments, never self-reported', () => {
@@ -868,9 +868,9 @@ describe('rulebook: review round 1 (R1-A)', () => {
     const del = rb.tools.delete_rows!;
     // The review's quadratic case: '\\s+$' on 40,000 spaces took ~0.4 s; now it isn't run, and the condition fails closed.
     const spaces = `${' '.repeat(40_000)}x`;
-    const system = del.denyIf[0]!;
+    const system = del.denyIf[0] as NormalisedCondition;
     expect(evaluateCondition({ ...system, arg: '/where', value: '\\s+$' }, { table: 't', limit: 1, where: spaces })).toBe(true);
-    expect(evaluateCondition(del.hold!.when[1]!, { table: 't', limit: 1, where: spaces })).toBe(true);
+    expect(evaluateCondition(del.hold!.when[1] as NormalisedCondition, { table: 't', limit: 1, where: spaces })).toBe(true);
     expect(evaluateCondition(system, { table: 'u'.repeat(4097), limit: 1 })).toBe(true);
     expect(evaluateCondition({ ...system, op: 'notMatches' }, { table: 'u'.repeat(4097), limit: 1 })).toBe(true);
     // At the limit (4,096 UTF-8 bytes) the regex still decides; one byte over, it doesn't.

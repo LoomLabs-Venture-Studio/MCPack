@@ -34,6 +34,7 @@ import type {
   NormalisedToolRule,
   MetaKeyRule,
   RollingCap,
+  SessionCondition,
 } from './types.js';
 
 /** Everything validation needs besides the rulebook itself. */
@@ -52,7 +53,19 @@ export interface RulebookContext {
    * rulebook is `manifest.rulebook` (19-06).
    */
   readonly path?: string;
+  /**
+   * Accept `dataClasses` and session conditions (Phase 21C). Off, they are unknown keys, as before. No public entry
+   * sets it until sessions are switched on.
+   */
+  readonly sessions?: boolean;
+  /** Whether the risk engine has `evaluateResponse`; without it an `unscreened` condition draws a warning. */
+  readonly responseHook?: boolean;
 }
+
+/** Most labels on one tool, and in one rulebook (docs/contracts.md §3.6). */
+const MAX_TOOL_DATA_CLASSES = 8;
+const MAX_DATA_CLASSES = 32;
+const DATA_CLASS = /^[a-z0-9][a-z0-9_.-]{0,63}$/;
 
 /** Most conditions in one `denyIf` or `hold.when` list. */
 export const MAX_CONDITIONS = 16;
@@ -287,6 +300,8 @@ interface Ctx {
   readonly warn: (message: string) => void;
   /** The rulebook's own path: `config.rulebook`, or `manifest.rulebook` (19-06). */
   readonly path: string;
+  readonly sessions: boolean;
+  readonly responseHook: boolean;
 }
 
 /** A role reference: a defined role (rule 2); a tenant-qualified name is cross-tenant (rule 7, AP-15). */
@@ -430,16 +445,77 @@ function readCondition(
   return rec<NormalisedCondition>({ id, arg: pointer, of, op, value: normalValue, canonicalise: Object.freeze(steps) });
 }
 
+/** A condition on the person's session: an object with a `session` key (Phase 21C). */
+function readSessionCondition(raw: Record<string, unknown>, path: string, ctx: Ctx): SessionCondition {
+  const session = raw.session;
+  if (session !== 'reached' && session !== 'unscreened') fail(`${path}.session`, 'must be "reached" or "unscreened"');
+  const wanted = session === 'reached' ? ['id', 'session', 'dataClass'] : ['id', 'session'];
+  const names = Object.keys(raw);
+  if (names.length !== wanted.length || !wanted.every((name) => names.includes(name))) {
+    fail(path, `must have exactly the keys ${session === 'reached' ? 'id, session and dataClass' : 'id and session'}`);
+  }
+  const id = readId(raw.id, `${path}.id`);
+  // That a tool lists the label is checked once every tool is read.
+  if (session === 'reached') return rec<SessionCondition>({ id, session, dataClass: readString(raw.dataClass, `${path}.dataClass`) });
+  if (!ctx.responseHook) {
+    ctx.warn(`MCPack: warning: ${path} can't fire for new answers: the risk engine has no evaluateResponse.`);
+  }
+  return rec<SessionCondition>({ id, session });
+}
+
 function readConditions(
   raw: unknown,
   path: string,
   def: ToolDefinition,
   target: NormalisedTarget | undefined,
   ctx: Ctx,
-): NormalisedCondition[] {
+): (NormalisedCondition | SessionCondition)[] {
   const list = readList(raw, path);
   if (list.length > MAX_CONDITIONS) fail(path, `has ${list.length} conditions; at most ${MAX_CONDITIONS} are allowed.`);
-  return list.map((c, i) => readCondition(c, `${path}[${i}]`, def, target, ctx));
+  return list.map((c, i) =>
+    ctx.sessions && isPlainObject(c) && Object.hasOwn(c, 'session')
+      ? readSessionCondition(c, `${path}[${i}]`, ctx)
+      : readCondition(c, `${path}[${i}]`, def, target, ctx),
+  );
+}
+
+/** A tool's labels: sorted, so their order never changes the policy hash. */
+function readDataClasses(value: unknown, path: string): readonly string[] {
+  // The length is checked before the list is read.
+  const list = Array.isArray(value) && value.length <= MAX_TOOL_DATA_CLASSES ? readList(value, path) : [];
+  if (
+    list.length === 0 ||
+    !list.every((label) => typeof label === 'string' && DATA_CLASS.test(label)) ||
+    new Set(list).size !== list.length
+  ) {
+    fail(
+      path,
+      `must be 1 to ${MAX_TOOL_DATA_CLASSES} different labels, each 1 to 64 characters of a-z, 0-9, "_", "." and "-", ` +
+        'starting with a letter or a digit',
+    );
+  }
+  return Object.freeze((list as string[]).sort());
+}
+
+/** The rulebook's labels as a whole: not too many, and every `reached` condition names one of them. */
+function checkDataClasses(tools: Readonly<Record<string, NormalisedToolRule>>, path: string): void {
+  const classes = new Set(Object.values(tools).flatMap((rule) => rule.dataClasses ?? []));
+  if (classes.size > MAX_DATA_CLASSES) {
+    throw new Error(`MCPack: the rulebook names ${classes.size} data classes; at most ${MAX_DATA_CLASSES} are allowed`);
+  }
+  for (const [name, rule] of Object.entries(tools)) {
+    const at = key(`${path}.tools`, name);
+    checkReached(rule.hold?.when ?? [], `${at}.hold.when`, classes);
+    checkReached(rule.denyIf, `${at}.denyIf`, classes);
+  }
+}
+
+function checkReached(conditions: readonly (NormalisedCondition | SessionCondition)[], path: string, classes: ReadonlySet<string>): void {
+  conditions.forEach((c, i) => {
+    if ('session' in c && c.session === 'reached' && !classes.has(c.dataClass)) {
+      fail(`${path}[${i}].dataClass`, `is ${q(c.dataClass)}, which no tool's dataClasses lists`);
+    }
+  });
 }
 
 // ─── Tool rules ─────────────────────────────────────────────────────────────────
@@ -574,7 +650,7 @@ function readTarget(raw: unknown, path: string, def: ToolDefinition): Normalised
 }
 
 function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinition, ctx: Ctx): NormalisedToolRule {
-  const r = readObject(raw, path, TOOL_KEYS);
+  const r = readObject(raw, path, ctx.sessions ? [...TOOL_KEYS, 'dataClasses'] : TOOL_KEYS);
   const needsPlan = readBoolean(r.needsPlan, `${path}.needsPlan`);
   const effect = r.effect === undefined ? undefined : readString(r.effect, `${path}.effect`);
 
@@ -670,6 +746,7 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
       : readInt(r.handlerTimeoutMs, `${path}.handlerTimeoutMs`, 1, MAX_HANDLER_TIMEOUT_MS);
 
   const meta = r.meta === undefined ? undefined : readMeta(r.meta, `${path}.meta`);
+  const dataClasses = r.dataClasses === undefined ? undefined : readDataClasses(r.dataClasses, `${path}.dataClasses`);
 
   return rec<NormalisedToolRule>({
     needsPlan,
@@ -683,6 +760,7 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
     deadLetter,
     handlerTimeoutMs,
     meta,
+    dataClasses,
   });
 }
 
@@ -828,7 +906,13 @@ function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook
  */
 export function normaliseRulebook(raw: unknown, context: RulebookContext): NormalisedRulebook {
   const path = context.path ?? 'config.rulebook';
-  const ctx: Ctx = { roles: context.roles, warn: context.warn ?? ((message) => console.warn(message)), path };
+  const ctx: Ctx = {
+    roles: context.roles,
+    warn: context.warn ?? ((message) => console.warn(message)),
+    path,
+    sessions: context.sessions === true,
+    responseHook: context.responseHook === true,
+  };
   const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
   // Canonical JSON refuses a lone surrogate, so the policy hash would: name the field, never the string (D-20-16).
   const lone = findLoneSurrogate(top);
@@ -849,6 +933,7 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
     tools[name] = readToolRule(name, value, tpath, def, ctx);
   }
   Object.freeze(tools);
+  checkDataClasses(tools, path);
 
   if (context.mode === 'enforce') {
     const missing = context.tools.map((def) => def.name).filter((name) => !Object.hasOwn(tools, name));

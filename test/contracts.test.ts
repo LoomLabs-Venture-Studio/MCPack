@@ -602,9 +602,9 @@ function conformanceExports(): string[] {
 }
 
 /** Whole declarations outside src/contracts.ts that v1 marks [PUBLIC, STABLE] (draft §3.2, §5.2, §5.4, §5.5). */
-const ELSEWHERE_REQUIRED = [...conformanceExports(), 'ApproverClientOptions', 'manifestToolPins', 'ManifestToolEntry', 'readFileSinkRecords'];
+const ELSEWHERE_REQUIRED = [...conformanceExports(), 'SessionCondition', 'ApproverClientOptions', 'manifestToolPins', 'ManifestToolEntry', 'readFileSinkRecords'];
 /** Single members v1 marks [PUBLIC, STABLE] (draft §5.1, §5.6, §9). */
-const MEMBERS_REQUIRED = ['MCPackHandle.destroy', 'MCPackApproverListener.whenActive', 'MCPackMetrics.clock.recordsLost', 'MCPackMetrics.duties'];
+const MEMBERS_REQUIRED = ['ToolRule.dataClasses', 'ToolRule.denyIf', 'HoldRule.when', 'MCPackHandle.destroy', 'MCPackApproverListener.whenActive', 'MCPackMetrics.clock.recordsLost', 'MCPackMetrics.duties'];
 
 describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/contracts.ts word for word (20-15b)', () => {
   const elsewhere = exportedElsewhere();
