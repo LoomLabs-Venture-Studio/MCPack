@@ -180,8 +180,8 @@ export type BatchEnd = { readonly kind: 'landed' } | { readonly kind: 'lost' | '
  * - `fresh`: catch up on other copies first (19-08).
  * - `onDisk` (Phase 21): leave out what this copy only has queued. A plain read sees it, so that the copy's next batch
  *   can follow it, but it may never be written: what is told to a person comes from an `onDisk` read, or from a commit
- *   that expects what was read. It covers this copy's own batches. One that another copy appended and hasn't flushed
- *   yet is read as catch-up gives it.
+ *   that expects what was read. A batch that another copy appended and may not have flushed is flushed first; when that
+ *   isn't done within the durable wait, or fails, the read rejects. A key that isn't there is answered at once.
  *
  * @since v2.0 (Phase 21)
  */
@@ -249,9 +249,10 @@ export interface RecoveryReport {
  * post-dispatch records, which are queued in order and become durable with
  * the copy's next batch). A batch that puts nothing asks whether what it
  * expects is on disk: it writes nothing and takes no lock, and resolves once
- * this copy's queued batches that wrote those versions have ended, at once
- * when there are none (`durable_timeout` past the durable wait, `version:<key>`
- * when one of them wasn't written). `open` takes the shared presence lock, then the
+ * this copy's queued batches that wrote those versions have ended, and what
+ * another copy wrote of them is flushed; at once when that is known
+ * (`durable_timeout` past the durable wait, `version:<key>` when a queued one
+ * wasn't written). `open` takes the shared presence lock, then the
  * write lock to recover before the gate accepts calls. It repairs only a
  * defined torn tail and rejects every other kind of damage (ADR-001 §4.5). A
  * short write or an fsync error puts the copy's store in a failed state in

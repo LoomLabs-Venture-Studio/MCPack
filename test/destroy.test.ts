@@ -1406,9 +1406,8 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const own = table.provider();
     let cut = false;
     let exitedAt: number | undefined;
-    const bound = 300;
     const a = await deployment({
-      journalConfig: { durableWaitTimeoutMs: bound },
+      journalConfig: { durableWaitTimeoutMs: WAIT },
       journalIo: {
         locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
         exit: () => void (exitedAt ??= performance.now()),
@@ -1425,11 +1424,13 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const t0 = performance.now();
     await deployment({ root: a.root, keys: a.keys, generation: 2, journalIo: { locks: table.provider() } });
     if (store.supersededBy === null) await store.catchUp();
-    if (freed) setTimeout(() => (cut = false), 1_500);
+    // Past the drain's other waits and the journal's close bound (WAIT), well inside the drain's own (BOUND).
+    const freedAt = WAIT + 1_000;
+    if (freed) setTimeout(() => (cut = false), freedAt);
     await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
     // Freed: soon after. Not freed: the drain's own bound, the resignation's and the journal's close.
-    expect(exitedAt! - t0).toBeGreaterThanOrEqual(freed ? 1_500 - 10 : 5_000 + bound - 10);
-    if (!freed) expect(exitedAt! - t0).toBeLessThan(5_000 + 3 * bound + 5_000);
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual((freed ? freedAt : BOUND) - 10);
+    if (!freed) expect(exitedAt! - t0).toBeLessThan(BOUND + 2 * WAIT + 5_000);
     expect((await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'completed')).toHaveLength(freed ? 1 : 0);
   }, 60_000);
 
@@ -1441,7 +1442,7 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     let exitedAt: number | undefined;
     const a = await deployment({
       handlerTimeoutMs: 100,
-      journalConfig: { durableWaitTimeoutMs: 300 },
+      journalConfig: { durableWaitTimeoutMs: WAIT },
       journalIo: {
         locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
         exit: () => void (exitedAt ??= performance.now()),
@@ -1456,14 +1457,15 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     a.tools.slowGate = gate;
     await call(a, 'slow');
     gate.open();
-    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs: 100, journalIo: { locks: table.provider() } });
+    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs: 100, journalConfig: { durableWaitTimeoutMs: WAIT }, journalIo: { locks: table.provider() } });
     const t0 = performance.now();
     const store = a.started.journal!.store()!;
     if (store.supersededBy === null) await store.catchUp();
-    // Past the drain's other waits and the journal's close bound, well inside the drain's own 5 s.
-    setTimeout(() => (cut = false), 2_500);
+    // Past the drain's other waits and the journal's close bound (WAIT), well inside the drain's own (BOUND).
+    const freedAt = WAIT + 1_000;
+    setTimeout(() => (cut = false), freedAt);
     await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
-    expect(exitedAt! - t0).toBeGreaterThanOrEqual(2_500 - 10);
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual(freedAt - 10);
     const records = (await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'uncertain' || r.phase === 'completed');
     expect(records.map((r) => r.phase).sort()).toEqual(['completed', 'uncertain']);
   }, 60_000);
