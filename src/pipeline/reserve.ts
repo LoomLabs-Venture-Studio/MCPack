@@ -186,6 +186,8 @@ export type UsageChange = 'keep' | 'release' | 'charge';
 export interface RunReservation {
   readonly parts: BatchParts;
   readonly notAfter: number;
+  /** Whether a dead letter's retention has ended, asked as the batch is queued: a re-dispatch then starts nothing. */
+  ended(): boolean;
   readonly holdId: string;
   readonly approval: ApprovalEvidence;
   /** The hold's content hash: what the run's `authorized` record carries as `argHash` (contracts draft §5.1). */
@@ -1594,6 +1596,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       if (sessions !== undefined) await two.queued;
       return { ...two, at: part.at };
     };
+    // A dead letter's retention may have ended during the checks: nothing is queued, and the action reads it again.
+    // No `await` may come between this and the queueing. What is left: `notAfter` doesn't hold the retention end
+    // (ADR-003 §5.10 gives it the plan's expiry alone), so a batch queued before the end and appended after it (the
+    // write lock, group commit) still runs. It runs only if it is on disk within `journal.durableWaitTimeoutMs`
+    // (2 s by default, at most 60 s); later, it is settled as never sent. A timer enforces that wait, so the code
+    // sets no bound for a copy that is stopped or whose event loop stalls.
+    if (run?.ended() === true) return { kind: 'retry' };
     // A run on approval joins from a later PR of 21C on.
     const committed = await (run === undefined ? joining(call, queue) : queue(NO_PART));
     if ('conflict' in committed) return reserveRefusal(committed.conflict, opKey);

@@ -1317,6 +1317,40 @@ describe('retention and the sweep', () => {
     expect(await f.record(holdId)).toEqual(before);
   });
 
+  it('a re-dispatch queues no start batch once the end has passed, whichever read of its plan it passes at', async () => {
+    const rulebook = { ...RULEBOOK, tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools.issue_refund!, deadLetter: { role: 'ops', retentionDays: 1 } } } };
+    let passed = 0;
+    for (let nth = 1; nth <= 6; nth += 1) {
+      let left = 0;
+      let pass = (): void => undefined;
+      const f = fixture({
+        rulebook,
+        wrap: (memory) =>
+          ({
+            ...around(memory, async () => undefined),
+            async get(key: string, o?: { readonly fresh?: boolean }) {
+              if (key.startsWith('plan/') && left > 0 && (left -= 1) === 0) pass();
+              return memory.get(key, o);
+            },
+          }) as StateStore,
+      });
+      const { holdId } = await f.deadLetter({ plan: { expires_in_seconds: 3 * 86_400 } });
+      f.advance(DAY - 1);
+      pass = () => {
+        passed += 1;
+        f.advance(1);
+      };
+      left = nth;
+      const before = passed;
+      const answer = await f.act(OPERATOR, holdId, { action: 'redispatch' });
+      await f.settled();
+      if (passed === before) break;
+      expect(answer).toEqual({ ok: false, reason: 'request_deleted' });
+      expect((await f.record(holdId)).executions).toHaveLength(1);
+    }
+    expect(passed).toBeGreaterThan(1);
+  });
+
   it('carry: a dead letter\'s operation outlives it: kept with a 10-day retention past the old 7-day record retention, settled then, and deleted with the hold\'s tombstone, its action log too', async () => {
     const proof = testProofVerifier('confirm');
     const f = fixture({ proofVerifiers: { send_batch: proof.verifier } });

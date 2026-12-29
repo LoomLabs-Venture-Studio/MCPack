@@ -246,7 +246,7 @@ The approver API is a thin HTTP adapter over the in-process approval queue, `han
 
 ## Dead letters and the override role
 
-A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. (A first run that was never sent is no dead letter: the hold is `failed`, and the agent is told that nothing was sent and that the approval is used up, so it must ask again.) Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it. The end counts from that moment by MCPack's clock, before the sweep has deleted the request: the views no longer show it, and `redispatch` answers `request_deleted`.
+A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. (A first run that was never sent is no dead letter: the hold is `failed`, and the agent is told that nothing was sent and that the approval is used up, so it must ask again.) Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it. The end counts from that moment by MCPack's clock, before the sweep has deleted the request: the views no longer show it, and `redispatch` answers `request_deleted`. A `redispatch` whose start is already being written when the time ends can still run.
 
 ```ts
 rulebook: {

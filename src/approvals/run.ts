@@ -422,9 +422,6 @@ export function createRunner(opts: RunnerOptions): Runner {
       if (!sameHold(record, runs, rule)) return final('rules_changed', 'rules.other_hold');
     }
 
-    // A dead letter's retention may have ended during the checks above: no run starts after it.
-    if (deadLetterEnded(record, opts.now())) return { kind: 'retry' };
-
     // The start batch: the hold moves to executing with a new execution, under one compare-and-set
     // with the reservation and the decision's own parts.
     const timeoutMs = rule?.handlerTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
@@ -469,6 +466,7 @@ export function createRunner(opts: RunnerOptions): Runner {
         ],
       },
       notAfter: input.notAfter ?? record.expiresAt,
+      ended: () => deadLetterEnded(record, opts.now()),
       holdId,
       approval: input.approval,
       contentHash: record.contentHash,
