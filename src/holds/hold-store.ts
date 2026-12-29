@@ -70,7 +70,7 @@ import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
 import { buildCallerEvidence, buildHoldEvent, evidenceKey, toolRefOf, withRecords } from '../state/records.js';
-import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
+import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, ReadOptions, StateStore } from '../state/store.js';
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
 import type { WindowRecord } from '../pipeline/rolling.js';
@@ -663,9 +663,9 @@ export interface HoldStore {
   readonly resultRetentionMs: number;
   readonly tombstoneMarginMs: number;
   /** A call hold by its ID, or undefined (unknown, or a plan hold). */
-  read(holdId: string, opts?: { readonly fresh?: boolean }): Promise<ReadHold | undefined>;
+  read(holdId: string, opts?: ReadOptions): Promise<ReadHold | undefined>;
   /** A call hold by its store key. */
-  readByKey(key: string, opts?: { readonly fresh?: boolean }): Promise<ReadHold | undefined>;
+  readByKey(key: string, opts?: ReadOptions): Promise<ReadHold | undefined>;
   /** Take `count` seals under the active request key (all or nothing; `SealLimitError` when they can't be had). */
   takeSeals(count: number): Promise<SealBlock>;
   /**
@@ -927,7 +927,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
   let ownPrincipalRing: LoadedKeyRing | undefined;
   const principalKey = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
 
-  const readByKey = async (key: string, o: { readonly fresh?: boolean } = {}): Promise<ReadHold | undefined> => {
+  const readByKey = async (key: string, o: ReadOptions = {}): Promise<ReadHold | undefined> => {
     const found = await store.get<CallHoldRecord | { readonly kind: 'plan' }>(key, o);
     if (found === undefined || found.value.kind !== 'call') return undefined;
     return { key, version: found.version, record: found.value as CallHoldRecord };
@@ -1021,7 +1021,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
    * content-key switch carried (19-15; ADR-004 decision 9, RT-16), under the
    * retired key it was made under. Only carried holds are found that way.
    */
-  const readById = async (holdId: string, o?: { readonly fresh?: boolean }): Promise<ReadHold | undefined> => {
+  const readById = async (holdId: string, o?: ReadOptions): Promise<ReadHold | undefined> => {
     const ring = opts.contentKey();
     const found = await readByKey(holdKeyOf(ring, holdId), o);
     if (found !== undefined || ring.retired.length === 0) return found;

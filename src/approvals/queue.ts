@@ -13,6 +13,10 @@
  *   that doesn't exist, is past its tombstone, or that this approver may not
  *   decide reads as `not_found`. Every refused attempt writes an `approval`
  *   evidence record naming the approver by keyed digest and the rule.
+ * - **Only from what is on disk** (`src/approvals/on-disk.ts`): a repeat's
+ *   status and `already_decided` wait for the batch they were read from, and
+ *   `expired` for the batch that ends the hold. Each wait is at most the
+ *   durable wait, then the answer is `journal_unavailable`.
  * - **A call hold, denied:** `denied` in one batch with the `approval` record
  *   and a `hold.decided` event; the stored request and the dedupe entry are
  *   deleted; nothing runs. It keeps counting toward the caller's pending
@@ -39,7 +43,8 @@
  * - **Views** (18-13; `list`, `get`): holds as an approver sees them
  *   (`HoldView`, `src/approver/hold-view.ts`), only those in the approver's
  *   tenant that the approver's role may decide (rule AR rules 1 to 3); every
- *   other hold reads as unknown. No evidence is written for a read.
+ *   other hold reads as unknown. No evidence is written for a read. They show
+ *   the last state on disk, never one that is only queued, and wait for none.
  *
  * Nothing the agent sends can reach any of this.
  *
@@ -67,13 +72,14 @@ import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
-import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
+import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, ReadOptions, StateStore } from '../state/store.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusAsk, CallerStatusCheck } from './caller-status.js';
 import { createDeadLetters } from './dead-letter.js';
 import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView, ProofVerifier } from './dead-letter.js';
+import { VIEW_READS_AGAIN, whetherOnDisk } from './on-disk.js';
 import { actorRules, approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
 import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold } from './rule-ar.js';
 import { finalRules } from './run.js';
@@ -236,15 +242,20 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const roleFor = (principal: Principal): string | undefined => opts.roleOf(principal);
   const ruleOf = (tool: string) => (opts.rulebook !== undefined && Object.hasOwn(opts.rulebook.tools, tool) ? opts.rulebook.tools[tool] : undefined);
 
-  /** The hold, call or plan, unless unknown or past its tombstone. */
-  const readHold = async (ring: LoadedKeyRing, holdId: string, now: number): Promise<AnyHold | undefined> => {
-    const key = holdKeyOf(ring, holdId);
-    const found = await store.get<CallHoldRecord | PlanHoldRecord>(key, { fresh: true });
+  /** The hold, call or plan, unless unknown or past its tombstone. `onDisk`: for a view, not for a decision. */
+  const readHold = async (key: string, now: number, how: Pick<ReadOptions, 'onDisk'> = {}): Promise<AnyHold | undefined> => {
+    const found = await store.get<CallHoldRecord | PlanHoldRecord>(key, { ...how, fresh: true });
     if (found === undefined) return undefined;
     const record = found.value;
     if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) return undefined;
     if (record.kind === 'plan') return { kind: 'plan', key, version: found.version, record };
     return { kind: 'call', read: { key, version: found.version, record } };
+  };
+
+  /** The hold's key and version as read, for a batch's `expect`. */
+  const readAt = (hold: AnyHold): Record<string, number> => {
+    const { key, version } = hold.kind === 'plan' ? hold : hold.read;
+    return { [key]: version };
   };
 
   const decidable = (hold: AnyHold): DecidableHold => {
@@ -617,7 +628,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         const unread = { holdId: String(holdId), hold: undefined, ring, approver, role, decisionId, now, decision: request.decision };
         return refused('clock_unavailable', 'approval.clock_unavailable', unread);
       }
-      const hold = typeof holdId === 'string' ? await readHold(ring, holdId, now) : undefined;
+      const hold = typeof holdId === 'string' ? await readHold(holdKeyOf(ring, holdId), now) : undefined;
       const base = { holdId: String(holdId), hold, ring, approver, role, decisionId, now, decision: request.decision };
       if (hold === undefined) return refused('not_found', 'approval.unknown_hold', base);
       const verdict = ruleAR({
@@ -636,6 +647,12 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       // The attestation is a request field: refused before the rest, never cut (ADR-004 decision 12).
       const badAttestation = attestationRefusal(request.attestation);
       if (badAttestation !== undefined) return refused(badAttestation, `approval.${badAttestation}`, base);
+      // Both say that the hold was decided, so the batch it was read from must be on disk.
+      if (verdict.ok === 'repeat' || (verdict.ok === false && verdict.reason === 'already_decided')) {
+        const said = await whetherOnDisk(store, readAt(hold));
+        if (said === 'unavailable') return JOURNAL_UNAVAILABLE;
+        if (said === 'read_again') continue;
+      }
       if (verdict.ok === 'repeat') return statusOf(hold);
       if (verdict.ok === false) {
         if (verdict.reason !== 'expired') return refused(verdict.reason, verdict.rule, base);
@@ -654,7 +671,9 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
    * A decision after the hold's expiry, or the last approval of a plan hold
    * whose plan is gone: `expired`, and the hold moves to `expired` in the
    * batch that records the attempt, its sealed request deleted. Undefined when
-   * that batch conflicted: decide again.
+   * that batch conflicted: decide again. Until that batch is on disk the answer
+   * is `journal_unavailable`, past the hold's time too: another copy's decision,
+   * made in time, can still land first, and an approved call then runs.
    */
   const expire = async (hold: AnyHold, ctx: AttemptContext, rule: string): Promise<ApprovalDecisionResponse | undefined> => {
     let batch: CommitBatch;
@@ -672,11 +691,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       evidence.push(parts.evidence);
       events.push(parts.event);
     }
-    const committed = await store
-      .commit(withRecords(batch, { evidence, events }))
-      .catch(() => ({ ok: false as const, conflict: 'error' }));
-    if (!committed.ok && committed.conflict.startsWith('version:')) return undefined;
-    return { ok: false, reason: 'expired' };
+    return commitDecision(batch, { evidence, events }, { ok: false, reason: 'expired' });
   };
 
   // Dead letters (18-12): the same rule AR, with each tool's dead-letter roles.
@@ -728,14 +743,27 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     return { selfApproval: !asApproval.ok && asApproval.reason === 'self_approval' };
   };
 
+  /**
+   * The hold's view, if the approver may see it. A hold and its request are two reads: one that is pending without its
+   * statement was decided between them, so it is read again ({@link VIEW_READS_AGAIN}).
+   */
+  const viewFor = async (ring: LoadedKeyRing, approver: Principal, role: string | undefined, holdId: string, read: AnyHold | undefined, now: number): Promise<HoldView | undefined> => {
+    let hold = read;
+    for (let again = 0; ; again += 1) {
+      const seen = hold === undefined ? undefined : visibility(ring, approver, role, hold);
+      if (hold === undefined || seen === undefined) return undefined;
+      const view = await readHoldView({ holds, resource }, holdId, hold, seen.selfApproval);
+      if (view.status !== 'pending' || view.statement !== undefined || again === VIEW_READS_AGAIN) return view;
+      hold = await readHold(hold.kind === 'plan' ? hold.key : hold.read.key, now, { onDisk: true });
+    }
+  };
+
   const get: ApprovalQueue['get'] = async (given, holdId) => {
     const approver = principalAtEntry(given, 'a caller of handle.approvals');
     if (typeof holdId !== 'string' || !isUsablePrincipal(approver)) return undefined;
     const ring = holds.contentKey();
-    const hold = await readHold(ring, holdId, holds.now());
-    if (hold === undefined) return undefined;
-    const seen = visibility(ring, approver, roleFor(approver), hold);
-    return seen === undefined ? undefined : readHoldView({ holds, resource }, holdId, hold, seen.selfApproval);
+    const now = holds.now();
+    return viewFor(ring, approver, roleFor(approver), holdId, await readHold(holdKeyOf(ring, holdId), now, { onDisk: true }), now);
   };
 
   const list: ApprovalQueue['list'] = async (given, filter) => {
@@ -753,7 +781,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     const cursor = isRecord(filter) && typeof filter.cursor === 'string' ? filter.cursor : undefined;
     const views: HoldView[] = [];
     let last: string | undefined;
-    for await (const [key, entry] of store.scan('hold/')) {
+    for await (const [key, entry] of store.scan('hold/', { fresh: true, onDisk: true })) {
       const position = key.slice('hold/'.length);
       if (cursor !== undefined && position <= cursor) continue;
       const record = entry.value as CallHoldRecord | PlanHoldRecord;
@@ -763,8 +791,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         record.kind === 'plan'
           ? { kind: 'plan', key, version: entry.version, record }
           : { kind: 'call', read: { key, version: entry.version, record } };
-      const seen = visibility(ring, approver, role, hold);
-      if (seen === undefined) continue;
+      if (visibility(ring, approver, role, hold) === undefined) continue;
       if (views.length === limit) return { holds: views, next: last! };
       let holdId: string;
       try {
@@ -773,7 +800,10 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         // Its ID is sealed under a request key this copy lacks: it can't be named here.
         continue;
       }
-      views.push(await readHoldView({ holds, resource }, holdId, hold, seen.selfApproval));
+      const view = await viewFor(ring, approver, role, holdId, hold, now);
+      // Read again, it may no longer be one the filter asks for.
+      if (view === undefined || (status !== undefined && view.status !== status)) continue;
+      views.push(view);
       last = position;
     }
     return { holds: views };

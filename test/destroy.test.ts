@@ -1115,8 +1115,9 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     slow = true;
     expect(textOf(await call(d, 'ping'))).toBe('done');
     await inWrite;
-    // Another process takes the journal's write lock for good; a call's batch queues behind it.
-    expect(other.tryExclusive('write')).toBe(true);
+    // Another process takes the journal's write lock for good, as soon as the gate's last flush has released it; a
+    // call's batch queues behind it.
+    await vi.waitFor(() => expect(other.tryExclusive('write')).toBe(true), { timeout: 20_000, interval: 1 });
     cleanups.push(() => other.release('write'));
     void call(d, 'ping', { n: 1 }).catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 100));
