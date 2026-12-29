@@ -1239,8 +1239,8 @@ export function createGate(opts: GateOptions): Gate {
         : backend.call(call.tool, args, ctx, callerKeys));
       // The result's `_meta` (21A-24a; draft 3.7, A-15), filtered here, where every backend call passes (the live
       // dispatch, a call without a settler, the run on approval), before anything else reads the result; whether it is
-      // MCPack's own no-answer failure is read from the original first. A direct call's response hook gets a copy of this
-      // filtered result, once the pipeline has seen that it came in time (`checkAnswer`).
+      // MCPack's own no-answer failure is read from the original first. The response hook gets a copy of this
+      // filtered result: a direct call's once it came in time, a run's when it will be stored (`checkAnswer`).
       return filteredResult(result);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);

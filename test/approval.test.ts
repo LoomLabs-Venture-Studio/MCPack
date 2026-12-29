@@ -1095,6 +1095,7 @@ const scripted = (script: Script) => (memory: MemoryStateStore): StateStore =>
     clock: memory.clock,
     open: () => memory.open(),
     get: (k: string, o?: { readonly fresh?: boolean }) => memory.get(k, o),
+    getMany: memory.getMany.bind(memory),
     scan: (p: string, o?: { readonly limit?: number }) => memory.scan(p, o),
     close: () => memory.close(),
     async commit(batch: CommitBatch, o?: { readonly durable?: boolean }) {
@@ -1710,6 +1711,7 @@ const failing = (cause: (typeof JOURNAL_CAUSES)[number], when: (batch: CommitBat
     clock: memory.clock,
     open: () => memory.open(),
     get: (k: string, o?: { readonly fresh?: boolean }) => memory.get(k, o),
+    getMany: memory.getMany.bind(memory),
     scan: (p: string, o?: { readonly limit?: number }) => memory.scan(p, o),
     close: () => memory.close(),
     async commit(batch: CommitBatch, o?: { readonly durable?: boolean }) {
@@ -1798,7 +1800,7 @@ describe('an approver decision the journal can not take answers journal_unavaila
       wrap: (m) => {
         memory = m;
         return {
-          durability: m.durability, sharing: m.sharing, clock: m.clock, open: () => m.open(), get: m.get.bind(m), scan: m.scan.bind(m), close: () => m.close(),
+          durability: m.durability, sharing: m.sharing, clock: m.clock, open: () => m.open(), get: m.get.bind(m), getMany: m.getMany.bind(m), scan: m.scan.bind(m), close: () => m.close(),
           commit: async (b: CommitBatch, o?: never) => {
             if (timeout && Object.keys(b.put).some((k) => k.startsWith('hold/'))) {
               landed.push(b);

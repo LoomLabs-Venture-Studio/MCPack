@@ -26,7 +26,7 @@ More than one rule can hold one call (the rulebook's thresholds and conditions, 
 
 - When the engines that hold a call name different approver roles, the call isn't held: it is refused with `hold.approvers_incompatible` (a plan, with `plan.approvers_incompatible`). The `denied` record names that rule first and then every engine's hits, so the operator can see which rules disagreed. Change a rule so they agree.
 - More than 16 distinct rules in one hold is refused with `hold.too_many_rules`.
-- On approval the gate re-checks the call against exactly what was approved. If the rules now hold it for other rules (from another engine, or for another approver role), the run is refused with `rules.other_hold`, and the approver decides again on a new call.
+- On approval the gate re-checks the call against exactly what was approved. If the rules now hold it for other rules (from another engine, or for another approver role), the run is refused with `rules.other_hold`, and the approver decides again on a new call. Rules on the person's session ([contracts §3.6](contracts.md#36-sessions-public-stable)) are judged with the session as it is then, so an approval can end because one of the person's agents reached more data, or got an answer that couldn't be checked, while the call waited.
 - **A hold made by an earlier development build** can't be compared, so it is ended at the first start of a build that has these rules (`hold.legacy`; a plan, `plan.legacy`), and the agent asks again.
 
 ## When the tool server changes
@@ -182,7 +182,7 @@ Rules for an approval screen:
 
 - **The held request** (the canonical `{ tool, arguments }`) must fit **8 KiB**. A larger call is denied with the generic refusal, not held (evidence fact `hold.request_too_large`). At startup MCPack warns about a holdable tool with a string argument that has no `maxLength`: give it one.
 - **The facts** must fit 1 KiB; a call whose mandatory facts don't fit is denied, not held (`hold.facts_unshowable`).
-- **The held result.** The result of a run on approval is handed out only once it is on disk: while the disk or another copy holds it up, the agent reads that the call was approved and is running, and can ask again. It is kept for the agent's check-back for 24 hours, up to **8 KiB** of JSON. A longer result keeps its text content cut to fit, followed by one text item: `[MCPack: this result was cut to fit 8 KiB; its full length was N bytes.]`. Other content items are dropped from a cut result, and `isError` is kept. A tool whose held results matter in full should return a reference (an ID or a URL) rather than the data.
+- **The held result.** The result of a run on approval is handed out only once it is on disk: while the disk or another copy holds it up, the agent reads that the call was approved and is running, and can ask again. A risk engine with `evaluateResponse` has checked it by then, once. It is kept for the agent's check-back for 24 hours, up to **8 KiB** of JSON. A longer result keeps its text content cut to fit, followed by one text item: `[MCPack: this result was cut to fit 8 KiB; its full length was N bytes.]`. Other content items are dropped from a cut result, and `isError` is kept. A tool whose held results matter in full should return a reference (an ID or a URL) rather than the data.
 
 ## Configuration
 

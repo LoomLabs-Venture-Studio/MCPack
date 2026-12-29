@@ -42,7 +42,7 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 ### 0.4 Provisional parts
 
-Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. Phase 21B (remote tool servers) and Phase 21C (the response hook) are not. These are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
+Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. So are the response hook (§3.5) and sessions (§3.6) of Phase 21C. Phase 21B (remote tool servers) and the rest of 21C are not. These are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
 
 1. **The cross-tool-rules adapter's** name and shape. 21C.
 2. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
@@ -465,15 +465,13 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 ```
 
 - `call_tool` is its own prefix: core writes `call_tool.shape`, and neither `call` nor `tool` matches it.
-- `watch`, `response` and `session` are reserved for Phase 21's watch mode, response hook and sessions. Core writes no ID under them yet: a watch record says what enforce mode would have done in `wouldBe` (§9.10), with no `watch.*` rule ID.
+- `watch`, `response` and `session` are reserved for Phase 21's watch mode, response hook and sessions. Core writes `response.timeout`, `response.error` and `response.skipped` (§3.5), and no ID under the other two: a watch record says what enforce mode would have done in `wouldBe` (§9.10), with no `watch.*` rule ID.
 - **How the lists change.** From 2.0.0 entries are only added, never removed. Core puts a new rule ID under an existing prefix where it can. A new prefix is named in the CHANGELOG, because an engine rule ID under it becomes malformed.
 - **Put your engine's rule IDs under a prefix of your own,** such as its name.
 - **The built-in rule engine** is core's own and isn't checked.
 - **Rulebook IDs.** A rulebook condition ID (`denyIf`, `hold.when`) or rolling-cap ID under a reserved prefix, equal to one, or equal to a reserved ID is a startup error. The check changes rulebook validation, not the policy hash of any valid rulebook.
 
 ### 3.5 The response hook **[PUBLIC, STABLE]**
-
-**Not in use yet.** MCPack keeps `evaluateResponse` with a configured engine at startup, but this build never calls it. The rest of this section says what 2.0 will do.
 
 A risk engine with `evaluateResponse` (a detector) looks at a tool's answer after the call ran. It can only raise a score.
 
@@ -582,8 +580,6 @@ The hook runs once, before the first try to record the answer. Its context is th
 
 ### 3.6 Sessions **[PUBLIC, STABLE]**
 
-**Not in use yet.** This build has the types and the code of the stored record, which no call uses. MCPack keeps no session, and `CallContext.session` is always absent. The rest of this section says what 2.0 will do.
-
 **One session per person** (`userKey`, §2), shared by every agent, client and copy that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
 
 <!-- contract -->
@@ -648,8 +644,6 @@ For a tool with `sideEffects: 'none'`, from the second sentence on: `This tool c
 **Groups of agents [DOCUMENTED].** Give each agent its own identity, so each has its own role, and give the agents of one job or owner one `userKey` through a person resolver, so that what one reads and another sends is one session. The cost: one agent's unchecked answer or high score counts for the whole group. Agents with different `userKey`s share nothing.
 
 #### Data classes and session conditions **[PUBLIC, STABLE]**
-
-**Not in use yet.** MCPack's entry points refuse a rulebook with `dataClasses` or a session condition, with the unknown-key refusal. The rest of this part says what 2.0 will do.
 
 A tool's rule says what its answers carry, and `denyIf` and `hold.when` can act on what the person's session holds:
 
@@ -1821,7 +1815,7 @@ The operator's view (the reserves, the causes, the log line, `refusedD9`) is in 
 
 Operators: [watch mode](watch-mode.md) is the guide to this section; this section is the contract.
 
-A watch copy forwards what enforce mode would refuse on risk, and records what enforce mode would have done. It screens no response and keeps no session; 21C adds those. The two fields and the stage type are copied from `src/contracts.ts` in §9.1 (`WouldBeStage`, `CallerEvidenceRecord.wouldBe` and `.cumulativeSkipped`).
+A watch copy forwards what enforce mode would refuse on risk, and records what enforce mode would have done. It checks answers and keeps sessions as enforce mode does (§3.5, §3.6): a session condition sets `wouldBe` with the stage `rules`, and refuses nothing. The two fields and the stage type are copied from `src/contracts.ts` in §9.1 (`WouldBeStage`, `CallerEvidenceRecord.wouldBe` and `.cumulativeSkipped`).
 
 - **On which records.** `wouldBe` is on a watch call's `authorized` record and on a watch `plan` record of an approved `declare_intent`, never elsewhere and never in enforce mode. It is absent when enforce mode would have allowed the call. `cumulativeSkipped` is on the same records: on `authorized`, the checks the call reached; on a watch `plan` record, always `plan_admission`.
 - **One decision record per call,** then its completion record: `outcome: 'allow'` says what happened, `wouldBe` what enforce mode would have done. No second record, no new phase, no `watch.*` rule ID.
@@ -1957,7 +1951,7 @@ interface MCPackMetrics {
 }
 ```
 
-Phase 21C adds `responses`. It is `null` in this build: no entry point puts sessions in use yet (§3.6).
+Phase 21C adds `responses`: `null` when sessions aren't in use (§3.6). Runs on approval count as direct calls do; a check-back that is asked to come again counts nowhere.
 
 <!-- contract: MCPackMetrics members: responses -->
 ```ts
