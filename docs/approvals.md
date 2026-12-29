@@ -143,7 +143,9 @@ MCPack tells and shows only what is on disk. While the first decision waits for 
 
 The same holds for what another copy recorded. A copy can read another copy's decision a moment before that copy has flushed it, and a power cut would then undo it. So the copy you ask flushes the journal itself before it answers or shows such a decision, unless it already knows that it is on disk. That takes one flush. If the disk doesn't manage it within `journal.durableWaitTimeoutMs`, a decision is answered `journal_unavailable` and a view or list fails (503 `unavailable` from the approver API; `handle.approvals.get` and the others reject): try again.
 
-The agent's check-back follows the same rule. Until a decision is on disk, the agent reads that the call is held, or running, as before it. An agent that asks after the hold's time is told that it expired and did not run only once no approval can be recorded any more; until then it reads that the call is held.
+The agent's check-back follows the same rule. Until a decision is on disk, the agent reads that the call is held, or running, as before it. An agent that asks after the hold's time is told that it expired and did not run only once no approval can be recorded any more; until then it reads that the call is held. To know that, the copy must write to the journal. So a call can read as held long past its `expires_at`: for as long as a copy that stopped after a disk failure, or that is stuck, keeps the journal's write lock ([when the disk is slow or fails](journal.md#when-the-disk-is-slow-or-fails)). No approval is taken meanwhile. Once that copy is stopped, the next check-back says that the call expired.
+
+The same call sent again names the hold that is already there only once that hold is on disk; until then the answer is `UNAVAILABLE`, as to the first call. And a call under a plan that an approver just denied reads that the plan is still waiting for approval until the denial is on disk. If that can't be known within `journal.durableWaitTimeoutMs`, the call gets the generic refusal.
 
 | Status | What it means |
 |---|---|

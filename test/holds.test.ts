@@ -2270,26 +2270,33 @@ describe('a call hold whose commit did not resolve (21A-08b; draft 2.7)', () => 
     expect(await callHolds(t.f)).toHaveLength(1);
   });
 
-  it('a dedupe hit that read a batch that never lands checks back as an unknown hold, and nothing runs', async () => {
+  it('a dedupe hit that read a batch that is not on disk does not name its hold: UNAVAILABLE again while it may land, a new hold once it never will', async () => {
     const t = await timingOut();
     await t.call();
-    // The retry reads the queued batch (reads include queued writes), as the journal's own store does.
+    // The retry reads the queued batch (reads include queued writes), as the journal's own store does; asked whether it
+    // is on disk (a batch that puts nothing), that store waits for it, here past the durable wait.
     const batch = t.queued[0]!;
     const realGet = t.f.store.get.bind(t.f.store);
-    const overlay = (on: boolean) =>
-      vi.spyOn(t.f.store, 'get').mockImplementation(async (key: string, o?: { readonly fresh?: boolean }) => {
-        if (on && key in batch.put && batch.put[key] !== null) return { value: batch.put[key], version: 1 } as never;
-        return realGet(key, o);
-      });
-    const spy = overlay(true);
+    const get = vi.spyOn(t.f.store, 'get').mockImplementation(async (key: string, o?: { readonly fresh?: boolean }) => {
+      if (key in batch.put && batch.put[key] !== null) return { value: batch.put[key], version: -1 } as never;
+      return realGet(key, o);
+    });
     vi.mocked(t.f.store.commit).mockRestore();
-    const hit = heldOf((await t.call()).result);
-    expect(hit.status).toBe('held');
-    spy.mockRestore();
-    const checked = await t.f.call(ALICE, 'push', { hold_id: hit.hold_id });
-    expect(plain(textOf(checked.result))).toBe(GENERIC_REFUSAL_TEXT);
-    expect(t.f.upstream.received).toHaveLength(0);
+    const realCommit = t.f.store.commit.bind(t.f.store);
+    const asked: string[] = [];
+    const commit = vi.spyOn(t.f.store, 'commit').mockImplementation(async (b, o) => {
+      if (Object.keys(b.put).length > 0 || b.expect === undefined) return realCommit(b, o);
+      asked.push(...Object.keys(b.expect));
+      return { ok: false, conflict: 'durable_timeout' };
+    });
+    expect(UNAVAILABLE(textOf((await t.call()).result))).toBe(UNAVAILABLE_TEXT);
+    expect(asked).toEqual(Object.keys(batch.put).filter((key) => /^hold\/[^/]+$/.test(key)));
     expect(await callHolds(t.f)).toHaveLength(0);
+    get.mockRestore();
+    commit.mockRestore();
+    expect(heldOf((await t.call()).result).status).toBe('held');
+    expect(await callHolds(t.f)).toHaveLength(1);
+    expect(t.f.upstream.received).toHaveLength(0);
   });
 
   it.each([

@@ -19,6 +19,7 @@ import { runApprovalConnector } from '../src/approver/connector.js';
 import type { DeadLetterAction } from '../src/approvals/dead-letter.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
+import { open, sealAd } from '../src/crypto/seal.js';
 import { EvidenceBuffer, guardApprovals } from '../src/evidence/buffer.js';
 import { createHoldEventDelivery } from '../src/events/delivery.js';
 import { HOLD_WEBHOOK_HEADERS, holdWebhookSignature } from '../src/events/webhook.js';
@@ -28,8 +29,9 @@ import { HOLD_TEXTS } from '../src/holds/check-back.js';
 import { holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
-import { createFileStateStore } from '../src/journal/file-store.js';
+import { createFileStateStore, journalFailedLine } from '../src/journal/file-store.js';
 import { createFileOps, nodeRawFs } from '../src/journal/fileops.js';
+import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import type { PlanHoldRecord } from '../src/plans/plan-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -126,6 +128,8 @@ function deployment(options: { readonly modelled?: boolean; readonly after?: { r
     const view = disk?.view();
     const raw = view?.raw ?? nodeRawFs;
     const writing = new Set<Promise<unknown>>();
+    /** What the store tells the operator. */
+    const lines: string[] = [];
     const alive = <A extends unknown[], T>(run: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => {
       if (state.dead) throw Object.assign(new Error('EIO'), { code: 'EIO' });
       const done = run(...args);
@@ -156,7 +160,7 @@ function deployment(options: { readonly modelled?: boolean; readonly after?: { r
       policyHash: policyHash(rb),
       durableWaitTimeoutMs,
       closeTimeoutMs: 1_000,
-      log: () => undefined,
+      log: (line) => lines.push(line),
     });
     await store.open();
     const engine = new MCPackEngine(definitions, { roles });
@@ -206,10 +210,13 @@ function deployment(options: { readonly modelled?: boolean; readonly after?: { r
       gate,
       store,
       state,
+      lines,
       disk: view!,
       stop,
       kill,
       declare: async (args: object = {}) => JSON.parse(await call('declare_intent', { goal: 'refund', tools: [TOOL], ...args })) as { plan_handle: string; hold_id?: string },
+      /** What the agent is answered to a call under a plan, without the decision's ID. */
+      ask: async (plan_handle: string, amount = 100): Promise<string> => (await call(TOOL, { amount, plan_handle })).replace(/^([^{].*) \(decision .*/, '$1'),
       /** Another `amount` is another hold: the same call again gets the hold that is still pending. */
       hold: async (plan_handle: string, amount = 100): Promise<string> => (JSON.parse(await call(TOOL, { amount, plan_handle })) as { hold_id: string }).hold_id,
       /** The hold's record: with this copy's queued writes, or as another copy finds it. */
@@ -251,12 +258,22 @@ function deployment(options: { readonly modelled?: boolean; readonly after?: { r
 }
 type Copy = Awaited<ReturnType<ReturnType<typeof deployment>['start']>>;
 
+/**
+ * `copy` knows that all there is now is on disk. A view flushes what another copy wrote, within the copy's durable wait:
+ * with {@link SHORT}, one slow `fsync` would fail a view whose test is about something else.
+ */
+async function settledFor(copy: Copy): Promise<void> {
+  await copy.store.catchUp();
+  await copy.store.flushRead();
+}
+
 /** A hold that the copy `copy` can decide, and `other` watches. */
 async function held(wait?: number, answer?: () => Answer, modelled = false) {
   const d = deployment({ modelled });
   const other = await d.start(LONG);
   const copy = await d.start(wait, answer);
   const holdId = await other.hold((await other.declare()).plan_handle);
+  if (!modelled) await settledFor(copy);
   return { d, other, copy, holdId };
 }
 
@@ -415,6 +432,23 @@ describe('an answer that a hold is decided', () => {
     copy.state.failsFsync = true;
     copy.state.cut = false;
     expect([await decided, ...(await asked)]).toEqual([UNAVAILABLE, UNAVAILABLE, UNAVAILABLE]);
+    // The copy says once that it is the one to stop.
+    expect(copy.lines).toEqual([journalFailedLine(copy.store.writerNumber, { op: 'fsync', code: 'EIO', message: 'EIO' })]);
+    expect(copy.lines[0]).toBe(
+      `MCPack: the journal's flush failed (EIO). This copy (writer ${copy.store.writerNumber}, pid ${process.pid}) stopped writing and keeps the write lock: ` +
+        'every copy on this journal refuses gated calls until this one is stopped.',
+    );
+  }, TIMEOUT);
+
+  it('a write that fails: the same line, with its cause; one that fails while the copy closes, whose lock then goes, is not said', async () => {
+    const [failing, closing] = [await deployment().start(LONG), await deployment().start(LONG)];
+    for (const { state } of [failing, closing]) state.write = Promise.reject(Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' }));
+    for (const { state } of [failing, closing]) state.write!.catch(() => undefined);
+    await expect(failing.store.commit({ put: { a: 1 } })).rejects.toThrow('write: ENOSPC');
+    expect(failing.lines).toEqual([expect.stringMatching(/^MCPack: a write to the journal failed \(ENOSPC: no space left on device, write\)\. This copy /)]);
+    void closing.store.commit({ put: { a: 1 } }, { durable: false }).catch(() => undefined);
+    await closing.store.close();
+    expect(closing.lines).toEqual([]);
   }, TIMEOUT);
 
   it('the end of a run is told and shown once it is on disk, and the hold is running until then', async () => {
@@ -446,6 +480,7 @@ describe('an answer that a hold is decided', () => {
     };
     const { planKey } = (await other.record(gone)) as unknown as PlanHoldRecord;
     expect(await other.store.commit({ put: { [planKey]: null } })).toEqual({ ok: true });
+    await settledFor(copy);
     copy.state.cut = true;
     expect(await copy.decide(FIN1!, approved, 'approve')).toEqual(UNAVAILABLE);
     expect([await copy.decide(FIN1!, approved, 'approve'), await copy.decide(FIN2!, approved, 'deny'), await shown(approved)]).toEqual([UNAVAILABLE, UNAVAILABLE, ['pending', undefined, true]]);
@@ -500,7 +535,9 @@ describe('an answer that a hold is expired', () => {
     const d = deployment();
     const [other, a, b] = [await d.start(LONG), await d.start(waits[0], undefined, options), await d.start(waits[1])];
     const { plan_handle } = await other.declare({ expires_in_seconds: 60 });
-    return { d, other, a, b, plan_handle, holdId: await other.hold(plan_handle) };
+    const holdId = await other.hold(plan_handle);
+    for (const copy of [a, b]) await settledFor(copy);
+    return { d, other, a, b, plan_handle, holdId };
   };
 
   it("journal_unavailable while another copy's approval, made in time, is on its way to the disk; then it lands and runs", async () => {
@@ -518,6 +555,7 @@ describe('an answer that a hold is expired', () => {
     open();
     expect(await approved).toEqual({ ok: true, status: 'executing' });
     await b.gate.workIdle();
+    await settledFor(a);
     expect(await a.decide(FIN2!, holdId, 'deny')).toEqual(DECIDED);
     expect([(await other.record(holdId)).status, d.runs.get(holdId)]).toEqual(['completed', 1]);
   }, TIMEOUT);
@@ -559,6 +597,7 @@ describe('an answer that a hold is expired', () => {
     expect(await a.decide(FIN1!, holdId, 'approve')).toEqual(UNAVAILABLE);
     expect(await other.decide(FIN2!, holdId, 'deny')).toEqual({ ok: true, status: 'denied' });
     a.state.cut = false;
+    await settledFor(a);
     expect(await a.decide(FIN1!, holdId, 'approve')).toEqual(DECIDED);
   }, TIMEOUT);
 });
@@ -737,6 +776,16 @@ const said = async (copy: Copy, holdId: string): Promise<string> => {
   return message.startsWith(HOLD_TEXTS.running) ? 'running' : status;
 };
 
+/** The IDs of the holds that `copy` only has queued. */
+async function queuedHolds(copy: Copy): Promise<string[]> {
+  const out: string[] = [];
+  for await (const [name, { value, version }] of copy.store.scan('hold/')) {
+    const { sealedId, contentHash } = value as CallHoldRecord;
+    if (version < 0) out.push(Buffer.from(open(keys.request, sealedId!, sealAd('request', `id:${name}`, contentHash))).toString('utf8'));
+  }
+  return out;
+}
+
 describe("the agent's check-back", () => {
   it('a decision that is only queued is not told: the hold is held until it is on disk, and it can still be approved and run', async () => {
     const { d, copy, holdId } = await held();
@@ -785,7 +834,7 @@ describe("the agent's check-back", () => {
     }
   }, TIMEOUT);
 
-  it('a hold that is only queued is unknown until it is on disk', async () => {
+  it('a hold that is only queued is unknown until it is on disk, and the same call again does not name it', async () => {
     const d = deployment();
     const copy = await d.start(CUTTABLE);
     const { plan_handle } = await copy.declare();
@@ -794,14 +843,15 @@ describe("the agent's check-back", () => {
     copy.state.cut = true;
     const back = shortFromNow();
     // The first call is refused after the wait; the second finds the hold it left queued.
-    const refused = await copy.hold(plan_handle, 101).catch(String);
-    const holdId = await copy.hold(plan_handle, 101).catch(String);
-    const told = await said(copy, holdId);
+    const asked = [await copy.ask(plan_handle, 101), await copy.ask(plan_handle, 101)];
+    const [holdId] = await queuedHolds(copy);
+    const told = await said(copy, holdId!);
     back();
-    expect([refused, holdId.startsWith('hold_'), told]).toEqual([expect.stringContaining('UNAVAILABL'), true, 'Refused.']);
+    expect(asked).toEqual([UNAVAILABLE_TEXT, UNAVAILABLE_TEXT]);
+    expect(told).toBe('Refused.');
     copy.state.cut = false;
     await copy.store.flush();
-    expect(await said(copy, holdId)).toBe('held');
+    expect([await said(copy, holdId!), await copy.hold(plan_handle, 101)]).toEqual(['held', holdId]);
   }, TIMEOUT);
 
   it("a run that ends between the check-back's two reads: its result, never that it is no longer kept", async () => {
@@ -832,6 +882,72 @@ describe("the agent's check-back", () => {
     copy.state.cut = false;
     await copy.store.flush();
     expect([await said(copy, holdId), await said(other, holdId)]).toEqual(['refunded', 'refunded']);
+  }, TIMEOUT);
+});
+
+describe('the same call again, and a call under a plan', () => {
+  it('a hold that is only queued: if its copy dies, the next copy makes a new one, for there never was one', async () => {
+    const d = deployment();
+    const copy = await d.start(CUTTABLE);
+    const { plan_handle } = await copy.declare();
+    await copy.hold(plan_handle);
+    copy.state.cut = true;
+    const back = shortFromNow();
+    expect([await copy.ask(plan_handle, 101), await copy.ask(plan_handle, 101)]).toEqual([UNAVAILABLE_TEXT, UNAVAILABLE_TEXT]);
+    back();
+    const [queued] = await queuedHolds(copy);
+    await copy.kill();
+    const next = await d.start(LONG);
+    const holdId = await next.hold(plan_handle, 101);
+    expect([holdId === queued, await said(next, queued!), await said(next, holdId)]).toEqual([false, 'Refused.', 'held']);
+  }, TIMEOUT);
+
+  it('a hold whose batch lands while the same call waits is named', async () => {
+    const copy = await deployment().start(LONG);
+    const { plan_handle } = await copy.declare();
+    await copy.hold(plan_handle);
+    copy.state.cut = true;
+    const first = copy.hold(plan_handle, 101);
+    await vi.waitFor(async () => expect(await queuedHolds(copy)).toHaveLength(1), { timeout: 20_000, interval: 1 });
+    const again = copy.hold(plan_handle, 101);
+    copy.state.cut = false;
+    expect(await again).toBe(await first);
+  }, TIMEOUT);
+
+  /** A plan above the caps, held for an approver, and a call that needs no hold of its own. */
+  const heldPlan = (copy: Copy) => copy.declare({ limits: { [TOOL]: { max_calls: 6_000 } } }) as Promise<{ plan_handle: string; hold_id: string }>;
+  const SMALL = 1;
+
+  it("an approver's denial of a plan that is only queued is not told: the plan waits for approval until it is on disk, and another approver can still approve it", async () => {
+    const { d, copy, other } = await held();
+    const { plan_handle, hold_id } = await heldPlan(other);
+    await settledFor(copy);
+    copy.state.cut = true;
+    expect(await copy.decide(FIN1!, hold_id, 'deny')).toEqual(UNAVAILABLE);
+    expect(await copy.ask(plan_handle, SMALL)).toBe(PLAN_HINT_TEXTS.pending);
+    await copy.kill();
+    const next = await d.start(LONG);
+    expect(await next.decide(FIN2!, hold_id, 'approve')).toEqual({ ok: true, status: 'approved' });
+    expect(await next.ask(plan_handle, SMALL)).toBe('refunded');
+    const denied = await heldPlan(other);
+    expect(await next.decide(FIN1!, denied.hold_id, 'deny')).toEqual({ ok: true, status: 'denied' });
+    expect(await next.ask(denied.plan_handle, SMALL)).toBe(PLAN_HINT_TEXTS.invalid);
+  }, TIMEOUT);
+
+  it("an approver's approval of a plan that is only queued starts nothing: a call waits for it, and is refused", async () => {
+    let ran = 0;
+    const { copy, other } = await held(undefined, () => ((ran += 1), 'refunded'));
+    const { plan_handle, hold_id } = await heldPlan(other);
+    await settledFor(copy);
+    copy.state.cut = true;
+    expect(await copy.decide(FIN1!, hold_id, 'approve')).toEqual(UNAVAILABLE);
+    expect(await copy.ask(plan_handle, SMALL)).toBe(GENERIC_REFUSAL_TEXT);
+    // Another approver denies it first: the approval, and the call with it, are lost.
+    expect(await other.decide(FIN2!, hold_id, 'deny')).toEqual({ ok: true, status: 'denied' });
+    copy.state.cut = false;
+    await copy.store.flush();
+    await settledFor(copy);
+    expect([await copy.ask(plan_handle, SMALL), ran]).toEqual([PLAN_HINT_TEXTS.invalid, 0]);
   }, TIMEOUT);
 });
 
@@ -871,6 +987,30 @@ describe("another copy's batch that is appended but not flushed", () => {
       await unflushed(other, denying);
       expect(await ask(copy, holdId), what).toEqual(answer);
       expect((await (await afterCut(d)).record(holdId)).status, what).toBe('denied');
+    }
+  }, TIMEOUT);
+
+  it('a hold that the same call names again, and the denial of a plan that a call uses, are flushed first too; while that hangs, neither is told', async () => {
+    for (const hanging of [false, true]) {
+      const { d, other, copy } = await held(hanging ? SHORT : FLUSHES, undefined, true);
+      const { plan_handle } = await other.declare();
+      const plan = await other.declare({ limits: { [TOOL]: { max_calls: 6_000 } } });
+      await settledFor(copy);
+      const made = other.hold(plan_handle, 101);
+      await unflushed(other, made);
+      const hang = hanging ? hangs(copy) : undefined;
+      const answer = await copy.ask(plan_handle, 101);
+      if (hanging) expect(answer).toBe(UNAVAILABLE_TEXT);
+      else expect((await (await afterCut(d)).record((JSON.parse(answer) as { hold_id: string }).hold_id)).status).toBe('pending');
+      hang?.release();
+      await other.kill();
+      const third = await d.start(LONG);
+      const denying = third.decide(FIN1!, plan.hold_id!, 'deny');
+      await unflushed(third, denying);
+      await copy.store.catchUp();
+      if (hanging) hangs(copy);
+      expect(await copy.ask(plan.plan_handle, 1)).toBe(hanging ? GENERIC_REFUSAL_TEXT : PLAN_HINT_TEXTS.invalid);
+      if (!hanging) expect(await (await afterCut(d)).ask(plan.plan_handle, 1)).toBe(PLAN_HINT_TEXTS.invalid);
     }
   }, TIMEOUT);
 
@@ -1025,6 +1165,7 @@ describe("another copy's batch that is appended but not flushed", () => {
       copy.disk.failSync(d.journal);
       expect(await copy.decide(FIN1!, holdId, 'deny')).toEqual(UNAVAILABLE);
       expect([copy.store.journalMetrics().state, statSync(join(d.journal, 'journal')).size]).toEqual(['failed', size]);
+      expect(copy.lines).toEqual([expect.stringMatching(/^MCPack: the flush of the journal's folder failed \(.+\)\. This copy \(writer \d+, pid \d+\) stopped writing/)]);
       expect((await (await afterCut(d)).record(holdId)).status).toBe('pending');
     }, TIMEOUT);
   });
