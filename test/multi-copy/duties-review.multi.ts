@@ -28,7 +28,7 @@
  *   promise no handle keeps alive: the sweep duty's stop settles at its bound
  *   and the copy exits normally.
  *
- * Children run `dist/`: `npm run build` first. Each test is under 60 s.
+ * Children run `dist/`: `npm run build` first. Each test is under 60 s; C1 has 180 s for the phases it runs again.
  */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -74,19 +74,11 @@ const store = createFileStateStore({
 await store.open();
 let wallOffset = 0;
 let failTouch = cfg.failTouch === true;
-// The longest time this copy left each heartbeat file without a beat, by its own steady clock (C1).
-const touched = {};
-const longestGap = {};
 const heartbeat = {
   ...nodeHeartbeatIo,
   touch(path, ms) {
     if (failTouch) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
-    const result = nodeHeartbeatIo.touch(path, ms);
-    const name = path.slice(path.lastIndexOf('/') + 1, -'.hb'.length);
-    const now = performance.now();
-    if (ms !== 0 && touched[name] !== undefined) longestGap[name] = Math.max(longestGap[name] ?? 0, now - touched[name]);
-    touched[name] = ms === 0 ? undefined : now;
-    return result;
+    return nodeHeartbeatIo.touch(path, ms);
   },
 };
 const logs = [];
@@ -109,6 +101,11 @@ for (const name of cfg.names) {
   );
 }
 if (cfg.startAt !== undefined) await new Promise((resolve) => setTimeout(resolve, Math.max(0, cfg.startAt - Date.now())));
+// The longest this copy's main thread stood still since here, by a plain timer that knows nothing of duties (C1).
+let ticked = performance.now();
+let longestStill = 0;
+const still = () => Math.max(longestStill, performance.now() - ticked);
+setInterval(() => { longestStill = still(); ticked = performance.now(); }, 50).unref();
 const starting = duties.start();
 if (cfg.slowStartMs === undefined) await starting;
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
@@ -117,9 +114,7 @@ const ops = {
     const m = duties.metrics();
     const out = {};
     for (const name of cfg.names) out[name] = { held: m[name].held, lockHeld: handles[name].lockHeld, epoch: m[name].epoch, takeovers: m[name].takeovers };
-    const gaps = {};
-    for (const name of cfg.names) gaps[name] = Math.max(longestGap[name] ?? 0, handles[name].held && touched[name] !== undefined ? performance.now() - touched[name] : 0);
-    return { duties: out, gaps, logs };
+    return { duties: out, stillMs: still(), logs };
   },
   stepWall: ({ deltaMs }) => (wallOffset += deltaMs),
   // A commit under a held duty's fence, as the duty's work makes one: whether it went through.
@@ -194,8 +189,8 @@ interface DutyState {
 interface State {
   readonly duties: Readonly<Record<string, DutyState>>;
   readonly logs: readonly string[];
-  /** The longest each duty's heartbeat went without this copy's beat, ms. */
-  readonly gaps: Readonly<Record<string, number>>;
+  /** The longest the copy's main thread has stood still since its duties started, ms. */
+  readonly stillMs: number;
 }
 interface CopyConfig {
   readonly names?: readonly Name[];
@@ -279,31 +274,43 @@ const takeovers = (s: State): number => Object.values(s.duties).reduce((sum, d) 
 
 describe('handing duties over between real copies (19-FIX-duties)', () => {
   it('C1: three copies starting at once, on a fresh journal, after a clean stop and after all were killed: one holder per duty, no takeover', async () => {
-    const d = deployment();
+    let d = deployment();
     for (const phase of ['fresh', 'after a clean stop', 'after all were killed'] as const) {
-      const startAt = Date.now() + 1_500;
-      const copies = await Promise.all([1, 2, 3].map(() => d.start({ startAt })));
-      await sleep(Math.max(0, startAt - Date.now()));
-      const watched = await watchOverlap(copies, 3 * RETRY);
-      // A runner that stalls a holder past the liveness timeout may see it taken over, and rightly. So a takeover
-      // (or two holders for a moment) is a failure only for a duty no holder ever left without a beat that long.
-      // The holders' own records of their beats say which; the copy that takes over is not asked.
-      let last = watched.last;
-      const stalled = ALL.filter((name) => last.some((s) => s.gaps[name]! >= LIVENESS - HB));
-      expect({ phase, overlaps: watched.overlaps.filter((name) => !stalled.includes(name as Name)) }).toEqual({ phase, overlaps: [] });
-      for (const name of ALL) {
-        if (!stalled.includes(name)) expect({ phase, name, takeovers: last.map((s) => s.duties[name]!.takeovers) }).toEqual({ phase, name, takeovers: [0, 0, 0] });
+      // A machine that stalls a holder past the liveness timeout may see it taken over, and rightly. So a phase
+      // that fails while some copy stood still that long says nothing: it is run again, at most 3 times in all.
+      for (let attempt = 1; ; attempt += 1) {
+        const startAt = Date.now() + 1_500;
+        const copies = await Promise.all([1, 2, 3].map(() => d.start({ startAt })));
+        await sleep(Math.max(0, startAt - Date.now()));
+        try {
+          // Long enough for a takeover to show.
+          const { overlaps, last } = await watchOverlap(copies, 2 * LIVENESS + RETRY);
+          expect({ phase, overlaps }).toEqual({ phase, overlaps: [] });
+          expect(last.map(takeovers)).toEqual([0, 0, 0]);
+          for (const name of ALL) expect(last.filter((s) => s.duties[name]!.held)).toHaveLength(1);
+        } catch (error) {
+          const stillMs = Math.max(...(await Promise.all(copies.map(state))).map((s) => s.stillMs));
+          if (stillMs < LIVENESS - HB) throw error;
+          if (attempt === 3) {
+            throw new Error(`${phase}: no clean run in 3, the machine stalled (a copy stood still for ${Math.round(stillMs)} ms in the last)`, { cause: error });
+          }
+          for (const proc of copies) await proc.kill();
+          // A fresh journal, left as the phase before leaves it.
+          d = deployment();
+          if (phase !== 'fresh') {
+            const before = await d.start();
+            await until(before, holdsAll, 3 * LIVENESS);
+            if (phase === 'after a clean stop') await before.close();
+            else await before.kill();
+          }
+          continue;
+        }
+        if (phase === 'fresh') for (const proc of copies) await proc.close();
+        else for (const proc of copies) await proc.kill();
+        break;
       }
-      // A holder taken over learns of it at its next beat.
-      for (let t0 = performance.now(); stalled.length > 0 && performance.now() - t0 < 2 * LIVENESS; await sleep(40)) {
-        last = await Promise.all(copies.map(state));
-        if (stalled.every((name) => last.filter((s) => s.duties[name]!.held).length === 1)) break;
-      }
-      for (const name of ALL) expect(last.filter((s) => s.duties[name]!.held)).toHaveLength(1);
-      if (phase === 'fresh') for (const proc of copies) await proc.close();
-      else for (const proc of copies) await proc.kill();
     }
-  }, 60_000);
+  }, 180_000);
 
   it('I-3: a copy whose first round waits on a duty that starts slowly (twice the liveness timeout) keeps beating; the standby beside it takes nothing over', async () => {
     const d = deployment();
