@@ -6,7 +6,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -151,6 +151,54 @@ describe("22-23: the lock's file", () => {
       expect(readdirSync(join(dir, 'locks'))).toEqual(['handover.lock']);
     }
   }, 60_000);
+
+  it('busy while it is still being made in place is not held, however long the disk takes; busy once it is whole is', async () => {
+    const dir = join(tempRoot(), 'journal');
+    mkdirSync(join(dir, 'locks'), { recursive: true });
+    const file = join(dir, 'locks', 'handover.lock');
+    // The maker, stopped inside the transaction that makes the table: first with the file still empty, then as a commit
+    // that waits for the disk is, with SQLite's journal beside the pages; then a holder of the whole file.
+    const maker = spawn(process.execPath, ['--no-warnings', '-e', `
+      const db = new (require('node:sqlite').DatabaseSync)(process.argv[1]);
+      const steps = ['BEGIN EXCLUSIVE', 'CREATE TABLE lock (id INTEGER PRIMARY KEY CHECK (id = 1), v INTEGER NOT NULL); INSERT INTO lock (id, v) VALUES (1, 0)', 'COMMIT; BEGIN EXCLUSIVE; UPDATE lock SET v = v + 1', 'COMMIT; BEGIN EXCLUSIVE'];
+      process.stdin.on('data', () => { db.exec(steps.shift()); process.stdout.write('+'); });`, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const gone = new Promise((done) => maker.once('exit', done));
+    cleanups.push(() => (maker.kill(), gone));
+    const next = (): Promise<unknown> => new Promise((done) => (maker.stdout.once('data', done), maker.stdin.write('go')));
+    await next();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    for (const being of ['empty', 'being filled', 'whole but not committed']) {
+      expect(locks.tryShared('handover'), being).toBe(false);
+      expect(await handoverHeld(locks, 100), being).toBe(false);
+      await next();
+    }
+    expect(await handoverHeld(locks, 100)).toBe(true);
+    maker.kill();
+    await gone;
+    expect(await handoverHeld(locks, 100)).toBe(false);
+  }, 30_000);
+
+  it('what a start killed while making it left is removed by a later one: only once the lock file is there, only its own names, not one of the last minute', async () => {
+    const dir = join(tempRoot(), 'journal');
+    const lockDir = join(dir, 'locks');
+    mkdirSync(lockDir, { recursive: true });
+    const id = (n: number): string => `handover.lock.0000000${n}-1111-4222-8333-444444444444`;
+    const long = new Date(Date.now() - 3_600_000);
+    for (const [name, old] of [[id(1), true], [`${id(1)}-journal`, true], [id(2), false], ['handover.lock.bak', true], ['write.lock.keep', true]] as const) {
+      writeFileSync(join(lockDir, name), '');
+      if (old) utimesSync(join(lockDir, name), long, long);
+    }
+    const look = async (): Promise<string[]> => {
+      const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+      expect(locks.tryShared('handover')).toBe(true);
+      locks.close();
+      return readdirSync(lockDir).sort();
+    };
+    const all = ['handover.lock', id(1), `${id(1)}-journal`, id(2), 'handover.lock.bak', 'write.lock.keep'].sort();
+    expect(await look()).toEqual(all);
+    expect(await look()).toEqual(all.filter((name) => !name.startsWith(id(1))));
+  });
 
   it('an offline command that writes refuses while it is held, before it asks for the presence lock', async () => {
     const dir = tempRoot();

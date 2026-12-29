@@ -55,8 +55,8 @@
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, linkSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, linkSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { locksDir } from './dir.js';
 
@@ -101,6 +101,11 @@ export interface LockProvider {
   release(name: LockName): void;
   /** How this process holds the lock, or `null`. */
   held(name: LockName): LockMode | null;
+  /**
+   * Whether the lock's file is still being made, so that a busy try tells nothing about a holder (22-23). Opens
+   * nothing. Absent in a provider without files.
+   */
+  making?(name: LockName): boolean;
   /** Releases every lock and closes every lock file. */
   close(): void;
 }
@@ -218,7 +223,7 @@ function prepareTable(c: Connection): void {
  * place like the others.
  */
 function placeWhole(file: string, make: (path: string) => DatabaseSync): void {
-  if (existsSync(file)) return;
+  if (existsSync(file)) return removeLeft(file);
   const own = `${file}.${randomUUID()}`;
   try {
     const db = make(own);
@@ -232,6 +237,27 @@ function placeWhole(file: string, make: (path: string) => DatabaseSync): void {
     // Another copy placed it first, or it is made in place.
   } finally {
     rmSync(own, { force: true });
+  }
+}
+
+/** How old a file of {@link placeWhole}'s must be before another start removes it. */
+const LEFT_AGE_MS = 60_000;
+
+/**
+ * Removes what a start killed inside {@link placeWhole} left beside the lock file (22-23). Called only with the lock
+ * file in place, and then nobody needs such a file any more, not even a start that was paused while making it: it can't
+ * put its own in place (the name is taken) and goes on with the one that is there. The age, by the wall clock, only
+ * keeps starts of the same moment out of each other's way.
+ */
+function removeLeft(file: string): void {
+  try {
+    for (const name of readdirSync(dirname(file))) {
+      if (!name.startsWith(`${basename(file)}.`) || !/^[0-9a-f-]{36}(-journal)?$/.test(name.slice(basename(file).length + 1))) continue;
+      const left = join(dirname(file), name);
+      if (Date.now() - statSync(left).mtimeMs > LEFT_AGE_MS) rmSync(left, { force: true });
+    }
+  } catch {
+    // Another start removed one meanwhile, or it can't be removed: it does no harm where it is.
   }
 }
 
@@ -322,6 +348,10 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
     },
 
     held: (name) => connections.get(name)?.mode ?? null,
+
+    // Until its table is whole the file is empty, or SQLite's rollback journal lies beside it: that goes in the step that
+    // completes the table, and a holder, who writes nothing, never has one.
+    making: (name) => existsSync(`${fileOf(name)}-journal`) || statSync(fileOf(name), { throwIfNoEntry: false })?.size === 0,
 
     handOver(name) {
       if (closed) throw new Error("MCPack: the journal's lock files are closed.");

@@ -19,7 +19,9 @@
  * and lets it go in the same step, so looks never stand in each other's way.
  * **Held** means busy at every try for {@link HANDOVER_CONFIRM_MS}: a newer
  * copy waits for this one to leave, so its lock is still there then, while the
- * try of a newer copy that finds nothing to take over is gone.
+ * try of a newer copy that finds nothing to take over is gone. A lock file still
+ * being made (several copies start at once, on a slow disk without hard links)
+ * is busy too, but nobody holds it.
  *
  * @since v2.0 (Phase 22)
  */
@@ -54,9 +56,9 @@ export function handoverDrainLine(writer: number | null, runs: number): string {
   );
 }
 
-/** One look: true when nobody holds the lock exclusively. */
+/** One look: true when nobody holds the lock exclusively. Nobody can hold it before its file is made. */
 function handoverFree(locks: LockProvider): boolean {
-  if (!locks.tryShared('handover')) return false;
+  if (!locks.tryShared('handover')) return locks.making?.('handover') === true;
   locks.release('handover');
   return true;
 }
