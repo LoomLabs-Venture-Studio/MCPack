@@ -104,7 +104,7 @@ The trial of section 5 comes first.
    shasum release/*.tgz
    ```
 
-   It gives you the three SHASUMs from its own computer. A pass means that GitHub and the lead made the same files, with the same modes, from the same commit and lock file, and that npm unpacks nothing else from them: the check refuses a tarball that `npm pack` wouldn't write. It doesn't mean that the source, the compiler or a locked package is good: a fault there is in both builds.
+   It gives you the three SHASUMs from its own computer. A pass means that GitHub and the lead made the same files, with the same modes, from the same commit and lock file, and that npm unpacks those files and no others: the check writes each archive again from the files it read, as `npm pack` does, and refuses it if any byte of the unzipped archive differs. It knows how npm 10.9.2 (GitHub's build), 10.9.9 and 11.21.3 write; if another npm writes differently, it fails, and the check has to be changed first. A pass doesn't mean that the source, the compiler or a locked package is good: a fault there is in both builds.
 4. **You** open npmjs.com, your account, **Staged Packages**. For each package compare the name, the version, the tag (`latest`) and the SHASUM with the lead's list. Then look at npm's own record of each:
 
    ```bash

@@ -7,10 +7,8 @@
  * file (as staged packages are downloaded) or a version on npm (downloaded
  * with `npm pack`), so the same checks run before the release, on the staged
  * files and on what npm serves. It then:
- * - reads each tarball itself and refuses one that holds more than `npm pack`
- *   writes: npm drops the first folder of every path, whatever its name, so an
- *   entry outside `package/` or a second one of the same path would replace a
- *   file that was checked;
+ * - reads the files in each tarball, writes them again as `npm pack` does and
+ *   refuses any other byte: npm could unpack it to other files than those read;
  * - checks each packed package: file list, `exports`, commands, engines,
  *   peers and dependencies (core has no runtime dependency);
  * - installs them in an empty project with the SDK peers at their floor and
@@ -162,79 +160,80 @@ function filesUnder(root) {
 
 /** Unzip a `.tgz` that is one gzip member and nothing after it: readers differ on what follows. */
 function gunzipOnly(file) {
-  // The one optional header field allowed is a file name, which no reader uses.
-  const plain = file.length > 18 && file.readUIntBE(0, 3) === 0x1f8b08 && (file[3] === 0 || file[3] === 8);
-  if (!plain) throw new Error('it is not a plain gzip file');
-  const start = file[3] === 0 ? 10 : file.indexOf(0, 10) + 1;
-  const { buffer, engine } = inflateRawSync(file.subarray(start), { info: true });
-  const end = start + engine.bytesWritten;
+  // The ten bytes npm starts with on every system: no name, comment, extra field or time.
+  if (file.length < 18 || file.toString('hex', 0, 10) !== '1f8b08000000000002ff') throw new Error("it does not start as npm's gzip files do");
+  // The compressed bytes themselves aren't compared with npm's: they differ between versions of zlib.
+  const { buffer, engine } = inflateRawSync(file.subarray(10), { info: true });
+  const end = 10 + engine.bytesWritten;
   if (file.length !== end + 8) throw new Error('something follows the gzip data');
-  if (file.readUInt32LE(end) !== crc32(buffer)) throw new Error('its checksum is wrong');
+  if (file.readUInt32LE(end) !== crc32(buffer) || file.readUInt32LE(end + 4) !== buffer.length) throw new Error('its checksum or its length field is wrong');
   return buffer;
+}
+
+/**
+ * One file as `npm pack` writes it into the tar: header, bytes and padding. The values are those of
+ * npm 10.9.2 (which packs our releases), 10.9.9 and 11.21.3: no owner, one fixed time, plain files.
+ */
+function packed(path, mode, bytes) {
+  const octal = (value, length) => `${value.toString(8).padStart(length - 2, '0')} \0`;
+  const field = (text, length) => text.padEnd(length, '\0');
+  // A path of 100 bytes or more is cut at the last "/" that has at most 155 bytes before it.
+  const cut = path.length < 100 ? -1 : path.lastIndexOf('/', 155);
+  const header = (checksum) => Buffer.from([
+    field(path.slice(cut + 1), 100), octal((mode | 0o600) & 0o755, 8), field('', 16), octal(bytes.length, 12),
+    octal(Date.UTC(1985, 9, 26, 8, 15) / 1000, 12), checksum, field('0', 101), field('ustar\x0000', 72),
+    octal(0, 8), octal(0, 8), field(path.slice(0, Math.max(cut, 0)), 167),
+  ].join(''), 'latin1');
+  const sum = header(' '.repeat(8)).reduce((total, byte) => total + byte, 0);
+  return Buffer.concat([header(octal(sum, 8)), bytes, Buffer.alloc(-bytes.length & 511)]);
+}
+
+/** `npm pack` sorts by extension, then by file name, then by path. */
+function npmOrder(a, b) {
+  const [x, y] = [a, b].map((path) => [/(\.[^./]*)?$/.exec(path)[0].toLowerCase(), /[^/]*$/.exec(path)[0].toLowerCase(), path]);
+  return x[0].localeCompare(y[0], 'en') || x[1].localeCompare(y[1], 'en') || x[2].localeCompare(y[2], 'en');
 }
 
 /** A part of a path as `npm pack` writes ours. Not `..`, nothing empty, and nothing that a file system may read as another name. */
 const PATH_PART = /^[\w-]+(\.[\w-]+)*$/;
 
 /**
- * What a package's tarball holds, by its path under `package/`, and every
- * reason not to trust that npm unpacks the same: `npm pack` writes plain files
- * under `package/`, each once, with short plain names, and nothing else.
+ * What a package's tarball holds, by its path under `package/`, and every reason to refuse it.
+ * Only each file's path, mode and bytes are taken from it; every other byte must be the one that
+ * `npm pack` writes for them. So nothing in it goes unseen, and only the paths are left to judge.
  */
 function readTarball(file) {
   const entries = new Map();
   const problems = [];
-  let tar;
   try {
-    tar = gunzipOnly(file);
-  } catch (error) {
-    return { entries, problems: [error.message] };
-  }
-  const number = (at, length) => {
-    const text = tar.toString('latin1', at, at + length);
-    return /^[0-7]+[ \0]+$/.test(text) ? parseInt(text, 8) : NaN;
-  };
-  const used = (from, to) => tar.subarray(from, to).some((byte) => byte !== 0);
-  /** Every path and parent folder so far, by its lower-case form: `a` and `A` are one file on many disks. */
-  const taken = new Map();
+    const tar = gunzipOnly(file);
+    /** Every file, and every folder with its "/", by its lower-case form: `a` and `A` are one on many disks. */
+    const taken = new Map();
+    for (let at = 0; !tar.subarray(at).equals(Buffer.alloc(1024)); ) {
+      const text = (from, length) => tar.toString('latin1', at + from, at + from + length).split('\0', 1)[0];
+      const path = `${text(345, 155)}/${text(0, 100)}`.replace(/^\//, '');
+      const shown = path === '' ? 'the end' : `"${path.replace(/[^ -~]/g, '?')}"`;
+      if (text(156, 1) === 'x') throw new Error(`${shown} is a pax record: npm pack writes one for a name that is too long or not plain ASCII, and ours have none`);
+      const inside = path.slice(path.indexOf('/') + 1);
+      const mode = parseInt(text(100, 8), 8);
+      const bytes = tar.subarray(at + 512, at + 512 + parseInt(text(124, 12), 8));
+      const again = packed(`package/${inside}`, mode, bytes);
+      const differs = again.findIndex((byte, i) => byte !== tar[at + i]);
+      if (differs >= 0) throw new Error(`byte ${at + differs} of the tar, in ${shown}, is not what npm pack writes`);
 
-  let at = 0;
-  while (at + 512 <= tar.length && tar[at] !== 0) {
-    // Zeros after the name are filler. One inside it stays, and is refused below.
-    const name = tar.toString('latin1', at, at + 100).replace(/\0+$/, '');
-    const shown = `"${name.replace(/[^ -~]/g, '?')}"`;
-    const type = String.fromCharCode(tar[at + 156]);
-    const [mode, size, checksum] = [number(at + 100, 8), number(at + 124, 12), number(at + 148, 8)];
-    const sum = tar.subarray(at, at + 512).reduce((total, byte, i) => total + (i >= 148 && i < 156 ? 32 : byte), 0);
-    const next = at + 512 + Math.ceil(size / 512) * 512;
-    if (checksum !== sum || !(next <= tar.length)) {
-      problems.push(`the header of ${shown} is damaged`);
-      return { entries, problems };
-    }
-    const isFile = type === '0' || type === '\0';
-    // Links, devices, and the records that give the next entry another name, size or target. A
-    // link's target is at 157; from 345 on are the start of a long name and other tools' fields.
-    if (!(isFile || (type === '5' && size === 0)) || used(at + 157, at + 257) || used(at + 345, at + 512)) {
-      problems.push(`${shown} is not a plain file or folder`);
-    }
-    if (!(mode <= 0o777)) problems.push(`${shown} has an odd mode`);
-
-    const parts = (isFile ? name : name.replace(/\/$/, '')).split('/');
-    if (!parts.every((part) => PATH_PART.test(part))) problems.push(`${shown} is an odd name`);
-    else if (parts[0] !== 'package' || (isFile && parts.length === 1)) problems.push(`${shown} is outside package/`);
-    for (let depth = 1; depth <= parts.length; depth += 1) {
-      const path = parts.slice(0, depth).join('/');
-      const whole = depth === parts.length;
-      const before = taken.get(path.toLowerCase());
-      if (before && (before.path !== path || before.isFile || (whole && (isFile || before.whole)))) {
-        problems.push(`${shown} is there twice, or is one name with "${before.path}" on some disks`);
+      if (!path.split('/').every((part) => PATH_PART.test(part))) problems.push(`${shown} is an odd name`);
+      for (const { index } of `${path}/`.matchAll(/\//g)) {
+        const [name, key] = [path.slice(0, index + 1), path.slice(0, index).toLowerCase()];
+        if ((taken.get(key) ?? name) !== name) problems.push(`${shown} is one name with "${taken.get(key)}" on some disks`);
+        taken.set(key, name);
       }
-      taken.set(path.toLowerCase(), { path, isFile: whole && isFile, whole: whole || before?.whole });
+      if (npmOrder([...entries.keys()].at(-1) ?? '', inside) >= 0) problems.push(`${shown} is there twice, or not in npm's order`);
+      entries.set(inside, { mode, bytes });
+      at += again.length;
     }
-    entries.set(parts.slice(1).join('/'), { mode, bytes: isFile ? tar.subarray(at + 512, at + 512 + size) : undefined });
-    at = next;
+  } catch (error) {
+    problems.push(error.message);
   }
-  if (tar.length - at < 1024 || tar.length % 512 !== 0 || used(at)) problems.push('the archive does not end where its last entry does');
   return { entries, problems };
 }
 
@@ -294,10 +293,10 @@ function obtain(key, source, work) {
   tarball ??= join(out, readdirSync(out).find((name) => name.endsWith('.tgz')));
   console.log(`      ${spec.name} from ${isFolder ? 'folder' : source.endsWith('.tgz') ? 'file' : 'npm'} ${source}`);
   const { entries, problems } = readTarball(readFileSync(tarball));
-  const what = `${spec.name}: the tarball holds plain files under package/, each once, and nothing else`;
+  const what = `${spec.name}: the tar is, byte for byte, what npm pack writes for the files in it`;
   if (!check(problems.length === 0, what, problems.slice(0, 8).join('; '))) return undefined;
   const root = join(out, 'package');
-  const files = [...entries.keys()].filter((path) => entries.get(path).bytes !== undefined);
+  const files = [...entries.keys()];
   for (const path of files) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), entries.get(path).bytes);
@@ -466,7 +465,7 @@ function checkAgainstSource({ spec, pkg, root, files }, repo) {
 
 /** `--same-as`: the same paths, and the same bytes and mode at each, as the local pack. */
 function checkSame(p, other) {
-  const all = ({ entries }) => new Map([...entries].map(([path, { mode, bytes }]) => [path, `${mode} ${bytes ? sha256(bytes) : 'folder'}`]));
+  const all = ({ entries }) => new Map([...entries].map(([path, { mode, bytes }]) => [path, `${mode} ${sha256(bytes)}`]));
   const differ = differences(all(p), all(other));
   check(differ === '', `${p.spec.name}: same files as the local pack`, differ);
 }

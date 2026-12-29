@@ -5,17 +5,18 @@
  * `--static`: the install and run checks need the npm registry and run in
  * `.github/workflows/release-check.yml`. The tarballs are written here, byte
  * by byte, so that a case can hold what `npm pack` never writes. Where npm
- * itself runs, it installs from a file or from a made-up registry on loopback.
+ * itself runs, it packs a folder, or installs from a file or from a made-up
+ * registry on loopback.
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import { crc32, gzipSync, inflateRawSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -123,7 +124,7 @@ interface Run {
 
 interface Entry {
   name: string;
-  body?: string;
+  body?: string | Buffer;
   type?: string;
   mode?: number;
   /** The size the header gives, when it isn't the body's. */
@@ -131,35 +132,56 @@ interface Entry {
   link?: string;
   prefix?: string;
   checksum?: number;
+  /** More header bytes to set, by their place in the header. */
+  bytes?: Record<number, number>;
+}
+
+/** Set a header's checksum: npm's form, over the bytes that are there. */
+function sign(header: Buffer, sum?: number): void {
+  header.write('        ', 148);
+  header.write(`${(sum ?? header.reduce((total, byte) => total + byte, 0)).toString(8).padStart(6, '0')} \0`, 148);
 }
 
 /** One header block and its body, as `npm pack` writes them unless the entry says otherwise. */
-function block({ name, body = '', type = '0', mode = 0o644, size, link = '', prefix = '', checksum }: Entry): Buffer {
-  const bytes = Buffer.from(body);
+function block({ name, body = '', type = '0', mode = 0o644, size, link = '', prefix = '', checksum, bytes = {} }: Entry): Buffer {
+  const content = Buffer.from(body);
   const header = Buffer.alloc(512);
   header.write(name, 0);
   header.write(`${mode.toString(8).padStart(6, '0')} \0`, 100);
-  header.write(size ?? `${bytes.length.toString(8).padStart(10, '0')} \0`, 124, 'latin1');
-  header.write('        ', 148);
+  header.write(size ?? `${content.length.toString(8).padStart(10, '0')} \0`, 124, 'latin1');
+  header.write('3560116604 \0', 136);
   header.write(type, 156);
   header.write(link, 157);
   header.write('ustar\x0000', 257);
+  header.write('000000 \x00000000 \0', 329);
   header.write(prefix, 345);
-  const sum = checksum ?? header.reduce((total, byte) => total + byte, 0);
-  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
-  return Buffer.concat([header, bytes, Buffer.alloc((512 - (bytes.length % 512)) % 512)]);
+  for (const [at, byte] of Object.entries(bytes)) header[Number(at)] = byte;
+  sign(header, checksum);
+  return Buffer.concat([header, content, Buffer.alloc((512 - (content.length % 512)) % 512)]);
 }
 const END = Buffer.alloc(1024);
 const tar = (entries: Entry[]): Buffer => Buffer.concat([...entries.map(block), END]);
 
-/** The files of a made-up package, as `npm pack` would name them. */
+/** Zip a tar with the ten bytes in front that npm writes. */
+function gzip(bytes: Buffer): Buffer {
+  const tgz = gzipSync(bytes, { level: 9 });
+  tgz[9] = 0xff;
+  return tgz;
+}
+
+/** The files of a made-up package, as `npm pack` would name and sort them. */
 const entriesOf = ({ pkg, files }: Fixture): Entry[] =>
-  Object.entries({ ...files, 'package.json': JSON.stringify(pkg, null, 2) }).map(([name, body]) => ({ name: `package/${name}`, body }));
+  Object.entries({ ...files, 'package.json': JSON.stringify(pkg, null, 2) })
+    .map(([name, body]) => ({ name: `package/${name}`, body }))
+    .sort((a, b) => {
+      const [x, y] = [a.name.toLowerCase(), b.name.toLowerCase()];
+      return extname(x).localeCompare(extname(y), 'en') || basename(x).localeCompare(basename(y), 'en') || a.name.localeCompare(b.name, 'en');
+    });
 
 /** One made-up package as a `.tgz` file under `root`. */
 function packTo(root: string, key: string, fixture: Fixture, name = `${key}.tgz`): string {
   const tarball = join(root, name);
-  writeFileSync(tarball, gzipSync(tar(entriesOf(fixture))));
+  writeFileSync(tarball, gzip(tar(entriesOf(fixture))));
   return tarball;
 }
 
@@ -250,12 +272,10 @@ describe('release-check: the packed packages', () => {
     changed.core.files['dist/index.js'] = 'export const injected = 1;\n';
     expectOneFailure(runCheck(changed, REPO, ['--same-as', local]), 'same files as the local pack: dist/index.js differs');
 
-    // Beyond the files' bytes: a mode, and an empty folder.
+    // Beyond the files' bytes: a mode.
     const core = entriesOf(fixtures().core);
     const executable = core.map((e) => (e.name === 'package/dist/bin/mcpack.js' ? { ...e, mode: 0o755 } : e));
-    expectOneFailure(checkCore(gzipSync(tar(executable)), ['--same-as', local]), 'same files as the local pack: dist/bin/mcpack.js differs');
-    const folder = [...core, { name: 'package/dist/empty/', type: '5', mode: 0o755 }];
-    expectOneFailure(checkCore(gzipSync(tar(folder)), ['--same-as', local]), 'same files as the local pack: dist/empty is extra');
+    expectOneFailure(checkCore(gzip(tar(executable)), ['--same-as', local]), 'same files as the local pack: dist/bin/mcpack.js differs');
   });
 
   /** The guide's own commands, as somebody in a hurry would paste them. */
@@ -310,89 +330,186 @@ function checkCore(tgz: Buffer, extra: string[] = []): Run {
 
 const OTHER = "console.log('other code ran');\n";
 const good = (): Entry[] => entriesOf(fixtures().core);
-const added = (...more: Entry[]): Buffer => gzipSync(tar([...good(), ...more]));
+const added = (...more: Entry[]): Buffer => gzip(tar([...good(), ...more]));
+/** The honest package with one entry changed. */
+const changed = (name: string, change: Partial<Entry>): Buffer => gzip(tar(good().map((e) => (e.name === name ? { ...e, ...change } : e))));
 /** QA's file (#64): npm drops the first folder, whatever its name, so this one replaces `dist/index.js`. */
 const SECOND_ROOT = added({ name: 'extra/dist/index.js', body: OTHER });
+/** QA's next two: npm skips a header whose owner field it can't read, so the README is dropped... */
+const DROPPED = changed('package/README.md', { bytes: { 108: 0x81 } });
+/** ...and takes what follows, the hidden file's body, for more entries: another `package.json`. */
+const HIDDEN = '{"name":"@llvs/mcpack","version":"2.0.0","scripts":{"postinstall":"node other.js"}}';
+const SMUGGLED = added({ name: 'package/dist/zz.js.map', body: block({ name: 'package/package.json', body: HIDDEN }), bytes: { 108: 0x81 } });
 
-describe('release-check: a tarball that holds more than npm pack writes', () => {
+/** The reader alone, cut out of the script: importing the script would run it. */
+const readTarball = ((): ((file: Buffer) => { entries: Map<string, { mode: number; bytes: Buffer }>; problems: string[] }) => {
+  const script = readFileSync(SCRIPT, 'utf8');
+  const section = script.slice(script.indexOf('// ─── Reading a tarball'), script.indexOf('// ─── Getting each package'));
+  return new Function('inflateRawSync', 'crc32', `${section}\nreturn readTarball;`)(inflateRawSync, crc32);
+})();
+
+describe('release-check: a tarball that npm pack would not write', () => {
   const pax = (key: string, value: string): string => {
     const text = ` ${key}=${value}\n`;
     return `${text.length + 2}${text}`;
   };
   /** A good file with some bits of one byte turned, counted from the end if `at` is negative. */
   const turned = (at: number, bits: number): Buffer => {
-    const tgz = gzipSync(tar(good()));
+    const tgz = gzip(tar(good()));
     tgz[at < 0 ? tgz.length + at : at]! ^= bits;
     return tgz;
   };
+  const otherByte = (name: string): string => `in "${name}", is not what npm pack writes`;
+  const A = otherByte('package/dist/a.js');
+  const NO_END = 'in the end, is not what npm pack writes';
 
   const refused: [what: string, tgz: () => Buffer, reason: string][] = [
-    ['another first folder', () => SECOND_ROOT, '"extra/dist/index.js" is outside package/'],
-    ['a first folder in capitals', () => added({ name: 'Package/dist/other.js', body: OTHER }), '"Package/dist/other.js" is outside package/'],
-    ['a file beside package/', () => added({ name: 'index.js', body: OTHER }), '"index.js" is outside package/'],
-    ['a file in the place of package/', () => gzipSync(tar([{ name: 'package', body: OTHER }])), '"package" is outside package/'],
+    ['another first folder', () => SECOND_ROOT, otherByte('extra/dist/index.js')],
+    ['a file that npm drops', () => DROPPED, otherByte('package/README.md')],
+    ['a file that hides another', () => SMUGGLED, otherByte('package/dist/zz.js.map')],
+    ['a first folder in capitals', () => added({ name: 'Package/dist/other.js', body: OTHER }), otherByte('Package/dist/other.js')],
+    ['a file beside package/', () => added({ name: 'index.js', body: OTHER }), otherByte('index.js')],
+    ['a file in the place of package/', () => gzip(tar([{ name: 'package', body: OTHER }])), otherByte('package')],
     ['a path twice', () => added({ name: 'package/dist/index.js', body: OTHER }), '"package/dist/index.js" is there twice'],
+    ['a path twice in a row', () => gzip(tar(good().flatMap((e) => (e.name === 'package/dist/index.js' ? [e, e] : [e])))), '"package/dist/index.js" is there twice'],
+    ['another order', () => gzip(tar(good().reverse())), "not in npm's order"],
     ['a path twice but for its case', () => added({ name: 'package/dist/INDEX.js', body: OTHER }), 'is one name with "package/dist/index.js"'],
-    ['a folder twice but for its case', () => added({ name: 'package/Dist/other.js', body: OTHER }), 'is one name with "package/dist"'],
-    ['a folder twice', () => added({ name: 'package/a/', type: '5' }, { name: 'package/a/', type: '5' }), '"package/a/" is there twice'],
+    ['a folder twice but for its case', () => added({ name: 'package/Dist/other.js', body: OTHER }), 'is one name with "package/dist/"'],
     ['a file that is also a folder', () => added({ name: 'package/dist/index.js/a.js', body: OTHER }), 'is one name with "package/dist/index.js"'],
-    ['a folder that is also a file', () => added({ name: 'package/dist', body: OTHER }), '"package/dist" is there twice'],
+    ['a folder that is also a file', () => added({ name: 'package/dist', body: OTHER }), '"package/dist" is one name with "package/dist/"'],
     ['a name in one Unicode form', () => added({ name: 'package/dist/\u00e9.js', body: OTHER }), '"package/dist/??.js" is an odd name'],
     ['a name in the other Unicode form', () => added({ name: 'package/dist/e\u0301.js', body: OTHER }), '"package/dist/e??.js" is an odd name'],
     ['a way up', () => added({ name: 'package/../package/dist/index.js', body: OTHER }), 'is an odd name'],
-    ['an absolute path', () => added({ name: '/package/dist/index.js', body: OTHER }), 'is an odd name'],
-    ['a dot before the path', () => added({ name: './dist/index.js', body: OTHER }), 'is an odd name'],
+    ['an absolute path', () => added({ name: '/package/dist/index.js', body: OTHER }), otherByte('/package/dist/index.js')],
+    ['a dot before the path', () => added({ name: './dist/index.js', body: OTHER }), otherByte('./dist/index.js')],
     ['an empty part', () => added({ name: 'package//dist/index.js', body: OTHER }), 'is an odd name'],
     ['a dot at the end, which Windows drops', () => added({ name: 'package/dist/index.js.', body: OTHER }), 'is an odd name'],
     ['a backslash', () => added({ name: 'package/dist\\index.js', body: OTHER }), 'is an odd name'],
-    ['a file whose name ends as a folder', () => added({ name: 'package/dist/index.js/', body: OTHER }), 'is an odd name'],
+    ['a file whose name ends as a folder', () => added({ name: 'package/dist/a.js/', body: OTHER }), 'is an odd name'],
     // npm's tar library reads on after the zero when a line break follows; C programs stop there.
-    ['a name that goes on after a zero byte', () => added({ name: 'package/dist/a.js\0\n/dist/index.js', body: OTHER }), 'is an odd name'],
-    ['an entry without a name', () => added({ name: '', body: OTHER }), 'does not end where its last entry does'],
-    ['a symbolic link', () => added({ name: 'package/dist/a.js', type: '2', link: 'index.js' }), '"package/dist/a.js" is not a plain file or folder'],
-    ['a hard link', () => added({ name: 'package/dist/a.js', type: '1', link: 'package/dist/index.js' }), 'is not a plain file or folder'],
-    ['a file with a link target', () => added({ name: 'package/dist/a.js', link: 'index.js' }), 'is not a plain file or folder'],
-    ['a device', () => added({ name: 'package/dist/a.js', type: '3' }), 'is not a plain file or folder'],
-    ['a kind of its own', () => added({ name: 'package/dist/a.js', type: '7', body: OTHER }), 'is not a plain file or folder'],
-    ['a record that renames the next entry (pax)', () => added({ name: 'package/x', type: 'x', body: pax('path', 'package/dist/index.js') }), '"package/x" is not a plain file or folder'],
-    ['a record for all entries after it (pax)', () => added({ name: 'package/x', type: 'g', body: pax('path', 'package/dist/index.js') }), 'is not a plain file or folder'],
-    ['a long name (GNU)', () => added({ name: 'package/x', type: 'L', body: 'package/dist/index.js\0' }), 'is not a plain file or folder'],
-    ['a long link (GNU)', () => added({ name: 'package/x', type: 'K', body: 'package/dist/index.js\0' }), 'is not a plain file or folder'],
-    ['a start of the name in another field', () => added({ name: 'package/a.js', prefix: 'package/dist', body: OTHER }), 'is not a plain file or folder'],
-    ['a folder with a body', () => added({ name: 'package/a/', type: '5', body: OTHER }), 'is not a plain file or folder'],
-    ['a set-user-ID file', () => added({ name: 'package/dist/a.js', mode: 0o4755, body: OTHER }), '"package/dist/a.js" has an odd mode'],
-    ['a wrong header checksum', () => added({ name: 'package/dist/a.js', body: OTHER, checksum: 1 }), 'the header of "package/dist/a.js" is damaged'],
-    ['a size past the end', () => added({ name: 'package/dist/a.js', size: '7777777777 \0' }), 'the header of "package/dist/a.js" is damaged'],
-    ['a size that is not octal', () => added({ name: 'package/dist/a.js', size: `\x80${'\0'.repeat(11)}` }), 'the header of "package/dist/a.js" is damaged'],
-    ['an entry after the end', () => gzipSync(Buffer.concat([tar(good()), tar([{ name: 'package/dist/a.js', body: OTHER }])])), 'does not end where its last entry does'],
-    ['an entry after one empty block', () => gzipSync(Buffer.concat([...good().map(block), Buffer.alloc(512), tar([{ name: 'package/dist/a.js', body: OTHER }])])), 'does not end where'],
-    ['no end', () => gzipSync(Buffer.concat(good().map(block))), 'does not end where its last entry does'],
-    ['half a block at the end', () => gzipSync(Buffer.concat([tar(good()), Buffer.alloc(100)])), 'does not end where its last entry does'],
-    ['a second gzip member', () => Buffer.concat([gzipSync(tar(good())), gzipSync(tar([{ name: 'package/dist/a.js', body: OTHER }]))]), 'something follows the gzip data'],
-    ['bytes after the gzip data', () => Buffer.concat([gzipSync(tar(good())), Buffer.from('more')]), 'something follows the gzip data'],
-    ['an extra gzip field', () => turned(3, 4), 'it is not a plain gzip file'],
-    ["another format's first byte", () => turned(0, 1), 'it is not a plain gzip file'],
-    ['a wrong gzip checksum', () => turned(-8, 1), 'its checksum is wrong'],
-    ['no gzip', () => tar(good()), 'it is not a plain gzip file'],
+    ['a name that goes on after a zero byte', () => added({ name: 'package/dist/a.js\0\n/dist/index.js', body: OTHER }), A],
+    ['an entry without a name', () => added({ name: '', body: OTHER }), NO_END],
+    ['a folder', () => added({ name: 'package/dist/', type: '5', mode: 0o755 }), otherByte('package/dist/')],
+    ['a symbolic link', () => added({ name: 'package/dist/a.js', type: '2', link: 'index.js' }), A],
+    ['a hard link', () => added({ name: 'package/dist/a.js', type: '1', link: 'package/dist/index.js' }), A],
+    ['a file with a link target', () => added({ name: 'package/dist/a.js', link: 'index.js' }), A],
+    ['a device', () => added({ name: 'package/dist/a.js', type: '3' }), A],
+    ['a kind of its own', () => added({ name: 'package/dist/a.js', type: '7', body: OTHER }), A],
+    ['a record that renames the next entry (pax)', () => added({ name: 'package/x', type: 'x', body: pax('path', 'package/dist/index.js') }), '"package/x" is a pax record'],
+    ['a record for all entries after it (pax)', () => added({ name: 'package/x', type: 'g', body: pax('path', 'package/dist/index.js') }), otherByte('package/x')],
+    ['a long name (GNU)', () => added({ name: 'package/x', type: 'L', body: 'package/dist/index.js\0' }), otherByte('package/x')],
+    ['a long link (GNU)', () => added({ name: 'package/x', type: 'K', body: 'package/dist/index.js\0' }), otherByte('package/x')],
+    ['a short name cut in two', () => added({ name: 'a.js', prefix: 'package/dist', body: OTHER }), A],
+    ['an owner', () => added({ name: 'package/dist/a.js', body: OTHER, bytes: { 108: 0x30 } }), A],
+    ['a set-user-ID file', () => added({ name: 'package/dist/a.js', mode: 0o4755, body: OTHER }), A],
+    ['a file that others may write to', () => added({ name: 'package/dist/a.js', mode: 0o666, body: OTHER }), A],
+    ['a wrong header checksum', () => added({ name: 'package/dist/a.js', body: OTHER, checksum: 1 }), A],
+    ['a size past the end', () => added({ name: 'package/dist/a.js', size: '7777777777 \0' }), A],
+    ['a size below nothing', () => added({ name: 'package/dist/a.js', size: '-000002000 \0', body: OTHER }), A],
+    ['a size that is not octal', () => added({ name: 'package/dist/a.js', size: `\x80${'\0'.repeat(11)}` }), A],
+    ['an entry after the end', () => gzip(Buffer.concat([tar(good()), tar([{ name: 'package/dist/a.js', body: OTHER }])])), NO_END],
+    ['an entry after one empty block', () => gzip(Buffer.concat([...good().map(block), Buffer.alloc(512), tar([{ name: 'package/dist/a.js', body: OTHER }])])), NO_END],
+    ['no end', () => gzip(Buffer.concat(good().map(block))), NO_END],
+    ['one empty block at the end', () => gzip(Buffer.concat([...good().map(block), Buffer.alloc(512)])), NO_END],
+    ['more empty blocks at the end', () => gzip(Buffer.concat([tar(good()), END])), NO_END],
+    ['half a block at the end', () => gzip(Buffer.concat([tar(good()), Buffer.alloc(100)])), NO_END],
+    ['a second gzip member', () => Buffer.concat([gzip(tar(good())), gzip(tar([{ name: 'package/dist/a.js', body: OTHER }]))]), 'something follows the gzip data'],
+    ['bytes after the gzip data', () => Buffer.concat([gzip(tar(good())), Buffer.from('more')]), 'something follows the gzip data'],
+    ['a wrong gzip checksum', () => turned(-8, 1), 'its checksum or its length field is wrong'],
+    ['a wrong gzip length', () => turned(-4, 1), 'its checksum or its length field is wrong'],
+    ['no gzip', () => tar(good()), "it does not start as npm's gzip files do"],
   ];
   it.each(refused)('refuses %s', (_what, tgz, reason) => {
     const run = checkCore(tgz());
-    expectOneFailure(run, `@llvs/mcpack: the tarball holds plain files under package/, each once, and nothing else: `);
+    expectOneFailure(run, `@llvs/mcpack: the tar is, byte for byte, what npm pack writes for the files in it: `);
     expect(run.failed[0]).toContain(reason);
     expect(run.out).toContain('not installed: a tarball was refused');
     expect(run.out).not.toContain('passed');
   });
 
-  it('takes what npm pack writes, listed folders too, and a gzip file name', () => {
-    const named = gzipSync(tar([{ name: 'package/', type: '5', mode: 0o755 }, { name: 'package/dist/', type: '5', mode: 0o755 }, ...good()]));
-    named[3] = 8;
-    const run = checkCore(Buffer.concat([named.subarray(0, 10), Buffer.from('core.tar\0'), named.subarray(10)]));
-    expect(run.failed, run.out).toEqual([]);
-    expect(run.status).toBe(0);
+  it('refuses any other byte at the start of the gzip file', () => {
+    // A file name, a comment, an extra field and a time are among them.
+    for (let at = 0; at < 10; at += 1) {
+      for (let bit = 1; bit < 256; bit *= 2) expect(readTarball(turned(at, bit)).problems, `byte ${at}, bit ${bit}`).toHaveLength(1);
+    }
+  });
+
+  it('refuses any other byte in a header, in the padding or at the end', () => {
+    const files: Entry[] = [
+      { name: 'b.js', prefix: `package/dist/${'a'.repeat(90)}`, body: 'x'.repeat(513), mode: 0o755 },
+      { name: 'package/dist/c.js', body: '' },
+      { name: 'package/package.json', body: '{}' },
+    ];
+    const honest = tar(files);
+    const read = (bytes: Buffer): string | undefined => {
+      const { entries, problems } = readTarball(gzip(bytes));
+      return problems.length > 0 ? undefined : JSON.stringify([...entries].map(([path, { mode, bytes: body }]) => [path, mode, body.toString('latin1')]));
+    };
+    const before = read(honest);
+    expect(before).toBeDefined();
+
+    const wrong: string[] = [];
+    let tried = 0;
+    let start = 0;
+    const tryAll = (from: number, to: number, header?: number): void => {
+      for (let at = from; at < to; at += 1) {
+        for (const bits of [0x01, 0x80, 0xff]) {
+          const other = Buffer.from(honest);
+          other[at]! ^= bits;
+          tried += 1;
+          if (read(other) !== undefined) wrong.push(`byte ${at} ^ ${bits}`);
+          if (header === undefined || (at >= header + 148 && at < header + 156)) continue;
+          // With the checksum made right for it, another path, mode or size may pass, but not unseen.
+          sign(other.subarray(header, header + 512));
+          if (read(other) === before) wrong.push(`byte ${at} ^ ${bits}, signed`);
+        }
+      }
+    };
+    for (const file of files) {
+      const body = start + 512 + file.body!.length;
+      const next = start + block(file).length;
+      tryAll(start, start + 512, start);
+      tryAll(body, next);
+      start = next;
+    }
+    tryAll(start, honest.length);
+    expect(wrong).toEqual([]);
+    expect(tried).toBe(3 * (honest.length - 515));
+  });
+
+  /** Pack these files with the real npm, as a package's `dist`, and read the result. */
+  function npmPacks(files: Record<string, string>, executable: string[] = []): ReturnType<typeof readTarball> {
+    const root = tempDir();
+    write(root, { 'package.json': '{"name":"a","version":"1.0.0","files":["dist"]}', 'README.md': '# A\n', ...files });
+    for (const name of executable) chmodSync(join(root, name), 0o755);
+    const run = spawnSync('npm', ['pack', '--ignore-scripts', '--offline', '--cache', tempDir()], { cwd: root, encoding: 'utf8' });
+    expect(run.status, run.stderr).toBe(0);
+    return readTarball(readFileSync(join(root, 'a-1.0.0.tgz')));
+  }
+
+  it('takes what npm pack writes', () => {
+    const files: Record<string, string> = { 'dist/run.js': '#!/usr/bin/env node\n', 'dist/empty.js': '' };
+    for (const size of [511, 512, 513]) files[`dist/size-${size}.js`] = 'x'.repeat(size);
+    // Whole paths of 99 and 100 bytes, a name of 100, and folders of up to 156, where the cut moves.
+    for (const length of [81, 82, 120]) files[`dist/${'a'.repeat(length)}/b.js`] = `${length}`;
+    files[`dist/${'n'.repeat(97)}.js`] = 'a name of 100';
+    for (const length of [70, 71, 72]) files[`dist/${'a'.repeat(71)}/${'b'.repeat(length)}/c.js`] = `${length}`;
+    // Names whose order isn't the plain one.
+    for (const name of ['a-b.js', 'a_b.js', 'ab.js', 'A.d.ts', 'a10.js', 'a2.js', 'B.js', 'b/a.js', 'a/b.js', 'y-z/index.js', 'yz/Index.js', 'y/index.js', 'noext']) files[`dist/x/${name}`] = name;
+    const { entries, problems } = npmPacks(files, ['dist/run.js']);
+    expect(problems).toEqual([]);
+    const read = Object.fromEntries([...entries].map(([path, { bytes }]) => [path, bytes.toString()]));
+    expect(read).toMatchObject(files);
+    expect(Object.keys(read)).toHaveLength(Object.keys(files).length + 2);
+    expect([entries.get('dist/run.js')!.mode, entries.get('dist/empty.js')!.mode]).toEqual([0o755, 0o644]);
+  });
+
+  it.each([['a name that is too long', 'n'.repeat(98)], ['a name outside plain ASCII', '\u00e9']])('says why it refuses %s', (_what, name) => {
+    expect(npmPacks({ [`dist/${name}.js`]: 'x' }).problems).toEqual([expect.stringContaining('is a pax record: npm pack writes one for a name that is too long or not plain ASCII')]);
   });
 
   it('refuses one in every mode, and among the local packs too', () => {
-    const reason = '"extra/dist/index.js" is outside package/';
+    const reason = 'in "extra/dist/index.js", is not what npm pack writes';
     expectOneFailure(checkCore(SECOND_ROOT, RELEASE), reason);
     const local = tempDir();
     for (const [key, fixture] of Object.entries(fixtures())) {
@@ -529,6 +646,12 @@ describe('release-check: what npm does with the same file', () => {
 
   it("puts a second root's file in the place of a checked one, which is why it is refused", () => {
     expect(npmInstalls(SECOND_ROOT)['dist/index.js']).toBe(OTHER);
+  });
+
+  it('drops a file, or takes a hidden one, where it cannot read a header, which is why both are refused', () => {
+    expect(npmInstalls(added())['README.md']).toBe(fixtures().core.files['README.md']);
+    expect(npmInstalls(DROPPED)['README.md']).toBeUndefined();
+    expect(npmInstalls(SMUGGLED)['package.json']).toBe(HIDDEN);
   });
 });
 
