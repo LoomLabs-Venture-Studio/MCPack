@@ -57,7 +57,7 @@ const NAMES = ['a', 'b', 'c', 'id', 'method', 'name', 'amount', 'result', 'error
 const TEXTS = ['', 'x', 'id', 'a b', '\\\\', '\\"', '\\u0000', '\\/', '{', '}]', ',', ':', '\u00fc', '\u4e2d\u6587', '\ud83d\ude00', '\\ud83d\\ude00', '\\\\ud800', '__proto__'];
 const NUMBERS = ['0', '-0', '1', '-7', '1.5', '1e3', '1E400', '9007199254740993', '123456789012345678901234567890', '0.1', '-1e-7'];
 const FORBIDDEN = ['__proto__', 'constructor', 'prototype', '\\u005f_proto__', 'c\\u006fnstructor', 'prototyp\\u0065'];
-const LONE = ['\\ud800', '\\udc00', 'x\\uDBFFx', '\\ud83d\\u0041', '\\ud83d\\ue000', '\\udbff\\udbff', '\\ud83d\\\\', '\\ude00\\ud83d', '\\ud83d\\ud83d\\ude00'];
+const LONE = ['\\ud800', '\\udc00', 'x\\uDBFFx', '\\ud83d\\u0041', '\\ud83d\\ue000', '\\udbff\\udbff', '\\ud83d\\\\', '\\ude00\\ud83d', '\\udc00\\udc00', '\\ud83d\\ud83d\\ude00'];
 
 export function json(r: Random, depth = 0): Json {
   const kind = r.int(depth > 4 ? 3 : 5);
