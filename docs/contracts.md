@@ -927,7 +927,7 @@ interface ToolRule {
 - MCP-reserved keys (rule 4): the upstream hop's own `io.modelcontextprotocol/serverInfo`, `related-task` and the rest; the SDK sets the outer hop's own;
 - **host-action keys:** a key whose last non-empty `/`-separated segment, lowercased, is `www_authenticate` or `www-authenticate`, a bare `www_authenticate` included; trailing slashes are skipped, so `x/www_authenticate/` and `a/b/www-authenticate//` are removed too. Some hosts start an authorization flow on `mcp/www_authenticate`. This list is [DOCUMENTED] and only grows.
 
-`structuredContent` is the tool's data and is untouched. A result with nothing to remove is returned as the same object, and a `_meta` left with no key stays `{}`. MCPack adds nothing to a result's `_meta` and records nothing about it. Whether a result is MCPack's own failure (§6.3, "What is no answer") is read before the filter, so a tool's text that looks like a gate failure is still the tool's answer. This is not a screen: a tool can still put any value in its text; removing a key only stops a host's action on it.
+`structuredContent` is the tool's data and is untouched (but a reply from an HTTP upstream that repeats a credential or the session ID is withheld whole; [proxy mode](proxy.md#the-credential-file)). A result with nothing to remove is returned as the same object, and a `_meta` left with no key stays `{}`. MCPack adds nothing to a result's `_meta` and records nothing about it. Whether a result is MCPack's own failure (§6.3, "What is no answer") is read before the filter, so a tool's text that looks like a gate failure is still the tool's answer. This is not a screen: a tool can still put any value in its text; removing a key only stops a host's action on it.
 
 **What the record says [PUBLIC, STABLE].** `CallerEvidenceRecord.meta` (`MetaEvidence`, §9.1) is the gate's account of the request's `_meta`, per evidence profile (enforced where every record is committed):
 
@@ -1843,7 +1843,9 @@ Unknown configuration keys are refused at startup.
 
 ### 13.1 `handle.metrics()` **[PUBLIC, STABLE]**
 
-`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20; `v` stays `1`:
+`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20, and `upstream` in Phase 21; `v` stays `1`:
+
+`upstream` is `null` except for a proxy gate with an HTTP upstream. There it holds counts since this copy started: `answered` (calls with the tool's own answer, a withheld one included), `refused` (an HTTP status from 400 to 499), `notSent`, `unknown` (every other call without an answer), `sessions` (opened, the first included) and `withheld` (messages that repeated a credential or the session ID). The first four count each `tools/call` once; a call the gate cancelled is `unknown` if it was sent and `notSent` if not.
 
 <!-- contract: MCPackMetrics members: clock.recordsLost duties -->
 ```ts
@@ -1941,6 +1943,8 @@ MCPack writes operator lines to stderr, each starting `MCPack: `. Software shoul
 | A kept file that can't be read while the gate runs, once, and once when it can be again | `MCPack: warning: journal.kept can't be read (EIO), and evidence the sink hasn't acknowledged is read from it. Nothing after that evidence is sent until it can be read; the gate tries again every few seconds and says when it goes on. …`, then `MCPack: journal.kept can be read again; sending evidence goes on.` |
 | Another record under a number the file sink holds, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence holds another record with evidenceSeq 61 than the journal has, so it stored and acknowledged nothing of this batch: the journal's evidence went back (an accepted truncation, a restored backup or a new journal), and its new records reuse numbers the sink's files hold. The evidence stays in the journal, and calls go on until the buffer is full. Stop every copy, move that directory aside and keep it, then start again: see docs/evidence.md, "Accepting the loss".` (once, until the text changes or the sink acknowledges something again; `sinkFailures` counts every try) |
 | A record the file sink should hold is in none of its files, at run time | `MCPack: the evidence file sink in /var/lib/mcpack/payments/evidence can't tell whether it held the journal's record with evidenceSeq 61: its files go past that number, but none has the record, so it stored and acknowledged nothing of this batch. If old evidence files were moved away, put the one with that record back until the sink has caught up. If the journal's evidence went back (…), see docs/evidence.md, "Accepting the loss".` (as above) |
+
+For an HTTP upstream, the lines in [proxy mode](proxy.md#operator-lines) are part of v1 too.
 
 The kept file is compaction's replaced journal, `journal.kept`; `journal.md` says what to do about each of its lines.
 
@@ -2557,7 +2561,7 @@ The two closes:
 - **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs. That is safe for a sink that conforms to rule 3 (§9.4): one that is idempotent against what its storage holds now, across instances open at the same time, including writes that overlap. MCPack's file sink is protected across processes by the drain's lock, not by itself (within one process its instances take turns, for the evidence files and for the checkpoint file), so it is not safe in this one case: a local write, or a checkpoint append to its `checkpoints.jsonl`, that hangs past this bound while another copy appends to the same files. A cross-process lock for the file sink is planned.
 - **The backend:**
   - proxy mode stops a stdio upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL`;
-  - proxy mode with an HTTP upstream (not switched on yet) destroys every open connection of every session at once, and gives up a new session that was being opened. If the server gave a session ID, it then sends one `DELETE` for the current session, waits at most 2,000 ms and ignores the answer. That is less than the 4,000 ms below;
+  - proxy mode with an HTTP upstream destroys every open connection of every session at once, and gives up a new session that was being opened. If the server gave a session ID, it then sends one `DELETE` for the current session, waits at most 2,000 ms and ignores the answer. That is less than the 4,000 ms below;
   - wrap mode closes the in-memory client;
   - build mode has nothing to close.
 

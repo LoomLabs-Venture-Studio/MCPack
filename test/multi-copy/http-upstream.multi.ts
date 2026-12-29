@@ -36,7 +36,7 @@ const { config, keys } = JSON.parse(process.argv[3]);
 const ring = (hex) => ({ active: { id: hex.id, key: Uint8Array.from(Buffer.from(hex.key, 'hex')) }, retired: [] });
 config.keys = Object.fromEntries(Object.entries(keys).map(([purpose, key]) => [purpose, ring(key)]));
 try {
-  await startProxy(config, { httpUpstreams: true, journalIo: { allowTmpfsForTests: true } });
+  await startProxy(config, { journalIo: { allowTmpfsForTests: true } });
   console.log('ready');
   setInterval(() => {}, 1000);
 } catch (error) {

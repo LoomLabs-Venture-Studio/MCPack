@@ -1,6 +1,6 @@
 /**
  * The backend over HTTP (21B PR 6; contracts draft §2.6, §2.7, §3, §5.4, §5.5, §7): HU-O1, HU-L1, HU-F1, HU-M1 and
- * HU-V1 of §8.2. Every gate here is reached through the internal option that no public entry passes.
+ * HU-V1 of §8.2. The gates here are reached through `startProxy`, `createMCPackProxy`'s own way in, with its test seams.
  */
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
@@ -24,7 +24,7 @@ import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
 import { manifestToolEntry, loadManifest } from '../src/manifest/manifest.js';
 import { configFingerprint, fingerprintInput, upstreamBinding } from '../src/manifest/fingerprint.js';
-import { HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, createMCPackProxy, readUpstreams, startProxy } from '../src/proxy.js';
+import { PROXY_PEER_MISSING, readUpstreams, startProxy } from '../src/proxy.js';
 import { PROXY_CONFIG_KEYS, servingSurface, startAssembled } from '../src/serve.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { UpstreamHttpTransport } from '../src/transport/upstream-http.js';
@@ -149,7 +149,7 @@ const proxyConfig = (upstream: Record<string, unknown>, extra: Record<string, un
   ({ allowAll: true, upstreams: [upstream], ...extra }) as unknown as MCPackProxyConfig;
 
 async function start(upstream: Record<string, unknown>, extra: Record<string, unknown> = {}): Promise<MCPackServer> {
-  const surface = await startProxy(proxyConfig(upstream, extra), { httpUpstreams: true, enforceIo: HEALTHY_IO });
+  const surface = await startProxy(proxyConfig(upstream, extra), { enforceIo: HEALTHY_IO });
   cleanups.push(() => surface.handle.destroy());
   return surface;
 }
@@ -183,17 +183,6 @@ const textOf = (result: unknown): string => {
   const first = (result as CallToolResult).content[0];
   return first?.type === 'text' ? first.text : '';
 };
-
-// ─── The public entries ────────────────────────────────────────────────────────
-
-describe('the public entries (AC2)', () => {
-  it('refuse an HTTP upstream with the same text as before, and open no connection to it', async () => {
-    const upstream = await server();
-    const config = proxyConfig(entry(upstream.url));
-    for (const run of [createMCPackProxy(config), startProxy(config)]) expect(await refusal(run)).toBe(HTTP_UPSTREAM_REFUSED);
-    expect(upstream.received).toEqual([]);
-  });
-});
 
 // ─── HU-O1 ─────────────────────────────────────────────────────────────────────
 
@@ -378,7 +367,7 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
 
   it('an inherited scheme is not sent', async () => {
     const upstream = await server({ 'tools/list': listOf(tool('ok')) });
-    const read = readUpstreams([entry(upstream.url, { secretHeaders: { Authorization: { file: token } } })], { http: true }) as HttpUpstream;
+    const read = readUpstreams([entry(upstream.url, { secretHeaders: { Authorization: { file: token } } })]) as HttpUpstream;
     const readFiles = readHttpUpstreamFiles(read);
     Object.defineProperty(Object.prototype, 'scheme', { value: 'MARKER-inherited', configurable: true });
     try {
@@ -442,7 +431,7 @@ describe('HU-L1: the startup refusals (§2.7)', () => {
 
   it('without the client package, nothing is connected', async () => {
     const upstream = await server();
-    const read = readUpstreams([entry(upstream.url)], { http: true }) as HttpUpstream;
+    const read = readUpstreams([entry(upstream.url)]) as HttpUpstream;
     const run = createHttpBackend(read, readHttpUpstreamFiles(read), {
       identity: { name: 'n', version: '1' },
       peerMissing: PROXY_PEER_MISSING,
@@ -631,7 +620,7 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
  * login (test/http-enforce.test.ts has those).
  */
 async function enforced(url: string, extra: Record<string, unknown>, internal: Record<string, unknown>) {
-  const read = readUpstreams([entry(url)], { http: true }) as HttpUpstream;
+  const read = readUpstreams([entry(url)]) as HttpUpstream;
   const readFiles = readHttpUpstreamFiles(read);
   const proxied = await createHttpBackend(read, readFiles, { identity: { name: 'mcpack-proxy', version: '0.0.0' }, peerMissing: PROXY_PEER_MISSING });
   cleanups.push(() => proxied.backend.close?.());

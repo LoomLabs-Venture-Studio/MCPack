@@ -318,6 +318,8 @@ const OPTIONS = {
   env: { type: 'string', multiple: true },
   'timeout-ms': { type: 'string' },
   tools: { type: 'string' },
+  /** `manifest pins` from a URL isn't built (21B PR 10): taken only to say so. */
+  url: { type: 'string' },
   'gate-user': { type: 'string' },
   'policy-root': { type: 'string' },
   journal: { type: 'string' },
@@ -400,7 +402,7 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
     {
       operand: null,
       afterTerminator: true,
-      options: ['upstream', 'env', 'timeout-ms', 'tools', 'json'],
+      options: ['upstream', 'env', 'timeout-ms', 'tools', 'url', 'json'],
       required: new Map([['upstream', 'the upstream the tools are pinned under (local, wrap or the proxy upstream\'s ID)']]),
       run: (_operand, v, ctx, command) => manifestPins(v, command, ctx),
     },
@@ -541,6 +543,10 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
 
 /** `manifest pins`'s own usage rules: one form, then each value's (none is repeated in a message). */
 function pinsUsage(values: Values, command: readonly string[] | undefined): string | undefined {
+  // Never the value: a URL may hold a credential.
+  if (values.url !== undefined) {
+    return "manifest pins can't read a server's tools from a URL yet; save the array of tools from its tools/list to a file and use --tools, or start the gate and paste the entries it prints";
+  }
   if (values.tools !== undefined) {
     if (command !== undefined) return '--tools and a command after -- are the two forms of manifest pins; give one of them';
     for (const option of ['env', 'timeout-ms'] as const) {

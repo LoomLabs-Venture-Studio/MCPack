@@ -38,6 +38,7 @@ import { createQuotas, createTurns } from '../src/pipeline/reserve.js';
 import type { WindowRecord } from '../src/pipeline/rolling.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { createProxyBackend, readUpstreams } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
 import type { ToolDefinition } from '../src/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -164,7 +165,7 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
   let invoked = 0;
   const upstream =
     answer === undefined
-      ? await createProxyBackend(readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, `--hang=${TOOL}`] }]))
+      ? await createProxyBackend((readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, `--hang=${TOOL}`] }]) as ProxyUpstream))
       : { backend: { call: () => ((invoked += 1), answer()) }, toolDefinitions: [{ name: TOOL, description: 'Refund an invoice', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[] };
   cleanups.push(() => ('transport' in upstream ? upstream.backend.close?.() : undefined));
   const roles = snapshotRoleConfig({ agent: { tools: [TOOL] }, finance: { tools: [] }, ops: { tools: [] } }, [TOOL], { mode: 'enforce', allowAll: false });

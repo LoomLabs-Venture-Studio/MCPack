@@ -1737,6 +1737,19 @@ describe('BIN-8: manifest pins', () => {
   });
 });
 
+describe('manifest pins from a URL (21B PR 10, not in this release)', () => {
+  it.each([
+    [['--url', 'https://user:SENTINEL@example.com/mcp?token=SENTINEL']],
+    [['--url', 'https://example.com/mcp', '--', 'SENTINEL']],
+  ])('is refused as a usage error, repeating nothing typed', async (args) => {
+    const run = await cli(['manifest', 'pins', '--upstream', 'remote', ...args]);
+    expect(run).toMatchObject({ code: MCPACK_EXIT.usage, stdout: '' });
+    expect(run.stderr).toContain("manifest pins can't read a server's tools from a URL yet");
+    expect(run.stderr).toContain("save the array of tools from its tools/list to a file");
+    expect(run.stderr).not.toContain('SENTINEL');
+  });
+});
+
 describe('BIN-8: manifest pins --tools', () => {
   const DEFINITIONS = TOOLS.map(({ handler: _h, ...definition }) => definition);
 

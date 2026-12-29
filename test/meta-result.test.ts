@@ -26,6 +26,7 @@ import { createMCPackProxy, createMCPackServer, mcpack } from '../src/index.js';
 import { SDK_RESERVED_META_KEYS } from '../src/meta/keys.js';
 import { filterResultMeta, HOST_ACTION_META_NAMES, isHostActionMetaKey, isRemovedResultMetaKey } from '../src/meta/result.js';
 import { createProxyBackend, readUpstreams } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { PROXY_CONFIG_KEYS, servingSurface, startAssembled } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -465,7 +466,7 @@ async function deploy(kind: Kind, mode: GateMode): Promise<Deployment> {
   let backend: ClientBackend & { readonly upstream?: { readonly id: string } };
   if (kind === 'build') backend = { ...createBuildBackend(buildTools(calls)), serverInfo: { name: 'meta-result', version: '1.0.0' } };
   else if (kind === 'wrap') backend = await createWrapBackend(wrappedServer(calls));
-  else backend = await createProxyBackend(readUpstreams([proxyUpstream()]));
+  else backend = await createProxyBackend((readUpstreams([proxyUpstream()]) as ProxyUpstream));
   const close = backend.backend.close;
   if (close !== undefined) cleanups.push(() => close());
   const names = backend.toolDefinitions.map((tool) => tool.name);
