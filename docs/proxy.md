@@ -1,16 +1,16 @@
 # Proxy mode (v2.0)
 
-Proxy mode puts MCPack in front of an MCP server you start as a command: a server written in another language, one you installed from a registry, or any server you don't want to change. MCPack starts it as a child process, speaks MCP with it over its stdin and stdout, lists its tools once at startup, and serves them to your agents through the same gate as build and wrap mode: verified callers, roles, `search_tools`, `call_tool` and, with a rulebook, plans and holds.
+Proxy mode puts MCPack in front of an MCP server you start as a command, or one you reach by URL (a [remote tool server](#a-remote-tool-server)): a server written in another language, one you installed from a registry, or any server you don't want to change. A command MCPack starts as a child process, speaking MCP with it over its stdin and stdout; it lists the tools once at startup, and serves them to your agents through the same gate as build and wrap mode: verified callers, roles, `search_tools`, `call_tool` and, with a rulebook, plans and holds.
 
 | Mode | Entry point | Your tools come from |
 |---|---|---|
 | Build | `createMCPackServer(config)` | Handlers you write in `config.tools` |
 | Wrap | `mcpack(server, config)` | An SDK 2.x `Server` or `McpServer` in your own process |
-| Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command (`config.upstreams`) |
+| Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command, or one at a URL (`config.upstreams`) |
 
 Wrap and proxy mode serve only the server's **tools**. Its resources, prompts, completions, logging and instructions are not passed on to your agents. When the server declares any of them (or sends instructions), MCPack says so once at startup, in one line on stderr that names them and repeats nothing the server wrote, for example `MCPack: upstream "tracker" also offers resources and instructions; MCPack serves only its tools.` (`the wrapped server` in wrap mode). No line means it declares none of these.
 
-> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. A rulebook or a risk engine needs a manifest and a journal (see [With a rulebook](#with-a-rulebook)).
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one upstream in this release. A rulebook or a risk engine needs a manifest and a journal (see [With a rulebook](#with-a-rulebook)).
 
 ## Configuration
 
@@ -44,7 +44,7 @@ await serveStdio();
 | Entry key | What it is |
 |---|---|
 | `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. Evidence records about the upstream's tools carry it as `upstream`. |
-| `transport` | `'stdio'`. Required, so an entry reads the same when HTTP upstreams arrive. |
+| `transport` | `'stdio'`. A [remote server](#a-remote-tool-server) is `'http'` and has other keys. |
 | `command` | The program to run, without a shell. A name is looked up on `PATH`; otherwise give a path. |
 | `args` | Optional. Strings, passed exactly as written: nothing is expanded or interpreted. |
 | `env` | Optional. Names of variables to copy from MCPack's own environment (below). |
@@ -105,6 +105,154 @@ MCPack: ended 2 call holds, 1 plan: the tool server's address or credential chan
 
 What approvers and agents see is in [approvals](approvals.md#when-the-tool-server-changes).
 
+## A remote tool server
+
+Instead of a command, an upstream can be an MCP server that you reach by an `https://` URL:
+
+```ts
+upstreams: [{ id: 'billing', transport: 'http', url: 'https://mcp.example.com/mcp', /* ... */ }]
+```
+
+MCPack doesn't start it, and everything behind the gate stays as it is: roles, plans, holds, evidence, tool pins, watch and enforce mode. **MCPack can't see what a remote server runs, or notice when it changes what a tool does.** Tool names, descriptions and input schemas are compared at startup and at each new session, not in between, and a changed output schema, title or annotation isn't noticed at all. With a stdio upstream you control the code on disk; with a remote server somebody else may.
+
+### A watch example
+
+Watch mode (no `enforce`) blocks nothing on risk. It is the way to try a server first:
+
+```js
+import { createMCPackProxy } from '@llvs/mcpack';
+
+const { serveStdio } = await createMCPackProxy({
+  roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] } },
+  defaultRole: 'agent',
+  upstreams: [{
+    id: 'billing',
+    transport: 'http',
+    url: 'https://mcp.example.com/mcp',
+    headers: { 'X-Org-Id': 'acme' },
+    secretHeaders: { Authorization: { scheme: 'Bearer', file: '/home/me/.config/mcpack/billing-token' } },
+  }],
+});
+
+await serveStdio();
+```
+
+In watch mode the agent usually runs as the same user as the gate, so it can read the credential file.
+
+### An enforce example
+
+Set up the accounts, the private directory, the keys, the manifest and the launcher as in [enforce mode](enforce-mode.md#the-reference-layout). Then the gate is:
+
+```js
+import { readFileSync } from 'node:fs';
+import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
+
+const priv = '/srv/mcpack-gate/private';
+const { serveStdio } = await createMCPackProxy({
+  roles: { agent: { tools: ['lookup_invoice', 'issue_refund'] }, finance: { tools: [] } },
+  defaultRole: 'agent',
+  upstreams: [{
+    id: 'billing',
+    transport: 'http',
+    url: 'https://mcp.example.com/mcp',
+    headers: { 'X-Org-Id': 'acme' },
+    secretHeaders: { Authorization: { scheme: 'Bearer', file: `${priv}/billing-token` } },
+  }],
+  manifest: { file: `${priv}/manifest.json`, hash: readFileSync('/opt/mcpack-gate/manifest.sha384', 'utf8').trim() },
+  keys: fileKeyProvider({ path: `${priv}/keys.json` }),
+  journal: { dir: `${priv}/journal` },
+  enforce: {
+    launcher: {
+      wrapper: '/usr/local/sbin/mcpack-gate-launcher',
+      cwd: '/srv/mcpack-gate',
+      command: ['/opt/mcpack-node/bin/node', '/opt/mcpack-gate/gate.mjs'],
+      env: { PATH: '/opt/mcpack-node/bin:/usr/bin:/bin', HOME: '/srv/mcpack-gate' },
+    },
+    declaration: {
+      noAgentRunsAsGateUser: true,
+      agentCannotBecomeGateUser: true,
+      startedOnlyThroughLauncher: true,
+      toolsCannotActAsGateUser: true,
+      approvalsFromElsewhere: true,
+    },
+  },
+});
+
+await serveStdio();
+```
+
+No `upstreamCode` is needed: MCPack starts no program. Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, start with `"tools": []` and paste the entries the first refusal prints ([tool pins](manifest.md#tool-pins)); `mcpack manifest pins` can't read a URL yet.
+
+### The entry
+
+| Key | What it is |
+|---|---|
+| `id` | As a stdio upstream's: it names the server in evidence records, pins and refusals. |
+| `transport` | `'http'`. |
+| `url` | An `https://` URL, on this machine too, of at most 2,048 visible ASCII characters. No user name, password or `#`. It isn't private: **never put a credential in it.** MCPack refuses common credential names in the query, but can't recognise an unusual name, or a credential in the path. |
+| `headers` | Optional. Up to 16 request headers that aren't secret. A name that looks like a credential is refused; one MCPack or HTTP sets itself (`Host`, `Content-Type`, `Mcp-*`, `Proxy-*` and the like) too. |
+| `secretHeaders` | Optional. Up to 8 headers, each `{ file, scheme? }`: MCPack sends the file's content, after the scheme and a space if given. A plain object only. POSIX only. |
+| `caFile` | Optional. A PEM file of 1 to 16 CA certificates. **It replaces** Node's public list for this server. Owned by root or the gate's user (root's in enforce mode), not writable by group or others. |
+| `idleTimeoutMs` | Optional. The longest silence while waiting for an answer: 1,000 to 3,600,000, default 300,000. A tool that works longer without sending anything needs more. |
+
+**The connection.** TLS 1.2 or 1.3, with a fixed list of forward-secret ciphers, always verified, whatever the environment says. Each request is one POST on a connection of its own, sent at most once. No redirect is followed, no proxy is used, no cookie is kept, and nothing is retried. The protocol versions are 2025-06-18 and 2025-03-26. A server behind a load balancer that needs a cookie to find its session won't work, and a network that requires a proxy isn't supported (a company proxy that signs with its own CA works if `caFile` names that CA; it then sees the credential and every call). On Node 22.23.3 a certificate for the literal address `::1` is refused; use `127.0.0.1`.
+
+**The limits of the trust.** There is no certificate pinning: a public certificate authority that issues a certificate for the server's host wrongly is trusted. `caFile` narrows that for a private server.
+
+### The credential file
+
+One file for each secret header, holding **only the credential**: its type (`Bearer`, `Token`) goes in `scheme`. Make it the gate user's, mode 600, not a link, in a directory nobody else can write (in enforce mode every directory above it is checked). Only the gate's user should be able to read it: in enforce mode that keeps the agent away from it. It is 8 to 4,096 bytes of printable ASCII without a space at either end; one trailing line break is removed. It is read once, at startup, so a new credential needs a restart. Use a random credential of at least 128 bits.
+
+**Where it goes and where it doesn't.** MCPack adds it to a request only for the configured URL, after the server's certificate has been verified. It is in no error, line, metric, evidence record or journal entry, and the secret headers and the session ID are added too late for `NODE_DEBUG` to print. Whoever can set the gate's environment or command line can still record what it sends and receives (`--tls-keylog`, Node's debugging options, a debugger); enforce mode fixes both. A heap dump of the gate shows the credential, as it shows the deployment keys.
+
+**When the server repeats it.** Every message from the server is searched for the exact value of each credential and of the session ID. A reply that holds one is withheld whole, the agent is told not to call again, and one line says so. **The search finds only the exact value:** a server that encodes, splits or reverses it, prints it as a JSON number, or prints the decoded name and password of a `Basic` credential gets past it. Such a server has had the credential all along, but the agent then has it too.
+
+### When the server or the credential changes
+
+Waiting approvals and open plans are bound to the URL, the plain headers, and each secret header's name, scheme and value. A start with any of them changed ends them before anything is served ([below](#when-the-tool-server-or-its-credential-changes)); a new key for the same account does too, so settle what is waiting first. The path of a credential file, the CA file and `idleTimeoutMs` end nothing. With a journal, every such change also needs a higher `deployment.generation`. To change a credential: write the new file, raise `deployment.generation`, update `config.manifest.hash`, restart. If the service accepts two credentials at once no call fails; if the old one is revoked first, running copies get HTTP 401. A gate without a journal or keys has none of these checks: two such copies can run with different credentials, and nothing notices.
+
+### Sessions
+
+MCPack holds one session for each copy of the gate, and every caller of the gate shares it, so **use servers whose actions depend only on each call's arguments and the credential**: a server that remembers a chosen workspace lets one caller's call change what another's does.
+
+- A 404, or a 400, to a call on a session with an ID ends that session. That call is never sent again: its outcome is unknown. The next call opens a new session, at most once a second, and calls that arrive meanwhile wait for it. A 400 ends a session at most once a minute, since a server may send 400 for other reasons.
+- The new session's tool list must match the one at startup. If it doesn't, every call is refused as never sent until a restart.
+- A server that limits sessions for one credential sees one for each copy. A copy that stops sends one `DELETE`; one that crashes leaves its session until the server expires it. Each enforce start also makes the two login attempts, without the real credential.
+
+### What happens to a call
+
+| What happened | The call | The caller reads |
+|---|---|---|
+| Nothing was written to the server (down, bad certificate, no session) | **Not sent**: usage given back | `... nothing was sent ...` |
+| The tool answered, errors included | Answered | The tool's result |
+| Any other HTTP status (401, 429, 500, a redirect), a lost connection, a reply MCPack can't use | **Unknown**: it may have run. A tool with side effects stays uncertain for an operator | `... may have run ...` |
+
+`handle.metrics().upstream` counts them: `answered`, `refused` (HTTP 400 to 499), `notSent`, `unknown`, `sessions` and `withheld`. A call the gate cancelled is `unknown` if it was sent and `notSent` if not. Each call in progress can take up to 10 MiB for its answer.
+
+### Operator lines
+
+On stderr. The first two lines belong to enforce mode and are printed at startup ([enforce mode](enforce-mode.md#a-remote-tool-server)). The rest appear in both modes, when the state changes, at most once a minute for each kind.
+
+| Line | What it means, and what to do |
+|---|---|
+| `upstream "<id>" is a remote server: MCPack can't see what code it runs, ...` | A reminder. Nothing to do. |
+| `upstream "<id>" didn't refuse a request ...: an agent that can reach it may be able to go around the gate.` | The server let in a login with no or a wrong credential. Fix the server, or make sure the agent can't reach it. |
+| `upstream "<id>" can't be reached (<code>); calls are answered as not sent until it can.` | Name lookup, the connection or the 10 s limit failed. Check the server and the network. |
+| `upstream "<id>" has a certificate MCPack doesn't trust (<code>); calls are answered as not sent.` | Expired, another name or an unknown CA. Fix the certificate, or name the private CA in `caFile`. |
+| `upstream "<id>" now answers from this machine, where its login wasn't confirmed; ...` | The name now leads here. Check who changed it; restart if it is right, so the login test runs here. |
+| `upstream "<id>" refuses MCPack's credential (HTTP <status>).` | Expired or revoked. Change it as above. Calls since then may have used up their limits. |
+| `upstream "<id>" answers again.` | Follows a line that said it doesn't. |
+| `upstream "<id>" ended the session (HTTP <status>); a new one is open.` | Normal for a server that expires sessions. |
+| `upstream "<id>" could not open a new session (...); calls are answered as not sent until it can.` | As for the lines above, for the new session. |
+| `upstream "<id>" now lists other tools than at startup; every call is refused until a restart. ...` | Review the server's tools, update the manifest, restart. |
+| `upstream "<id>" repeated MCPack's credential or session ID in a reply; the reply was withheld. ...` | Change the credential, and ask the server's owner to stop printing it. |
+
+A remote server's own logs aren't on the gate's stderr.
+
+### Startup refusals
+
+A start that can't reach or verify the server, gets 401, 403 or a redirect, can't complete `initialize`, or can't read the whole tool list is refused with `MCPack: upstream "<id>" ...`, which names Node's error code or the HTTP status and never the URL, a header or the server's words. It all has 30 s. A refusal of the entry itself names the key, never the value.
+
 ## With a rulebook
 
 Proxy mode keeps plans, holds and approvals in [the journal](journal.md), as build and wrap mode do. A deployment with a rulebook or a `riskEngine` needs `journal.dir`, the deployment keys and a [manifest](manifest.md): the rulebook goes in the manifest (an inline `config.rulebook` is refused in enforce mode), and the manifest pins the upstream's tools under its `id`. When an upstream upgrade changes a tool's input schema or description, startup stops with the entry to review and paste ([tool pins](manifest.md#tool-pins)). Without `journal.dir`:
@@ -131,8 +279,7 @@ Checked before anything is started:
 | No `upstreams` | `MCPack: proxy mode needs config.upstreams, holding exactly one upstream: [{ id, transport: 'stdio', command }].` |
 | Not an array | `MCPack: config.upstreams must be an array holding exactly one upstream, but it is …` |
 | None, or more than one | `MCPack: config.upstreams must hold exactly one upstream, but it is empty; several upstreams arrive in v2.x.` (or `holds N`) |
-| `transport: 'http'` | `MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.` |
-| Another transport | `MCPack: config.upstreams[0].transport must be 'stdio', but it is …` |
+| Another transport | `MCPack: config.upstreams[0].transport must be 'stdio' or 'http', but it is …` |
 | An unknown entry key | `MCPack: config.upstreams[0] has the unknown key "…"; it accepts "id", "transport", "command", "args", "env", "cwd", "secretFiles".` |
 | A bad `id` | `MCPack: config.upstreams[0].id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".` |
 | An empty `command` | `MCPack: config.upstreams[0].command must be a non-empty string without NUL characters.` |
@@ -152,7 +299,8 @@ After the upstream started (it is stopped before the promise rejects):
 
 ## Not in this release
 
-- Several upstreams behind one MCPack (planned for v2.x), and HTTP upstreams.
+- Several upstreams behind one MCPack (planned for v2.x).
+- For a remote server: sign-in with a consent screen (OAuth), certificate pinning, a proxy, and `mcpack manifest pins` from a URL.
 - Restarting an upstream that exits; signalling its whole process group.
 - An explicit startup timeout, an option to separate the upstream's stderr, and upstreams that serve only protocol 2026-07-28.
 - An upstream's answer after a handler timeout: a wrap or proxy call past its tool's handler timeout stays uncertain for an operator to settle, because the SDK cancels the request and drops any late answer.

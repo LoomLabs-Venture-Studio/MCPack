@@ -176,7 +176,7 @@ describe('the type and the public entries (AC1, AC2)', () => {
     expect(seams.opened).toEqual([]);
   });
 
-  it('the internal option gives a frozen copy with the URL normalised and empty header objects as not given', () => {
+  it('the reading gives a frozen copy with the URL normalised and empty header objects as not given', () => {
     const upstream = parsed({ url: 'HTTPS://Tools.Example.com:443/a%20b', headers: {}, secretHeaders: {} });
     expect(upstream).toEqual({ id: 'remote', transport: 'http', url: 'https://tools.example.com/a%20b', headers: [], secretHeaders: [], idleTimeoutMs: 300_000 });
     expect(Object.isFrozen(upstream)).toBe(true);

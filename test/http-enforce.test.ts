@@ -1,6 +1,6 @@
 /**
  * Enforce mode for a remote tool server (21B PR 8; contracts draft §5.1 to §5.3): HU-E1 to HU-E3 of §8.2. Every gate
- * here is reached through the internal option that no public entry passes. The separate-OS-user check reads the seam's
+ * here is reached through `startProxy`, with its test seam. The separate-OS-user check reads the seam's
  * answers; the run with real accounts is CI's `separate-user` job.
  */
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
