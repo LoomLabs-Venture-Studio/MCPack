@@ -592,7 +592,7 @@ Every string that comes from the API, including hold IDs, tool names, reasons an
 | `1` | Refused or failed: an unknown hold (or not yours), a `--digest` that isn't the hold's, a decision the API refused (`already_decided`, `self_approval`, `expired`, `stale_statement`, …), an approval whose run was refused at its checks, an unsafe socket or token file, a `--journal` whose listener recorded no socket yet, the API refusing the token (401), the API unreachable or answering unexpectedly, or Windows. |
 | `2` | Usage error: no command or an unknown one, a missing or extra argument, an invalid hold ID, an unknown, repeated, empty or inapplicable option, a bad `--status` or `--limit`, more than one of `--socket`, `--journal` and `--url`, a `--url` the client refuses, or no `--token-file`. Nothing is sent. |
 
-Errors go to stderr, each line starting with `mcpack-approve: `.
+Errors go to stderr, each line starting with `mcpack-approve: `. When the API can't answer now (503), the line ends with `Try again later.`
 
 ## What MCPack records
 
