@@ -1351,6 +1351,34 @@ describe('retention and the sweep', () => {
     expect(passed).toBeGreaterThan(1);
   });
 
+  it('the proof verifier is not asked when the end passes while the request is being read', async () => {
+    const proof = testProofVerifier('confirm');
+    let pass: (() => void) | undefined;
+    const f = fixture({
+      proofVerifiers: { sync_ledger: proof.verifier },
+      wrap: (memory) =>
+        ({
+          ...around(memory, async () => undefined),
+          async get(key: string, o?: { readonly fresh?: boolean }) {
+            const found = await memory.get(key, o);
+            // The second read of the request is the verifier's own: the first only asks whether it is there.
+            if (key.startsWith('hold-request/') && pass !== undefined) pass();
+            return found;
+          },
+        }) as StateStore,
+    });
+    const { holdId } = await f.deadLetter({ tool: 'sync_ledger' });
+    f.advance(DEAD_LETTER_RETENTION_MS - 1);
+    let reads = 0;
+    pass = () => {
+      if ((reads += 1) === 2) f.advance(1);
+    };
+    const asked = proof.calls.length;
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_not_done', proofRef: 'ch_1' })).toEqual({ ok: false, reason: 'override_required' });
+    expect(reads).toBe(2);
+    expect(proof.calls).toHaveLength(asked);
+  });
+
   it('carry: a dead letter\'s operation outlives it: kept with a 10-day retention past the old 7-day record retention, settled then, and deleted with the hold\'s tombstone, its action log too', async () => {
     const proof = testProofVerifier('confirm');
     const f = fixture({ proofVerifiers: { send_batch: proof.verifier } });

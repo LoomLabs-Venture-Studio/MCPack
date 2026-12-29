@@ -703,7 +703,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const verifier = verifierOf(tool);
     if (verifier === undefined) return false;
     const stored = await storedOf(holdId, read);
-    if (stored === undefined) return undefined;
+    // The retention may have ended during that read: nothing is asked with a key that counts as deleted.
+    if (stored === undefined || deadLetterEnded(read.record, holds.now())) return undefined;
     return askProofVerifier(verifier, { tool, proofRef, idempotencyKey: stored.idempotencyKey, executionId }, opts.proofVerifierTimeoutMs);
   };
 
