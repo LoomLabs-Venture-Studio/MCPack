@@ -412,6 +412,8 @@ MCPack can't check what such a server runs, so the `upstream` check reports `dec
 MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, or whether an agent can call it without the gate. See docs/enforce-mode.md.
 ```
 
+**Its tool pins.** Run `mcpack manifest pins --url` as the gate's user ([pins from a URL](manifest.md#pins-from-a-url)), review the tools and paste the array into the manifest's `tools`. The command runs none of enforce mode's checks and no login test, and it sends the credential.
+
 **What nothing here can judge:**
 
 - which code the server runs, who controls it, and whether it changes;

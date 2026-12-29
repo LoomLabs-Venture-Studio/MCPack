@@ -21,8 +21,8 @@ const UPSTREAM_ID = /^[a-z][a-z0-9_-]{0,63}$/;
 /** The keys an HTTP upstream entry accepts. */
 const HTTP_KEYS: readonly string[] = ['id', 'transport', 'url', 'headers', 'secretHeaders', 'caFile', 'idleTimeoutMs'];
 
-const HEADERS_MAX = 16;
-const SECRET_HEADERS_MAX = 8;
+export const HEADERS_MAX = 16;
+export const SECRET_HEADERS_MAX = 8;
 const URL_MAX = 2_048;
 const PATH_MAX_BYTES = 4_096;
 const SECRET_MAX_BYTES = 4_096;
@@ -111,7 +111,7 @@ export interface HttpUpstreamFiles {
 }
 
 /** A frozen copy without a prototype, so nothing put on `Object.prototype` reads as one of its members. */
-function bare<T extends object>(members: T): Readonly<T> {
+export function bare<T extends object>(members: T): Readonly<T> {
   return Object.freeze(Object.assign(Object.create(null) as T, members));
 }
 
@@ -152,7 +152,7 @@ function plainName(name: string): string {
   return name.toLowerCase().replace(/^x[-_]/, '').replace(/[-_.]/g, '');
 }
 
-function isPath(value: unknown): value is string {
+export function isPath(value: unknown): value is string {
   return (
     typeof value === 'string' &&
     isAbsolute(value) &&
@@ -162,8 +162,7 @@ function isPath(value: unknown): value is string {
   );
 }
 
-function readUrl(value: unknown, label: string): string {
-  const at = `MCPack: ${label}.url`;
+export function readUrl(value: unknown, at: string): string {
   if (typeof value !== 'string') throw new Error(`${at} must be a string, but it is ${kindOf(value)}.`);
   const invalid = `${at} must be an absolute https:// URL of at most 2,048 visible ASCII characters, without a backslash.`;
   if (value.length > URL_MAX || !URL_CHARS.test(value)) throw new Error(invalid);
@@ -217,7 +216,7 @@ function headerEntries(value: unknown, label: string, max: number): [string, unk
 }
 
 /** The rules every header name keeps, in both options; `given` holds the lower-case names so far. */
-function checkHeaderName(name: string, index: number, label: string, given: Set<string>): void {
+export function checkHeaderName(name: string, index: number, label: string, given: Set<string>): void {
   const at = `MCPack: ${label}`;
   if (!HEADER_NAME.test(name)) throw new Error(`${at} entry ${index} is not named by a header name of 1 to 64 characters.`);
   const lower = name.toLowerCase();
@@ -228,7 +227,19 @@ function checkHeaderName(name: string, index: number, label: string, given: Set<
   given.add(lower);
 }
 
-function readSecretHeader(name: string, value: unknown, at: string): HttpUpstream['secretHeaders'][number] {
+/** A plain header's name and value: neither credential-like nor more than a header can carry. */
+export function readPlainHeader(name: string, value: unknown, at: string): HttpUpstream['headers'][number] {
+  const plain = plainName(name);
+  if (CREDENTIAL_NAMES.has(plain) || CREDENTIAL_ENDINGS.some((ending) => plain.endsWith(ending))) {
+    throw new Error(`${at} is named like a credential: the configuration isn't private. Put the value in a file and name it in secretHeaders.`);
+  }
+  if (typeof value !== 'string' || !HEADER_VALUE.test(value) || value.startsWith(' ') || value.endsWith(' ')) {
+    throw new Error(`${at} must be 1 to 1,024 printable ASCII characters, without a space at either end.`);
+  }
+  return bare({ name, value });
+}
+
+export function readSecretHeader(name: string, value: unknown, at: string): HttpUpstream['secretHeaders'][number] {
   const shape = `${at} must be { file, scheme? }.`;
   // `readOnce` and `ownKeysOnce` add the prefix themselves.
   const label = at.slice('MCPack: '.length);
@@ -259,20 +270,12 @@ export function readHttpUpstream(copy: Readonly<Record<string, unknown>>, label:
     }
   });
   const id = readUpstreamId(copy.id, label);
-  const url = readUrl(copy.url, label);
+  const url = readUrl(copy.url, `MCPack: ${label}.url`);
 
   const given = new Set<string>();
   const headers = headerEntries(copy.headers, `${label}.headers`, HEADERS_MAX).map(([name, value], i) => {
     checkHeaderName(name, i + 1, `${label}.headers`, given);
-    const at = `MCPack: ${label}.headers entry ${i + 1}`;
-    const plain = plainName(name);
-    if (CREDENTIAL_NAMES.has(plain) || CREDENTIAL_ENDINGS.some((ending) => plain.endsWith(ending))) {
-      throw new Error(`${at} is named like a credential: the configuration isn't private. Put the value in a file and name it in secretHeaders.`);
-    }
-    if (typeof value !== 'string' || !HEADER_VALUE.test(value) || value.startsWith(' ') || value.endsWith(' ')) {
-      throw new Error(`${at} must be 1 to 1,024 printable ASCII characters, without a space at either end.`);
-    }
-    return bare({ name, value });
+    return readPlainHeader(name, value, `MCPack: ${label}.headers entry ${i + 1}`);
   });
   const secretHeaders = headerEntries(copy.secretHeaders, `${label}.secretHeaders`, SECRET_HEADERS_MAX).map(([name, value], i) => {
     checkHeaderName(name, i + 1, `${label}.secretHeaders`, given);
