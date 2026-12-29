@@ -208,6 +208,35 @@ describe("RH-2: a run's answer is checked once, when it will be stored for colle
     expect(g.checked.map(({ response }) => (response.parts[0] as { text?: string }).text)).toEqual(['second']);
   });
 
+  it('a settlement that loses is made again with what was found: the hook is not asked twice', async () => {
+    const d = deployment(cleanups);
+    const g = await gateOn(d);
+    const other = await gateOn(d);
+    let tries = 0;
+    g.copy.beforeBatch(async (batch) => {
+      if (Object.keys(batch.put).some((k) => k.endsWith('.completed/completed')) && (tries += 1) === 1) await other.call('pay');
+    });
+    await g.ran('read_crm', 'completed');
+    expect([tries, g.checked.length]).toEqual([2, 1]);
+    expect(await g.session()).toMatchObject({ tools: ['pay', 'read_crm'], scores: { injection: 0.9 } });
+  });
+
+  it('an operator settles the run while its answer is checked: the answer is not stored, and nothing of it joins the session', async () => {
+    const found = later<ResponseOutput>();
+    const g = await newGate({ hook: () => found.promise });
+    const late = later<CallToolResult>();
+    g.answers(() => late.promise);
+    const id = await g.ran('pay', 'uncertain');
+    const before = await g.session();
+    late.resolve(answerOf('paid'));
+    await until(() => g.checked.length).toBe(1);
+    expect(await g.act(id, { action: 'settle_done' })).toMatchObject({ ok: true });
+    found.resolve(FOUND);
+    await g.gate.outcomesIdle();
+    expect(await g.session()).toEqual(before);
+    expect((await g.call('pay', { hold_id: id })).text).toContain('no longer kept');
+  });
+
   it('a hook that throws marks the session; one that hangs at shutdown is ended, and the answer is stored all the same', async () => {
     const g = await newGate({ hook: () => { throw new Error('no'); } });
     await g.ran('read_crm', 'completed');
