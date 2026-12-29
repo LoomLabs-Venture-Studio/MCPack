@@ -8,7 +8,7 @@
  *   a pre-release such as `2.0.0-rc.1` (`alpha`, `beta` or `rc`);
  * - the commit checked out is on `origin/main`;
  * - `@llvs/mcpack` and `@llvs/mcpack-oidc` have exactly that version.
- *   `@llvs/mcpack-embeddings` has its own numbers;
+ *   `@llvs/mcpack-embeddings` has its own numbers, always final ones;
  * - a final version isn't lower than what npm serves as `latest`;
  * - npm doesn't have every version already.
  *
@@ -17,8 +17,9 @@
  * - `dist_tag`: `latest`, or `next` for a pre-release, so that a pre-release
  *   never reaches a user who didn't ask for one;
  * - `files`: the tarballs to stage, by the names `npm pack` gives them. A
- *   package whose version npm has already is left out (it can't be replaced),
- *   and so is a final version of the adapter in a pre-release.
+ *   package whose version npm has already is left out: it can't be replaced.
+ *   The embeddings adapter is left out of a pre-release: npm doesn't install
+ *   it beside one, because its peer range `^2.0.0` accepts no pre-release.
  *
  * Every value printed is made of characters it has checked. npm doesn't show
  * staged versions to it: a version staged and not yet approved is refused by
@@ -91,12 +92,11 @@ async function main() {
   for (const { name, folder, ownVersion } of PACKAGES) {
     const own = JSON.parse(readFileSync(join(folder, 'package.json'), 'utf8')).version;
     if (!ownVersion && own !== version) throw new Error(`the tag is v${version}, but ${name} is ${own}`);
-    if (!VERSION.test(own)) throw new Error(`${name} is ${own}, which is not a version to release`);
-    if (isPrerelease(own) !== prerelease) {
-      if (!prerelease) throw new Error(`v${version} is a final release, but ${name} is ${own}`);
-      say(`${name} ${own} is left out: a pre-release stages no final version`);
+    if (ownVersion && prerelease) {
+      say(`${name} is left out: it is not part of a pre-release`);
       continue;
     }
+    if (!VERSION.test(own) || isPrerelease(own) !== prerelease) throw new Error(`${name} is ${own}, which is not a final version`);
     const { versions, latest } = await onNpm(name, values.registry);
     if (versions.includes(own)) {
       say(`${name} ${own} is left out: npm has it already, and a version can't be replaced`);

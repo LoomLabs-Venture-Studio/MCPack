@@ -129,7 +129,8 @@ jobs:
           name: release
           path: release
 
-      # A pre-release may still say "in progress"; a final version may not.
+      # A final version must also be ready to release: dates, versions, no
+      # "in progress". A pre-release is core and the OIDC package alone.
       - name: Rehearse
         env:
           SUMS: ${{ needs.build.outputs.sums }}
@@ -137,9 +138,11 @@ jobs:
           PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
           (cd release && sha256sum --check --strict <<< "$SUMS")
-          ready=(--release "$VERSION")
-          if [ "$PRERELEASE" = true ]; then ready=(); fi
-          node scripts/release-check.mjs --from release --sdk both --docs "${ready[@]}"
+          what=(--from release --release "$VERSION")
+          if [ "$PRERELEASE" = true ]; then
+            what=(--core "release/llvs-mcpack-$VERSION.tgz" --oidc "release/llvs-mcpack-oidc-$VERSION.tgz" --embeddings none)
+          fi
+          node scripts/release-check.mjs "${what[@]}" --sdk both --docs
 
   stage:
     name: stage on npm

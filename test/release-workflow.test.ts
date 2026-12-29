@@ -13,7 +13,7 @@
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -156,8 +156,8 @@ function problems(file: string): string[] {
   rule(/^node scripts\/release-tag\.mjs >> "\$GITHUB_OUTPUT"$/m.test(runs('build')), 'tag check');
   rule(/^node scripts\/release-guard\.mjs$/m.test(runs('build')), 'release guard');
   rule(runs('rehearse').includes(COMPARE), 'rehearse: checksums');
-  rule(/^node scripts\/release-check\.mjs --from release --sdk both --docs "\$\{ready\[@\]\}"$/m.test(runs('rehearse')), 'rehearsal');
-  rule(runs('rehearse').includes('ready=(--release "$VERSION")\nif [ "$PRERELEASE" = true ]; then ready=(); fi'), 'release mode');
+  rule(/^node scripts\/release-check\.mjs "\$\{what\[@\]\}" --sdk both --docs$/m.test(runs('rehearse')), 'rehearsal');
+  rule(runs('rehearse').includes('what=(--from release --release "$VERSION")\nif [ "$PRERELEASE" = true ]; then\n'), 'release mode');
 
   const stage = stepsOf(jobOf(text, 'stage'));
   rule(npm(runs('stage')) === 'stage publish' && runs('stage').includes(STAGE), 'stage: only npm stage publish, on a tarball');
@@ -214,7 +214,9 @@ describe('release.yml: its rules', () => {
     ['another registry', 'https://registry.npmjs.org/;', 'https://registry.example/;', 'stage: only npm stage publish, on a tarball'],
     ['two at once', 'cancel-in-progress: false', 'cancel-in-progress: true', 'one at a time'],
     ['a pre-release as latest', '--tag "$DIST_TAG"', '--tag latest', 'stage: only npm stage publish, on a tarball'],
-    ['a release checked as a pre-release', 'ready=(--release "$VERSION")', 'ready=()', 'release mode'],
+    ['a release checked as a pre-release', ' --release "$VERSION"', '', 'release mode'],
+    ['no rehearsal', /node scripts\/release-check\.mjs.*/, 'echo', 'rehearsal'],
+    ['a rehearsal that may fail', '"${what[@]}" --sdk both --docs', '"${what[@]}" --sdk both --docs || true', 'rehearsal'],
     ['a kept checkout token', '          persist-credentials: false\n\n      - name: Set up Node', '\n      - name: Set up Node', 'checkout keeps its token'],
     ['a fourth job', 'jobs:\n', 'jobs:\n  more:\n    runs-on: ubuntu-24.04\n', 'jobs'],
   ];
@@ -225,24 +227,27 @@ describe('release.yml: its rules', () => {
   });
 
   it('is the only workflow that can ask for an identity or stage a package', () => {
-    for (const name of ['ci', 'docs', 'lock-handoff', 'release-check', 'soak']) {
-      expect(readFileSync(join(ROOT, `.github/workflows/${name}.yml`), 'utf8')).not.toMatch(/id-token|npm (stage|publish)|write-all/);
+    const others = readdirSync(join(ROOT, '.github/workflows')).filter((name) => name !== 'release.yml');
+    expect(others).toContain('ci.yml');
+    for (const name of others) {
+      expect(readFileSync(join(ROOT, '.github/workflows', name), 'utf8'), name).not.toMatch(/id-token|npm (stage|publish)|write-all/);
     }
   });
 });
 
-// ─── The upload job's own shell ──────────────────────────────────────────────
+// ─── The jobs' own shell ─────────────────────────────────────────────────────
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 
-/** Run one of the upload job's steps in `cwd`, with a stand-in `npm` that logs its arguments and fails for `fails`. */
+/** Run a step of the last two jobs in `cwd`, with a stand-in `npm` and `node` that log their arguments and fail for `fails`. */
 function runStep(name: string, cwd: string, env: Record<string, string>, fails = 'nothing'): { status: number | null; calls: string[]; summary: string } {
   const bin = tempDir();
-  write(bin, { npm: `#!/bin/bash\necho "$*" >> '${bin}/calls'\n[[ "$*" != *${fails}* ]]\n` });
+  const standIn = `#!/bin/bash\necho "$*" >> '${bin}/calls'\n[[ "$*" != *${fails}* ]]\n`;
+  write(bin, { npm: standIn, node: standIn });
   // The runner's sha256sum knows --strict; macOS's doesn't, and its shasum does.
   if (process.platform === 'darwin') write(bin, { sha256sum: '#!/bin/bash\nexec shasum -a 256 "$@"\n' });
-  for (const file of ['npm', 'sha256sum']) if (existsSync(join(bin, file))) chmodSync(join(bin, file), 0o755);
-  const { run } = stepsOf(jobOf(WORKFLOW, 'stage')).find((s) => s.name === name)!;
+  for (const file of ['npm', 'node', 'sha256sum']) if (existsSync(join(bin, file))) chmodSync(join(bin, file), 0o755);
+  const { run } = ['rehearse', 'stage'].flatMap((job) => stepsOf(jobOf(WORKFLOW, job))).find((s) => s.name === name)!;
   // As GitHub runs `shell: bash`.
   const { status } = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', run], {
     cwd,
@@ -253,7 +258,7 @@ function runStep(name: string, cwd: string, env: Record<string, string>, fails =
   return { status, calls: read('calls').split('\n').filter(Boolean), summary: read('summary') };
 }
 
-describe('release.yml: the upload job', () => {
+describe('release.yml: what the jobs run', () => {
   const COMPARE_STEP = "Compare them with the build job's checksums";
   const SUMS = `${sha256('core')}  a-2.0.0.tgz\n${sha256('oidc')}  b-2.0.0.tgz`;
   function tarballs(files: Record<string, string> = { 'a-2.0.0.tgz': 'core', 'b-2.0.0.tgz': 'oidc' }): string {
@@ -273,6 +278,29 @@ describe('release.yml: the upload job', () => {
     ['a checksum line cut short', undefined, SUMS.slice(0, -70)],
   ])('stops at %s', (_what, files, sums) => {
     expect(runStep(COMPARE_STEP, tarballs(files), { SUMS: sums }).status).not.toBe(0);
+  });
+
+  it('rehearses a final version as a release, with all three packages', () => {
+    const { status, calls } = runStep('Rehearse', tarballs(), { SUMS, VERSION: '2.0.0', PRERELEASE: 'false' });
+    expect(calls).toEqual(['scripts/release-check.mjs --from release --release 2.0.0 --sdk both --docs']);
+    expect(status).toBe(0);
+  });
+
+  it('rehearses a pre-release with core and the OIDC package alone', () => {
+    const { calls } = runStep('Rehearse', tarballs(), { SUMS, VERSION: '2.0.0-rc.1', PRERELEASE: 'true' });
+    expect(calls).toEqual([
+      'scripts/release-check.mjs --core release/llvs-mcpack-2.0.0-rc.1.tgz --oidc release/llvs-mcpack-oidc-2.0.0-rc.1.tgz --embeddings none --sdk both --docs',
+    ]);
+  });
+
+  it('rehearses nothing but the tarballs the build job packed', () => {
+    const { status, calls } = runStep('Rehearse', tarballs({ 'a-2.0.0.tgz': 'core', 'b-2.0.0.tgz': 'other' }), { SUMS, VERSION: '2.0.0', PRERELEASE: 'false' });
+    expect(calls).toEqual([]);
+    expect(status).not.toBe(0);
+  });
+
+  it('ends red when the rehearsal fails', () => {
+    expect(runStep('Rehearse', tarballs(), { SUMS, VERSION: '2.0.0', PRERELEASE: 'false' }, 'release-check').status).toBe(1);
   });
 
   it('stages each named tarball, and no other file it was handed', () => {
@@ -352,10 +380,10 @@ describe('release-tag: what a tag may stage', () => {
     expect(run.status).toBe(0);
   });
 
-  it('stages a pre-release as next, without the final version of the adapter', async () => {
+  it('stages a pre-release as next, without the adapter', async () => {
     const run = await checkTag({ ref: 'refs/tags/v2.0.0-rc.1', versions: { core: '2.0.0-rc.1', oidc: '2.0.0-rc.1' } });
     expect(run.out).toBe(outputs('2.0.0-rc.1', true, 'next', 'llvs-mcpack-2.0.0-rc.1.tgz llvs-mcpack-oidc-2.0.0-rc.1.tgz'));
-    expect(run.err).toContain(`${EMBEDDINGS} 1.2.0 is left out`);
+    expect(run.err).toContain(`${EMBEDDINGS} is left out: it is not part of a pre-release`);
   });
 
   it('leaves out what npm has already', async () => {
@@ -374,8 +402,8 @@ describe('release-tag: what a tag may stage', () => {
     ['a repository without main', { noMain: true }, 'git could not tell'],
     ['a tag that is not the version', { ref: 'refs/tags/v2.0.1' }, 'the tag is v2.0.1, but @llvs/mcpack is 2.0.0'],
     ['an OIDC package of another version', { versions: { oidc: '2.0.0-dev.0' } }, 'the tag is v2.0.0, but @llvs/mcpack-oidc is 2.0.0-dev.0'],
-    ['an adapter that is a pre-release', { versions: { embeddings: '1.2.0-rc.1' } }, 'v2.0.0 is a final release, but @llvs/mcpack-embeddings is 1.2.0-rc.1'],
-    ['an adapter version that is none', { versions: { embeddings: '1.2.0; id' } }, 'is not a version to release'],
+    ['an adapter that is a pre-release', { versions: { embeddings: '1.2.0-rc.1' } }, '@llvs/mcpack-embeddings is 1.2.0-rc.1, which is not a final version'],
+    ['an adapter version that is none', { versions: { embeddings: '1.2.0; id' } }, 'is not a final version'],
     ['a version npm has', { npm: { [CORE]: ['2.0.0'], [OIDC]: ['2.0.0'], [EMBEDDINGS]: ['1.2.0'] } }, 'npm has every version already'],
     ['a version below latest', { npm: { [CORE]: ['1.1.2', '2.1.0'] } }, '@llvs/mcpack 2.0.0 is lower than 2.1.0'],
     ['an npm that fails', { npmStatus: 503 }, 'answered 503'],
