@@ -683,7 +683,7 @@ describe('HU-F1: a hold ends when the server changes', () => {
         { mode: 0o600 },
       );
       return [
-        { keys: KEYS, manifest: { file: manifest, hash: loadManifest(manifest).hash }, journal: { dir: journalDir, fsyncProbe: 'off' } },
+        { keys: KEYS, manifest: { file: manifest, hash: loadManifest(manifest).hash }, journal: { dir: journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 } },
         { journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const } },
       ] as const;
     };

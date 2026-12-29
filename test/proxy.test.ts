@@ -1636,7 +1636,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
           defaultRole: 'agent',
           keys: deploymentKeys,
           manifest: manifestOf(generation),
-          journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+          journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
           enforce: enforceFixture(),
           upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })],
         },

@@ -279,6 +279,7 @@ const anchoredAt = (at: Fields): StartupAnchor =>
 
 async function copyOf(h: JournalHome, extra: Partial<FileStoreOptions> = {}): Promise<FileStateStore> {
   const store = createFileStateStore({
+    durableWaitTimeoutMs: 30_000,
     dir: h.dir, fileOps: ops, locks: memoryLocks(), clock: createGateClock({ wall: () => h.clock.t }), setting: SETTING, policyHash: POLICY_HASH, idleFlushMs: 1,
     identity: { generation: 1, fingerprint: digestTag('sha384', 'f1'), manifest: null, mode: 'enforce' }, log: (line) => h.logs.push(line), ...extra,
   });
@@ -474,7 +475,7 @@ describe('UP-1: through every reader, byte for byte', () => {
     const serve = async (calls: number): Promise<void> => {
       const s = await startAssembled(
         assembleEnforcing(
-          { roles: { agent: { tools: '*' }, approver: { tools: '*' } }, defaultRole: 'agent', keys, manifest: { file, hash: loadManifest(file).hash }, journal: { dir, fsyncProbe: 'off' } },
+          { roles: { agent: { tools: '*' }, approver: { tools: '*' } }, defaultRole: 'agent', keys, manifest: { file, hash: loadManifest(file).hash }, journal: { dir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 } },
           { ...createBuildBackend(tools), serverInfo: { name: 'up', version: '1.0.0' }, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const } },
         ),
       );

@@ -194,7 +194,7 @@ async function start(
       defaultRole: 'agent',
       keys: deploymentKeys(),
       manifest: { file, hash: loadManifest(file).hash },
-      journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+      journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       ...(over.sink === undefined ? {} : { evidence: { sink: over.sink } }),
     } as MCPackConfig;
   }
@@ -327,7 +327,7 @@ describe('21A-10 §1.6: a start reports once, to the operator log, and the metri
     const assembled = assembleEnforcing(
       {
         roles: { agent: { tools: '*' }, approver: { tools: '*' } }, defaultRole: 'agent', keys: deploymentKeys(),
-        manifest: { file, hash: loadManifest(file).hash }, journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+        manifest: { file, hash: loadManifest(file).hash }, journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       } as MCPackConfig,
       { ...createBuildBackend(definitions), serverInfo: { name: 'n', version: '1' }, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const } },
     );

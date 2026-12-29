@@ -55,6 +55,7 @@ const POLICY = `sha384:${'4b'.repeat(48)}` as const;
 
 function storeOf(h: JournalHome, extra: Partial<Parameters<typeof createFileStateStore>[0]> = {}): FileStateStore {
   return createFileStateStore({
+    durableWaitTimeoutMs: 30_000,
     dir: h.dir,
     fileOps: createFileOps(),
     locks: memoryLocks(),

@@ -16,6 +16,9 @@ export default defineConfig({
     ],
   },
   test: {
+    // Vitest's 5 s default is a hang detector, not a judgement. Tests that use a real journal take seconds on a slow
+    // runner; a test that judges time measures it itself or names its own limit.
+    testTimeout: 30_000,
     include: ['test/**/*.test.ts'],
     coverage: {
       provider: 'v8',

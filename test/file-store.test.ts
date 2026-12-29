@@ -120,7 +120,7 @@ async function fileStore(overrides: Partial<FileStoreOptions> & { readonly raw?:
   const dir = overrides.dir ?? (await journalDir());
   const fileOps = overrides.fileOps ?? createFileOps(overrides.raw);
   const locks = overrides.locks ?? memoryLocks();
-  const store = createFileStateStore({ dir, fileOps, locks, setting: SETTING, identity: IDENTITY, policyHash: POLICY, ...overrides });
+  const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir, fileOps, locks, setting: SETTING, identity: IDENTITY, policyHash: POLICY, ...overrides });
   cleanups.push(() => store.close());
   return { store, dir, fileOps, locks };
 }
@@ -191,7 +191,7 @@ describe('the contract on real locks', () => {
   runStoreContract('file store', async ({ clock }) => {
     const dir = await journalDir();
     const locks = await openJournalLocks(dir);
-    const store = createFileStateStore({ dir, fileOps: createFileOps(), locks, clock, setting: SETTING, identity: IDENTITY, policyHash: POLICY });
+    const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir, fileOps: createFileOps(), locks, clock, setting: SETTING, identity: IDENTITY, policyHash: POLICY });
     cleanups.push(async () => {
       await store.close();
       locks.close();

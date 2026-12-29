@@ -259,6 +259,7 @@ describe('a copy that reloads the journal after a compaction', () => {
 /** A store over `h` with in-process locks. */
 function storeOf(h: JournalHome, extra: Partial<Parameters<typeof createFileStateStore>[0]> = {}): FileStateStore {
   return createFileStateStore({
+    durableWaitTimeoutMs: 30_000,
     dir: h.dir,
     fileOps: ops,
     locks: memoryLocks(),

@@ -250,6 +250,8 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
       identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
       policyHash: hash,
       idleFlushMs: 1,
+      // No test of this harness is about the 2 s default: a slow disk must not turn an answer into durable_timeout.
+      durableWaitTimeoutMs: 30_000,
       log: (line) => home.logs.push(line),
       ...options.store,
     });

@@ -134,7 +134,7 @@ describe('TM-13: no raw plan handle is left behind', () => {
         roleMapping: separateApproverMapping('approver'),
         keys: { request: key('r1'), requestState: key('s1'), content: key('c1'), webhook: key('w1'), principal: key('p1') },
         manifest: { file: manifest, hash: loadManifest(manifest).hash },
-        journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+        journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       },
       {
         ...createBuildBackend(TOOLS),
