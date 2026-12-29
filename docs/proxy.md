@@ -53,6 +53,8 @@ await serveStdio();
 
 ## An upstream's credentials: `secretFiles`
 
+This is about a stdio tool server, which runs as the gate's own user ([what it can read](#how-the-upstream-runs)). For a remote one, see [the credential file](#the-credential-file).
+
 A credential belongs in a file, not in MCPack's environment. `secretFiles: { TRACKER_TOKEN: '/srv/mcpack-gate/private/tracker-token' }` makes the gate read that file once, after the startup check and before the upstream starts, in both modes, and give the value to the upstream's environment as `TRACKER_TOKEN`: not to MCPack's own environment, not to an argument.
 
 The file is read as the key file is: opened without following a link, a regular file this user owns, with no group or other access; at most 4,096 bytes of UTF-8 without a NUL; one trailing `\n` or `\r\n` is removed and any other line break is refused. An empty file is an empty value. POSIX only. A file that fails stops startup with
@@ -74,6 +76,8 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 - **Lowercase names can't be listed** in this release (for example `http_proxy` or `no_proxy`).
 
 ## How the upstream runs
+
+> A stdio tool server runs as the gate's own OS user. It can read the gate's deployment keys, and read and change its journal. In enforce mode MCPack checks that its code belongs to root, so an agent can't replace it. It doesn't contain a tool server that is malicious, or that an agent can trick into reading or writing files. For that, run the server as its own user and give MCPack its URL ([how](enforce-mode.md#the-tool-server-as-its-own-user)).
 
 - **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
 - **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
@@ -181,7 +185,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-No `upstreamCode` is needed: MCPack starts no program. Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
+No `upstreamCode` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
 
 ```sh
 sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js manifest pins --upstream billing --url https://mcp.example.com/mcp --header X-Org-Id=acme --bearer /srv/mcpack-gate/private/billing-token
@@ -195,8 +199,8 @@ Review the tools, paste the printed array into `"tools"`, then [hash and pin](ma
 |---|---|
 | `id` | As a stdio upstream's: it names the server in evidence records, pins and refusals. |
 | `transport` | `'http'`. |
-| `url` | An `https://` URL, on this machine too, of at most 2,048 visible ASCII characters. No user name, password or `#`. It isn't private: **never put a credential in it.** MCPack refuses common credential names in the query, but can't recognise an unusual name, or a credential in the path. |
-| `headers` | Optional. Up to 16 request headers that aren't secret. A name that looks like a credential is refused; one MCPack or HTTP sets itself (`Host`, `Content-Type`, `Mcp-*`, `Proxy-*` and the like) too. |
+| `url` | An `https://` URL, on this machine too, of at most 2,048 visible ASCII characters. It is written with `https://` and then the host, the host without percent-encoding. No user name, password or `#`. It isn't private: **never put a credential in it.** MCPack refuses common credential names in the query, and any name ending in `key`, `token`, `secret`, `password` or `signature` (letter case, `-`, `_` and `.` aside), but can't recognise an unusual name, or a credential in the path. |
+| `headers` | Optional. Up to 16 request headers that aren't secret. A name that looks like a credential is refused; one MCPack or HTTP sets itself (`Host`, `Content-Type`, `Mcp-*`, `Proxy-*` and the like) too. In a header name `_` counts as `-`, here and in `secretHeaders`: `Content_Length` is refused as `Content-Length` is, and `X_Org` beside `X-Org` is one header given twice. |
 | `secretHeaders` | Optional. Up to 8 headers, each `{ file, scheme? }`: MCPack sends the file's content, after the scheme and a space if given. A plain object only. POSIX only. |
 | `caFile` | Optional. A PEM file of 1 to 16 CA certificates. **It replaces** Node's public list for this server. Owned by root or the gate's user (root's in enforce mode), not writable by group or others. |
 | `idleTimeoutMs` | Optional. The longest silence while waiting for an answer: 1,000 to 3,600,000, default 300,000. A tool that works longer without sending anything needs more. |

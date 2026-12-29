@@ -167,7 +167,7 @@ Each PR has its docs and CHANGELOG lines, the lead's review and one QA pass. Cos
 
 **13. What 1.1.x needs.** Opus, $6 to $12. No PR.
 - Go through the security fixes made for 2.0 and check whether 1.1.1 needs any. Results go to the lead only, and follow `SECURITY.md`.
-- Create the branch `release/1.1.x` from `c0c25d3`. Its build is the same, file for file, as npm's 1.1.1 (compared 2026-12-27). It drops `docs.yml`, because a GitHub release for a 1.1.x fix would put the old docs on the site. Such a fix is published with `--tag v1`, so `latest` stays on 2.x.
+- Create the branch `release/1.1.x` from `c0c25d3`. Its build is the same, file for file, as npm's 1.1.1 (compared 2026-12-27). It drops `docs.yml`, because a GitHub release for a 1.1.x fix would put the old docs on the site. Until 2.0.0 is approved, such a fix goes out as `latest`; after that it is published with `--tag v1`, so `latest` stays on 2.x.
 
 ### Later
 
@@ -235,14 +235,16 @@ Every finding becomes a saved case that runs from then on.
 5. **The busy-server test:** an hour over stdio and an hour over HTTPS on a GitHub Linux runner. The figures go into the docs with the machine's name. If the board's machine is still idle, once more there.
 6. **[B] The live test** (`docs/live-test.md`), on the packed files of step 2, with Claude Code, Claude Desktop and one more client.
 7. **[B] `sameUserCheckReady`.** Only after step 4 passes, and with the board's explicit OK. A PR of its own, so that the squash merge keeps it one commit: the switch, `test/release-guard.test.ts` and the guard's texts, nothing else. Merge it into PR 22.
-8. **[B] The checkpoint.** One page: the results of steps 2 to 7, open limits, the README. The board says go, and PR 22 is merged.
-9. **Tag** the merge commit `v2.0.0` and push that one tag (never `--tags`). The job of PR 3 stages core, `mcpack-oidc` and `mcpack-embeddings`. The lead downloads them from staging and runs the smoke script on them.
+8. **[B] The checkpoint.** One page: the results of steps 2 to 7, open limits, the README. The board says go, and PR 22 is merged. That merge is the audited commit.
+
+   **[B] Then the trial** with `v2.0.0-rc.1` (`22-NPM-RELEASE.md`, section 5): a PR sets the versions, the tag stages core and `mcpack-oidc` as `next`, the files are compared and rejected, and a PR sets `2.0.0` again. `git diff --exit-code` between the audited commit and that last merge must print nothing. Nothing else is merged in between.
+9. **Tag** that last merge `v2.0.0` and push that one tag (never `--tags`). The job of PR 3 stages core, `mcpack-oidc` and `mcpack-embeddings`. The lead compares the files GitHub built with a local build.
 10. **[B] Approve on npm** with two-factor sign-in: core first, then `mcpack-oidc`, then `mcpack-embeddings` 1.2.0.
-11. **Check what npm serves:** the smoke script on Node 22.13.0 from an empty folder, `latest` is 2.0.0, and the adapters install beside it.
+11. **Check what npm serves:** the smoke script on Node 22.13.0 from an empty folder, `latest` is 2.0.0, npm's record of each package says what its `package.json` does, and the adapters install beside it.
 12. **Publish the GitHub release** for `v2.0.0`. That deploys the docs. Check that the home, migration, limits and contracts pages load and that nothing says "in progress".
 13. **Close:** check that the 1.1.x end date in `SECURITY.md` is six months from the real release day; `STATE.md`, `ROADMAP.md`, `PLAYBOOK.md`; the milestone.
 
-**First use of the npm setup.** npm drops a new trusted-publisher entry that hasn't published within 2 days, so the board makes it on the day of step 9. Staging needs npm 11.15 or later, which Node 22 doesn't bring, so the job installs it. `mcpack-oidc` isn't on npm yet: staging a new package shows a public placeholder `0.0.0-stage` until it is approved, and PR 3 settles who makes that first upload. (npm's docs, read 2026-12-27; none of it tried yet.)
+**First use of the npm setup.** `22-NPM-RELEASE.md` has it step by step: the setup, release day, a second run, failures, and who makes the first upload of `mcpack-oidc`. It replaces what stood here and lists where npm's rules differ from this plan. In step 9 the lead checks the files that GitHub built, and the board compares their SHASUM on npmjs.com: downloading from staging needs a signed-in account.
 
 **Don't publish from a Mac.** `prepublishOnly` runs the whole test suite, and 19 of its tests fail on macOS though they pass on Linux.
 
@@ -253,9 +255,9 @@ Every finding becomes a saved case that runs from then on.
 | 4, a run called invalid | Repeat it on an idle machine. It is neither a pass nor a miss |
 | 5, a low rate but nothing lost | Not a failure. The figure is published |
 | 6 | The lead decides with the board: a fault goes back to step 2; a client's own gap goes into the client table |
-| 9 | Nothing is public yet but the tag, which stays, and `mcpack-oidc`'s empty placeholder. Reject the staged files, fix, and use the next patch number if npm keeps 2.0.0 taken |
-| 10, core published but an adapter fails | Core works without it. Hold step 12 until the adapter is out |
-| 11, or a serious fault later | A version on npm can't be replaced. **[B]** Move `latest` back to 1.1.1, mark 2.0.0 deprecated with the reason, fix as 2.0.1. A security hole goes through `SECURITY.md` first |
+| 9, before the first approval | Nothing is public yet but the tag and `mcpack-oidc`'s empty placeholder. Cancel the run, reject the staged files, fix on `main`, move the tag |
+| 10, core published but an adapter fails | Core works without it. The tag stays. A failed upload is run again; a fault in the adapter is fixed in 2.0.1. Hold step 12 until the adapter is out |
+| 11, or a serious fault later | A version on npm can't be replaced. **[B]** Move `latest` back to the last good version, 1.1.2 today: `npm dist-tag add @llvs/mcpack@1.1.2 latest`. Never an older one: 1.1.2 is a security patch. Mark 2.0.0 deprecated with the reason, fix as 2.0.1 (`22-NPM-RELEASE.md`, section 6). A security hole goes through `SECURITY.md` first |
 | 12 | The old site stays up. Run `docs.yml` by hand from the tag |
 
 ## 8. Questions for the board

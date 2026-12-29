@@ -6,7 +6,9 @@
 #    to it; the reference launcher at /usr/local/sbin/mcpack-gate-launcher; the gate's code in /opt/mcpack-gate
 #    (gate.mjs, the counting upstream, @llvs/mcpack and its SDK closure); the Perl upstream in /opt/mcpack-perl;
 #    HOME /srv/mcpack-gate (0755) and its private directory (0700: the manifests, the token table's digests, the
-#    upstream's secret file); and, root's only, the harness's own secrets and the grant.
+#    upstream's secret file); the tool server that runs as its own user (21B §6.3: its code in /opt/mcpack-tool, its
+#    data, certificate, key and credential in /srv/mcpack-tool, its service file, and the gate's CA file and copy of
+#    the credential); and, root's only, the harness's own secrets and the grant.
 # 2. Then what needs root: the code and HOME root's, the private directory the gate user's; the grant checked with
 #    visudo and installed as /etc/sudoers.d/mcpack-gate; the deployment keys made by the gate's user
 #    (`mcpack keys init`, its key IDs kept for the auditor).
@@ -44,7 +46,7 @@ if [ "$dry" -eq 1 ]; then
   root="$(cd "$root" && pwd -P)"
 else
   if [ "${CI:-}" != "true" ] || [ "$(id -u)" -ne 0 ]; then
-    echo "install-fixture: this installs into /usr, /opt, /srv and /etc/sudoers.d; it runs only on a CI runner as root (CI=true, user 0). Use --dry-run --root <dir> here." >&2
+    echo "install-fixture: this installs into /usr, /opt, /srv and /etc; it runs only on a CI runner as root (CI=true, user 0). Use --dry-run --root <dir> here." >&2
     exit 2
   fi
   [ -z "$root" ] || { echo "install-fixture: --root is for --dry-run only" >&2; exit 2; }
@@ -73,10 +75,12 @@ else
   "$node" --import "$loader" "$here/enforce-example.ts" stage
 fi
 
-# 2. Owners: the code and HOME root's, the private directory the gate user's.
+# 2. Owners: the code and HOME root's, the private directory the gate user's. The tool server's directory is its own
+# already: stage runs the page's commands, by which each user writes its own files.
 privileged chown -R root:root "$root/opt/mcpack-node" "$root/opt/mcpack-gate" "$root/opt/mcpack-perl" "$root/usr/local/sbin/mcpack-gate-launcher"
 privileged chown root:root "$root/srv" "$root/srv/mcpack-gate"
 privileged chown -R mcpack-gate:mcpack-gate "$priv"
+privileged chown -R root:root "$root/opt/mcpack-tool" "$root/etc/systemd/system/mcpack-tool.service"
 
 # 3. The grant (§1.3): checked, then installed.
 privileged /usr/sbin/visudo -cf "$secrets/sudoers-grant"
@@ -101,7 +105,9 @@ echo "install: mcpack keys init $priv/keys.json (as $who): key IDs kept in $secr
 # 5. What was built, for the log.
 for path in "$root/opt/mcpack-node/bin/node" "$root/usr/bin/node" "$root/usr/local/sbin/mcpack-gate-launcher" "$root/opt/mcpack-gate" \
   "$root/opt/mcpack-gate/gate.mjs" "$root/opt/mcpack-gate/deployment.json" "$root/opt/mcpack-perl/server.pl" "$root/srv/mcpack-gate" "$priv" \
-  "$priv/keys.json" "$priv/manifest-flow.json" "$priv/manifest-perl.json" "$priv/tokens.json" "$priv/upstream-token"; do
+  "$priv/keys.json" "$priv/manifest-flow.json" "$priv/manifest-perl.json" "$priv/tokens.json" "$priv/upstream-token" \
+  "$priv/tool-token" "$root/opt/mcpack-gate/tool-ca.pem" "$root/opt/mcpack-tool" "$root/etc/systemd/system/mcpack-tool.service" \
+  "$root/srv/mcpack-tool" "$root/srv/mcpack-tool/cert.pem" "$root/srv/mcpack-tool/key.pem" "$root/srv/mcpack-tool/token"; do
   echo "install: $(stat -c '%A %U:%G' "$path") $path"
 done
 if [ "$dry" -eq 0 ]; then

@@ -261,6 +261,7 @@ function fakeStore(answer: (opts: CommitOptions | undefined) => Promise<CommitRe
     durability: 'memory',
     sharing: 'process',
     open: async () => ({ records: 7 }) as never,
+    getMany: async () => [],
     get: async () => ({ version: 1, value: 'v' }) as never,
     commit: (batch, opts) => {
       commits.push({ batch, opts });
@@ -620,7 +621,7 @@ async function deployment(): Promise<Deployment> {
     journalDir,
     async start() {
       const assembled = assembleEnforcing(
-        { roles: JOURNAL_ROLES, defaultRole: 'agent', keys, manifest, journal: { dir: journalDir, fsyncProbe: 'off' } },
+        { roles: JOURNAL_ROLES, defaultRole: 'agent', keys, manifest, journal: { dir: journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 } },
         {
           ...createBuildBackend(journalTools()),
           serverInfo: { name: 'an-test', version: '1.0.0' },

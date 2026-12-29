@@ -3,6 +3,9 @@
  * target that looks at that file. Each fault must be found, by the rule it breaks. A fuzzer that went blind, or a copy
  * that doesn't start, fails here.
  *
+ * Its output goes to a public log, so it prints neither input nor seed nor case: a real fault in `src/` could stop a
+ * planted run. For the rest, make the fault by hand at home and run `npm run fuzz`.
+ *
  *   npm run fuzz:self-test            every fault, seed 1
  *   npm run fuzz:self-test -- depth   the faults whose name holds a word
  */
@@ -26,6 +29,10 @@ interface Fault {
 const MODEL = /the answer is the signed one|gets its one signed answer|messages delivered are the ones|nothing else ran/;
 /** The same for the approver API. */
 const ALLOWED = /(every answer|a page) is one the rules allow/;
+/** The same, or a call ran for somebody else. */
+const MODEL_OR_CALLER = new RegExp(`${MODEL.source}|runs for its own caller`);
+/** The connection is let go of while the client still sends. */
+const RESET = /taken, not reset/;
 const FAULTS: readonly Fault[] = [
   { name: 'depth: one level too many passes', file: 'transport/raw-scan', from: 'open.length >= maxDepth', to: 'open.length > maxDepth', found: MODEL },
   { name: 'names: the first 16 are forgotten when an object grows', file: 'transport/raw-scan', from: 'for (let k = base; k < spans.length; k += 2) set.add(', to: 'for (let k = base; k < base; k += 2) set.add(', found: MODEL },
@@ -38,8 +45,16 @@ const FAULTS: readonly Fault[] = [
   { name: 'line: a growing buffer loses what it held', file: 'transport/stdio', from: 'this.line.copy(grown, 0, 0, this.size);', to: '', found: MODEL },
   { name: 'hook: a truthy answer passes on stdio', file: 'transport/stdio', from: "this.scan(raw, 'stdio').ok === true", to: "this.scan(raw, 'stdio').ok", found: MODEL },
   { name: 'token: the tool is told the token', file: 'transport/http-edge', from: 'delete headers.authorization;', to: '', found: /holds a secret/ },
-  { name: 'closing: one request after the last answer is served', file: 'transport/http-edge', from: 'if (later !== undefined) {', to: 'if (later !== undefined && later > 0) {', found: /signs in once|nothing is answered|nothing else ran/ },
+  { name: 'closing: one request after the last answer is served', file: 'transport/linger', from: 'if (later === undefined) return false;', to: 'if (later === undefined || later === 0) return false;', found: /signs in once|nothing is answered|nothing else ran/ },
   { name: 'continue: a body is asked for before sign-in', file: 'transport/http-edge', from: 'const target = req.url;', to: 'const target = req.url; if (awaitingContinue.has(req)) res.writeContinue();', found: /asked for a body/ },
+  { name: 'caller: a connection keeps its first caller', file: 'transport/http-edge', from: 'const auth = await authenticateCaller(req.headers.authorization);', to: 'let auth = await authenticateCaller(req.headers.authorization); if (auth !== undefined) { const kept = req.socket as unknown as { first?: AuthInfo }; auth = kept.first ??= auth; }', found: MODEL_OR_CALLER },
+  { name: 'host: a proxy header wins', file: 'transport/http-edge', from: 'host: req.headers.host,', to: "host: (req.headers['x-forwarded-host'] as string | undefined) ?? req.headers.host,", found: MODEL },
+  { name: 'host: the first of a list is taken', file: 'transport/http-edge', from: 'host: req.headers.host,', to: "host: req.headers.host?.split(',')[0],", found: MODEL },
+  { name: 'origin: the first of two lines is taken', file: 'transport/http-edge', from: 'origin: req.headers.origin,', to: "origin: req.headers.origin?.split(', ')[0],", found: MODEL },
+  { name: 'caller: the last of repeated Authorization lines counts', file: 'transport/http-edge', from: 'const auth = await authenticateCaller(req.headers.authorization);', to: 'const auth = await authenticateCaller(req.headersDistinct.authorization?.at(-1));', found: MODEL_OR_CALLER },
+  { name: 'closing: a 401 lets go of the connection', file: 'transport/http-edge', from: "if (answer.headers.connection === 'close') lingerOnClose(req.socket);", to: "if (answer.headers.connection === 'close' && answer !== CHALLENGE) lingerOnClose(req.socket);", found: RESET },
+  { name: 'closing: a 413 in mid-read lets go of the connection', file: 'transport/http-edge', from: 'lingerOnClose(req.socket);\n  writeAnswer(res, TOO_LARGE);', to: 'writeAnswer(res, TOO_LARGE);', found: RESET },
+  { name: 'text: a second low surrogate passes', file: 'transport/raw-scan', from: 'unit <= 0xdbff && bytes', to: 'bytes', found: MODEL },
   { name: 'origin: the fetch face does not look', file: 'transport/http-edge', from: "origin: request.headers.get('origin'),", to: 'origin: undefined,', found: MODEL },
   { name: "tenant: another tenant's hold is shown", file: 'approvals/rule-ar', from: 'actor.tenant !== input.tenant)', to: 'false)', found: ALLOWED },
   { name: "self: a caller's own approval counts", file: 'approvals/rule-ar', from: "self: input.decision === 'approve',", to: 'self: false,', found: ALLOWED },
@@ -74,12 +89,12 @@ try {
     if (text.split(from).length !== 2) throw new Error(`"${from}" is not in src/${file}.ts exactly once: bring the fault "${name}" up to date`);
     writeFileSync(path, text.replace(from, () => to));
     const target = file.startsWith('transport/') ? 'raw' : 'approver';
-    const { status, stderr } = spawnSync(process.execPath, ['--import', 'tsx', 'test/fuzz/run.ts', '--target', target], { cwd: copy, encoding: 'utf8', maxBuffer: 1 << 28 });
+    const { status, stderr } = spawnSync(process.execPath, ['--import', 'tsx', 'test/fuzz/run.ts', '--target', target, '--quiet'], { cwd: copy, encoding: 'utf8', maxBuffer: 1 << 28 });
     writeFileSync(path, text);
-    const where = /^FINDING (seed \S+ case \w+:\d+)$/m.exec(stderr)?.[1];
-    const ok = status === 1 && where !== undefined && found.test(stderr);
+    const ok = status === 1 && found.test(/^rule: (.*)$/m.exec(stderr)?.[1] ?? '');
     if (!ok) blind += 1;
-    process.stdout.write(`${ok ? 'found ' : 'MISSED'} src/${file}.ts, ${name}: ${where ?? `exit ${status}`}\n${ok ? '' : stderr.slice(0, 2_000)}`);
+    const why = ok ? '' : `: exit ${status}${/^FINDING /m.test(stderr) ? ', the run stopped on something else' : ''}`;
+    process.stdout.write(`${ok ? 'found ' : 'MISSED'} src/${file}.ts, ${name}${why}\n`);
   }
 } finally {
   rmSync(copy, { recursive: true, force: true });

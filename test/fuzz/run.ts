@@ -6,8 +6,11 @@
  *   npm run fuzz -- --target approver         only one target: raw, approver
  *   npm run fuzz -- --seed 7 --only raw:1234  one case again; `--save f.json` also writes it, and a file put in saved/ always runs
  *
- * `--quiet`, for a public log, prints no input and no detail: the seed and the case are enough to see it at home.
+ * `--quiet`, for a public log, prints no input and no detail, only the broken rule's name: the seed and the case are enough to see it at home.
  * Nothing here judges time except a hang.
+ *
+ * A finding that depends on timing (what a socket has read when an answer is decided) may not come again from its seed
+ * and case. Keep the input it printed (or save the case with `--save`) before running anything else.
  */
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -49,7 +52,10 @@ let input: unknown;
 function finding(error: unknown): never {
   const name = current.toString().replaceAll('\0', '');
   const again = name.startsWith('saved/') ? '' : `again: npm run fuzz -- --seed ${args.seed} --only ${name}\n`;
-  const detail = args.quiet ? '' : `${error instanceof Error ? error.stack : String(error)}\ninput: ${ascii(input)}\n`;
+  // A broken rule's name is fixed text out of the fuzzer's own source.
+  const rule = (error as { rule?: unknown } | undefined)?.rule;
+  const quiet = typeof rule === 'string' ? `rule: ${rule}\n` : '';
+  const detail = args.quiet ? quiet : `${error instanceof Error ? error.stack : String(error)}\ninput: ${ascii(input)}\n`;
   process.stderr.write(`FINDING seed ${args.seed} case ${name}\n${again}${detail}`);
   process.exit(1);
 }
@@ -79,7 +85,7 @@ async function runCase(name: string, target: string, make: () => unknown): Promi
   try {
     input = make();
     await TARGETS[target]!.run(input);
-    if (TARGETS[target]!.secrets.some((secret) => logged.includes(secret))) throw new Error(`a log line holds a secret: ${logged}`);
+    if (TARGETS[target]!.secrets.some((secret) => logged.includes(secret))) throw Object.assign(new Error(`a log line holds a secret: ${logged}`), { rule: 'a log line holds a secret' });
   } catch (error) {
     finding(error);
   }

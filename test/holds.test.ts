@@ -858,6 +858,7 @@ describe('holds through the gate, and the hold sweep', () => {
         durability: memory.durability,
         sharing: memory.sharing,
         open: () => memory.open(),
+        getMany: memory.getMany,
         get: (k, o) => memory.get(k, o),
         commit: (b, o) => memory.commit(b, o),
         close: () => memory.close(),
@@ -959,6 +960,7 @@ describe('holds through the gate, and the hold sweep', () => {
         durability: memory.durability,
         sharing: memory.sharing,
         open: () => memory.open(),
+        getMany: memory.getMany,
         get: (k, o) => memory.get(k, o),
         commit: (b, o) => {
           batches.push(b);
@@ -1020,6 +1022,7 @@ describe('holds through the gate, and the hold sweep', () => {
         durability: memory.durability,
         sharing: memory.sharing,
         open: () => memory.open(),
+        getMany: memory.getMany,
         get: (k, o) => memory.get(k, o),
         commit: (b, o) => memory.commit(b, o),
         close: () => memory.close(),
@@ -1082,6 +1085,7 @@ describe('holds through the gate, and the hold sweep', () => {
           durability: memory.durability,
           sharing: memory.sharing,
           open: () => memory.open(),
+          getMany: memory.getMany,
           get: (k, o) => memory.get(k, o),
           commit: async (b, o) => {
             await before(b);
@@ -1259,6 +1263,7 @@ describe('holds through the gate, and the hold sweep', () => {
           durability: memory.durability,
           sharing: memory.sharing,
           open: () => memory.open(),
+          getMany: memory.getMany,
           get: (k, o) => memory.get(k, o),
           commit: async (b, o) => (refuse && Object.keys(b.put).some((k) => k.startsWith('hold/')) ? { ok: false, conflict: 'journal.failed' } : memory.commit(b, o)),
           close: () => memory.close(),
@@ -1405,6 +1410,7 @@ describe('the sweep and an execution past its deadline (19-FIX-duties I-2)', () 
       durability: f.memory.durability,
       sharing: f.memory.sharing,
       open: () => f.memory.open(),
+      getMany: f.memory.getMany,
       get: (k, o) => f.memory.get(k, o),
       commit: (b, o) => f.memory.commit(b, o),
       close: () => f.memory.close(),

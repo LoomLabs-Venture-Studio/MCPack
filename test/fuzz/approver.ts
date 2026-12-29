@@ -360,7 +360,7 @@ async function send(c: ApproverCase, s: State, ask: Ask): Promise<Sent> {
   const bytes = Buffer.concat([Buffer.from(head, 'latin1'), ...framed]);
   // Node ends the connection at the first byte of a target it can't read, so that request goes in one piece.
   const at = target.startsWith('/') ? ask.cuts.filter((cut) => cut < head.length) : [];
-  const { answers } = answersIn(await exchange((await (places ??= listen()))[c.via], short ? bytes.subarray(0, -1) : bytes, at, short));
+  const { answers } = answersIn((await exchange((await (places ??= listen()))[c.via], short ? bytes.subarray(0, -1) : bytes, at, short)).received);
   check(answers.length === 1 || (short && answers.length === 0), 'a request gets one answer', answers);
   const answer = answers[0] ?? NONE;
   const good = ask.auth === 'good' || ask.auth === 'list' ? who : undefined;

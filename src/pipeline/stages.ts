@@ -71,6 +71,9 @@ import type { MetaClassification, MetaRuleView } from '../meta/classify.js';
 import type { ProgressRelay } from '../meta/relay.js';
 import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
+import { sessionView } from '../session/record.js';
+import type { SessionChange } from '../session/record.js';
+import type { SessionRead } from '../session/store.js';
 import { clockUnavailable, genericRefusal, planHint, planRequired } from './refusals.js';
 import type { PlanHint } from './refusals.js';
 import { rollingCapsFor } from './rolling.js';
@@ -241,6 +244,11 @@ export interface StagedCall {
    * Internal.
    */
   readonly meta?: CallerMeta | undefined;
+  /**
+   * The person's session as stage 7 saw it (21C contracts §2.4), for stage 9's join; absent when sessions aren't in use,
+   * and on a call no engine read. Internal.
+   */
+  readonly session?: SessionRead | undefined;
 }
 
 /**
@@ -360,7 +368,12 @@ export type UsageRead =
  * @since v2.0 (Phase 18)
  */
 export type Settlement =
-  | { readonly kind: 'result'; readonly result: CallToolResult }
+  | {
+      readonly kind: 'result';
+      readonly result: CallToolResult;
+      /** What the response hook found, or why it didn't check the answer (21C contracts §1.3); it joins the person's session. */
+      readonly found?: Pick<SessionChange, 'scores' | 'unscreened'>;
+    }
   | { readonly kind: 'timeout' }
   | { readonly kind: 'error'; readonly error: unknown }
   | { readonly kind: 'late'; readonly result: CallToolResult };
@@ -450,6 +463,11 @@ export interface PipelineHooks {
    * Default: none.
    */
   usageAlone?(call: StagedCall): Promise<UsageRead>;
+  /**
+   * The person's session before stage 7, in both modes (21C contracts §2.4): what the engines see, and what stage 9
+   * joins the tool to. A journal that can't give one refuses the call, in watch mode too. Default: sessions aren't in use.
+   */
+  session?(call: StagedCall): Promise<{ readonly ok: true; readonly read: SessionRead } | { readonly ok: false; readonly rule: string }>;
   /** Stage 9. Default: nothing to reserve. */
   reserve?(call: StagedCall, snapshot?: unknown): ReserveOutcome | Promise<ReserveOutcome>;
   /**
@@ -907,6 +925,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         // the strictest outcome wins (deny over hold), and the engine that gave it is the stage. The context has enforce's
         // shape: no `remaining`, which 2.0 sets in neither mode (board decision 3, 2026-12-19).
         if (engines.length === 0) break evaluate;
+        const session = hooks.session === undefined ? undefined : await hooks.session(staged);
+        if (session !== undefined && !session.ok) return refuse(9, [session.rule], staged);
+        if (session !== undefined) staged = Object.freeze({ ...staged, session: session.read });
         const ctx: CallContext = Object.freeze({
           decisionId,
           principal,
@@ -920,6 +941,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           policyHash: policy,
           mode,
           now,
+          ...(session === undefined ? {} : { session: sessionView(session.read.record, session.read.now) }),
         });
         const fired: string[] = [];
         const scored: Readonly<Record<string, number>>[] = [];
@@ -1087,12 +1109,15 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           // Check 6: the per-person rolling caps have room. Always the generic refusal: a rolling cap is
           // secret, and refused probes with different measures would bracket its room for free (D-18-41).
           if (read !== undefined && !read.capsHaveRoom) return refuse(plan === undefined ? 9 : 6, ['quota.rolling_cap'], base);
+          const session = hooks.session === undefined || engines.length === 0 ? undefined : await hooks.session(base);
+          if (session !== undefined && !session.ok) return refuse(9, [session.rule], base);
 
           staged = Object.freeze({
             ...base,
             plan,
             ...(plan === undefined ? {} : { planHandle }),
             ...(read === undefined ? {} : { usage: read.view }),
+            ...(session === undefined ? {} : { session: session.read }),
           });
 
           // Stage 7: argument-dependent hard rules (the rule engine), then the configured engine.
@@ -1116,6 +1141,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               policyHash: policy,
               mode,
               now,
+              ...(session === undefined ? {} : { session: sessionView(session.read.record, session.read.now) }),
             });
             const scored: Readonly<Record<string, number>>[] = [];
             let capped = false;

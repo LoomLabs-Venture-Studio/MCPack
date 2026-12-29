@@ -13,7 +13,8 @@
  *   reads that carry authority, and the checkpoint fence.
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
@@ -36,6 +37,9 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainStore } from '../src/evidence/drain.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink } from '../src/evidence/file-sink.js';
+import type { FileSinkIo } from '../src/evidence/file-sink.js';
+import { readFileSinkRecords } from '../src/evidence/file-sink-reader.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { CURSOR_PREFIX, createHoldEventDelivery, outboxRetention } from '../src/events/delivery.js';
 import type { HoldEventSubscriber } from '../src/events/delivery.js';
@@ -1386,7 +1390,7 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     const heartbeat = memoryHeartbeat();
     const clock = { wall: 1_000_000, mono: 0 };
     const copy = async () => {
-      const store = createFileStateStore({ dir, fileOps: createFileOps(), locks: table.provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
+      const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir, fileOps: createFileOps(), locks: table.provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
       await store.open();
       cleanups.push(() => store.close());
       const logs: string[] = [];
@@ -1851,7 +1855,7 @@ interface Journal {
 
 async function fileStore(dir?: string): Promise<Journal> {
   const root = dir ?? (await prepareJournalDir(join(await tempRoot(), 'journal'), { fileOps: createFileOps() }));
-  const store = createFileStateStore({ dir: root, fileOps: createFileOps(), locks: lockTable().provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
+  const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir: root, fileOps: createFileOps(), locks: lockTable().provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
   await store.open();
   cleanups.push(() => store.close());
   return { dir: root, store };
@@ -1928,6 +1932,7 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
       durability: 'durable',
       sharing: 'host',
       open: async () => ({ status: 'clean', headSeq: 0 }) as never,
+      getMany: async () => [],
       get: async <T>(key: string) => {
         if (holds.has(key)) return { version: 1, value: holds.get(key) } as Versioned<T>;
         return undefined;
@@ -1994,6 +1999,7 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
       durability: 'durable',
       sharing: 'host',
       open: async () => ({ status: 'clean', headSeq: 0 }) as never,
+      getMany: async () => [],
       get: async <T>(key: string) => (holds.has(key) ? ({ version: 1, value: holds.get(key) } as Versioned<T>) : (state.get(key) as Versioned<T> | undefined)),
       commit: async (batch) => {
         commits.push(batch);
@@ -2650,7 +2656,7 @@ function timedLog(): TimedLog {
 
 /** Served build-mode copies on one journal, in process: one lock table; duties driven by the test (no timers). */
 async function servedCopies(
-  options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink; readonly evidence?: Partial<EvidenceConfig>; readonly journal?: Partial<JournalConfig> } = {},
+  options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink | ((copy: number) => EvidenceSink); readonly evidence?: Partial<EvidenceConfig>; readonly journal?: Partial<JournalConfig> } = {},
 ): Promise<ServedCopies> {
   const root = await tempRoot('mcpack-dus-');
   const table = lockTable();
@@ -2691,7 +2697,7 @@ async function servedCopies(
         journal: { dir: journalDir, fsyncProbe: 'off', ...options.journal },
         // B-21A-4: a deployment that enforces has no developer approver; a separate, verified one decides.
         roleMapping: separateApproverMapping('approver'),
-        ...(options.sink === undefined && options.evidence === undefined ? {} : { evidence: { ...(options.sink === undefined ? {} : { sink: options.sink }), ...options.evidence } }),
+        ...(options.sink === undefined && options.evidence === undefined ? {} : { evidence: { ...(options.sink === undefined ? {} : { sink: typeof options.sink === 'function' ? options.sink(copy) : options.sink }), ...options.evidence } }),
         ...(options.holdEvents === true
           ? {
               holdEvents: {
@@ -3159,4 +3165,110 @@ describe('served copies with duties', () => {
     await a.handle.destroy({ timeoutMs: 0 });
     expect(closed).toBe(0);
   }, 60_000);
+
+  // 22 (#56): the file sink undoes a batch that failed, and tries again when that fails too. A checkpoint line is never cut. Once the
+  // copy gave the duty's lock up, what is under those names may be another copy's, acknowledged, on ext4 under the same
+  // inode number. The duty stops, and then the sink forgets it.
+  describe.each([['a file a record', 1], ['one file', undefined]] as const)('the file sink of a copy that no longer has the drain lock, %s', (_, maxFileBytes) => {
+    /**
+     * Copies over one sink directory. The first copy's disk fails each flush and cut of the checkpoint file or, with
+     * `all`, also those of the directory and of what a batch wrote last; every cut or removal of its sink is noted.
+     */
+    const copiesWithFailingDisk = async () => {
+      const dir = join(await tempRoot(), 'sink');
+      const disk = { failing: 'none' as 'none' | 'checkpoints' | 'all', before: [] as readonly string[], held: () => true, touched: [] as { readonly what: string; readonly held: boolean }[] };
+      const fault = async (path: string, call: 'sync' | 'cut'): Promise<void> => {
+        // With a file a record, the one before is flushed again before the next is started: that works.
+        const hit = path.endsWith(CHECKPOINTS_FILE) || (disk.failing === 'all' && (call === 'cut' || maxFileBytes === undefined || !disk.before.includes(path)));
+        if (hit && disk.failing !== 'none') throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      };
+      const touch = (what: string): void => void disk.touched.push({ what: what.replace(`${dir}/`, ''), held: disk.held() });
+      const io: FileSinkIo = {
+        mkdir: (path, options) => fsp.mkdir(path, options),
+        readdir: (path) => fsp.readdir(path),
+        rename: (from, to) => fsp.rename(from, to),
+        // It works, but not the directory's flush after it, so the batch isn't taken back.
+        unlink: (path) => (touch(`remove ${path}`), fsp.unlink(path)),
+        open: async (path, flags, mode) => {
+          const handle = await fsp.open(path, flags, mode);
+          const seam: Record<PropertyKey, unknown> = {
+            sync: () => fault(path, 'sync').then(() => handle.sync()),
+            truncate: (length: number) => (touch(`cut ${path}`), fault(path, 'cut').then(() => handle.truncate(length))),
+          };
+          return new Proxy(handle, { get: (target, key) => seam[key] ?? ((value: unknown) => (typeof value === 'function' ? value.bind(target) : value))(Reflect.get(target, key, target)) });
+        },
+      };
+      const size = maxFileBytes === undefined ? {} : { maxFileBytes };
+      const sinks = [createFileEvidenceSink({ dir, ...size }, io), createFileEvidenceSink({ dir, ...size }, { mkdir: io.mkdir, readdir: io.readdir, open: (path, flags, mode) => fsp.open(path, flags, mode) })];
+      const s = await servedCopies({ sink: (copy) => sinks[copy - 1]!, evidence: { checkpointIntervalMs: 1_000 }, journal: { durableWaitTimeoutMs: 100 } });
+      const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
+      const start = () => s.start(1, quick, { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 } });
+      const a = await start();
+      await tickUntilItDrains(a);
+      disk.held = () => a.journal!.duties()!.held('drain');
+      const signal = new AbortController().signal;
+      /** The sink has every record the journal has, once and in order, and acknowledged it. */
+      const complete = (copy: Assembled) => vi.waitFor(async () => {
+        const { ackedThroughEvidenceSeq, headEvidenceSeq } = copy.handle.metrics().evidence!;
+        expect(ackedThroughEvidenceSeq).toBe(headEvidenceSeq);
+        const seqs = (await readFileSinkRecords(dir)).map((record) => (record as EvidenceRecord).evidenceSeq);
+        expect(seqs).toEqual(Array.from({ length: headEvidenceSeq }, (_x, i) => i + 1));
+      }, { timeout: 10_000 });
+      await pingUntilItRuns(a, signal);
+      await complete(a);
+      /** A batch of the first copy fails, and so does each try to take it back. */
+      const fail = async (): Promise<void> => {
+        disk.before = readdirSync(dir).map((name) => join(dir, name));
+        disk.failing = 'all';
+        const { sinkFailures } = a.handle.metrics().evidence!;
+        await pingUntilItRuns(a, signal);
+        await vi.waitFor(() => expect(a.handle.metrics().evidence!.sinkFailures).toBeGreaterThan(sinkFailures + 2), { timeout: 10_000 });
+        expect(disk.touched.length).toBeGreaterThan(0);
+      };
+      return { disk, start, a, sinks, signal, fail, complete };
+    };
+    const takes = (copy: Assembled) => vi.waitFor(async () => {
+      await copy.journal!.duties()!.beat();
+      await copy.journal!.duties()!.tick();
+      expect(copy.handle.metrics().duties!.drain.held).toBe(true);
+    }, { timeout: 10_000, interval: 30 });
+
+    it('it lost the duty, and has it again: nothing the other copy acknowledged is cut or removed', async () => {
+      const { disk, start, a, sinks, signal, fail, complete } = await copiesWithFailingDisk();
+      const b = await start();
+      // A checkpoint's line first, for it names evidence that was acknowledged.
+      disk.failing = 'checkpoints';
+      await vi.waitFor(async () => {
+        await pingUntilItRuns(a, signal);
+        expect(a.handle.metrics().evidence!.checkpointFailures).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 50 });
+      await complete(a);
+      await fail();
+      await takes(b);
+      await a.journal!.duties()!.tick();
+      expect(a.handle.metrics().duties!.drain.held).toBe(false);
+      disk.failing = 'none';
+      disk.touched.length = 0;
+      await b.journal!.duties()!.beat();
+      await complete(b);
+      // The compaction duty may be this copy's still, and reads the latest checkpoint.
+      await sinks[0]!.checkpoints!.latest(signal).catch(() => undefined);
+      await b.journal!.duties()!.resign();
+      await takes(a);
+      await pingUntilItRuns(a, signal);
+      await complete(a);
+      await a.handle.destroy();
+      expect(disk.touched).toEqual([]);
+    }, 60_000);
+
+    it('it shuts down: the sink closes after the lock is released, and cuts and removes nothing any more', async () => {
+      const { disk, start, a, fail, complete } = await copiesWithFailingDisk();
+      await fail();
+      await a.handle.destroy({ timeoutMs: 1_000 });
+      expect(disk.touched.filter(({ held }) => !held)).toEqual([]);
+      const b = await start();
+      await takes(b);
+      await complete(b);
+    }, 60_000);
+  });
 });

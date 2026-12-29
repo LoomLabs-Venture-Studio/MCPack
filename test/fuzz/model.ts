@@ -8,11 +8,18 @@ import { parseJSONRPCMessage } from '@modelcontextprotocol/server';
 import type { RawScanReason } from '../../src/transport/raw-scan.js';
 import { BATCH_ANSWER, PARSE_ERROR_ANSWER, anyScanRefusal, notJsonRpcAnswer, scanRefusal } from '../support/ingress-answers.js';
 
-/** A broken rule. The campaign turns it, and anything else thrown, into a finding. */
-export class Finding extends Error {}
+/** A broken rule. The campaign turns it, and anything else thrown, into a finding. `rule` is fixed text: it holds no input. */
+export class Finding extends Error {
+  constructor(
+    readonly rule: string,
+    detail?: unknown,
+  ) {
+    super(detail === undefined ? rule : `${rule}: ${JSON.stringify(detail)?.slice(0, 2_000)}`);
+  }
+}
 
 export function check(ok: boolean, what: string, detail?: unknown): asserts ok {
-  if (!ok) throw new Finding(detail === undefined ? what : `${what}: ${JSON.stringify(detail)?.slice(0, 2_000)}`);
+  if (!ok) throw new Finding(what, detail);
 }
 
 /** The message a transport delivers, or the one answer that refuses it. */
