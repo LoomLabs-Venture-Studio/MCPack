@@ -3,16 +3,16 @@ phase: 22
 slug: hardening-docs-and-release
 status: draft
 threats_total: 121
-threats_covered: 86
-threats_limit: 7
-threats_planned: 17
-threats_open: 28
+threats_covered: 88
+threats_limit: 8
+threats_planned: 14
+threats_open: 25
 created: 2026-12-27
 ---
 
 # Phase 22: the threat list, Phases 17 to 21B
 
-One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`, TM-117 at `6566e70`. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
+One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`, TM-117 at `6566e70`; TM-214 to TM-216 with 21B PR 12. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
 
 **Check it:** `node scripts/check-threats.mjs`. It fails when a threat has no row or two, a named test doesn't exist, is skipped or is expected to fail, or a named limit isn't in the public docs. A named test that runs only under a condition (a platform) is listed. With `--release` it also fails while a row is planned or open. It can't tell whether a test proves its row.
 
@@ -20,7 +20,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 
 - **ID.** TM-01 to TM-73 are the threat model's. TM-101 on are new since. TM-201 to TM-221 are the 21B contracts' section 9, rows 1 to 21.
 - **Status.** `covered`: a test fails without the defence. `limit`: accepted, and in the public docs. `planned`: 21B hasn't built it; the row names the planned test. `open`: something is missing, and the row says what. `threats_open` counts planned and open rows.
-- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (91 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (9 rows).
+- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (93 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (9 rows).
 - A quoted test name is the start of its title.
 
 ## Threat Register
@@ -187,9 +187,9 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-211 | The credential is put in the URL | Only https, and common names are refused | `src/http-upstream.ts` | `test/http-upstream-config.test.ts` › "HU-C1: the entry"; the limit on unusual names reaches the docs with 21B PR 9 (HU-K1) | mutation | planned |
 | TM-212 | The agent calls the server directly | A login test at startup | - | planned 21B PR 8: HU-E2 | - | planned |
 | TM-213 | A name comes to point at this machine | The address is checked on every connection | - | planned 21B PR 8: HU-E3 | - | planned |
-| TM-214 | Another local user takes the server's port | No trusted certificate, so nothing is sent | - | planned 21B PR 12: TU-4 | - | planned |
-| TM-215 | A file tool exposes the server's own key | A TLS front under a third account | - | planned 21B PR 12: TU-1, TU-3, with the limit in the docs | - | planned |
-| TM-216 | A compromised server reads the gate's keys | It runs as its own user | - | planned 21B PR 12: TU-1, TU-2 | - | planned |
+| TM-214 | Another local user takes the server's port, or the same port on `::1` | No trusted certificate, so nothing is sent; the documented URL names `127.0.0.1` | `src/transport/upstream-http.ts` | `test/separate-user-harness.test.ts` › "TU-4: the job tries the server and its port as the agent" (the `separate-user` job, with real accounts); `test/upstream-http.test.ts` › "HU-T1: no variable or Node option"; Limit: `docs/enforce-mode.md` › "**Any local user can stop the service**" | mutation | covered |
+| TM-215 | A file tool exposes the server's own key and credential | Nothing in MCPack; the docs advise a TLS front under a third account, which no test builds. The gate's keys and journal stay out of reach (TM-216) | - | Limit: `docs/enforce-mode.md` › "**A tool that reads files or runs code for the agent undoes part of it.**" | - | limit |
+| TM-216 | A compromised server reads the gate's keys or journal | In the documented deployment it runs as its own user | `test/harness/separate-user/tool-layout.ts` | `test/separate-user-harness.test.ts` › "TU-1 and TU-2: the job tries the gate's keys, journal and process as the tool server" (the `separate-user` job, with real accounts); Limit: `docs/enforce-mode.md` › "A stdio tool server runs as the gate's own OS user." | mutation | covered |
 | TM-217 | A compromised server lies in its results | - | - | Open: as TM-53, and no public page says it | - | open |
 | TM-218 | The server changes its tools while the gate runs | Compared at each new session | - | planned 21B PR 7: HU-S2 | - | planned |
 | TM-219 | The server exhausts memory or connections | Limits on size, nesting, requests and replies | `src/transport/upstream-messages.ts`, `src/transport/upstream-http.ts` | `test/upstream-wire.test.ts` › "256 levels of nesting"; planned 21B PR 9: the limit of 10 MiB per call in progress (HU-K1) | mutation | planned |
@@ -212,5 +212,6 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 |---|---|---|---|---|
 | 2026-12-27 | 121 | 92 | 29 | Piece 22-10 (an agent; no human read it) |
 | 2026-12-28 | 121 | 93 | 28 | QA of piece 22-10 and its fix round (agents; no human read it) |
+| 2026-12-28 | 121 | 96 | 25 | TM-214 to TM-216, with 21B PR 12 (an agent; no human read it) |
 
 **Approval:** pending
