@@ -180,6 +180,8 @@ export interface JournalWriterOptions {
   readonly superseded?: () => boolean;
   /** A batch's `fsync` succeeded, so every byte before the cursor is on disk, other copies' batches included (Phase 22). */
   readonly onFlushed?: () => void;
+  /** The copy entered the failed state (once): nothing more is written until a restart. */
+  readonly onFailed?: () => void;
   /** The records {@link beforeWrite} asked for were written. */
   readonly onPrepended?: (records: readonly JournalRecord[], at: WrittenAt) => void;
   /**
@@ -689,7 +691,9 @@ export class JournalWriter {
 
   /** The failed state: this flush's batches, every queued one and every later one fail; the lock is kept. */
   #enterFailed(error: unknown, live: readonly WriterEntry[]): void {
+    const first = this.#failure === null;
     this.#failure = { error };
+    if (first) this.#o.onFailed?.();
     clearTimeout(this.#idle);
     this.#idle = undefined;
     const queued = this.#queue;

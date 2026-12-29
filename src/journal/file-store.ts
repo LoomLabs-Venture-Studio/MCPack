@@ -654,6 +654,26 @@ export function catchUpFailedLine(writer: number | null, detail: string): string
   );
 }
 
+const FAILED_STEPS: Readonly<Record<JournalFailure['op'], string>> = Object.freeze({
+  write: 'a write to the journal',
+  fsync: "the journal's flush",
+  fsyncDir: "the flush of the journal's folder",
+  ftruncate: "cutting off the journal's torn end",
+});
+
+/**
+ * The operator line when a write or a flush failed and stopped this copy (Phase 22; ADR-001 §4.4) **[DOCUMENTED]**: what
+ * failed and why, and that this is the copy to stop. Whoever asked for the flush: a call, the drain, a view, a webhook.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function journalFailedLine(writer: number | null, failure: JournalFailure): string {
+  return (
+    `MCPack: ${FAILED_STEPS[failure.op]} failed (${failure.message}). This copy (writer ${writer ?? 'unknown'}, pid ${process.pid}) stopped writing ` +
+    'and keeps the write lock: every copy on this journal refuses gated calls until this one is stopped.'
+  );
+}
+
 /** A catch-up failure as the failed state's error (catch-up.ts errors keep their code). */
 function catchUpFailure(error: unknown): JournalFailedError {
   if (error instanceof JournalFailedError) return error;
@@ -1652,14 +1672,23 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   /** The catch-up failure that stopped this copy. Its view may end partway through a file, inside the snapshot too. */
   let stop: JournalFailedError | null = null;
-  /** A catch-up failure as the failed state's error, logged once for the operator. */
+  let saidStopped = false;
+  /**
+   * Why this copy stopped, logged once for the operator: the write or flush that failed, whoever met it first, or what a
+   * catch-up `found`. A failed write while the copy opens or closes isn't: the start is refused with it, or the lock goes.
+   */
+  const sayStopped = (found?: JournalFailure): void => {
+    const line = fileOps.failure !== null && state === 'open' ? journalFailedLine(writerNumber, fileOps.failure) : found && catchUpFailedLine(writerNumber, found.message);
+    if (saidStopped || line === undefined) return;
+    saidStopped = true;
+    log(line);
+  };
+  /** A catch-up failure as the failed state's error. */
   const stopped = (error: unknown): JournalFailedError => {
     const failure = catchUpFailure(error);
     movingFile = false;
-    if (stop === null) {
-      stop = failure;
-      log(catchUpFailedLine(writerNumber, failure.failure.message));
-    }
+    stop ??= failure;
+    sayStopped(failure.failure);
     return failure;
   };
 
@@ -1990,6 +2019,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         othersActive: () => clock.now() - othersAt < OTHERS_ACTIVE_MS,
         beforeLock: () => catchUp(),
         onFlushed: () => (flushedSeq = cursor!.chain.headSeq),
+        onFailed: () => sayStopped(),
         onPrepended(records, at) {
           records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time));
           noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length, at.time, writerNumber!);

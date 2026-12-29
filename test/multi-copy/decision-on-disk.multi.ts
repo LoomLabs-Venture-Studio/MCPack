@@ -8,9 +8,11 @@
  * `test/decision-on-disk.test.ts`.
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApproverClient } from '../../src/approver/client.js';
 import { runApproveCli } from '../../src/approver/cli.js';
 import { copyDeployment, startLockHelper } from '../support/copy-runner.js';
@@ -140,3 +142,107 @@ it.each(['settle_done', 'redispatch'] as const)("a dead letter's queued %s is no
   expect(await t.shown(t.b)).toEqual(DEAD);
   expect(await t.act(t.b, 'op2', 'settle_done')).toEqual({ ok: true, status: 'completed' });
 }, TIMEOUT);
+
+/**
+ * ADR-001 §4.4: a copy whose flush fails stops and keeps the write lock, whoever asked for the flush, so every copy
+ * refuses until that one is stopped. It says so itself, once: the others only know that the disk is too slow.
+ */
+describe('a copy whose flush fails says that it is the one to stop', () => {
+  /**
+   * `failing` and `other`, and holds made by `other`. With `webhookUrl`, `failing` has the duties, but for the drain's: its
+   * lock is a third process's, so that no flush of the drain comes before the webhook's.
+   */
+  const scene = async (webhookUrl?: string) => {
+    const root = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'mcpack-ds-'));
+    roots.push(root);
+    const d = copyDeployment(root, {
+      tipCap: 1_000, durableWaitTimeoutMs: DURABLE_WAIT, holdSweepMs: 60_000, compactionTimers: false, approverToken: true,
+      ...(webhookUrl === undefined ? {} : { events: { subscribers: [], webhookUrl } }),
+    });
+    if (webhookUrl !== undefined) {
+      const lock = await startLockHelper(root);
+      procs.push(lock);
+      await lock.request('open', { dir: d.journalDir });
+      await lock.request('hold', { dir: d.journalDir, name: 'duty-drain', mode: 'exclusive' });
+    }
+    const start = async (): Promise<CopyProcess> => {
+      const copy = await d.start();
+      procs.push(copy);
+      return copy;
+    };
+    const first = await start();
+    const second = await start();
+    const [failing, other] = webhookUrl === undefined ? [second, first] : [first, second];
+    const { plan_handle } = await other.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 100 });
+    let amount = 200;
+    /** A new hold, in the last batch of the journal: the failing copy can't know that it is on disk. */
+    const hold = async (): Promise<string> => {
+      const { text } = await other.request<CallAnswer>('call', { tool: 'refund', args: { amount: (amount += 1), plan_handle } });
+      return /hold_[A-Za-z0-9_-]{20,}/.exec(text)![0];
+    };
+    const tip = (by: CopyProcess) => by.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } });
+    /** The failing copy named the cause and itself, once; every copy refuses until it is stopped, and then the other goes on. */
+    const expectNamed = async (what: string): Promise<void> => {
+      const line = `MCPack: ${what} failed (EIO: i/o error, fsync). This copy (writer ${failing.writer}, pid ${failing.pid}) stopped writing and keeps the write lock: every copy on this journal refuses gated calls until this one is stopped.`;
+      await vi.waitFor(() => expect(failing.stderr).toContain(line), { timeout: 30_000, interval: 20 });
+      for (const by of [failing, other]) expect(await tip(by)).toMatchObject({ isError: true, text: expect.stringMatching(/^Refused\./) as string });
+      expect(failing.stderr.split('This copy (writer')).toHaveLength(2);
+      expect(other.stderr).not.toContain('This copy (writer');
+      await failing.kill();
+      expect(await tip(other)).toMatchObject({ isError: false });
+    };
+    return { d, root, failing, other, hold, tip, expectNamed };
+  };
+
+  it.each(['a view', 'a list'] as const)('%s asked for it', async (what) => {
+    const t = await scene();
+    const socketPath = join(t.root, 'a.sock');
+    await t.failing.request('listen', { socketPath });
+    await t.failing.request('whenActive');
+    const client = createApproverClient({ socketPath, token: readFileSync(t.d.tokenFile!, 'utf8').trim() });
+    expect((await client.getHold(await t.hold()))?.status).toBe('pending');
+    await t.failing.request('failFsync', { of: 'journal' });
+    const holdId = await t.hold();
+    const asked = what === 'a view' ? client.getHold(holdId) : client.listHolds({ status: 'pending' });
+    await expect(asked).rejects.toMatchObject({ status: 503 });
+    let said = '';
+    const out = { write: (text: string) => (said += text) };
+    expect(await runApproveCli([...(what === 'a view' ? ['show', holdId] : ['list']), '--socket', socketPath, '--token-file', t.d.tokenFile!], { stdout: out, stderr: out })).toBe(1);
+    expect(said).toBe('mcpack-approve: the approver API answered HTTP 503 (unavailable). Try again later.\n');
+    await t.expectNamed("the journal's flush");
+  }, TIMEOUT);
+
+  it("the webhook's poll asked for it, and the webhook hears nothing of the hold", async () => {
+    const heard: string[] = [];
+    const hook = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => (body += String(chunk)));
+      req.on('end', () => {
+        heard.push(body);
+        res.writeHead(204).end();
+      });
+    });
+    await new Promise<void>((resolve) => hook.listen(0, '127.0.0.1', resolve));
+    try {
+      const t = await scene(`http://127.0.0.1:${(hook.address() as AddressInfo).port}/hook`);
+      const { events, drain } = (await t.failing.request<{ duties: Record<string, { held: boolean }> }>('metricsAll')).duties;
+      expect([events!.held, drain!.held]).toEqual([true, false]);
+      const first = await t.hold();
+      await vi.waitFor(() => expect(heard.join()).toContain(first), { timeout: 30_000, interval: 20 });
+      await t.failing.request('failFsync', { of: 'journal' });
+      const holdId = await t.hold();
+      await t.expectNamed("the journal's flush");
+      expect(heard.join()).not.toContain(holdId);
+    } finally {
+      hook.close();
+    }
+  }, TIMEOUT);
+
+  it("its first write after another copy's compaction asked for the flush of the folder", async () => {
+    const t = await scene();
+    expect(await t.other.request('compact')).toMatchObject({ done: true });
+    await t.failing.request('failFsync', { of: 'folder' });
+    expect(await t.tip(t.failing)).toMatchObject({ isError: true });
+    await t.expectNamed("the flush of the journal's folder");
+  }, TIMEOUT);
+});
