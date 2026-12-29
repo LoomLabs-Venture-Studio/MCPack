@@ -553,19 +553,20 @@ describe('not in use yet', () => {
     evaluateResponse: () => ({ scores: { risk: 1 }, rulesFired: [] }),
   };
   const TOOL: BuildToolDefinition = { name: 'read_customer', description: 'Reads a customer', inputSchema: { type: 'object', properties: {} }, handler: async () => 'Ann' };
-  const rulebook = { version: 1, planApproverRole: 'agent', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3_600 } }, tools: { read_customer: { needsPlan: false, sideEffects: 'none', dataClasses: ['pii'], denyIf: [{ id: 'bad_answer', session: 'unscreened' }] } } };
+  const rulebook = { version: 1, planApproverRole: 'agent', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3_600 } }, tools: { read_customer: { needsPlan: false, sideEffects: 'none' } } };
 
+  // As every entry point serves today (the option off), an engine's hook puts nothing in use. With the option, a rulebook
+  // without labels or session conditions doesn't either.
   it.each([
-    ['enforce', true, false],
     ['enforce', false, true],
-    ['enforce', true, true],
-    ['watch', true, false],
     ['watch', false, true],
-    ['watch', false, false],
-  ] as const)('a served gate reads and writes no session: %s, a rulebook with a label %s, an engine with the hook %s', { timeout: 30_000 }, async (mode, withRulebook, withEngine) => {
+    ['enforce', false, false],
+    ['enforce', true, false],
+    ['watch', true, false],
+  ] as const)('a served gate reads and writes no session: %s, the internal option %s, an engine with the hook %s', { timeout: 30_000 }, async (mode, sessionRulebook, withEngine) => {
     const { root } = await newHome();
     const file = join(root, 'manifest.json');
-    writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'no-session', generation: 1 }, hooks: withEngine ? { riskEngine: '1' } : {}, rulebook: withRulebook ? rulebook : null, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
+    writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'no-session', generation: 1 }, hooks: withEngine ? { riskEngine: '1' } : {}, rulebook, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
     const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
     const config: MCPackConfig = {
       roles: { agent: { tools: '*' } },
@@ -575,15 +576,14 @@ describe('not in use yet', () => {
       journal: { dir: join(root, 'served'), fsyncProbe: 'off' },
       ...(withEngine ? { riskEngine: engine } : {}),
     };
-    const input = { ...createBuildBackend([TOOL]), serverInfo: { name: 'no-session', version: '1' }, sessionRulebook: true, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const }, evidenceIo: { log: () => undefined } };
+    const input = { ...createBuildBackend([TOOL]), serverInfo: { name: 'no-session', version: '1' }, sessionRulebook, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const }, evidenceIo: { log: () => undefined } };
     const started = await startAssembled(mode === 'enforce' ? assembleEnforcing(config, input) : assemble(config, input));
     try {
       const store = started.journal!.store()!;
       const reads = [vi.spyOn(store, 'getMany'), vi.spyOn(store, 'get')];
       for (let i = 0; i < 3; i += 1) {
         const answer = await started.gate.callTool(started.stdioPrincipal, 'read_customer', {}, new AbortController().signal);
-        // The condition reads the session, and there is none to read: it fails closed.
-        expect(answer.isError === true).toBe(mode === 'enforce' && withRulebook);
+        expect(answer).toEqual({ content: [{ type: 'text', text: 'Ann' }] });
       }
       await store.flush();
       const all: string[] = [];

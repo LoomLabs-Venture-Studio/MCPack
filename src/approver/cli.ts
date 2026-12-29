@@ -49,7 +49,7 @@ import type { ApprovalDecisionResponse } from '../approvals/queue.js';
 import type { ApprovalDecisionRequest } from '../approvals/rule-ar.js';
 import { escapeForDisplay } from '../display.js';
 import type { HoldStatus } from '../state/store.js';
-import { checkSocket, createApproverClient, isBearer, isHoldId, MAX_TOKEN_CHARS } from './client.js';
+import { ApproverClientError, checkSocket, createApproverClient, isBearer, isHoldId, MAX_TOKEN_CHARS } from './client.js';
 import type { ApproverClient } from './client.js';
 import { currentEnvironment, defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
 import type { ListenerEnvironment } from './listener.js';
@@ -293,7 +293,9 @@ export async function runApproveCli(argv: readonly string[], io: ApproveCliIo): 
   try {
     return await run(argv, io, fail);
   } catch (error: unknown) {
-    return fail(errorText(error));
+    // The gate can't show or decide anything now, as when what it holds can't be flushed to the disk: nothing was decided.
+    const passing = error instanceof ApproverClientError && error.status === 503;
+    return fail(`${errorText(error)}${passing ? ' Try again later.' : ''}`);
   }
 }
 

@@ -319,7 +319,7 @@ describe('SS-5: the wait and its texts', () => {
       }
       answer.resolve(answerOf(DATA));
       expect(await running.done).toBe(rest(running.decisionId, true));
-      expect([a.withheld, a.started]).toEqual([['failed read_crm'], ['read_crm']]);
+      expect([a.withheld, a.started]).toEqual([['damaged read_crm'], ['read_crm']]);
       await a.store.commit({ put: { [d.sessionKey]: before } });
     }
   });

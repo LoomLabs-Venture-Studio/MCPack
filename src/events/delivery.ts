@@ -12,6 +12,11 @@
  *   event's `seq` is the placeholder 0 until Phase 19's journal assigns it at
  *   write time; the delivered event carries the version. Events of one batch
  *   share a `seq` and are ordered by event ID; a delivery never splits them.
+ * - **Only from the disk.** On the journal an event goes out once its batch is
+ *   on disk, whichever copy wrote it: a copy's batch can be read before its
+ *   `fsync`, and a power cut then undoes what it reports. The duty flushes it
+ *   if it must ({@link HoldEventTail.untilOnDisk}); an event that can't be
+ *   flushed in time waits for a later poll, with those after it.
  * - **Scope** (red team RT-25). The tenant and roles of an event are read from
  *   its hold record, with the filter the approver API applies (rule AR rules 2
  *   and 3): the hold's tenant, and for a call hold its approver role and
@@ -153,6 +158,8 @@ export interface HoldEventTail {
   catchUp(): Promise<void>;
   /** Durable records after `seq`, in order, at most `limit`. */
   readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
+  /** Whether the record at `seq`, once read, is on disk: flushes it if that isn't known, and is false when that takes too long. */
+  untilOnDisk(seq: number): Promise<boolean>;
 }
 
 /**
@@ -536,14 +543,17 @@ export function createHoldEventDelivery(
         await tail.catchUp();
         for (;;) {
           const records = await tail.readAfter(top, { limit: TAIL_PAGE });
+          let waits = false;
           for (const record of records) {
+            waits = record.kind === 'event' && !(await tail.untilOnDisk(record.seq));
+            if (waits) break;
             top = seqOfRecord(record);
             if (record.kind !== 'event') continue;
             const event = parseHoldEvent(record.event, record.seq);
             if (event === undefined) malformed += 1;
             else fresh.push({ seq: record.seq, event });
           }
-          if (records.length < TAIL_PAGE || stopped) break;
+          if (waits || records.length < TAIL_PAGE || stopped) break;
         }
       } else {
         for await (const [, entry] of store.scan(OUTBOX_PREFIX)) {
