@@ -525,7 +525,9 @@ describe('served starts', () => {
     const d = await deployment();
     let copy = await d.start(old, T0);
     const mark = T0 + 30 * DAY;
-    await copy.store.commit(put([[keyOf('early'), session(T0, nameOf('early'))]]));
+    // More than 1,000 sessions, so the operator is told that the reset may take a while.
+    const early = Array.from({ length: 1_000 }, (_, i) => [keyOf(`early-${i}`), session(T0, nameOf(`early-${i}`))] as const);
+    for (let i = 0; i < early.length; i += 200) expect(await copy.store.commit(put(early.slice(i, i + 200)))).toEqual({ ok: true });
     copy.time.t = mark;
     await copy.store.commit(put([[keyOf('late'), session(mark, nameOf('late'))]]));
     await copy.stop();
@@ -535,7 +537,7 @@ describe('served starts', () => {
     await expect(d.start(ring(P2), T0 + HOUR)).rejects.toThrow(`MCPack: 1 sessions still need the principal key "p1", until ${new Date(until).toISOString()}.`);
 
     copy = await d.start(old, T0 + HOUR);
-    expect(copy.log.filter((line) => line.startsWith('MCPack: clock reset:'))).toHaveLength(1);
+    expect(copy.log.filter((line) => /clock reset(:| lowers)/.test(line))).toEqual([manySessionsLine(1_001), expect.stringMatching(/^MCPack: clock reset:/)]);
     expect(copy.assembled.gate.now()).toBe(T0 + HOUR);
     expect(await keysOf(copy.store)).toEqual([keyOf('late')]);
     expect((await copy.store.get<SessionRecord>(keyOf('late')))!.value).toMatchObject({ startedAt: T0 + HOUR, lastActivity: T0 + HOUR, reset: mark });
