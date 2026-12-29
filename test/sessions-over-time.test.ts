@@ -155,6 +155,21 @@ describe('SS-7: compaction and reopening', () => {
     await g.close();
   });
 
+  it('a content-key switch neither closes, carries nor changes a session, and a compaction after it restates it', async () => {
+    const home = await newHome();
+    const keys = { content: ring(key('c1')), principal: old, request: ring(key('r1')) };
+    let g = await startGate(home, { keys });
+    await g.store.commit(put([[keyOf('live'), session(T0, nameOf('live'))]]));
+    const live = await g.store.get(keyOf('live'));
+    await g.close();
+    g = await startGate(home, { keys: { ...keys, content: ring(key('c2'), [keys.content.active]) } });
+    expect(g.switched).toMatchObject({ closed: 0, carried: 0, to: { contentKeyId: 'c2' } });
+    expect(await g.store.get(keyOf('live'))).toEqual(live);
+    expect(await g.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    expect((await g.store.get(keyOf('live')))!.value).toEqual(live!.value);
+    await g.close();
+  });
+
   it('at the old mark a compaction, like the sweep, leaves a session that the reset under way has lowered', async () => {
     const mark = T0 + 3 * DAY;
     const [lowered, before] = [session(T0, nameOf('a'), { reset: mark }), session(T0, nameOf('b'), { reset: mark - 1 })];
