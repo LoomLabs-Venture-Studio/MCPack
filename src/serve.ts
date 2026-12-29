@@ -2250,8 +2250,10 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   );
   if (switching) {
     await store.writeWriterRecord();
-    // Alone no more: the exclusive presence lock becomes this copy's shared one.
+    // Alone no more: the exclusive presence lock becomes this copy's shared one. 22-23: a newer version may have waited for
+    // it since this start looked; it has `handover` first, so this look sees it, and the journal is left to it.
     locks.release('presence');
+    if (await handoverHeld(locks, io.handover?.confirmMs)) throw new Error(HANDOVER_START_REFUSAL);
     await takePresence(locks, io.presenceWaitMs);
   }
   slot.anchorAppended = anchor?.appended;

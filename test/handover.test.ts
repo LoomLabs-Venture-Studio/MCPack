@@ -47,20 +47,26 @@ function deployment() {
   const table = lockTable();
   const newer = table.provider();
   const tries: LockName[] = [];
-  const keys = Object.fromEntries(['request', 'requestState', 'content', 'webhook', 'principal'].map((name) => [name, { active: { id: `${name}1`, key: randomBytes(32) } }]));
+  const newKeys = (n: number) => Object.fromEntries(['request', 'requestState', 'content', 'webhook', 'principal'].map((name) => [name, { active: { id: `${name}${n}`, key: randomBytes(32) } }]));
+  let keys = newKeys(1);
   let waiting: (() => void)[] | null = null;
   const tools: BuildToolDefinition[] = [
     { name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: async () => (waiting === null ? undefined : await new Promise<void>((go) => waiting!.push(go)), 'pong') },
   ];
   const file = join(root, 'manifest.json');
-  writeFileSync(file, JSON.stringify({
-    mcpackManifest: 1, deployment: { id: 'handover', generation: 1 }, evidence: { profile: 'facts' }, hooks: {},
+  const writeManifest = (generation: number): void => writeFileSync(file, JSON.stringify({
+    mcpackManifest: 1, deployment: { id: 'handover', generation }, evidence: { profile: 'facts' }, hooks: {},
     rulebook: { version: 1, tools: { ping: { needsPlan: false } }, planApproverRole: 'agent', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 60 } } },
     tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
   }));
-  return {
+  writeManifest(1);
+  const d = {
     newer,
     tries,
+    /** Called after each release of a lock by a copy. */
+    onRelease: (_name: LockName): void => undefined,
+    /** Copies started from now on have another content key (and generation), which their first start switches to. */
+    switchKeys: () => void (writeManifest(2), keys = { ...keys, content: { active: newKeys(2)['content']!.active, retired: [keys['content']!.active] } as never }),
     /** Pings wait until the answer is called; `count` of them do now. */
     hold: () => (waiting = [], { count: () => waiting?.length ?? 0, answer: () => { const all = waiting ?? []; waiting = null; for (const go of all) go(); } }),
     async start(io: JournalIo = {}) {
@@ -69,6 +75,7 @@ function deployment() {
         ...inner,
         tryShared: (name) => (tries.push(name), inner.tryShared(name)),
         tryExclusive: (name) => (tries.push(name), inner.tryExclusive(name)),
+        release: (name) => (inner.release(name), d.onRelease(name)),
       };
       const log: string[] = [];
       const exits: number[] = [];
@@ -85,6 +92,7 @@ function deployment() {
       return { copy, log, exits, ping };
     },
   };
+  return d;
 }
 
 describe('22-23: what counts as held', () => {
@@ -236,6 +244,28 @@ describe('22-23: a copy and a newer version', () => {
     await vi.waitFor(() => expect(d.tries.at(-1)).toBe('presence'));
     d.newer.tryExclusive('handover');
     await late;
+  });
+
+  it('a start that switches keys looks again once it let the presence lock go, before it takes it back: a newer version that waited goes first', async () => {
+    const d = deployment();
+    const first = await d.start();
+    expect(await first.ping()).toBe('pong');
+    await first.copy.handle.destroy();
+    d.switchKeys();
+    // The presence lock is let go twice: to ask for it alone, and when the switch is done.
+    let releases = 0;
+    d.onRelease = (name) => {
+      if (name === 'presence' && (releases += 1) === 2) d.newer.tryExclusive('handover');
+    };
+    await expect(d.start()).rejects.toThrow(HANDOVER_START_REFUSAL);
+    expect(releases).toBe(2);
+    expect(d.tries.slice(d.tries.lastIndexOf('presence') + 1)).toContain('handover');
+    expect(d.newer.tryExclusive('presence')).toBe(true);
+    d.newer.release('presence');
+    d.newer.release('handover');
+    d.onRelease = () => undefined;
+    // The switch itself was whole: the next start of this version serves.
+    expect(await (await d.start()).ping()).toBe('pong');
   });
 
   it('a running copy leaves: no new call, its run in flight finished and recorded, one line, exit 75; it does not go back when the lock is let go', async () => {
