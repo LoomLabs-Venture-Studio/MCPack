@@ -1,8 +1,8 @@
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
 import { filteredResult, isNotSent, toolFailure } from './backend.js';
-import { createAnswers } from './engine/answers.js';
-import type { Answers } from './engine/answers.js';
+import { createAnswerCheck } from './engine/answer-check.js';
+import type { AnswerChecker } from './engine/answer-check.js';
 import { hasResponseHook } from './engine/response.js';
 import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
@@ -538,7 +538,7 @@ export interface Gate {
   /** Internal (21C contracts §6.5): the end of shutdown's step 2: a response hook still running is aborted, its answer marked. */
   endChecks(): void;
   /** Internal: `metrics().responses`; undefined when sessions aren't in use. */
-  readonly responseMetrics: Answers['metrics'] | undefined;
+  readonly responseMetrics: AnswerChecker['metrics'] | undefined;
 }
 
 /**
@@ -975,7 +975,7 @@ export function createGate(opts: GateOptions): Gate {
   const answers =
     opts.sessions === undefined
       ? undefined
-      : createAnswers({
+      : createAnswerCheck({
           engine: hasResponseHook(opts.riskEngine) ? opts.riskEngine : undefined,
           sessionNow: (call) => quotas.sessionNow!(call),
           log: opts.sessions.log,

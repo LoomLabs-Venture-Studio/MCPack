@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { createBuildBackend, createWrapBackend } from '../src/backend.js';
 import type { BuildToolDefinition, ClientBackend } from '../src/backend.js';
 import type { CallContext, Decision, ResponseContext, ResponseOutput, RiskEngine } from '../src/contracts.js';
-import { ANSWER_LINE_MS, createAnswers } from '../src/engine/answers.js';
+import { ANSWER_LINE_MS, createAnswerCheck } from '../src/engine/answer-check.js';
 import { inTime } from '../src/engine/response.js';
 import { createHttpBackend } from '../src/http-backend.js';
 import { readHttpUpstreamFiles } from '../src/http-upstream.js';
@@ -397,7 +397,7 @@ describe('the context, the counts and the lines', () => {
     const lines: string[] = [];
     let now = 5;
     vi.spyOn(performance, 'now').mockImplementation(() => now);
-    const { use, metrics } = createAnswers({ engine: undefined, sessionNow: async () => undefined, log: (line) => void lines.push(line) });
+    const { use, metrics } = createAnswerCheck({ engine: undefined, sessionNow: async () => undefined, log: (line) => void lines.push(line) });
     const call = { tool: 'a\n"b\u202e', decisionId: 'dec_1' } as never;
     for (const at of [5, 5 + ANSWER_LINE_MS - 1, 5 + ANSWER_LINE_MS]) {
       now = at;

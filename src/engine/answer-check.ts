@@ -24,7 +24,7 @@ import type { RespondingEngine, ResponseCheck } from './response.js';
 export const ANSWER_LINE_MS = 60_000;
 
 /** @since v2.0 (Phase 21) */
-export interface AnswerOptions {
+export interface AnswerCheckOptions {
   /** The engine with the hook; undefined when only labels or session conditions are in use: then no answer is copied or checked. */
   readonly engine: RespondingEngine | undefined;
   /** The person's session now, with this call's tool; undefined when it can't be read. */
@@ -33,7 +33,7 @@ export interface AnswerOptions {
 }
 
 /** @since v2.0 (Phase 21) */
-export interface Answers {
+export interface AnswerChecker {
   /** For the pipeline; undefined without the hook. */
   readonly check: AnswerCheck | undefined;
   /** For the quotas. */
@@ -44,7 +44,7 @@ export interface Answers {
 }
 
 /** @since v2.0 (Phase 21) */
-export function createAnswers({ engine, sessionNow, log }: AnswerOptions): Answers {
+export function createAnswerCheck({ engine, sessionNow, log }: AnswerCheckOptions): AnswerChecker {
   const counts = { checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 };
   const printed = new Map<string, number>();
   const say = (kind: string, line: string): void => {
