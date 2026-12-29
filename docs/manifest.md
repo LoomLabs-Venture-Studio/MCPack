@@ -199,6 +199,8 @@ Code can't be hashed, so the manifest names a version for each hook you supply a
 | `callerStatus` | `config.callerStatus` is set |
 | `riskEngine` | `config.riskEngine` is set |
 
+[Agents with their own identity](agent-identity.md) uses a `personResolver` to name the owner of each agent.
+
 A missing one stops startup:
 
 ```
