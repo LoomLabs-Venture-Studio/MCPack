@@ -68,6 +68,7 @@ import {
   HEX_LENGTH,
   isHashSetting,
   isPolicyHash,
+  isUnknownPhase,
   parseDigest,
   parseKeyedDigest,
   RECORD_VERSION,
@@ -316,10 +317,15 @@ export function evidenceTags(record: Readonly<Record<string, unknown>>): FoundTa
  * check ({@link checkRecordShape}) already requires it on every evidence
  * record; it is required here too so this check holds on its own.
  *
+ * A record of a phase a later version added has no tag this version can judge:
+ * its `approval`, `facts` or `argHash` need not be what they are here. Its hash
+ * covers them as they are. Only a reader gets this far with one.
+ *
  * @since v2.0 (Phase 19)
  */
 export function evidenceTagMismatch(record: Readonly<Record<string, unknown>>, setting: HashSetting): string | null {
   if (!isPolicyHash(record['policyHash'])) return 'policyHash';
+  if (isUnknownPhase(record['phase'])) return null;
   for (const tag of evidenceTags(record)) {
     if (!tagFits(tag, setting)) return tag.field;
   }
@@ -754,7 +760,8 @@ export class JournalChain {
    * each its seq, `prev` and, for evidence, `evidenceSeq` and `evidencePrev`,
    * then its `hash` under the setting for its seq, and checks every rule
    * {@link acceptBatch} checks, the record shapes and the header time
-   * included. Throws {@link JournalChainError} if one fails.
+   * included, and refuses an evidence phase this version doesn't know, which
+   * acceptBatch takes. Throws {@link JournalChainError} if one fails.
    *
    * Changes nothing: it returns the records and the chain after them. The
    * writer adopts `next` only once the batch is written and fsynced, so a
@@ -773,7 +780,7 @@ export class JournalChain {
     for (const p of prepared) {
       const record = fork.#build(p, start);
       const seq = linksOf(record).seq;
-      const shaped = checkRecordShape(record);
+      const shaped = checkRecordShape(record, 'writer');
       if (!shaped.ok) throw new JournalChainError({ kind: 'shape', seq, detail: `has an invalid record at seq ${seq} (${shaped.detail})` });
       const problem = fork.#accept(record, linksOf(record).hash, deferred);
       if (problem !== null) throw new JournalChainError(problem);

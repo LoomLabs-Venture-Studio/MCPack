@@ -60,6 +60,7 @@ import {
   decodePayload,
   decodeRecord,
   HEADER_BYTES,
+  isUnknownPhase,
   MAX_PAYLOAD_BYTES,
   MAX_RECORDS,
   MAX_SEQ,
@@ -541,6 +542,19 @@ async function scanForward(reader: BatchReader, chain: JournalChain, onBatch: Re
   return { offset, kind: problem.kind, header: null, decoded: null, problem };
 }
 
+/** Beside each listed batch, never in it: the list's digest covers every field of the list. */
+const LATER_PHASES = new WeakMap<DiscardedBatch, readonly string[]>();
+
+/**
+ * The phases this version doesn't know among a listed batch's evidence, one
+ * entry per record.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function unknownPhasesOf(batch: DiscardedBatch): readonly string[] {
+  return LATER_PHASES.get(batch) ?? [];
+}
+
 /** The phases whose records count as calls, holds and approvals in a discard list. */
 const CALL_PHASES: ReadonlySet<string> = new Set(['authorized', 'completed', 'denied', 'uncertain', 'plan']);
 const HOLD_PHASES: ReadonlySet<string> = new Set(['held', 'expired']);
@@ -560,6 +574,7 @@ function describeBatch(offset: number, batch: CompleteBatch): DiscardedBatch {
   const holds = new Set<string>();
   const approvals = new Set<string>();
   const quota = new Set<string>();
+  const later: string[] = [];
   for (const frame of batch.frames) {
     const decoded = decodeRecord(frame);
     if (!decoded.ok) continue;
@@ -570,13 +585,14 @@ function describeBatch(offset: number, batch: CompleteBatch): DiscardedBatch {
       const e = record.record as unknown as Readonly<Record<string, unknown>>;
       const decisionId = e['decisionId'];
       const holdId = e['holdId'];
+      if (isUnknownPhase(record.record.phase)) later.push(record.record.phase);
       if (CALL_PHASES.has(record.record.phase) && typeof decisionId === 'string') calls.add(decisionId);
       if (HOLD_PHASES.has(record.record.phase) && typeof holdId === 'string') holds.add(holdId);
       if (APPROVAL_PHASES.has(record.record.phase) && typeof decisionId === 'string') approvals.add(decisionId);
     }
   }
   const h = batch.header;
-  return {
+  const listed: DiscardedBatch = {
     offset,
     bytes: HEADER_BYTES + h.payloadBytes,
     firstSeq: h.firstSeq,
@@ -589,6 +605,8 @@ function describeBatch(offset: number, batch: CompleteBatch): DiscardedBatch {
     approvals: [...approvals],
     quotaChanges: [...quota],
   };
+  LATER_PHASES.set(listed, later);
+  return listed;
 }
 
 /** A batch of a format above what this version reads. */
