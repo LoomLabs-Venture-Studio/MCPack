@@ -380,7 +380,10 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
   }
   const dependencies = Object.keys(pkg.dependencies ?? {});
   check(same(dependencies, spec.dependencies), `${name}: runtime dependencies are ${spec.dependencies.join(', ') || 'none'}`, dependencies.join(', '));
-  const more = ['optionalDependencies', 'bundleDependencies', 'bundledDependencies'].filter((field) => Object.keys(pkg[field] ?? {}).length > 0);
+  const more = ['optionalDependencies', 'bundleDependencies', 'bundledDependencies'].filter(
+    // `true` has no keys and bundles every dependency, so for the bundle fields being there is enough.
+    (field) => (field === 'optionalDependencies' ? Object.keys(pkg[field] ?? {}).length > 0 : pkg[field] !== undefined),
+  );
   check(more.length === 0, `${name}: no optional or bundled dependencies`, more.join(', '));
   const hooks = ['preinstall', 'install', 'postinstall'].filter((hook) => pkg.scripts?.[hook] !== undefined);
   check(hooks.length === 0, `${name}: no install script`, hooks.join(', '));
