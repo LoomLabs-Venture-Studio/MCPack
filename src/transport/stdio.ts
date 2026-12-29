@@ -47,9 +47,11 @@ export interface MCPackStdioTransportOptions {
    * the raw scan's reason or `'hook'`, never with the bytes. It returns the
    * decision ID the refusal was recorded under, which the error line carries
    * (20-06). When it returns a promise, the line is written once it settles, so
-   * its `denied` evidence record is committed before the refusal is sent; error
-   * lines keep their order. A callback that is absent, throws, rejects or gives
-   * anything but a decision ID gets a fresh one. Default: none.
+   * its `denied` evidence record is committed before the refusal is sent.
+   * Refusals that wait for their record keep their order among themselves; a
+   * refusal without a record (such as a parse error) can go out before them.
+   * JSON-RPC needs no order between answers. A callback that is absent, throws,
+   * rejects or gives anything but a decision ID gets a fresh one. Default: none.
    */
   onScanRefused?: (reason: RawScanReason | 'hook') => string | Promise<string>;
 }
