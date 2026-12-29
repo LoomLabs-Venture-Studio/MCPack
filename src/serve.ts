@@ -88,6 +88,7 @@ import { checkJournalFilesystem } from './journal/fs-check.js';
 import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
 import { createFileOps } from './journal/fileops.js';
 import type { RawFs } from './journal/fileops.js';
+import { HANDOVER_START_REFUSAL, handoverDrainLine, handoverHeld, watchHandover } from './journal/handover.js';
 import { openJournalLocks } from './journal/locks.js';
 import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
@@ -264,6 +265,8 @@ export interface JournalIo {
   readonly compaction?: DutyWork;
   /** 19-15: run the default compaction duty's timer (default true); tests tick it through {@link JournalSetup.compaction}. */
   readonly compactionTimers?: boolean;
+  /** The looks for a newer version (22-23): their interval and confirmation. */
+  readonly handover?: { readonly everyMs?: number; readonly confirmMs?: number };
   /** 19-15 (T-S3): runs before each closing batch of a startup switch; a throw stops the switch there. */
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   /** 19-15: items per closing batch (tests); default `CLOSE_BATCH_ITEMS`. */
@@ -1627,6 +1630,8 @@ async function step(c: ShutdownContext, what: string, run: () => unknown): Promi
  */
 function stopTakingWork(c: ShutdownContext): Promise<void>[] {
   c.gate.startClosing();
+  // 22-23: a copy that closes already leaves; a drain would end the process under its caller.
+  c.journalSlot?.endHandoverWatch?.();
   c.eventSlot.destroyed = true;
   const stops: Promise<void>[] = [];
   const begin = (what: string, stop: () => Promise<unknown> | undefined): void => {
@@ -1820,7 +1825,7 @@ export function drainingLine(newer: number, mine: number, runs: number): string 
   );
 }
 
-/** The rule a draining copy's refusals record (19-08): a higher generation decides now. @since v2.0 (Phase 19) */
+/** The rule a draining copy's refusals record (19-08): a higher generation, or a newer version (22-23), decides now. @since v2.0 (Phase 19) */
 export const SUPERSEDED_RULE = 'journal.superseded';
 
 /**
@@ -1890,8 +1895,10 @@ export interface JournalSlot {
   confirmationLogged?: boolean;
   /** 20-04: the attempt at {@link JournalSlot.confirmation} in flight: the duty's start and a send cycle share it. */
   confirmationWrite?: Promise<void>;
-  /** Set once a higher configuration generation was read (19-08): the copy drains, then exits. */
-  draining?: { readonly generation: number; readonly done: Promise<void> };
+  /** Set once a higher configuration generation was read (19-08), or a newer version takes the journal over (22-23): the copy drains, then exits. */
+  draining?: { readonly done: Promise<void> };
+  /** Ends this copy's looks for a newer version (22-23). */
+  endHandoverWatch?: () => void;
   /** Single duties (19-12): this copy's duties, the drain duty as the drain and its checkpoints see it, and the listener's. */
   duties?: Duties;
   drainDuty?: DutyHandle;
@@ -2035,31 +2042,35 @@ export function legacyUnrecordedSwitchWarning(report: SwitchReport): string {
 
 async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
   if (!(await waitForLock(() => locks.tryShared('presence'), { timeoutMs: waitMs, stepMs: PRESENCE_RETRY_MS }))) {
-    throw new Error(PRESENCE_BUSY);
+    // 22-23: a newer version may have begun, and be alone by now, since this start looked.
+    throw new Error((await handoverHeld(locks)) ? HANDOVER_START_REFUSAL : PRESENCE_BUSY);
   }
 }
 
 /**
- * The generation drain (19-08; ADR-001 §4.7 item 10, T-M5): this copy read
- * a `writer` record with a higher configuration generation. From now on it
+ * The drain (19-08; ADR-001 §4.7 item 10, T-M5): this copy read a `writer`
+ * record with a higher configuration generation, or a newer version takes the
+ * journal over (22-23, `journal/handover.ts`). It never goes back, also when
+ * the newer version gives up. From now on it
  * takes no new gated call (generic refusal, rule {@link SUPERSEDED_RULE}),
  * writes nothing that lets a call run or holds it, and decides no approval or
- * dead-letter action (`journal_unavailable`). It logs §11.2's line, finishes
+ * dead-letter action (`journal_unavailable`). It logs `line`, given the runs in flight, finishes
  * the tool calls it already dispatched and every run on approval's outcome,
  * flushes and closes the journal, and exits ({@link SUPERSEDED_EXIT_CODE}):
  * two rulebooks must not decide side by side. A tool past its handler timeout
  * has its outcome (`uncertain`), so it holds the exit back only for the bound
  * its late answer gets (22-15).
  */
-function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, generation: number): void {
+function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, line: (runs: number) => string): void {
   if (slot.draining !== undefined) return;
+  slot.endHandoverWatch?.();
   // 19-12: a superseded copy gives up its duties at once (the listener among them); it takes none again.
   const resigning = slot.duties?.resign();
   const io = journal.io;
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
   // The tool calls the gate dispatched that haven't answered (19-08; counted with or without a journal since 20-11a).
   const dispatched = SHUTDOWNS.get(assembled.gate)!.dispatched;
-  log(drainingLine(generation, assembled.manifest?.manifest.deployment.generation ?? 0, dispatched.count));
+  log(line(dispatched.count));
   const done = (async (): Promise<void> => {
     try {
       // Every call and run has an outcome first: its tool's answer, or its handler timeout.
@@ -2077,13 +2088,13 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
       (io.exit ?? ((code: number) => process.exit(code)))(SUPERSEDED_EXIT_CODE);
     }
   })();
-  slot.draining = { generation, done: done.catch(() => undefined) };
+  slot.draining = { done: done.catch(() => undefined) };
 }
 
 /**
  * Open the journal (19-03's startup order, then 19-07's): the filesystem
  * check (nothing is created on a refused one), the directory, the lock files,
- * the shared presence lock, the lock self-check, the fsync probe on the
+ * the look for a newer version that takes the journal over (22-23), the shared presence lock, the lock self-check, the fsync probe on the
  * store's own FileOps (an fsync error there fails the journal before
  * serving), then the store: recovery, the generation and fingerprint check,
  * and the `writer` record.
@@ -2102,6 +2113,8 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   const dir = await prepareJournalDir(config.dir, { fileOps });
   const locks = io.locks ?? (await openJournalLocks(dir, io.probe === undefined ? {} : { probe: io.probe }));
   slot.locks = locks;
+  // 22-23: before the presence lock, so that starts that are repeated for ever never keep the newer version waiting.
+  if (await handoverHeld(locks, io.handover?.confirmMs)) throw new Error(HANDOVER_START_REFUSAL);
   await takePresence(locks, io.presenceWaitMs);
   await (locks as { selfCheck?(): Promise<void> }).selfCheck?.();
   slot.probe = await probeFsync(dir, { fileOps, mode: config.fsyncProbe, ceilingMs: config.fsyncBudgetCeilingMs });
@@ -2141,7 +2154,8 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
       // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
       onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
-      onSuperseded: (generation) => startDrain(assembled, journal, slot, generation),
+      onSuperseded: (generation) =>
+        startDrain(assembled, journal, slot, (runs) => drainingLine(generation, manifest.manifest.deployment.generation, runs)),
       onGap: () => journal.evidence.buffer.countStartupGap(),
       ...(journal.io.flushStamps === undefined ? {} : { flushStamps: journal.io.flushStamps }),
       ...(log === undefined ? {} : { log }),
@@ -2695,8 +2709,26 @@ export async function startAssembled(
     });
   }
   // Single duties (19-12), once everything they run exists: a lone copy holds them all when this resolves.
-  if (journal !== undefined && journalSlot?.store !== undefined) await startDuties(assembled, journal, journalSlot, holdEventDelivery);
+  if (journal !== undefined && journalSlot?.store !== undefined) {
+    await startDuties(assembled, journal, journalSlot, holdEventDelivery);
+    lookForNewerVersion(assembled, journal, journalSlot);
+  }
   return Object.freeze({ ...assembled, keys, holdEventDelivery, fingerprint });
+}
+
+/**
+ * From here on this copy looks for a newer version that wants the journal (22-23; ADR-001 §4.7), whatever duties it
+ * holds and whatever state its journal is in: one that stopped writing keeps its locks until it exits, so it has to
+ * leave too. A copy that drains or closes already doesn't look.
+ */
+function lookForNewerVersion(assembled: Assembled, journal: JournalSetup, slot: JournalSlot): void {
+  if (slot.draining !== undefined || SHUTDOWNS.get(assembled.gate)?.promise !== undefined) return;
+  slot.endHandoverWatch = watchHandover({
+    locks: slot.locks!,
+    onHeld: () => startDrain(assembled, journal, slot, (runs) => handoverDrainLine(slot.store!.writerNumber, runs)),
+    log: EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line)),
+    ...journal.io.handover,
+  });
 }
 
 // ─── Single duties (19-12) ──────────────────────────────────────────────────────
@@ -2707,7 +2739,7 @@ export async function startAssembled(
  *
  * @since v2.0 (Phase 19)
  */
-export const SUPERSEDED_READ = 'MCPack: this copy is draining because a higher configuration generation started; it answers no more reads.';
+export const SUPERSEDED_READ = 'MCPack: this copy is draining because a higher configuration generation or a newer version of MCPack started; it answers no more reads.';
 
 /**
  * One listener per copy with a journal (19-12): the listener is a single duty.

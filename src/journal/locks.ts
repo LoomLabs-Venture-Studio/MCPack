@@ -5,8 +5,8 @@
  * OS advisory locks (POSIX `fcntl` record locks) through Node's built-in
  * `node:sqlite`, whose unix VFS takes them, so there is no npm dependency.
  * One small SQLite database per lock, in `<journal.dir>/locks/` (0700, made
- * by `dir.ts`): `write.lock`, `presence.lock` and the duty locks
- * `duty-<name>.lock` (§1).
+ * by `dir.ts`): `write.lock`, `presence.lock`, `handover.lock` (22-23) and the
+ * duty locks `duty-<name>.lock` (§1).
  *
  * - **Exclusive** is an open `BEGIN EXCLUSIVE` transaction. **Shared** is an
  *   open read transaction that has read the lock table's row. Either ends at
@@ -28,7 +28,10 @@
  * 2. **A shared lock reads a real table.** SQLite takes no shared lock for
  *    `SELECT 1` on an empty database, so each lock database gets a one-row
  *    table before its first lock, in rollback-journal mode. A lock file in
- *    WAL mode, whose locks work differently, is refused.
+ *    WAL mode, whose locks work differently, is refused. While one process
+ *    makes the table, another reads the lock as busy. Nobody may take that
+ *    for a newer version's hold, so `handover.lock` appears whole
+ *    ({@link placeWhole}).
  * 3. The switch retry re-reads the journal's setting: that loop is 19-14's.
  *
  * How a copy waits for a busy lock is `wait.ts`'s (19-08, the strategy T-M9
@@ -51,7 +54,8 @@
  * @since v2.0 (Phase 19)
  */
 import { execFile } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, linkSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { locksDir } from './dir.js';
@@ -59,13 +63,16 @@ import { locksDir } from './dir.js';
 /**
  * The journal's locks (§1): the write lock, taken for each batch; the
  * presence lock, shared for a copy's lifetime and exclusive for offline
- * commands and switches; one lock per single duty (ADR-001 §4.7).
+ * commands and switches; the handover lock, exclusive for a newer version
+ * that takes the journal over (22-23, `handover.ts`); one lock per single duty
+ * (ADR-001 §4.7).
  *
  * @since v2.0 (Phase 19)
  */
 export const LOCK_NAMES = Object.freeze([
   'write',
   'presence',
+  'handover',
   'duty-listener',
   'duty-events',
   'duty-drain',
@@ -203,6 +210,31 @@ function prepareTable(c: Connection): void {
   c.read = c.db.prepare('SELECT v FROM lock WHERE id = 1');
 }
 
+/**
+ * Makes the lock file with its table under a name of its own, then links it
+ * into place, so no other process ever sees it half made or locked by its
+ * maker. The connection is closed before the link, so the file has no opener
+ * then (RT-17 rule 1). Where that fails (no hard links), the file is made in
+ * place like the others.
+ */
+function placeWhole(file: string, make: (path: string) => DatabaseSync): void {
+  if (existsSync(file)) return;
+  const own = `${file}.${randomUUID()}`;
+  try {
+    const db = make(own);
+    try {
+      db.exec(CREATE_TABLE);
+    } finally {
+      db.close();
+    }
+    linkSync(own, file);
+  } catch {
+    // Another copy placed it first, or it is made in place.
+  } finally {
+    rmSync(own, { force: true });
+  }
+}
+
 /** Opens the lock transaction. Throws `SQLITE_BUSY` when another process holds a conflicting lock, leaving none. */
 function lock(c: Connection, mode: LockMode): void {
   if (mode === 'exclusive') {
@@ -248,6 +280,7 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
   const fileOf = (name: LockName): string => join(dir, `${name}.lock`);
 
   const open = (name: LockName): Connection => {
+    if (name === 'handover') placeWhole(fileOf(name), (path) => new DatabaseSync(path));
     const c: Connection = { db: new DatabaseSync(fileOf(name)), read: null, mode: null };
     connections.set(name, c);
     c.db.exec('PRAGMA busy_timeout = 0');

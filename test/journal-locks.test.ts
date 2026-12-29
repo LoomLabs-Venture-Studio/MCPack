@@ -269,7 +269,7 @@ describe('One opener per process (RT-17 rule 1)', () => {
     const bare = join(ROOT, `bare${++count}`);
     mkdirSync(bare, { mode: 0o700 });
     await expect(openJournalLocks(bare)).rejects.toThrow(/^ENOENT: /);
-    expect(LOCK_NAMES).toEqual(['write', 'presence', 'duty-listener', 'duty-events', 'duty-drain', 'duty-sweep', 'duty-compaction']);
+    expect(LOCK_NAMES).toEqual(['write', 'presence', 'handover', 'duty-listener', 'duty-events', 'duty-drain', 'duty-sweep', 'duty-compaction']);
   });
 
   it('refuses a lock file that is not a lock database, or is in WAL mode', async () => {
