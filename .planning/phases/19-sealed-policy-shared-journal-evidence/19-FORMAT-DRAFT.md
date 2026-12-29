@@ -1,6 +1,7 @@
 # Phase 19: Format and configuration draft (D-19-03)
 
 **Amended** by 20-01 (signed 2026-12-11), built in 20-08: §3.5 "Order and late results" added, and §3.2's comment on `principalKey` reworded.
+**Amended** 2026-12-28 (piece 22-23, approved by the user that day): the `handover` lock in §1, its messages in §11.1 and §11.2. The rules for the version that takes it are in ADR-001 §4.7 item 13.
 **Amended** by A-21C-11 (signed 2026-12-28; `21C-CONTRACTS-DRAFT.md` §7.2), built in PR #61: the list of phases is closed for writers only (§3.4).
 **Status:** SIGNED OFF by the board on 2026-12-09 (plan 19-02), after a section-by-section walk-through. Changes at sign-off: §2.5 option (a) CRC-32; §9 exit codes aligned with `mcpack-approve` (0 done, 1 refused, 2 usage error, 3 damage, 4 I/O); §10 adds `verifyEvidenceChain` only (`memoryCheckpointStore` dropped). Board-visible items 7 (`node:sqlite`'s ExperimentalWarning) and 8 (the CI additions) accepted. Written 2026-12-09, after the board's answers to Q1–Q9 (`19-CONTEXT.md`).
 **What this is:** every on-disk format, configuration key, public type, command and message Phase 19 commits to. Code follows this text. A change after sign-off goes back to the board.
@@ -33,7 +34,7 @@ One directory per deployment, given as `journal.dir` (§6). It is created with m
     torn-<first seq>-<unix ms>.bin      a torn tail repaired at startup
     accepted-<after seq>-<unix ms>.bin  a truncation an operator accepted
   locks/                            (0700) lock files; only MCPack's lock module opens anything here
-    write.lock  presence.lock
+    write.lock  presence.lock  handover.lock (added 2026-12-28, piece 22-23)
     duty-listener.lock  duty-events.lock  duty-drain.lock  duty-sweep.lock  duty-compaction.lock
   duties/                           (0700) heartbeat files, touched every second, never fsynced
     listener.hb  events.hb  drain.hb  sweep.hb  compaction.hb
@@ -539,6 +540,7 @@ Startup refusals are thrown as `Error` with text starting `MCPack:` **[DOCUMENTE
 | Lower generation | `MCPack: this copy's configuration generation is 6, but the journal's is 7. A copy with an older configuration can't start; start it with the current manifest.` |
 | Same generation, other configuration | `MCPack: another configuration already runs as generation 7. Raise deployment.generation in the manifest for a configuration change.` |
 | Switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
+| A newer version takes the journal over (2026-12-28, piece 22-23) | `MCPack: a newer version of MCPack is taking over this journal; this version won't start beside it. Upgrade this copy or stop it.` |
 | Checkpoint store unreachable | `MCPack: the checkpoint store didn't answer within 10 s; the gate won't start without comparing the journal with it.` |
 | Behind the checkpoint store | `MCPack: the journal ends at seq 1200, but the checkpoint store's latest checkpoint is seq 1342: an acknowledged tail was lost or an older journal was restored. Restore a backup taken after seq 1342, or accept the gap with mcpack journal accept-truncation.` |
 
@@ -564,6 +566,7 @@ MCPack: the journal is damaged and the gate won't start.
 | Approver API under D9 | — | `503 {"error":"journal_unavailable"}`; the hold stays pending |
 | Overlayfs warning | — | `MCPack: warning: the journal directory is on overlayfs (a container's writable layer), which is usually lost on redeploy. Mount a volume.` |
 | fsync budget warning (R-29) | — | `MCPack: warning: fsync p99 in the journal directory is 31.2 ms (64 samples), so the latency budget here is 63.4 ms, above the 25 ms ceiling. See docs/journal.md (storage).` |
+| Copy draining (a newer version takes the journal over; 2026-12-28, piece 22-23) | Generic refusal for new gated calls | `MCPack: a newer version of MCPack is taking over this journal; this copy (writer 3, pid 4121) stops taking new calls, finishes 1 run in flight, and exits.` |
 | Copy draining (a higher generation started) | Generic refusal for new gated calls | `MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.` |
 
 ---

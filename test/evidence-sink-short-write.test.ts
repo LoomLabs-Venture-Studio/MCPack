@@ -51,7 +51,7 @@ function shortWrites(plan: (call: number, asked: number) => number | undefined, 
     readdir: (path) => fsp.readdir(path),
     open: async (path, flags, mode) => {
       const handle = await fsp.open(path, flags, mode);
-      if (flags !== 'a' || !only(path)) return handle;
+      if (!flags.startsWith('a') || !only(path)) return handle;
       return new Proxy(handle, {
         get(target, prop) {
           if (prop !== 'write') return bound(target, prop);

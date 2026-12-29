@@ -12,7 +12,7 @@
  */
 export { SUITE_VERSION, CONTRACTS, formatReport } from './report.js';
 export type { ConformanceProperty, CheckResult, ConformanceReport } from './report.js';
-export { callContext, planContext } from './contexts.js';
+export { callContext, planContext, responseContext } from './contexts.js';
 export type { RiskEngineCheckOptions } from './contexts.js';
 export { checkRiskEngine } from './engine.js';
 export { sampleEvidenceRecords } from './records.js';

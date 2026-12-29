@@ -121,6 +121,11 @@ export interface CopyOptions {
   readonly exitDelayMs?: number;
   /** The rulebook's admission limits (19-12: FL-3 makes more holds a minute than the default allows). */
   readonly admission?: { readonly openPlans: number; readonly pendingHolds: number; readonly perMinute: number; readonly burst: number; readonly deploymentWide: number };
+  /**
+   * 22-23: `tip` and `refund` answer after this long when their amount ends in 0 or 5, and never when it is a multiple
+   * of 1,000. Default: both at once.
+   */
+  readonly slowMs?: number;
   /** Adds the tool `read` (module comment). Default off, so no other suite's manifest changes. */
   readonly reads?: boolean;
   /** How long a copy needing a key switch waits for the other copies to stop (`journalIo.switchWaitMs`; 21A-fix1). Default the gate's, 10 s. */
@@ -152,8 +157,13 @@ export interface CopyTweak {
   readonly evidenceIo?: { readonly bufferLimitBytes?: number; readonly reserveFreeBytes?: number };
   /** `journal.durableWaitTimeoutMs`, over the deployment's. */
   readonly durableWaitTimeoutMs?: number;
-  /** 21A-09a: `'watch'` runs the copy without `config.enforce` (and without the seam); default it enforces, through the seam. */
-  readonly mode?: 'watch';
+  /**
+   * 21A-09a: `'watch'` runs the copy without `config.enforce` (and without the seam); default it enforces, through the
+   * seam. `'enforce'` says so for a copy with another `dist`, which watches otherwise (22-23).
+   */
+  readonly mode?: 'watch' | 'enforce';
+  /** 22-23, for a build that takes the journal over (`newer-build.ts`): how long it waits, and the step at which it kills itself. */
+  readonly takeOver?: { readonly deadlineMs?: number; readonly dieAt?: TakeOverStep };
   /**
    * 21A-fix1: the content key. `'c2'`: c2 active, c1 retired (a content-key switch over a c1 journal); default c1. Keys
    * are in the fingerprint, so a c2 copy over a c1 copy's journal needs a higher generation.
@@ -167,6 +177,10 @@ export interface CopyTweak {
    */
   readonly pass?: { readonly killAt?: number; readonly holdAfter?: number };
 }
+
+/** The steps of a take-over, in order: `half` is in the middle of the first batch of the new format (`newer-build.ts`). @since v2.0 (Phase 22) */
+export const TAKE_OVER_STEPS = ['handover', 'presence', 'half', 'written', 'shared'] as const;
+export type TakeOverStep = (typeof TAKE_OVER_STEPS)[number];
 
 /** @since v2.0 (Phase 19) */
 export interface StartOptions {
@@ -218,7 +232,8 @@ const upstreamId = tweak.forwardedEnv === undefined ? 'local' : 'up';
 // 21A-09a: the mode is a configuration choice. A copy enforces (config.enforce, through the internal seam, the way it
 // reaches journalIo) unless its tweak says 'watch'; a prior build's copy (argument 6) keeps the old-shape configuration,
 // which has no config.enforce and no seam.
-const enforceOn = !process.argv[6] && tweak.mode !== 'watch';
+const enforceOn = tweak.mode === 'enforce' || (!process.argv[6] && tweak.mode !== 'watch');
+globalThis.mcpackTakeOver = tweak.takeOver;
 const enforceConfig = {
   launcher: { wrapper: '/opt/mcpack-test/launch', cwd: '/opt/mcpack-test', command: ['/usr/bin/node', '/opt/mcpack-test/server.js'], env: { PATH: '/usr/bin:/bin', HOME: '/var/lib/mcpack-test' } },
   declaration: { noAgentRunsAsGateUser: true, agentCannotBecomeGateUser: true, startedOnlyThroughLauncher: true, toolsCannotActAsGateUser: true, approvalsFromElsewhere: true },
@@ -258,6 +273,7 @@ const changing = (fs) => Object.fromEntries(['write', 'fsync', 'link', 'rename',
 const seamed = {
   ...nodeRawFs,
   write: (fd, buffer, offset, length, position) => {
+    if (tweak.takeOver?.dieAt === 'half' && journalFds.has(fd)) return nodeRawFs.write(fd, buffer, offset, length >> 1, position).then(() => process.kill(process.pid, 'SIGKILL'));
     if (tweak.pass !== undefined && journalFds.has(fd) && Buffer.from(buffer).includes('.upstream_changed')) {
       passBatches += 1;
       if (passBatches === tweak.pass.killAt) process.kill(process.pid, 'SIGKILL');
@@ -299,6 +315,8 @@ const handler = (tool) => async (args, ctx) => {
     arm = null;
     await new Promise((resolve) => (release = resolve));
   }
+  if (cfg.slowMs > 0 && args.amount % 1000 === 0) return new Promise(() => {});
+  if (cfg.slowMs > 0 && args.amount % 5 === 0) await new Promise((resolve) => setTimeout(resolve, cfg.slowMs));
   effect({ kind: 'effect', ...line });
   return 'done ' + tool;
 };
@@ -846,6 +864,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
       admission: options.admission,
       switchWaitMs: options.switchWaitMs,
       reads: options.reads,
+      slowMs: options.slowMs ?? 0,
     }),
   );
   const deployment: CopyDeployment = {
@@ -983,6 +1002,8 @@ export class CopyProcess {
     child.stderr.on('data', (chunk: Buffer) => {
       this.#stderr += chunk.toString('utf8');
     });
+    // A request sent as the child dies: its exit rejects it (22-23).
+    child.stdin.on('error', () => undefined);
   }
 
   /** Waits for the child's ready line; rejects with its stderr when it exits first (a refused start). */

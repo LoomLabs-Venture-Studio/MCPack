@@ -691,7 +691,7 @@ describe('catch-up puts a copy in the failed state', () => {
     });
   }
 
-  it('a replaced file whose old descriptor can not be closed is followed all the same', async () => {
+  it('a replaced file whose old descriptors can not be closed is followed all the same', async () => {
     const s = await shared();
     let failed = 0;
     let failing = false;
@@ -709,7 +709,7 @@ describe('catch-up puts a copy in the failed state', () => {
     failing = true;
     await a.store.catchUp();
     failing = false;
-    expect(failed).toBe(1);
+    expect(failed).toBe(2);
     expect(a.store.journalMetrics().state).toBe('ok');
     expect(await a.store.readAfter(0)).toEqual(await b.store.readAfter(0));
   });
@@ -1741,7 +1741,7 @@ describe('catch-up: failures under the lock, stop conditions, re-validation', ()
     const committed: unknown[] = [];
     const slot: JournalSlot = {
       store: { commit: async (batch: unknown) => (committed.push(batch), { ok: true }) } as unknown as FileStateStore,
-      draining: { generation: 2, done: Promise.resolve() },
+      draining: { done: Promise.resolve() },
     };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30 });
     const store = journalSlotStore(slot, createGateClock(), buffer);

@@ -16,8 +16,9 @@
  * @since v2.0 (Phase 20)
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
+import type { EvidenceWireRecord } from '../contracts.js';
 import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
-import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from '../journal/chain.js';
+import { JournalChain, prepareRecord, recordHash, type EvidenceBody, type UnchainedRecord } from '../journal/chain.js';
 import { HEX_LENGTH, isHashSetting, type JournalRecord } from '../journal/format.js';
 import { evidenceKey, UNCHAINED } from '../state/records.js';
 import type { EvidenceRecord, HashSetting } from '../state/store.js';
@@ -96,6 +97,10 @@ export const MAX_SAMPLE_RECORDS = 1_000_000;
 const MAX_STEP_BACK_MS = 86_400_000;
 /** The key O3 adds to every caller record (§3.3). No MCPack record ever uses it. */
 export const PROBE_FIELD = 'conformanceProbe';
+/** The phase of O4's probe records. No MCPack version uses it. */
+export const PROBE_PHASE = 'conformance_probe';
+/** With `probePhase`, each record whose evidenceSeq is a multiple of this has the probe phase. */
+const PROBE_EVERY = 10;
 
 /**
  * `sampleEvidenceRecords`' options (docs/contracts.md §14.3).
@@ -109,6 +114,8 @@ export interface SampleRecordOptions {
   readonly clockStepBackMs?: number;
   /** Add `"conformanceProbe": 1` to every caller record, inside both chains, as O3 uses. No MCPack record ever uses this key. */
   readonly probeField?: boolean;
+  /** Make every tenth record one of a phase no MCPack version uses, `conformance_probe`, inside both chains, as O4 uses. */
+  readonly probePhase?: boolean;
 }
 
 /** What to make (internal): `count` records, or records until their JSON reaches `minBytes`. */
@@ -267,6 +274,36 @@ export function chainSample(spec: SampleSpec): ChainedSample {
   return Object.freeze({ journal: Object.freeze(journal), records: Object.freeze(records), setting, bytes });
 }
 
+/**
+ * The sample with every tenth evidence record given {@link PROBE_PHASE}, and
+ * both chains linked and hashed again. The suite does this itself: the
+ * journal's writer refuses a phase it doesn't know.
+ */
+export function withProbePhase(sample: ChainedSample): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting } {
+  const { alg } = sample.setting;
+  const records: EvidenceWireRecord[] = [];
+  let prev: Digest | undefined;
+  let evidencePrev: Digest | undefined;
+  for (const entry of sample.journal) {
+    if (entry.kind !== 'evidence') {
+      prev = recordHash({ ...entry, prev: prev ?? entry.prev } as JournalRecord, alg);
+      continue;
+    }
+    const source = entry.record as unknown as EvidenceWireRecord;
+    const linked = {
+      ...source,
+      ...(source.evidenceSeq % PROBE_EVERY === 0 ? { phase: PROBE_PHASE } : {}),
+      prev: prev ?? source.prev,
+      evidencePrev: evidencePrev ?? source.evidencePrev,
+    };
+    const hash = recordHash({ v: 0, kind: 'evidence', record: linked } as unknown as JournalRecord, alg);
+    prev = hash;
+    evidencePrev = hash;
+    records.push(deepFreeze({ ...linked, hash }) as EvidenceWireRecord);
+  }
+  return Object.freeze({ records: Object.freeze(records), setting: sample.setting });
+}
+
 /** `setting`: a hash setting, copied and frozen; default {@link SETTING}. */
 function settingOption(value: unknown): HashSetting {
   if (value === undefined) return SETTING;
@@ -291,17 +328,28 @@ function settingOption(value: unknown): HashSetting {
  * - `clockStepBackMs` (default 0, at most a day): `ts` goes back by this much at the middle record, a clock
  *   reset (O2). With a `count` of 1 there is no step; otherwise `ts` only rises.
  * - `probeField` (default false): every caller record carries `"conformanceProbe": 1`, inside both chains (O3).
+ * - `probePhase` (default false): every tenth record is of the phase `conformance_probe`, which no MCPack version
+ *   uses, inside both chains (O4).
  *
  * `count` is a whole number from 1 to 1,000,000. Invalid input throws
  * `MCPack: …`.
  *
  * @since v2.0 (Phase 20)
  */
-export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting } {
+export function sampleEvidenceRecords(
+  count: number,
+  options: SampleRecordOptions & { readonly probePhase: true },
+): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(
+  count: number,
+  options?: SampleRecordOptions & { readonly probePhase?: false },
+): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting } {
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MAX_SAMPLE_RECORDS) {
     throw new TypeError('MCPack: sampleEvidenceRecords needs a count: a whole number from 1 to 1,000,000.');
   }
-  const o = readOptionsRecord(options, 'sampleEvidenceRecords', ['seed', 'setting', 'clockStepBackMs', 'probeField']);
+  const o = readOptionsRecord(options, 'sampleEvidenceRecords', ['seed', 'setting', 'clockStepBackMs', 'probeField', 'probePhase']);
   const sample = chainSample({
     count,
     seed: seedOption(o.seed),
@@ -309,5 +357,6 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
     clockStepBackMs: integerOption(o.clockStepBackMs, 'clockStepBackMs', 0, MAX_STEP_BACK_MS, 0),
     probeField: booleanOption(o.probeField, 'probeField', false),
   });
+  if (booleanOption(o.probePhase, 'probePhase', false)) return withProbePhase(sample);
   return Object.freeze({ records: sample.records, setting: sample.setting });
 }

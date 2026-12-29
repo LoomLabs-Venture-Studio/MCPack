@@ -1,6 +1,7 @@
 import type { Readable, Writable } from 'node:stream';
 import { parseJSONRPCMessage, serializeMessage } from '@modelcontextprotocol/server';
 import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
+import type { Answers } from './answers.js';
 import { echoRequestId } from './id-echo.js';
 import {
   BATCH_REFUSED_BODY,
@@ -30,6 +31,12 @@ const INITIAL_LINE_CAPACITY = 16 * 1024;
 
 const NO_BYTES: Buffer = Buffer.alloc(0);
 
+/** The request the SDK keeps open instead of answering it. */
+const LISTEN_METHOD = 'subscriptions/listen';
+
+const WRITING = (): boolean => true;
+const NOT_WRITING = (): boolean => false;
+
 // ─── Options ───────────────────────────────────────────────────────────────────
 
 /**
@@ -52,6 +59,8 @@ export interface MCPackStdioTransportOptions {
    * anything but a decision ID gets a fresh one. Default: none.
    */
   onScanRefused?: (reason: RawScanReason | 'hook') => string | Promise<string>;
+  /** Internal (22-23): where the connection enters its requests and what it writes, for the shutdown to wait for. Default: none. */
+  answers?: Answers;
 }
 
 // ─── MCPackStdioTransport ──────────────────────────────────────────────────────
@@ -97,6 +106,7 @@ export class MCPackStdioTransport implements Transport {
   private readonly maxMessageBytes: number;
   private readonly scan: IngressScan;
   private readonly onScanRefused: MCPackStdioTransportOptions['onScanRefused'];
+  private readonly answers: Answers | undefined;
   /** Error lines that wait for a scan refusal's record, in order. */
   private refusals: Promise<void> = Promise.resolve();
   /** The current message's bytes are `line[0, size)`. */
@@ -105,6 +115,8 @@ export class MCPackStdioTransport implements Transport {
   private skipping = false;
   private started = false;
   private closed = false;
+  /** The requests handed to the SDK that have no answer yet, by `id` (22-23). */
+  private readonly asked = new Map<string | number, () => void>();
   /** An error line filled `output`: input is paused until `drain`. */
   private awaitingDrain = false;
   /** The revision `initialize` negotiated on this connection (2025 era), once the SDK reports it. */
@@ -122,6 +134,7 @@ export class MCPackStdioTransport implements Transport {
     this.maxMessageBytes = max;
     this.scan = opts?.scan ?? noopScan;
     this.onScanRefused = opts?.onScanRefused;
+    this.answers = opts?.answers;
   }
 
   /**
@@ -185,8 +198,16 @@ export class MCPackStdioTransport implements Transport {
   async send(message: JSONRPCMessage): Promise<void> {
     if (this.closed) throw new Error('MCPack: stdio transport is closed');
     const line = serializeMessage(message);
+    const answered = 'method' in message || message.id === undefined ? undefined : this.asked.get(message.id);
+    if (answered !== undefined) this.asked.delete((message as { id: string | number }).id);
+    const sent = this.answers?.begin(WRITING);
     await new Promise<void>((resolve, reject) => {
-      this.output.write(line, (error) => (error ? reject(error) : resolve()));
+      this.output.write(line, (error) => {
+        sent?.();
+        answered?.();
+        if (error) reject(error);
+        else resolve();
+      });
     });
   }
 
@@ -202,6 +223,9 @@ export class MCPackStdioTransport implements Transport {
     this.awaitingDrain = false;
     if (this.input.listenerCount('data') === 0) this.input.pause();
     this.discard();
+    // No answer comes any more; what is being written still counts until it has left.
+    for (const none of this.asked.values()) none();
+    this.asked.clear();
     this.onclose?.();
   }
 
@@ -273,10 +297,26 @@ export class MCPackStdioTransport implements Transport {
     } catch {
       return this.writeFixed(notJsonRpcBody(echoRequestId(raw)));
     }
+    this.noteRequest(message);
     try {
       this.onmessage?.(message);
     } catch (error) {
       this.reportError(error);
+    }
+  }
+
+  /** Enters a request in the answers waited for at a shutdown (22-23): not a subscription, which stays open, and not one its caller cancelled, which gets none. */
+  private noteRequest(message: JSONRPCMessage): void {
+    if (this.answers === undefined || !('method' in message)) return;
+    if ('id' in message) {
+      if (message.method === LISTEN_METHOD) return;
+      const before = this.asked.get(message.id);
+      const done = this.answers.begin(NOT_WRITING);
+      this.asked.set(message.id, before === undefined ? done : () => (before(), done()));
+    } else if (message.method === 'notifications/cancelled') {
+      const id = (message.params as { requestId?: unknown } | undefined)?.requestId as string | number;
+      this.asked.get(id)?.();
+      this.asked.delete(id);
     }
   }
 
@@ -335,7 +375,8 @@ export class MCPackStdioTransport implements Transport {
    * framed, so at most one read's worth of error lines is queued past the high-water mark.
    */
   private writeFixed(body: string): void {
-    if (this.output.write(body + '\n') || this.awaitingDrain) return;
+    const sent = this.answers?.begin(WRITING);
+    if (this.output.write(body + '\n', () => sent?.()) || this.awaitingDrain) return;
     this.awaitingDrain = true;
     this.input.pause();
     this.output.once('drain', this.onDrain);

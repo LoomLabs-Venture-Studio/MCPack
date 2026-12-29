@@ -515,6 +515,13 @@ export interface Gate {
    */
   undecided(): number;
   /**
+   * Internal (22-23): called once, as a copy begins to drain; resolves once every call, decision and dead-letter action
+   * the gate took before has its answer. One whose record is on its way to the disk isn't dispatched yet, so
+   * {@link Gate.undecided} doesn't count it, and it runs once the record is there. Those taken later are refused, and
+   * hold nothing back.
+   */
+  takenIdle(): Promise<void>;
+  /**
    * Internal (22-15): resolves once every call and run dispatched has its tool's answer, a late one included, and every
    * settlement is written or given up. Never, while a tool doesn't answer: its waiter sets a bound.
    */
@@ -787,6 +794,17 @@ export function createGate(opts: GateOptions): Gate {
   // from step 8 (nothing more recorded). The work taken before it is counted, so step 2 can wait for it.
   let closing: 'open' | 'refusing' | 'quiet' = 'open';
   const work = createWorkCount();
+  /** The calls, decisions and dead-letter actions among it, counted anew from a drain's start ({@link Gate.takenIdle}). */
+  let taken = createWorkCount();
+  const take = (): (() => void) => {
+    const mine = taken;
+    mine.enter();
+    work.enter();
+    return () => {
+      mine.leave();
+      work.leave();
+    };
+  };
   /** The settlements among it: shutdown's step 8 waits for these alone. */
   const settlements = createWorkCount();
   /** What a copy replaced by a newer configuration finishes (22-15): each dispatched call and run until its tool's answer is settled, and every settlement. */
@@ -1331,22 +1349,22 @@ export function createGate(opts: GateOptions): Gate {
     ...approvals,
     decide: async (...args: Parameters<ApprovalQueue['decide']>) => {
       if (closing !== 'open') return CLOSING_APPROVAL;
-      work.enter();
+      const done = take();
       try {
         const response = await approvals.decide(...args);
         if (!response.ok && response.reason === 'record_too_large') recordCounts.recordTooLargeAtDecision += 1;
         return response;
       } finally {
-        work.leave();
+        done();
       }
     },
     act: async (...args: Parameters<ApprovalQueue['act']>) => {
       if (closing !== 'open') return CLOSING_APPROVAL;
-      work.enter();
+      const done = take();
       try {
         return await approvals.act(...args);
       } finally {
-        work.leave();
+        done();
       }
     },
   });
@@ -1545,8 +1563,8 @@ export function createGate(opts: GateOptions): Gate {
   // The closing flag first (§5.1 step 1), before the identity check: a closing copy does no other work for a call.
   const callTool: Gate['callTool'] = (given, name, args, signal, callOpts) => {
     if (closing !== 'open') return refuseClosing(given);
-    work.enter();
-    return callOpen(given, name, args, signal, callOpts).finally(work.leave);
+    const done = take();
+    return callOpen(given, name, args, signal, callOpts).finally(done);
   };
 
   const newServer: Gate['newServer'] = (principal, serverOpts) => {
@@ -1721,6 +1739,11 @@ export function createGate(opts: GateOptions): Gate {
     },
     settlementsIdle: () => settlements.idle(),
     undecided: () => undecided.count,
+    takenIdle: () => {
+      const before = taken;
+      taken = createWorkCount();
+      return before.idle();
+    },
     outcomesIdle: () => outcomes.idle(),
   };
 }
