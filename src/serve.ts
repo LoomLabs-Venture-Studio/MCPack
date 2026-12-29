@@ -109,7 +109,7 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { dirname, join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
-import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen, fileSinkStartupCheck } from './evidence/file-sink.js';
+import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen, fileSinkStartupCheck, onCheckpointDoubt } from './evidence/file-sink.js';
 import { EvidenceBuffer, RESERVE_FREE_BYTES, guardApprovals, isFencedBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
@@ -2503,6 +2503,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
   // A configured one is the sink itself (readEvidenceConfig returns it as it is; carry 22), so its reopen is on it.
   const reopen = fileSinkReopen(sink);
+  onCheckpointDoubt(sink, io.log ?? ((line: string) => console.error(line)));
   const drain = createEvidenceDrain({
     store,
     sink,
@@ -3028,6 +3029,10 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
       const appends = Promise.allSettled([...(slot.checkpointAppends ?? [])]);
       if (reason === 'stopped') await appends;
       else if ((slot.checkpointAppends?.size ?? 0) > 0 && !(await within(by, appends))) say(DRAIN_CHECKPOINT_UNSETTLED_LINE);
+      // 22: once the lock is released, the file sink's files are another copy's to write to, so it forgets what it has
+      // still to undo there. Behind a call that didn't settle, it does so once that has.
+      const forgotten = fileSinkReopen(slot.sink)?.();
+      await (reason === 'stopped' ? forgotten : within(by, forgotten));
     },
   });
   // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).

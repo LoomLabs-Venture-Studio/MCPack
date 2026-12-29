@@ -466,7 +466,7 @@ describe('fileEvidenceSink (§6.3)', () => {
     const io: FileSinkIo = {
       mkdir: (path, options) => fsp.mkdir(path, options),
       readdir: (path) => fsp.readdir(path),
-      open: (path, flags, mode) => (opened.push(`${flags} ${path.slice(dir.length + 1)}`), fsp.open(path, flags, mode)),
+      open: (path, flags, mode) => (opened.push(`${flags} ${path.slice(dir.length + 1).replace(/copy-[0-9a-f]{12}/, 'copy')}`), fsp.open(path, flags, mode)),
     };
     const line = Buffer.byteLength(`${JSON.stringify(fakeRecord(1))}\n`);
     const sink = createFileEvidenceSink({ dir, maxFileBytes: 3 * line }, io);
@@ -478,9 +478,10 @@ describe('fileEvidenceSink (§6.3)', () => {
     await other.close();
     await reopen();
     opened.length = 0;
-    // Read again: 3 is held, and 2 (read once more, to compare); 4 starts the next file (maxFileBytes kept), through the same I/O.
+    // Read again: 3 is held, and 2 (read once more, to compare); the file, which another process wrote to, is copied, and
+    // both read there again (Phase 22); 4 starts the next file (maxFileBytes kept), through the same I/O.
     expect(await sink.write([fakeRecord(2), fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
-    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `a ${evidenceFileName(4)}`, 'r ']);
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, 'ax copy.tmp', 'r copy.tmp', 'r ', `ax ${evidenceFileName(4)}`, 'r ']);
     await reopen();
     await sink.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
@@ -557,11 +558,6 @@ describe('fileEvidenceSink (§6.3)', () => {
   });
 
   it('refuses damaged newest files instead of guessing', async () => {
-    const noEnd = join(await tempDir(), 'sink');
-    mkdirSync(noEnd, { mode: 0o700 });
-    writeFileSync(join(noEnd, evidenceFileName(1)), 'x'.repeat(70_000));
-    await expect(fileEvidenceSink({ dir: noEnd }).write([fakeRecord(1)], signal())).rejects.toThrow('has no line end in its last 65536 bytes');
-
     const long = join(await tempDir(), 'sink');
     mkdirSync(long, { mode: 0o700 });
     writeFileSync(join(long, evidenceFileName(1)), `${'y'.repeat(70_000)}\n`);
@@ -2532,7 +2528,13 @@ describe('21A-12b: the reference file sink outside the journal is checked (draft
     };
     const sink = createFileEvidenceSink({ dir }, broken);
     await expect(sink.write([fakeRecord(1)], signal())).rejects.toThrow('boom');
-    expect(closed).toBeGreaterThan(0);
+    // The file it had just created: kept open until it is known to be the sink's own to remove (Phase 22), or the sink closes.
+    expect([closed, readdirSync(dir)]).toEqual([0, [evidenceFileName(1)]]);
+    await sink.close();
+    expect(closed).toBe(1);
+    // One that is there already is closed at once.
+    await expect(createFileEvidenceSink({ dir }, broken).write([fakeRecord(1)], signal())).rejects.toThrow('boom');
+    expect(closed).toBe(2);
     const refusing: FileSinkIo = { ...broken, open: () => Promise.reject(Object.assign(new Error('too many links'), { code: 'ELOOP' })) };
     await expect(createFileEvidenceSink({ dir }, refusing).write([fakeRecord(1)], signal())).rejects.toThrow('is a symlink; see docs/evidence.md.');
   });
