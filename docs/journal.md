@@ -291,6 +291,8 @@ The journal isn't damaged, so there is nothing to repair and nothing to cut. To 
 
 A batch another copy is still writing, the torn end a killed copy left, and a compaction don't stop a copy this way: only a whole batch header, with a valid checksum, that names a newer format does.
 
+**What the next format must keep to.** An older copy that starts finds a newer format without a lock only by a whole batch header (its marker, its 44 bytes and a valid checksum) that is the file's first, or that starts within the file's last 4 MiB and 44 bytes. So until its first compaction, a newer version writes no batch longer than 4 MiB of payload and reserves no space behind its last batch. Otherwise the older copy still refuses, but it takes the write lock to find out, at every start.
+
 **A new kind of evidence record alone doesn't stop a copy either.** A later 2.x release may add a `phase` without changing the format. This version checks the record's common fields, its hash and its place in both chains, keeps it and sends it to the sink, and acts on nothing in it ([reading records](evidence.md#order-of-records)).
 
 ### What a second busy copy costs
