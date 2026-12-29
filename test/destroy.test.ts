@@ -19,7 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ANSWERS, runRoute } from '../src/approver/routes.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
-import type { Principal } from '../src/contracts.js';
+import type { Principal, ResponseOutput, RiskEngine } from '../src/contracts.js';
 import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { dutyLockName, heartbeatFile } from '../src/journal/duties.js';
@@ -184,6 +184,8 @@ interface DeploymentOptions {
   readonly handlerTimeoutMs?: number;
   /** The manifest's configuration generation (default 1): a copy with a higher one supersedes the others. */
   readonly generation?: number;
+  /** A risk engine; with it, sessions are in use (21C's internal option). */
+  readonly engine?: RiskEngine;
 }
 
 /** The rulebook, with `slow` and `refund` timed out after `handlerTimeoutMs` when it is given. */
@@ -217,13 +219,14 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
       ...approverConfig,
       keys,
       rulebook,
+      ...(options.engine === undefined ? {} : { riskEngine: options.engine }),
     };
   } else {
     const file = join(root, options.generation === undefined ? 'manifest.json' : `manifest-g${options.generation}.json`);
     writeFileSync(
       file,
       JSON.stringify({
-        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: options.generation ?? 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
+        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: options.generation ?? 1 }, evidence: { profile: 'facts' }, hooks: options.engine === undefined ? {} : { riskEngine: options.engine.version }, rulebook,
         tools: t.definitions.map((tool) => manifestToolEntry(tool, 'local')),
       }),
     );
@@ -234,11 +237,13 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
       manifest: { file, hash: loadManifest(file).hash },
       journal: { dir: journalDir!, fsyncProbe: 'off', ...options.journalConfig },
       ...(options.evidence === undefined ? {} : { evidence: options.evidence }),
+      ...(options.engine === undefined ? {} : { riskEngine: options.engine }),
     };
   }
   const assembled = assembleEnforcing(config, {
     ...createBuildBackend(t.definitions),
     serverInfo,
+    ...(options.engine === undefined ? {} : { sessionRulebook: true }),
     ...(store === undefined ? {} : { store }),
     ...(journalDir === undefined ? {} : { journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, ...options.journalIo } }),
     evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, ...log, ...options.evidenceIo },
@@ -1168,6 +1173,83 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     // Step 6's one checkpoint attempt anchored it.
     expect(cps.appends.at(-1)).toBe(target.seq);
   }, 60_000);
+});
+
+// ─── 21C contracts §6.5: a response hook at shutdown ─────────────────────────────
+
+describe('SS-12: destroy() and a direct call whose answer is being checked', () => {
+  const WITHHELD = /^The call ran, but MCPack couldn't confirm that its answer was recorded, so the answer isn't shown\./;
+  /** A hook that answers when `open` is called, or never. */
+  const checking = () => {
+    const state = { runs: 0, aborted: false, open: (): void => undefined };
+    const engine: RiskEngine = {
+      name: 'detector', version: '1',
+      evaluateCall: () => ({ outcome: 'allow', scores: {}, rulesFired: [] }) as never,
+      evaluateResponse: (_ctx, abort) => {
+        state.runs += 1;
+        abort.addEventListener('abort', () => (state.aborted = true));
+        return new Promise<ResponseOutput>((resolve) => (state.open = () => resolve({ scores: { pii: 1 }, rulesFired: [{ id: 'd.pii' }] })));
+      },
+    };
+    return { state, engine };
+  };
+  const settledAs = async (d: Deployment): Promise<unknown> =>
+    (await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed').map((r) => (r as CallerEvidenceRecord).rulesFired);
+
+  it('waits for the hook and its settlement: the answer is given, and what the hook found is on disk', async () => {
+    const { state, engine } = checking();
+    const d = await deployment({ engine });
+    const answer = call(d, 'ping');
+    await vi.waitFor(() => expect(state.runs).toBe(1));
+    let done = false;
+    // Room for a slow runner: the wait for work in flight is half of this.
+    const destroying = d.started.handle.destroy({ timeoutMs: 60_000 }).then(() => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect([done, state.aborted]).toEqual([false, false]);
+    state.open();
+    expect(textOf(await answer)).toBe('done');
+    await destroying;
+    expect(await settledAs(d)).toEqual([['quota.completed', 'd.pii']]);
+  });
+
+  it.each([[600], [0]])('a hook that hangs is aborted at the end of step 2, and its answer is marked and given (timeoutMs %i)', async (timeoutMs) => {
+    const { state, engine } = checking();
+    const d = await deployment({ engine });
+    const answer = call(d, 'ping');
+    await vi.waitFor(() => expect(state.runs).toBe(1));
+    await d.started.handle.destroy({ timeoutMs });
+    expect(state.aborted).toBe(true);
+    expect(textOf(await answer)).toBe('done');
+    expect(await settledAs(d)).toEqual([['quota.completed', 'response.timeout']]);
+    expect(d.started.handle.metrics().responses).toEqual({ checked: 0, unscreened: 1, withheldFailed: 0, withheldSlow: 0 });
+  });
+
+  it.each([[false], [true]])('an answer that comes after step 2 is marked without running the hook; once the journal is closed it is withheld (journal: %s)', async (journal) => {
+    const { state, engine } = checking();
+    const d = await deployment({ engine, journal });
+    d.tools.slowGate = latch();
+    const answer = call(d, 'slow');
+    await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1));
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    d.tools.slowGate.open();
+    expect(textOf(await answer)).toMatch(journal ? WITHHELD : /^done$/);
+    expect([state.runs, d.started.handle.metrics().responses!.unscreened]).toEqual([0, 1]);
+    expect(d.logs.filter((line) => line.includes("session couldn't be read"))).toEqual([]);
+  });
+
+  it.each([[600], [0]])("a settlement that can't land gives the fixed text, and destroy() resolves (timeoutMs %i)", async (timeoutMs) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { state, engine } = checking();
+    const fault = faultFs();
+    const d = await deployment({ engine, journalIo: { raw: fault.raw } });
+    const answer = call(d, 'ping');
+    await vi.waitFor(() => expect(state.runs).toBe(1));
+    fault.fail('fsync', 'EIO');
+    await d.started.handle.destroy({ timeoutMs });
+    expect(textOf(await answer)).toMatch(WITHHELD);
+    expect(d.started.handle.metrics().responses).toMatchObject({ unscreened: 1, withheldFailed: 1 });
+    expect(d.logs.filter((line) => line.includes("session couldn't be read"))).toEqual([]);
+  });
 });
 
 describe('§5.1 "Other callers": the three startup failures call destroy({ timeoutMs: 0 })', () => {
