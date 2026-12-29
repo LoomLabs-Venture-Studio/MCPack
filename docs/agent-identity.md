@@ -25,13 +25,20 @@ Two things to check in your tokens first:
 ## Where these tokens come from
 
 - **Through your authorization server** (for example a Workload Authorization Grant). The agent's short-lived grant goes to your authorization server, which issues an ordinary access token. MCPack only ever sees that access token. The specifications don't say which claims it holds: your authorization server decides. Read a real token before you choose claims. MCPack refuses the grant itself: its audience is the authorization server, and the standard grant `typ`, `oauth-wag+jwt`, isn't in the default list.
-- **Signed by your own server** (self-hosted agents with an agent identity token). The agent sends the token to MCPack. Send it in `Authorization: Bearer`. MCPack reads no other header for a token.
+- **Signed by your own server** (self-hosted agents with an agent identity token). The agent sends the token to MCPack. Send it in `Authorization: Bearer`. MCPack reads no other header for a token. Anthropic has an option that puts the agent token in a header of its own (`agent_token_header`). With it, MCPack would take what is in `Authorization` for the caller: don't use that option with MCPack.
 
 These services were new when this page was written (December 2026). Check their own documentation.
 
 ## Approvers are people
 
 Give agents no approver role and no approver token. In all three configurations the verifier trusts the agent issuer only for the agents' audience. So an agent's token is refused at the approver endpoint, even if it names the approver audience. The examples give the role `approver` to people: name it as `approverRole` in your rulebook. Each human approver must be in the same tenant as the caller whose hold they decide. With `tenant: 'single'` the tenant is the `namespace`, so both issuers use `corp`.
+
+## One authorization server for agents and people
+
+The three configurations keep agents out of the approver endpoint because the agents' issuer isn't trusted for the approver audience. If one issuer signs in both agents and people, that protection is gone: its one entry lists both audiences. With the approver rule printed below (the issuer and the scope `approve`), an agent whose token has the approver audience and that scope gets the role `approver`, unless an earlier rule gives it another role. It could then approve another agent's hold.
+
+- **Best:** use a separate issuer for agents or for people.
+- **Otherwise, do all of this.** Your authorization server must never give an agent a token with the approver audience or the approver scope. The approver rule must also name a claim that only people carry, not the scope alone. Put that claim in the issuer's `claims`. An issuer is listed once, so it has one person source: use a resolver that answers for both agents and people.
 
 ## 1. Each agent is its own person
 
@@ -175,8 +182,9 @@ const identity = {
 - **The `typ` line is needed.** Without `typ: ['agent+jwt']` these tokens are refused.
 - **`aud` must equal `resources.mcp` exactly.** MCPack needs an `https` URL there, and compares it character by character: `https://tools.example.com` and `https://tools.example.com/` differ.
 - **`jwksUri` with `discovery: false`** is for an issuer that publishes no discovery document. Remove both if yours does.
-- **Person:** the value of `actor_sub`. **A token without it is refused.** Anthropic's documentation says it can be absent when tools are listed, on a subagent's calls, and in sessions made with a server API key. Those requests then fail with HTTP 401. It also says `actor_sub` doesn't mean that person approved the call. If you can't accept the refusals, count the agent instead (configuration 1 with this `typ`).
+- **Person:** the value of `actor_sub`. **A token without it is refused.** Anthropic's documentation says it can be absent when tools are listed, on a subagent's calls, and in sessions made with a server API key. Those requests then fail with HTTP 401. A tool listing without `actor_sub` gets 401 too, so a client can end up with no tools at all: try it with your own agent service first. It also says `actor_sub` doesn't mean that person approved the call. If you can't accept the refusals, count the agent instead (configuration 1 with this `typ`).
 - **Quotas:** one person's agents share one allowance.
+- **More than one sign-on source:** MCPack doesn't read `actor_iss`. If more than one sign-on source is behind the agents' issuer, equal `actor_sub` values count as one person.
 - **Plans, holds and check-backs:** per `quotaKey`: issuer, tenant, `sub` and client ID. Check what your tokens put in `sub`, as above.
 - **Self-approval:** `actor_sub` comes under the agent issuer, and the person's own approver token under the login issuer. **MCPack does not connect them: the person could approve their own agent's hold** if they have the approver role. It does stop two of their agents approving each other.
 

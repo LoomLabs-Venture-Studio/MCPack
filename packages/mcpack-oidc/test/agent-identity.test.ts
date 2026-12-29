@@ -1,8 +1,8 @@
 /**
- * Runs the configurations in docs/agent-identity.md exactly as printed, and checks what the page says each one means.
+ * Runs the configurations in docs/agent-identity.md exactly as printed, and checks what they do.
  *
- * The page's `<!-- runnable: NAME -->` blocks are read from the file and evaluated, so the page and this test can't
- * drift. The only thing added is `fetch`: the printed issuer URLs are answered by the identity kit's issuers, with no
+ * The page's `<!-- runnable: NAME -->` blocks are read from the file and evaluated. The page's prose is not read: it is
+ * checked by hand, and a changed sentence does not fail this test. The only thing added to the blocks is `fetch`: the printed issuer URLs are answered by the identity kit's issuers, with no
  * network. Agents call over MCPack's HTTP edge through the real verifier. The principals that come out are then put
  * through MCPack's real plan store, quotas, holds, check-back and rule AR over a memory store.
  */
@@ -56,14 +56,9 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** One issuer per printed URL, served to the printed verifier through `fetch`. */
-async function load(name: string): Promise<Printed & { issuers: Map<string, TestIssuer> }> {
-  const issuers = new Map<string, TestIssuer>([
-    [AS, new TestIssuer({ issuer: AS })],
-    [AGENTS, new TestIssuer({ issuer: AGENTS, alg: 'RS256' })],
-    [LOGIN, new TestIssuer({ issuer: LOGIN })],
-  ]);
-  const served: typeof fetch = async (input) => {
+/** A `fetch` that answers discovery and key requests for these issuers. */
+function servedBy(issuers: Map<string, TestIssuer>): typeof fetch {
+  return async (input) => {
     const url = String(input instanceof Request ? input.url : input);
     for (const [base, kit] of issuers) {
       if (url === `${base}/.well-known/openid-configuration`) {
@@ -73,6 +68,16 @@ async function load(name: string): Promise<Printed & { issuers: Map<string, Test
     }
     return new Response('not found', { status: 404 });
   };
+}
+
+/** One issuer per printed URL, served to the printed verifier through `fetch`. */
+async function load(name: string): Promise<Printed & { issuers: Map<string, TestIssuer> }> {
+  const issuers = new Map<string, TestIssuer>([
+    [AS, new TestIssuer({ issuer: AS })],
+    [AGENTS, new TestIssuer({ issuer: AGENTS, alg: 'RS256' })],
+    [LOGIN, new TestIssuer({ issuer: LOGIN })],
+  ]);
+  const served = servedBy(issuers);
   const withFetch = (options: OidcVerifierOptions) => createOidcVerifier({ ...options, fetch: served });
   const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor as new (
     ...args: string[]
@@ -326,6 +331,52 @@ describe('docs/agent-identity.md', () => {
     const human = await atApprover(printed, humanToken(printed, 'bob'));
     expect(human!.role).toBe('approver');
     expect(human!.principal.tenant).toBe('corp');
+  });
+
+  it('one issuer for agents and people: the printed approver rule lets an agent approve, one that names a people claim does not', async () => {
+    const printed = await load('own-person');
+    const fetch = servedBy(printed.issuers);
+    const entry = { issuer: AS, audiences: [MCP, APPROVER] };
+    await expect(createOidcVerifier({ issuers: [entry, entry], fetch })).rejects.toThrow('listed once');
+    const verifier = await createOidcVerifier({ issuers: [entry], fetch });
+    const printedRules = printed.roleMapping.map((rule) =>
+      rule.role === 'approver' ? { ...rule, when: { ...rule.when, issuer: AS } } : rule,
+    );
+    const peopleRules = printedRules.map((rule) =>
+      rule.role === 'approver' ? { ...rule, when: { ...rule.when, claims: { user_type: 'person' } } } : rule,
+    );
+    const merged = (roleMapping: RoleMappingRule[], person: NonNullable<IdentityConfig['issuers']>[number]['person']): Printed => ({
+      roles: printed.roles,
+      roleMapping,
+      identity: {
+        ...printed.identity,
+        issuers: [{ issuer: AS, namespace: 'corp', tenant: 'single', person, claims: ['agent_id', 'user_type'] }],
+        verifier,
+      },
+    });
+    const both = {
+      resolver: (token: { extra?: Record<string, unknown> }) => {
+        const claims = token.extra?.claims as { agent_id?: string; oid?: string } | undefined;
+        return claims?.agent_id ?? claims?.oid;
+      },
+      version: 'both-1',
+    } as NonNullable<IdentityConfig['issuers']>[number]['person'];
+    const atBoth = { aud: APPROVER, scope: 'approve' };
+    const person = printed.issuers.get(AS)!.mint({ sub: 'human:bob', oid: 'bob', user_type: 'person', client_id: 'approval-app', ...atBoth });
+
+    const loose = merged(printedRules, both);
+    const agentA = await seen(await serve(loose), agentToken(printed, 'agent_A'));
+    // No earlier rule names agent_C; one names agent_B.
+    const agentC = await atApprover(loose, agentToken(printed, 'agent_C', atBoth));
+    expect(agentC!.role).toBe('approver');
+    expect(overlap(agentC!.principal, agentA.principal)).toBe('none');
+    expect((await atApprover(loose, agentToken(printed, 'agent_B', atBoth)))!.role).toBe('billing');
+
+    const strict = merged(peopleRules, both);
+    expect((await atApprover(strict, agentToken(printed, 'agent_C', atBoth)))!.role).toBeUndefined();
+    expect((await atApprover(strict, person))!.role).toBe('approver');
+    // With the agents' person claim instead of a resolver, the person is refused.
+    expect(await atApprover(merged(peopleRules, { claim: 'agent_id' }), person)).toBeNull();
   });
 
   it('3: actor_sub is the person; without it, or without the typ line, the token is refused', async () => {
