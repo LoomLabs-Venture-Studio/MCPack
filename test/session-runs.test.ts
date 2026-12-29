@@ -39,6 +39,7 @@ const RULEBOOK = {
     send_email: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { when: [reached], approverRole: 'finance' } },
     post: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { ...HELD, when: [...HELD.when, reached] } },
     wipe: { needsPlan: false, effect: 'wipe', sideEffects: 'once', hold: HELD, denyIf: [{ id: 'unsure', session: 'unscreened' }] },
+    read_mail: { needsPlan: false, effect: 'read', sideEffects: 'none', dataClasses: ['mail'] },
     // Each is refused once the other has run.
     to_press: { needsPlan: false, effect: 'send', sideEffects: 'once', dataClasses: ['press'], hold: HELD, denyIf: [{ id: 'after-legal', session: 'reached', dataClass: 'legal' }] },
     to_legal: { needsPlan: false, effect: 'send', sideEffects: 'once', dataClasses: ['legal'], hold: HELD, denyIf: [{ id: 'after-press', session: 'reached', dataClass: 'press' }] },
@@ -352,6 +353,70 @@ describe('SS-6: check 7 sees the session as it is at the run', () => {
     together();
     const decided = await Promise.all(copies.map((copy, i) => copy.approve(held[i]!)));
     expect(decided.map((d) => (d as { readonly status?: string }).status).sort()).toEqual(['executing', 'refused']);
+  });
+
+  it("a detector that is late for every answer, with 20 of the person's calls in flight, doesn't keep an approval from its run", async () => {
+    const d = deployment(cleanups);
+    let [busy, asked, answers] = [false, 0, 0];
+    let next = later<void>();
+    const g = await gateOn(d, {
+      hook: () => new Promise(() => undefined),
+      // Each check of the approved call outlasts an unchecked answer to a call made since. After five the load ends, and so does this test.
+      sees: ({ tool }) => {
+        if (!busy || tool.name !== 'post') return undefined;
+        asked += 1;
+        busy = asked < 5;
+        if (!busy) return undefined;
+        next = later();
+        return next.promise;
+      },
+    });
+    const id = await g.held('post');
+    busy = true;
+    const calls = Array.from({ length: 20 }, async () => {
+      for (let more = true; more; more = busy) {
+        const since = asked;
+        expect((await g.call('read_mail')).text).toBe('read_mail data');
+        answers += 1;
+        // Under a minute in all.
+        d.time.now += 50;
+        if (since === asked) next.resolve();
+      }
+    });
+    await until(() => answers).toBeGreaterThanOrEqual(20);
+    expect(await g.approve(id)).toMatchObject({ ok: true, status: 'executing' });
+    const attempts = asked;
+    busy = false;
+    await Promise.all(calls);
+    // Attempts, not time: when every answer wrote its mark, each attempt lost to the next one.
+    expect(attempts).toBeLessThanOrEqual(3);
+  });
+
+  it.each([
+    ['one unchecked answer', 0, true],
+    ['another one 30 seconds later', 30_000, true],
+    ['another one a minute later, which writes nothing', 60_000, false],
+    ['another one a ms after that, which writes the mark again', 60_001, true],
+  ] as const)('%s: a rule on it still refuses 47:59 after the latest, and no more at 48:01', async (_name, gap, atTwoDays) => {
+    let fails = true;
+    const d = deployment(cleanups);
+    const g = await gateOn(d, { hook: () => (fails ? { scores: { x: Number.NaN } } : FOUND) });
+    await g.call('read_mail');
+    d.time.now += gap;
+    await g.call('read_mail');
+    fails = false;
+    const latest = d.time.now;
+    // The person's checked answers keep the session alive meanwhile.
+    for (const hours of [20, 40]) {
+      d.time.now = latest + hours * HOUR;
+      await g.call('read_mail');
+    }
+    const refused: boolean[] = [];
+    for (const after of [48 * HOUR - 60_000, 48 * HOUR - 1, 48 * HOUR, 48 * HOUR + 60_000]) {
+      d.time.now = latest + after;
+      refused.push((await g.call('wipe')).text !== 'wipe data');
+    }
+    expect(refused).toEqual([true, true, atTwoDays, false]);
   });
 
   it('one that keeps changing: the approver is asked to try again, nothing ran, and the hold stays pending', async () => {
