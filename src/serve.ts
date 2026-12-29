@@ -3004,6 +3004,10 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
       const appends = Promise.allSettled([...(slot.checkpointAppends ?? [])]);
       if (reason === 'stopped') await appends;
       else if ((slot.checkpointAppends?.size ?? 0) > 0 && !(await within(by, appends))) say(DRAIN_CHECKPOINT_UNSETTLED_LINE);
+      // 22: once the lock is released, the file sink's files are another copy's to write to, so it forgets what it has
+      // still to undo there. Behind a call that didn't settle, it does so once that has.
+      const forgotten = fileSinkReopen(slot.sink)?.();
+      await (reason === 'stopped' ? forgotten : within(by, forgotten));
     },
   });
   // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).

@@ -481,7 +481,7 @@ describe('fileEvidenceSink (§6.3)', () => {
     // Read again: 3 is held, and 2 (read once more, to compare); the file, which another process wrote to, is copied, and
     // both read there again (Phase 22); 4 starts the next file (maxFileBytes kept), through the same I/O.
     expect(await sink.write([fakeRecord(2), fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
-    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, 'ax copy.tmp', 'r copy.tmp', 'r ', `a ${evidenceFileName(4)}`, 'r ']);
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, `r ${evidenceFileName(1)}`, 'ax copy.tmp', 'r copy.tmp', 'r ', `ax ${evidenceFileName(4)}`, 'r ']);
     await reopen();
     await sink.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
@@ -2528,7 +2528,13 @@ describe('21A-12b: the reference file sink outside the journal is checked (draft
     };
     const sink = createFileEvidenceSink({ dir }, broken);
     await expect(sink.write([fakeRecord(1)], signal())).rejects.toThrow('boom');
-    expect(closed).toBeGreaterThan(0);
+    // The file it had just created: kept open until it is known to be the sink's own to remove (Phase 22), or the sink closes.
+    expect([closed, readdirSync(dir)]).toEqual([0, [evidenceFileName(1)]]);
+    await sink.close();
+    expect(closed).toBe(1);
+    // One that is there already is closed at once.
+    await expect(createFileEvidenceSink({ dir }, broken).write([fakeRecord(1)], signal())).rejects.toThrow('boom');
+    expect(closed).toBe(2);
     const refusing: FileSinkIo = { ...broken, open: () => Promise.reject(Object.assign(new Error('too many links'), { code: 'ELOOP' })) };
     await expect(createFileEvidenceSink({ dir }, refusing).write([fakeRecord(1)], signal())).rejects.toThrow('is a symlink; see docs/evidence.md.');
   });

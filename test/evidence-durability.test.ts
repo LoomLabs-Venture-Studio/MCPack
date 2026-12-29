@@ -3,18 +3,19 @@
  * still lose, and the file sink acknowledges none its own files may still lose. The disk is the model of
  * `support/power-cut.ts`, which drops what wasn't fsynced; every copy here is one view of it.
  */
-import { appendFileSync, copyFileSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { canonicalise } from '../src/canonical.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainOptions, EvidenceDrain } from '../src/evidence/drain.js';
 import { checkpointDigest, parseCheckpointsFile } from '../src/evidence/checkpoint.js';
 import { readFileSinkRecords } from '../src/evidence/file-sink-reader.js';
-import { CHECKPOINTS_FILE, createFileEvidenceSink, evidenceFileName } from '../src/evidence/file-sink.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink, evidenceFileName, fileSinkReopen } from '../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { KEPT_FILE } from '../src/journal/compaction.js';
@@ -579,6 +580,8 @@ const span = (from: number, to: number): EvidenceRecord[] =>
 const onDisk = (disk: PowerCut, dir: string): number[] => [...disk.cut().get(dir)!].sort().flatMap(([, bytes]) => linesOf(bytes)).map((r) => r.evidenceSeq);
 const inFiles = (dir: string): number[] => readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort().flatMap((name) => linesOf(readFileSync(join(dir, name)))).map((r) => r.evidenceSeq);
 
+/** Longer than the clock of change times stands still: some kernels move it only every few milliseconds. */
+const tick = (): Promise<void> => pause(30);
 const numbers = (from: number, to: number): number[] => span(from, to).map((r) => r.evidenceSeq);
 const contents = (dir: string): Record<string, string> => Object.fromEntries(readdirSync(dir).map((name) => [name, readFileSync(join(dir, name), 'utf8')]));
 /** `io`, each file it opens passed through `change`. */
@@ -639,6 +642,158 @@ describe('the file sink acknowledges only what it flushed', () => {
     }
   });
 
+  it('a file that a batch created goes again, at whatever call before its first line that failed', async () => {
+    for (const step of ['open', 'first fstat', 'mode', 'second fstat'] as const) {
+      for (const [held, unlinkFails] of [[0, false], [3, false], [3, true]] as const) {
+        const { dir, disk, view, again } = await sinkAlone();
+        const created = evidenceFileName(held === 0 ? 1 : 5);
+        let armed = false;
+        let failing = unlinkFails;
+        const io = changing(view.io, (handle, path) => {
+          if (!armed || !path.endsWith(created)) return undefined;
+          armed = false;
+          const eio = (): Promise<never> => Promise.reject(new Error('EIO'));
+          if (step === 'open') return handle.close().then(eio);
+          let calls = 0;
+          return {
+            stat: async (options?: { bigint: true }) => {
+              calls += 1;
+              if (calls === (step === 'second fstat' ? 2 : 1) && step !== 'mode') return eio();
+              const stats = await handle.stat(options);
+              return step === 'mode' && calls === 1 ? Object.assign(stats, { mode: 0o100644 }) : stats;
+            },
+          };
+        });
+        const sink = again({ ...io, unlink: (path) => (failing ? ((failing = false), Promise.reject(new Error('EIO'))) : view.io.unlink!(path)) }, 700);
+        if (held > 0) await sink.write(span(1, held), signal());
+        const before = contents(dir);
+        armed = true;
+        await expect(sink.write(span(held + 1, 9), signal())).rejects.toThrow(step === 'mode' ? 'is readable or writable by group or others' : 'EIO');
+        expect(armed).toBe(false);
+        // Without a descriptor nothing says whose the file is: it stays, and so do the lines before it.
+        if (step === 'open') expect(inFiles(dir)).toEqual(held === 0 ? [] : numbers(1, 4));
+        else if (!unlinkFails) expect(contents(dir)).toEqual(before);
+        expect(await sink.write(span(held + 1, 9), signal())).toEqual({ ackedThroughSeq: 9 });
+        expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 9), numbers(1, 9)]);
+      }
+    }
+  });
+
+  it("a failed batch not taken back yet: the file that another process made under its file's name stays, whatever its inode number", async () => {
+    const { dir, disk, view, again } = await sinkAlone();
+    const file = join(dir, evidenceFileName(5));
+    let open = 0;
+    const counting = changing(view.io, (handle, path) => (path !== file ? undefined : ((open += 1), { close: () => ((open -= 1), handle.close()) })));
+    const sink = again(counting, 700);
+    await sink.write(span(1, 4), signal());
+    view.failSync(file);
+    view.failSync(dir);
+    await expect(sink.write(span(5, 6), signal())).rejects.toThrow('EIO');
+    // Removed, but not known to be; while it is open, no other file gets its number (on ext4 the next one would).
+    expect([inFiles(dir), open]).toEqual([numbers(1, 4), 1]);
+    expect(await again(disk.view().io, 700).write(span(5, 6), signal())).toEqual({ ackedThroughSeq: 6 });
+    expect(await sink.write(span(7, 8), signal())).toEqual({ ackedThroughSeq: 8 });
+    await sink.close();
+    expect([onDisk(disk, dir), inFiles(dir), open]).toEqual([numbers(1, 8), numbers(1, 8), 0]);
+  });
+
+  it('a file under a created file\'s name is removed only when it is that one, as it was written', async () => {
+    // By another process or by hand: before it is there, while it is flushed, and right before it would be removed.
+    for (const what of ['put there before', 'appended to', 'moved away and copied back', 'replaced'] as const) {
+      const { dir, view, again } = await sinkAlone();
+      const file = join(dir, evidenceFileName(5));
+      let looks = 0;
+      const act = (): void => {
+        if (what === 'appended to') return appendFileSync(file, `${JSON.stringify(span(7, 7)[0])}\n`);
+        if (what === 'moved away and copied back') renameSync(file, `${dir}.away`);
+        writeFileSync(`${dir}.theirs`, span(5, what === 'put there before' ? 5 : 6).map((r) => `${JSON.stringify(r)}\n`).join(''), { mode: 0o600 });
+        renameSync(`${dir}.theirs`, file);
+      };
+      let left = 1;
+      const once = (): void => void (left-- > 0 && act());
+      // The third look at it is the one before it is removed.
+      const io = changing(view.io, (handle, path) => (what !== 'replaced' || path !== file ? undefined : { stat: (options?: { bigint: true }) => ((looks += 1) === 3 && once(), handle.stat(options)) }));
+      const sink = again({ ...io, open: (path, flags, mode) => (what === 'put there before' && path === file && once(), io.open(path, flags, mode)) }, 700);
+      await sink.write(span(1, 3), signal());
+      const flush = view.hold(file);
+      if (what !== 'put there before') view.failSync(file);
+      const writing = sink.write(span(4, 6), signal());
+      if (what !== 'put there before') await flush.reached;
+      if (what === 'appended to' || what === 'moved away and copied back') once();
+      flush.release();
+      await expect(writing).rejects.toThrow(what === 'put there before' ? 'EEXIST' : 'EIO');
+      expect([left, inFiles(dir)]).toEqual([0, numbers(1, { 'put there before': 5, 'appended to': 7, 'moved away and copied back': 6, replaced: 6 }[what])]);
+      expect(await sink.write(span(4, 7), signal())).toEqual({ ackedThroughSeq: 7 });
+      expect(inFiles(dir)).toEqual(numbers(1, 7));
+    }
+  });
+
+  it('a sink that is reopened or closed forgets the failed batch, and touches nothing; what is left counts as of an unknown past', async () => {
+    for (const how of ['reopen', 'close'] as const) {
+      // What stays: the lines in the file before, those and the created files, or the start of a line, so that the batch is no replay.
+      for (const left of ['lines', 'files', 'torn'] as const) {
+        const { dir, disk, view, again } = await sinkAlone();
+        let failing = false;
+        const touched: string[] = [];
+        const touch = (what: string): void => {
+          touched.push(what);
+          if (failing) throw new Error('EIO');
+        };
+        const io = changing(view.io, (handle, path) => ({
+          truncate: async (length: number) => (touch('cut'), handle.truncate(length)),
+          write: async (data: string) => {
+            if (!failing || !path.endsWith(evidenceFileName(left === 'torn' ? 3 : 7))) return handle.write(data);
+            if (left === 'torn' && typeof data === 'string') return handle.write(data.slice(0, 20));
+            throw new Error('ENOSPC');
+          },
+        }));
+        const sink = again({ ...io, unlink: async (path) => (left === 'files' && touch('remove'), view.io.unlink!(path)) }, 700);
+        await sink.write(span(1, 3), signal());
+        failing = true;
+        await expect(sink.write(span(4, 9), signal())).rejects.toThrow('ENOSPC');
+        failing = false;
+        expect([touched.length, inFiles(dir)]).toEqual([1, numbers(1, left === 'lines' ? 4 : left === 'files' ? 6 : 3)]);
+        touched.length = 0;
+        await (how === 'reopen' ? fileSinkReopen(sink)!() : sink.close());
+        expect(touched).toEqual([]);
+        const next = how === 'reopen' ? sink : again(disk.view().io, 700);
+        expect(await next.write(span(4, 9), signal())).toEqual({ ackedThroughSeq: 9 });
+        // The one cut then is that of a torn line, at the open.
+        expect(touched).toEqual(how === 'reopen' && left === 'torn' ? ['cut'] : []);
+        expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 9), numbers(1, 9)]);
+      }
+    }
+  });
+
+  it('once the drain gave the write up, nothing is removed or cut before the next one: another copy may have the lock by then', async () => {
+    for (const from of [1, 3]) {
+      const { dir, disk, view, again } = await sinkAlone();
+      const sink = again(view.io, 700);
+      if (from > 1) await sink.write(span(1, from - 1), signal());
+      if (from > 1) await sink.write(span(from, from), signal());
+      const first = from > 1 ? from + 1 : from;
+      const held = view.hold('.jsonl');
+      const drain = new AbortController();
+      view.failSync('.jsonl');
+      const writing = sink.write(span(first, first), drain.signal);
+      await held.reached;
+      drain.abort(new Error('gave up'));
+      held.release();
+      await expect(writing).rejects.toThrow('EIO');
+      expect(inFiles(dir)).toEqual(numbers(1, first));
+      expect(await sink.write(span(first, 6), signal())).toEqual({ ackedThroughSeq: 6 });
+      expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 6), numbers(1, 6)]);
+    }
+    // A torn line that an open finds: the same.
+    const { dir, disk, again } = await sinkAlone();
+    const file = join(dir, evidenceFileName(1));
+    writeFileSync(file, '{"evidenceSeq":1,"ha', { mode: 0o600 });
+    const drain = new AbortController();
+    const io = changing(disk.view().io, (handle, _, flags) => (flags !== 'r+' ? undefined : { stat: (options?: { bigint: true }) => (drain.abort(new Error('gave up')), handle.stat(options)) }));
+    await expect(again(io).write(span(1, 1), drain.signal)).rejects.toThrow('gave up');
+    expect(readFileSync(file, 'utf8')).toBe('{"evidenceSeq":1,"ha');
+  });
+
   it('while a failed batch is not taken back, nothing is read, skipped or acknowledged', async () => {
     const { dir, disk, view, again } = await sinkAlone();
     const opened: string[] = [];
@@ -677,7 +832,9 @@ describe('the file sink acknowledges only what it flushed', () => {
     view.failSync('.jsonl', true);
     await expect(sink.write(span(4, 6), signal())).rejects.toThrow();
     expect([inFiles(dir), onDisk(disk, dir)]).toEqual([numbers(1, 6), numbers(1, 3)]);
-    const { ino } = statSync(file);
+    // Held open: a filesystem may give a freed inode number to the next file at once.
+    const old = openSync(file, 'r');
+    cleanups.push(() => closeSync(old));
     const view2 = disk.view();
     const next = again(view2.io);
     // The copy's own fsync, then the directory's.
@@ -688,7 +845,7 @@ describe('the file sink acknowledges only what it flushed', () => {
     }
     expect(await next.write(span(4, 8), signal())).toEqual({ ackedThroughSeq: 8 });
     expect([onDisk(disk, dir), inFiles(dir)]).toEqual([numbers(1, 8), numbers(1, 8)]);
-    expect([statSync(file).mode & 0o777, statSync(file).ino === ino]).toEqual([0o600, false]);
+    expect([statSync(file).mode & 0o777, statSync(file).ino === fstatSync(old).ino]).toEqual([0o600, false]);
     const synced = view2.synced.length;
     expect(await next.write(span(1, 8), signal())).toEqual({ ackedThroughSeq: 8 });
     expect(view2.synced.length).toBe(synced);
@@ -743,8 +900,31 @@ describe('the file sink acknowledges only what it flushed', () => {
     expect([copied, readdirSync(dir), onDisk(disk, dir)]).toEqual([size, [evidenceFileName(1)], numbers(1, 45)]);
   });
 
-  it('a copy takes no place once another process wrote to the file, or the drain gave the write up', async () => {
-    for (const what of ['wrote', 'gave up'] as const) {
+  it('a copy goes on only of the same file, untouched: edited in place, or replaced under the same inode number', async (test) => {
+    for (const how of ['edited', 'replaced'] as const) {
+      const { dir, disk, sink, again } = await sinkAlone();
+      const file = join(dir, evidenceFileName(1));
+      const lines = (mark: string) => span(1, 45).map((r) => ({ ...r, pad: mark.repeat(60_000) }));
+      await sink.write(lines('a'), signal());
+      await sink.close();
+      const timeout = new AbortController();
+      const io = changing(disk.view().io, (handle, _, flags) =>
+        flags !== 'ax' ? undefined : { write: (bytes: Uint8Array, offset: number, length: number) => (timeout.abort(new Error('timed out')), handle.write(bytes, offset, length)) });
+      const next = again(io);
+      await expect(next.write(lines('a').slice(44), timeout.signal)).rejects.toThrow('timed out');
+      const theirs = lines('b').map((r) => `${JSON.stringify(r)}\n`).join('');
+      const { ino } = statSync(file);
+      await tick();
+      if (how === 'replaced') unlinkSync(file);
+      writeFileSync(file, theirs, { mode: 0o600 });
+      if (statSync(file).ino !== ino) return test.skip('this file system gives no inode number out again at once');
+      expect(await next.write(lines('a').slice(44), signal())).toEqual({ ackedThroughSeq: 45 });
+      expect(readFileSync(file, 'utf8') === theirs).toBe(true);
+    }
+  });
+
+  it('a copy takes no place once another process wrote to the file, somebody edited it, or the drain gave the write up', async () => {
+    for (const what of ['wrote', 'edited', 'gave up'] as const) {
       const { dir, disk, sink, again } = await sinkAlone();
       const file = join(dir, evidenceFileName(1));
       await sink.write(span(1, 3), signal());
@@ -754,11 +934,14 @@ describe('the file sink acknowledges only what it flushed', () => {
       const drain = new AbortController();
       const writing = again(view.io).write(span(2, 3), drain.signal);
       await held.reached;
+      await tick();
       if (what === 'wrote') appendFileSync(file, `${JSON.stringify(span(4, 4)[0])}\n`);
+      else if (what === 'edited') writeFileSync(file, readFileSync(file, 'utf8').replaceAll('p', 'q'));
       else drain.abort(new Error('gave up'));
+      const now = readFileSync(file, 'utf8');
       held.release();
-      await expect(writing).rejects.toThrow(what === 'wrote' ? 'was moved or replaced' : 'gave up');
-      expect([statSync(file).ino, inFiles(dir)]).toEqual([ino, numbers(1, what === 'wrote' ? 4 : 3)]);
+      await expect(writing).rejects.toThrow(what === 'gave up' ? 'gave up' : 'was moved or replaced');
+      expect([statSync(file).ino, readFileSync(file, 'utf8') === now]).toEqual([ino, true]);
     }
   });
 
@@ -811,19 +994,20 @@ describe('the file sink acknowledges only what it flushed', () => {
   });
 
   it('a read that the disk cuts short is no line end that is missing: nothing is cut for it', async () => {
-    const { dir, view, sink, again } = await sinkAlone();
-    await sink.write(span(1, 600), signal());
-    const before = contents(dir);
-    let ends = false;
-    const next = again(
-      changing(view.io, (handle, _, flags) =>
-        flags !== 'r+' ? undefined : {
-          // A bad sector: the kernel gives what is before it, then nothing more.
-          read: (window: Buffer, offset: number, length: number, at: number) => (ends ? Promise.reject(new Error('EIO')) : ((ends = true), handle.read(window, offset, Math.min(length, 1_000), at))),
-        }),
-    );
-    await expect(next.write(span(601, 602), signal())).rejects.toThrow('EIO');
-    expect(contents(dir)).toEqual(before);
+    // A bad sector: the kernel gives what is before it, then an error, or nothing more.
+    for (const then of ['EIO', 'ended before its size'] as const) {
+      const { dir, view, sink, again } = await sinkAlone();
+      await sink.write(span(1, 600), signal());
+      const before = contents(dir);
+      let reads = 0;
+      const cutShort = (handle: FileHandle) => (window: Buffer, offset: number, length: number, at: number) => {
+        if ((reads += 1) === 1) return handle.read(window, offset, Math.min(length, 1_000), at);
+        return then === 'EIO' ? Promise.reject(new Error('EIO')) : Promise.resolve({ bytesRead: 0, buffer: window });
+      };
+      const next = again(changing(view.io, (handle, _, flags) => (flags !== 'r+' ? undefined : { read: cutShort(handle) })));
+      await expect(next.write(span(601, 602), signal())).rejects.toThrow(then);
+      expect(contents(dir)).toEqual(before);
+    }
   });
 
   it('a file replaced between the cut of its torn line and its opening for appends is not written to unread', async () => {
@@ -1000,6 +1184,131 @@ describe('the checkpoint file answers only with what is on disk', () => {
       failing.failSync(CHECKPOINTS_FILE);
       await expect(answer(other)).rejects.toThrow('EIO');
       await expect(answer(other)).rejects.toThrow('may not be on disk');
+    }
+  });
+
+  const lineOf = (cp: Checkpoint): string => `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`;
+
+  it('an answer without a flush needs the file as it was flushed: not one that was edited, or that another process wrote to meanwhile', async () => {
+    const { dir, disk, view, sink } = await sinkAlone();
+    const store = sink.checkpoints!;
+    const file = join(dir, CHECKPOINTS_FILE);
+    const [second, third] = [cpAt(2, first), cpAt(3, cpAt(2, first))];
+    await store.append(first, signal());
+    const flush = view.hold(CHECKPOINTS_FILE);
+    const appending = store.append(second, signal());
+    await flush.reached;
+    const other = await disk.view().io.open(file, 'a');
+    await other.write(lineOf(third));
+    flush.release();
+    expect(await appending).toEqual({ ok: true });
+    expect(await store.latest(signal())).toEqual(third);
+    expect(held(disk, dir)).toEqual([1, 2, 3]);
+    let synced = view.synced.length;
+    await store.latest(signal());
+    expect(view.synced.length).toBe(synced);
+    // As many bytes, in the same file.
+    await tick();
+    writeFileSync(file, readFileSync(file));
+    synced = view.synced.length;
+    await store.latest(signal());
+    expect(view.synced.slice(synced)).toEqual([file, dir]);
+  });
+
+  it('a file whose lines may be lost stays refused whatever is appended to it, and no other one is taken for it', async () => {
+    const { dir, view, sink, again } = await sinkAlone();
+    const file = join(dir, CHECKPOINTS_FILE);
+    await sink.checkpoints!.append(first, signal());
+    let open = 0;
+    const store = again(changing(view.io, (handle) => ((open += 1), { close: () => ((open -= 1), handle.close()) }))).checkpoints!;
+    view.failSync(CHECKPOINTS_FILE);
+    await expect(store.latest(signal())).rejects.toThrow('EIO');
+    appendFileSync(file, lineOf(cpAt(2, first)));
+    await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
+    // Open for as long as it is refused: its inode number is no other file's until then.
+    expect(open).toBe(1);
+    const bytes = readFileSync(file);
+    unlinkSync(file);
+    writeFileSync(file, bytes, { mode: 0o600 });
+    expect((await store.latest(signal()))!.seq).toBe(2);
+  });
+
+  it('a line is appended only to the file that was read, as it was read', async () => {
+    for (const read of [undefined, `${lineOf(first)}{"v":0,"dep`]) {
+      const { dir, view, again } = await sinkAlone();
+      const file = join(dir, CHECKPOINTS_FILE);
+      const theirs = `${lineOf(first)}{"v":0,"deployment":"d","se`;
+      let put = true;
+      const store = again({
+        ...view.io,
+        open: (path, flags, mode) => {
+          if (put && flags === 'a') {
+            put = false;
+            writeFileSync(`${dir}.theirs`, theirs, { mode: 0o600 });
+            renameSync(`${dir}.theirs`, file);
+          }
+          return view.io.open(path, flags, mode);
+        },
+      }).checkpoints!;
+      if (read !== undefined) writeFileSync(file, read, { mode: 0o600 });
+      const next = read === undefined ? first : cpAt(2, first);
+      await expect(store.append(next, signal())).rejects.toThrow('was changed or replaced while the sink read it');
+      expect(readFileSync(file, 'utf8')).toBe(theirs);
+      expect(await store.append(cpAt(2, first), signal())).toEqual({ ok: true });
+      expect((parseCheckpointsFile(readFileSync(file, 'utf8')) as { checkpoints: readonly Checkpoint[] }).checkpoints.map((cp) => cp.seq)).toEqual([1, 2]);
+    }
+  });
+
+  it('no line is cut once the sink was reopened or closed, or the drain gave the call up: another copy may have answered from it', async () => {
+    const second = cpAt(2, first);
+    for (const how of ['reopen', 'close', 'gave up', 'gave up, torn'] as const) {
+      const { dir, view, again } = await sinkAlone();
+      const file = join(dir, CHECKPOINTS_FILE);
+      const drain = new AbortController();
+      let cuts = 0;
+      let armed = false;
+      const sink = again(
+        changing(view.io, (handle, _, flags) => ({
+          truncate: async (length: number) => {
+            cuts += 1;
+            if (armed) throw new Error('EIO');
+            return handle.truncate(length);
+          },
+          stat: (options?: { bigint: true }) => {
+            if (armed && how === 'gave up, torn' && flags === 'a') drain.abort(new Error('gave up'));
+            return handle.stat(options);
+          },
+        })),
+      );
+      const store = sink.checkpoints!;
+      await store.append(first, signal());
+      armed = true;
+      if (how === 'gave up, torn') {
+        appendFileSync(file, '{"v":0,');
+        const before = readFileSync(file, 'utf8');
+        await expect(store.append(second, drain.signal)).rejects.toThrow('gave up');
+        expect([cuts, readFileSync(file, 'utf8') === before]).toEqual([0, true]);
+        continue;
+      }
+      const flush = view.hold(CHECKPOINTS_FILE);
+      view.failSync(CHECKPOINTS_FILE);
+      const appending = store.append(second, drain.signal);
+      await flush.reached;
+      if (how === 'gave up') drain.abort(new Error('gave up'));
+      flush.release();
+      await expect(appending).rejects.toThrow('EIO');
+      expect(cuts).toBe(how === 'gave up' ? 0 : 1);
+      armed = false;
+      cuts = 0;
+      if (how === 'gave up') {
+        // The same drain goes on: the line is still this instance's alone.
+        expect(await store.latest(signal())).toEqual(first);
+        expect(cuts).toBe(1);
+        continue;
+      }
+      await (how === 'reopen' ? fileSinkReopen(sink)!() : sink.close());
+      if (how === 'reopen') await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
+      expect([cuts, readFileSync(file, 'utf8').split('\n').length]).toEqual([0, 3]);
     }
   });
 });

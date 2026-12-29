@@ -22,8 +22,24 @@
  *     first, and the directory flushed; then the file it went on in is cut to
  *     its size before it, and flushed. The drain sends the batch again, and it
  *     is appended as new. If taking it back fails too, that comes before
- *     anything else at the next call. A file that another process wrote to
- *     meanwhile is left as it is.
+ *     anything else at the next call.
+ *   - **Only what is provably the batch's own is removed or cut.** An inode
+ *     number proves it only while a descriptor of that file is open: ext4
+ *     gives the number of a removed file to the next new one. So the batch
+ *     keeps its files open until it is acknowledged or taken back, creates
+ *     none that is there already (`O_EXCL`), and removes one only while the
+ *     name leads to the file it has open, which has no other name and the
+ *     size the batch gave it. A file that another process wrote to, or that
+ *     isn't the batch's any more, stays, and so does what is before it. By
+ *     hand, a file can still be put there between that look and the removal;
+ *     another copy can't do it ("Several copies", below).
+ *   - **It is forgotten when the sink is reopened or closed:** from then on
+ *     another copy may have the files, and have acknowledged what is in them.
+ *     What the batch left is what a process that died leaves. Whole lines are
+ *     sent again, for nobody acknowledged them, so the next item covers them;
+ *     if another copy did since, it made them durable first, and what follows
+ *     is no replay. The start of a line is cut off at the next open, and a
+ *     file without a line is written to.
  *   - **A replay found in a file this instance didn't write** may be there
  *     because a process died before its `fsync`, or because that failed, and
  *     nothing tells which. So the sink copies the newest file's lines to a new
@@ -31,8 +47,10 @@
  *     finds the replayed records there again, flushes it, renames it over the
  *     old one and flushes the directory: once for each file it opens, and only
  *     when a replay needs it. It cuts nothing there: the lines may be another
- *     history's, and on disk. A copy that a crash left is removed at the next
- *     open.
+ *     history's, and on disk. A copy that ran out of the call's time goes on
+ *     at the next one, and takes the file's place, only if nothing was done to
+ *     the file since it was begun (its size and change time). A copy that a
+ *     crash left is removed at the next open.
  *   - An older file needs nothing: it was flushed before the next was started.
  *   - Nor do the lines before a batch without a replay: the drain sends what
  *     follows the last number whose acknowledgement it recorded, so they were
@@ -81,9 +99,15 @@
  *   files take one appender at a time. The one exception is a local write
  *   that hangs past the journal's close bound at shutdown while another copy
  *   appends (docs/contracts.md §15.1 step 8); a cross-process lock is
- *   Phase 22's. Before it starts sending, the sink is
- *   reopened ({@link fileSinkReopen}); each write also reads again what
- *   another copy appended meanwhile (above).
+ *   Phase 22's. The sink is reopened ({@link fileSinkReopen}) before a copy
+ *   starts sending, and when it gives the duty up, before the lock is released;
+ *   each write also reads again what another copy appended meanwhile (above).
+ *   The sink can't see the lock. What it may rely on: the drain aborts a call's
+ *   `signal` first, then waits for the call before it releases the lock (for
+ *   `sinkTimeoutMs` and `durableWaitTimeoutMs` together, or at shutdown to the
+ *   journal's close bound). So the sink looks at `signal` right before it
+ *   removes, cuts or replaces a file, and does none of it once that aborted; and
+ *   `close`, which comes after the lock's release, does none of it at all.
  * - **Retention** is the operator's: old evidence files may be moved or
  *   deleted, never the newest (the sink appends to it, and may put a copy in its place), and best not the one
  *   before it: a replay that reaches into a file moved away is refused
@@ -408,8 +432,17 @@ interface FileIdentity {
   readonly ino: bigint;
 }
 
+/**
+ * Whether `b` is the file `a`. Only while a descriptor of `a` is open: once nobody has a removed file open, its number
+ * may go to the next new file (on ext4 it does, at once).
+ */
 function sameFile(a: FileIdentity | undefined, b: FileIdentity): boolean {
   return a?.dev === b.dev && a.ino === b.ino;
+}
+
+/** Whether `b` is the file `a`, and nothing was done to it since: for where no descriptor stayed open. */
+function untouched(a: BigIntStats | undefined, b: BigIntStats): boolean {
+  return sameFile(a, b) && a!.size === b.size && a!.ctimeNs === b.ctimeNs;
 }
 
 /** An evidence file, open for appending: its name and identity, and whether this instance flushed its name, and every byte of it. */
@@ -425,8 +458,11 @@ interface Batch {
   readonly first: OpenFile | undefined;
   /** That file's size before the batch's first line there; undefined while none was written. */
   before?: number;
-  /** The files it created, in order. */
-  readonly created: OpenFile[];
+  /**
+   * The files it created, in order, each from just before that: `file` is there once the file is, and stays open as
+   * `first` does, so that its number is no other file's ({@link sameFile}).
+   */
+  readonly created: { readonly name: string; file?: Appending }[];
 }
 
 /**
@@ -495,7 +531,10 @@ export function fileSinkDirectory(sink: unknown): string | undefined {
  * the handle closes, and the next write reads the newest file again, with
  * the same `dir`, `maxFileBytes` and `io`. Since M1 each write also checks
  * whether the files changed (`refresh`), so the reopen is no longer what
- * keeps copies from writing a record twice; it stays as a fresh start.
+ * keeps copies from writing a record twice. It is what makes the sink forget
+ * a batch or a checkpoint line that failed and that it couldn't undo yet (22;
+ * module comment): `serve.ts` calls it again when the copy gives the duty up,
+ * before the lock is released.
  * `src/evidence/sink.ts` calls it to recognise a configured one, which it
  * returns as it is (carry 22, 20-02), and `src/serve.ts` to reopen the sink
  * before sending.
@@ -536,9 +575,10 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   /**
    * Open a file the sink reads or appends to (21A-12b; draft §1.4, A-33): without following a link, then its
    * descriptor checked by `fstat` (a regular file this user owns, no group or other access) before the first byte is
-   * read or written, as the key file is. A refusal here fails the write that asked; the drain tries again.
+   * read or written, as the key file is. A refusal here fails the write that asked; the drain tries again. `made` takes
+   * the handle over as soon as there is one: whatever fails then, it stays open.
    */
-  const openChecked = async (path: string, flags: string, mode?: number): Promise<FileHandle> => {
+  const openChecked = async (path: string, flags: string, mode?: number, made?: (handle: FileHandle) => void): Promise<FileHandle> => {
     let handle: FileHandle;
     try {
       handle = await io.open(path, flags, mode, true);
@@ -546,16 +586,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       if (isLinkRefusal(error)) throw sinkRefusal(path, { kind: 'symlink' }, false);
       throw error;
     }
-    let finding: FileFinding | undefined;
+    made?.(handle);
     try {
-      finding = ownFinding(await handle.stat());
+      const finding = ownFinding(await handle.stat());
+      if (finding !== undefined) throw sinkRefusal(path, finding, false);
     } catch (error: unknown) {
-      await handle.close().catch(() => undefined);
+      if (made === undefined) await handle.close().catch(() => undefined);
       throw error;
-    }
-    if (finding !== undefined) {
-      await handle.close().catch(() => undefined);
-      throw sinkRefusal(path, finding, false);
     }
     return handle;
   };
@@ -568,10 +605,10 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   let current: OpenFile | undefined;
   /** The batch that failed and isn't taken back yet. */
   let failed: Batch | undefined;
-  /** A copy that ran out of the call's time, and the file it is of: the next call goes on with it, or a large file would never be done. */
-  let begun: { readonly of: OpenFile; readonly copy: OpenFile } | undefined;
-  /** The file that the last batch finished: closed at the next call, for nothing comes between the last check and the answer. */
-  let finishedLast: FileHandle | undefined;
+  /** A copy that ran out of the call's time, and the file it is of, as it was: the next call goes on with it, or a large file would never be done. */
+  let begun: { readonly of: BigIntStats; readonly copy: OpenFile } | undefined;
+  /** The files that the last batch finished: closed at the next call, for nothing comes between the last check and the answer. */
+  const finishedLast: Appending[] = [];
   let opening: Promise<void> | undefined;
   /** One write at a time (the drain never overlaps them; a direct caller might). */
   let queue: Promise<unknown> = Promise.resolve();
@@ -582,23 +619,39 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   /** The evidence files' names, in order. */
   const evidenceFiles = async (): Promise<string[]> => (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
 
+  const openFile = async (handle: FileHandle, name: string, bytes: number): Promise<OpenFile> => {
+    const { dev, ino } = await handle.stat({ bigint: true });
+    return { handle, name, bytes, dev, ino, named: false, flushed: false };
+  };
+
   /** Open (or create; with `ax`, only that) the file `name`, `bytes` long, for appends only (O_APPEND): a write never lands anywhere but the end. */
   const openNewest = async (name: string, bytes: number, flags = 'a'): Promise<OpenFile> => {
     const handle = await openChecked(join(dir, name), flags, 0o600);
     try {
-      const { dev, ino } = await handle.stat({ bigint: true });
-      return { handle, name, bytes, dev, ino, named: false, flushed: false };
+      return await openFile(handle, name, bytes);
     } catch (error: unknown) {
       await handle.close().catch(() => undefined);
       throw error;
     }
   };
 
-  const closeFinished = async (): Promise<void> => {
-    const open = finishedLast;
-    finishedLast = undefined;
-    await open?.close().catch(() => undefined);
+  /** Start the evidence file `name` for `batch`. Never one that is there already: it would be somebody else's. */
+  const createFile = async (name: string, batch: Batch): Promise<OpenFile> => {
+    const created: Batch['created'][number] = { name };
+    batch.created.push(created);
+    const handle = await openChecked(join(dir, name), 'ax', 0o600, (made) => {
+      created.file = { handle: made, bytes: 0 };
+    });
+    const file: OpenFile = { ...(await openFile(handle, name, 0)), flushed: true };
+    created.file = file;
+    return file;
   };
+
+  const closeFiles = async (files: readonly (Appending | undefined)[]): Promise<void> => {
+    for (const file of files) await file?.handle.close().catch(() => undefined);
+  };
+
+  const closeFinished = (): Promise<void> => closeFiles(finishedLast.splice(0));
 
   const closeCurrent = async (): Promise<void> => {
     const open = current;
@@ -609,7 +662,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   /** Find the newest file, cut a torn last line, and read the highest `evidenceSeq` held. */
-  const prepare = async (): Promise<void> => {
+  const prepare = async (signal: AbortSignal): Promise<void> => {
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
     // One that a process left when it died; one that can't be removed now is tried again at the next open.
     for (const name of await io.readdir(dir)) if (COPY_FILE.test(name) && name !== begun?.copy.name) await unlink(join(dir, name)).catch(() => undefined);
@@ -627,6 +680,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       // Bytes after the last line end are a write the sink never acknowledged.
       const keep = await wholeLinesEnd(handle, size);
       if (keep < size) {
+        signal.throwIfAborted();
         await handle.truncate(keep);
         await handle.sync();
       }
@@ -657,7 +711,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       }
       const found = await openNewest(newest, keep);
       if (!sameFile(read, found)) {
-        await found.handle.close().catch(() => undefined);
+        await closeFiles([found]);
         throw fileReplaced(newest);
       }
       current = found;
@@ -692,8 +746,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     await closeCurrent();
   };
 
-  const ready = (): Promise<void> => {
-    opening ??= prepare().catch((error: unknown) => {
+  const ready = (signal: AbortSignal): Promise<void> => {
+    opening ??= prepare(signal).catch((error: unknown) => {
       opening = undefined;
       throw error;
     });
@@ -789,14 +843,17 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   const renew = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<void> => {
     const old = current!;
     let copy = begun?.copy;
-    if (begun !== undefined && !(sameFile(begun.of, old) && begun.of.bytes === old.bytes)) {
-      await dropCopy(copy);
-      copy = undefined;
-    }
+    let of = begun?.of;
     begun = undefined;
     let source: FileHandle | undefined;
     try {
       source = await openChecked(join(dir, old.name), 'r');
+      const now = await source.stat({ bigint: true });
+      if (!untouched(of, now)) {
+        await dropCopy(copy);
+        copy = undefined;
+        of = now;
+      }
       copy ??= await openNewest(`copy-${randomBytes(6).toString('hex')}.tmp`, 0, 'ax');
       // Read and written, never `copyFile`: a filesystem that shares blocks between files would share the lost ones.
       const window = Buffer.alloc(COPY_BYTES);
@@ -811,13 +868,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         throw error instanceof EvidenceNumberError ? fileChanged(old.name) : error;
       });
       await copy.handle.sync();
-      // Last, so that a write the drain gave up on doesn't put an old copy over what another process wrote since.
+      // Last, so that a write the drain gave up on doesn't put an old copy over what another process wrote since, or somebody edited.
       const found = await lstatOf(join(dir, old.name));
-      if (!sameFile(found, old) || found!.size !== BigInt(old.bytes)) throw fileReplaced(old.name);
+      if (!sameFile(found, old) || found!.size !== BigInt(old.bytes) || !untouched(of, found!)) throw fileReplaced(old.name);
       signal.throwIfAborted();
       await rename(join(dir, copy.name), join(dir, old.name));
     } catch (error: unknown) {
-      if (copy !== undefined && signal.aborted && error === signal.reason) begun = { of: old, copy };
+      if (of !== undefined && copy !== undefined && signal.aborted && error === signal.reason) begun = { of, copy };
       else await dropCopy(copy);
       await closeCurrent();
       throw error;
@@ -828,35 +885,49 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     await old.handle.close().catch(() => undefined);
   };
 
-  /** Take back the batch that failed (module comment). Throws when that fails too: it is then still to be done. */
-  const takeBack = async (): Promise<void> => {
+  /** Let go of the batch that failed. What isn't taken back by then stays, in files of an unknown past (module comment). */
+  const forgetBatch = async (): Promise<void> => {
+    const batch = failed;
+    failed = undefined;
+    await closeFiles([batch?.first, ...(batch?.created ?? []).map(({ file }) => file)]);
+  };
+
+  /**
+   * Take back the batch that failed (module comment). Throws when that fails too: it is then still to be done. Each step
+   * that changes a file comes right after the look at that file and at `signal`, which the drain aborts before it gives
+   * the duty's lock up: until then no other copy writes here.
+   */
+  const takeBack = async (signal: AbortSignal): Promise<void> => {
     const { first, before, created } = failed!;
     let ours = true;
-    for (const file of [...created].reverse()) {
-      const found = await lstatOf(join(dir, file.name));
-      // Moved away by hand, or removed by an earlier try.
+    for (const { name, file } of [...created].reverse()) {
+      const found = await lstatOf(join(dir, name));
+      // Never created, moved away by hand, or removed by an earlier try.
       if (found === undefined) continue;
-      ours = sameFile(found, file) && found.size === BigInt(file.bytes);
+      // Asked last: a file that was replaced since has no name left.
+      const own = await file?.handle.stat({ bigint: true });
+      ours = own !== undefined && sameFile(own, found) && own.nlink === 1n && own.size === BigInt(file!.bytes);
       if (!ours) break;
-      await unlink(join(dir, file.name));
+      signal.throwIfAborted();
+      await unlink(join(dir, name));
     }
     // Before the cut: a power cut between the two must not leave a newer file behind lines that are gone.
     if (created.length > 0) await syncDir(io, dir);
     // Longer than this instance made it: another process appended, and what it wrote may be acknowledged.
     if (ours && first !== undefined && before !== undefined && (await first.handle.stat()).size === first.bytes) {
+      signal.throwIfAborted();
       await first.handle.truncate(before);
       first.bytes = before;
       await first.handle.sync();
     }
-    failed = undefined;
-    await first?.handle.close().catch(() => undefined);
+    await forgetBatch();
   };
 
   const writeBatch = async (records: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
-    if (failed !== undefined) await takeBack();
+    if (failed !== undefined) await takeBack(signal);
     await closeFinished();
     await refresh();
-    await ready();
+    await ready(signal);
     await checkNumbers(records, signal);
     // An empty batch is answered with what is held: all of the file, then.
     const replay = (records[0]?.evidenceSeq ?? 0) <= held;
@@ -902,14 +973,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
           }
           text = '';
           textBytes = 0;
-          current = await openNewest(evidenceFileName(seq), 0);
-          current.flushed = true;
-          batch.created.push(current);
-          if (finished !== undefined) {
-            if (finished !== batch.first) await finished.handle.close();
-            // Once more: until the next one was there it was the newest, whose replacement is to be noticed.
-            await checkInPlace(finished);
-          }
+          current = await createFile(evidenceFileName(seq), batch);
+          // Once more: until the next one was there it was the newest, whose replacement is to be noticed.
+          if (finished !== undefined) await checkInPlace(finished);
         }
         text += line;
         textBytes += bytes;
@@ -921,15 +987,14 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       await nameIt(current!);
       await checkInPlace(current!);
     } catch (error: unknown) {
-      if (current !== batch.first) await current?.handle.close().catch(() => undefined);
       current = undefined;
       opening = undefined;
       failed = batch;
       // One that fails is tried again before anything else (above).
-      await takeBack().catch(() => undefined);
+      await takeBack(signal).catch(() => undefined);
       throw error;
     }
-    if (batch.first !== current) finishedLast = batch.first?.handle;
+    for (const file of [batch.first, ...batch.created.map((created) => created.file)]) if (file !== undefined && file !== current) finishedLast.push(file);
     held = last;
     heldHash = lastHash;
     return { ackedThroughSeq: held };
@@ -945,6 +1010,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   //
   // What is answered is on disk (22; "What a failed fsync may have lost", module comment). An append that fails, at
   // whatever step, was never acknowledged: its line is cut off again before this instance reads or appends anything.
+  // Once the sink was reopened or closed it isn't: another copy may have answered from that line. This instance then
+  // answers from the lines before it only, for it knows that the line may be lost.
   // Lines this instance didn't write may be of a process that died before its `fsync`, or before the directory's: both
   // are flushed before the first answer from them. No copy is made as of an evidence file, for this one is never
   // rotated. So one case stays open: an `fsync` failed, the line wasn't cut off (the process ended, or it was another
@@ -957,42 +1024,57 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   // (checkpointProblem's answers are fixed too). Neither is `ok` or `conflict`, which keeps one meaning: a stale view.
   const OTHER_DEPLOYMENT = "MCPack: the checkpoint store holds another deployment's chain, so it refused this checkpoint.";
 
-  /** The file as this instance flushed it, with its name: its identity, and through which byte. */
-  let flushedCheckpoints: (FileIdentity & { readonly through: number }) | undefined;
+  /** The file as this instance last flushed it, with its name. */
+  let flushedCheckpoints: BigIntStats | undefined;
   /** An append that failed and whose line isn't cut off yet: the file, and its size before it. */
   let failedAppend: { readonly file: Appending; readonly before: number } | undefined;
-  /** The file an `fsync` failed on with lines this instance can't cut off, for they aren't its own: another `fsync` proves nothing. */
-  let doubtful: FileIdentity | undefined;
+  /**
+   * The file an `fsync` failed on with lines this instance can't cut off, for they aren't its own, or may have been
+   * answered from by another copy since: for what is after `through`, another `fsync` proves nothing. It stays open, for
+   * whatever is done to it, it is that file ({@link sameFile}); its size and change time would clear it at the next append.
+   */
+  let doubtful: { readonly handle: FileHandle; readonly through: number } | undefined;
 
-  /** Cut the line of the append that failed. Throws when that fails too: it is then still to be done. */
-  const cutFailedAppend = async (): Promise<void> => {
+  const doubt = async (handle: FileHandle, through: number): Promise<void> => {
+    await closeDoubtful();
+    doubtful = { handle, through };
+  };
+  const closeDoubtful = async (): Promise<void> => {
+    await doubtful?.handle.close().catch(() => undefined);
+    doubtful = undefined;
+  };
+
+  /** Cut the line of the append that failed. Throws when that fails too: it is then still to be done. As in `takeBack`, not once `signal` aborted. */
+  const cutFailedAppend = async (signal: AbortSignal): Promise<void> => {
     const { file, before } = failedAppend!;
-    const found = await file.handle.stat({ bigint: true });
-    if (found.size === BigInt(file.bytes)) {
+    if ((await file.handle.stat()).size === file.bytes) {
+      signal.throwIfAborted();
       await file.handle.truncate(before);
       file.bytes = before;
       await file.handle.sync();
+      await closeFiles([file]);
     } else {
       // Another process appended after it.
-      doubtful = found;
+      await doubt(file.handle, before);
     }
     failedAppend = undefined;
-    await file.handle.close().catch(() => undefined);
   };
 
   /** Before anything is answered from the file: its lines through `end`, and its name, are on disk. */
   const flushCheckpoints = async (handle: FileHandle, file: BigIntStats, end: number): Promise<void> => {
-    const named = sameFile(flushedCheckpoints, file);
-    if (named && end <= flushedCheckpoints!.through) return;
-    if (sameFile(doubtful, file)) throw new Error(`MCPack: an fsync of ${CHECKPOINTS_FILE} failed, so its last lines may not be on disk; this process uses it no more.`);
+    if (untouched(flushedCheckpoints, file)) return;
+    if (doubtful !== undefined && sameFile(await doubtful.handle.stat({ bigint: true }), file)) {
+      if (end <= doubtful.through) return;
+      throw new Error(`MCPack: an fsync of ${CHECKPOINTS_FILE} failed, so its last lines may not be on disk; this process uses it no more.`);
+    }
     try {
       await handle.sync();
     } catch (error: unknown) {
-      doubtful = file;
+      await doubt(handle, 0);
       throw error;
     }
-    if (!named) await syncDir(io, dir);
-    flushedCheckpoints = { dev: file.dev, ino: file.ino, through: end };
+    await syncDir(io, dir);
+    flushedCheckpoints = file;
   };
 
   /**
@@ -1000,8 +1082,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
    * With `passLater`, a last line of a later checkpoint version (§2.4) is returned as it is, whatever its shape, for
    * startup to refuse by name: only `latest` passes it; `append` refuses it, since it can't judge a successor.
    */
-  const tail = async (passLater = false): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly size: number } | null> => {
-    if (failedAppend !== undefined) await cutFailedAppend();
+  const tail = async (signal: AbortSignal, passLater = false): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly file: BigIntStats } | null> => {
+    if (failedAppend !== undefined) await cutFailedAppend(signal);
     let handle: FileHandle;
     try {
       handle = await openChecked(checkpointsPath, 'r');
@@ -1011,8 +1093,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     }
     try {
       const file = await handle.stat({ bigint: true });
-      const size = Number(file.size);
-      const end = await wholeLinesEnd(handle, size);
+      const end = await wholeLinesEnd(handle, Number(file.size));
       const from = Math.max(0, end - TAIL_BYTES);
       const bytes = await readRange(handle, from, end);
       // The last non-empty complete line (blank lines hold no checkpoint).
@@ -1020,7 +1101,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       while (stop > 0 && bytes[stop - 1] === 0x0a) stop -= 1;
       if (stop <= 0) {
         if (from > 0) throw new Error(`MCPack: ${CHECKPOINTS_FILE} has no checkpoint line in its last ${TAIL_BYTES} bytes.`);
-        return { latest: null, end, size };
+        return { latest: null, end, file };
       }
       const start = bytes.lastIndexOf(0x0a, stop - 1) + 1;
       if (start === 0 && from > 0) throw new Error(`MCPack: ${CHECKPOINTS_FILE} has a line over ${TAIL_BYTES} bytes.`);
@@ -1035,9 +1116,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
       }
       await flushCheckpoints(handle, file, end);
-      return { latest: value as Checkpoint, end, size };
+      return { latest: value as Checkpoint, end, file };
     } finally {
-      await handle.close();
+      if (doubtful?.handle !== handle) await handle.close();
     }
   };
 
@@ -1057,12 +1138,12 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const latest = async (signal: AbortSignal): Promise<Checkpoint | null> => {
     signal.throwIfAborted();
-    return (await tail(true))?.latest ?? null;
+    return (await tail(signal, true))?.latest ?? null;
   };
 
   const append = async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
     signal.throwIfAborted();
-    const found = await tail();
+    const found = await tail(signal);
     // Rule 1: the store serves the deployment of the chain it holds (learned from its first append); it reads that
     // from the same latest the chain rule judges against, before anything is written.
     if (found !== null && found.latest !== null && cp.deployment !== found.latest.deployment) throw new Error(OTHER_DEPLOYMENT);
@@ -1070,20 +1151,19 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     if (verdict === 'equal') return { ok: true };
     if (verdict === 'conflict') return { ok: false, reason: 'conflict' };
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
-    if (found !== null && found.end < found.size) {
-      // An append that never completed: cut it, so the new line starts on a line of its own.
-      const torn = await openChecked(checkpointsPath, 'r+');
-      try {
-        await torn.truncate(found.end);
-        await torn.sync();
-      } finally {
-        await torn.close();
-      }
-    }
     const handle = await openChecked(checkpointsPath, 'a', 0o600);
     let file: BigIntStats;
     try {
       file = await handle.stat({ bigint: true });
+      // The line follows what was read above, in the file it was read from.
+      if (found === null ? file.size > 0n : !untouched(found.file, file)) throw new Error(`MCPack: ${CHECKPOINTS_FILE} was changed or replaced while the sink read it, so nothing was appended.`);
+      if (found !== null && BigInt(found.end) < file.size) {
+        // An append that never completed: cut it, so the new line starts on a line of its own.
+        signal.throwIfAborted();
+        await handle.truncate(found.end);
+        await handle.sync();
+        file = await handle.stat({ bigint: true });
+      }
     } catch (error: unknown) {
       await handle.close().catch(() => undefined);
       throw error;
@@ -1091,15 +1171,16 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     const appending: Appending = { handle, bytes: Number(file.size) };
     try {
       await writeAll(appending, `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`);
+      const written = await handle.stat({ bigint: true });
       await handle.sync();
-      if (!sameFile(flushedCheckpoints, file)) await syncDir(io, dir);
+      if (!untouched(flushedCheckpoints, file)) await syncDir(io, dir);
+      flushedCheckpoints = written;
     } catch (error: unknown) {
       failedAppend = { file: appending, before: Number(file.size) };
       // One that fails is tried again before the file is read (`tail`).
-      await cutFailedAppend().catch(() => undefined);
+      await cutFailedAppend(signal).catch(() => undefined);
       throw error;
     }
-    flushedCheckpoints = { dev: file.dev, ino: file.ino, through: appending.bytes };
     await handle.close();
     return { ok: true };
   };
@@ -1111,15 +1192,22 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     return next;
   };
 
-  /** Close every file; what failed and isn't undone yet is tried once more, and left to the next process if that fails. */
-  const closeAll = async (): Promise<void> => {
+  /**
+   * Close the files, and forget what failed and isn't undone: from here on they may be another copy's to write to (the
+   * module comment, "Several copies"), so nothing in them is this instance's to remove or cut any more.
+   */
+  const letGo = async (): Promise<void> => {
     await closeCurrent();
+    await forgetBatch();
+    if (failedAppend !== undefined) await doubt(failedAppend.file.handle, failedAppend.before);
+    failedAppend = undefined;
+  };
+
+  const closeAll = async (): Promise<void> => {
+    await letGo();
     await dropCopy(begun?.copy);
     begun = undefined;
-    if (failed !== undefined) await takeBack().catch(() => undefined);
-    if (failedAppend !== undefined) await cutFailedAppend().catch(() => undefined);
-    for (const file of [failed?.first, failedAppend?.file]) await file?.handle.close().catch(() => undefined);
-    failed = failedAppend = undefined;
+    await closeDoubtful();
   };
 
   const checkpoints: CheckpointStore = Object.freeze({
@@ -1182,7 +1270,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   // The reopen is a close in turn with the writes: the next write prepares again (the newest file, its torn tail, `held`).
-  REOPEN.set(sink, () => serial(closeCurrent));
+  REOPEN.set(sink, () => serial(letGo));
   DIRECTORIES.set(sink, resolvedDir);
   STARTUP_CHECKS.set(sink, startupCheck);
   return sink;
