@@ -264,6 +264,8 @@ The journal isn't damaged, so there is nothing to repair and nothing to cut. To 
 
 A batch another copy is still writing, the torn end a killed copy left, and a compaction don't stop a copy this way: only a whole batch header, with a valid checksum, that names a newer format does.
 
+**A new kind of evidence record alone doesn't stop a copy either.** A later 2.x release may add a `phase` without changing the format. This version checks the record's common fields, its hash and its place in both chains, keeps it and sends it to the sink, and acts on nothing in it ([reading records](evidence.md#order-of-records)).
+
 ### What a second busy copy costs
 
 Copies take turns at the write lock, so a copy can wait for another copy's flush. Measured with the board's method on 2026-12-10, for a call of a tool without a plan, as the latency added at p99 (the Hodges–Lehmann estimate over 15 paired repetitions; 5 for the last row):
