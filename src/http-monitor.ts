@@ -34,8 +34,11 @@ export class UpstreamMonitor {
   readonly #name: string;
   readonly #log: (line: string) => void;
   readonly #now: () => number;
+  /** Whether MCPack sends a credential: without one, a 401 or 403 refuses nothing of MCPack's. */
+  readonly #hasSecrets: boolean;
 
-  constructor(id: string, log: (line: string) => void, now: () => number) {
+  constructor(id: string, log: (line: string) => void, now: () => number, hasSecrets = true) {
+    this.#hasSecrets = hasSecrets;
     this.#name = `MCPack: upstream ${JSON.stringify(id)}`;
     this.#log = log;
     this.#now = now;
@@ -140,7 +143,12 @@ export class UpstreamMonitor {
   }
 
   #refused(status: number): void {
-    this.#failed('refused', ` refuses MCPack's credential (HTTP ${status}).`);
+    this.#failed(
+      'refused',
+      this.#hasSecrets
+        ? ` refuses MCPack's credential (HTTP ${status}).`
+        : ` needs a credential (HTTP ${status}): name it in secretHeaders and restart.`,
+    );
   }
 
   /** Whether its line is printed or held back, nothing that started before now can say that the server answers again. */

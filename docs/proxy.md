@@ -241,6 +241,7 @@ On stderr. The first two lines belong to enforce mode and are printed at startup
 | `upstream "<id>" has a certificate MCPack doesn't trust (<code>); calls are answered as not sent.` | Expired, another name or an unknown CA. Fix the certificate, or name the private CA in `caFile`. |
 | `upstream "<id>" now answers from this machine, where its login wasn't confirmed; ...` | The name now leads here. Check who changed it; restart if it is right, so the login test runs here. |
 | `upstream "<id>" refuses MCPack's credential (HTTP <status>).` | Expired or revoked. Change it as above. Calls since then may have used up their limits. |
+| `upstream "<id>" needs a credential (HTTP <status>): name it in secretHeaders and restart.` | As the line above, for an entry without `secretHeaders`. |
 | `upstream "<id>" answers again.` | Follows a line that said it doesn't, when something sent after that failure is answered. |
 | `upstream "<id>" ended the session (HTTP <status>); a new one is open.` | Normal for a server that expires sessions. |
 | `upstream "<id>" could not open a new session (...); calls are answered as not sent until it can.` | As for the lines above, for the new session. |

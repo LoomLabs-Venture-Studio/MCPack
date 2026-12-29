@@ -202,7 +202,7 @@ export async function createHttpBackend(
   }));
   const shared = new UpstreamShared(files.ca);
   const now = opts.now ?? (() => performance.now());
-  const monitor = new UpstreamMonitor(id, opts.log ?? ((line) => console.error(line)), now);
+  const monitor = new UpstreamMonitor(id, opts.log ?? ((line) => console.error(line)), now, secretHeaders.length > 0);
   /** One for all sessions: what the login test finds at startup decides about each later connection too. */
   const guard = Object.hasOwn(opts, 'enforce')
     ? new LoginGuard(upstream, {

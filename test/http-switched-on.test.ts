@@ -445,6 +445,13 @@ describe('the operator lines through the gate', () => {
     expect(printed.slice(1)).toEqual([`${U} ended the session (HTTP 404); a new one is open.`, AGAIN]);
   }, 30_000);
 
+  it('without secretHeaders a 401 asks for a credential', async () => {
+    const upstream = await server({ s401: status(401) });
+    const { call } = await gate(upstream.url, {}, { secretHeaders: undefined });
+    await call('s401');
+    expect(printed).toEqual([`${U} needs a credential (HTTP 401): name it in secretHeaders and restart.`]);
+  });
+
   it('a session whose opening began before a failure prints no "answers again"', async () => {
     const late: Array<() => void> = [];
     let hold = false;
