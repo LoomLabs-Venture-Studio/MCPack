@@ -26,7 +26,7 @@ import type { PipelineOutcome, ReserveOutcome, Settlement } from '../../src/pipe
 import { normaliseRulebook, policyHash } from '../../src/rulebook/validate.js';
 import type { Rulebook } from '../../src/rulebook/types.js';
 import type { SessionRecord } from '../../src/session/record.js';
-import { SESSION_PREFIX, sessionNames } from '../../src/session/store.js';
+import { sessionNames } from '../../src/session/store.js';
 import { createGateClock } from '../../src/state/memory-store.js';
 import type { CommitBatch, CommitOptions } from '../../src/state/store.js';
 import { snapshotRoleConfig } from '../../src/roles.js';
@@ -35,8 +35,7 @@ import { textOf } from './counting-upstream.js';
 import { ALICE, key, lockTable, ring, T0 } from './journal-gate.js';
 
 const SCHEMA: StrictSchema = { type: 'object', properties: { q: { type: 'string' } } };
-/** `lookup` has no rulebook entry: its calls reserve nothing, as every tool's do in an enforcing deployment with an engine and no rulebook. */
-export const TOOLS = ['read_crm', 'read_mail', 'send_email', 'lookup'] as const;
+export const TOOLS = ['read_crm', 'read_mail', 'send_email'] as const;
 const RULEBOOK = {
   version: 1,
   planApproverRole: 'finance',
@@ -73,13 +72,17 @@ export interface Found {
 export interface CopyOptions {
   readonly mode?: GateMode;
   readonly checksAnswers?: boolean;
+  /** Not in use, as in every deployment today. */
+  readonly sessions?: false;
   readonly riskEngine?: RiskEngine;
+  /** Without one, no call reserves anything: a deployment with an engine only. */
+  readonly rulebook?: false;
   readonly durableWaitTimeoutMs?: number;
 }
 export interface CallOptions {
   readonly who?: Principal;
-  /** The tool's answer; the default comes at once. */
-  readonly answer?: Promise<CallToolResult> | CallToolResult;
+  /** The tool's answer, or what gives it; the default comes at once. */
+  readonly answer?: Promise<CallToolResult> | (() => Promise<CallToolResult>);
   readonly found?: Extract<Settlement, { kind: 'result' }>['found'];
 }
 
@@ -113,7 +116,9 @@ export function deployment(cleanups: (() => unknown)[]) {
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const locks = lockTable();
   const file = join(dir, 'journal', JOURNAL_FILE);
-  const time = { now: T0 };
+  /** The wall clock, and how far the quotas' gate time is put back: a real gate clock never goes back. */
+  const time = { now: T0, back: 0 };
+  const sessionKey = sessionNames(keys.principal, ALICE.userKey).active.key;
   let starts = 0;
   /** How much of the journal is known to be on disk, and what was there when something had to be. */
   let flushed = 0;
@@ -124,7 +129,8 @@ export function deployment(cleanups: (() => unknown)[]) {
     const { mode = 'enforce' } = options;
     const roles = snapshotRoleConfig({ agent: { tools: [...TOOLS] }, finance: { tools: [] } }, [...TOOLS], { mode: 'enforce', allowAll: false });
     const definitions = TOOLS.map((name) => ({ name, description: name, inputSchema: SCHEMA })) as unknown as readonly ToolDefinition[];
-    const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'watch', keys: true, sessions: true, warn: () => undefined });
+    const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'enforce', keys: true, sessions: true, warn: () => undefined });
+    const rulebook = options.rulebook === false ? undefined : rb;
     let stop: Stop | undefined;
     let endStop: (how: 'go on' | 'fail') => void = () => undefined;
     const lock = { cut: false };
@@ -171,12 +177,15 @@ export function deployment(cleanups: (() => unknown)[]) {
     const real = store.commit;
     /** Every batch the pipeline commits; a hook may act before one. */
     const batches: CommitBatch[] = [];
+    /** The options of each. */
+    const committed: (CommitOptions | undefined)[] = [];
     let before: ((batch: CommitBatch, real: FileStateStore['commit']) => unknown) | undefined;
     Object.assign(store, {
       commit: async (batch: CommitBatch, opts?: CommitOptions) => {
         await at('before the queue');
         await before?.(batch, real);
         batches.push(batch);
+        committed.push(opts);
         return real(batch, opts);
       },
     });
@@ -186,8 +195,8 @@ export function deployment(cleanups: (() => unknown)[]) {
     const state = { closing: false };
     const sessions: SessionUse = { checksAnswers: options.checksAnswers ?? true, withheld: (why, call) => void withheld.push(`${why} ${call.tool}`) };
     const { hooks } = createQuotas({
-      store, contentKey: () => keys.content, principalKey: () => keys.principal, rulebook: rb, policyHash: policyHash(rb),
-      now: () => clock.now(), track: (settling) => void tracked.push(settling), closing: () => state.closing, sessions,
+      store, contentKey: () => keys.content, principalKey: () => keys.principal, rulebook, policyHash: policyHash(rb),
+      now: () => clock.now() - time.back, track: (settling) => void tracked.push(settling), closing: () => state.closing, ...(options.sessions === false ? {} : { sessions }),
     });
     const calls = new Map<string, CallOptions>();
     /** The answer reaches its settlement with what the hook found. */
@@ -198,7 +207,7 @@ export function deployment(cleanups: (() => unknown)[]) {
     const pipeline = createPipeline({
       schemas: new Map(TOOLS.map((name) => [name, SCHEMA])),
       isVisible: () => true,
-      rulebook: rb,
+      rulebook,
       policyHash: policyHash(rb),
       mode,
       riskEngine: options.riskEngine,
@@ -211,13 +220,14 @@ export function deployment(cleanups: (() => unknown)[]) {
       dispatch: async (call) => {
         started.push(call.tool);
         keep(`${call.decisionId} starts`);
-        return calls.get(call.decisionId)!.answer ?? answerOf(`${call.tool} data`);
+        const { answer } = calls.get(call.decisionId)!;
+        return typeof answer === 'function' ? answer() : (answer ?? answerOf(`${call.tool} data`));
       },
     });
     let n = 0;
     const id = `c${(starts += 1)}`;
     const copy = {
-      store, batches, withheld, tracked, state, lock, started,
+      store, batches, committed, withheld, tracked, state, lock, started,
       /** One call. `text`: what its caller got; undefined while it waits. */
       call(tool: (typeof TOOLS)[number], options2: CallOptions = {}) {
         const decisionId = `dec_${id}_${(n += 1)}`;
@@ -245,6 +255,16 @@ export function deployment(cleanups: (() => unknown)[]) {
           }),
         };
       },
+      /** Alice's session as this copy sees it. */
+      session: async () => (await store.get<SessionRecord>(sessionKey, { fresh: true }))?.value,
+      /** Batches with a record of `phase`, one per try. */
+      tries: (phase: string) => batches.filter((batch) => Object.keys(batch.put).some((k) => k.startsWith('evidence/') && k.endsWith(`/${phase}`))),
+      /** Compact the journal now, as if the sink had everything. The file is a new one, so `judge` can't be used after it. */
+      async compact(): Promise<void> {
+        await real({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1_000_000, seq: 1_000_000 } } });
+        const report = await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
+        if (!('done' in report) || report.done !== true) throw new Error('not compacted');
+      },
       /** `act` runs before each of the pipeline's batches that `of` names, with the store's own commit. */
       beforeBatch: (act: typeof before) => void (before = act),
       async close(): Promise<void> {
@@ -258,8 +278,9 @@ export function deployment(cleanups: (() => unknown)[]) {
     return copy;
   };
 
-  /** What a restart finds in each kept state, and in the file as it is now (`'now'`). */
-  const judge = async (who: Principal = ALICE): Promise<Map<string, Found>> => {
+  /** What a restart finds in each kept state, and in the file as it is now (`'now'`); with `onlyNow`, in that alone. */
+  const judge = async (onlyNow = false): Promise<Map<string, Found>> => {
+    if (onlyNow) kept.length = 0;
     keep('now');
     const out = new Map<string, Found>();
     for (const { at, bytes } of kept) {
@@ -276,7 +297,7 @@ export function deployment(cleanups: (() => unknown)[]) {
           policyHash: `sha384:${'0'.repeat(96)}`,
         });
         await store.open();
-        const session = (await store.get<SessionRecord>(sessionNames(keys.principal, who.userKey).active.key))?.value;
+        const session = (await store.get<SessionRecord>(sessionKey))?.value;
         const records = (await store.readAfter(0, { limit: 1_000_000 })).flatMap((r) => (r.kind === 'evidence' ? [`${(r.record as { decisionId?: string }).decisionId}/${r.record.phase}`] : []));
         out.set(at, { at, session, records });
         await store.close();
@@ -286,5 +307,5 @@ export function deployment(cleanups: (() => unknown)[]) {
     }
     return out;
   };
-  return { start, judge, time, sessionKey: (who: Principal = ALICE) => sessionNames(keys.principal, who.userKey).active.key, prefix: SESSION_PREFIX };
+  return { start, judge, time, sessionKey };
 }

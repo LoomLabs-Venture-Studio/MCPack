@@ -613,7 +613,7 @@ export function createTurns(last = new Map<string, Promise<void>>()): <T>(keys: 
 /** Stage 9's answer to a conflict of the reservation batch (named by `opKey`). */
 function reserveRefusal(conflict: string, opKey: string): Exclude<ReserveOutcome, boolean | Reserved> {
   if (conflict === `version:${opKey}`) return { kind: 'refused', rule: 'quota.operation_exists' };
-  if (conflict.startsWith('version:')) return { kind: 'retry' };
+  if (conflict.startsWith('version:') || lostToAnother(conflict)) return { kind: 'retry' };
   if (conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
   // A record past the limit (the 'raw' profile's arguments, a run's approval): named, for direct calls too (19-05).
   if (conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
@@ -1019,8 +1019,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
   /**
    * One try, up to the batch being queued: `shares` when it changes usage or a session and doesn't hold the turn for
-   * the session, plan and windows it names, else the record as changed and how the batch ends (`landed`, and `late` once that wait timed
-   * out). Undefined when there is nothing to settle.
+   * the session, plan and windows it names, else the record as changed and how the batch ends (`landed`, and `late` once
+   * that wait timed out). Undefined when there is nothing to settle.
    */
   const attempt = async (
     settlement: Change,
