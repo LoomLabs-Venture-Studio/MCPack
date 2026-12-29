@@ -234,7 +234,7 @@ function memorySink(): EvidenceSink & { readonly held: EvidenceRecord[]; readonl
     destination: 'test:name-232',
     held,
     batches,
-    async write(batch) {
+    async write(batch: readonly EvidenceRecord[]) {
       batches.push(batch.map((r) => r.evidenceSeq));
       for (const r of batch) if (r.evidenceSeq > (held[held.length - 1]?.evidenceSeq ?? 0)) held.push(r);
       return { ackedThroughSeq: held[held.length - 1]?.evidenceSeq ?? 0 };

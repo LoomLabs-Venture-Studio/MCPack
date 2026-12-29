@@ -332,7 +332,7 @@ describe('declare_intent: strict request validation', () => {
     const { declare, store } = fixture();
     const text = textOf(await declare(principal, args));
     expect(norm(text)).toBe(PLAN_DENIED);
-    for (const name of NAMES) expect(text).not.toContain(name);
+    for (const name of NAMES) expect(norm(text)).not.toContain(name);
     expect(await records(store, 'plan/')).toEqual([]);
   });
 

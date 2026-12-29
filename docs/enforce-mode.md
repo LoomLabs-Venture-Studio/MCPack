@@ -404,13 +404,15 @@ A Python-aware form that finds the interpreter and its packages itself isn't bui
 
 ## A remote tool server
 
-> **Not switched on yet.** MCPack still refuses `transport: 'http'` ([proxy mode](proxy.md#not-in-this-release)). This is what enforce mode will do for such an upstream, an MCP server that MCPack reaches by an `https://` URL and doesn't start.
+This is what enforce mode does for an upstream that MCPack reaches by an `https://` URL and doesn't start ([proxy mode](proxy.md#a-remote-tool-server)).
 
 MCPack can't check what such a server runs, so the `upstream` check reports `declared`, never `pass`, and `upstreamCode` isn't needed. Each start prints this on stderr before it sends the server anything, also when the start then fails:
 
 ```
 MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, or whether an agent can call it without the gate. See docs/enforce-mode.md.
 ```
+
+**Its tool pins.** Run `mcpack manifest pins --url` as the gate's user ([pins from a URL](manifest.md#pins-from-a-url)), review the tools and paste the array into the manifest's `tools`. The command runs none of enforce mode's checks and no login test, and it sends the credential.
 
 **What nothing here can judge:**
 

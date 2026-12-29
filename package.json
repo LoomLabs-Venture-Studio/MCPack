@@ -2,6 +2,15 @@
   "name": "@llvs/mcpack",
   "version": "1.1.1",
   "description": "Identity-verified, role-based access to MCP tools, with lazy, role-filtered tool discovery",
+  "license": "MIT",
+  "homepage": "https://loomlabs-venture-studio.github.io/MCPack/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LoomLabs-Venture-Studio/MCPack.git"
+  },
+  "bugs": {
+    "url": "https://github.com/LoomLabs-Venture-Studio/MCPack/issues"
+  },
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

@@ -14,7 +14,9 @@
  * provisional negative number, accepted by `expect` until the write lands
  * and as an alias of its seq after. On disk, a key's version is the `seq` of
  * the record that last wrote it (D-19-17), so it never repeats across a
- * delete, a recreate or a restart.
+ * delete, a recreate or a restart. With `onDisk`, a read leaves the queued
+ * writes out, and a commit that puts nothing waits for those it expects
+ * ({@link StateStore}): an approver is told and shown only what is on disk.
  *
  * **Evidence and outbox entries** (D-19-15). `evidence/…` and `outbox/…`
  * puts become `evidence` and `event` records, chained with a `seq`. The store
@@ -127,6 +129,7 @@ import type {
   CommitResult,
   EvidenceRecord,
   HashSetting,
+  ReadOptions,
   RecoveryReport,
   ScanOptions,
   StateStore,
@@ -809,6 +812,8 @@ interface QueuedBatch {
   timer: ReturnType<typeof setTimeout> | undefined;
   resolve(result: CommitResult): void;
   reject(error: unknown): void;
+  /** Told how it ended, once: written (no failure), or not. Those who wait for what it wrote ({@link StateStore}). */
+  readonly ended: ((failure?: EntryFailure) => void)[];
 }
 
 interface EvidenceLocation {
@@ -969,8 +974,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return deepFreeze({ version: at.seq, value: asCommittedEvidence(record.record as unknown as Record<string, unknown>) });
   };
 
-  const readState = (key: string): Versioned<unknown> | undefined => {
-    const writes = pending.get(key);
+  const readState = (key: string, onDisk: boolean): Versioned<unknown> | undefined => {
+    const writes = onDisk ? undefined : pending.get(key);
     if (writes !== undefined) {
       const top = writes[writes.length - 1]!;
       if (top.value === null) return undefined;
@@ -987,10 +992,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return (entry.read ??= deepFreeze({ version: entry.version, value: entry.value }));
   };
 
-  const read = async (key: string): Promise<Versioned<unknown> | undefined> => {
+  const read = async (key: string, onDisk = false): Promise<Versioned<unknown> | undefined> => {
     if (key.startsWith(EVIDENCE_PREFIX)) return readEvidence(key);
     if (key.startsWith(OUTBOX_PREFIX)) return readOutbox(key);
-    return readState(key);
+    return readState(key, onDisk);
   };
 
   // ─── Applying records (recovery and durable batches) ──────────────────────
@@ -1111,6 +1116,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length, at.time, writerNumber!);
     // Its commit was answered before this: its durable wait timed out, or it is `durable: false`.
     if (batch.timedOut || !batch.durable) batch.onLate?.();
+    for (const tell of batch.ended) tell();
     if (batch.settled) return;
     batch.settled = true;
     if (batch.durable) metrics.durableWait.add(timer() - batch.queuedAt);
@@ -1125,6 +1131,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       else countConflict(failure.conflict);
     }
     if (batch.timedOut || !batch.durable) batch.onLost?.(failure.kind === 'conflict' ? failure.conflict : 'journal_failed');
+    for (const tell of batch.ended) tell(failure);
     if (batch.settled) return;
     batch.settled = true;
     if (failure.kind === 'conflict') batch.resolve(conflict(failure.conflict));
@@ -1141,6 +1148,36 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     const rejected = Promise.reject(error);
     rejected.catch(() => undefined);
     return { queued: rejected, durable: rejected };
+  };
+
+  /**
+   * A batch that puts nothing ({@link StateStore}): on disk once this copy's queued batches that wrote what it expects
+   * are. `expect` holds in the copy's view, so each is the last one queued on its key; the ones before it land first or
+   * fail it with them (the cascade).
+   */
+  const expectedOnDisk = (expect: CommitBatch['expect']): TwoPhaseCommit => {
+    const waitsFor = new Map<QueuedBatch, string>();
+    for (const key of Object.keys(expect ?? {})) {
+      const queued = pending.get(key)?.at(-1)?.batch ?? pendingSpecial.get(key)?.batch;
+      if (queued !== undefined) waitsFor.set(queued, key);
+    }
+    if (waitsFor.size === 0) return settledBoth(OK);
+    const durable = new Promise<CommitResult>((resolve, reject) => {
+      const timeout = setTimeout(() => resolve(conflict('durable_timeout')), timeoutMs);
+      timeout.unref();
+      for (const [queued, key] of waitsFor) {
+        queued.ended.push((failure) => {
+          waitsFor.delete(queued);
+          if (failure === undefined && waitsFor.size > 0) return;
+          clearTimeout(timeout);
+          if (failure === undefined) resolve(OK);
+          else if (failure.kind === 'conflict') resolve(conflict(`version:${key}`));
+          else reject(failure.error);
+        });
+      }
+    });
+    durable.catch(() => undefined);
+    return { queued: Promise.resolve(OK), durable };
   };
 
   const commitQueued = (batch: CommitBatch, opts: CommitOptions = {}): TwoPhaseCommit => {
@@ -1179,7 +1216,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     // §2.3: state records in key order, then evidence, then events.
     states.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const ordered = [...states, ...specials.filter((s) => s.kind === 'evidence'), ...specials.filter((s) => s.kind === 'event')];
-    if (ordered.length === 0) return settledBoth(OK);
+    if (ordered.length === 0) return expectedOnDisk(batch.expect);
     if (ordered.length > MAX_RECORDS) return settledBoth(conflict('batch_too_large'));
     const prepared: PreparedRecord[] = [];
     let payload = 0;
@@ -1195,7 +1232,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           if (item.key !== evidenceKey(item.value as unknown as EvidenceRecord)) return settledBoth(conflict('record_invalid'));
           const probe = { v: 0, kind: 'evidence', record: { ...item.value, seq: 1, prev: zero, evidenceSeq: 1, evidencePrev: zero, hash: zero } };
           // A malformed gate tag, `meta`'s included, or a `meta` past its limit is a writer bug (21A-23; draft 3.5).
-          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, activeSetting) !== null || metaTooLarge(item.value)) {
+          if (!checkRecordShape(probe, 'writer').ok || evidenceTagMismatch(item.value, activeSetting) !== null || metaTooLarge(item.value)) {
             return settledBoth(conflict('record_invalid'));
           }
           if (DECIDING_PHASES.has(String(item.value['phase']))) decides = true;
@@ -1235,6 +1272,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       timer: undefined,
       resolve,
       reject,
+      ended: [],
     };
     for (const item of ordered) {
       if (item.kind !== 'state') {
@@ -2276,7 +2314,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     let left = opts.limit ?? sorted.length;
     for (const key of sorted) {
       if (left <= 0) return;
-      const entry = await read(key);
+      const entry = await read(key, opts.onDisk);
       if (entry === undefined) continue;
       left -= 1;
       yield [key, entry] as const;
@@ -2372,16 +2410,16 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     sharing: 'host' as const,
     clock,
     open,
-    async get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined> {
+    async get<T>(key: string, opts?: ReadOptions): Promise<Versioned<T> | undefined> {
       ensureOpen();
       if (opts?.fresh !== true) {
-        const found = await read(key);
+        const found = await read(key, opts?.onDisk);
         if (found !== undefined) return found as Versioned<T>;
       }
       // Fresh, or a miss: a stale hit only makes a later commit conflict, but a stale miss would refuse (a plan
       // another copy just approved, a hold it just made), so a miss catches up first: one stat when nothing is new.
       await catchUp();
-      return (await read(key)) as Versioned<T> | undefined;
+      return (await read(key, opts?.onDisk)) as Versioned<T> | undefined;
     },
     commit,
     commitQueued,

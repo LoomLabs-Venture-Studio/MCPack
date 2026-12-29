@@ -107,7 +107,7 @@ The `mcpack` command checks and repairs a journal offline (`mcpack journal verif
 
 Read more:
 
-- [Walkthrough](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/walkthrough.md): the end-to-end example, step by step. In a clone, `npm run example:e2e` runs a plan and a refund over the threshold in watch mode (forwarded and recorded as would-be held) and the evidence check, with no credentials; the hold and the approval run in CI's enforce job.
+- [Walkthrough](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/walkthrough.md): the end-to-end example, step by step. In a clone, `npm run example:e2e` runs a plan and a refund over the threshold in watch mode (forwarded and recorded as would-be held) and the evidence check, with no credentials; `-- --upstream https` runs the same with a local HTTPS tool server (it needs `openssl`); the hold and the approval run in CI's enforce job.
 - [Approvals](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md): the approver API, what an approval screen shows, dead letters, hold events and webhooks, approval connectors, and [`mcpack-approve`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md#the-developer-cli-mcpack-approve).
 - [The manifest](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/manifest.md): the sealed rulebook, tool pins and the workflow for changes.
 - [The journal](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/journal.md): storage, several copies on one machine, compaction, the gate's clock, recovery and the `mcpack` command.
@@ -115,7 +115,7 @@ Read more:
 - [Adapter contracts](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/contracts.md) (ADR-004 v1): the interfaces a risk engine, an evidence sink or a checkpoint store implements, what each must do, the stability of every public type, format and message, and the conformance suite (`@llvs/mcpack/conformance`) that checks an adapter.
 - [Enforce mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/enforce-mode.md): the reference layout (accounts, launcher, one `sudo` grant), the eleven startup checks and what each failure says, `mcpack enforce check`, upstream credentials in `secretFiles`, and what the check can't prove.
 - [Watch mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/watch-mode.md): what still blocks, `wouldBe` and `cumulativeSkipped` in the evidence, what isn't predicted, and what the upstream receives (including the caller's `_meta`).
-- [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one stdio upstream, the environment it gets, and its limits.
+- [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one upstream, started as a command or reached by URL, what it receives, and its limits.
 - [Migrating from 1.1 to 2.0](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/migration-v2.md): each change for a 1.1 user, what you see if you don't make it, and how to go back.
 - The [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) "Upgrade notes (2.0.0 in progress)": every new config key and export, the known limits, and what changes when you upgrade from 1.x.
 
@@ -275,7 +275,7 @@ Every mode returns the same `{ handle, serveStdio, createHttpListener, createApp
 
 ### Proxy Mode
 
-Put MCPack in front of an MCP server you start as a command. MCPack runs it as a child process over stdio, with `PATH` plus only the environment variables you name, and serves its tools through the same gate.
+Put MCPack in front of an MCP server you start as a command, or one you reach by an `https://` URL (part of 2.0, not yet published). A command runs as a child process over stdio, with `PATH` plus only the environment variables you name. A remote server is reached over verified TLS, with its credential read from a file. Either way its tools are served through the same gate.
 
 ```typescript
 import { createMCPackProxy } from '@llvs/mcpack';
@@ -289,7 +289,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-One upstream per proxy in this release. See [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md) for the environment rule, Windows notes and limits.
+One upstream per proxy in this release. See [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md) for the environment rule, [remote servers](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md#a-remote-tool-server), Windows notes and limits.
 
 All three modes use the same engine. Same RBAC enforcement. Same `search_tools` interface. Same session-aware behavior.
 

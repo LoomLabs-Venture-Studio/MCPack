@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 21A merged to main 2026-12-23 (PR #12, d19371b); Phase 21B (remote tool servers) contracts signed 2026-12-26, PRs 5a, 3, 1, 4a and 4b of 14 built
-last_updated: "2026-12-23T18:00:00.000Z"
-last_activity: 2026-12-23 -- Phase 21A merged to main (PR #12); PR #11 closed as carried by #12
+stopped_at: Phase 21A merged to main 2026-12-23 (PR #12, d19371b); Phase 21B (remote tool servers) contracts signed 2026-12-26, PRs 1 to 8 merged by 2026-12-28; PR 9 is next
+last_updated: "2026-12-28T13:00:00.000Z"
+last_activity: 2026-12-28 -- 21B PRs 5c, 6, 7 and 8 and seven Phase 22 pieces merged; 1.1.2 published to npm
 progress:
   total_phases: 7
   completed_phases: 5
@@ -190,7 +190,7 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 - Board: merge PR #3 (Phase 18) after the CTO's push and green CI (18-21 Task 2); present the board-visible items in `18-PHASE-GATE.md`
 - CTO: `18-21-SUMMARY.md` after Task 2 (the plan's output). (The ROADMAP's Phase 18 plan boxes and Progress row, and the Phase 17 requirement boxes that `17-PHASE-GATE.md` records as met, were updated in 18-21 review round 1; the Phase 17 items it doesn't record are listed in `REQUIREMENTS.md`'s notes.)
 - Plan Phase 19 (sealed policy, shared journal and evidence), taking in the Phase 18 open items above
-- Phase 22: bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
+- Phase 22: ~~bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor~~ Done 2026-12-28 (#47): 1.2.0 works beside MCPack 1.1.x and 2.0, not published yet; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
 
 - ~~Plan Phase 18 (gate pipeline and declared plans), taking in the 17-20 findings~~ Done: planned 2026-12-07, executed 2026-12-07 to 2026-12-09
 - ~~Plan 17-15~~ Done 2026-12-07: PASS on the second run (see `17-15-SUMMARY.md`)

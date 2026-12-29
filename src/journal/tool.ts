@@ -14,7 +14,9 @@
  *   before and after the read, so a file compaction replaced mid-read is read
  *   again. With `--checkpoints <file>` (19-13) it also compares the journal
  *   with a local `checkpoints.jsonl`, read first and line by line, and
- *   reports the first checkpoint it diverges from (exit 3).
+ *   reports the first checkpoint it diverges from (exit 3). Evidence of phases
+ *   this version doesn't know is counted and named on a line of its own, and in
+ *   each discarded batch that holds some; it doesn't change the exit code.
  * - `journal restore <dir> --from <backup dir> [--yes]`: copies the backup's
  *   journal next to the journal, `fsync`s it, verifies the copy, then keeps
  *   the current journal as `journal.damaged-<unix ms>` (a hard link) and
@@ -94,6 +96,8 @@ import { escapeForDisplay } from '../display.js';
 import { CheckpointMatcher, CheckpointsFileReader, divergenceDescription, type Divergence, type DivergenceKind } from '../evidence/checkpoint.js';
 import type { Checkpoint } from '../evidence/sink.js';
 import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/cli.js';
+import { pinsFromUrl, urlUpstream } from '../manifest/pins-url.js';
+import type { HttpUpstream } from '../http-upstream.js';
 import { isManifestUpstream } from '../manifest/manifest.js';
 import { isEnvName, pinsFromFile, pinsFromUpstream, PINS_DEFAULT_TIMEOUT_MS, PINS_MAX_TIMEOUT_MS, type PinsOutcome } from '../manifest/pins.js';
 import { runEnforceCheckCommand } from '../enforce/cli.js';
@@ -105,9 +109,9 @@ import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } 
 import { journalLostMessage, KEPT_FILE, KeptFileUnreadableError, lastKeptRecord } from './compaction.js';
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
 import { createFileOps, type FileOps } from './fileops.js';
-import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
+import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, isUnknownPhase, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { openJournalLocks } from './locks.js';
-import { discardListAfter, inspectJournal, newerFormatMessage, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { discardListAfter, inspectJournal, newerFormatMessage, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────
@@ -171,6 +175,13 @@ Commands:
       Print the tools array for a JSON array of tools as tools/list lists
       them ({ name, description?, inputSchema? }): build mode's tools under
       local, a wrapped server's under wrap.
+  manifest pins --upstream <id> --url <https-url> [--bearer <file>]
+                [--secret-header <Name>[:<scheme>]=<file>]... [--header <Name>=<value>]...
+                [--ca <file>] [--timeout-ms N] [--json]
+      As the first form, for a remote server: open a session, list every
+      page, end the session and print the tools array. No tool is called and
+      no login test runs. Run it as the gate's user: a credential file must
+      belong to the user who reads it.
   keys init <file> [--json]
       Write a new key file for fileKeyProvider: the five purposes, key IDs
       r1, s1, c1, w1 and p1, 32 random bytes each, mode 600. Prints the key
@@ -199,7 +210,17 @@ Options:
                 besides PATH; repeat it for each
   --timeout-ms N
                 pins: how long to wait for each answer of the command, in
-                ms (default ${PINS_DEFAULT_TIMEOUT_MS}; 1 to ${PINS_MAX_TIMEOUT_MS})
+                ms (default ${PINS_DEFAULT_TIMEOUT_MS}; 1 to ${PINS_MAX_TIMEOUT_MS}).
+                With --url, the limit for the whole run.
+  --url <https-url>
+                pins: the remote server's URL, as config.upstreams[0].url
+  --bearer <file>
+                pins: send Authorization: Bearer <the file's content>
+  --secret-header <Name>[:<scheme>]=<file>
+                pins: a header whose value is the file's content, after
+                <scheme> and a space; repeat it (at most 8, --bearer included)
+  --header <Name>=<value>
+                pins: a header that isn't a credential; repeat it (at most 16)
   --tools <file>
                 pins: the JSON array of tools to pin, instead of a command
   --gate-user <name|uid>
@@ -215,16 +236,18 @@ Options:
                 tree and each --upstream-code root included); repeat --path
                 and --upstream-code for each
   --ca <file>   enforce check: a remote upstream's CA file (caFile), which
-                must be root's, a regular file and not a link
+                must be root's, a regular file and not a link.
+                pins: the CA file for --url (caFile's rules)
   -h, --help    Print this help
   --version     Print the version
 
 Exit status: 0 done or clean; 1 refused (a copy is running, the digest
 doesn't match, nothing to reset, no confirmation, the key file exists, or
 keys init on Windows) or, for enforce check, a check failed; 2 usage error; 3 damage, mismatch (a checkpoint the
-journal diverges from) or invalid input (a tool that can't be pinned); 4 I/O
-or permission error (also: the command couldn't start or didn't answer, or
-the key file's directory is missing).
+journal diverges from) or invalid input (a tool that can't be pinned, or with
+--url an answer that can't be); 4 I/O or permission error (also: the command
+couldn't start or didn't answer, --url met a connection, certificate, redirect,
+HTTP status or timeout problem, or the key file's directory is missing).
 `;
 
 /**
@@ -318,6 +341,10 @@ const OPTIONS = {
   env: { type: 'string', multiple: true },
   'timeout-ms': { type: 'string' },
   tools: { type: 'string' },
+  url: { type: 'string' },
+  bearer: { type: 'string' },
+  'secret-header': { type: 'string', multiple: true },
+  header: { type: 'string', multiple: true },
   'gate-user': { type: 'string' },
   'policy-root': { type: 'string' },
   journal: { type: 'string' },
@@ -341,8 +368,8 @@ type Values = {
       : boolean;
 };
 
-/** The options that may be given more than once (`--env` of `manifest pins`; `--upstream-code` and `--path` of `enforce check`). */
-const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'upstream-code', 'path']);
+/** The options that may be given more than once (`--env`, `--secret-header` and `--header` of `manifest pins`; `--upstream-code` and `--path` of `enforce check`). */
+const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'secret-header', 'header', 'upstream-code', 'path']);
 
 /** What every command gets: where to print, the file operations, the clock. */
 interface Ctx {
@@ -400,7 +427,7 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
     {
       operand: null,
       afterTerminator: true,
-      options: ['upstream', 'env', 'timeout-ms', 'tools', 'json'],
+      options: ['upstream', 'env', 'timeout-ms', 'tools', 'url', 'bearer', 'secret-header', 'header', 'ca', 'json'],
       required: new Map([['upstream', 'the upstream the tools are pinned under (local, wrap or the proxy upstream\'s ID)']]),
       run: (_operand, v, ctx, command) => manifestPins(v, command, ctx),
     },
@@ -475,7 +502,10 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
   try {
     parsed = parseArgs({ args: [...argv], options: OPTIONS, allowPositionals: true, strict: true, tokens: true });
   } catch (error: unknown) {
-    return usage(firstSentence(error));
+    // Node quotes an option it doesn't know as typed, and beside --url that may be a mistyped credential.
+    const urlForm = argv.some((arg) => arg === '--url' || arg.startsWith('--url='));
+    const unknownOption = (error as { code?: unknown }).code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION';
+    return usage(urlForm && unknownOption ? 'an option is not known' : firstSentence(error));
   }
   const values = parsed.values as Values;
   if (values.help === true) {
@@ -535,12 +565,40 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
   if (spec.afterTerminator === true) {
     const problem = pinsUsage(values, upstreamCommand);
     if (problem !== undefined) return usage(problem);
+    if (values.url !== undefined) {
+      const built = urlUpstream({
+        upstream: values.upstream!,
+        url: values.url,
+        ...(values.bearer === undefined ? {} : { bearer: values.bearer }),
+        secretHeaders: values['secret-header'] ?? [],
+        headers: values.header ?? [],
+        ...(values.ca === undefined ? {} : { caFile: values.ca }),
+      });
+      if ('problem' in built) return usage(built.problem.replace(/\.$/, ''));
+      return manifestPins(values, undefined, ctx, built.upstream);
+    }
   }
   return spec.run(operand, values, ctx, upstreamCommand);
 }
 
 /** `manifest pins`'s own usage rules: one form, then each value's (none is repeated in a message). */
 function pinsUsage(values: Values, command: readonly string[] | undefined): string | undefined {
+  // Never the value: a URL or a header may hold a credential.
+  if (values.url !== undefined) {
+    if (values.tools !== undefined || values.env !== undefined || command !== undefined) {
+      return '--url is its own form of manifest pins: --tools, --env and a command after -- do not go with it';
+    }
+  } else {
+    for (const option of ['bearer', 'secret-header', 'header', 'ca'] as const) {
+      if (values[option] !== undefined) return `--${option} needs --url`;
+    }
+  }
+  if (values.url !== undefined) {
+    if (!isManifestUpstream(values.upstream)) {
+      return '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
+    }
+    return timeoutUsage(values);
+  }
   if (values.tools !== undefined) {
     if (command !== undefined) return '--tools and a command after -- are the two forms of manifest pins; give one of them';
     for (const option of ['env', 'timeout-ms'] as const) {
@@ -560,6 +618,10 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
   if (!(values.env ?? []).every(isEnvName)) {
     return '--env takes the name of a variable to copy from this environment ([A-Z_][A-Z0-9_]*), never its value';
   }
+  return timeoutUsage(values);
+}
+
+function timeoutUsage(values: Values): string | undefined {
   const timeout = values['timeout-ms'];
   if (timeout !== undefined && !(/^[1-9][0-9]*$/.test(timeout) && Number(timeout) <= PINS_MAX_TIMEOUT_MS)) {
     return `--timeout-ms must be a whole number of milliseconds from 1 to ${PINS_MAX_TIMEOUT_MS}`;
@@ -574,17 +636,19 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
  * JSON `\u` escapes, exact for the manifest's parser. `invalid` is 3 and `io`
  * is 4.
  */
-async function manifestPins(values: Values, command: readonly string[] | undefined, ctx: Ctx): Promise<number> {
+async function manifestPins(values: Values, command: readonly string[] | undefined, ctx: Ctx, remote?: HttpUpstream): Promise<number> {
   const upstream = values.upstream!;
-  const outcome: PinsOutcome =
-    command === undefined
+  const timeoutMs = values['timeout-ms'] === undefined ? PINS_DEFAULT_TIMEOUT_MS : Number(values['timeout-ms']);
+  const outcome: PinsOutcome = remote
+    ? await pinsFromUrl(remote, timeoutMs)
+    : command === undefined
       ? pinsFromFile(values.tools!, upstream)
       : await pinsFromUpstream({
           upstream,
           command: command[0]!,
           args: command.slice(1),
           env: [...new Set(values.env ?? [])],
-          timeoutMs: values['timeout-ms'] === undefined ? PINS_DEFAULT_TIMEOUT_MS : Number(values['timeout-ms']),
+          timeoutMs,
         });
   if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'invalid' ? MCPACK_EXIT.invalid : MCPACK_EXIT.io);
   if (values.json === true) {
@@ -903,6 +967,11 @@ export interface JournalVerifyJson {
   readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | JournalDamage | null;
   /** Every writer record in the valid batches read, in order (21A-10; §1.8). */
   readonly writers: readonly JournalVerifyWriter[];
+  /**
+   * The evidence records in the valid batches read whose phase this version
+   * doesn't know, and at most 8 of their phases, sorted; an additive key.
+   */
+  readonly unknownPhases: { readonly records: number; readonly phases: readonly string[] };
   /** Only with `--checkpoints` (19-13): the comparison with the checkpoints file. */
   readonly checkpoints?: JournalVerifyCheckpointsJson;
 }
@@ -965,7 +1034,7 @@ export const JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS: readonly string[] = Object.fr
  *
  * @since v2.0 (Phase 19)
  */
-export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage', 'writers']);
+export const JOURNAL_VERIFY_JSON_KEYS: readonly string[] = Object.freeze(['records', 'batches', 'seq', 'evidenceSeq', 'settings', 'tail', 'damage', 'writers', 'unknownPhases']);
 
 /** How often verify reads again when the journal was replaced (compaction) during a read. */
 const VERIFY_ATTEMPTS = 3;
@@ -976,6 +1045,26 @@ interface Verified {
   readonly start: { readonly seq: number; readonly evidenceSeq: number } | null;
   /** The writer records read, in order (21A-10). */
   readonly writers: readonly JournalVerifyWriter[];
+  /** Evidence records of phases this version doesn't know: how many, and which. */
+  readonly later: LaterEvidence;
+}
+
+interface LaterEvidence {
+  readonly records: number;
+  readonly phases: ReadonlySet<string>;
+}
+
+/** How many phase names a line, and `--json`, give: a file can hold any number of them. */
+const PHASE_NAMES_SHOWN = 8;
+const shownPhases = (phases: ReadonlySet<string>): string[] => [...phases].sort().slice(0, PHASE_NAMES_SHOWN);
+
+/** "evidence of phases this version doesn't know: 4 records (response)". Such a phase is `[a-z_]` only, 32 at most. */
+function laterText({ records, phases }: LaterEvidence): string {
+  const more = phases.size - PHASE_NAMES_SHOWN;
+  return (
+    `evidence of phases this version doesn't know: ${plural(records, 'record', 'records')} ` +
+    `(${shownPhases(phases).join(', ')}${more > 0 ? ` and ${n(more)} more` : ''})`
+  );
 }
 
 /** One read of the journal, or `null` when the file at `path` was replaced during it. `matcher` sees every record read. */
@@ -983,6 +1072,8 @@ async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatche
   const before = await ops.stat(path);
   let start: Verified['start'] = null;
   const writers: JournalVerifyWriter[] = [];
+  let laterRecords = 0;
+  const phases = new Set<string>();
   const report = await inspectJournal(path, ops, {
     onBatch: ({ header, records }) => {
       // The file's first record is a checkpoint, an evidence record (§2.4).
@@ -990,6 +1081,10 @@ async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatche
       start ??= { seq: header.firstSeq, evidenceSeq: head?.kind === 'evidence' ? head.record.evidenceSeq : 0 };
       for (const record of records) {
         matcher?.observe(record);
+        if (record.kind === 'evidence' && isUnknownPhase(record.record.phase)) {
+          laterRecords += 1;
+          phases.add(record.record.phase);
+        }
         if (record.kind === 'writer') {
           writers.push({
             seq: record.seq,
@@ -1003,10 +1098,10 @@ async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatche
     },
   });
   const after = await ops.stat(path);
-  return before.dev === after.dev && before.ino === after.ino ? { report, start, writers } : null;
+  return before.dev === after.dev && before.ino === after.ino ? { report, start, writers, later: { records: laterRecords, phases } } : null;
 }
 
-function verifyJson({ report, start, writers }: Verified): JournalVerifyJson {
+function verifyJson({ report, start, writers, later }: Verified): JournalVerifyJson {
   return {
     records: report.records,
     batches: report.batches,
@@ -1021,6 +1116,7 @@ function verifyJson({ report, start, writers }: Verified): JournalVerifyJson {
           ? report.damage
           : { ...report.damage, discardDigest: report.discardDigest!, discard: report.discard },
     writers,
+    unknownPhases: { records: later.records, phases: shownPhases(later.phases) },
   };
 }
 
@@ -1097,7 +1193,12 @@ function discardLines(list: DiscardList): string[] {
     plural(distinct(batches, (b) => b.approvals), 'approval', 'approvals'),
     plural(distinct(batches, (b) => b.quotaChanges), 'quota change', 'quota changes'),
   ].join(', ');
-  return [`Accepting a truncation ${discards}`, `  ${counts}.`];
+  const later = batches.flatMap((b) => unknownPhasesOf(b));
+  return [
+    `Accepting a truncation ${discards}`,
+    `  ${counts}.`,
+    ...(later.length === 0 ? [] : [`  ${laterText({ records: later.length, phases: new Set(later) })}.`]),
+  ];
 }
 
 /** Each discarded batch, with the IDs it recorded. */
@@ -1112,8 +1213,10 @@ function batchLines(list: DiscardList): string[] {
       ['quota changes', b.quotaChanges],
     ];
     const listed = groups.filter(([, ids]) => ids.length > 0);
-    if (listed.length === 0) lines.push('    no calls, holds, approvals or quota changes');
+    const later = unknownPhasesOf(b);
+    if (listed.length === 0 && later.length === 0) lines.push('    no calls, holds, approvals or quota changes');
     for (const [label, ids] of listed) lines.push(`    ${label}: ${ids.join(', ')}`);
+    if (later.length > 0) lines.push(`    ${laterText({ records: later.length, phases: new Set(later) })}`);
   }
   return lines;
 }
@@ -1148,6 +1251,7 @@ function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
 function verifyText(root: string, verified: Verified): string[] {
   const { report } = verified;
   const lines = [summaryLine(verified), ...verified.writers.map(writerLine)];
+  if (verified.later.records > 0) lines.push(`${laterText(verified.later)}; only their common fields, hashes and links were checked`);
   // A newer format, or a lost journal, goes to stderr in journalVerify, in place of the damage and option lines.
   if (report.damage !== null && report.discard === null) return lines;
   if (report.damage === null) {

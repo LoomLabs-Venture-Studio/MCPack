@@ -54,6 +54,9 @@ import type { IssuerServer } from './support/identity-kit.js';
 import { textOf } from './support/counting-upstream.js';
 import { unreadablePrincipals } from './support/gate-harness.js';
 
+/** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
+const SLOW_TEST_TIMEOUT = 30_000;
+
 // ─── The deployment ────────────────────────────────────────────────────────────
 
 /** Subjects: ALICE asks (agent); BOB (finance) and DAVE (controller) approve refunds; CAROL leads; ERIN runs dead letters. */
@@ -988,7 +991,7 @@ describe('AP-10 (single copy): two approvers at once', () => {
 
 // ─── 21A-20: a watch copy approves nothing (draft 2.6, A-14, B-21A-13) ───────────────────
 
-describe('21A-20: a watch copy over what an enforce generation left', () => {
+describe('21A-20: a watch copy over what an enforce generation left', { timeout: SLOW_TEST_TIMEOUT }, () => {
   /** An enforce generation's call hold, plan hold and dead letter; then a watch copy of the same deployment and an approver API over its queue. */
   async function generations() {
     // One deployment's keys: a watch generation reads what enforce wrote.

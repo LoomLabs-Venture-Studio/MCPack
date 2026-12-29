@@ -85,10 +85,23 @@ const SLICE = [
   'PERSISTED_LIMITS',
   'RESERVED_RULE_PREFIXES',
   'RESERVED_RULE_IDS',
+  // Phase 21C: the response hook and sessions.
+  'ProjectedPart',
+  'ResultProjection',
+  'ResponseContext',
+  'ResponseOutput',
+  'RESPONSE_TIMEOUT_MS',
+  'SESSION_IDLE_MS',
+  'UnscreenedReason',
+  'UnscreenedMark',
+  'SessionView',
   // 21A-21a (§15.5)
   'META_LIMITS',
   // 21A-23 (§9.1): a caller record's `meta`
   'MetaEvidence',
+  // 21C (§9.1): what a reader of stored evidence may meet
+  'UnknownPhaseRecord',
+  'EvidenceWireRecord',
   ...MOVED,
 ];
 
@@ -159,7 +172,7 @@ describe('src/contracts.ts', () => {
     expect(sourceDeclarations.has('CallerStatusCheck')).toBe(false);
   });
 
-  it('holds only exported types and `as const` constants, no runtime logic', () => {
+  it('holds only exported types, `as const` constants and number constants, no runtime logic', () => {
     for (const { name, statement } of sourceDeclarations.values()) {
       const exported = ts.canHaveModifiers(statement)
         && (ts.getModifiers(statement) ?? []).some((modifier) => modifier.getText() === 'export');
@@ -176,7 +189,8 @@ describe('src/contracts.ts', () => {
         }
         const asConst = init !== undefined && ts.isAsExpression(init) && init.type.getText() === 'const'
           && (ts.isArrayLiteralExpression(init.expression) || ts.isObjectLiteralExpression(init.expression));
-        expect(asConst, `${name} is an \`as const\` constant`).toBe(true);
+        const isNumber = init !== undefined && ts.isNumericLiteral(init);
+        expect(asConst || isNumber, `${name} is an \`as const\` constant or a number`).toBe(true);
       } else {
         expect(ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)).toBe(true);
       }
@@ -247,7 +261,7 @@ describe('contract constants', () => {
     expect(RESERVED_RULE_PREFIXES).toEqual([
       'approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold',
       'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema',
-      'settlement', 'target', 'tool', 'watch',
+      'session', 'settlement', 'target', 'tool', 'watch',
     ]);
     expect(RESERVED_RULE_IDS).toEqual(['record_too_large']);
     expect(Object.isFrozen(RESERVED_RULE_PREFIXES)).toBe(true);
@@ -591,9 +605,9 @@ function conformanceExports(): string[] {
 }
 
 /** Whole declarations outside src/contracts.ts that v1 marks [PUBLIC, STABLE] (draft §3.2, §5.2, §5.4, §5.5). */
-const ELSEWHERE_REQUIRED = [...conformanceExports(), 'ApproverClientOptions', 'manifestToolPins', 'ManifestToolEntry', 'readFileSinkRecords'];
+const ELSEWHERE_REQUIRED = [...conformanceExports(), 'ApproverClientOptions', 'manifestToolPins', 'ManifestToolEntry', 'readFileSinkRecords', 'isKnownEvidenceRecord', 'SessionCondition'];
 /** Single members v1 marks [PUBLIC, STABLE] (draft §5.1, §5.6, §9). */
-const MEMBERS_REQUIRED = ['MCPackHandle.destroy', 'MCPackApproverListener.whenActive', 'MCPackMetrics.clock.recordsLost', 'MCPackMetrics.duties'];
+const MEMBERS_REQUIRED = ['ToolRule.dataClasses', 'ToolRule.denyIf', 'HoldRule.when', 'MCPackHandle.destroy', 'MCPackApproverListener.whenActive', 'MCPackMetrics.clock.recordsLost', 'MCPackMetrics.duties'];
 
 describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/contracts.ts word for word (20-15b)', () => {
   const elsewhere = exportedElsewhere();

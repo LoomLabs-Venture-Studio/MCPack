@@ -88,6 +88,7 @@
  *
  * @since v2.0 (Phase 19)
  */
+import type { EvidenceWireRecord } from '../contracts.js';
 import { refusedOnFence } from '../journal/duties.js';
 import { KeptFileUnreadableError } from '../journal/compaction.js';
 import { JournalFailedError } from '../journal/fileops.js';
@@ -337,7 +338,7 @@ function seqOf(record: JournalRecord): number {
 }
 
 /** What the buffer counts for one record: its canonical JSON (the journal's frames are canonical). */
-function sizeOf(record: EvidenceRecord): number {
+function sizeOf(record: EvidenceWireRecord): number {
   return Buffer.byteLength(JSON.stringify(record), 'utf8');
 }
 
@@ -467,7 +468,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   /** The last journal seq read and measured. */
   let cursor = 0;
   /** Records right after the position, contiguous, at most {@link DRAIN_BATCH_BYTES}, with their sizes. */
-  let window: EvidenceRecord[] = [];
+  let window: EvidenceWireRecord[] = [];
   const windowSizes: number[] = [];
   let windowBytes = 0;
   /** Measured records past the window, read again from the journal once the window is acknowledged. */
@@ -532,7 +533,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   /** Whether this copy sent since it last stopped sending: the first send after a pause calls `beforeSending`. */
   let wasSending = false;
 
-  const keep = (record: EvidenceRecord, bytes: number): void => {
+  const keep = (record: EvidenceWireRecord, bytes: number): void => {
     if (!sending()) {
       // On standby the window stays empty; the holder fills its own, and this copy refills when it takes the duty.
       beyond = true;
@@ -567,8 +568,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     if (readPosition(await store.get(SINK_POSITION_KEY)).evidenceSeq >= next - 1) return false;
     for (let from = seq; ; ) {
       const records = await store.readAfter(from, { limit: READ_PAGE, fresh: from === seq });
-      const found = records.find((r) => r.kind === 'evidence' && (r.record as unknown as EvidenceRecord).evidenceSeq > after);
-      if (found !== undefined) return (found as unknown as { record: EvidenceRecord }).record.evidenceSeq === next;
+      const found = records.find((r) => r.kind === 'evidence' && (r.record as unknown as EvidenceWireRecord).evidenceSeq > after);
+      if (found !== undefined) return (found as unknown as { record: EvidenceWireRecord }).record.evidenceSeq === next;
       if (records.length < READ_PAGE) return false;
       from = seqOf(records[records.length - 1]!);
     }
@@ -584,7 +585,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       for (const record of records) {
         cursor = seqOf(record);
         if (record.kind !== 'evidence') continue;
-        const evidence = record.record as unknown as EvidenceRecord;
+        const evidence = record.record as unknown as EvidenceWireRecord;
         const head = buffer.headEvidenceSeq;
         if (evidence.evidenceSeq <= head) continue;
         if (evidence.evidenceSeq > head + 1) {
@@ -616,7 +617,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       for (const record of records) {
         from = seqOf(record);
         if (record.kind !== 'evidence') continue;
-        const evidence = record.record as unknown as EvidenceRecord;
+        const evidence = record.record as unknown as EvidenceWireRecord;
         if (evidence.evidenceSeq <= position.evidenceSeq) continue;
         if (evidence.evidenceSeq > buffer.headEvidenceSeq) return;
         if (window.length === 0 && evidence.evidenceSeq > position.evidenceSeq + 1) {
@@ -821,7 +822,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     }
     counts.sinkWrites += 1;
     refusalSaid = undefined;
-    const acknowledged = batch[through - position.evidenceSeq - 1]!;
+    // The checkpointer reads the base fields only, which a record of any phase has.
+    const acknowledged = batch[through - position.evidenceSeq - 1]! as EvidenceRecord;
     const next: Position = { evidenceSeq: through, seq: acknowledged.seq };
     await options.beforeAck?.(through);
     if ((stopped && !final) || !(await record(next, final))) {

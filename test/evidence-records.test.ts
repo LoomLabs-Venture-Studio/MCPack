@@ -36,6 +36,7 @@ import { approverKeyOf } from '../src/approvals/rule-ar.js';
 import { principalDigest } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import { createProxyBackend, readUpstreams } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -935,7 +936,7 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const fixturePath = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
     const proxied = await createProxyBackend(
-      readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [fixturePath, `--log=${join(dir, 'up.log')}`] }]),
+      (readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [fixturePath, `--log=${join(dir, 'up.log')}`] }]) as ProxyUpstream),
     );
     cleanups.push(() => proxied.backend.close?.());
     const store = createTestMemoryStateStore();

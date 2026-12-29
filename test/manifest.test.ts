@@ -37,6 +37,7 @@ import {
   readManifestConfig,
   sealManifest,
 } from '../src/manifest/manifest.js';
+import type { Manifest } from '../src/manifest/manifest.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, startAssembled } from '../src/serve.js';
@@ -552,6 +553,38 @@ function drifts(entries: ReturnType<typeof pins>, upstream: string) {
     },
   ];
 }
+
+// A remote server chooses its tools' names, and the refusal goes to a terminal and a log.
+describe('manifest: the drift refusal shows a tool name with its invisible characters escaped', () => {
+  const hostile = 'pay\u202Eyap\u0007\u200B"\n\u{E0041}x';
+  const raw = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u{E0000}-\u{E007F}]/u;
+  const refusal = (manifest: Manifest, tools: Parameters<typeof checkToolSurface>[1]): string => {
+    try {
+      checkToolSurface(manifest, tools, 'remote');
+    } catch (error: unknown) {
+      return (error as Error).message;
+    }
+    return '';
+  };
+  const tool = { name: hostile, inputSchema: { type: 'object' as const } };
+  const pinned = manifestToolEntry(tool, 'remote');
+  const manifestOf = (tools: unknown[]): Manifest => ({ tools }) as unknown as Manifest;
+
+  it.each<[string, Manifest, Parameters<typeof checkToolSurface>[1]]>([
+    ['a tool the manifest lacks', manifestOf([]), [tool]],
+    ['a changed tool', manifestOf([{ ...pinned, description: sha384('older') }]), [tool]],
+    ['a pin nothing serves', manifestOf([pinned]), []],
+  ])('%s', (_label, manifest, tools) => {
+    const message = refusal(manifest, tools);
+    expect(message).toContain('tool surface drift');
+    expect(message).not.toMatch(raw);
+    expect(message).not.toContain('\n');
+    expect(message).toContain('"pay\\u{202e}yap\\u0007\\u{200b}\\"\\n\\u{e0041}x"');
+    // The entry to paste or remove still names the same tool.
+    const entry = JSON.parse(message.slice(message.indexOf('manifest entry: ') + 'manifest entry: '.length)) as { name: string };
+    expect(entry.name).toBe(hostile);
+  });
+});
 
 describe('manifest: the file is read as the key file is, in enforce mode (21A-12b; draft §1.4 "Each path")', () => {
   const configFor = (file: string, hash: string): ManifestConfig => ({ file, hash: hash as ManifestConfig['hash'] });

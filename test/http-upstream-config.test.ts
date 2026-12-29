@@ -15,7 +15,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { snapshotConfig } from '../src/backend.js';
 import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
-import { HTTP_UPSTREAM_REFUSED, createMCPackProxy, readUpstreams, startProxy } from '../src/proxy.js';
+import { createMCPackProxy, readUpstreams, startProxy } from '../src/proxy.js';
 import type { HttpUpstreamConfig } from '../src/index.js';
 import type { MCPackProxyConfig } from '../src/types.js';
 import { HEALTHY_IO, degraded, enforceFixture } from './support/enforce.js';
@@ -121,10 +121,10 @@ const entry = (extra: Record<string, unknown> = {}): Record<string, unknown> => 
   ...extra,
 });
 
-/** Start with the internal option on, which no public entry passes. */
+/** `createMCPackProxy`'s own way in, with the enforce check's test seam. */
 function start(upstream: unknown, extra: Record<string, unknown> = {}, enforceIo = HEALTHY_IO): Promise<unknown> {
   const config = { allowAll: true, upstreams: [upstream], ...extra } as unknown as MCPackProxyConfig;
-  return startProxy(config, { httpUpstreams: true, enforceIo });
+  return startProxy(config, { enforceIo });
 }
 
 async function refusal(run: Promise<unknown> | (() => unknown)): Promise<Error> {
@@ -136,7 +136,7 @@ async function refusal(run: Promise<unknown> | (() => unknown)): Promise<Error> 
   throw new Error('nothing was refused');
 }
 
-const parsed = (extra: Record<string, unknown> = {}): HttpUpstream => readUpstreams([entry(extra)], { http: true }) as HttpUpstream;
+const parsed = (extra: Record<string, unknown> = {}): HttpUpstream => readUpstreams([entry(extra)]) as HttpUpstream;
 
 describe('the type and the public entries (AC1, AC2)', () => {
   const full: HttpUpstreamConfig = {
@@ -149,22 +149,34 @@ describe('the type and the public entries (AC1, AC2)', () => {
     idleTimeoutMs: 1_000,
   };
 
-  it('every public entry refuses transport http with the Phase 18 text, and reads no file', async () => {
+  it('a public entry reads an http entry, and its files before anything is sent', async () => {
     const config: MCPackProxyConfig = { allowAll: true, upstreams: [full] };
-    for (const run of [createMCPackProxy(config), startProxy(config), startProxy(config, Object.create({ httpUpstreams: true }) as object)]) {
-      expect((await refusal(run)).message).toBe(HTTP_UPSTREAM_REFUSED);
+    expect((await refusal(createMCPackProxy(config))).message).toBe(
+      'MCPack: upstream "remote": secret file 1 (/nonexistent/token) can\'t be read (ENOENT); see docs/proxy.md.',
+    );
+    expect(createMCPackProxy.length).toBe(1);
+  });
+
+  it('a public entry refuses another transport, naming its kind only', async () => {
+    const config = { allowAll: true, upstreams: [{ ...entry(), transport: 'MARKER-sse' }] } as unknown as MCPackProxyConfig;
+    expect((await refusal(createMCPackProxy(config))).message).toBe(`MCPack: ${L}.transport must be 'stdio' or 'http', but it is a string.`);
+  });
+
+  it.each<[string, unknown]>([
+    ['a Map', new Map([['Authorization', { file: '/nonexistent/token' }]])],
+    ['Headers', new Headers({ Authorization: 'MARKER-value' })],
+    ['a class instance', new (class Given { Authorization = { file: '/nonexistent/token' }; })()],
+    ['an empty Map', new Map()],
+  ])('a public entry refuses %s as headers or secretHeaders, so no credential is dropped without a word', async (_name, value) => {
+    for (const option of ['headers', 'secretHeaders']) {
+      const config = { allowAll: true, upstreams: [entry({ [option]: value })] } as unknown as MCPackProxyConfig;
+      const { message } = await refusal(createMCPackProxy(config));
+      expect(message).toBe(`MCPack: ${L}.${option} must be an object of header names, but it is a class instance.`);
     }
-    expect((await refusal(() => readUpstreams([full]))).message).toBe(HTTP_UPSTREAM_REFUSED);
-    expect(HTTP_UPSTREAM_REFUSED).toBe('MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.');
     expect(seams.opened).toEqual([]);
   });
 
-  it('a public entry keeps the Phase 18 text for another transport', async () => {
-    const config = { allowAll: true, upstreams: [{ ...entry(), transport: 'sse' }] } as unknown as MCPackProxyConfig;
-    expect((await refusal(createMCPackProxy(config))).message).toBe(`MCPack: ${L}.transport must be 'stdio', but it is the string "sse".`);
-  });
-
-  it('the internal option gives a frozen copy with the URL normalised and empty header objects as not given', () => {
+  it('the reading gives a frozen copy with the URL normalised and empty header objects as not given', () => {
     const upstream = parsed({ url: 'HTTPS://Tools.Example.com:443/a%20b', headers: {}, secretHeaders: {} });
     expect(upstream).toEqual({ id: 'remote', transport: 'http', url: 'https://tools.example.com/a%20b', headers: [], secretHeaders: [], idleTimeoutMs: 300_000 });
     expect(Object.isFrozen(upstream)).toBe(true);

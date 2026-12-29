@@ -9,7 +9,7 @@ import type { MCPackProxyConfig } from '../src/types.js';
 
 const entry = (url: string, extra: Record<string, unknown>): Record<string, unknown> => ({ id: 'remote', transport: 'http', url, ...extra });
 const start = (upstream: unknown): Promise<unknown> =>
-  startProxy({ allowAll: true, upstreams: [upstream] } as unknown as MCPackProxyConfig, { httpUpstreams: true });
+  startProxy({ allowAll: true, upstreams: [upstream] } as unknown as MCPackProxyConfig);
 const refusal = (run: Promise<unknown>): Promise<string> =>
   run.then(
     () => 'nothing was refused',
@@ -39,7 +39,7 @@ describe('headers and secretHeaders that are no plain object', () => {
   it('an object without a prototype, or a plain one from another realm, is taken', async () => {
     const vm = await import('node:vm');
     for (const headers of [Object.assign(Object.create(null) as object, { 'X-Org': 'a' }), vm.runInNewContext("({ 'X-Org': 'a' })") as object]) {
-      const [read] = [readUpstreams([entry('https://127.0.0.1:1/mcp', { headers })], { http: true }) as HttpUpstream];
+      const [read] = [readUpstreams([entry('https://127.0.0.1:1/mcp', { headers })]) as HttpUpstream];
       expect(read.headers).toEqual([{ name: 'X-Org', value: 'a' }]);
     }
   });

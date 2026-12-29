@@ -222,7 +222,7 @@ function fakeSink(answer: (batch: readonly EvidenceRecord[], signal: AbortSignal
     name: 'fake',
     destination: 'test:name-199',
     seen,
-    write: async (batch, s) => {
+    write: async (batch: readonly EvidenceRecord[], s) => {
       seen.push(batch.map((r) => r.evidenceSeq));
       return answer(batch, s);
     },

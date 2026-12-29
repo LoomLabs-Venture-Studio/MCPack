@@ -26,6 +26,9 @@ import type { Assembled } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig } from '../src/types.js';
 
+/** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
+const SLOW_TEST_TIMEOUT = 30_000;
+
 // ─── Fixtures ──────────────────────────────────────────────────────────────────
 
 const dir = mkdtempSync(join(tmpdir(), 'mcpack-fingerprint-'));
@@ -205,7 +208,7 @@ describe('configuration fingerprint (FP-1)', () => {
     ]) {
       expect(await proxied(other)).not.toBe(routed);
     }
-  });
+  }, SLOW_TEST_TIMEOUT);
 
   it('FP-1: a code-hook version alone changes it, with the manifest hash held fixed', async () => {
     const base = await started(BASE);
@@ -280,7 +283,7 @@ describe('configuration fingerprint (FP-1)', () => {
       manifest: manifest({ hooks: {} }),
     });
     expect(moved.fingerprint).not.toBe(dev.fingerprint);
-  });
+  }, SLOW_TEST_TIMEOUT);
 
   it('options: the active hash method counts; the defaults change nothing', async () => {
     const base = await started(BASE);

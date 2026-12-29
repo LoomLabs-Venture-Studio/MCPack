@@ -1,4 +1,5 @@
 import { describe, it, expect, expectTypeOf } from 'vitest';
+import { isKnownEvidenceRecord } from '../src/index.js';
 import type { EmbeddingProvider, MCPackConfig } from '../src/index.js';
 import type * as root from '../src/index.js';
 import type * as contracts from '../src/contracts.js';
@@ -130,6 +131,39 @@ interface CallContext0 {
   readonly policyHash: Digest0;
   readonly mode: root.GateMode;
   readonly now: number;
+  readonly session?: SessionView0;
+}
+interface SessionView0 {
+  readonly startedAt: number;
+  readonly scores: Readonly<Record<string, number>>;
+  readonly scoresFull: boolean;
+  readonly tools: readonly string[];
+  readonly toolsFull: boolean;
+  readonly dataClasses: readonly string[];
+  readonly dataClassesFull: boolean;
+  readonly unscreened: readonly {
+    readonly reason: 'response_timeout' | 'response_error' | 'response_skipped' | (string & {});
+    readonly until: number;
+  }[];
+}
+interface ProjectedPart0 {
+  readonly type: string;
+  readonly bytes: number;
+  readonly text?: string;
+  readonly mimeType?: string;
+  readonly uri?: string;
+}
+interface ResultProjection0 {
+  readonly isError: boolean;
+  readonly parts: readonly ProjectedPart0[];
+  readonly partCount: number;
+  readonly structured?: unknown;
+  readonly meta?: Readonly<Record<string, unknown>>;
+  readonly truncated: boolean;
+}
+interface ResponseOutput0 {
+  readonly scores: Readonly<Record<string, number>>;
+  readonly rulesFired: readonly RuleHit0[];
 }
 interface PlanRequest0 {
   readonly goal: string;
@@ -153,12 +187,7 @@ interface RiskEngine0 {
   readonly version: string;
   evaluateCall(ctx: CallContext0, signal: AbortSignal): Decision0 | Promise<Decision0>;
   evaluatePlan?(ctx: PlanContext0, signal: AbortSignal): Decision0 | Promise<Decision0>;
-  evaluateResponse?(
-    ctx: CallContext0 & { readonly result: unknown },
-    signal: AbortSignal,
-  ):
-    | { readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit0[] }
-    | Promise<{ readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit0[] }>;
+  evaluateResponse?(ctx: CallContext0 & { readonly response: ResultProjection0 }, signal: AbortSignal): ResponseOutput0 | Promise<ResponseOutput0>;
 }
 interface Checkpoint0 {
   readonly v: 0;
@@ -178,10 +207,12 @@ interface CheckpointStore0 {
   append(cp: Checkpoint0, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }>;
   latest(signal: AbortSignal): Promise<Checkpoint0 | null>;
 }
+type UnknownPhaseRecord0 = Omit<contracts.EvidenceBase, 'phase'> & { readonly phase: string } & { readonly [field: string]: unknown };
 interface EvidenceSink0 {
   readonly name: string;
   readonly destination: string;
-  write(batch: readonly root.EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  /** Phase 21C: a record of a later version's phase may be among them (docs/contracts.md §9.1). */
+  write(batch: readonly (root.EvidenceRecord | UnknownPhaseRecord0)[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   readonly checkpoints?: CheckpointStore0;
   close(): Promise<void>;
 }
@@ -280,6 +311,21 @@ describe('the contract move keeps every public type (20-14b)', () => {
     expectTypeOf<Mutual<root.CallContext, CallContext0>>().toEqualTypeOf<true>();
   });
 
+  it('the hook and session types are exported, one type each, with the signed shapes (21C, FZ-1)', () => {
+    expectTypeOf<root.ProjectedPart>().toEqualTypeOf<contracts.ProjectedPart>();
+    expectTypeOf<root.ResultProjection>().toEqualTypeOf<contracts.ResultProjection>();
+    expectTypeOf<root.ResponseContext>().toEqualTypeOf<contracts.ResponseContext>();
+    expectTypeOf<root.ResponseOutput>().toEqualTypeOf<contracts.ResponseOutput>();
+    expectTypeOf<root.UnscreenedReason>().toEqualTypeOf<contracts.UnscreenedReason>();
+    expectTypeOf<root.UnscreenedMark>().toEqualTypeOf<contracts.UnscreenedMark>();
+    expectTypeOf<root.SessionView>().toEqualTypeOf<contracts.SessionView>();
+    expectTypeOf<Mutual<root.ProjectedPart, ProjectedPart0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.ResultProjection, ResultProjection0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.ResponseOutput, ResponseOutput0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.SessionView, SessionView0>>().toEqualTypeOf<true>();
+    expectTypeOf<root.ResponseContext['response']>().toEqualTypeOf<contracts.ResultProjection>();
+  });
+
   it('the sink, the checkpoint store and the checkpoint keep their shapes (§2.2 to §2.4)', () => {
     expectTypeOf<root.Checkpoint>().toEqualTypeOf<Checkpoint0>();
     expectTypeOf<root.CheckpointStore>().toEqualTypeOf<CheckpointStore0>();
@@ -312,5 +358,87 @@ describe('the contract move keeps every public type (20-14b)', () => {
     expectTypeOf<root.ExecutionRecord>().toEqualTypeOf<ExecutionRecord0>();
     expectTypeOf<StoredExecution>().not.toEqualTypeOf<root.ExecutionRecord>();
     expectTypeOf<StoredExecution['opKey']>().toEqualTypeOf<string>();
+  });
+});
+
+// ─── CF-2: a sink written before 21C (docs/contracts.md §9.4) ─────────────────
+
+/** A sink that says it takes the known records only, as every sink did before 21C, in the forms an adapter takes. */
+class OlderSinkClass implements root.EvidenceSink {
+  readonly name = 'class';
+  readonly destination = 'test:class';
+  readonly held: root.EvidenceRecord[] = [];
+  async write(batch: readonly root.EvidenceRecord[], _signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> {
+    this.held.push(...batch);
+    return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+  }
+  async close(): Promise<void> {}
+}
+
+describe('CF-2: a sink written against the narrower type', () => {
+  const held: root.EvidenceRecord[] = [];
+  const keep = async (batch: readonly root.EvidenceRecord[]): Promise<{ readonly ackedThroughSeq: number }> => {
+    held.push(...batch);
+    return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+  };
+  // The three forms, each assigned without a cast: a method, a function in a property, a class.
+  const method: root.EvidenceSink = {
+    name: 'method',
+    destination: 'test:method',
+    write(batch: readonly root.EvidenceRecord[]) {
+      return keep(batch);
+    },
+    async close() {},
+  };
+  const property: root.EvidenceSink = { name: 'property', destination: 'test:property', write: keep, close: async () => undefined };
+  const instance = new OlderSinkClass();
+  const sinks: readonly root.EvidenceSink[] = [method, property, instance];
+
+  it('compiles in its three forms, and is handed a later version\'s record at run time all the same', async () => {
+    const record: root.UnknownPhaseRecord = {
+      v: 0, seq: 2, ts: 1, phase: 'response', decisionId: 'x_1', policyHash: 'sha384:00', prev: 'sha384:00', evidenceSeq: 2, evidencePrev: 'sha384:00', hash: 'sha384:00', own: { any: 1 },
+    };
+    const batch: readonly root.EvidenceWireRecord[] = [record];
+    for (const s of sinks) expect(await s.write(batch, new AbortController().signal)).toEqual({ ackedThroughSeq: 2 });
+    expect([held, instance.held]).toEqual([[record, record], [record]]);
+  });
+
+  it('a wire record is narrowed by the guard only; after it, a switch over the known phases is exhaustive', () => {
+    const kind = (record: root.EvidenceWireRecord): string => {
+      // @ts-expect-error comparing the phase doesn't narrow: a later version's record has no typed outcome
+      if (record.phase === 'authorized') void (record.outcome satisfies root.Outcome);
+      // @ts-expect-error a sink whose batch has no type of its own gets wire records, so it needs the guard too
+      const untyped: root.EvidenceSink['write'] = async (batch) => keep(batch);
+      void untyped;
+      if (!isKnownEvidenceRecord(record)) {
+        expectTypeOf(record).toEqualTypeOf<root.UnknownPhaseRecord>();
+        return `later: ${record.phase}`;
+      }
+      expectTypeOf(record).toEqualTypeOf<root.EvidenceRecord>();
+      switch (record.phase) {
+        case 'authorized': case 'completed': case 'denied': case 'held': case 'uncertain': case 'expired': case 'plan': case 'approval': case 'dead_letter':
+          return record.outcome;
+        case 'checkpoint':
+          return record.reason;
+        case 'gap':
+          return record.cause;
+        case 'alarm_gap':
+          return `${record.unverifiable.fromSeq}`;
+        case 'clock':
+          return record.clock.event;
+        default:
+          return record satisfies never;
+      }
+    };
+    const base = { v: 0, seq: 2, ts: 1, decisionId: 'x_1' };
+    expect(kind({ ...base, phase: 'response' } as unknown as root.EvidenceWireRecord)).toBe('later: response');
+    expect(kind({ ...base, phase: 'denied', outcome: 'deny' } as unknown as root.EvidenceWireRecord)).toBe('deny');
+    expect(kind({ ...base, phase: 'gap', cause: 'torn_tail' } as unknown as root.EvidenceWireRecord)).toBe('torn_tail');
+  });
+
+  it('the wire types are the package root\'s and src/contracts.ts\'s', () => {
+    expectTypeOf<root.UnknownPhaseRecord>().toEqualTypeOf<contracts.UnknownPhaseRecord>();
+    expectTypeOf<root.EvidenceWireRecord>().toEqualTypeOf<contracts.EvidenceRecord | contracts.UnknownPhaseRecord>();
+    expectTypeOf<Parameters<root.EvidenceSink['write']>[0]>().toEqualTypeOf<readonly root.EvidenceWireRecord[]>();
   });
 });

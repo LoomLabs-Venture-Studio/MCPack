@@ -29,7 +29,7 @@ import type { RawFs } from '../src/journal/fileops.js';
 import type { LockName, LockProvider } from '../src/journal/locks.js';
 import { recover } from '../src/journal/recover.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
-import type { EvidenceRecord } from '../src/state/store.js';
+import type { EvidenceWireRecord } from '../src/contracts.js';
 import { PowerCut } from './support/power-cut.js';
 import type { DiskView, Image } from './support/power-cut.js';
 
@@ -81,7 +81,7 @@ interface Deployment {
   readonly sinkDir: string;
   readonly disk: PowerCut;
   /** What reached a sink's `write`, and the highest number a sink acknowledged. */
-  readonly sent: EvidenceRecord[];
+  readonly sent: EvidenceWireRecord[];
   acked: number;
   start(over?: Partial<RawFs>): Promise<Copy>;
 }
@@ -172,7 +172,7 @@ async function deployment(maxFileBytes?: number): Promise<Deployment> {
 }
 
 const compact = (copy: Copy) => copy.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
-const linesOf = (bytes: Buffer | undefined): EvidenceRecord[] => (bytes?.toString('utf8') ?? '').split('\n').filter((line) => line.startsWith('{') && line.endsWith('}')).map((line) => JSON.parse(line) as EvidenceRecord);
+const linesOf = (bytes: Buffer | undefined): EvidenceWireRecord[] => (bytes?.toString('utf8') ?? '').split('\n').filter((line) => line.startsWith('{') && line.endsWith('}')).map((line) => JSON.parse(line) as EvidenceWireRecord);
 
 /** What a start after the power cut finds: the journal's evidence (the kept file's too) and head, and the sink's records. */
 async function afterCut(d: Deployment, image: Image): Promise<{ readonly head: number; readonly journal: Map<number, string>; readonly sink: Map<number, string> }> {
@@ -196,7 +196,7 @@ async function afterCut(d: Deployment, image: Image): Promise<{ readonly head: n
 }
 
 /** Nothing sent is ahead of the journal the cut leaves, and nothing acknowledged is missing from the sink. */
-async function expectDurable(d: Deployment, image = d.disk.cut(), acked = d.acked, sent: readonly EvidenceRecord[] = [...d.sent]): Promise<void> {
+async function expectDurable(d: Deployment, image = d.disk.cut(), acked = d.acked, sent: readonly EvidenceWireRecord[] = [...d.sent]): Promise<void> {
   const { head, journal, sink } = await afterCut(d, image);
   const ahead = sent.filter((r) => r.evidenceSeq > head || (journal.get(r.evidenceSeq) ?? r.hash) !== r.hash).map((r) => r.evidenceSeq);
   const hashes = new Map(sent.map((r) => [r.evidenceSeq, r.hash]));
@@ -310,7 +310,7 @@ describe('the drain sends only what is on disk in the journal', () => {
       await a.write();
       await b.store.catchUp();
       const named: number[] = [];
-      const checkpoints = { acked: (r: EvidenceRecord) => void named.push(r.evidenceSeq), close: async () => undefined, metrics: () => ({ checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null }) };
+      const checkpoints = { acked: (r: EvidenceWireRecord) => void named.push(r.evidenceSeq), close: async () => undefined, metrics: () => ({ checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null }) };
       const drain = await b.drain({ flushIntervalMs: 600_000, checkpoints });
       await acknowledged(d, 2);
       await beforeFsync(d, a);
@@ -577,8 +577,8 @@ async function sinkAlone(): Promise<{ readonly dir: string; readonly disk: Power
   };
   return { dir, disk, view, sink: again(), again };
 }
-const span = (from: number, to: number): EvidenceRecord[] =>
-  Array.from({ length: to - from + 1 }, (_, i) => ({ evidenceSeq: from + i, hash: `h${from + i}`, evidencePrev: `h${from + i - 1}`, pad: 'p'.repeat(200) }) as unknown as EvidenceRecord);
+const span = (from: number, to: number): EvidenceWireRecord[] =>
+  Array.from({ length: to - from + 1 }, (_, i) => ({ evidenceSeq: from + i, hash: `h${from + i}`, evidencePrev: `h${from + i - 1}`, pad: 'p'.repeat(200) }) as unknown as EvidenceWireRecord);
 const onDisk = (disk: PowerCut, dir: string): number[] => [...disk.cut().get(dir)!].sort().flatMap(([, bytes]) => linesOf(bytes)).map((r) => r.evidenceSeq);
 const inFiles = (dir: string): number[] => readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort().flatMap((name) => linesOf(readFileSync(join(dir, name)))).map((r) => r.evidenceSeq);
 

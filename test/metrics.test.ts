@@ -28,6 +28,9 @@ import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { MCPackConfig, MCPackServer } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
 
+/** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
+const SLOW_TEST_TIMEOUT = 30_000;
+
 const dirs: string[] = [];
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 
@@ -41,7 +44,7 @@ afterAll(async () => {
 });
 
 /** §8's field names, section by section (`decisions` and `plans` end with Phase 21's `wouldDeny` and `wouldHold`, 21A-20). */
-const TOP = ['v', 'at', 'copy', 'decisions', 'plans', 'holds', 'clock', 'journal', 'evidence', 'records', 'duties', 'approverListener', 'holdEvents'];
+const TOP = ['v', 'at', 'copy', 'decisions', 'plans', 'holds', 'clock', 'journal', 'evidence', 'records', 'duties', 'approverListener', 'holdEvents', 'upstream'];
 const SECTIONS: Record<string, readonly string[]> = {
   copy: ['writer', 'generation', 'startedAt'],
   decisions: ['allowed', 'denied', 'held', 'refusedD9', 'refusedClock', 'wouldDeny', 'wouldHold'],
@@ -92,7 +95,7 @@ const PHASE_19_KEYS = [
 
 /** The two fields the signed contracts draft adds (§9; 20-10). Nothing else changes, and `v` stays 1. */
 /** Phase 21 (21A-10; contracts draft §1.6): the copy's mode and report. `enforcement.failed` is an empty array here, so it has no path. */
-const SECTION_21_KEYS = ['copy.mode', 'copy.enforcement.checked'];
+const SECTION_21_KEYS = ['copy.mode', 'copy.enforcement.checked', 'upstream'];
 const SECTION_9_KEYS = ['clock.recordsLost', ...DUTY_NAMES.map((name) => `duties.${name}.fenceRefusals`)];
 
 /** The gate's time at the start of a test that moves the system clock. */
@@ -309,7 +312,7 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
     expect(fullLog).toEqual([expect.stringMatching(/^MCPack: enforce mode: /), d9AlertLine('buffer')]);
     expect(full.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 3, refusedD9: 3 });
     expect(full.handle.metrics().decisions).toEqual(full.gate.decisionMetrics());
-  });
+  }, SLOW_TEST_TIMEOUT);
 });
 
 describe('the registry and the sample window', () => {

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { checkDeclaredUpstreams } from '../src/enforce/config.js';
 import { createProxyBackend, readSecretFiles, readUpstreams } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
 
 const FIXTURE = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
 let dir = '';
@@ -44,7 +45,7 @@ async function secret(mode: number): Promise<string> {
 
 describe('nothing on Object.prototype reaches a stdio upstream', () => {
   it('an inherited cwd is not the directory it starts in', async () => {
-    const upstream = readUpstreams([entry()]);
+    const upstream = readUpstreams([entry()]) as ProxyUpstream;
     inherit('cwd', join(dir, 'no-such-directory'));
     const proxied = await createProxyBackend(upstream);
     await proxied.backend.close?.();
@@ -53,13 +54,13 @@ describe('nothing on Object.prototype reaches a stdio upstream', () => {
 
   it.skipIf(process.platform === 'win32')('inherited bytes do not stand in for a file that was refused', async () => {
     const path = await secret(0o644);
-    const upstream = readUpstreams([entry({ secretFiles: { TOKEN: path } })]);
+    const upstream = readUpstreams([entry({ secretFiles: { TOKEN: path } })]) as ProxyUpstream;
     inherit('bytes', Buffer.from('inherited-value'));
     expect(() => readSecretFiles(upstream)).toThrow(`(${path}) is readable or writable by group or others (mode 644)`);
   });
 
   it.skipIf(process.platform === 'win32')('an inherited reason does not refuse a good file', async () => {
-    const upstream = readUpstreams([entry({ secretFiles: { TOKEN: await secret(0o600) } })]);
+    const upstream = readUpstreams([entry({ secretFiles: { TOKEN: await secret(0o600) } })]) as ProxyUpstream;
     inherit('reason', 'is inherited');
     expect(readSecretFiles(upstream).map((read) => read.value)).toEqual(['a-real-value']);
   });

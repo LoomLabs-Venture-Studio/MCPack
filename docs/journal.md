@@ -265,6 +265,8 @@ The journal isn't damaged, so there is nothing to repair and nothing to cut. To 
 
 A batch another copy is still writing, the torn end a killed copy left, and a compaction don't stop a copy this way: only a whole batch header, with a valid checksum, that names a newer format does.
 
+**A new kind of evidence record alone doesn't stop a copy either.** A later 2.x release may add a `phase` without changing the format. This version checks the record's common fields, its hash and its place in both chains, keeps it and sends it to the sink, and acts on nothing in it ([reading records](evidence.md#order-of-records)).
+
 ### What a second busy copy costs
 
 Copies take turns at the write lock, so a copy can wait for another copy's flush. Measured with the board's method on 2026-12-10, for a call of a tool without a plan, as the latency added at p99 (the Hodges–Lehmann estimate over 15 paired repetitions; 5 for the last row):
@@ -697,6 +699,8 @@ One `writer:` line follows the summary for each writer record in the file: the c
 
 After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, then sha384 c3/p1 since seq 9001`. An incomplete last batch adds a `tail:` line and still exits 0: while copies run it is a write in progress, and after a crash it is a torn tail the next start repairs. Inside the [compaction snapshot](#when-the-compaction-snapshot-is-damaged) it is damage instead. If compaction replaces the journal during the read, the read starts again (at most three times). With damage, the summary is followed by the damage, the discard list batch by batch with its IDs, the digest and both commands, and the exit code is 3.
 
+A line `evidence of phases this version doesn't know: 4 records (response); only their common fields, hashes and links were checked` means the journal holds records written by a later version, or not by MCPack; `--checkpoints` tells more. It doesn't change the exit code. It names at most 8 phases, sorted, then says how many more there are. A discarded batch that holds such records names them too (in a discarded batch, only checksums and each record's shape are checked).
+
 #### `journal verify --json`
 
 ```json
@@ -712,7 +716,8 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
   "damage": null,
   "writers": [
     { "seq": 2, "writer": 3, "generation": 7, "mode": "watch", "enforcement": { "checked": true, "failed": ["ancestor_user", "launcher", "declaration"] } }
-  ]
+  ],
+  "unknownPhases": { "records": 0, "phases": [] }
 }
 ```
 
@@ -724,6 +729,7 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
 | `tail` | `{ offset, bytes, afterSeq }` of an incomplete last batch, or `null` |
 | `damage` | `null`, or (for an empty journal beside a `journal.kept`) `kind` `journal_lost` with startup's refusal in `description` and no `discard`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
 | `writers` | Every writer record in the valid batches read, in order: `seq`, `writer`, `generation` (or `null`), `mode` and `enforcement` (`{ checked, failed }`, or `null` for a record written before Phase 21) |
+| `unknownPhases` | `{ records, phases }`: how many evidence records in the valid batches read have a phase this version doesn't know, and at most 8 of those phases, sorted; `{ "records": 0, "phases": [] }` when there are none |
 
 ### `manifest hash` and `manifest check`
 

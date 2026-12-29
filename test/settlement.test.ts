@@ -38,6 +38,7 @@ import { createQuotas, createTurns } from '../src/pipeline/reserve.js';
 import type { WindowRecord } from '../src/pipeline/rolling.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { createProxyBackend, readUpstreams } from '../src/proxy.js';
+import type { ProxyUpstream } from '../src/proxy.js';
 import type { ToolDefinition } from '../src/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -164,7 +165,7 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
   let invoked = 0;
   const upstream =
     answer === undefined
-      ? await createProxyBackend(readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, `--hang=${TOOL}`] }]))
+      ? await createProxyBackend((readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [FIXTURE, `--log=${log}`, `--hang=${TOOL}`] }]) as ProxyUpstream))
       : { backend: { call: () => ((invoked += 1), answer()) }, toolDefinitions: [{ name: TOOL, description: 'Refund an invoice', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[] };
   cleanups.push(() => ('transport' in upstream ? upstream.backend.close?.() : undefined));
   const roles = snapshotRoleConfig({ agent: { tools: [TOOL] }, finance: { tools: [] }, ops: { tools: [] } }, [TOOL], { mode: 'enforce', allowAll: false });
@@ -906,8 +907,8 @@ describe('an approval that lands after its approver was told journal_unavailable
     beforeSettling(copy.store, () => settling.promise);
     copy.lock.cut = true;
     expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
-    // This copy already reads its own queued approval; the other copy doesn't. Neither runs anything.
-    expect(await copy.until(decide(copy))).toEqual({ ok: true, status: 'executing' });
+    // The approval is only queued, so its repeat is answered as it was. Neither copy runs anything.
+    expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
     expect(await copy.until(checkBack(copy))).toContain('approved and is running');
     expect((await other.hold(holdId)).status).toBe('pending');
     copy.lock.cut = false;
