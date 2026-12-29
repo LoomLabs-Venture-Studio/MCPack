@@ -23,6 +23,7 @@ import { isAbsolute } from 'node:path';
 import { canonicalise, fieldPath, findLoneSurrogate, hasLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS, RESERVED_TOOLS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
+import { escapeForDisplay, jsonForDisplay } from '../display.js';
 import { octal, showPath } from '../enforce/walk.js';
 import { readCheckedFile } from '../keys/file-provider.js';
 import type { FileFinding } from '../keys/file-provider.js';
@@ -594,12 +595,12 @@ export function manifestToolEntry(
   try {
     wire = JSON.parse(JSON.stringify(tool.inputSchema ?? null));
   } catch {
-    throw new Error(`MCPack: tool ${q(tool.name)} has an inputSchema that isn't JSON, so the manifest can't pin it.`);
+    throw new Error(`MCPack: tool ${jsonForDisplay(tool.name)} has an inputSchema that isn't JSON, so the manifest can't pin it.`);
   }
   const lone = findLoneSurrogate(wire);
   if (lone !== undefined) {
     throw new Error(
-      `MCPack: tool ${q(tool.name)} has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate at ` +
+      `MCPack: tool ${jsonForDisplay(tool.name)} has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate at ` +
         `${fieldPath('inputSchema', lone.path)}, which canonical JSON (RFC 8785) refuses, so the manifest can't pin it.`,
     );
   }
@@ -755,6 +756,12 @@ export function manifestToolPins(
   return Object.freeze(entries);
 }
 
+/** A tool name, quoted, with every invisible character visible. */
+function shownName(name: string): string {
+  // Between JSON's own backslashes, so that none is doubled.
+  return q(name).split('\\').map(escapeForDisplay).join('\\');
+}
+
 /**
  * Compare the manifest's `tools` with the tools actually served (§5.4 step
  * 4): `config.tools` in build mode (upstream `'local'`), the wrapped server's
@@ -762,7 +769,8 @@ export function manifestToolPins(
  * ID). A served tool missing from the manifest, a pinned tool not served, and
  * a changed input schema or description each refuse startup; the message
  * lists every drifted entry, each with the entry to paste (or remove) after
- * review.
+ * review. A name is the server's own text (a remote server's, in proxy mode):
+ * it is shown escaped, and the entry keeps it as JSON escapes.
  *
  * @since v2.0 (Phase 19)
  */
@@ -775,9 +783,9 @@ export function checkToolSurface(manifest: Manifest, tools: readonly ToolDefinit
     const id = `${upstream}\u0000${tool.name}`;
     served.add(id);
     const pin = pins.get(id);
-    const named = `tool ${q(tool.name)} from upstream ${q(upstream)}`;
+    const named = `tool ${shownName(tool.name)} from upstream ${q(upstream)}`;
     if (pin === undefined) {
-      drift.push(`${named} isn't in the manifest. After review, add this manifest entry: ${JSON.stringify(entry)}`);
+      drift.push(`${named} isn't in the manifest. After review, add this manifest entry: ${jsonForDisplay(entry)}`);
       continue;
     }
     const changes: string[] = [];
@@ -788,14 +796,14 @@ export function checkToolSurface(manifest: Manifest, tools: readonly ToolDefinit
       changes.push(`a description digest ${entry.description} but the manifest pins ${pin.description}`);
     }
     if (changes.length > 0) {
-      drift.push(`${named} has ${changes.join(', and ')}. After review, use this manifest entry: ${JSON.stringify(entry)}`);
+      drift.push(`${named} has ${changes.join(', and ')}. After review, use this manifest entry: ${jsonForDisplay(entry)}`);
     }
   }
   for (const pin of manifest.tools) {
     if (served.has(`${pin.upstream}\u0000${pin.name}`)) continue;
     drift.push(
-      `the manifest pins tool ${q(pin.name)} from upstream ${q(pin.upstream)}, which this deployment doesn't serve. ` +
-        `After review, remove this manifest entry: ${JSON.stringify(pin)}`,
+      `the manifest pins tool ${shownName(pin.name)} from upstream ${q(pin.upstream)}, which this deployment doesn't serve. ` +
+        `After review, remove this manifest entry: ${jsonForDisplay(pin)}`,
     );
   }
   if (drift.length === 1) throw new Error(`MCPack: tool surface drift: ${drift[0]}`);

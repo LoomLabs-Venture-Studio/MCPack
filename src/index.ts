@@ -60,6 +60,9 @@ export { readFileSinkRecords } from './evidence/file-sink-reader.js';
 export type { EvidenceSink, CheckpointStore, Checkpoint } from './contracts.js';
 export { verifyEvidenceChain } from './evidence/verify.js';
 export type { EvidenceChainOptions, EvidenceChainResult, EvidenceChainProblem } from './evidence/verify.js';
+// Phase 21 — evidence of a later version's phases (docs/contracts.md §9.1)
+export { isKnownEvidenceRecord } from './evidence/verify.js';
+export type { EvidenceWireRecord, UnknownPhaseRecord } from './contracts.js';
 export type { EvidenceProfile } from './evidence/profile.js';
 export type {
   EvidenceRecord,
@@ -101,6 +104,7 @@ export type {
   CanonicaliseStep,
   ConditionOp,
   Condition,
+  SessionCondition,
   Rulebook,
   ToolRule,
   TargetRule,
@@ -125,6 +129,18 @@ export type {
   PlanContext,
   PlanRequest,
   PlanView,
+} from './contracts.js';
+
+// Phase 21C — the response hook's and the session's types and constants (docs/contracts.md §3.5, §3.6); not in use yet
+export { RESPONSE_TIMEOUT_MS, SESSION_IDLE_MS } from './contracts.js';
+export type {
+  ProjectedPart,
+  ResultProjection,
+  ResponseContext,
+  ResponseOutput,
+  UnscreenedReason,
+  UnscreenedMark,
+  SessionView,
 } from './contracts.js';
 
 // Phase 18 — approvals and the run on approval (18-11; ADR-004 ApprovalQueue, HoldStatement, SignedAction, CallerStatusCheck)

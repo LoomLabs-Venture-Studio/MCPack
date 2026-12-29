@@ -195,6 +195,7 @@ const fromMemory = (memory: MemoryStateStore) => ({
   durability: memory.durability,
   sharing: memory.sharing,
   open: () => memory.open(),
+  getMany: memory.getMany,
   get: <T>(k: string, o?: { readonly fresh?: boolean }) => memory.get<T>(k, o),
   commit: (b: Parameters<StateStore['commit']>[0], o?: { readonly durable?: boolean }) => memory.commit(b, o),
   scan: (p: string, o?: { readonly limit?: number }) => memory.scan(p, o),

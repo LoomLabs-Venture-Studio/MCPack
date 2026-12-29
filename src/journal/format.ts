@@ -100,6 +100,30 @@ export type RecordKind = (typeof RECORD_KINDS)[number];
 export const EVIDENCE_PHASES = [...CALLER_PHASES, ...GATE_PHASES] as const;
 export type EvidencePhaseName = EvidencePhase;
 
+/** How a phase is written: 1 to 32 characters of `[a-z_]` (docs/contracts.md §9.1), those of later versions included. */
+const PHASE = /^[a-z_]{1,32}$/;
+
+/**
+ * Whether `phase` is well formed and none of {@link EVIDENCE_PHASES}: a later
+ * version's. Anything else that isn't a known phase (another case, an odd
+ * character, more than 32, not a string) is malformed, never "unknown".
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function isUnknownPhase(phase: unknown): phase is string {
+  return typeof phase === 'string' && PHASE.test(phase) && !(EVIDENCE_PHASES as readonly string[]).includes(phase);
+}
+
+/**
+ * Which side a shape check serves ({@link checkRecordShape}). A `reader`
+ * takes an evidence record of a phase a later version added
+ * ({@link isUnknownPhase}); the `writer`, for every record this copy puts in
+ * a journal, refuses one.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type ShapeSide = 'reader' | 'writer';
+
 /** Why a `checkpoint` record was written (§3.4). @since v2.0 (Phase 19) */
 export const CHECKPOINT_REASONS = ['first', 'switch', 'restatement'] as const;
 export type CheckpointReason = (typeof CHECKPOINT_REASONS)[number];
@@ -210,14 +234,16 @@ export interface WriterRecord {
  * {@link checkRecordShape} also requires §3.1's other common fields (`ts`,
  * `decisionId`, `policyHash`), a caller record's own fields and `ToolRef`
  * (§3.2), and a gate record's phase field with no caller fields (§3.4).
- * Optional fields are carried as is.
+ * Optional fields are carried as is, and so is every other field of a record
+ * read back whose phase a later version added ({@link isUnknownPhase}): so
+ * `phase` is any string here, and code compares it with the phases it handles.
  *
  * @since v2.0 (Phase 19)
  */
 export type ChainedEvidence = {
   readonly v: 0;
   readonly seq: number;
-  readonly phase: EvidencePhaseName;
+  readonly phase: string;
   readonly prev: Digest;
   readonly evidenceSeq: number;
   readonly evidencePrev: Digest;
@@ -581,12 +607,17 @@ function checkGate(record: Record<string, unknown>): string | null {
 /**
  * An evidence record's shape: §3.1's common fields, each required with its
  * type (a missing or ill-typed one is damage), then the caller fields (§3.2)
- * or the gate fields (§3.4) by phase.
+ * or the gate fields (§3.4) by phase. For a reader, a phase a later version
+ * added has the common fields only: nothing here says what its others hold.
  */
-function checkEvidence(record: unknown): string | null {
+function checkEvidence(record: unknown, side: ShapeSide): string | null {
   if (!isPlainObject(record)) return 'its evidence record is not an object';
   if (record['v'] !== RECORD_VERSION) return 'its evidence record has an unknown v';
-  if (!(EVIDENCE_PHASES as readonly unknown[]).includes(record['phase'])) return 'its evidence record has an unknown phase';
+  const later = isUnknownPhase(record['phase']);
+  if (later && side === 'writer') return 'its evidence record has an unknown phase';
+  if (!later && !(EVIDENCE_PHASES as readonly unknown[]).includes(record['phase'])) {
+    return 'its evidence record has an invalid phase; it must be 1 to 32 characters of a-z and _';
+  }
   if (!isSeq(record['seq']) || !isSeq(record['evidenceSeq'])) return 'its evidence record has an invalid seq or evidenceSeq';
   for (const field of ['prev', 'evidencePrev', 'hash']) {
     if (parseDigest(record[field]) === null) return `its evidence record has an invalid ${field}`;
@@ -596,7 +627,7 @@ function checkEvidence(record: unknown): string | null {
     fieldProblem(record, subject, 'ts', isTime, 'it must be whole ms since the epoch') ??
     fieldProblem(record, subject, 'decisionId', (v) => typeof v === 'string' && v.length > 0, 'it must be a non-empty string') ??
     fieldProblem(record, subject, 'policyHash', isPolicyHash, '§7 fixes it as sha384: and 96 lowercase hex digits');
-  if (common !== null) return common;
+  if (common !== null || later) return common;
   return (CALLER_PHASES as readonly unknown[]).includes(record['phase']) ? checkCaller(record) : checkGate(record);
 }
 
@@ -605,11 +636,13 @@ function checkEvidence(record: unknown): string | null {
  * exactly §2.3's keys, with the types the chains rely on; for an evidence
  * record, every §3.1 common field with its type, then the caller (§3.2) or
  * gate (§3.4) fields its phase requires. A missing or ill-typed field is a
- * `shape` problem: damage when read, a writer bug when sealed.
+ * `shape` problem: damage when read, a writer bug when sealed. `side` decides
+ * one thing, an evidence phase this version doesn't know ({@link ShapeSide});
+ * state, event and writer records are closed on both.
  *
  * @since v2.0 (Phase 19)
  */
-export function checkRecordShape(value: unknown): DecodedRecord {
+export function checkRecordShape(value: unknown, side: ShapeSide): DecodedRecord {
   if (!isPlainObject(value)) return shapeProblem('the frame is not a JSON object');
   if (value['v'] !== RECORD_VERSION) return shapeProblem('the record has an unknown v');
   switch (value['kind']) {
@@ -633,7 +666,7 @@ export function checkRecordShape(value: unknown): DecodedRecord {
       break;
     case 'evidence': {
       if (!hasExactKeys(value, ENVELOPE_KEYS)) return shapeProblem('an evidence envelope has other keys than §2.3 lists');
-      const problem = checkEvidence(value['record']);
+      const problem = checkEvidence(value['record'], side);
       if (problem !== null) return shapeProblem(problem);
       break;
     }
@@ -645,7 +678,8 @@ export function checkRecordShape(value: unknown): DecodedRecord {
 
 /**
  * One frame's bytes as a record: strict UTF-8, valid JSON, no duplicate keys
- * (a raw scan, ADR-001 §4.5), exactly its canonical form, and §2.3's shape.
+ * (a raw scan, ADR-001 §4.5), exactly its canonical form, and §2.3's shape,
+ * as a reader takes it.
  * The chain fields' values are checked by `chain.ts`.
  *
  * @since v2.0 (Phase 19)
@@ -671,7 +705,7 @@ export function decodeRecord(frame: Uint8Array): DecodedRecord {
     canonical = '';
   }
   if (canonical !== text) return { ok: false, problem: 'not_canonical', detail: 'the record is not in canonical JSON form' };
-  return checkRecordShape(parsed);
+  return checkRecordShape(parsed, 'reader');
 }
 
 /**

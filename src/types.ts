@@ -424,8 +424,8 @@ export interface MCPackServerConfig extends MCPackConfig {
  *
  * - `id`: names the upstream in evidence records and refusals. A lowercase
  *   letter, then up to 63 lowercase letters, digits, `-` or `_`.
- * - `transport`: `'stdio'`. HTTP upstreams arrive in a later release and are
- *   refused.
+ * - `transport`: `'stdio'`. A server reached by URL is an
+ *   {@link HttpUpstreamConfig}.
  * - `command` and `args`: run without a shell (`shell: false`), so nothing
  *   in them is expanded or interpreted. `command` is looked up on `PATH`, or
  *   is a path. On Windows, point it at an executable (`node.exe` and a

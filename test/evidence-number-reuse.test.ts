@@ -216,11 +216,13 @@ describe('a true replay is still skipped', () => {
     await sink.write(span(lost, 11, 25), signal());
     expect(opened).toEqual([`r ${evidenceFileName(1)}`]);
     await sink.close();
-    // A new instance reads the newest file's end, as it always did, and nothing more for a batch that goes on from it.
+    // A new instance reads the newest file's end, as it always did, and nothing more for a batch that goes on from it;
+    // it flushes the directory once (Phase 22: whoever made the file may have died before that).
     opened.length = 0;
     const again = createFileEvidenceSink({ dir }, io);
-    await again.write(span(lost, 26, 30), signal());
-    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`]);
+    await again.write(span(lost, 26, 28), signal());
+    await again.write(span(lost, 29, 30), signal());
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, 'r ']);
     await again.close();
   });
 });

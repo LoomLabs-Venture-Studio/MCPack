@@ -19,7 +19,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { IDENTITY, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
+import { IDENTITY, UPSTREAM_FILES, launcherText, layoutOf, packageClosure } from './harness/separate-user/enforce-example.js';
 import { PARSER_ONLY, PROBE_PATH, comparedCases } from './harness/separate-user/policy-vectors.js';
 import { selfCheck } from './harness/separate-user/self-check.js';
 
@@ -47,6 +47,33 @@ function run(argv: readonly string[], env: NodeJS.ProcessEnv = outsideCi()): Spa
 const tsx = (file: string, ...args: string[]): string[] => [process.execPath, '--import', LOADER, join(HARNESS, file), ...args];
 const shell = (file: string, ...args: string[]): string[] => ['/bin/bash', join(HARNESS, file), ...args];
 const isRoot = process.getuid?.() === 0;
+
+describe("the example's upstream in a root-owned install (the harness and the live run)", () => {
+  /** `entry` and every file it imports by a relative path, directly or not, from examples/e2e. */
+  function importClosure(entry: string, seen = new Set<string>()): Set<string> {
+    if (seen.has(entry)) return seen;
+    seen.add(entry);
+    const source = readFileSync(join(ROOT, 'examples/e2e', entry), 'utf8');
+    for (const [, path] of source.matchAll(/(?:\bfrom|^\s*import|\bimport\()\s*['"](\.[^'"]+)['"]/gm)) importClosure(join(path!), seen);
+    return seen;
+  }
+  const needed = [...importClosure('counting-upstream.mjs')].sort();
+
+  it('the separate-user layout installs the upstream and every file it imports', () => {
+    expect(needed).toContain('counting-tools.mjs');
+    expect([...UPSTREAM_FILES].sort()).toEqual(needed);
+  });
+
+  it('docs/enforce-live-run.md copies and lists every one of them', () => {
+    const runbook = readFileSync(join(ROOT, 'docs/enforce-live-run.md'), 'utf8');
+    const copy = runbook.split('\n').find((line) => line.startsWith('sudo cp ') && line.includes('counting-upstream.mjs'));
+    const listed = runbook.split('\n').find((line) => line.startsWith('Success prints `counting-'));
+    for (const name of needed) {
+      expect(copy).toContain(`"$MCPACK_REPO/examples/e2e/${name}"`);
+      expect(listed).toContain(`\`${name}\``);
+    }
+  });
+});
 
 describe('the self-check', () => {
   it.each(selfCheck().map((item) => [item.name, item.problems] as const))('%s', (_name, problems) => {

@@ -415,6 +415,7 @@ describe('ND-4: withoutEvidence leaves evidence records out and keeps the rest o
         durability: memory.durability,
         sharing: memory.sharing,
         open: () => memory.open(),
+        getMany: memory.getMany,
         get: memory.get,
         scan: memory.scan,
         close: () => memory.close(),

@@ -1,6 +1,6 @@
 /**
  * Enforce mode for a remote tool server (21B PR 8; contracts draft §5.1 to §5.3): HU-E1 to HU-E3 of §8.2. Every gate
- * here is reached through the internal option that no public entry passes. The separate-OS-user check reads the seam's
+ * here is reached through `startProxy`, with its test seam. The separate-OS-user check reads the seam's
  * answers; the run with real accounts is CI's `separate-user` job.
  */
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -122,7 +122,7 @@ const { upstreamCode: _unused, ...enforce } = enforceFixture();
 
 async function start(upstream: Record<string, unknown>, options: { watch?: boolean; io?: EnforceIo } = {}): Promise<MCPackServer> {
   const config = { allowAll: true, upstreams: [upstream], ...(options.watch === true ? {} : { enforce }) } as unknown as MCPackProxyConfig;
-  const surface = await startProxy(config, { httpUpstreams: true, enforceIo: options.io ?? HEALTHY_IO });
+  const surface = await startProxy(config, { enforceIo: options.io ?? HEALTHY_IO });
   cleanups.push(() => surface.handle.destroy());
   return surface;
 }
@@ -287,7 +287,7 @@ describe('HU-E1: the upstream check and the files', () => {
     const text = 'MCPack: config.enforce.declaredPrograms[0].upstream names an upstream MCPack reaches by URL: only a program MCPack starts can be declared.';
     for (const upstream of [entry(URL_), entry('http://MARKER')]) {
       const config = { allowAll: true, upstreams: [upstream], enforce: declared } as unknown as MCPackProxyConfig;
-      expect(await refusal(startProxy(config, { httpUpstreams: true, enforceIo: HEALTHY_IO }))).toBe(text);
+      expect(await refusal(startProxy(config, { enforceIo: HEALTHY_IO }))).toBe(text);
       expect(await refusal(createMCPackProxy(config))).toBe(text);
     }
   });

@@ -3,6 +3,7 @@ import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
 import type { Client } from '@modelcontextprotocol/client';
+import { jsonForDisplay } from './display.js';
 import { deepenConfig, isConfigSnapshot, unnamed } from './enforce/snapshot.js';
 import { META_PROGRESS_TOKEN } from './meta/classify.js';
 import { isAlwaysStrippedMetaKey, isValidMetaKeySyntax } from './meta/keys.js';
@@ -511,11 +512,11 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
   const definitions = new Map<string, ToolDefinition>();
   for (const tool of tools) {
     if (handlers.has(tool.name)) {
-      console.warn(`MCPack: duplicate tool name "${tool.name}" in config.tools. Last definition wins.`);
+      console.warn(`MCPack: duplicate tool name ${jsonForDisplay(tool.name)} in config.tools. Last definition wins.`);
     }
     const { handler, ...definition } = tool;
     if (typeof handler !== 'function') {
-      throw new Error(`MCPack: tool ${JSON.stringify(tool.name)} has no handler function.`);
+      throw new Error(`MCPack: tool ${jsonForDisplay(tool.name)} has no handler function.`);
     }
     handlers.set(tool.name, handler);
     definitions.set(tool.name, definition);
@@ -531,7 +532,7 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
       const handler = handlers.get(name);
       // The gate only forwards names in its snapshot, which comes from these
       // same definitions; reaching this means the two were wired apart.
-      if (handler === undefined) throw new Error(`MCPack: no handler for tool ${JSON.stringify(name)}.`);
+      if (handler === undefined) throw new Error(`MCPack: no handler for tool ${jsonForDisplay(name)}.`);
       try {
         // A request that omitted `arguments` (watch mode forwards it so, 21A-17a) still gives a handler `{}`.
         const value: unknown = await handler(args ?? {}, ctx);

@@ -113,6 +113,27 @@ It starts the command as proxy mode starts an upstream (no shell; `PATH` plus ea
 | `--timeout-ms N` | How long to wait for each answer: the handshake and each page of `tools/list`. Default 30,000; 1 to 600,000. |
 | `--json` | Print `{ "upstream": "<id>", "tools": [...] }` instead. |
 
+#### Pins from a URL
+
+**Proxy mode with a [remote tool server](proxy.md#a-remote-tool-server).** Give the command the entry's values instead of a command line:
+
+```
+mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secret-header <Name>[:<scheme>]=<file>]... [--header <Name>=<value>]... [--ca <file>] [--timeout-ms N] [--json]
+```
+
+It reads the URL, the headers and the files by the same rules as the gate, connects the same way, opens a session, lists every page, ends the session and prints the same array as above. No tool is called and no login test runs. **It sends the credential to the server you name.** Run it as the gate's user: a credential file must belong to the user who reads it.
+
+| Option | |
+|---|---|
+| `--url <https-url>` | The entry's `url`. |
+| `--bearer <file>` | Short for `--secret-header Authorization:Bearer=<file>`. |
+| `--secret-header <Name>[:<scheme>]=<file>` | A `secretHeaders` entry: the file's content, after the scheme and a space if given. An absolute path. Repeat it; at most 8, `--bearer` included. |
+| `--header <Name>=<value>` | A `headers` entry. Repeat it; at most 16. |
+| `--ca <file>` | The entry's `caFile`. |
+| `--timeout-ms N` | The limit for the whole run, from the first connection to the last page. Default 30,000; 1 to 600,000. Each connection still has 10 s. |
+
+`--url` can't be combined with `--tools`, `--env` or a command after `--`. A bad URL, header or option is a usage error (exit 2): it names the option and its number, never what you typed, and nothing is read or sent. A file that can't be read is refused with its path. Other refusals are startup's (in [proxy mode](proxy.md#a-remote-tool-server)) without the `MCPack: ` prefix, and never have the server's words. A server without tools prints `[]` and exits 0, but a gate refuses to start on it.
+
 **Build and wrap mode: `manifestToolPins`.** The tools are in your code, so compute their pins there:
 
 ```ts
@@ -138,9 +159,9 @@ Both refuse a list a deployment couldn't start with, naming the tool by its posi
 | Code | Meaning |
 |---|---|
 | 0 | Printed |
-| 2 | Usage error (both forms at once, no `--`, a repeated `--upstream`, a bad `--upstream`, `--env` or `--timeout-ms`) |
-| 3 | Something can't be pinned: a refused tool (above), a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list |
-| 4 | The command couldn't start or didn't answer within `--timeout-ms`, or the `--tools` file couldn't be read |
+| 2 | Usage error (two forms at once, no `--`, a repeated `--upstream`, a bad `--upstream`, `--env` or `--timeout-ms`, or a bad `--url`, header or header option) |
+| 3 | Something can't be pinned: a refused tool (above), a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list. With `--url` also a repeated cursor, two definitions for one name, a list over its limits (one page's whole response body counts towards the 10 MiB), or a repeated credential |
+| 4 | The command couldn't start or didn't answer within `--timeout-ms`, or the `--tools` file couldn't be read. With `--url`: a file that can't be read or trusted, or a connection, certificate, redirect, HTTP status or timeout problem (an HTTP status counts whatever the body says) |
 
 Unlike startup, `manifest pins` never takes a failed first page of `tools/list` for an empty list. When the upstream answers with a JSON-RPC error, the refusal prints the upstream's own message, escaped like every line `mcpack` prints and cut to 256 bytes (ending with "…" when cut).
 
@@ -177,6 +198,8 @@ Code can't be hashed, so the manifest names a version for each hook you supply a
 | `personResolver` | any trusted issuer's `person` uses a `resolver` |
 | `callerStatus` | `config.callerStatus` is set |
 | `riskEngine` | `config.riskEngine` is set |
+
+[Agents with their own identity](agent-identity.md) uses a `personResolver` to name the owner of each agent.
 
 A missing one stops startup:
 

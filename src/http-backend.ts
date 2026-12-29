@@ -6,18 +6,17 @@
  * What happens when the server ends the session, and on close, is in `http-sessions.ts` (§3.6, §3.7); here a session is
  * opened, at startup and later.
  *
- * No public entry reaches this yet: proxy mode refuses `transport: 'http'` unless an internal option is given
- * (`src/proxy.ts`).
- *
  * @since v2.0 (Phase 21)
  */
 import { isDeepStrictEqual } from 'node:util';
-import { ProtocolError } from '@modelcontextprotocol/server';
+import { ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer.
 import type { Client } from '@modelcontextprotocol/client';
 import { MAX_TOOL_LIST_PAGES, connectClientBackend, loadClientClass } from './backend.js';
 import type { ClientBackend } from './backend.js';
 import { LoginGuard } from './http-login.js';
+import { UpstreamMonitor } from './http-monitor.js';
+import type { UpstreamMetrics } from './http-monitor.js';
 import { HttpSessions } from './http-sessions.js';
 import type { HttpUpstream, HttpUpstreamFiles } from './http-upstream.js';
 import { manifestToolPins } from './manifest/manifest.js';
@@ -46,6 +45,8 @@ export const HTTP_LIST_MAX_TOOLS = 2_000;
 export interface HttpBackend extends ClientBackend {
   readonly upstream: { readonly id: string };
   readonly route: HttpRoute;
+  /** `handle.metrics().upstream` (§7.5). */
+  readonly metrics: () => UpstreamMetrics;
 }
 
 const q = JSON.stringify;
@@ -92,9 +93,15 @@ function handshakeFailure(id: string, hasSecrets: boolean, error: unknown): Erro
   return refusal(id, ` did not complete the MCP initialize handshake (${status === undefined ? 'no usable answer' : `HTTP ${status}`}).`);
 }
 
+/** A tool list over its bounds, in one page or in several (§2.7). */
+function overLimits(id: string): Error {
+  return refusal(id, ": tools/list is over MCPack's limits (10 MiB, 1,000 pages or 2,000 tools).");
+}
+
 /** A page of the tool list that failed at startup (§2.7). */
 function pageFailure(id: string, page: number, error: unknown): Error {
   if (error instanceof UpstreamUnknownError && error.problem === 'withheld') return repeatsSecret(id);
+  if (error instanceof UpstreamUnknownError && error.problem === 'too_large') return overLimits(id);
   let what = 'no usable answer';
   if (error instanceof UpstreamUnknownError && error.status !== undefined) what = `HTTP ${error.status}`;
   else if (ProtocolError.isInstance(error)) what = `JSON-RPC error ${Number((error as { code?: unknown }).code)}`;
@@ -106,8 +113,13 @@ function pageFailure(id: string, page: number, error: unknown): Error {
  * repeated cursor and two definitions of one name are refused, and so is a list over its bounds. `failed` gives what is
  * thrown for a page without an answer.
  */
-async function strictToolList(inner: Client, id: string, failed: (id: string, page: number, error: unknown) => unknown): Promise<ToolDefinition[]> {
-  const overLimits = (): Error => refusal(id, ": tools/list is over MCPack's limits (10 MiB, 1,000 pages or 2,000 tools).");
+async function strictToolList(
+  inner: Client,
+  id: string,
+  failed: (id: string, page: number, error: unknown) => unknown,
+  /** The SDK's own limit for each request; default 60 s. */
+  timeout?: number,
+): Promise<ToolDefinition[]> {
   const tools = new Map<string, ToolDefinition>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
@@ -115,22 +127,25 @@ async function strictToolList(inner: Client, id: string, failed: (id: string, pa
   for (let page = 1; ; page++) {
     let result;
     try {
-      result = await inner.request({ method: 'tools/list', params: cursor === undefined ? {} : { cursor } });
+      result = await inner.request(
+        { method: 'tools/list', params: cursor === undefined ? {} : { cursor } },
+        ...(timeout === undefined ? [] : [{ timeout }]),
+      );
     } catch (error: unknown) {
       throw failed(id, page, error);
     }
     bytes += Buffer.byteLength(q(result), 'utf8');
-    if (bytes > HTTP_LIST_MAX_BYTES) throw overLimits();
+    if (bytes > HTTP_LIST_MAX_BYTES) throw overLimits(id);
     for (const tool of result.tools) {
       const seen = tools.get(tool.name);
       if (seen === undefined) tools.set(tool.name, tool);
       else if (!isDeepStrictEqual(seen, tool)) throw refusal(id, ': tools/list gives one tool name two different definitions.');
     }
-    if (tools.size > HTTP_LIST_MAX_TOOLS) throw overLimits();
+    if (tools.size > HTTP_LIST_MAX_TOOLS) throw overLimits(id);
     const next: unknown = result.nextCursor;
     if (typeof next !== 'string' || next === '') return [...tools.values()];
     if (cursors.has(next)) throw refusal(id, ": tools/list repeats a page cursor, so its list can't be read to the end.");
-    if (page === MAX_TOOL_LIST_PAGES) throw overLimits();
+    if (page === MAX_TOOL_LIST_PAGES) throw overLimits(id);
     cursors.add(next);
     cursor = next;
   }
@@ -153,10 +168,15 @@ function comparable(tools: readonly ToolDefinition[], id: string): unknown {
  * `work`, or `tooSlow` once {@link HTTP_STARTUP_MS} have passed. A failure is thrown when `end` is done, and never later
  * than that limit: `end` then goes on by itself.
  */
-async function inTime<T>(work: Promise<T>, tooSlow: () => Error, end: () => Promise<void> = () => Promise.resolve()): Promise<T> {
+async function inTime<T>(
+  work: Promise<T>,
+  tooSlow: () => Error,
+  end: () => Promise<void> = () => Promise.resolve(),
+  ms: number = HTTP_STARTUP_MS,
+): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const limit = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(tooSlow()), HTTP_STARTUP_MS);
+    timer = setTimeout(() => reject(tooSlow()), ms);
   });
   try {
     return await Promise.race([work, limit]);
@@ -166,6 +186,81 @@ async function inTime<T>(work: Promise<T>, tooSlow: () => Error, end: () => Prom
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** The secret headers as the transport sends them. */
+function sentHeaders(files: HttpUpstreamFiles) {
+  return files.secretHeaders.map(({ name, value, ...rest }) => ({
+    name,
+    value,
+    // Always an own member, `undefined` without one: the transport reads it, and would send an inherited one.
+    scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
+  }));
+}
+
+/** Why {@link listHttpTools} has no list: `invalid` is something that can't be pinned, `io` everything else. */
+export class HttpListError extends Error {
+  constructor(
+    readonly status: 'invalid' | 'io',
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** A page without an answer: a JSON-RPC error, a malformed list or a repeated credential can't be pinned. */
+function pageStatus(error: unknown): 'invalid' | 'io' {
+  if (error instanceof UpstreamUnknownError) return error.problem === 'withheld' || error.problem === 'too_large' ? 'invalid' : 'io';
+  return ProtocolError.isInstance(error) || (SdkError.isInstance(error) && error.code === SdkErrorCode.InvalidResult) ? 'invalid' : 'io';
+}
+
+/**
+ * `mcpack manifest pins --url` (§7.1): open one session, read the whole tool list by startup's rules, end the session.
+ * No tool is called and no login test runs. `timeoutMs` covers the first connection to the last page. Every refusal is
+ * startup's text (§2.7), in an {@link HttpListError}.
+ */
+export async function listHttpTools(
+  upstream: HttpUpstream,
+  files: HttpUpstreamFiles,
+  opts: { readonly identity: { readonly name: string; readonly version: string }; readonly timeoutMs: number; readonly clientClass: typeof Client },
+): Promise<ToolDefinition[]> {
+  const { id } = upstream;
+  const { timeoutMs } = opts;
+  const secretHeaders = sentHeaders(files);
+  const transport = new UpstreamHttpTransport({
+    url: upstream.url,
+    headers: upstream.headers,
+    secretHeaders,
+    shared: new UpstreamShared(files.ca),
+    idleTimeoutMs: upstream.idleTimeoutMs,
+    allowPeer: undefined,
+  });
+  const client = new opts.clientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
+  const within = timeoutMs % 1_000 === 0 ? `${timeoutMs / 1_000} s` : `${timeoutMs} ms`;
+  const work = async (): Promise<ToolDefinition[]> => {
+    try {
+      await client.connect(transport, { timeout: timeoutMs });
+    } catch (error: unknown) {
+      // Once `initialize` is answered the credential has been sent, so a later failure never says nothing was.
+      const seen = client.getServerVersion() !== undefined && error instanceof UpstreamNotSentError ? new UpstreamUnknownError() : error;
+      const withheld = seen instanceof UpstreamUnknownError && seen.problem === 'withheld';
+      throw new HttpListError(withheld ? 'invalid' : 'io', handshakeFailure(id, secretHeaders.length > 0, seen).message);
+    }
+    try {
+      return await strictToolList(client, id, (_id, page, error) => new HttpListError(pageStatus(error), pageFailure(id, page, error).message), timeoutMs);
+    } catch (error: unknown) {
+      // The list's own refusals: a repeated credential or cursor, two definitions, or over the limits.
+      throw error instanceof HttpListError ? error : new HttpListError('invalid', (error as Error).message);
+    }
+  };
+  const tools = await inTime(
+    work(),
+    () => new HttpListError('io', refusal(id, ` did not finish its handshake and tool list within ${within}.`).message),
+    () => transport.endSession(),
+    timeoutMs,
+  );
+  await transport.endSession();
+  return tools;
 }
 
 /**
@@ -185,19 +280,18 @@ export async function createHttpBackend(
     readonly importClient?: () => Promise<unknown>;
     /** Enforce mode, with the operator log: absent in watch mode, where neither the login test nor the address rule runs. */
     readonly enforce?: { readonly log: (line: string) => void };
+    /** The operator log for the lines of §7.6; default `console.error`. */
+    readonly log?: (line: string) => void;
     /** A steady clock, in milliseconds; default `performance.now()`. */
     readonly now?: () => number;
   },
 ): Promise<HttpBackend> {
   const ClientClass = await loadClientClass(opts.importClient, opts.peerMissing);
   const { id } = upstream;
-  const secretHeaders = files.secretHeaders.map(({ name, value, ...rest }) => ({
-    name,
-    value,
-    // Always an own member, `undefined` without one: the transport reads it, and would send an inherited one.
-    scheme: Object.hasOwn(rest, 'scheme') ? rest.scheme! : undefined,
-  }));
+  const secretHeaders = sentHeaders(files);
   const shared = new UpstreamShared(files.ca);
+  const now = opts.now ?? (() => performance.now());
+  const monitor = new UpstreamMonitor(id, opts.log ?? ((line) => console.error(line)), now, secretHeaders.length > 0);
   /** One for all sessions: what the login test finds at startup decides about each later connection too. */
   const guard = Object.hasOwn(opts, 'enforce')
     ? new LoginGuard(upstream, {
@@ -223,6 +317,8 @@ export async function createHttpBackend(
       shared,
       idleTimeoutMs: upstream.idleTimeoutMs,
       allowPeer: guard?.allowPeer,
+      onRequest: monitor.onRequest,
+      onWithheld: monitor.onWithheld,
     });
     const inner = new ClientClass({ ...opts.identity }, { supportedProtocolVersions: [...HTTP_PROTOCOL_VERSIONS] });
     const run = (): Promise<ClientBackend> =>
@@ -259,6 +355,7 @@ export async function createHttpBackend(
   ).catch((error: unknown) => {
     throw guard?.refusal() ?? error;
   });
+  monitor.started();
   const sessions = new HttpSessions(
     { transport: first.transport, backend: built.backend },
     {
@@ -275,11 +372,8 @@ export async function createHttpBackend(
         const backend = inTime(run(), () => new UpstreamNotSentError('session')).then((opened) => opened.backend);
         return { transport, backend };
       },
-      onToolsChanged: () =>
-        console.error(
-          `MCPack: upstream ${q(id)} now lists other tools than at startup; every call is refused until a restart. Review them with mcpack manifest pins.`,
-        ),
-      now: opts.now ?? (() => performance.now()),
+      monitor,
+      now,
     },
   );
   const route: HttpRoute = Object.freeze({
@@ -295,5 +389,6 @@ export async function createHttpBackend(
     backend: sessions,
     upstream: Object.freeze({ id }),
     route,
+    metrics: () => monitor.metrics(),
   });
 }

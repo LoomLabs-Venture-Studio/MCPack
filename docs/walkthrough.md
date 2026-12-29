@@ -4,7 +4,7 @@ The end-to-end example runs MCPack 2.0's gate on one machine, with no credential
 
 The enforce flow, where the refund over the threshold is held, a person approves it through the approver API and MCPack runs it exactly once, needs a gate that runs as another OS user. It runs in CI's `separate-user` job, not here.
 
-It uses only the package's public API (`@llvs/mcpack`), the MCP SDK and `node:*`, as code outside MCPack would; a test in `npm test` refuses any other import under `examples/`. CI runs it on Linux and macOS (the `e2e-example` job).
+It uses only the package's public API (`@llvs/mcpack`), the MCP SDK and `node:*`, as code outside MCPack would; a test in `npm test` refuses any other import under `examples/`. CI runs it on Linux and macOS (the `e2e-example` job), with a stdio tool server and with one [over HTTPS](#over-https).
 
 > **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). The example runs from a clone of the repository, against the package as built there.
 
@@ -20,8 +20,24 @@ npm run example:e2e
 
 - **Build first.** The example imports the package by its own name, `@llvs/mcpack`, which resolves to the built `dist/`.
 - **One line per step.** Each step prints `PASS` or `FAIL`. The first line is the mode line, `watch mode: this run's agent and gate share a user, so the gate records and blocks nothing on risk (docs/enforce-mode.md)`. The run exits 0 only when all 23 checks pass, and 1 at the first that fails. It takes a second or two.
-- **A run directory** under the system's temporary directory holds the keys, the journal, the evidence and the upstream's ledger. It must be on a local disk (the journal refuses tmpfs): set `TMPDIR` if yours isn't. A passing run removes it; `npm run example:e2e -- --keep` keeps it, and a failing run always keeps it and prints its path.
+- **A run directory** under the system's temporary directory holds the keys, the journal, the evidence and the upstream's ledger. It must be on a local disk (the journal refuses tmpfs): set `TMPDIR` if yours isn't. In a container the journal needs a volume (set `TMPDIR` to a directory on one), since MCPack warns about a journal on overlayfs and the run fails on that line. A passing run removes it; `npm run example:e2e -- --keep` keeps it, and a failing run always keeps it and prints its path.
 - **POSIX only.** The journal and `fileKeyProvider` need Linux or macOS. On native Windows the example refuses and points to WSL.
+
+## Over HTTPS
+
+```sh
+npm run example:e2e -- --upstream https
+```
+
+The same run, with the gate given the tool server's URL instead of its command ([a remote tool server](proxy.md#a-remote-tool-server)). It needs `openssl` on `PATH` (OpenSSL or LibreSSL). Without it the run fails.
+
+- At the start of the run it makes, in the run directory's `https/` folder, a certificate authority, a server certificate for `127.0.0.1` signed by it, a second authority that signs nothing, and a random token in two files (the gate reads one, the server the other). The folder is removed when the run ends, also when it fails, `--keep` is given, or it is stopped by Ctrl-C or SIGTERM. SIGKILL leaves it: the run directory is a temporary one, and the certificates are valid for a day. Nothing of it is in the repository.
+- `run.ts` starts [`https-upstream.mjs`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/https-upstream.mjs): a real SDK server on `127.0.0.1` with the same two tools and ledger, which answers 401 without the token.
+- `gate.ts` is given the URL. Its upstream entry names the token file in `secretHeaders` and the authority in `caFile`.
+
+Every check of the stdio run applies, and one is added (24 in all): the token's text is in none of the run's files or output but the two token files. It searches every file in the run directory, what the run, the gate, the server and the `mcpack` commands printed, and what the gate answered the agent. It looks for the text itself: it wouldn't find an encoded copy, or one inside what the journal seals.
+
+The run is in watch mode, so it shows none of enforce mode's checks on a remote server (the [login test](enforce-mode.md#the-login-test), the address rule).
 
 ## Three processes
 
@@ -131,7 +147,11 @@ Each of these makes the run exit 1, at the check that guards the property. CI's 
 | An error on the gate's stderr | `MCPACK_E2E_FAULT=stderr-error-line npm run example:e2e`: when its stdin ends, the upstream writes `MCPack: at shutdown, the final drain failed (…); the shutdown went on.` to its stderr, which is the gate's | `FAIL  gate      exited with code 0; no MCPack: line on its stderr …`, with that line |
 | An unreviewed rulebook | Change one byte of `examples/e2e/manifest.json`, for example `"calls": 5` to `"calls": 6`, and run `npm run example:e2e` | The gate refuses to start: `MCPack: the manifest's hash is sha384:… but config.manifest.hash is sha384:…. If the change was reviewed, update config.manifest.hash.` `npm test` fails too, in `test/e2e-manifest.test.ts`. Undo the edit afterwards. |
 
-Any other value of `MCPACK_E2E_FAULT` exits 2.
+| The HTTPS server records a call twice | `MCPACK_E2E_FAULT=https-deliver-twice npm run example:e2e -- --upstream https`: the server records the large refund twice | `FAIL  ledger    issue_refund inv_1002: delivered exactly once, …`, with `issue_refund for inv_1002 was delivered 2 times, not once` |
+| The token in an output | `MCPACK_E2E_FAULT=https-echo-token npm run example:e2e -- --upstream https`: the auditor is given an extra output that holds the token | `FAIL  auditor   the token appears in none of …`, with `the token appears in: an output added by this self-test` |
+| Another certificate authority | `MCPACK_E2E_FAULT=https-wrong-ca npm run example:e2e -- --upstream https`: the gate's `caFile` holds the authority that signed nothing | `FAIL  agent     connect to the gate over stdio`, with the gate's `MCPack: upstream "counting" has a certificate MCPack doesn't trust (…); nothing was sent to it. …` |
+
+Any other value of `MCPACK_E2E_FAULT` exits 2, and so does an `https-` value without `--upstream https`, or another value with it.
 
 ## The files
 
@@ -142,12 +162,15 @@ In [`examples/e2e/`](https://github.com/LoomLabs-Venture-Studio/MCPack/tree/main
 | [`run.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/run.ts) | The driver: the agent and the auditor, one line per check |
 | [`gate.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/gate.ts) | The deployment: `createMCPackProxy` with the manifest's hash as a literal, the keys, the journal, the roles and the static principal; it is ready on `metrics().copy.mode`, and stops with `await handle.destroy()`, and writes its exit code as its last line |
 | [`counting-upstream.mjs`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/counting-upstream.mjs) | The upstream: an SDK 2.x stdio server with `lookup_invoice` and `issue_refund`, and its ledger, with the journal's size at each delivery; it plays the upstream's self-tests |
+| [`counting-tools.mjs`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/counting-tools.mjs) | The two tools and the ledger, shared by the two servers |
+| [`https-upstream.mjs`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/https-upstream.mjs) | The same upstream over HTTPS, which requires its token ([over HTTPS](#over-https)) |
+| [`certificates.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/certificates.ts) | The HTTPS run's certificates and token, made with `openssl` |
 | [`requests.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/requests.ts) | What the agent sends: its arguments and each request's `_meta`, also used by the byte-identity test |
 | [`manifest.json`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/manifest.json) | The manifest: deployment `mcpack-e2e-example`, generation 1, evidence profile `facts`, the rulebook and the two tools' pins |
 | [`ledger.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/ledger.ts) | The ledger's format; `canonicalise`, the example's own RFC 8785 canonical JSON, with no dependencies, so an auditor can copy the file; `checkWatchDelivery`: exactly one delivery, arguments as sent, the forwarded `_meta` and none of MCPack's keys; `checkDelivery`, the enforce flow's twin (canonical arguments, MCPack's two run keys); and `checkHoldArgHashes` |
 | [`stripe.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/stripe.ts) | The Stripe check's key rule ([below](#the-stripe-check)) |
 
-Their tests run in `npm test`: `test/examples-guard.test.ts` (the imports, and the routes around them, such as `createRequire`, `Function` or an aliased `require`), `test/e2e-manifest.test.ts` (the pins and the hash literal), `test/e2e-ledger.test.ts` (the ledger checker catches a second delivery, a key of MCPack's that arrives and a hash that differs, and `canonicalise` refuses what RFC 8785 refuses), `test/watch-bytes.test.ts` and `test/watch-seeded.test.ts` (what a watch gate forwards equals what the same client sends with the gate off), `test/e2e-faults.test.ts` (every self-test has its CI step and its row above) and `test/e2e-stripe.test.ts` (the key rule).
+Their tests run in `npm test`: `test/examples-guard.test.ts` (the imports, and the routes around them, such as `createRequire`, `Function` or an aliased `require`), `test/e2e-manifest.test.ts` (the pins and the hash literal), `test/e2e-ledger.test.ts` (the ledger checker catches a second delivery, a key of MCPack's that arrives and a hash that differs, and `canonicalise` refuses what RFC 8785 refuses), `test/watch-bytes.test.ts` and `test/watch-seeded.test.ts` (what a watch gate forwards equals what the same client sends with the gate off), `test/e2e-faults.test.ts` (every self-test has its CI step and its row above), `test/e2e-https.test.ts` (the HTTPS server requires its token and lists the pinned tools) and `test/e2e-stripe.test.ts` (the key rule).
 
 ## Adapting it
 
@@ -167,7 +190,7 @@ The example keeps everything in one temporary directory so it can remove it. A d
 ## What it doesn't show
 
 - **Enforce mode.** Holds, approvals and the run on approval need a gate under another OS user; see the `separate-user` CI job.
-- **HTTP.** The agent reaches the gate over stdio. Over HTTP, MCPack serves only callers whose bearer token its verifier accepts (`identity.verifier`), and the approver API wants a verified approver token for its own audience. Showing that without credentials needs a local token issuer, and the only one is in MCPack's own tests, not in the public API. An HTTP variant is left for a later release.
+- **HTTP between agent and gate.** The agent reaches the gate over stdio, in both forms. Over HTTP, MCPack serves only callers whose bearer token its verifier accepts (`identity.verifier`), and the approver API wants a verified approver token for its own audience. Showing that without credentials needs a local token issuer, and the only one is in MCPack's own tests, not in the public API. An HTTP variant is left for a later release.
 - **Several copies.** The example runs one copy of the gate. Copies sharing one journal are covered by MCPack's multi-process tests.
 - **A payment system.** The upstream counts deliveries; it moves no money. See the Stripe check, next.
 

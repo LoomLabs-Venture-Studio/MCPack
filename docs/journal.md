@@ -165,7 +165,7 @@ In enforce mode the directory is part of the check's private set: its owner, its
 
 - **A slow disk:** a call whose records aren't on disk within `durableWaitTimeoutMs` gets the generic refusal (`Refused. (decision dec_…)`) and doesn't run. If its records reach the disk later after all, what it reserved stays charged, marked uncertain, for an operator to release. An approval held up that long is answered `journal_unavailable`, and never runs if it is recorded later: its hold ends as never sent, and its usage is given back ([after a 503](approvals.md#after-a-503-journal_unavailable)). These refusals count in `metrics().decisions.refusedD9` and `metrics().journal.durableTimeouts`.
 - **A slow disk after the call ran:** the caller waits at most `durableWaitTimeoutMs` for the call's final record too, and then gets its answer. The settlement goes on: once its batch lands it is done, and if another copy's write came first it is made again. A run's result can be collected with its `hold_id` only once it is on disk; until then the check-back says that the call was approved and is running.
-- **A write or `fsync` error** puts the journal in the failed state: nothing more is written or acknowledged, gated calls are refused, and `metrics().journal.state` is `'failed'`. `fsync` is never retried, because after a failed `fsync` the data's state is unknown. Restart the gate once the disk is fixed; recovery checks the journal before serving again.
+- **A write or `fsync` error** puts the journal in the failed state: nothing more is written or acknowledged, gated calls are refused, and `metrics().journal.state` is `'failed'`. The flush that the evidence drain asks for counts as well. `fsync` is never retried, because after a failed `fsync` the data's state is unknown. Restart the gate once the disk is fixed; recovery checks the journal before serving again.
 
 ## Several copies of a deployment
 
@@ -181,6 +181,7 @@ Copies on several machines, for example behind a load balancer, would each keep 
 
 - **One writer at a time, per batch.** A copy takes the journal's write lock for each batch it writes. Under the lock it first reads what the other copies wrote since its last batch (catch-up) and checks its batch against that, then appends, flushes and releases. A copy's calls are queued and written together (group commit), so a busy copy takes the lock about once per flush, not once per call. The lock's connection waits in a worker thread, so waiting for it doesn't block the copy's event loop.
 - **Reads that decide catch up first.** Plan and quota checks, approver reads, check-backs and `search_tools` read what the other copies wrote before they answer.
+- **Evidence is sent once it is on disk.** A copy can read another copy's batch before that copy's `fsync`, and a power cut then loses the batch. So the copy that sends evidence sends a record only when it knows that the record is on disk: it flushed the journal itself after reading the record, or the copy that wrote the record's batch has written another one since (a copy writes again only after its `fsync` succeeded), or a compaction has replaced the journal since (it flushes the old file first). Otherwise it flushes the journal for this, at most once a second (once more at shutdown), without the write lock, so no call waits for it. A copy that runs alone never needs that extra flush for its own records. If the flush fails, the copy stops as after any failed `fsync` ([above](#when-the-disk-is-slow-or-fails)), and sends nothing until it is restarted. One case it can't know of: another copy's `fsync` failed on a journal that was compacted a moment ago, before this copy had opened the new file.
 - **Conflicts are decided again, never charged twice.** When two copies change the same plan or quota at once, the copy that writes second finds its batch out of date at its flush; those calls go through the plan checks, rules, hold admission and reservation again on the new state. `metrics().journal.conflicts.crossCopy` counts them.
 - **Fairness.** A busy copy that writes batch after batch gives the lock up for 0.2 ms after a flush when another copy has written in the last 5 seconds, so an occasional copy isn't kept waiting. A copy alone never waits.
 - **Gate time** is shared too: see [the gate's clock](#the-gates-clock).
@@ -263,6 +264,8 @@ A later MCPack may write a newer journal format, which this version can't read. 
 The journal isn't damaged, so there is nothing to repair and nothing to cut. To go back to the older version, see [the format, and older copies](#the-format-and-older-copies).
 
 A batch another copy is still writing, the torn end a killed copy left, and a compaction don't stop a copy this way: only a whole batch header, with a valid checksum, that names a newer format does.
+
+**A new kind of evidence record alone doesn't stop a copy either.** A later 2.x release may add a `phase` without changing the format. This version checks the record's common fields, its hash and its place in both chains, keeps it and sends it to the sink, and acts on nothing in it ([reading records](evidence.md#order-of-records)).
 
 ### What a second busy copy costs
 
@@ -696,6 +699,8 @@ One `writer:` line follows the summary for each writer record in the file: the c
 
 After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, then sha384 c3/p1 since seq 9001`. An incomplete last batch adds a `tail:` line and still exits 0: while copies run it is a write in progress, and after a crash it is a torn tail the next start repairs. Inside the [compaction snapshot](#when-the-compaction-snapshot-is-damaged) it is damage instead. If compaction replaces the journal during the read, the read starts again (at most three times). With damage, the summary is followed by the damage, the discard list batch by batch with its IDs, the digest and both commands, and the exit code is 3.
 
+A line `evidence of phases this version doesn't know: 4 records (response); only their common fields, hashes and links were checked` means the journal holds records written by a later version, or not by MCPack; `--checkpoints` tells more. It doesn't change the exit code. It names at most 8 phases, sorted, then says how many more there are. A discarded batch that holds such records names them too (in a discarded batch, only checksums and each record's shape are checked).
+
 #### `journal verify --json`
 
 ```json
@@ -711,7 +716,8 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
   "damage": null,
   "writers": [
     { "seq": 2, "writer": 3, "generation": 7, "mode": "watch", "enforcement": { "checked": true, "failed": ["ancestor_user", "launcher", "declaration"] } }
-  ]
+  ],
+  "unknownPhases": { "records": 0, "phases": [] }
 }
 ```
 
@@ -723,6 +729,7 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
 | `tail` | `{ offset, bytes, afterSeq }` of an incomplete last batch, or `null` |
 | `damage` | `null`, or (for an empty journal beside a `journal.kept`) `kind` `journal_lost` with startup's refusal in `description` and no `discard`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
 | `writers` | Every writer record in the valid batches read, in order: `seq`, `writer`, `generation` (or `null`), `mode` and `enforcement` (`{ checked, failed }`, or `null` for a record written before Phase 21) |
+| `unknownPhases` | `{ records, phases }`: how many evidence records in the valid batches read have a phase this version doesn't know, and at most 8 of those phases, sorted; `{ "records": 0, "phases": [] }` when there are none |
 
 ### `manifest hash` and `manifest check`
 

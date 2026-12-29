@@ -122,6 +122,7 @@ function spyableStore(): MemoryStateStore {
     sharing: inner.sharing,
     clock: inner.clock,
     open: () => inner.open(),
+    getMany: inner.getMany,
     get: (key, opts) => inner.get(key, opts),
     commit: (batch, opts) => inner.commit(batch, opts),
     scan: (prefix, opts) => inner.scan(prefix, opts),

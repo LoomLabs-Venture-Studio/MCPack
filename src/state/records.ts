@@ -55,6 +55,18 @@ export function carryEvidenceShape(from: StateStore, to: StateStore): StateStore
 export const EVIDENCE_PREFIX = 'evidence/';
 export const OUTBOX_PREFIX = 'outbox/';
 
+/**
+ * Refuse a {@link StateStore.getMany} of a key whose value isn't held in memory: reading it back from disk would give
+ * way between the keys.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function assertStateKeys(keys: readonly string[]): void {
+  if (keys.some((key) => key.startsWith(EVIDENCE_PREFIX) || key.startsWith(OUTBOX_PREFIX))) {
+    throw new Error('MCPack: internal: getMany reads state keys only.');
+  }
+}
+
 /** The all-zero sha384 digest: the chain placeholder until the journal assigns the chain (19-07). */
 export const UNCHAINED: Digest = `sha384:${'0'.repeat(96)}`;
 
@@ -403,6 +415,7 @@ export function mapEvidence(store: StateStore, change: (record: EvidenceRecord) 
     sharing: store.sharing,
     open: () => store.open(),
     get: (key, opts) => store.get(key, opts),
+    getMany: (keys, opts) => store.getMany(keys, opts),
     commit: (batch, opts) => store.commit(stamp(batch), opts),
     scan: (prefix, opts) => store.scan(prefix, opts),
     close: () => store.close(),
@@ -467,6 +480,7 @@ export function withoutEvidence(store: StateStore): StateStore {
     sharing: store.sharing,
     open: () => store.open(),
     get: (key, opts) => store.get(key, opts),
+    getMany: (keys, opts) => store.getMany(keys, opts),
     commit: (batch, opts) => store.commit(strip(batch), opts),
     scan: (prefix, opts) => store.scan(prefix, opts),
     close: () => store.close(),
