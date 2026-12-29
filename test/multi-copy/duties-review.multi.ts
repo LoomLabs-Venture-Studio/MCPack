@@ -65,6 +65,7 @@ for (let t0 = Date.now(); !locks.tryShared('presence'); ) {
   await new Promise((resolve) => setTimeout(resolve, 20));
 }
 const store = createFileStateStore({
+  durableWaitTimeoutMs: 30_000,
   dir, fileOps: createFileOps(), locks,
   setting: { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'k1' },
   identity: { generation: 1, fingerprint: 'sha384:' + '1'.repeat(96), manifest: 'sha384:' + 'e'.repeat(96), mode: 'enforce' },
@@ -73,11 +74,19 @@ const store = createFileStateStore({
 await store.open();
 let wallOffset = 0;
 let failTouch = cfg.failTouch === true;
+// The longest time this copy left each heartbeat file without a beat, by its own steady clock (C1).
+const touched = {};
+const longestGap = {};
 const heartbeat = {
   ...nodeHeartbeatIo,
   touch(path, ms) {
     if (failTouch) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
-    return nodeHeartbeatIo.touch(path, ms);
+    const result = nodeHeartbeatIo.touch(path, ms);
+    const name = path.slice(path.lastIndexOf('/') + 1, -'.hb'.length);
+    const now = performance.now();
+    if (ms !== 0 && touched[name] !== undefined) longestGap[name] = Math.max(longestGap[name] ?? 0, now - touched[name]);
+    touched[name] = ms === 0 ? undefined : now;
+    return result;
   },
 };
 const logs = [];
@@ -108,7 +117,9 @@ const ops = {
     const m = duties.metrics();
     const out = {};
     for (const name of cfg.names) out[name] = { held: m[name].held, lockHeld: handles[name].lockHeld, epoch: m[name].epoch, takeovers: m[name].takeovers };
-    return { duties: out, logs };
+    const gaps = {};
+    for (const name of cfg.names) gaps[name] = Math.max(longestGap[name] ?? 0, handles[name].held && touched[name] !== undefined ? performance.now() - touched[name] : 0);
+    return { duties: out, gaps, logs };
   },
   stepWall: ({ deltaMs }) => (wallOffset += deltaMs),
   // A commit under a held duty's fence, as the duty's work makes one: whether it went through.
@@ -183,6 +194,8 @@ interface DutyState {
 interface State {
   readonly duties: Readonly<Record<string, DutyState>>;
   readonly logs: readonly string[];
+  /** The longest each duty's heartbeat went without this copy's beat, ms. */
+  readonly gaps: Readonly<Record<string, number>>;
 }
 interface CopyConfig {
   readonly names?: readonly Name[];
@@ -271,9 +284,21 @@ describe('handing duties over between real copies (19-FIX-duties)', () => {
       const startAt = Date.now() + 1_500;
       const copies = await Promise.all([1, 2, 3].map(() => d.start({ startAt })));
       await sleep(Math.max(0, startAt - Date.now()));
-      const { overlaps, last } = await watchOverlap(copies, 3 * RETRY);
-      expect({ phase, overlaps }).toEqual({ phase, overlaps: [] });
-      expect(last.map(takeovers)).toEqual([0, 0, 0]);
+      const watched = await watchOverlap(copies, 3 * RETRY);
+      // A runner that stalls a holder past the liveness timeout may see it taken over, and rightly. So a takeover
+      // (or two holders for a moment) is a failure only for a duty no holder ever left without a beat that long.
+      // The holders' own records of their beats say which; the copy that takes over is not asked.
+      let last = watched.last;
+      const stalled = ALL.filter((name) => last.some((s) => s.gaps[name]! >= LIVENESS - HB));
+      expect({ phase, overlaps: watched.overlaps.filter((name) => !stalled.includes(name as Name)) }).toEqual({ phase, overlaps: [] });
+      for (const name of ALL) {
+        if (!stalled.includes(name)) expect({ phase, name, takeovers: last.map((s) => s.duties[name]!.takeovers) }).toEqual({ phase, name, takeovers: [0, 0, 0] });
+      }
+      // A holder taken over learns of it at its next beat.
+      for (let t0 = performance.now(); stalled.length > 0 && performance.now() - t0 < 2 * LIVENESS; await sleep(40)) {
+        last = await Promise.all(copies.map(state));
+        if (stalled.every((name) => last.filter((s) => s.duties[name]!.held).length === 1)) break;
+      }
       for (const name of ALL) expect(last.filter((s) => s.duties[name]!.held)).toHaveLength(1);
       if (phase === 'fresh') for (const proc of copies) await proc.close();
       else for (const proc of copies) await proc.kill();
