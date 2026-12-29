@@ -112,7 +112,7 @@ function harness(variant: Variant = {}): SinkHarness {
     const sink: EvidenceSink = {
       name: variant.name ?? 'memory',
       destination: `memory:${place.storage}`,
-      async write(batch, signal) {
+      async write(batch: readonly EvidenceRecord[], signal) {
         if (signal.aborted && variant.onAborted !== undefined) return variant.onAborted() as { ackedThroughSeq: number };
         if (variant.checksSignal !== false) signal.throwIfAborted();
         if (storage.down && variant.waitsWhileDown === true) {

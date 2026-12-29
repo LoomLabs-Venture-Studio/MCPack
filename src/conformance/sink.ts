@@ -35,6 +35,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { canonicalise } from '../canonical.js';
+import type { EvidenceWireRecord } from '../contracts.js';
 import { DRAIN_BATCH_BYTES } from '../evidence/drain.js';
 import { DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_SINK_TIMEOUT_MS, readEvidenceConfig } from '../evidence/sink.js';
 import type { EvidenceSink } from '../evidence/sink.js';
@@ -695,7 +696,7 @@ async function downRefuses(run: CheckRun, records: readonly EvidenceRecord[]): P
 }
 
 /** A sink's write as a promise: a synchronous throw becomes a rejection. */
-function callSink(sink: EvidenceSink, batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> {
+function callSink(sink: EvidenceSink, batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> {
   try {
     return Promise.resolve(sink.write(batch, signal));
   } catch (error: unknown) {

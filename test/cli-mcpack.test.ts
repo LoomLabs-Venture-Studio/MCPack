@@ -496,6 +496,7 @@ describe('BIN-1: journal verify', () => {
       tail: null,
       damage: null,
       writers: [{ seq: 2, writer: 1, generation: 7, mode: 'enforce', enforcement: null }],
+      unknownPhases: { records: 0, phases: [] },
     });
   });
 
@@ -583,7 +584,7 @@ describe('BIN-1: journal verify', () => {
 
   it('BIN-1: an empty journal, one with no valid batch, a hash switch and counts past a thousand', async () => {
     const empty = await cli(['journal', 'verify', journalDir(new Uint8Array(0)).dir, '--json']);
-    expect(JSON.parse(empty.stdout)).toEqual({ records: 0, batches: 0, seq: null, evidenceSeq: null, settings: [], tail: null, damage: null, writers: [] });
+    expect(JSON.parse(empty.stdout)).toEqual({ records: 0, batches: 0, seq: null, evidenceSeq: null, settings: [], tail: null, damage: null, writers: [], unknownPhases: { records: 0, phases: [] } });
     expect((await cli(['journal', 'verify', journalDir(new Uint8Array(0)).dir])).stdout).toBe('journal: empty\ndamage: none\n');
     const converted = crlf(smallJournal(1, { writer: 10 }).bytes());
     const none = await cli(['journal', 'verify', journalDir(converted).dir]);

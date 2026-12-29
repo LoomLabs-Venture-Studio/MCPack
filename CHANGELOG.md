@@ -14,8 +14,8 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **Data classes and session conditions in the rulebook; types only, not in use yet.** New type `SessionCondition`; `ToolRule` gains `dataClasses`. MCPack's entry points still refuse a rulebook with either, with the unknown-key error ([contracts §3.6](./docs/contracts.md#36-sessions-public-stable)). A rulebook without them has the same policy hash and configuration fingerprint as before.
 - **`ToolRule.denyIf` and `HoldRule.when` are lists of `Condition | SessionCondition` (breaking for types).** Code that reads `arg` or `op` from an entry has to check which it is (`'session' in entry`).
 - **The rule-ID prefix `session` is reserved (breaking).** A rulebook rule ID under `session` (or `session` itself) is now a startup error, and an engine that fires one is malformed (`engine.error`). `RESERVED_RULE_PREFIXES` holds it.
-- **Types for the response hook and sessions; types only, not in use yet.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, which MCPack doesn't set yet. MCPack still drops an engine's `evaluateResponse` and keeps no session ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
-- **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional and MCPack never called it.
+- **Types for the response hook and sessions; types only, not in use yet.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, which MCPack doesn't set yet. MCPack reads each member of `config.riskEngine` once at startup (one that throws when read stops startup with `MCPack: config.riskEngine.<member> could not be read.`), keeps `evaluateResponse` but never calls it, and keeps no session ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
+- **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional and MCPack never called it. An `evaluateResponse` that isn't a function is now refused at startup; it used to be ignored.
 
 ### Enforce mode runs on the durable journal; publishing waits
 
@@ -422,7 +422,7 @@ Phase 18:
 - `MCPack: tool "…" declares reserved argument "plan_handle"; rename it.` (or `"hold_id"`): rename the argument in the tool's schema (in wrap and proxy mode, in the wrapped server or upstream).
 - `MCPack: config.holdPrompt must be 'none' or 'mrtr', but it is …`: use one of the two values, or leave it out.
 - `MCPack: config.holdEvents needs config.keys: …` and `MCPack: config.holdEvents.webhooks need the deployment's webhook key, which signs every delivery: set config.keys.`: configure `keys`.
-- `MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.`: pass a `RiskEngine`.
+- `MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function and, when given, an evaluateResponse function.`: pass a `RiskEngine`.
 - `MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode …`: use verified approver tokens for an HTTP deployment.
 - `MCPack: the developer approver's token file …` (a symlink, not a regular file, a mode other than `600`, or another owner), from `createApproverListener()`: write the token file as the process user with mode `600`.
 - Proxy mode's refusals (`MCPack: proxy mode needs config.upstreams, …`, `MCPack: upstream "…" could not be started (…).` and the others) are listed in [`docs/proxy.md`](./docs/proxy.md#refusals).
@@ -574,6 +574,14 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 - **A dead letter made under a plan can't be run again after the tool server changed,** even once the old one is back: its plan has ended. It can be settled.
 - **A few settlements can stay reserved when a copy shuts down** while another copy keeps writing the same plan, or while the journal's lock or the disk is held up past the shutdown's bound. Usage is never given back twice.
 - **While the journal can't be written, a finished run's result can't be collected,** even one that was on disk before: the check-back answers that the call was approved and is running, until the gate is restarted.
+
+### Phase 21C (in progress): response hook, sessions and the freeze
+
+#### Changed
+
+- **Evidence of a phase that a later version adds is read, kept and passed on.** A record whose `phase` this version doesn't know was damage: startup refused the journal, a running copy stopped, `mcpack journal verify` exited 3 and `verifyEvidenceChain` failed. So no 2.x release could have added a phase. Readers now accept one written as 1 to 32 characters of `a`-`z` and `_`. They check the common fields, the hash over the whole record and both chains, keep every field as stored, and act on none; the record's other fields aren't judged. A phase written any other way is still refused, a record of a known phase is checked in full as before, and MCPack writes only the phases it knows. No release writes a new phase yet. See [docs/contracts.md](./docs/contracts.md#91-the-records-public-stable) §9.1.
+- **A sink's `write` gets `EvidenceWireRecord[]`.** That is `EvidenceRecord`, or an `UnknownPhaseRecord` of a phase this version doesn't know. A sink must store such a record as given. One whose `write` is typed for `EvidenceRecord[]` still compiles; one that leaves the batch's type out and reads a known phase's fields must call the new `isKnownEvidenceRecord` first, and one that leaves it out and passes the batch on, or collects its records, as `EvidenceRecord[]` needs the wider type `EvidenceWireRecord`. Don't filter with `isKnownEvidenceRecord` in a sink: the records left out are lost, though acknowledged.
+- **`mcpack journal verify` says when a journal holds such records:** how many, up to 8 of their phases, and that only their common fields, hashes and links were checked. A discarded batch that holds some says so too, as does `accept-truncation`'s list. The exit code, the discard digest and the output for a journal without them are as before. `--json` gains one key, `unknownPhases`, always present.
 
 ### Phase 22 (in progress): hardening
 
