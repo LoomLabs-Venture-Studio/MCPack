@@ -1,0 +1,197 @@
+name: Release
+
+# Hand a release to npm's staging area (Phase 22, piece 22-3). Pushing a tag
+# v<version> on a commit of main starts it, and nothing else does. It makes
+# nothing public: a staged package is installable only after a maintainer
+# approves it on npmjs.com with two-factor sign-in.
+#
+# - build: checks the tag, the versions and the release guard, builds and packs.
+# - rehearse: runs scripts/release-check.mjs on those tarballs.
+# - stage: the one job with an identity at npm. It checks nothing out, installs
+#   nothing and runs no code of ours or of a dependency: it compares the
+#   tarballs with the build job's checksums and uploads them.
+#
+# npm trusts this file by its name and the environment's name, so renaming
+# either breaks releases. These checks bind only a tag on a commit that holds
+# this file as main does; the rules on tags and on the environment `npm`, and
+# the approval on npm, cover the rest. Setup, steps and failures:
+# .planning/phases/22-hardening-docs-and-release/22-NPM-RELEASE.md
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions: {}
+
+# One release at a time; a second one waits.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# Named, so that bash also stops when a command inside a pipe fails.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: check the tag, build and pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      dist_tag: ${{ steps.tag.outputs.dist_tag }}
+      files: ${{ steps.tag.outputs.files }}
+      sums: ${{ steps.pack.outputs.sums }}
+    steps:
+      # The whole history, to see whether the commit is on main.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.13.0
+          package-manager-cache: false
+
+      - name: Check the tag, the commit and the versions
+        id: tag
+        run: node scripts/release-tag.mjs >> "$GITHUB_OUTPUT"
+
+      - name: Release guard
+        run: node scripts/release-guard.mjs
+
+      # No install script runs. The adapter has no lockfile, but only its
+      # packages' types are read: the compiler is the locked one of the root.
+      - name: Install without scripts
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm install --prefix packages/mcpack-embeddings --ignore-scripts --no-package-lock --no-audit --no-fund --legacy-peer-deps
+
+      - name: Build and pack
+        id: pack
+        run: |
+          mkdir release
+          for folder in . packages/mcpack-oidc packages/mcpack-embeddings; do
+            node_modules/.bin/tsc -p "$folder"
+            npm pack "./$folder" --ignore-scripts --silent --pack-destination release
+          done
+          cd release
+          sums=$(sha256sum -- *.tgz)
+          echo "$sums"
+          { echo 'sums<<END_OF_SUMS'; echo "$sums"; echo 'END_OF_SUMS'; } >> "$GITHUB_OUTPUT"
+
+      - name: Hand over the tarballs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/*.tgz
+          if-no-files-found: error
+
+  rehearse:
+    name: rehearse with the tarballs
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.13.0
+          package-manager-cache: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the docs tools
+        run: pip install -r scripts/docs-requirements.txt
+
+      - name: Get the tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      # A pre-release may still say "in progress"; a final version may not.
+      - name: Rehearse
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          (cd release && sha256sum --check --strict <<< "$SUMS")
+          ready=(--release "$VERSION")
+          if [ "$PRERELEASE" = true ]; then ready=(); fi
+          node scripts/release-check.mjs --from release --sdk both --docs "${ready[@]}"
+
+  stage:
+    name: stage on npm
+    needs: [build, rehearse]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      id-token: write
+    steps:
+      - name: Get the tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Compare them with the build job's checksums
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: cd release && sha256sum --check --strict <<< "$SUMS"
+
+      # Staging needs npm 11.15 and Node 22.14 or later. This Node brings npm
+      # 11.21.3, so nothing is installed from npm here. The checksum is the one
+      # in https://nodejs.org/dist/v24.24.0/SHASUMS256.txt: change both together.
+      - name: Get Node and its npm
+        env:
+          NODE: node-v24.24.0-linux-x64
+          NODE_SHA256: e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output node.tar.xz "https://nodejs.org/dist/v24.24.0/$NODE.tar.xz"
+          sha256sum --check --strict <<< "$NODE_SHA256  node.tar.xz"
+          tar -xJf node.tar.xz
+          echo "$RUNNER_TEMP/$NODE/bin" >> "$GITHUB_PATH"
+
+      # One failed upload doesn't stop the others: on a second run of the same
+      # tag, npm refuses what is staged already and takes what is missing.
+      - name: Stage
+        env:
+          FILES: ${{ needs.build.outputs.files }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+        run: |
+          read -ra files <<< "$FILES"
+          failed=0
+          for file in "${files[@]}"; do
+            if npm stage publish "./release/$file" --tag "$DIST_TAG" --access public --provenance --ignore-scripts --registry https://registry.npmjs.org/; then
+              result='staged, waiting for approval'
+            else
+              result='NOT staged, see the log'
+              failed=1
+            fi
+            read -r shasum _ < <(sha1sum "release/$file")
+            echo "- \`$file\` ($DIST_TAG): $result. SHASUM \`$shasum\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$failed"
