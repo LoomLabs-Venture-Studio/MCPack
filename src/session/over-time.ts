@@ -115,13 +115,26 @@ export async function hasSessions(store: StateStore): Promise<boolean> {
   return false;
 }
 
+/** A clock reset that changes more sessions than this says so first. */
+const MANY_SESSIONS = 1_000;
+
+/**
+ * The operator line before a clock reset that changes many sessions **[DOCUMENTED]**: each batch waits for the disk, so
+ * the start takes longer than the operator is used to.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function manySessionsLine(count: number): string {
+  return `MCPack: the clock reset lowers or deletes ${count} sessions before the gate starts, which can take a while. If this start is stopped, the next one goes on from there.`;
+}
+
 /**
  * The sessions' part of a clock reset ({@link lowerSession}): those that had ended at the old mark are deleted, every
  * other one is lowered. Every stored answer has to be lowered before.
  *
  * @since v2.0 (Phase 21)
  */
-export async function lowerSessions(store: StateStore, at: ClockLowering, guard: ResetGuard): Promise<void> {
+export async function lowerSessions(store: StateStore, at: ClockLowering, guard: ResetGuard, log?: (line: string) => void): Promise<void> {
   const changes: Change[] = [];
   for await (const [key, { value, version }] of store.scan(SESSION_PREFIX, { fresh: true })) {
     const record = parseSession(value);
@@ -129,6 +142,7 @@ export async function lowerSessions(store: StateStore, at: ClockLowering, guard:
     const lowered = lowerSession(record, at);
     if (lowered !== record) changes.push({ expect: { [key]: version }, put: { [key]: lowered } });
   }
+  if (changes.length > MANY_SESSIONS) log?.(manySessionsLine(changes.length));
   await writeAtReset(store, changes, guard);
 }
 

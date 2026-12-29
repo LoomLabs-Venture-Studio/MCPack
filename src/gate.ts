@@ -443,8 +443,9 @@ export interface Gate {
    * answer is lowered ({@link lowerAnswers}), and after that every session
    * ({@link lowerSessions}), so a start that stops in between never leaves an
    * answer that outlives its session. Rejects when the journal refuses that.
+   * `log`: the operator's, for a reset that takes long.
    */
-  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
+  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number }; readonly log?: (line: string) => void }): Promise<number>;
   /**
    * Internal (21A-16b; contracts draft 4, A-26; 21B draft §5.5): the startup pass ({@link runLegacyPass}), run once the
    * journal is open and before serving. Ends every hold and plan made for another tool server or credential
@@ -1674,7 +1675,7 @@ export function createGate(opts: GateOptions): Gate {
         });
       });
     },
-    async expireAtMark({ mark, to, guard }) {
+    async expireAtMark({ mark, to, guard, log }) {
       // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
       const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
       // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07). Without
@@ -1685,7 +1686,7 @@ export function createGate(opts: GateOptions): Gate {
       const expired = report.expired + (await expirePlansAtReset(guarded, { mark, to }));
       if (await hasSessions(store)) {
         await lowerAnswers(store, { mark, to }, guard);
-        await lowerSessions(store, { mark, to }, guard);
+        await lowerSessions(store, { mark, to }, guard, log);
       }
       return expired;
     },

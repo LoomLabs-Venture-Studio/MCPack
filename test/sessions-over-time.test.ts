@@ -24,7 +24,7 @@ import type { LoadedKeyRing } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { applyClockReset, clockResetRefusal, startAssembled } from '../src/serve.js';
 import type { Assembled, JournalIo, JournalSetup, JournalSlot } from '../src/serve.js';
-import { lowerSessions, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, writeAtReset } from '../src/session/over-time.js';
+import { lowerSessions, manySessionsLine, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, writeAtReset } from '../src/session/over-time.js';
 import { emptySession, lowerSession, MARK_MS, mergeSession, sessionEnded, sessionEndsAt } from '../src/session/record.js';
 import type { SessionRecord } from '../src/session/record.js';
 import { joinSession, readSession, SESSION_PREFIX, sessionNames } from '../src/session/store.js';
@@ -299,6 +299,16 @@ describe('SS-9: what a clock reset does to one record', () => {
     let left = 0;
     for await (const [, { value }] of memory.scan(SESSION_PREFIX)) if ((value as SessionRecord).reset === undefined) left += 1;
     expect(left).toBe(6);
+    // Many sessions: the operator is told before the first batch.
+    const many = createMemoryStateStore();
+    await many.commit(put([['ask', 1], ...Array.from({ length: 1_001 }, (_, i) => [keyOf(`p-${i}`), session(mark, nameOf(`p-${i}`))] as const)]));
+    const seen: unknown[] = [];
+    const told = watched(many, () => void seen.push('batch'));
+    await lowerSessions(told.store, { mark, to }, { key: 'ask', version: (await many.get('ask'))!.version }, (line) => seen.push(line));
+    expect(seen.slice(0, 2)).toEqual([manySessionsLine(1_001), 'batch']);
+    await many.commit(put([[keyOf('p-0'), null]]));
+    await lowerSessions(many, { mark: mark + 1, to: mark }, { key: 'ask', version: (await many.get('ask'))!.version }, (line) => seen.push(line));
+    expect(seen.filter((line) => line !== 'batch')).toHaveLength(1);
     const change = { expect: {}, put: { x: 1 } };
     await writeAtReset(watched(memory, () => ({ ok: false, conflict: 'durable_timeout' })).store, [change], guard);
     await expect(writeAtReset(watched(memory, () => ({ ok: false, conflict: 'superseded' })).store, [change], guard)).rejects.toThrow('the journal refused a batch of sessions or stored answers: superseded');

@@ -2498,11 +2498,12 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
   const to = found.value.requestedAt;
   const guard = { key: CLOCK_RESET_KEY, version: found.version };
   const dir = journal.config.dir;
+  const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
   let expired: number;
   try {
-    expired = await assembled.gate.expireAtMark({ mark, to, guard });
+    expired = await assembled.gate.expireAtMark({ mark, to, guard, log });
   } catch (error: unknown) {
-    throw new Error(clockResetRefusal(dir, `couldn't be completed (the journal failed while plans and holds were expired at the old time: ${failureText(error)})`), {
+    throw new Error(clockResetRefusal(dir, `couldn't be completed (the journal failed while plans and holds, stored answers or sessions were lowered: ${failureText(error)})`), {
       cause: error,
     });
   }
@@ -2532,7 +2533,6 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
     committed = await late;
   }
   if (committed.ok) {
-    const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
     log(clockResetLine(mark, wall, expired));
     // CTO decision 2: what was created during the jump keeps its later expiry; the operator gets the list.
     const warning = clockJumpWarning(wall, Math.max(0, mark - wall), await assembled.gate.openCreatedAfter(wall));

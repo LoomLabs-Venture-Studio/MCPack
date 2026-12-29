@@ -1002,8 +1002,8 @@ describe('applyClockReset: what it leaves alone, and what it refuses', () => {
     expect((recorded?.cause as Error).message).toBe('MCPack: the journal failed: fsync EIO.');
     const gate = { ...a.assembled.gate, expireAtMark: () => Promise.reject('the disk is gone') };
     await expect(applyClockReset({ ...a.assembled, gate }, a.assembled.journal!, failing)).rejects.toThrow(
-      `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be completed (the journal failed while plans and holds were expired ` +
-        `at the old time: the disk is gone), so the gate won't start. Check the journal with mcpack journal verify ${d.dir}, then start again.`,
+      `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be completed (the journal failed while plans and holds, stored answers ` +
+        `or sessions were lowered: the disk is gone), so the gate won't start. Check the journal with mcpack journal verify ${d.dir}, then start again.`,
     );
   });
 
