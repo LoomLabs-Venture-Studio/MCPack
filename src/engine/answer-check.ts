@@ -41,6 +41,8 @@ export interface AnswerChecker {
   metrics(): NonNullable<MCPackMetrics['responses']>;
   /** The end of shutdown's step 2: a check that runs ends as `response_timeout`, and so does every later one, without the hook. */
   endChecks(): void;
+  /** Resolves once every answer checked before this moment, or being checked, is settled: given, or withheld. */
+  settled(): Promise<void>;
 }
 
 /** @since v2.0 (Phase 21) */
@@ -61,6 +63,8 @@ export function createAnswerCheck({ engine, sessionNow, log }: AnswerCheckOption
   /** The checks that run, each by what ends it. */
   const running = new Set<() => void>();
   let ended = false;
+  /** The settlements of the answers that are checked, from the check on. */
+  const settling = new Set<Promise<void>>();
 
   const checkOnce = async (hook: RespondingEngine, call: StagedCall, copy: CallToolResult | undefined): Promise<ResponseCheck> => {
     if (call.context === undefined) return uncheckedAnswer('response_skipped');
@@ -90,9 +94,11 @@ export function createAnswerCheck({ engine, sessionNow, log }: AnswerCheckOption
     check:
       engine === undefined
         ? undefined
-        : (call: StagedCall, result: CallToolResult) => {
+        : (call: StagedCall, result: CallToolResult, settled: Promise<void>) => {
             // MCPack's own answers, known by identity. Nobody else holds them, so they need no copy.
             if (isNoAnswer(result) || isWithheld(result)) return undefined;
+            settling.add(settled);
+            void settled.then(() => settling.delete(settled));
             // Taken at once, before the tool's code runs again. A copy that isn't a tool's answer any more is none.
             const copy = copyAnswer(result);
             return checkAndCount(engine, call, result, isCallToolResult(copy) ? copy : undefined);
@@ -115,5 +121,6 @@ export function createAnswerCheck({ engine, sessionNow, log }: AnswerCheckOption
       ended = true;
       for (const stop of [...running]) stop();
     },
+    settled: async () => void (await Promise.all(settling)),
   });
 }

@@ -23,6 +23,7 @@ import type { Principal, ResponseOutput, RiskEngine } from '../src/contracts.js'
 import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { dutyLockName, heartbeatFile } from '../src/journal/duties.js';
+import type { LockProvider } from '../src/journal/locks.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
@@ -1217,12 +1218,58 @@ describe('SS-12: destroy() and a direct call whose answer is being checked', () 
     const d = await deployment({ engine });
     const answer = call(d, 'ping');
     await vi.waitFor(() => expect(state.runs).toBe(1));
-    await d.started.handle.destroy({ timeoutMs });
+    const destroying = d.started.handle.destroy({ timeoutMs });
+    // Without a step 2 the check ends at once, not when the hook's own second is over.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(state.aborted).toBe(timeoutMs === 0);
+    await destroying;
     expect(state.aborted).toBe(true);
     expect(textOf(await answer)).toBe('done');
     expect(await settledAs(d)).toEqual([['quota.completed', 'response.timeout']]);
     expect(d.started.handle.metrics().responses).toEqual({ checked: 0, unscreened: 1, withheldFailed: 0, withheldSlow: 0 });
   });
+
+  /**
+   * A copy whose `count` answers of one person are being checked, beside another copy that holds the duties: then no
+   * duty's release keeps this one's journal open while the settlements take their turns (QA of PR #80, finding 1).
+   */
+  const besideAnother = async (count: number, boundMs: number, locksOf = (locks: LockProvider): LockProvider => locks) => {
+    const table = lockTable();
+    const { state, engine } = checking();
+    const journalConfig = { durableWaitTimeoutMs: boundMs };
+    const other = await deployment({ engine, journalConfig, journalIo: { locks: table.provider() } });
+    await vi.waitFor(() => expect(Object.values(other.started.handle.metrics().duties!).filter((duty) => duty.held).length).toBeGreaterThanOrEqual(3), { timeout: 30_000 });
+    const d = await deployment({ engine, journalConfig, root: other.root, keys: other.keys, journalIo: { locks: locksOf(table.provider()) } });
+    const answers = Array.from({ length: count }, (_, n) => call(d, 'ping', { n }));
+    await vi.waitFor(() => expect(state.runs).toBe(count), { timeout: 30_000 });
+    return { d, answers };
+  };
+
+  it.each([
+    [2, 0], [2, 100], [2, 1_000],
+    [12, 0], [12, 100], [12, 1_000],
+  ])('%i answers of one person whose hooks hang: each is marked, on disk and given (timeoutMs %i)', async (count, timeoutMs) => {
+    // The bound has room for a slow runner.
+    const { d, answers } = await besideAnother(count, 30_000);
+    await d.started.handle.destroy({ timeoutMs });
+    expect((await Promise.all(answers)).map(textOf)).toEqual(answers.map(() => 'done'));
+    expect(await settledAs(d)).toEqual(answers.map(() => ['quota.completed', 'response.timeout']));
+    expect(d.started.handle.metrics().responses).toEqual({ checked: 0, unscreened: count, withheldFailed: 0, withheldSlow: 0 });
+  }, 90_000);
+
+  it.each([[0], [1_000]])("settlements that can't land are waited for inside the journal's own bound, then withheld (timeoutMs %i)", async (timeoutMs) => {
+    let cut = false;
+    const bound = 4_000;
+    const { d, answers } = await besideAnother(12, bound, (locks) => ({ ...locks, tryExclusive: (name) => !(cut && name === 'write') && locks.tryExclusive(name) }));
+    cut = true;
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs });
+    // D plus the journal's bound once, not twice, plus 2 s for a loaded machine.
+    expect(performance.now() - t0).toBeLessThan(timeoutMs + bound + 2_000);
+    for (const answer of await Promise.all(answers)) expect(textOf(answer)).toMatch(WITHHELD);
+    expect(await settledAs(d)).toEqual([]);
+    expect(d.started.handle.metrics().responses).toEqual({ checked: 0, unscreened: 12, withheldFailed: 12, withheldSlow: 0 });
+  }, 60_000);
 
   it.each([[false], [true]])('an answer that comes after step 2 is marked without running the hook; once the journal is closed it is withheld (journal: %s)', async (journal) => {
     const { state, engine } = checking();

@@ -537,6 +537,11 @@ export interface Gate {
   outcomesIdle(): Promise<void>;
   /** Internal (21C contracts §6.5): the end of shutdown's step 2: a response hook still running is aborted, its answer marked. */
   endChecks(): void;
+  /**
+   * Internal (21C contracts §6.5): resolves once every answer the hook was asked about before this moment is settled: on
+   * disk and given, or withheld. At once when no answer is checked.
+   */
+  checksSettled(): Promise<void>;
   /** Internal: `metrics().responses`; undefined when sessions aren't in use. */
   readonly responseMetrics: AnswerChecker['metrics'] | undefined;
 }
@@ -1770,6 +1775,7 @@ export function createGate(opts: GateOptions): Gate {
     },
     outcomesIdle: () => outcomes.idle(),
     endChecks: () => answers?.endChecks(),
+    checksSettled: async () => answers?.settled(),
     responseMetrics: answers?.metrics,
   };
 }

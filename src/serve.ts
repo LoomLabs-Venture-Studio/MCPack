@@ -1725,13 +1725,17 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * the journal's bound, holds under a double fault); when that is spent it stops
  * waiting for its write lock, fails what is queued and returns, as its own
  * bound does.
+ *
+ * `checked` (21C contracts §6.5) is waited for in the same way: the settlements of the answers the response hook was
+ * asked about. Those of one person take turns, so at the end of step 2 most of them aren't queued yet, and a closed store
+ * takes no more. With D = 0 nothing else waits for them. What isn't settled when the bound is over is withheld.
  */
-async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = []): Promise<void> {
+async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = [], checked?: Promise<void>): Promise<void> {
   const closeBy = performance.now() + boundMs;
   const clockRecords = slot.settleClock?.();
   // 20-RV-10: the drain duty's release and step 1's duty stops are waited for first, so the release can still read the
   // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
-  await within(closeBy, Promise.all([released, ...stops]));
+  await within(closeBy, Promise.all([released, checked, ...stops]));
   // One deadline for step 8: the store closes in the time left, then stops waiting, as its own bound does.
   await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
   await clockRecords;
@@ -1771,7 +1775,8 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
   let idle = false;
   if (timeoutMs > 0) await step(c, 'waiting for the work in flight', async () => void (idle = await within(runsBy, workIdle(c))));
-  // A response hook that still runs ends here, and its answer is settled as unchecked (21C contracts §6.5).
+  // A response hook that still runs ends here, and its answer is settled as unchecked (21C contracts §6.5). Step 8 waits
+  // for those settlements, inside the journal's bound.
   c.gate.endChecks();
   // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink. The
   // final drain owns its deadline (20-RV-4): it sends until then, and commits the position of a write the sink
@@ -1813,7 +1818,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
   const closeBy = performance.now() + (c.journalBoundMs ?? 0);
   await Promise.all([
-    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops)),
+    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops, c.gate.checksSettled())),
     late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);

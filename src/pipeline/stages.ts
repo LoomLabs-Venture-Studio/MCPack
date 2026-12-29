@@ -1357,9 +1357,9 @@ export function dispatchReserved(
       clearTimeout(timer);
       throw error;
     }
-    const answered = running.then(
+    const answered: Promise<unknown> = running.then(
       (result) => {
-        if (!decided) return decide(check?.(staged, result) ?? { kind: 'result', result });
+        if (!decided) return decide(check?.(staged, result, handled) ?? { kind: 'result', result });
         // A result after the timeout still settles; settle never rejects. The failure the backend made from this
         // timeout's own abort is no answer from the tool: dropped, as a rejection is (20-FIX-2).
         return isNoAnswer(result) ? undefined : reserved.settle({ kind: 'late', result });
@@ -1368,7 +1368,7 @@ export function dispatchReserved(
     );
     // Handed over at dispatch, so no waiter sees the backend answer before its settlement is registered. A settle that
     // rejects (an unreserved call's thrown error) has already rejected the call itself.
-    const handled = answered.then(noop, noop);
+    const handled: Promise<void> = answered.then(noop, noop);
     track?.(handled, outcome);
   });
 }
@@ -1376,10 +1376,11 @@ export function dispatchReserved(
 /**
  * Checks a tool's answer before it is settled, and gives the settlement: the copy that is recorded and returned, and what
  * was found. It never throws or rejects. Undefined for an answer that isn't checked: it is settled as it is, at once.
+ * `settled` resolves, and never rejects, once the settlement is over and the caller has an answer.
  *
  * @since v2.0 (Phase 21)
  */
-export type AnswerCheck = (call: StagedCall, result: CallToolResult) => Promise<Settlement> | undefined;
+export type AnswerCheck = (call: StagedCall, result: CallToolResult, settled: Promise<void>) => Promise<Settlement> | undefined;
 
 const noop = (): void => undefined;
 
