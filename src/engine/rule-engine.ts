@@ -7,8 +7,9 @@
  * @since v2.0 (Phase 18)
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
+import type { SessionView } from '../contracts.js';
 import { evaluateCondition, readMeasure } from '../rulebook/target.js';
-import type { NormalisedRulebook } from '../rulebook/types.js';
+import type { NormalisedRulebook, SessionCondition } from '../rulebook/types.js';
 import type { CallContext, Decision, RiskEngine, RuleHit } from './risk-engine.js';
 
 /** Name and version the reference engine reports. */
@@ -71,6 +72,18 @@ export function engineHitsOf(decision: Decision): EngineHits | undefined {
 }
 
 /**
+ * Whether a session condition holds, from the session without this call. A `reached` class that didn't fit counts
+ * as reached. A rulebook with such a condition puts sessions in use, so a context without one is a fault: it holds,
+ * as conditions fail closed.
+ */
+function sessionHolds(condition: SessionCondition, session: SessionView | undefined): boolean {
+  if (session === undefined) return true;
+  return condition.session === 'reached'
+    ? session.dataClassesFull || session.dataClasses.includes(condition.dataClass)
+    : session.unscreened.length > 0;
+}
+
+/**
  * A `RiskEngine` over a normalised rulebook. For a call:
  *
  * 1. a tool with no rulebook entry, or a missing measure argument → deny;
@@ -118,15 +131,17 @@ export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
       const measure = readMeasure(rule, ctx.args);
       if (measure === undefined) return decide(ctx, 'deny', [{ id: 'measure.missing', severity: 'critical' }]);
 
+      const holds = (c: (typeof rule.denyIf)[number]): boolean =>
+        'session' in c ? sessionHolds(c, ctx.session) : evaluateCondition(c, ctx.args, rule.target);
       const denied = rule.denyIf
-        .filter((c) => evaluateCondition(c, ctx.args, rule.target))
+        .filter(holds)
         .map((c): RuleHit => ({ id: c.id, severity: 'critical' }));
       if (denied.length > 0) return decide(ctx, 'deny', denied);
 
       const hold = rule.hold;
       if (hold === undefined) return decide(ctx, 'allow', []);
       const hits: RuleHit[] = hold.when
-        .filter((c) => evaluateCondition(c, ctx.args, rule.target))
+        .filter(holds)
         .map((c) => ({ id: c.id, severity: 'high' }));
       const threshold = hold.approvalThreshold;
       if (threshold !== undefined) {

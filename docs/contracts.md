@@ -43,15 +43,16 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. Phase 21B (remote tool servers) and Phase 21C (the response hook) are not. These are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
 
-1. **`RiskEngine.evaluateResponse`** and its context: a `ResponseContext` with a bounded projection of the result, its timeout and throw rules, the per-principal drift score and "reach" on `CallContext`, and data-class labels on tool rules. 21C builds it.
-2. **The cross-tool-rules adapter's** name and shape. 21C.
-3. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
+1. **The cross-tool-rules adapter's** name and shape. 21C.
+2. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
 
 Three items that stood here before 21A are settled by it:
 
 - **Watch-mode evidence.** A watch record shows "enforce would have refused or held this" with `wouldBe` and `cumulativeSkipped` (§9.10). D9 refuses a call in watch mode as in enforce mode, so there is no watch-branch `gap` record (§9.8). Watch mode charges no quota (§9.10, `docs/watch-mode.md`).
 - **The separate-OS-user check's report.** The check, its report lines, its writer-record field and its metric are in §13.4.
 - **What a record's `argHash` covers.** One form for every record of a held call (§9.1).
+
+The hook (§3.5), the session (§3.6) and the rulebook's data classes and session conditions (§3.6) are settled: their types are stated there and marked [PUBLIC, STABLE]. Sessions are per person (`userKey`).
 
 The conformance suite is versioned (§14.1). Phase 21C raises its version when it adds checks for the response hook.
 
@@ -62,7 +63,10 @@ The conformance suite is versioned (§14.1). Phase 21C raises its version when i
 | `Principal`, `VerifiedToken`, `IdentityResolver`, `PersonResolver`, `RoleMapping`, `DelegationHop` | [PUBLIC, STABLE] | Types, `@llvs/mcpack` | §2 |
 | The identity limits and the checks on principals | [PUBLIC, STABLE]; operator lines [DOCUMENTED] | `PERSISTED_LIMITS` (in `src/contracts.ts`, not exported; its values are part of the contract) | §2.3, §2.4 |
 | `GateMode` | [PUBLIC, STABLE] | Type, `@llvs/mcpack` | §3 |
-| `RiskEngine` and its types (`Outcome`, `Severity`, `RuleHit`, `Decision`, `CallContext`) | [PUBLIC, STABLE]; `evaluateResponse` [PROVISIONAL] | Types, `@llvs/mcpack` | §3 |
+| `RiskEngine` and its types (`Outcome`, `Severity`, `RuleHit`, `Decision`, `CallContext`) | [PUBLIC, STABLE] | Types, `@llvs/mcpack` | §3 |
+| The response hook: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `RESPONSE_TIMEOUT_MS` | [PUBLIC, STABLE]; numbers of the limits [DOCUMENTED] | Types and a value, `@llvs/mcpack` | §3.5 |
+| Sessions: `SessionView`, `UnscreenedMark`, `UnscreenedReason`, `SESSION_IDLE_MS` | [PUBLIC, STABLE]; numbers of names, the wait and its texts [DOCUMENTED] | Types and a value, `@llvs/mcpack` | §3.6 |
+| Data classes and session conditions: `SessionCondition`, `ToolRule.dataClasses` | [PUBLIC, STABLE]; the startup refusals [DOCUMENTED] | Types, `@llvs/mcpack` | §3.6 |
 | `RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS` | [PUBLIC, STABLE] | Values, `@llvs/mcpack` | §3.4 |
 | `RESERVED_TOOLS`, `CallToolArguments`, reserved arguments, refusal texts | [PUBLIC, STABLE]; prose [DOCUMENTED] | `CallToolArguments` type, `@llvs/mcpack`; `RESERVED_TOOLS` in `src/contracts.ts` | §4 |
 | `Limits`, `PlanView`, `PlanRequest`, `PlanContext` | [PUBLIC, STABLE] | Types, `@llvs/mcpack` | §5 |
@@ -302,14 +306,14 @@ A caller record is at most `recordBytes` (16,384, inclusive), measured as the jo
 
 ## 3. The pipeline and the risk engine
 
-Every `tools/call`, direct or through `call_tool`, runs ADR-003 §1's nine stages in order, and the first refusal decides. Refusals are fixed texts with a fresh decision ID (§4.2). A risk engine runs only for a call that passed the role check, the static hard rules and the plan checks (rule 11 below). With a rulebook and no configured engine, the built-in rule engine runs; it is the reference engine of the conformance suite (§14).
+Every `tools/call`, direct or through `call_tool`, runs ADR-003 §1's nine stages in order, and the first refusal decides. Refusals are fixed texts with a fresh decision ID (§4.2). A risk engine's `evaluateCall` runs only for a call that passed the role check, the static hard rules and the plan checks (rule 11 below); its response hook runs on the answers §3.5 names. With a rulebook and no configured engine, the built-in rule engine runs; it is the reference engine of the conformance suite (§14).
 
 <!-- contract -->
 ```ts
 export type GateMode = 'enforce' | 'watch';
 ```
 
-### 3.1 The engine's types **[PUBLIC, STABLE]**, `evaluateResponse` **[PROVISIONAL]**
+### 3.1 The engine's types **[PUBLIC, STABLE]**
 
 `CallContext.principal` carries `quotaKey` (§2.2). Where ADR-004 v0 differs from these types (`Limits.measure`, `CallContext.target[]`, `usedInWindow`), v1 is the code. The views an engine reads about plans are in §5.
 
@@ -367,6 +371,8 @@ export interface CallContext {
   readonly policyHash: Digest;
   readonly mode: GateMode;
   readonly now: number;
+  /** The person's session (docs/contracts.md §3.6), without this call. Absent when the deployment uses no sessions. */
+  readonly session?: SessionView;
 }
 
 /**
@@ -382,13 +388,8 @@ export interface RiskEngine {
   readonly version: string;
   evaluateCall(ctx: CallContext, signal: AbortSignal): Decision | Promise<Decision>;
   evaluatePlan?(ctx: PlanContext, signal: AbortSignal): Decision | Promise<Decision>;
-  /** [PROVISIONAL] (docs/contracts.md §0.4), expected to change: response detectors may only raise a score. */
-  evaluateResponse?(
-    ctx: CallContext & { readonly result: unknown },
-    signal: AbortSignal,
-  ):
-    | { readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit[] }
-    | Promise<{ readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit[] }>;
+  /** Optional. Looks at a tool's answer before it is returned (docs/contracts.md §3.5). It has RESPONSE_TIMEOUT_MS, and never blocks the answer. @since v2.0 (Phase 21) */
+  evaluateResponse?(ctx: ResponseContext, signal: AbortSignal): ResponseOutput | Promise<ResponseOutput>;
 }
 ```
 
@@ -410,7 +411,7 @@ export interface RiskEngine {
    - An engine must not read the wall clock (`Date.now`, `new Date()`) or keep state between calls that changes a decision. It may read `ctx.now`.
    - Why it matters: a run on approval evaluates the stored request again (§3.2).
 2. **Read-only input.** An engine must not change the context. Core may pass deep-frozen objects; the suite does (§14.4 D1).
-3. **Time limit: 5,000 ms** (§3.2). An engine should stop work when `signal` aborts.
+3. **Time limit: 5,000 ms** (§3.2). An engine should stop work when `signal` aborts. The limit is cooperative: the engine runs in the gate's process, and code that never yields holds the whole gate, its timers and its shutdown, until it returns. The same holds for the response hook (§3.5).
 4. **Throws and malformed output fail closed** (`engine.error`). Well-formed means:
    - `outcome` is `allow`, `deny` or `hold`.
    - `rulesFired` is an array of `{ id, severity?, detail? }`:
@@ -436,7 +437,7 @@ export interface RiskEngine {
 8. **Reserved rule IDs** (§3.4).
 9. **`detail` and `hold.reason` are dropped in 2.0.** Neither reaches evidence nor the wire: caller records carry rule IDs only. Their caps keep a later release free to store them.
 10. **`evaluatePlan` is optional.** Without it, a plan passes the engine. With it, the same rules apply.
-11. **The engine runs only for a call that passed** the role check, the static hard rules and the plan checks (ADR-003 §1).
+11. **`evaluateCall` runs only for a call that passed** the role check, the static hard rules and the plan checks (ADR-003 §1). The response hook runs on every answer §3.5 names.
 
 ### 3.4 Reserved rule IDs **[PUBLIC, STABLE]**
 
@@ -453,7 +454,7 @@ Core's own rule IDs sit under fixed prefixes, so evidence can tell them from an 
  * malformed (`engine.error`); a rulebook rule ID under one is a startup error. Until 2.0.0 the rule-ID catalogue's audit
  * may add or remove entries. From 2.0.0 entries are only added, never removed, and a new one is named in the CHANGELOG.
  */
-export const RESERVED_RULE_PREFIXES = Object.freeze(['approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold', 'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema', 'settlement', 'target', 'tool', 'watch'] as const);
+export const RESERVED_RULE_PREFIXES = Object.freeze(['approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold', 'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema', 'session', 'settlement', 'target', 'tool', 'watch'] as const);
 
 /**
  * MCPack's own rule IDs without a prefix (docs/contracts.md §3.4). A configured engine's rule ID equal to one is
@@ -463,11 +464,238 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 ```
 
 - `call_tool` is its own prefix: core writes `call_tool.shape`, and neither `call` nor `tool` matches it.
-- `watch` and `response` are reserved for Phase 21's watch mode and response hook. Core writes neither yet: a watch record says what enforce mode would have done in `wouldBe` (§9.10), with no `watch.*` rule ID.
+- `watch`, `response` and `session` are reserved for Phase 21's watch mode, response hook and sessions. Core writes no ID under them yet: a watch record says what enforce mode would have done in `wouldBe` (§9.10), with no `watch.*` rule ID.
 - **How the lists change.** From 2.0.0 entries are only added, never removed. Core puts a new rule ID under an existing prefix where it can. A new prefix is named in the CHANGELOG, because an engine rule ID under it becomes malformed.
 - **Put your engine's rule IDs under a prefix of your own,** such as its name.
 - **The built-in rule engine** is core's own and isn't checked.
 - **Rulebook IDs.** A rulebook condition ID (`denyIf`, `hold.when`) or rolling-cap ID under a reserved prefix, equal to one, or equal to a reserved ID is a startup error. The check changes rulebook validation, not the policy hash of any valid rulebook.
+
+### 3.5 The response hook **[PUBLIC, STABLE]**
+
+**Not in use yet.** This build has the types only. MCPack doesn't call `evaluateResponse`, and drops it from a configured engine at startup. The rest of this section says what 2.0 will do.
+
+A risk engine with `evaluateResponse` (a detector) looks at a tool's answer after the call ran. It can only raise a score.
+
+<!-- contract -->
+```ts
+/** One content part of a tool's answer as a detector sees it: text cut short, binary data described, never copied. @since v2.0 (Phase 21) */
+export interface ProjectedPart {
+  /** The part's `type`, when it is a short word of [a-z0-9_-] (docs/contracts.md §3.5); otherwise 'unknown'. */
+  readonly type: string;
+  /** UTF-8 bytes of the whole text; the size of base64 data (docs/contracts.md §3.5); 0 for a link or an unknown type. */
+  readonly bytes: number;
+  /** A text part's or embedded resource's text, cut between code points when long (docs/contracts.md §3.5). */
+  readonly text?: string;
+  /** Left out when too long (docs/contracts.md §3.5). */
+  readonly mimeType?: string;
+  /** A resource's or link's URI; left out when too long (docs/contracts.md §3.5). */
+  readonly uri?: string;
+}
+
+/** A bounded, frozen copy of a tool's answer (docs/contracts.md §3.5). The answer itself never reaches an engine. @since v2.0 (Phase 21) */
+export interface ResultProjection {
+  readonly isError: boolean;
+  /** The first parts, in order (docs/contracts.md §3.5). */
+  readonly parts: readonly ProjectedPart[];
+  /** How many parts the answer had. */
+  readonly partCount: number;
+  /** A copy of `structuredContent`, cut (docs/contracts.md §3.5). */
+  readonly structured?: unknown;
+  /** The answer's `_meta` as the caller receives it (docs/contracts.md §4.5), cut the same way. */
+  readonly meta?: Readonly<Record<string, unknown>>;
+  /** True when anything was cut or left out. */
+  readonly truncated: boolean;
+}
+
+/** What `evaluateResponse` is given: the call's context, `session` as it stands now, this call's tool and data classes included, and the projection. @since v2.0 (Phase 21) */
+export type ResponseContext = CallContext & { readonly response: ResultProjection };
+
+/** What `evaluateResponse` returns. No outcome: the call already ran. @since v2.0 (Phase 21) */
+export interface ResponseOutput {
+  /** Finite numbers of at least 0. Each can only raise the session's score of that name. Names are fixed words, never taken from the answer. */
+  readonly scores: Readonly<Record<string, number>>;
+  /** Rule IDs are fixed words too. */
+  readonly rulesFired: readonly RuleHit[];
+}
+
+/** How long the hook has, in ms. @since v2.0 (Phase 21) */
+export const RESPONSE_TIMEOUT_MS = 1_000;
+```
+
+**At startup** MCPack keeps `evaluateResponse` with the engine. Anything but a function there is refused. An engine that gains the hook needs a new `version`, as for any change of behaviour.
+
+**The copy.** MCPack takes one plain JSON copy of the answer, after its `_meta` was filtered (§4.5): what `JSON.parse(JSON.stringify(answer))` gives. That copy is what is checked, stored and returned, so a handler can't change an answer after its check. An answer that can't be copied (a cycle, a getter that throws, a `BigInt`) is marked `response_error` and goes on as before, unchecked.
+
+**The projection** is built from the copy, once, and deep-frozen. The order, what is counted and how a cut is made are **[PUBLIC, STABLE]**. The numbers are **[DOCUMENTED]**: 2.x may raise them, never lower them.
+
+- **Order:** the first 64 parts of `content`, then `structuredContent`, then `_meta`. A part's `type` is kept when it has 1 to 32 characters, a `mimeType` up to 128 bytes, a `uri` up to 1,024.
+- **The budget is 65,536 bytes in all.** Counted: the UTF-8 bytes of every text, `mimeType`, `uri`, key and string kept, and 8 for every number, boolean, `null`, object and array. When it is spent, nothing more is added.
+- **Text** is cut to 8,192 bytes, or to what is left of the budget, between code points. A lone surrogate becomes U+FFFD first.
+- **In `structured` and `meta`:** at most 8 levels and 4,096 values together; a string is cut at 8,192 bytes; a member whose key is over 1,024 bytes is left out; a value past the 8th level is left out with its key. Members and items come in their own order, so a cut array or object is a prefix. Objects have no prototype.
+- **Bounded:** after the copy, MCPack counts before it visits. It never lists the parts, keys or items past a limit.
+- **Base64 size:** `floor(length × 3 / 4)`, less one for each `=` among the last two characters. Exact for well-formed data without white space, an estimate otherwise.
+- **Anything cut or left out sets `truncated`.** It isn't a mark on the session: the engine sees it and decides.
+
+**Running it.**
+
+- `RESPONSE_TIMEOUT_MS` is measured on the steady clock until the output has been read and checked. Then MCPack aborts `signal` and ignores a later answer. It isn't configurable in 2.0, and it is cooperative (§3.3 rule 3).
+- **The output is checked** as §3.3 rule 4 checks a decision, with three differences: a score below 0 is malformed; `outcome` or `hold` present is malformed; more than 256 rules or 256 scores is malformed (**[DOCUMENTED]** numbers). A hit's `severity` is checked and has no effect.
+- **It never blocks the answer:**
+
+| What happened | The answer | The session | Rule ID |
+|---|---|---|---|
+| It answered | As the tool sent it | Scores by maximum | Its own IDs |
+| No answer in time | The same | Marked `response_timeout` | `response.timeout` |
+| It threw, its output is malformed, or the answer couldn't be copied | The same | Marked `response_error` | `response.error` |
+| Not run: watch mode forwarded a call that enforce mode would have stopped before the engine | The same | Marked `response_skipped` | `response.skipped` |
+
+**Which answers it checks:** every answer of a tool that somebody can receive, once. An answer MCPack made itself is recognised by identity, never by its text.
+
+| Answer | Checked |
+|---|---|
+| A direct call's, returned to the caller, in enforce or watch mode | Yes |
+| A run on approval's, or an operator's run again, when it will be stored for collection: a success (for a tool with side effects also a late one), or an error of a tool with `sideEffects: 'none'` | Yes, before it is sealed |
+| Of these: a build-mode handler that throws, a tool's own `isError` answer, an upstream's error message | Yes. It is the tool's, and can carry data |
+| A direct call's answer after its time limit | No. It goes to nobody |
+| A run's answer that is never handed out: an error of a tool with side effects (the hold is `uncertain`), a late one of a tool with `sideEffects: 'none'` (its run already failed), any answer of an earlier run once the call was run again, or any after an operator settled the run as done | No |
+| A stored answer handed out | No. It was checked before it was stored |
+| A time limit, a lost connection, a call never sent, an unknown outcome, an HTTP refusal | No, and nothing is marked: no data came back |
+| An answer withheld because it repeated MCPack's credential | No, and nothing is marked: the agent gets MCPack's fixed text |
+| `search_tools`, `declare_intent`, refusals, hold texts; progress reports, which carry numbers only (§4.5) | No |
+
+The hook runs once, before the first try to record the answer. Its context is the one the engine got for this call, with `session` read again when the answer came; a run on approval gives the context of its re-check. In watch mode the hook runs for a call that reached the engine; every earlier exit that watch mode forwards is `response_skipped`.
+
+### 3.6 Sessions **[PUBLIC, STABLE]**
+
+**Not in use yet.** This build has the types only. MCPack keeps no session, and `CallContext.session` is always absent. The rest of this section says what 2.0 will do.
+
+**One session per person** (`userKey`, §2), shared by every agent, client and copy that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
+
+<!-- contract -->
+```ts
+/** How long a session lasts without activity, in ms. @since v2.0 (Phase 21) */
+export const SESSION_IDLE_MS = 86_400_000;
+
+/** Why an earlier answer wasn't checked. An open union: readers ignore a reason they don't know. @since v2.0 (Phase 21) */
+export type UnscreenedReason = 'response_timeout' | 'response_error' | 'response_skipped' | (string & {});
+
+/** Answers that weren't checked, for one reason. @since v2.0 (Phase 21) */
+export interface UnscreenedMark {
+  readonly reason: UnscreenedReason;
+  /** Gate time at which this mark ends (docs/contracts.md §3.6). Each reason has its own. */
+  readonly until: number;
+}
+
+/** The person's session (docs/contracts.md §3.6). Scores and reach only grow until it ends. @since v2.0 (Phase 21) */
+export interface SessionView {
+  /** Gate time, whole ms. */
+  readonly startedAt: number;
+  /** Response scores above 0, each the highest seen; a limited number of names (docs/contracts.md §3.6). */
+  readonly scores: Readonly<Record<string, number>>;
+  /** True once a score above 0 didn't fit: read a missing name as "unknown", not as 0. */
+  readonly scoresFull: boolean;
+  /** Tools dispatched, sorted; a limited number (docs/contracts.md §3.6). */
+  readonly tools: readonly string[];
+  /** True once one didn't fit: read a missing tool as "unknown". */
+  readonly toolsFull: boolean;
+  /** Those tools' data classes, sorted; a limited number (docs/contracts.md §3.6). */
+  readonly dataClasses: readonly string[];
+  /** True once one didn't fit: read a missing class as "possibly reached". */
+  readonly dataClassesFull: boolean;
+  /** Marks that haven't ended, sorted by reason. Earlier answers only, never this call. */
+  readonly unscreened: readonly UnscreenedMark[];
+}
+```
+
+- **It ends 24 hours, and up to one more minute, after its last activity** on the gate's clock. The minute is there because activity is only written when the stored time is more than 60 seconds old. The next activity starts an empty session. There is no reset, and no setting in 2.0.
+- **Activity** is a tool's dispatch, the record of an answer the session has something to remember about, and the hand-out of a stored answer. Each joins the tool and its data classes to the session, and starts a new one if the old one ended. A refused call isn't activity.
+- **The same in watch and enforce mode.** What watch mode recorded still counts after a change to enforce.
+- **The view is frozen at every depth** and leaves out the call being judged. `PlanContext` has none.
+- **A mark lasts 48 hours** from the latest such answer **[DOCUMENTED]**, not as long as the session.
+- **Limits [DOCUMENTED]** (2.x may raise them, never lower them): at most 64 tools, 32 data classes and 16 scores. Each kind also has its own byte share of the stored record, so long names can fill it sooner. Nothing is ever dropped: a name that doesn't fit sets its `full` flag. Tools join as dispatched, data classes in sorted order. Scores already kept are raised first; then new names above 0 join, the highest score first, equal ones by name. A 0 isn't stored and sets no flag.
+
+**The order: on disk before anybody gets it.** A tool joins the session before it runs. When there is something to remember about an answer, nobody gets the answer until it is on disk:
+
+- a direct call to an engine with the hook: every answer §3.5 checks, and every skipped one;
+- a direct call without the hook: only when the answer comes more than one hour after its dispatch;
+- a run on approval whose answer will be stored: always.
+
+**The wait [DOCUMENTED]** is at most 10 seconds. After it, or when the record can't be written, the caller gets this text with `isError: true`, while MCPack goes on trying to write the record:
+
+> `The call ran, but MCPack couldn't confirm that its answer was recorded, so the answer isn't shown. Don't call the tool again: what it does may already be done. Ask the operator. (decision <id>)`
+
+For a tool with `sideEffects: 'none'`, from the third sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
+
+**Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited.
+
+**Groups of agents [DOCUMENTED].** Give each agent its own identity, so each has its own role, and give the agents of one job or owner one `userKey` through a person resolver, so that what one reads and another sends is one session. The cost: one agent's unchecked answer or high score counts for the whole group. Agents with different `userKey`s share nothing.
+
+#### Data classes and session conditions **[PUBLIC, STABLE]**
+
+**Not in use yet.** MCPack's entry points refuse a rulebook with `dataClasses` or a session condition, with the unknown-key refusal. The rest of this part says what 2.0 will do.
+
+A tool's rule says what its answers carry, and `denyIf` and `hold.when` can act on what the person's session holds:
+
+```js
+tools: {
+  read_customer: { needsPlan: false, sideEffects: 'none', dataClasses: ['pii'] },
+  send_email: {
+    needsPlan: false,
+    effect: 'sends an email',
+    hold: { approverRole: 'privacy', when: [{ id: 'after_pii', session: 'reached', dataClass: 'pii' }] },
+  },
+  delete_account: { needsPlan: true, denyIf: [{ id: 'after_bad_answer', session: 'unscreened' }] },
+}
+```
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * A condition on the person's session, in `denyIf` and `hold.when` beside argument conditions. `session` names its kind,
+ * and later versions may add kinds. @since v2.0 (Phase 21)
+ */
+export type SessionCondition =
+  /** An earlier call reached this data class, or the session's set of classes is full. */
+  | { readonly id: string; readonly session: 'reached'; readonly dataClass: string }
+  /** An earlier answer wasn't checked, for any reason, and its mark hasn't ended. */
+  | { readonly id: string; readonly session: 'unscreened' };
+```
+
+<!-- contract: ToolRule members: denyIf dataClasses -->
+```ts
+interface ToolRule {
+  /** Argument hard rules (stage 7), generic refusal; at most 16. */
+  readonly denyIf?: readonly (Condition | SessionCondition)[];
+  /** What this tool's answers carry: labels (docs/contracts.md §3.6). Dispatching the tool adds them to the person's session. @since v2.0 (Phase 21) */
+  readonly dataClasses?: readonly string[];
+}
+```
+
+<!-- contract: HoldRule members: when -->
+```ts
+interface HoldRule {
+  /** Any match holds (OR with the threshold); at most 16. */
+  readonly when?: readonly (Condition | SessionCondition)[];
+}
+```
+
+- **A hit** in `denyIf` is `critical`, in `hold.when` `high`, as for argument conditions. A hold still needs an `effect`, and a session condition in `when` is enough for it. The limit of 16 conditions per list and unique IDs per tool apply.
+- **`reached`** holds when an earlier call reached the class, and also when the session's set of classes is full. **`unscreened`** holds while a mark hasn't ended; no `full` flag affects it.
+- **Both look at earlier calls only.** A call doesn't see its own tool's labels or its own answer.
+- **A label counts from the configuration that has it,** and so does a hook. Labelling a tool today says nothing about its answers from yesterday, or from a copy still finishing under the old configuration.
+- **`dataClasses` is sorted** in the normalised rulebook and absent when not given, so a rulebook without the new keys has the same policy hash as before.
+
+Startup refusals **[DOCUMENTED]** (2.x may raise the numbers, never lower them). `<path>` is the entry's place in the rulebook.
+
+| Text after `MCPack: ` | When |
+|---|---|
+| `<path>.dataClasses must be 1 to 8 different labels, each 1 to 64 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit` | A bad list |
+| `the rulebook names <n> data classes; at most 32 are allowed` | Too many in all |
+| `<path>.session must be "reached" or "unscreened"` | Another kind |
+| `<path> must have exactly the keys id, session and dataClass` (for `unscreened`: `id and session`) | A key missing or too many, an argument condition's keys included |
+| `<path>.dataClass is "<label>", which no tool's dataClasses lists` | A typo would never fire |
+
+One warning, not a refusal, since marks may still stand from before: `MCPack: warning: <path> can't fire for new answers: the risk engine has no evaluateResponse.` For an `unscreened` condition without the hook.
 
 ## 4. The wire surface
 

@@ -634,6 +634,11 @@ export interface AssembleInternals {
   readonly enforceIo?: EnforceIo;
   /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
   readonly holdSweepMs?: number;
+  /**
+   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions. Only MCPack's own tests build
+   * this input, until sessions are switched on.
+   */
+  readonly sessionRulebook?: boolean;
 }
 
 /** `assemble`'s second argument: the backend and what it served, plus {@link AssembleInternals}. */
@@ -795,6 +800,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   assertNoReservedToolNames(names);
   assertNoReservedArguments(input.toolDefinitions);
 
+  // An own property only, so nothing inherited switches it on.
+  const sessions = Object.hasOwn(input, 'sessionRulebook') && input.sessionRulebook === true;
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true });
   const rulebook =
@@ -805,6 +812,10 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           roles,
           mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
+          sessions,
+          // Read only with sessions on: nothing else uses the hook yet. 21C PR 2 makes `readRiskEngine` keep
+          // `evaluateResponse`; this flag then reads that copy, never `config.riskEngine` again.
+          responseHook: sessions && typeof config.riskEngine?.evaluateResponse === 'function',
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit

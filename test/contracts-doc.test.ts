@@ -105,7 +105,7 @@ describe('Appendix B: the Phase 21A breaking changes (B-21A-1 to B-21A-37)', () 
 
 describe('the page names what the package exports', () => {
   // Types and values Phase 21A added to the package root, or whose page text it changed.
-  const NAMES = ['WouldBeStage', 'MetaEvidence', 'MetaKeyRule', 'EnforceConfig', 'ApprovalRefusal', 'MCPackMetrics', 'MCPackHandlerContext', 'ToolRule'];
+  const NAMES = ['WouldBeStage', 'MetaEvidence', 'MetaKeyRule', 'EnforceConfig', 'ApprovalRefusal', 'MCPackMetrics', 'MCPackHandlerContext', 'ToolRule', 'SessionCondition'];
 
   it.each(NAMES)('%s is exported from the package root and named on the page', (name) => {
     expect(INDEX).toMatch(new RegExp(`\\b${name}\\b`));

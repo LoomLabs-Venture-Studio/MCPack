@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is calling, maps that caller to a role, and checks every call against the role; with a rulebook it also decides each call against the plan the agent declared, and holds the calls a person must approve. Discovery through `search_tools` stays the way in. This entry records the breaking changes and known limits of the first three 2.0 phases: the SDK 2.x port and identity foundation (Phase 17), the gate pipeline with declared plans, holds and approvals (Phase 18), and the sealed rulebook, the durable journal shared by every copy of a deployment, and evidence (Phase 19). Nothing here is published yet: `@llvs/mcpack` on npm is still 1.1.x. Coming from 1.1, start with the [migration guide](./docs/migration-v2.md). Upgrading is not a drop-in change: 2.0 needs Node.js 22.13 and the SDK 2.x packages, serves through new functions, and denies by default.
 
+### Response hook and sessions (Phase 21C, in progress)
+
+- **Data classes and session conditions in the rulebook; types only, not in use yet.** New type `SessionCondition`; `ToolRule` gains `dataClasses`. MCPack's entry points still refuse a rulebook with either, with the unknown-key error ([contracts §3.6](./docs/contracts.md#36-sessions-public-stable)). A rulebook without them has the same policy hash and configuration fingerprint as before.
+- **`ToolRule.denyIf` and `HoldRule.when` are lists of `Condition | SessionCondition` (breaking for types).** Code that reads `arg` or `op` from an entry has to check which it is (`'session' in entry`).
+- **The rule-ID prefix `session` is reserved (breaking).** A rulebook rule ID under `session` (or `session` itself) is now a startup error, and an engine that fires one is malformed (`engine.error`). `RESERVED_RULE_PREFIXES` holds it.
+- **Types for the response hook and sessions; types only, not in use yet.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, which MCPack doesn't set yet. MCPack still drops an engine's `evaluateResponse` and keeps no session ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
+- **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional and MCPack never called it.
+
 ### Security policy and package details (Phase 22)
 
 - [`SECURITY.md`](./SECURITY.md) says how to report a vulnerability privately and which versions get security fixes: 1.1.x for six months after the release of 2.0.0.
