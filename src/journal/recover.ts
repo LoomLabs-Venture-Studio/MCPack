@@ -43,6 +43,9 @@
  * truncation accepts the loss of the snapshot's missing records.
  *
  * The caller holds the write lock (or the presence lock exclusively).
+ * {@link lookForNewerFormat} needs no lock: a start and the offline commands
+ * ask it first, so an older copy that is started again and again beside a
+ * newer one takes no lock from it.
  *
  * @since v2.0 (Phase 19)
  */
@@ -459,11 +462,11 @@ class BatchReader {
     return view;
   }
 
-  /** Up to one scan chunk at `offset`, in the scan buffer (valid until the next call). */
+  /** Up to one scan chunk at `offset`, in the scan buffer (valid until the next call). What a file cut meanwhile no longer holds reads as NUL. */
   async chunk(offset: number): Promise<Buffer> {
     this.#scan ??= Buffer.allocUnsafe(SCAN_CHUNK);
     const view = this.#scan.subarray(0, Math.min(SCAN_CHUNK, this.size - offset));
-    await this.#ops.readAt(this.#fd, view, offset);
+    view.fill(0, await this.#ops.readAt(this.#fd, view, offset));
     return view;
   }
 
@@ -485,15 +488,16 @@ class BatchReader {
    * valid header checksum. Everything is checked in the scan buffer, so bytes
    * full of markers cost no more reads than any others. Each chunk after the
    * first starts 43 bytes before the previous one ended, so a header that
-   * straddles two is found.
+   * straddles two is found. With `newerOnly`, the next header of a newer
+   * format: every other one is passed over in the same reads.
    */
-  async findHeader(from: number): Promise<{ readonly offset: number; readonly decoded: DecodedHeader } | null> {
+  async findHeader(from: number, newerOnly = false): Promise<{ readonly offset: number; readonly decoded: DecodedHeader } | null> {
     for (let at = from; at + HEADER_BYTES <= this.size; at += SCAN_CHUNK - (HEADER_BYTES - 1)) {
       const chunk = await this.chunk(at);
       for (let i = chunk.indexOf(BATCH_MAGIC); i >= 0 && i + HEADER_BYTES <= chunk.length; i = chunk.indexOf(BATCH_MAGIC, i + 1)) {
         if ((chunk[i + 5] as number) >= TEXT_BYTE_MIN) continue;
         const decoded = decodeHeader(chunk.subarray(i, i + HEADER_BYTES));
-        if (decoded.ok || decoded.problem !== 'header_checksum') return { offset: at + i, decoded };
+        if (newerOnly ? newerFormatIn(decoded, at + i) !== null : decoded.ok || decoded.problem !== 'header_checksum') return { offset: at + i, decoded };
       }
     }
     return null;
@@ -830,6 +834,53 @@ export async function recover(journalPath: string, fileOps: FileOps, options: Re
     const gap: GapInput = { phase: 'gap', cause: 'torn_tail', lastGoodSeq: afterSeq, discardedBytes: verdict.bytes, quarantineFile };
     return { ...summaryOf(chain, verdict.offset), status: 'repaired', chain, gap };
   });
+}
+
+/** How often a look reads again when the file was replaced meanwhile. */
+const LOOK_ATTEMPTS = 3;
+
+/**
+ * The refusal {@link recover} would give because a newer MCPack wrote in this
+ * journal, found by reading only and without a lock, or null. A start and the
+ * offline commands ask before they take one: a supervisor restarts an older
+ * copy for ever, and one that reads the journal under the write lock to learn
+ * this keeps the newer copy from writing meanwhile.
+ *
+ * **Where it looks:** the file's first header (a newer version's compaction
+ * rewrites the whole file in its format), then the last bytes that must hold
+ * a header, 4 MiB and 44 bytes: a newer version is alone when it begins, so
+ * every batch after its first is of its format too. So a look costs the same
+ * however long the journal is, a few milliseconds.
+ *
+ * **It never refuses a journal `recover` would open.** In those bytes a
+ * header is found as behind a torn batch: by its marker and checksum and by
+ * a byte no text holds ({@link TEXT_BYTE_MIN}), so nothing in an older
+ * batch's payload is taken for one, whole, torn or damaged. And `recover`
+ * refuses for such a header wherever it is. What a look can't tell is null:
+ * a file that can't be read, or one replaced under each of its reads. The
+ * read under the lock decides then, as it does for a batch written since.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export async function lookForNewerFormat(journalPath: string, fileOps: FileOps): Promise<JournalNewerFormatError | null> {
+  try {
+    for (let attempt = 0; attempt < LOOK_ATTEMPTS; attempt += 1) {
+      const before = await fileOps.stat(journalPath);
+      const newer = await withJournal(fileOps, journalPath, 'r', async (reader) => {
+        const first = newerFormatIn(await reader.header(0), 0);
+        if (first !== null) return first;
+        const found = await reader.findHeader(Math.max(0, reader.size - TORN_TAIL_MAX_BYTES), true);
+        return found === null ? null : newerFormatIn(found.decoded, found.offset);
+      });
+      if (newer === null) return null;
+      // Of a file that was replaced (a compaction, a restored backup) it says nothing about the journal there now.
+      const after = await fileOps.stat(journalPath);
+      if (before.dev === after.dev && before.ino === after.ino) return new JournalNewerFormatError(newer.format, newer.offset);
+    }
+  } catch {
+    // Whoever reads the journal under the lock meets the same error and reports it.
+  }
+  return null;
 }
 
 /**

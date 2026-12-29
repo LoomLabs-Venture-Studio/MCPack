@@ -6,7 +6,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -15,8 +15,10 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { HANDOVER_COMMAND_REFUSAL, HANDOVER_LOOK_MS, HANDOVER_START_REFUSAL, handoverDrainLine, handoverHeld, watchHandover } from '../src/journal/handover.js';
 import { nodeRawFs } from '../src/journal/fileops.js';
+import { FORMAT_VERSION, HEADER_BYTES } from '../src/journal/format.js';
 import { openJournalLocks } from '../src/journal/locks.js';
 import type { LockName, LockProvider } from '../src/journal/locks.js';
+import { newerFormatMessage } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { PRESENCE_BUSY, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
@@ -24,6 +26,7 @@ import type { Assembled, JournalIo } from '../src/serve.js';
 import type { MCPackConfig } from '../src/types.js';
 import { DIST } from './support/copy-runner.js';
 import { assembleEnforcing } from './support/enforce.js';
+import { withHeader } from './support/journal-builder.js';
 import { lockTable } from './support/journal-gate.js';
 
 const cleanups: (() => unknown)[] = [];
@@ -62,6 +65,7 @@ function deployment() {
   writeManifest(1);
   const d = {
     newer,
+    journal: join(root, 'journal', 'journal'),
     tries,
     /** Called after each release of a lock by a copy. */
     onRelease: (_name: LockName): void => undefined,
@@ -244,6 +248,22 @@ describe('22-23: a copy and a newer version', () => {
     await vi.waitFor(() => expect(d.tries.at(-1)).toBe('presence'));
     d.newer.tryExclusive('handover');
     await late;
+  });
+
+  it('a start on a journal a newer version wrote in refuses before it tries any lock, however often a supervisor starts it', async () => {
+    const d = deployment();
+    const { copy } = await d.start();
+    await copy.handle.destroy();
+    const bytes = readFileSync(d.journal);
+    const first = bytes.subarray(0, HEADER_BYTES + bytes.readUInt32LE(24));
+    appendFileSync(d.journal, withHeader(first, { format: FORMAT_VERSION + 1 }));
+    const written = readFileSync(d.journal);
+    // The newer version's copies hold what they need, and none of it is asked for.
+    d.newer.tryExclusive('write');
+    d.tries.length = 0;
+    for (let i = 0; i < 3; i += 1) await expect(d.start()).rejects.toThrow(newerFormatMessage(FORMAT_VERSION + 1));
+    expect(d.tries).toEqual([]);
+    expect(readFileSync(d.journal)).toEqual(written);
   });
 
   it('a start that switches keys looks again once it let the presence lock go, before it takes it back: a newer version that waited goes first', async () => {

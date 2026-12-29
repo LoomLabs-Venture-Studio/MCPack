@@ -20,7 +20,7 @@ import { catchUpFresh, catchUpLocked, type JournalCursor } from '../src/journal/
 import { JournalChain, type UnchainedRecord } from '../src/journal/chain.js';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
 import { encodeRecord, HEADER_BYTES } from '../src/journal/format.js';
-import { discardListAfter, inspectJournal, JournalDamagedError, JournalNewerFormatError, recover, type JournalReport } from '../src/journal/recover.js';
+import { discardListAfter, inspectJournal, JournalDamagedError, JournalNewerFormatError, lookForNewerFormat, recover, type JournalReport } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { faultFs } from './support/fault-fs.js';
 import { LIKE_A_HEADER } from './support/header-text.js';
@@ -94,13 +94,14 @@ function onDisk(bytes: Uint8Array): { readonly dir: string; readonly path: strin
   return { dir, path };
 }
 
-/** What the tail of each of `tails` is judged to be, when it isn't a torn tail from `offset` to the end. */
+/** What the tail of each of `tails` is judged to be, when it isn't a torn tail from `offset` to the end, or when a look without a lock takes it for a newer version's. */
 async function misjudged(offset: number, tails: Iterable<readonly [what: string, bytes: Uint8Array]>): Promise<string[]> {
   const wrong: string[] = [];
   for (const [what, bytes] of tails) {
     const report = await inspect(bytes);
     const torn = report.tornTail;
     if (report.damage !== null || torn?.offset !== offset || torn.bytes !== bytes.length - offset) wrong.push(`${what}: ${report.damage?.description ?? JSON.stringify(torn)}`);
+    if ((await lookForNewerFormat('journal', memory(bytes).ops)) !== null) wrong.push(`${what}: a newer version's, by the look`);
   }
   return wrong;
 }
@@ -130,6 +131,7 @@ describe("a torn batch is a torn tail whatever a caller's text in it says", () =
     // As is in the journal, and the journal is whole.
     expect(Buffer.from(bytes).includes(LIKE_A_HEADER)).toBe(true);
     expect(await inspect(bytes)).toMatchObject({ damage: null, tornTail: null });
+    expect(await lookForNewerFormat('journal', memory(bytes).ops)).toBeNull();
     expect(await misjudged(last.offset, tornWays(bytes, last))).toEqual([]);
   });
 
