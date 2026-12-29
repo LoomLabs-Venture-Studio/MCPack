@@ -1896,6 +1896,7 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
         reads.push(seq);
         return store.readAfter(seq, o);
       },
+      untilOnDisk: (seq: number) => store.untilOnDisk(seq),
     };
     await emit('hold_1');
     await emit('hold_2');
@@ -1954,6 +1955,7 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
     push('hold_a', 1_030);
     const tail = {
       catchUp: async () => undefined,
+      untilOnDisk: async () => true,
       readAfter: async (after: number, o?: { readonly limit?: number }) => records.filter((r) => (r as { seq: number }).seq > after).slice(0, o?.limit ?? 1024),
     };
     const got: string[] = [];
@@ -2022,7 +2024,7 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
       holds.set(holdKeyOf(ring, holdId), { kind: 'call', tool: 't', approverRole: 'finance', tenant: 'corp/t1' });
     };
     push('hold_a', 1);
-    const tail = { catchUp: async () => undefined, readAfter: async (after: number) => records.filter((r) => (r as { seq: number }).seq > after) };
+    const tail = { catchUp: async () => undefined, untilOnDisk: async () => true, readAfter: async (after: number) => records.filter((r) => (r as { seq: number }).seq > after) };
     // The fence this copy holds names version 5; the record was restated under 6. A report renews it, as the duty does.
     let fence: Readonly<Record<string, number>> = { [fenceKey]: 5 };
     const reports: Readonly<Record<string, number>>[] = [];

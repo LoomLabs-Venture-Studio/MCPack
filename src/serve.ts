@@ -2573,7 +2573,11 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
     ...(fileStore === undefined
       ? {}
       : {
-          tail: { catchUp: () => fileStore.catchUp(), readAfter: (seq: number, o?: { readonly limit?: number }) => fileStore.readAfter(seq, o) },
+          tail: {
+            catchUp: () => fileStore.catchUp(),
+            readAfter: (seq: number, o?: { readonly limit?: number }) => fileStore.readAfter(seq, o),
+            untilOnDisk: (seq: number) => fileStore.untilOnDisk(seq),
+          },
           fence: () => journalSlot?.duties === undefined ? null : eventsFence(journalSlot),
           // Carry 27: a refused fence is re-read at once.
           fenceRefused: (fence: Readonly<Record<string, number>>) => journalSlot?.eventsDuty?.fenceRefused(fence),
