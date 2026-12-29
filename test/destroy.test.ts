@@ -880,7 +880,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       journalIo: { compaction: { start: () => undefined, stop: () => Promise.reject(new Error('the compaction broke')) } },
     });
     expect(textOf(await call(d, 'ping', { n: 1 }))).toBe('done');
-    await d.started.handle.destroy({ timeoutMs: 500 });
+    // Nothing here waits for the bound: it is only room for a slow disk, as the final drain must send all of it.
+    await d.started.handle.destroy({ timeoutMs: 30_000 });
     const failed = d.logs.filter((line) => line.startsWith('MCPack: at shutdown, '));
     expect(failed).toEqual(
       expect.arrayContaining([
@@ -1015,7 +1016,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       },
       close: async () => void (closed += 1),
     };
-    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: 200 } });
+    // The journal's bound, which destroy() waits out here; the call's reservation must be on disk within it too.
+    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: HELD_WAIT } });
     slow = true;
     expect(textOf(await call(d, 'ping'))).toBe('done');
     await inWrite;
