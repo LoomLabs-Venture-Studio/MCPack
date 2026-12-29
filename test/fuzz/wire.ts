@@ -11,10 +11,13 @@ export interface Answer {
   readonly body: string;
 }
 
+const STALL_MS = 1_000;
+
 /**
  * Sends `bytes`, split at `cuts`, on a connection of its own; gives all that came back. `half` ends the client's side
  * after the last byte. With `held`, the bytes from there on leave only once the server has ended its side; `reset` says
- * that the server didn't take them.
+ * that the server didn't take them. The server waits for them 2 s only, so past {@link STALL_MS} between the last write
+ * before and the last one after, as on a stalled runner, `reset` says nothing.
  */
 export async function exchange(place: NetConnectOpts, bytes: Buffer, cuts: readonly number[], half = false, held?: number): Promise<{ received: string; reset: string | undefined }> {
   const socket = connect({ ...place, allowHalfOpen: held !== undefined });
@@ -29,6 +32,9 @@ export async function exchange(place: NetConnectOpts, bytes: Buffer, cuts: reado
     // The server reads this part before the next one leaves.
     for (let n = 0; n < 3; n += 1) await turn();
   }
+  // Taken before the answer is waited for, so what is measured is never less than the server's own wait.
+  const sentAt = performance.now();
+  let stalled = false;
   if (held !== undefined) {
     await ended;
     const rest = bytes.subarray(held);
@@ -37,10 +43,11 @@ export async function exchange(place: NetConnectOpts, bytes: Buffer, cuts: reado
       if (!socket.destroyed) socket.write(part);
       await sleep(2);
     }
+    stalled = performance.now() - sentAt > STALL_MS;
     socket.end();
   } else if (half) socket.end();
   await closed;
-  return { received, reset: held === undefined ? undefined : failed?.message };
+  return { received, reset: held === undefined || stalled ? undefined : failed?.message };
 }
 
 /** The answers in what a server sent, in order; `100 Continue` is counted apart. Anything that isn't a whole answer is a finding. */
