@@ -258,6 +258,28 @@ describe('release-check: the packed packages', () => {
     expectOneFailure(checkCore(gzipSync(tar(folder)), ['--same-as', local]), 'same files as the local pack: dist/empty is extra');
   });
 
+  /** The guide's own commands, as somebody in a hurry would paste them. */
+  const GUIDE = readFileSync(join(ROOT, '.planning/phases/22-hardening-docs-and-release/22-NPM-RELEASE.md'), 'utf8');
+  it.each([
+    ['release day', '2.0.0', /node scripts\/release-check\.mjs (--from release .*)$/m],
+    ['the trial', '2.0.0-rc.1', /node scripts\/release-check\.mjs (--core release\/.*)$/m],
+  ])("passes with the guide's command for %s, and only for the same files", (_what, version, command) => {
+    const args = command.exec(GUIDE)![1]!.split(' ');
+    const cwd = tempDir();
+    write(cwd, Object.fromEntries(Object.entries(REPO).map(([file, text]) => [`repo/${file}`, text])));
+    for (const folder of ['release', 'local']) {
+      mkdirSync(join(cwd, folder));
+      for (const [key, fixture] of Object.entries(fixtures(version))) {
+        packTo(join(cwd, folder), key, fixture, `${fixture.pkg.name.slice(1).replace('/', '-')}-${fixture.pkg.version}.tgz`);
+      }
+    }
+    const check = (): ReturnType<typeof spawnSync> => spawnSync(process.execPath, [SCRIPT, ...args, '--static', '--repo', 'repo'], { cwd, encoding: 'utf8' });
+    const run = check();
+    expect(run.status, `${run.stdout}${run.stderr}`).toBe(0);
+    writeFileSync(join(cwd, `release/llvs-mcpack-${version}.tgz`), SECOND_ROOT);
+    expect(check().status).toBe(1);
+  });
+
   it('takes the three files from a folder', () => {
     const run = spawnSync(process.execPath, [SCRIPT, '--from', tempDir(), '--static'], { encoding: 'utf8' });
     expect(run.stderr).toContain('--from needs exactly one llvs-mcpack-<version>.tgz');

@@ -356,6 +356,22 @@ describe('release.yml: what the jobs run', () => {
   });
 });
 
+describe('the guide and section 7 of the plan', () => {
+  const PLANNING = join(ROOT, '.planning/phases/22-hardening-docs-and-release');
+  const guide = readFileSync(join(PLANNING, '22-NPM-RELEASE.md'), 'utf8');
+  const plan = readFileSync(join(PLANNING, '22-PLAN.md'), 'utf8').split(/^## /m).find((part) => part.startsWith('7. '))!;
+
+  // 1.1.2 is a security patch: a rollback to 1.1.1 would undo it.
+  it.each([['guide', guide], ['plan', plan]])('%s: a rollback goes to 1.1.2, not to an older version', (_name, text) => {
+    expect(text).toContain('dist-tag add @llvs/mcpack@1.1.2 latest');
+    expect(text).not.toContain('1.1.1');
+  });
+
+  it("the guide stages the placeholder under a tag of its own, so that it can't take `latest`", () => {
+    expect(guide.match(/npm@\S+ stage publish.*/g)).toEqual(['npm@11.21.3 stage publish --access public --tag placeholder']);
+  });
+});
+
 // ─── The tag check ───────────────────────────────────────────────────────────
 
 const CORE = '@llvs/mcpack';
