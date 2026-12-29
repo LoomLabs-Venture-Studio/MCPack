@@ -10,11 +10,12 @@
  */
 import type { Readable, Writable } from 'node:stream';
 import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio';
-import { snapshotConfig } from './backend.js';
+import { readOnce, snapshotConfig } from './backend.js';
 import type { ToolBackend } from './backend.js';
-import type { CallContext, GateMode, PlanContext, Principal } from './contracts.js';
+import type { CallContext, GateMode, PlanContext, Principal, ResponseContext } from './contracts.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';
+import { jsonForDisplay } from './display.js';
 import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
 import type { StrictSchema } from './canonical.js';
 import { hasLoneSurrogate } from './canonical.js';
@@ -603,7 +604,7 @@ export function assertUniqueToolNames(names: readonly string[]): void {
   const seen = new Set<string>();
   for (const name of names) {
     if (seen.has(name)) {
-      throw new Error(`MCPack: tool name ${JSON.stringify(name)} appears more than once. Tool names must be unique.`);
+      throw new Error(`MCPack: tool name ${jsonForDisplay(name)} appears more than once. Tool names must be unique.`);
     }
     seen.add(name);
   }
@@ -803,6 +804,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
 
   // An own property only, so nothing inherited switches it on.
   const sessions = Object.hasOwn(input, 'sessionRulebook') && input.sessionRulebook === true;
+  // The engine's members are read once, here; everything after uses the copy.
+  const riskEngine = readRiskEngine(config.riskEngine);
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true });
   const rulebook =
@@ -814,9 +817,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
           sessions,
-          // Read only with sessions on: nothing else uses the hook yet. 21C PR 2 makes `readRiskEngine` keep
-          // `evaluateResponse`; this flag then reads that copy, never `config.riskEngine` again.
-          responseHook: sessions && typeof config.riskEngine?.evaluateResponse === 'function',
+          responseHook: sessions && riskEngine?.evaluateResponse !== undefined,
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
@@ -840,7 +841,6 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const roleMapping = createRoleMapping(config.roleMapping, { roles, allowlistedClaims });
   const runtime = createIdentityRuntime(identity, { staticConfig });
   const stdio = readStdioConfig(config.stdio);
-  const riskEngine = readRiskEngine(config.riskEngine);
   const keyProvider = resolveKeyProvider(config.keys);
   const stdioPrincipal =
     runtime.staticPrincipal ??
@@ -1412,13 +1412,23 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
   if (value === undefined) return undefined;
   const engine = value as Partial<RiskEngine> | null;
   const shape = (): never => {
-    throw new Error('MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.');
+    throw new Error(
+      'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function ' +
+        'and, when given, an evaluateResponse function.',
+    );
   };
   if (typeof engine !== 'object' || engine === null) return shape();
-  // Each field is read exactly once.
-  const { name, version, evaluateCall, evaluatePlan } = engine;
+  // Each field is read exactly once; a getter or trap that throws is refused without the engine's own error text.
+  const read = <K extends keyof RiskEngine>(field: K) =>
+    readOnce(engine, field, `config.riskEngine.${field}`) as RiskEngine[K] | undefined;
+  const name = read('name');
+  const version = read('version');
+  const evaluateCall = read('evaluateCall');
+  const evaluatePlan = read('evaluatePlan');
+  const evaluateResponse = read('evaluateResponse');
   if (typeof name !== 'string' || typeof version !== 'string' || typeof evaluateCall !== 'function') return shape();
   if (evaluatePlan !== undefined && typeof evaluatePlan !== 'function') return shape();
+  if (evaluateResponse !== undefined && typeof evaluateResponse !== 'function') return shape();
   for (const [field, text] of [['name', name], ['version', version]] as const) {
     const bytes = Buffer.byteLength(text, 'utf8');
     if (bytes < 1 || bytes > PERSISTED_LIMITS.ruleIdBytes || hasLoneSurrogate(text)) {
@@ -1431,6 +1441,8 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
     version,
     evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
     ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
+    // Kept, and called by nothing yet: 21C's PR 9 switches the response hook on.
+    ...(evaluateResponse === undefined ? {} : { evaluateResponse: (ctx: ResponseContext, signal: AbortSignal) => evaluateResponse.call(engine, ctx, signal) }),
   });
 }
 
