@@ -104,7 +104,7 @@ import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
-import { matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
+import { deadLetterEnded, matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
 import type { BatchParts, CallHoldRecord, EngineRun, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
 import { D9_RULES, operationKeyOf } from '../pipeline/reserve.js';
@@ -271,8 +271,10 @@ function engineFailed(decision: Decision): boolean {
  * checked again as it is read ({@link readStoredPrincipal}; draft §8.1).
  * `key_unavailable` when it was sealed under a key ID this copy lacks;
  * `unreadable` when it is gone, doesn't open, doesn't match, or its principal
- * fails the check. The dead-letter view opens it the same way (18-12); a view
- * passes `onDisk`, so that it is the request of the hold it shows.
+ * fails the check. `deleted` once a dead letter's retention has ended
+ * ({@link deadLetterEnded}), swept or not. The dead-letter view opens it the
+ * same way (18-12); a view passes `onDisk`, so that it is the request of the
+ * hold it shows.
  *
  * @since v2.0 (Phase 18)
  */
@@ -281,7 +283,13 @@ export async function openStoredRequest(
   holdId: string,
   hold: ReadHold,
   opts: Pick<ReadOptions, 'onDisk'> = {},
-): Promise<{ readonly kind: 'ok'; readonly stored: StoredRequest } | { readonly kind: 'key_unavailable' } | { readonly kind: 'unreadable' }> {
+): Promise<
+  | { readonly kind: 'ok'; readonly stored: StoredRequest }
+  | { readonly kind: 'key_unavailable' }
+  | { readonly kind: 'unreadable' }
+  | { readonly kind: 'deleted' }
+> {
+  if (deadLetterEnded(hold.record, holds.now())) return { kind: 'deleted' };
   const found = await holds.store.get<string>(requestKeyOf(hold.key), { ...opts, fresh: true });
   if (found === undefined || typeof found.value !== 'string') return { kind: 'unreadable' };
   const keyId = /^aes256gcm:([A-Za-z0-9_-]{1,32}):/.exec(found.value)?.[1];
@@ -413,6 +421,9 @@ export function createRunner(opts: RunnerOptions): Runner {
       // FU-13, across holders: only the very hold the approver answered passes; nothing holding passes as today.
       if (!sameHold(record, runs, rule)) return final('rules_changed', 'rules.other_hold');
     }
+
+    // A dead letter's retention may have ended during the checks above: no run starts after it.
+    if (deadLetterEnded(record, opts.now())) return { kind: 'retry' };
 
     // The start batch: the hold moves to executing with a new execution, under one compare-and-set
     // with the reservation and the decision's own parts.
@@ -610,6 +621,8 @@ export function createRunner(opts: RunnerOptions): Runner {
       const { holdId, hold } = input;
       // Check 2: the stored request.
       const opened = await openStoredRequest(holds, holdId, hold);
+      // A dead letter whose retention just ended: the action reads it again and answers `request_deleted`.
+      if (opened.kind === 'deleted') return { kind: 'retry' };
       if (opened.kind === 'key_unavailable') return { kind: 'refuse', reason: 'request_key_unavailable', rule: 'approval.request_key_unavailable' };
       if (opened.kind === 'unreadable') return { kind: 'final', refusal: 'request_unreadable', rule: 'hold.request_unreadable' };
       const { stored } = opened;

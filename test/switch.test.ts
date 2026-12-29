@@ -1185,6 +1185,7 @@ describe('switch: edges', () => {
   describe.each(RETIRING)('a principal-key switch over a hold under %s, its request still there', (_, retiring) => it.each<[string, Fields, boolean]>([
     ['a waiting call hold', {}, false],
     ['a dead letter that is not on the carried list', { status: 'uncertain' }, false],
+    ['a dead letter whose retention ended, not yet swept', { status: 'uncertain', deadLetterUntil: T0 }, true],
     ['an approved v: 1 call hold', { status: 'approved' }, false],
     ['an expired plan hold', { kind: 'plan', status: 'expired' }, true],
     ['an approved plan hold', { kind: 'plan', status: 'approved' }, true],

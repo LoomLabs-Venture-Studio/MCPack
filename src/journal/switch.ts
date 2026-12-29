@@ -56,6 +56,7 @@ import {
   finalTimes,
   holdKeyOf,
   planHoldFinalTimes,
+  deadLetterEnded,
   requestKeyOf,
   RESULT_RETENTION_MS,
   storedPrincipalFields,
@@ -568,7 +569,7 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
     for (const [key, entry] of await scan('hold/')) {
       const hold = entry.value as Record<string, unknown>;
       if (!isObject(hold) || typeof hold['principalKey'] !== 'string' || hold['principalKey'].startsWith(`hmac-sha384:${to.principalKeyId}:`)) continue;
-      const caller = leftBehind(key, hold, from, carried) ? undefined : await callerOf(store, request, key, hold);
+      const caller = leftBehind(key, hold, from, carried) ? undefined : await callerOf(store, request, key, hold, now);
       if (caller === undefined) {
         notRecomputed += 1;
         continue;
@@ -595,11 +596,12 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
 /**
  * The quota key of the caller a hold's sealed request names, read as
  * `storedPrincipalFields` says (a request sealed before the rename names it
- * `budgetKey`; draft §8.1), or undefined when the request is gone or doesn't
- * open. Only the key, to recompute the pseudonym: nothing runs, so the
+ * `budgetKey`; draft §8.1), or undefined when the request is gone, counts as
+ * deleted ({@link deadLetterEnded}) or doesn't open. Only the key, to recompute the pseudonym: nothing runs, so the
  * principal isn't put through draft §7's check.
  */
-async function callerOf(store: FileStateStore, request: LoadedKeyRing, key: string, hold: Record<string, unknown>): Promise<Pick<Principal, 'quotaKey'> | undefined> {
+async function callerOf(store: FileStateStore, request: LoadedKeyRing, key: string, hold: Record<string, unknown>, now: number): Promise<Pick<Principal, 'quotaKey'> | undefined> {
+  if (deadLetterEnded(hold, now)) return undefined;
   try {
     const contentHash = String(hold['contentHash']);
     // The hold ID is sealed with the hold's key as associated data (hold-store's holdIdOf).

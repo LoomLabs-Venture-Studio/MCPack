@@ -96,6 +96,15 @@ export function requestKeyOf(holdKey: string): string {
   return `hold-request/${holdKey.slice('hold/'.length)}`;
 }
 
+/**
+ * Whether a dead letter's retention has ended, by gate time. From that moment
+ * its stored request counts as deleted, whether or not the sweep has run
+ * (ADR-003 §5.10: kept for at most the retention).
+ */
+export function deadLetterEnded(record: { readonly status?: unknown; readonly deadLetterUntil?: unknown }, now: number): boolean {
+  return record.status === 'uncertain' && typeof record.deadLetterUntil === 'number' && now >= record.deadLetterUntil;
+}
+
 /** The store key of a hold's sealed result. */
 export function resultKeyOf(holdKey: string): string {
   return `hold-result/${holdKey.slice('hold/'.length)}`;

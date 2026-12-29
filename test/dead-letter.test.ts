@@ -1248,6 +1248,75 @@ describe('retention and the sweep', () => {
     expect(await f.act(OVERRIDER, holdId, { ...OVERRIDE, executionId: tomb.executions[0]!.id })).toEqual({ ok: true, status: 'completed' });
   });
 
+  it.each(['issue_refund', 'sync_ledger'])('%s: the retention ends at deadLetterUntil by gate time, sweep or not: a millisecond before, the request is there; from then on the views and the list have what they have after the sweep, redispatch is request_deleted with nothing asked or run, and the verifier is not asked', async (tool) => {
+    const proof = testProofVerifier('confirm');
+    const callerStatus = vi.fn(async () => true);
+    const f = fixture({ proofVerifiers: { [tool]: proof.verifier }, callerStatus });
+    const { holdId } = await f.deadLetter({ tool, plan: { expires_in_seconds: 7 * 86_400 } });
+    f.advance(DEAD_LETTER_RETENTION_MS - 1);
+    expect((await f.view(OPERATOR, holdId))!).toMatchObject({ request: { tool }, idempotencyKey: expect.any(String) });
+    expect((await f.gate.approvals.deadLetters(OPERATOR)).items[0]!.request).toBeDefined();
+    expect((await f.gate.approvals.get(BOB, holdId))!.statement).toBeDefined();
+
+    f.advance(1);
+    const view = (await f.view(OPERATOR, holdId))!;
+    const listed = (await f.gate.approvals.deadLetters(OPERATOR)).items;
+    const approverView = (await f.gate.approvals.get(BOB, holdId))!;
+    for (const key of ['request', 'requestSalt', 'requesterSalt', 'idempotencyKey', 'caller', 'role', 'statement']) expect(view).not.toHaveProperty(key);
+    expect(view.plan).toBeNull();
+    for (const key of ['request', 'caller', 'statement']) expect(approverView).not.toHaveProperty(key);
+    expect(approverView.plan).toBeNull();
+    const [asked, runs, checked] = [proof.calls.length, f.calls.length, callerStatus.mock.calls.length];
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual({ ok: false, reason: 'request_deleted' });
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_not_done', proofRef: 'ch_1' })).toEqual({ ok: false, reason: 'override_required' });
+    expect([proof.calls.length, f.calls.length, callerStatus.mock.calls.length]).toEqual([asked, runs, checked]);
+    // The sweep changes nothing an operator sees, and records the end once.
+    await f.fresh();
+    expect(await f.sweep()).toMatchObject({ deadLetters: 1, errors: 0 });
+    expect((await f.sweep()).deadLetters).toBe(0);
+    expect((await f.fresh('dead_letter')).map((e) => e.rulesFired)).toEqual([['dead_letter.retention_ended']]);
+    expect(await f.view(OPERATOR, holdId)).toEqual(view);
+    expect((await f.gate.approvals.deadLetters(OPERATOR)).items).toEqual(listed);
+    expect(await f.gate.approvals.get(BOB, holdId)).toEqual(approverView);
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
+
+  it('a re-dispatch that began before the end is request_deleted and runs nothing when the end passes while it is being checked', async () => {
+    let pass = (): void => undefined;
+    const f = fixture({ callerStatus: async () => (pass(), true) });
+    const { holdId } = await f.deadLetter({ tool: 'sync_ledger' });
+    f.advance(DEAD_LETTER_RETENTION_MS - 1);
+    pass = () => f.advance(1);
+    const runs = f.calls.length;
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual({ ok: false, reason: 'request_deleted' });
+    await f.settled();
+    expect(f.calls).toHaveLength(runs);
+    expect((await f.record(holdId)).executions).toHaveLength(1);
+  });
+
+  it('a re-dispatch whose end passes between its own check and the run\'s read of the request is request_deleted, and the hold stays as it was', async () => {
+    let pass: (() => void) | undefined;
+    const f = fixture({
+      wrap: (memory) =>
+        ({
+          ...around(memory, async () => undefined),
+          async get(key: string, o?: { readonly fresh?: boolean }) {
+            if (key.startsWith('hold-request/') && pass !== undefined) {
+              pass();
+              pass = undefined;
+            }
+            return memory.get(key, o);
+          },
+        }) as StateStore,
+    });
+    const { holdId } = await f.deadLetter({ tool: 'sync_ledger' });
+    f.advance(DEAD_LETTER_RETENTION_MS - 1);
+    pass = () => f.advance(1);
+    const before = await f.record(holdId);
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toEqual({ ok: false, reason: 'request_deleted' });
+    expect(await f.record(holdId)).toEqual(before);
+  });
+
   it('carry: a dead letter\'s operation outlives it: kept with a 10-day retention past the old 7-day record retention, settled then, and deleted with the hold\'s tombstone, its action log too', async () => {
     const proof = testProofVerifier('confirm');
     const f = fixture({ proofVerifiers: { send_batch: proof.verifier } });
