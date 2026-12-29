@@ -122,7 +122,8 @@ export type EvidenceChainResult =
  * `[a-z_]`) is a later version's: its §3.1 fields, its place in the chain and
  * the hash over the whole record are checked the same way, and a phase written
  * any other way is refused. What this can't see: whether such a record's other
- * fields make sense, or were made with the right key.
+ * fields make sense, or were made with the right key. The result doesn't count
+ * them: a caller counts the records `isKnownEvidenceRecord` says no to.
  *
  * Never throws for bad records; throws a `TypeError` for invalid options.
  *

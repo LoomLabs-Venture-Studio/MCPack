@@ -32,7 +32,7 @@ import { startAssembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
 import { assembleEnforcing } from './support/enforce.js';
-import { callRecord, digestTag, firstCheckpoint, gateRecord, JournalBuilder, keyedTag, POLICY_HASH, reframe, SETTING, smallSnapshot, stateRecord, T0 } from './support/journal-builder.js';
+import { callRecord, digestTag, firstCheckpoint, gateRecord, JournalBuilder, keyedTag, POLICY_HASH, reframe, SETTING, smallJournal, smallSnapshot, stateRecord, T0 } from './support/journal-builder.js';
 import type { BuiltBatch } from './support/journal-builder.js';
 import { journalHome, memoryLocks } from './support/journal-gate.js';
 import type { JournalHome } from './support/journal-gate.js';
@@ -491,5 +491,140 @@ describe('UP-1: through every reader, byte for byte', () => {
     await serve(1);
     expect(await cli('journal', 'verify', dir, '--checkpoints', checkpoints)).toMatchObject({ code: 0 });
     expect(linesIn(join(dir, 'evidence'))).toEqual(evidenceTexts(join(dir, JOURNAL_FILE)));
+  });
+});
+
+describe('UP-1: `journal verify` says that it met evidence it couldn\'t judge (QA 61, F1)', () => {
+  const LINE = 'evidence of phases this version doesn\'t know: ';
+  const CHECKED = '; only their common fields, hashes and links were checked';
+  const stored = (bytes: Uint8Array): { readonly dir: Promise<string> } => ({
+    dir: home().then((h) => {
+      writeFileSync(pathOf(h), bytes, { mode: 0o600 });
+      return h.dir;
+    }),
+  });
+  const journalOf = (b: JournalBuilder): Buffer => Buffer.concat(b.batches.map((x) => x.bytes));
+  const verify = async (b: JournalBuilder) => {
+    const dir = await stored(journalOf(b)).dir;
+    const [text, json] = [await cli('journal', 'verify', dir), await cli('journal', 'verify', dir, '--json')];
+    return { dir, code: text.code, lines: text.out.split('\n'), json: JSON.parse(json.out) as Record<string, unknown> };
+  };
+  const call = (decisionId: string, fields: Fields): Later => ({ kind: 'evidence', record: { ...((callRecord(SETTING, decisionId) as Later).record as unknown as Fields), ...fields } as unknown as EvidenceBody });
+  const empty = (): Fields => ({});
+
+  // QA's four forged journals: every link and hash right, no key needed.
+  it.each<[string, readonly Later[], number, string]>([
+    ['every `denied` made `denied_`', [call('dec_1', { phase: 'denied_' }), call('dec_2', { phase: 'denied_' })], 2, 'denied_'],
+    ['`approval` made `approvals`, its approver gone', [later('approvals', { rulesFired: [] })], 1, 'approvals'],
+    ['principals under a retired key, `authorized` made `authorised`', [call('dec_1', { phase: 'authorised', principalKey: keyedTag('sha384', 'p0') })], 1, 'authorised'],
+    ['every record but the first emptied and made `a`', [later('a', empty(), 'x_1'), later('a', empty(), 'x_2'), later('a', empty(), 'x_3')], 3, 'a'],
+  ])('%s', async (_name, records, count, phase) => {
+    const b = started();
+    b.later(records);
+    const seen = await verify(b);
+    expect(seen.code).toBe(0);
+    expect(seen.lines).toContain(`${LINE}${count} ${count === 1 ? 'record' : 'records'} (${phase})${CHECKED}`);
+    expect(seen.json['unknownPhases']).toEqual({ records: count, phases: [phase] });
+  });
+
+  it('nothing without such records: the key is there, the text has no line', async () => {
+    const b = started();
+    b.add([callRecord(SETTING, 'dec_1')]);
+    const seen = await verify(b);
+    expect(seen.lines.filter((line) => line.includes('phases'))).toEqual([]);
+    expect(seen.json['unknownPhases']).toEqual({ records: 0, phases: [] });
+  });
+
+  it('the line stays short: at most 8 names, sorted, then how many more', async () => {
+    const letters = 'abcdefghijklmnopqrstuvwxyz';
+    const name = (i: number): string => `${'z'.repeat(29)}${letters[Math.floor(i / 676)]}${letters[Math.floor(i / 26) % 26]}${letters[i % 26]}`;
+    const b = started();
+    for (let i = 2_999; i >= 0; i -= 500) b.later(Array.from({ length: 500 }, (_, j) => later(name(i - j), empty(), `x_${i - j}`)));
+    const seen = await verify(b);
+    const first = Array.from({ length: 8 }, (_, i) => name(i));
+    const line = `${LINE}3,000 records (${first.join(', ')} and 2,992 more)${CHECKED}`;
+    expect(seen.lines).toContain(line);
+    expect(seen.json['unknownPhases']).toEqual({ records: 3_000, phases: first });
+    expect(Math.max(...seen.lines.map((l) => l.length))).toBeLessThan(500);
+    const nine = started();
+    nine.later(Array.from({ length: 9 }, (_, i) => later(name(i), empty(), `x_${i}`)));
+    expect((await verify(nine)).lines).toContain(`${LINE}9 records (${first.join(', ')} and 1 more)${CHECKED}`);
+  });
+
+  it('a discarded batch says so too, above the command that cuts it; the list and its digest are as they were', async () => {
+    const b = started();
+    b.add([stateRecord('usage/a', { used: 1 })]);
+    b.later([later('response', empty(), 'x_1'), later('response', empty(), 'x_2')]);
+    b.later([call('dec_1', {}), later('other_phase', empty(), 'x_3')]);
+    const [first, damaged, ...rest] = b.batches.map((x) => Buffer.from(x.bytes)) as [Buffer, Buffer, ...Buffer[]];
+    damaged[60]! ^= 1;
+    const dir = await stored(Buffer.concat([first, damaged, ...rest])).dir;
+    const text = (await cli('journal', 'verify', dir)).out;
+    expect(text).toContain(
+      `  1 call, 0 holds, 0 approvals, 0 quota changes.\n  ${LINE}3 records (other_phase, response).\n`,
+    );
+    expect(text).toContain(`:\n    ${LINE}2 records (response)\n`);
+    expect(text).toContain(`:\n    calls: dec_1\n    ${LINE}1 record (other_phase)\n`);
+    expect(text).not.toContain('no calls, holds, approvals or quota changes');
+    // The digest, as 0592ae3 printed it for these bytes.
+    expect(/Discard-list digest: (\S+)/.exec(text)![1]).toBe('sha384:a461fd3fff16922ff37cef164f3e432d1478489aaddf4ed1cb400dcea4c9e48ed03d69fb535650c5ffa9b4b6a687127c');
+    const cut = await cli('journal', 'accept-truncation', dir, '--after-seq', '1', '--discard-digest', 'sha384:a461fd3fff16922ff37cef164f3e432d1478489aaddf4ed1cb400dcea4c9e48ed03d69fb535650c5ffa9b4b6a687127c', '--yes');
+    expect(cut.code).toBe(0);
+    expect(cut.out).toContain(`quota changes.\n  ${LINE}3 records (other_phase, response).\n`);
+  });
+
+  it('a journal without such records prints and returns what it did before, byte for byte, the discard digest included', async () => {
+    const whole = smallJournal(4);
+    const [first, damaged, ...rest] = whole.batches.map((x) => Buffer.from(x.bytes)) as [Buffer, Buffer, ...Buffer[]];
+    damaged[60]! ^= 1;
+    const dir = await stored(Buffer.concat([first, damaged, ...rest])).dir;
+    const plain = (s: string): string => s.replaceAll(dir, '<dir>');
+    const text = (await cli('journal', 'verify', dir)).out;
+    expect(plain(text)).toMatchInlineSnapshot(`
+      "journal: 2 records in 1 batch, seq 1–2, evidence 1; setting sha384 c1/p1 since seq 1
+      writer: writer 1, generation 7, mode enforce, report not recorded
+      damage: journal, byte offset 1341: batch seq 3–6 from writer 1 fails its checksum, and valid batches follow it.
+      Accepting a truncation discards 3 acknowledged batches, seq 7–18 (writer 1):
+        3 calls, 3 holds, 0 approvals, 3 quota changes.
+        seq 7–10, writer 1, byte offset 4187, 2025-12-09T08:46:42.000Z:
+          calls: dec_2
+          holds: hold_2
+          quota changes: usage/hmac-sha384:c1:020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202
+        seq 11–14, writer 1, byte offset 7035, 2025-12-09T08:46:43.000Z:
+          calls: dec_3
+          holds: hold_3
+          quota changes: usage/hmac-sha384:c1:030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303
+        seq 15–18, writer 1, byte offset 9887, 2025-12-09T08:46:44.000Z:
+          calls: dec_4
+          holds: hold_4
+          quota changes: usage/hmac-sha384:c1:040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404
+        Discard-list digest: sha384:ac451c2f44d510029fcde3257d571d8d3c66410e4f55768342017ccf19465c3a2a4d3fa50e0218e4d242526b654e28d1
+      Option 1, restore from a backup, then start again:
+        mcpack journal restore <dir> --from BACKUP_DIR
+      Option 2, accept exactly the listed truncation, then start again:
+        mcpack journal accept-truncation <dir> --after-seq 2 --discard-digest sha384:ac451c2f44d510029fcde3257d571d8d3c66410e4f55768342017ccf19465c3a2a4d3fa50e0218e4d242526b654e28d1
+      "
+    `);
+    const { unknownPhases: _added, ...json } = JSON.parse((await cli('journal', 'verify', dir, '--json')).out) as Record<string, unknown>;
+    expect(JSON.stringify(json)).toMatchInlineSnapshot(`"{"records":2,"batches":1,"seq":{"first":1,"last":2},"evidenceSeq":{"first":1,"last":1},"settings":[{"fromSeq":1,"alg":"sha384","contentKeyId":"c1","principalKeyId":"p1","reason":"first"}],"tail":null,"damage":{"offset":1341,"kind":"payload_checksum","batch":{"firstSeq":3,"lastSeq":6,"writer":1},"afterSeq":2,"description":"batch seq 3–6 from writer 1 fails its checksum, and valid batches follow it","discardDigest":"sha384:ac451c2f44d510029fcde3257d571d8d3c66410e4f55768342017ccf19465c3a2a4d3fa50e0218e4d242526b654e28d1","discard":{"v":1,"journal":"journal","afterSeq":2,"truncateAt":1341,"fileBytes":12739,"batches":[{"offset":4187,"bytes":2848,"firstSeq":7,"lastSeq":10,"writer":1,"time":1765270002000,"payloadCrc":3601949054,"calls":["dec_2"],"holds":["hold_2"],"approvals":[],"quotaChanges":["usage/hmac-sha384:c1:020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202"]},{"offset":7035,"bytes":2852,"firstSeq":11,"lastSeq":14,"writer":1,"time":1765270003000,"payloadCrc":3841955736,"calls":["dec_3"],"holds":["hold_3"],"approvals":[],"quotaChanges":["usage/hmac-sha384:c1:030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303"]},{"offset":9887,"bytes":2852,"firstSeq":15,"lastSeq":18,"writer":1,"time":1765270004000,"payloadCrc":4217936679,"calls":["dec_4"],"holds":["hold_4"],"approvals":[],"quotaChanges":["usage/hmac-sha384:c1:040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404"]}]}},"writers":[{"seq":2,"writer":1,"generation":7,"mode":"enforce","enforcement":null}]}"`);
+    const digest = /Discard-list digest: (\S+)/.exec(text)![1]!;
+    const cut = await cli('journal', 'accept-truncation', dir, '--after-seq', String((json['damage'] as { afterSeq: number }).afterSeq), '--discard-digest', digest, '--yes');
+    expect(cut.code).toBe(0);
+    expect(plain(cut.out).replace(/accepted-(\d+)-\d+/g, 'accepted-$1-<ms>')).toMatchInlineSnapshot(`
+      "Accepting a truncation discards 3 acknowledged batches, seq 7–18 (writer 1):
+        3 calls, 3 holds, 0 approvals, 3 quota changes.
+        11,398 bytes after seq 2, from byte offset 1341. IDs: mcpack journal verify <dir>
+      The bytes are kept in quarantine/accepted-2-<ms>.bin, and a gap record at seq 3 names seq 3–18.
+      Accepted: the journal ends at seq 3 (the gap record, under the offline tools' writer 0); the discarded bytes are in quarantine/accepted-2-<ms>.bin. Start the gate again.
+      "
+    `);
+  });
+
+  it('the documented line is what the command prints', async () => {
+    const example = `${LINE}4 records (response)${CHECKED}`;
+    expect(readFileSync(join(__dirname, '..', 'docs', 'journal.md'), 'utf8')).toContain(`\`${example}\``);
+    const b = started();
+    b.later([1, 2, 3, 4].map((i) => later('response', empty(), `x_${i}`)));
+    expect((await verify(b)).lines).toContain(example);
   });
 });

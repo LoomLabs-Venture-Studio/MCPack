@@ -1546,6 +1546,8 @@ It accepts a record of a phase this version doesn't know (§9.1). What it can't 
 - whether such a record's own fields make sense, or were made with the right key;
 - the state and event records between two evidence records. The journal's own check, `mcpack journal verify`, reads those.
 
+Its result doesn't say how many such records it accepted. Count them with the guard: once the result is `ok`, `(records as EvidenceWireRecord[]).filter((r) => !isKnownEvidenceRecord(r)).length`. `mcpack journal verify` prints their number and phases for a journal.
+
 ### 9.8 D9, as a sink sees it
 
 When the buffer (the evidence in the journal the sink hasn't acknowledged) nears its limit, the disk runs low or the journal fails, MCPack refuses the calls that would run or be held, and records the refusals while the journal still takes writes (a failed journal takes none). Nothing the journal accepted is ever dropped: the buffer is the journal itself, and the sink gets every record once it is back. For a sink this means:
