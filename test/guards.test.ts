@@ -293,8 +293,8 @@ const HANDSHAKE_NEEDLES: readonly string[] = ['sessionid', 'clientinfo', 'getcli
  * - `clientInfo` in `src/http-login.ts`: the same name and version in the
  *   `initialize` requests that the login test writes itself (21B contracts
  *   §5.3). That file only sends them, to the upstream; it never sees a caller.
- * - `SESSION_IDLE_MS` in `src/contracts.ts` and `src/index.ts`: a duration,
- *   signed in the 21C contracts §2.1, that only looks like a session ID when
+ * - `SESSION_IDLE_MS` in `src/contracts.ts`, `src/index.ts` and
+ *   `src/session/record.ts`: a duration, signed in the 21C contracts §2.1, that only looks like a session ID when
  *   folded. A later file that needs the name adds its own line.
  */
 const HANDSHAKE_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
@@ -303,6 +303,7 @@ const HANDSHAKE_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['src/http-login.ts', new Set(['clientInfo'])],
   ['src/contracts.ts', new Set(['SESSION_IDLE_MS'])],
   ['src/index.ts', new Set(['SESSION_IDLE_MS'])],
+  ['src/session/record.ts', new Set(['SESSION_IDLE_MS'])],
 ]);
 
 /**
@@ -587,7 +588,7 @@ describe('static guards over src/ and package.json', () => {
       expect(handshakeViolations('src/gate.ts', scanSource('src/gate.ts', sent))).toHaveLength(3);
     });
 
-    it('IE-2 (scan) self-check: SESSION_IDLE_MS is allowed as an exact identifier, in its two files only', () => {
+    it('IE-2 (scan) self-check: SESSION_IDLE_MS is allowed as an exact identifier, in its three files only', () => {
       const source = [
         'const a = SESSION_IDLE_MS;',
         'const b = ctx.sessionId;',
@@ -599,7 +600,7 @@ describe('static guards over src/ and package.json', () => {
         'identifier "SESSION_ID" reads handshake data (sessionid)',
         'identifier "SESSION_IDLE_MS_X" reads handshake data (sessionid)',
       ];
-      for (const path of ['src/contracts.ts', 'src/index.ts']) {
+      for (const path of ['src/contracts.ts', 'src/index.ts', 'src/session/record.ts']) {
         expect(handshakeViolations(path, scanSource(path, source))).toEqual(others.map((text, i) => `${path}:${i + 2}: ${text}`));
       }
       expect(handshakeViolations('src/x.ts', scanSource('src/x.ts', source))).toEqual([

@@ -707,6 +707,7 @@ export function changingBatches(store: StateStore, change: (batch: CommitBatch) 
     sharing: store.sharing,
     open: () => store.open(),
     get: (key, opts) => store.get(key, opts),
+    getMany: (keys, opts) => store.getMany(keys, opts),
     commit: (batch, opts) => store.commit(change(batch), opts),
     scan: (prefix, opts) => store.scan(prefix, opts),
     close: () => store.close(),
