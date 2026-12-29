@@ -42,7 +42,7 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 ### 0.4 Provisional parts
 
-Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. So are the response hook (§3.5) and sessions (§3.6) of Phase 21C. Phase 21B (remote tool servers) and the rest of 21C are not. These are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
+Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. So are Phase 21B (remote tool servers, [proxy mode](proxy.md)) and, of Phase 21C, the response hook (§3.5) and sessions (§3.6). The rest of 21C isn't built. These parts are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
 
 1. **The cross-tool-rules adapter's** name and shape. 21C.
 2. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
@@ -55,7 +55,7 @@ Three items that stood here before 21A are settled by it:
 
 The hook (§3.5), the session (§3.6) and the rulebook's data classes and session conditions (§3.6) are settled: their types are stated there and marked [PUBLIC, STABLE]. Sessions are per person (`userKey`).
 
-The conformance suite is versioned (§14.1). Phase 21C raises its version when it adds checks for the response hook.
+The conformance suite is versioned (§14.1). Phase 21C raised its version to 2 when it added the checks for the response hook.
 
 ## 1. Contract map
 
