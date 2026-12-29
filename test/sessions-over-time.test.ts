@@ -2,6 +2,7 @@
  * Sessions over time (21C contracts §6.3, §6.4; SS-7 and the parts of SS-9 that need a real journal): the sweep, compaction,
  * the check of the principal keys at startup, and a clock reset. The model of the reset is session-reset-model.test.ts.
  */
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -16,12 +17,13 @@ import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { buildSnapshot } from '../src/journal/compaction.js';
 import { CLOCK_RESET_KEY } from '../src/journal/file-store.js';
 import type { ClockResetRequest } from '../src/journal/file-store.js';
+import { nodeRawFs } from '../src/journal/fileops.js';
 import { runMcpackCli } from '../src/journal/tool.js';
 import { validateRing } from '../src/keys/provider.js';
 import type { LoadedKeyRing } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
-import { applyClockReset, startAssembled } from '../src/serve.js';
-import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
+import { applyClockReset, clockResetRefusal, startAssembled } from '../src/serve.js';
+import type { Assembled, JournalIo, JournalSetup, JournalSlot } from '../src/serve.js';
 import { lowerSessions, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, writeAtReset } from '../src/session/over-time.js';
 import { emptySession, lowerSession, MARK_MS, mergeSession, sessionEnded, sessionEndsAt } from '../src/session/record.js';
 import type { SessionRecord } from '../src/session/record.js';
@@ -344,11 +346,18 @@ async function deployment() {
   const { root } = await newHome();
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
   const fixed = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1') };
-  const dir = join(root, 'served');
+  let dir = join(root, 'served');
   let generation = 0;
   return {
-    dir,
-    async start(principal: LoadedKeyRing, wall: number, sweepMs = 0): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
+    get dir() {
+      return dir;
+    },
+    /** The journal as a process that died here leaves it: the next start opens a copy of it. */
+    died() {
+      execFileSync('cp', ['-pR', dir, `${dir}-after`]);
+      dir = `${dir}-after`;
+    },
+    async start(principal: LoadedKeyRing, wall: number, { sweepMs = 0, io = {} }: { readonly sweepMs?: number; readonly io?: JournalIo } = {}): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
       generation += 1;
       const file = join(root, `manifest-${generation}.json`);
       writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'over-time', generation }, hooks: {}, rulebook: RULES, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
@@ -360,14 +369,14 @@ async function deployment() {
         defaultRole: 'agent',
         keys: { ...fixed, principal: { active: entry(principal.active), retired: principal.retired.map(entry) } },
         manifest: { file, hash: loadManifest(file).hash },
-        journal: { dir, fsyncProbe: 'off' },
+        journal: { dir, fsyncProbe: 'off', ...(io.raw === undefined ? {} : { durableWaitTimeoutMs: 100 }) },
       };
       const assembled = await startAssembled(
         assembleEnforcing(config, {
           ...createBuildBackend([TOOL]),
           serverInfo: { name: 'over-time', version: '1' },
           holdSweepMs: sweepMs,
-          journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, wall: () => time.t },
+          journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, wall: () => time.t, ...io },
           evidenceIo: { log: (line: string) => void log.push(line) },
         }),
       );
@@ -439,9 +448,93 @@ describe('served starts', () => {
     await copy.stop();
   });
 
+  /** A disk on which the write of the clock reset's record, or the flush after it, waits for `until`. */
+  function stalling(op: 'write' | 'fsync', until: Promise<unknown>) {
+    let reached!: () => void;
+    const stalled = new Promise<void>((resolve) => (reached = resolve));
+    let waits = false;
+    const raw: JournalIo['raw'] = {
+      ...nodeRawFs,
+      write: async (fd, buffer, offset, length, position) => {
+        if (Buffer.from(buffer.buffer, buffer.byteOffset + offset, length).includes('"event":"reset"')) {
+          waits = true;
+          if (op === 'write') {
+            reached();
+            await until;
+          }
+        }
+        return nodeRawFs.write(fd, buffer, offset, length, position);
+      },
+      fsync: async (fd) => {
+        if (waits && op === 'fsync') {
+          reached();
+          await until;
+        }
+        return nodeRawFs.fsync(fd);
+      },
+    };
+    return { raw, stalled };
+  }
+  /** A person's session three days ahead, and the operator's request at T0. */
+  async function aheadWithRequest() {
+    const d = await deployment();
+    const copy = await d.start(old, T0);
+    const mark = T0 + 3 * DAY;
+    copy.time.t = mark;
+    const was = session(mark, nameOf(ALICE.userKey), { tools: ['export_all', 'read_customer'], classes: ['pii', 'secret'] });
+    await copy.store.commit(put([[keyOf(ALICE.userKey), was]]));
+    await copy.stop();
+    const out = { write: () => true };
+    expect(await runMcpackCli(['journal', 'clock-reset', d.dir, '--yes'], { stdout: out, stderr: out, now: () => T0 })).toBe(0);
+    return { d, mark, was };
+  }
+
+  it('SS-9: a start whose clock reset waits for the disk serves nothing before it has landed; then the time is lowered and the session whole', served, async () => {
+    const { d, mark, was } = await aheadWithRequest();
+    let release!: () => void;
+    const { raw, stalled } = stalling('fsync', new Promise<void>((resolve) => (release = resolve)));
+    let up = false;
+    const starting = d.start(old, T0, { io: { raw } }).finally(() => (up = true));
+    await stalled;
+    // Five times the durable wait: the batch has been answered `durable_timeout` long ago.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(up).toBe(false);
+    release();
+    const copy = await starting;
+    expect(copy.assembled.gate.now()).toBe(T0);
+    expect(copy.log.filter((line) => line.startsWith('MCPack: clock reset:'))).toHaveLength(1);
+    expect((await read(copy.store, nameOf(ALICE.userKey), T0)).record).toEqual({ ...was, startedAt: T0, lastActivity: T0, reset: mark });
+    await copy.stop();
+  });
+
+  it('SS-9: a disk that never answers the clock reset: the start refuses, and the next one goes on where it stopped', served, async () => {
+    const { d, mark, was } = await aheadWithRequest();
+    const { raw, stalled } = stalling('write', new Promise(() => undefined));
+    const starting = d.start(old, T0, { io: { raw, clockResetWaitMs: 300 } });
+    await expect(starting).rejects.toThrow(clockResetRefusal(d.dir, "couldn't be recorded (the journal didn't confirm it within 300 ms)"));
+    await stalled;
+    d.died();
+    const copy = await d.start(old, T0 + HOUR);
+    expect((await copy.store.get<ClockResetRequest>(CLOCK_RESET_KEY))!.value.processed).toMatchObject({ at: T0 + HOUR });
+    expect((await copy.store.get<SessionRecord>(keyOf(ALICE.userKey)))!.value).toEqual({ ...was, startedAt: T0, lastActivity: T0, reset: mark });
+    await copy.stop();
+  });
+
+  it('SS-7: a start refused for a missing key has written nothing, so no serving copy learns of it', served, async () => {
+    const d = await deployment();
+    let copy = await d.start(old, T0);
+    await copy.store.commit(put([[keyOf(ALICE.userKey), session(T0, nameOf(ALICE.userKey))]]));
+    await copy.stop();
+    copy = await d.start(both, T0 + HOUR);
+    await copy.stop();
+    const bytes = readFileSync(join(d.dir, 'journal'));
+    await expect(d.start(ring(P2), T0 + 2 * HOUR)).rejects.toThrow('MCPack: 1 sessions still need the principal key "p1"');
+    expect(readFileSync(join(d.dir, 'journal')).equals(bytes)).toBe(true);
+  });
+
   it("SS-7: the sweep duty deletes what has ended, on the gate's timer and under its fence", served, async () => {
     const d = await deployment();
-    const copy = await d.start(old, T0, 20);
+    const copy = await d.start(old, T0, { sweepMs: 20 });
     const commits = vi.spyOn(copy.store, 'commit');
     // Ended when written: were the clock moved on instead, the daily compaction could drop it first.
     await copy.store.commit(put([[keyOf('a'), session(T0 - 25 * HOUR, nameOf('a'))], [keyOf('b'), session(T0, nameOf('b'))]]));

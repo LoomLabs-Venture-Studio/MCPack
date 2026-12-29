@@ -53,7 +53,7 @@ import { applyClockReset, clockJumpWarning, clockRecordsLostLine, clockResetLine
 import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
-import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
 import type { RawFs } from '../src/journal/fileops.js';
@@ -946,19 +946,31 @@ describe('applyClockReset: what it leaves alone, and what it refuses', () => {
     expect(await clockRecords(d.path)).toEqual([]);
   });
 
-  it("a durable-wait timeout leaves the reset to land later; any other refusal stops startup with the journal's answer", async () => {
+  it("after a durable-wait timeout the start waits for the reset's batch and goes by how it ended; any other refusal stops startup with the journal's answer", async () => {
     const d = deployment();
     const a = await d.start(T0);
     const real = a.assembled.journal!.store()!;
     const pending: ClockResetRequest = { v: 1, requestedAt: T0, highWater: T0, processed: null };
-    const answering = (answer: CommitResult): JournalSlot => ({
+    const answering = (answer: CommitResult, late?: (options: CommitOptions) => void): JournalSlot => ({
       store: Object.assign(Object.create(real) as typeof real, {
         get: async () => ({ version: 7, value: pending }),
-        commit: async () => answer,
+        commit: async (_batch: CommitBatch, options: CommitOptions) => {
+          if (late !== undefined) setTimeout(() => late(options), 20);
+          return answer;
+        },
       }),
     });
-    await applyClockReset(a.assembled, a.assembled.journal!, answering({ ok: false, conflict: 'durable_timeout' }));
+    const queued: CommitResult = { ok: false, conflict: 'durable_timeout' };
+    const journal = a.assembled.journal!;
+    // Another copy processed the request first.
+    await applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLost!(`version:${CLOCK_RESET_KEY}`)));
     expect(a.log).toEqual([]);
+    await applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLate!()));
+    expect(a.log).toEqual([clockResetLine(T0, T0, 0)]);
+    const refused = (why: string): string => clockResetRefusal(d.dir, `couldn't be recorded (${why})`);
+    await expect(applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLost!('journal_failed')))).rejects.toThrow(refused('the journal failed'));
+    await expect(applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLost!('superseded')))).rejects.toThrow(refused('the journal refused it: superseded'));
+    await expect(applyClockReset(a.assembled, { ...journal, io: { ...journal.io, clockResetWaitMs: 30 } }, answering(queued))).rejects.toThrow(refused("the journal didn't confirm it within 30 ms"));
     // CTO decision 4: what asked for the reset, what failed, and the next step.
     await expect(applyClockReset(a.assembled, a.assembled.journal!, answering({ ok: false, conflict: 'record_invalid' }))).rejects.toThrow(
       `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: record_invalid), so the gate won't start. ` +

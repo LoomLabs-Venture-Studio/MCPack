@@ -281,6 +281,8 @@ export interface JournalIo {
   readonly approverHealthTimeoutMs?: number;
   /** The system clock the journal's gate clock reads (19-14: clock tests, never a real clock change); default `Date.now`. */
   readonly wall?: () => number;
+  /** How long a start waits for a clock reset that is queued to reach the disk (21C); default {@link CLOCK_RESET_WAIT_MS}. */
+  readonly clockResetWaitMs?: number;
 }
 
 /**
@@ -2441,6 +2443,9 @@ async function checkSessionKeys(store: Pick<StateStore, 'get' | 'scan'>, clock: 
   return olderSessionKey(store, { ring, journalKeyId, now: Math.max(to, mark - (clock.alarm()?.stepMs ?? 0)), reset: { mark, to } });
 }
 
+/** How long a start waits, on the steady clock, for its clock reset to reach the disk once the durable wait is over. */
+const CLOCK_RESET_WAIT_MS = 60_000;
+
 /** An error's text for a refusal: MCPack's without its prefix and final period. */
 const failureText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/^MCPack: /, '').replace(/\.$/, '');
 
@@ -2467,6 +2472,11 @@ const failureText = (error: unknown): string => (error instanceof Error ? error.
  * A copy that loses the race writes nothing more: its expiry's batches and
  * its record expect the request's version, and it applied the winner's reset
  * when it caught up.
+ *
+ * On a slow disk step 2's batch can outlast the durable wait. The start then
+ * waits until it has landed or failed, at most {@link CLOCK_RESET_WAIT_MS},
+ * and refuses when it failed or isn't known by then: the next start goes on
+ * where this one stopped.
  *
  * Exported for tests only (CL-4's race, the refusals); never part of the
  * public API.
@@ -2503,11 +2513,23 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
     policyHash: assembled.policyHash ?? policyHash(null),
   });
   const processed: ClockResetRequest = { ...found.value, processed: { at: wall, decisionId: record.decisionId } };
+  let ended!: (result: CommitResult) => void;
+  const late = new Promise<CommitResult>((resolve) => (ended = resolve));
   let committed: CommitResult;
   try {
-    committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }));
+    committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }), {
+      onLate: () => ended({ ok: true }),
+      onLost: (conflict) => ended({ ok: false, conflict }),
+    });
   } catch (error: unknown) {
     throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal failed: ${failureText(error)})`), { cause: error });
+  }
+  if (!committed.ok && committed.conflict === 'durable_timeout') {
+    // Still queued, and until it lands the gate's time is the old mark. A session just lowered looks ended there, so its
+    // person's next call would start an empty one over it (21C): nothing is served before this batch has ended.
+    const waitMs = journal.io.clockResetWaitMs ?? CLOCK_RESET_WAIT_MS;
+    if (!(await within(performance.now() + waitMs, late))) throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal didn't confirm it within ${waitMs} ms)`));
+    committed = await late;
   }
   if (committed.ok) {
     const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
@@ -2517,10 +2539,10 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
     if (warning !== undefined) log(warning);
     return;
   }
-  // Another copy processed it first (its reset applied as this copy caught up), or the batch is still queued
-  // (a durable-wait timeout: the reset applies when it lands).
-  if (committed.conflict.startsWith('version:') || committed.conflict === 'durable_timeout') return;
-  throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal refused it: ${committed.conflict})`));
+  // Another copy processed it first: its reset applied as this copy caught up.
+  if (committed.conflict.startsWith('version:')) return;
+  const why = committed.conflict === 'journal_failed' ? 'the journal failed' : `the journal refused it: ${committed.conflict}`;
+  throw new Error(clockResetRefusal(dir, `couldn't be recorded (${why})`));
 }
 
 // ─── Evidence: the sink, the drain and D9's buffer (19-09) ─────────────────────
@@ -2738,7 +2760,8 @@ export async function startAssembled(
       // server or credential, is ended, with its records, before anything is served.
       await endLegacy(assembled, journalSlot);
     } catch (error: unknown) {
-      await assembled.handle.destroy({ timeoutMs: 0 });
+      // The journal can't close, or give up its locks, while the disk doesn't answer a write. The refusal is told all the same.
+      await within(performance.now() + DEFAULT_DESTROY_TIMEOUT_MS + journal.config.durableWaitTimeoutMs, assembled.handle.destroy({ timeoutMs: 0 }));
       throw error;
     }
     const store = journalSlot.store!;
