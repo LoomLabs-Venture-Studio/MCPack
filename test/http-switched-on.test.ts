@@ -387,6 +387,64 @@ describe('the operator lines through the gate', () => {
     ]);
   });
 
+  // The answers below are to requests sent before the failure was seen: they say nothing about the server now.
+  it('a late answer after the server stopped listening prints no "answers again"', async () => {
+    const late: Array<() => void> = [];
+    const upstream = await server({
+      ok: replies(text('done')),
+      slow: ({ response, answer: right }) => void late.push(() => response.end(right)),
+    });
+    const { call } = await gate(upstream.url);
+    const running = call('slow');
+    await vi.waitFor(() => expect(late).toHaveLength(1));
+    // A graceful shutdown: no new connection, and the open one is still answered.
+    upstream.server.close();
+    await call('ok');
+    late[0]!();
+    await running;
+    await call('ok');
+    expect(printed).toEqual([`${U} can't be reached (ECONNREFUSED); calls are answered as not sent until it can.`]);
+  });
+
+  it('a late answer after a 401 prints no "answers again"; an answer to a later call does', async () => {
+    const late: Array<() => void> = [];
+    let revoked = false;
+    const upstream = await server({
+      ok: (sent) => (revoked ? status(401)(sent) : replies(text('done'))(sent)),
+      slow: ({ response, answer: right }) => void late.push(() => response.end(right)),
+    });
+    const { call } = await gate(upstream.url);
+    const running = call('slow');
+    await vi.waitFor(() => expect(late).toHaveLength(1));
+    revoked = true;
+    await call('ok');
+    late[0]!();
+    await running;
+    const refused = `${U} refuses MCPack's credential (HTTP 401).`;
+    expect(printed).toEqual([refused]);
+    revoked = false;
+    await call('ok');
+    expect(printed).toEqual([refused, AGAIN]);
+  });
+
+  it.each([401, 403])('a %i to notifications/initialized while a session is reopened gives the credential line, once', async (code) => {
+    let refused = false;
+    const upstream = await server({
+      ok: replies(text('done')),
+      ended: status(404),
+      'notifications/initialized': ({ response }) => void response.writeHead(refused ? code : 202).end(),
+    });
+    const { call } = await gate(upstream.url);
+    await call('ended');
+    refused = true;
+    await call('ok');
+    await call('ok');
+    expect(printed).toEqual([`${U} refuses MCPack's credential (HTTP ${code}).`]);
+    refused = false;
+    await call('ok');
+    expect(printed.slice(1)).toEqual([`${U} ended the session (HTTP 404); a new one is open.`, AGAIN]);
+  }, 30_000);
+
   it('a call the caller gives up says nothing about the server', async () => {
     const upstream = await server({ ok: replies(text('done')), silent: () => {} });
     const { call, proxy } = await gate(upstream.url);
@@ -478,16 +536,16 @@ describe('each line at most once a minute, by a steady clock', () => {
     made.sessionFailed(new UpstreamNotSentError('untrusted'));
     made.sessionFailed(new UpstreamNotSentError('tools_changed'));
     made.sessionFailed(new UpstreamUnknownError(401));
-    expect(lines.splice(0)).toEqual([ELSEWHERE]);
+    expect(lines.splice(0)).toEqual([ELSEWHERE, `${U} refuses MCPack's credential (HTTP 401).`]);
     made.sessionFailed(new UpstreamNotSentError('unreachable', 'ECONNREFUSED'));
     made.sessionFailed(new UpstreamNotSentError('session'));
     expect(lines.splice(0)).toEqual([`${U} could not open a new session (ECONNREFUSED); calls are answered as not sent until it can.`]);
-    made.reopened(404);
+    made.reopened(404, made.mark());
     expect(lines.splice(0)).toEqual([`${U} ended the session (HTTP 404); a new one is open.`, AGAIN]);
-    made.reopened(400);
+    made.reopened(400, made.mark());
     expect(lines).toEqual([]);
     clock.at = UPSTREAM_LINE_MS;
-    made.reopened(400);
+    made.reopened(400, made.mark());
     expect(lines.splice(0)).toEqual([`${U} ended the session (HTTP 400); a new one is open.`]);
     made.sessionFailed(new UpstreamUnknownError(503));
     made.toolsChanged();
@@ -496,6 +554,27 @@ describe('each line at most once a minute, by a steady clock', () => {
       `${U} now lists other tools than at startup; every call is refused until a restart. Review them with mcpack manifest pins.`,
     ]);
     expect(made.metrics().sessions).toBe(4);
+  });
+
+  it('a failure whose line is held back still stops an earlier answer from clearing the state', () => {
+    const made = monitor();
+    call(made, down);
+    call(made, {});
+    expect(lines.splice(0)).toEqual([DOWN_CODE, AGAIN]);
+    const earlier = made.onRequest('tools/call');
+    call(made, down);
+    earlier({});
+    expect(lines).toEqual([]);
+    // Sent after the failure, so it may clear; but the last line said "answers again", so there is nothing to say.
+    call(made, {});
+    expect(lines).toEqual([]);
+    // A session opening that started before a failure.
+    clock.at = UPSTREAM_LINE_MS;
+    const since = made.mark();
+    call(made, down);
+    lines.length = 0;
+    made.reopened(undefined, since);
+    expect(lines).toEqual([]);
   });
 
   it('the withheld line is once a minute and every message is counted; a log that throws changes nothing', () => {

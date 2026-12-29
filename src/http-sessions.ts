@@ -149,6 +149,7 @@ export class HttpSessions implements ToolBackend {
   }
 
   async #open(): Promise<Session> {
+    const since = this.#options.monitor.mark();
     const { transport, backend } = this.#options.open();
     this.#transports.add(transport);
     try {
@@ -158,7 +159,7 @@ export class HttpSessions implements ToolBackend {
       if (this.#closed) throw new UpstreamNotSentError('unreachable');
       const old = this.#current;
       this.#current = session;
-      this.#options.monitor.reopened(old.ended);
+      this.#options.monitor.reopened(old.ended, since);
       this.#retire(old);
       return session;
     } catch (error: unknown) {

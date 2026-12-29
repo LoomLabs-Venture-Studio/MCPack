@@ -26,6 +26,9 @@ export class UpstreamMonitor {
   readonly #printed = new Map<string, number>();
   /** What the operator was last told. */
   #told: State = 'up';
+  /** Requests are numbered as they start; `#failedAt` is the last one that had started when a failure was last seen. */
+  #started = 0;
+  #failedAt = 0;
   /** No line about the server's state until the start has succeeded: a failed start is a refusal. */
   #armed = false;
   readonly #name: string;
@@ -48,6 +51,11 @@ export class UpstreamMonitor {
     this.#armed = true;
   }
 
+  /** Taken where something starts that may later say the server answers again: see {@link reopened}. */
+  mark(): number {
+    return ++this.#started;
+  }
+
   /** Runs one `tools/call`. One that no transport was given (no session, cancelled first, closing) was never sent. */
   async counted<T>(call: () => Promise<T>): Promise<T> {
     const mark = { reached: false };
@@ -63,7 +71,8 @@ export class UpstreamMonitor {
     const isCall = method === 'tools/call';
     const mark = isCall ? this.#call.getStore() : undefined;
     if (mark !== undefined) mark.reached = true;
-    return (end) => this.#ended(isCall, end);
+    const since = this.mark();
+    return (end) => this.#ended(isCall, since, end);
   };
 
   /** For every transport's `onWithheld`: it must not throw. */
@@ -75,11 +84,14 @@ export class UpstreamMonitor {
     );
   };
 
-  /** A new session is open. `ended` is the status with which the server ended the one before. */
-  reopened(ended: number | undefined): void {
+  /**
+   * A new session is open. `ended` is the status with which the server ended the one before, and `since` the
+   * {@link mark} taken when the opening started.
+   */
+  reopened(ended: number | undefined, since: number): void {
     this.#counts.sessions++;
     if (ended !== undefined) this.#print('ended', ` ended the session (HTTP ${ended}); a new one is open.`);
-    this.#observe('up', ' answers again.');
+    this.#recovered(since);
   }
 
   /** No new session could be opened. A certificate, the address rule and a refused credential have lines of their own. */
@@ -90,19 +102,21 @@ export class UpstreamMonitor {
       if (error.reason === 'untrusted' || error.reason === 'tools_changed') return;
       if (error.code !== undefined) what = error.code;
     } else if (error instanceof UpstreamUnknownError && error.status !== undefined) {
-      if (error.status === 401 || error.status === 403) return;
+      // A 401 to a notification of the opening reaches no `onRequest`, so it is said here; one already said isn't again.
+      if (error.status === 401 || error.status === 403) return this.#refused(error.status);
       what = `HTTP ${error.status}`;
     }
-    this.#observe('no_session', ` could not open a new session (${what}); calls are answered as not sent until it can.`);
+    this.#failed('no_session', ` could not open a new session (${what}); calls are answered as not sent until it can.`);
   }
 
   /** Said once: the backend calls it once. */
   toolsChanged(): void {
+    this.#failedAt = this.#started;
     this.#say(' now lists other tools than at startup; every call is refused until a restart. Review them with mcpack manifest pins.');
   }
 
   /** The counts are for `tools/call`; the lines about the connection also come from a session being opened. */
-  #ended(isCall: boolean, { error, connection }: RequestEnd): void {
+  #ended(isCall: boolean, since: number, { error, connection }: RequestEnd): void {
     const status = error instanceof UpstreamUnknownError ? error.status : undefined;
     if (isCall) {
       if (error === undefined) this.#counts.answered++;
@@ -113,16 +127,31 @@ export class UpstreamMonitor {
     if (!this.#armed) return;
     const code = error instanceof UpstreamNotSentError ? (error.code ?? 'error') : 'error';
     if (connection === 'address') {
-      this.#observe('address', ' now answers from this machine, where its login wasn\'t confirmed; calls are answered as not sent. See docs/enforce-mode.md.');
+      this.#failed('address', ' now answers from this machine, where its login wasn\'t confirmed; calls are answered as not sent. See docs/enforce-mode.md.');
     } else if (connection === 'untrusted') {
-      this.#observe('untrusted', ` has a certificate MCPack doesn't trust (${code}); calls are answered as not sent.`);
+      this.#failed('untrusted', ` has a certificate MCPack doesn't trust (${code}); calls are answered as not sent.`);
     } else if (connection === 'unreachable' && isCall) {
-      this.#observe('unreachable', ` can't be reached (${code}); calls are answered as not sent until it can.`);
+      this.#failed('unreachable', ` can't be reached (${code}); calls are answered as not sent until it can.`);
     } else if (status === 401 || status === 403) {
-      this.#observe('refused', ` refuses MCPack's credential (HTTP ${status}).`);
+      this.#refused(status);
     } else if (error === undefined && isCall) {
-      this.#observe('up', ' answers again.');
+      this.#recovered(since);
     }
+  }
+
+  #refused(status: number): void {
+    this.#failed('refused', ` refuses MCPack's credential (HTTP ${status}).`);
+  }
+
+  /** Whether its line is printed or held back, nothing that started before now can say that the server answers again. */
+  #failed(state: State, line: string): void {
+    this.#failedAt = this.#started;
+    this.#observe(state, line);
+  }
+
+  /** An answer to what was sent before the failure was seen says nothing about the server now. */
+  #recovered(since: number): void {
+    if (since > this.#failedAt) this.#observe('up', ' answers again.');
   }
 
   /** A line when the state is not the one last told, so "answers again" follows only a line that said it doesn't. */
