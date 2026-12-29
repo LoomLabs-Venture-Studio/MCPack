@@ -35,6 +35,13 @@ const TIMEOUT = 120_000;
  */
 const DURABLE_WAIT = 5_000;
 
+/** The hold ID in the answer to a call that must be held. */
+function heldId({ text }: CallAnswer): string {
+  const id = /hold_[A-Za-z0-9_-]{20,}/.exec(text)?.[0];
+  if (id === undefined) throw new Error(`the call wasn't held; its answer: ${text}`);
+  return id;
+}
+
 /** Two copies, a hold on a refund, and a third process that can take the write lock. */
 async function heldRefund() {
   // Short, for the approver's socket path.
@@ -44,8 +51,7 @@ async function heldRefund() {
   const [a, b] = await d.startMany(2);
   procs.push(a!, b!);
   const { plan_handle } = await a!.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 10 });
-  const { text } = await a!.request<CallAnswer>('call', { tool: 'refund', args: { amount: 200, plan_handle } });
-  const holdId = /hold_[A-Za-z0-9_-]{20,}/.exec(text)![0];
+  const holdId = heldId(await a!.request<CallAnswer>('call', { tool: 'refund', args: { amount: 200, plan_handle } }));
   const lock = await startLockHelper(root);
   procs.push(lock);
   await lock.request('open', { dir: d.journalDir });
@@ -176,10 +182,7 @@ describe('a copy whose flush fails says that it is the one to stop', () => {
     const { plan_handle } = await other.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 100 });
     let amount = 200;
     /** A new hold, in the last batch of the journal: the failing copy can't know that it is on disk. */
-    const hold = async (): Promise<string> => {
-      const { text } = await other.request<CallAnswer>('call', { tool: 'refund', args: { amount: (amount += 1), plan_handle } });
-      return /hold_[A-Za-z0-9_-]{20,}/.exec(text)![0];
-    };
+    const hold = async (): Promise<string> => heldId(await other.request<CallAnswer>('call', { tool: 'refund', args: { amount: (amount += 1), plan_handle } }));
     const tip = (by: CopyProcess) => by.request<CallAnswer>('call', { tool: 'tip', args: { amount: 1 } });
     /** The failing copy named the cause and itself, once; every copy refuses until it is stopped, and then the other goes on. */
     const expectNamed = async (what: string): Promise<void> => {
@@ -229,6 +232,13 @@ describe('a copy whose flush fails says that it is the one to stop', () => {
       expect([events!.held, drain!.held]).toEqual([true, false]);
       const first = await t.hold();
       await vi.waitFor(() => expect(heard.join()).toContain(first), { timeout: 30_000, interval: 20 });
+      // The failing copy still stores that the webhook has it. If that were its first failed flush, it would stop before
+      // the next call is held, and that call would rightly be refused.
+      const { seq } = (await t.other.request<{ kind: string; holdId?: string; seq: number }[]>('journal')).find((r) => r.kind === 'event' && r.holdId === first)!;
+      await vi.waitFor(async () => {
+        const stored = await t.other.request<[string, { seq: number }][]>('scan', { prefix: 'outbox-cursor/' });
+        expect(stored.map(([, position]) => position.seq >= seq)).toEqual([true]);
+      }, { timeout: 30_000, interval: 20 });
       await t.failing.request('failFsync', { of: 'journal' });
       const holdId = await t.hold();
       await t.expectNamed("the journal's flush");
