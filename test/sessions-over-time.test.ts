@@ -11,6 +11,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { SESSION_IDLE_MS } from '../src/contracts.js';
+import type { RiskEngine } from '../src/contracts.js';
 import type { Digest } from '../src/crypto/digest.js';
 import { lowerAnswers, resultKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
@@ -513,11 +514,11 @@ async function deployment() {
       execFileSync('cp', ['-pR', dir, `${dir}-after`]);
       dir = `${dir}-after`;
     },
-    async start(principal: LoadedKeyRing, wall: number, { sweepMs = 0, io = {}, beside = false }: { readonly sweepMs?: number; readonly io?: JournalIo; readonly beside?: boolean } = {}): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
+    async start(principal: LoadedKeyRing, wall: number, { sweepMs = 0, io = {}, beside = false, engine }: { readonly sweepMs?: number; readonly io?: JournalIo; readonly beside?: boolean; readonly engine?: RiskEngine } = {}): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
       // `beside`: another copy of the same generation.
       if (!beside) generation += 1;
       const file = join(root, `manifest-${generation}.json`);
-      writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'over-time', generation }, hooks: {}, rulebook: RULES, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
+      writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'over-time', generation }, hooks: engine === undefined ? {} : { riskEngine: engine.version }, rulebook: RULES, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
       const time = { t: wall };
       const log: string[] = [];
       const entry = ({ id, key: bytes }: LoadedKeyRing['active']) => ({ id, key: bytes });
@@ -527,12 +528,14 @@ async function deployment() {
         keys: { ...fixed, principal: { active: entry(principal.active), retired: principal.retired.map(entry) } },
         manifest: { file, hash: loadManifest(file).hash },
         journal: { dir, fsyncProbe: 'off', ...(io.raw === undefined ? {} : { durableWaitTimeoutMs: 100 }) },
+        ...(engine === undefined ? {} : { riskEngine: engine }),
       };
       const assembled = await startAssembled(
         assembleEnforcing(config, {
           ...createBuildBackend([TOOL]),
           serverInfo: { name: 'over-time', version: '1' },
           holdSweepMs: sweepMs,
+          ...(engine === undefined ? {} : { sessionRulebook: true }),
           journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, wall: () => time.t, ...io },
           evidenceIo: { log: (line: string) => void log.push(line) },
         }),
@@ -756,6 +759,31 @@ describe('served starts', () => {
     await copy.stop();
     copy = await d.start(ring(P2), copy.time.t);
     expect(lines(copy.log)).toEqual([unreadableSessionsLine(1, 1)]);
+    await copy.stop();
+  });
+
+  it('SS-7: one damaged record gives one line, whether the start, the sweep or a call meets it first, and however often', served, async () => {
+    const engine = { name: 'detector', version: '1', evaluateCall: () => ({ outcome: 'allow', scores: {}, rulesFired: [] }), evaluateResponse: () => ({ scores: {}, rulesFired: [] }) } as unknown as RiskEngine;
+    const lines = (log: readonly string[]): string[] => log.filter((line) => /session|answer/.test(line));
+    const d = await deployment();
+    // First met by a call: this copy doesn't sweep yet.
+    let copy = await d.start(old, T0, { engine });
+    const { gate, stdioPrincipal } = copy.assembled;
+    const call = async (at = copy): Promise<string> => textOf(await at.assembled.gate.callTool(stdioPrincipal, 'read_customer', {}, new AbortController().signal));
+    expect(await call()).toContain('Ann');
+    await copy.store.commit(put([[keyOf(stdioPrincipal!.userKey), 'damaged']]));
+    for (let i = 0; i < 3; i += 1) expect(await call()).toContain('Refused.');
+    expect(lines(copy.log)).toEqual([unreadableSessionsLine(1)]);
+    expect(gate.responseMetrics!()).toMatchObject({ checked: 1 });
+    await copy.stop();
+    // Told at the start; then met by calls and by many sweeps.
+    copy = await d.start(old, T0 + HOUR, { engine, sweepMs: 20 });
+    for (let i = 0; i < 3; i += 1) {
+      expect(await call()).toContain('Refused.');
+      const { sweeps } = copy.assembled.gate.holdMetrics();
+      await vi.waitFor(() => expect(copy.assembled.gate.holdMetrics().sweeps).toBeGreaterThan(sweeps + 1), { timeout: 30_000, interval: 10 });
+    }
+    expect(lines(copy.log)).toEqual([unreadableSessionsLine(1)]);
     await copy.stop();
   });
 

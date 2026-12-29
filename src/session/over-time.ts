@@ -59,6 +59,8 @@ export function unreadableSessionsLine(count: number, notLoaded = 0): string {
 export interface UnreadableSessions {
   /** Tell the operator of these records, if there are any. */
   tell(keys: readonly string[]): void;
+  /** A call met this record: tells the operator, unless this copy has already told of it. */
+  met(key: string): void;
   /**
    * A sweep at gate time `now` found these, all there are; the ones to delete. Nobody can write over such a record, since
    * every change needs a readable read, so after as long as a session lasts its person's session has ended. Values are
@@ -75,9 +77,12 @@ export interface UnreadableSessions {
 export function createUnreadableSessions(log: (line: string) => void, loaded: (keyId: string) => boolean, timer: () => number = () => performance.now()): UnreadableSessions {
   let seen = new Map<string, { readonly value: unknown; readonly since: number }>();
   let told: number | undefined;
+  /** The records told of, until they are deleted. */
+  const known = new Set<string>();
   const tell = (keys: readonly string[]): void => {
     if (keys.length === 0) return;
     told = timer();
+    for (const key of keys) known.add(key);
     const read = keys.filter((key) => {
       const id = keyIdOf(key);
       return id !== undefined && loaded(id);
@@ -86,6 +91,7 @@ export function createUnreadableSessions(log: (line: string) => void, loaded: (k
   };
   return Object.freeze({
     tell,
+    met: (key) => void (known.has(key) || tell([key])),
     spent(found, now) {
       const next = new Map<string, { readonly value: unknown; readonly since: number }>();
       const spent = new Set<string>();
@@ -94,7 +100,9 @@ export function createUnreadableSessions(log: (line: string) => void, loaded: (k
         // A clock reset may have taken the gate's time back: then the wait begins again.
         const since = before !== undefined && isDeepStrictEqual(before.value, value) ? Math.min(before.since, now) : now;
         next.set(key, { value, since });
-        if (sessionEnded({ lastActivity: since }, now)) spent.add(key);
+        if (!sessionEnded({ lastActivity: since }, now)) continue;
+        spent.add(key);
+        known.delete(key);
       }
       seen = next;
       if (told === undefined || timer() - told >= UNREADABLE_LINE_EVERY_MS) tell([...next.keys()].filter((key) => !spent.has(key)));

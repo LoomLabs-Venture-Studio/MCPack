@@ -995,6 +995,7 @@ export function createGate(opts: GateOptions): Gate {
           engine: hasResponseHook(opts.riskEngine) ? opts.riskEngine : undefined,
           sessionNow: (call) => quotas.sessionNow!(call),
           log: opts.sessions.log,
+          damaged: opts.unreadableSessions?.met,
         });
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
   const quotas: Quotas = createQuotas({
