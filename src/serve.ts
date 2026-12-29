@@ -94,6 +94,7 @@ import type { RawFs } from './journal/fileops.js';
 import { HANDOVER_START_REFUSAL, handoverDrainLine, handoverHeld, watchHandover } from './journal/handover.js';
 import { openJournalLocks } from './journal/locks.js';
 import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
+import { lookForNewerFormat } from './journal/recover.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
@@ -2158,7 +2159,8 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
 
 /**
  * Open the journal (19-03's startup order, then 19-07's): the filesystem
- * check (nothing is created on a refused one), the directory, the lock files,
+ * check (nothing is created on a refused one), the directory, the look for a
+ * newer version's batches ({@link lookForNewerFormat}), the lock files,
  * the look for a newer version that takes the journal over (22-23), the shared presence lock, the lock self-check, the fsync probe on the
  * store's own FileOps (an fsync error there fails the journal before
  * serving), then the store: recovery, the generation and fingerprint check,
@@ -2176,6 +2178,9 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   slot.fileOps = fileOps;
   await checkJournalFilesystem(config.dir, { fileOps, allowTmpfsForTests: io.allowTmpfsForTests === true });
   const dir = await prepareJournalDir(config.dir, { fileOps });
+  // Before any lock: an older copy that a supervisor restarts for ever must take none from the newer one that writes here.
+  const newer = await lookForNewerFormat(join(dir, JOURNAL_FILE), fileOps);
+  if (newer !== null) throw newer;
   const locks = io.locks ?? (await openJournalLocks(dir, io.probe === undefined ? {} : { probe: io.probe }));
   slot.locks = locks;
   // 22-23: before the presence lock, so that starts that are repeated for ever never keep the newer version waiting.
