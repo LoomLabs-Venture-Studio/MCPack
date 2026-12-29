@@ -154,7 +154,7 @@ interface EvidenceSink {
 - A `write` that throws, rejects, takes longer than `sinkTimeoutMs` (the `signal` is aborted then) or acknowledges nothing new counts as a failure, and the same records are sent again later. An acknowledgement lower than an earlier one is ignored; one past the batch's last record counts as that record.
 - `close` is called when the server shuts down.
 - **`checkpoints`**, optional, is a `CheckpointStore`; give one only if your store follows its rules (next section).
-- **Store every record as given,** with the fields and the `phase` you don't know. Call `isKnownEvidenceRecord` before you read more than the common fields.
+- **Store every record as given,** with the fields and the `phase` you don't know. Call `isKnownEvidenceRecord` before you read more than the common fields, and don't filter with it: the records left out are lost, though acknowledged.
 - The records are the evidence record union of the format (`EvidenceRecord`: caller records and gate records), and, once a later version shares the journal, records of its phases. Under the `facts` profile (the default), a caller record carries the rulebook's declared facts in clear; under `raw`, the call's arguments too. Send them only where that is acceptable.
 
 ## Checkpoints and tamper evidence
