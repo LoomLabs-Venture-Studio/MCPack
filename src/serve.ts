@@ -97,8 +97,8 @@ import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
-import { createUnreadableSessions, olderSessionKey } from './session/over-time.js';
-import type { UnreadableSessions } from './session/over-time.js';
+import { commitAtReset, createUnreadableSessions, notWritten, olderSessionKey } from './session/over-time.js';
+import type { ResetGuard, UnreadableSessions } from './session/over-time.js';
 import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, lowerGenerationRefusal, SwitchNeededError } from './journal/file-store.js';
 import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
 import { createCompactionDuty } from './journal/compaction.js';
@@ -2454,8 +2454,20 @@ async function checkSessionKeys(store: Pick<StateStore, 'get' | 'scan'>, clock: 
   return olderSessionKey(store, { ring, journalKeyId, now: Math.max(to, mark - (clock.alarm()?.stepMs ?? 0)), reset: { mark, to }, unreadable });
 }
 
-/** How long a start waits, on the steady clock, for its clock reset to reach the disk once the durable wait is over. */
+/** How long a start waits, on the steady clock, for the batches of its clock reset to reach the disk once the durable wait is over: all of them together. */
 const CLOCK_RESET_WAIT_MS = 60_000;
+
+/** {@link ResetGuard.wait}: one time for all that a clock reset waits for, not one for each batch. */
+function waitInAll(journal: JournalSetup): NonNullable<ResetGuard['wait']> {
+  let left: number | undefined;
+  return async (ended) => {
+    left ??= journal.io.clockResetWaitMs ?? CLOCK_RESET_WAIT_MS;
+    const began = performance.now();
+    const known = await within(began + left, ended);
+    left -= performance.now() - began;
+    return known ? ended : { ok: false, conflict: 'durable_timeout' };
+  };
+}
 
 /** An error's text for a refusal: MCPack's without its prefix and final period. */
 const failureText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/^MCPack: /, '').replace(/\.$/, '');
@@ -2484,10 +2496,11 @@ const failureText = (error: unknown): string => (error instanceof Error ? error.
  * its record expect the request's version, and it applied the winner's reset
  * when it caught up.
  *
- * On a slow disk step 2's batch can outlast the durable wait. The start then
- * waits until it has landed or failed, at most {@link CLOCK_RESET_WAIT_MS},
- * and refuses when it failed or isn't known by then: the next start goes on
- * where this one stopped.
+ * On a slow disk a batch can outlast the durable wait. The start then waits
+ * until it has landed or ended without, at most {@link CLOCK_RESET_WAIT_MS}
+ * for all of them together, so every batch that lowers an answer or a session
+ * has ended before step 2's is committed. It refuses when one failed or isn't
+ * known by then: the next start goes on where this one stopped.
  *
  * Exported for tests only (CL-4's race, the refusals); never part of the
  * public API.
@@ -2507,7 +2520,7 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
   // whichever writes the reset, and however the copies' system clocks differ or step back in between, every
   // copy's clock drops to a time no earlier than any expiry move.
   const to = found.value.requestedAt;
-  const guard = { key: CLOCK_RESET_KEY, version: found.version };
+  const guard: ResetGuard = { key: CLOCK_RESET_KEY, version: found.version, wait: waitInAll(journal) };
   const dir = journal.config.dir;
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
   let expired: number;
@@ -2525,23 +2538,13 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
     policyHash: assembled.policyHash ?? policyHash(null),
   });
   const processed: ClockResetRequest = { ...found.value, processed: { at: wall, decisionId: record.decisionId } };
-  let ended!: (result: CommitResult) => void;
-  const late = new Promise<CommitResult>((resolve) => (ended = resolve));
   let committed: CommitResult;
   try {
-    committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }), {
-      onLate: () => ended({ ok: true }),
-      onLost: (conflict) => ended({ ok: false, conflict }),
-    });
+    // While it is only queued the gate's time is the old mark. A session just lowered looks ended there, so its person's
+    // next call would start an empty one over it (21C): nothing is served before this batch has ended.
+    committed = await commitAtReset(store, withRecords({ put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }), guard);
   } catch (error: unknown) {
     throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal failed: ${failureText(error)})`), { cause: error });
-  }
-  if (!committed.ok && committed.conflict === 'durable_timeout') {
-    // Still queued, and until it lands the gate's time is the old mark. A session just lowered looks ended there, so its
-    // person's next call would start an empty one over it (21C): nothing is served before this batch has ended.
-    const waitMs = journal.io.clockResetWaitMs ?? CLOCK_RESET_WAIT_MS;
-    if (!(await within(performance.now() + waitMs, late))) throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal didn't confirm it within ${waitMs} ms)`));
-    committed = await late;
   }
   if (committed.ok) {
     log(clockResetLine(mark, wall, expired));
@@ -2552,8 +2555,7 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
   }
   // Another copy processed it first: its reset applied as this copy caught up.
   if (committed.conflict.startsWith('version:')) return;
-  const why = committed.conflict === 'journal_failed' ? 'the journal failed' : `the journal refused it: ${committed.conflict}`;
-  throw new Error(clockResetRefusal(dir, `couldn't be recorded (${why})`));
+  throw new Error(clockResetRefusal(dir, `couldn't be recorded (${notWritten('it', committed.conflict)})`));
 }
 
 // ─── Evidence: the sink, the drain and D9's buffer (19-09) ─────────────────────

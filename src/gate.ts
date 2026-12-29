@@ -49,7 +49,7 @@ import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { hasSessions, lowerSessions, sweepSessions } from './session/over-time.js';
-import type { UnreadableSessions } from './session/over-time.js';
+import type { ResetGuard, UnreadableSessions } from './session/over-time.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
@@ -448,7 +448,7 @@ export interface Gate {
    * answer that outlives its session. Rejects when the journal refuses that.
    * `log`: the operator's, for a reset that takes long.
    */
-  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number }; readonly log?: (line: string) => void }): Promise<number>;
+  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: ResetGuard; readonly log?: (line: string) => void }): Promise<number>;
   /**
    * Internal (21A-16b; contracts draft 4, A-26; 21B draft §5.5): the startup pass ({@link runLegacyPass}), run once the
    * journal is open and before serving. Ends every hold and plan made for another tool server or credential

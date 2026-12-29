@@ -11,7 +11,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { parseKeyedDigest } from '../journal/format.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import type { CommitBatch, StateStore, Versioned } from '../state/store.js';
+import type { CommitBatch, CommitResult, StateStore, Versioned } from '../state/store.js';
 import { lowerSession, parseSession, sessionEnded, sessionEndsAt } from './record.js';
 import type { ClockLowering, SessionRecord } from './record.js';
 import { SESSION_PREFIX } from './store.js';
@@ -168,23 +168,61 @@ export async function sweepSessions(store: StateStore, { now, fence, fenceRefuse
 export interface ResetGuard {
   readonly key: string;
   readonly version: number;
+  /**
+   * Waits for a batch that outlasted the durable wait, within the one time the whole reset has for that
+   * (`applyClockReset`): how it ended, or `durable_timeout` if that isn't known by then. Without it nothing is waited for.
+   */
+  readonly wait?: (ended: Promise<CommitResult>) => Promise<CommitResult>;
+}
+
+/** {@link commitAtReset}: an earlier batch of this start was lost, and this one with it. */
+const FELL_WITH_EARLIER = 'earlier_batch_lost';
+
+/**
+ * Commit one batch of a clock reset, expecting `guard` too, and wait until it has ended: one that is only queued can
+ * still be lost to another copy that performs the same reset, and then what only it changed would stay as it was.
+ *
+ * `version:<the request>` means that another copy has processed the request. The journal gives the same answer when an
+ * earlier queued batch of this copy was lost: every batch of a reset expects the request, so they fall together
+ * (D-19-09's cascade). The request then still waits, and nobody may have made what fell: `earlier_batch_lost`.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export async function commitAtReset(store: StateStore, batch: CommitBatch, guard: ResetGuard): Promise<CommitResult> {
+  let end!: (result: CommitResult) => void;
+  const ended = new Promise<CommitResult>((resolve) => (end = resolve));
+  let done = await store.commit(
+    { ...batch, expect: { [guard.key]: guard.version, ...batch.expect } },
+    { onLate: () => end({ ok: true }), onLost: (conflict) => end({ ok: false, conflict }) },
+  );
+  if (!done.ok && done.conflict === 'durable_timeout' && guard.wait !== undefined) done = await guard.wait(ended);
+  if (done.ok || done.conflict !== `version:${guard.key}`) return done;
+  const request = await store.get(guard.key, { fresh: true });
+  return request?.version === guard.version ? { ok: false, conflict: FELL_WITH_EARLIER } : done;
+}
+
+/** Why {@link commitAtReset} didn't write `what`, for the refusal of the start. */
+export function notWritten(what: string, conflict: string): string {
+  if (conflict === 'durable_timeout') return `the journal didn't confirm ${what} in time`;
+  if (conflict === 'journal_failed') return 'the journal failed';
+  if (conflict === FELL_WITH_EARLIER) return 'another copy that started at the same time wrote first';
+  return `the journal refused ${what}: ${conflict}`;
 }
 
 /**
- * Write what a clock reset changes, each batch expecting `guard` too: the version of the operator's request. Once
- * another copy has processed the request nothing more is written. Within one reset a change that loses alone was made by
- * another copy that performs the same reset, so it is done. A batch still queued counts as written: later ones land only
- * after it.
+ * Write what a clock reset changes, each batch at the version of the operator's request ({@link commitAtReset}) and
+ * each known to have ended before the next: once another copy has processed the request nothing more is written. Within
+ * one reset a change that loses alone was made by another copy that performs the same reset, so it is done.
  *
- * @throws When the journal refuses a batch: the start stops, and the next one goes on.
+ * @throws When a batch failed, or isn't known to be on disk in time: the start stops, and the next one goes on.
  */
 export async function writeAtReset(store: StateStore, changes: readonly Change[], guard: ResetGuard): Promise<void> {
-  await inBatches(changes, async ({ expect, put }) => {
-    const done = await store.commit({ expect: { [guard.key]: guard.version, ...expect }, put });
-    if (done.ok || done.conflict === 'durable_timeout') return 'written';
+  await inBatches(changes, async (batch) => {
+    const done = await commitAtReset(store, batch, guard);
+    if (done.ok) return 'written';
     if (done.conflict === `version:${guard.key}`) return 'stop';
     if (isLost(done.conflict)) return 'lost';
-    throw new Error(`the journal refused a batch of sessions or stored answers: ${done.conflict}`);
+    throw new Error(notWritten('a batch of sessions or stored answers', done.conflict));
   });
 }
 

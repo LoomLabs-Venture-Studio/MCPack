@@ -951,9 +951,10 @@ describe('applyClockReset: what it leaves alone, and what it refuses', () => {
     const a = await d.start(T0);
     const real = a.assembled.journal!.store()!;
     const pending: ClockResetRequest = { v: 1, requestedAt: T0, highWater: T0, processed: null };
-    const answering = (answer: CommitResult, late?: (options: CommitOptions) => void): JournalSlot => ({
+    // `after`: the request's version once the reset's batch was sent.
+    const answering = (answer: CommitResult, late?: (options: CommitOptions) => void, after = 7): JournalSlot => ({
       store: Object.assign(Object.create(real) as typeof real, {
-        get: async () => ({ version: 7, value: pending }),
+        get: vi.fn(async () => ({ version: after, value: pending })).mockResolvedValueOnce({ version: 7, value: pending }),
         commit: async (_batch: CommitBatch, options: CommitOptions) => {
           if (late !== undefined) setTimeout(() => late(options), 20);
           return answer;
@@ -963,14 +964,17 @@ describe('applyClockReset: what it leaves alone, and what it refuses', () => {
     const queued: CommitResult = { ok: false, conflict: 'durable_timeout' };
     const journal = a.assembled.journal!;
     // Another copy processed the request first.
-    await applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLost!(`version:${CLOCK_RESET_KEY}`)));
+    const lost = (options: CommitOptions): void => options.onLost!(`version:${CLOCK_RESET_KEY}`);
+    await applyClockReset(a.assembled, journal, answering(queued, lost, 8));
     expect(a.log).toEqual([]);
     await applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLate!()));
     expect(a.log).toEqual([clockResetLine(T0, T0, 0)]);
     const refused = (why: string): string => clockResetRefusal(d.dir, `couldn't be recorded (${why})`);
     await expect(applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLost!('journal_failed')))).rejects.toThrow(refused('the journal failed'));
     await expect(applyClockReset(a.assembled, journal, answering(queued, (options) => options.onLost!('superseded')))).rejects.toThrow(refused('the journal refused it: superseded'));
-    await expect(applyClockReset(a.assembled, { ...journal, io: { ...journal.io, clockResetWaitMs: 30 } }, answering(queued))).rejects.toThrow(refused("the journal didn't confirm it within 30 ms"));
+    await expect(applyClockReset(a.assembled, { ...journal, io: { ...journal.io, clockResetWaitMs: 30 } }, answering(queued))).rejects.toThrow(refused("the journal didn't confirm it in time"));
+    // The same conflict while the request still waits: the batch fell with an earlier one of this start, and nobody has reset anything.
+    await expect(applyClockReset(a.assembled, journal, answering(queued, lost))).rejects.toThrow(refused('another copy that started at the same time wrote first'));
     // CTO decision 4: what asked for the reset, what failed, and the next step.
     await expect(applyClockReset(a.assembled, a.assembled.journal!, answering({ ok: false, conflict: 'record_invalid' }))).rejects.toThrow(
       `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: record_invalid), so the gate won't start. ` +

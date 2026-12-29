@@ -24,7 +24,8 @@ import type { LoadedKeyRing } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { applyClockReset, clockResetRefusal, startAssembled } from '../src/serve.js';
 import type { Assembled, JournalIo, JournalSetup, JournalSlot } from '../src/serve.js';
-import { createUnreadableSessions, lowerSessions, manySessionsLine, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, unreadableSessionsLine, writeAtReset } from '../src/session/over-time.js';
+import { commitAtReset, createUnreadableSessions, lowerSessions, manySessionsLine, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, unreadableSessionsLine, writeAtReset } from '../src/session/over-time.js';
+import type { ResetGuard } from '../src/session/over-time.js';
 import { emptySession, lowerSession, MARK_MS, mergeSession, sessionEnded, sessionEndsAt } from '../src/session/record.js';
 import type { SessionRecord } from '../src/session/record.js';
 import { joinSession, readSession, SESSION_PREFIX, sessionNames } from '../src/session/store.js';
@@ -34,7 +35,7 @@ import type { GateClock } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, StateStore } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
 import { assembleEnforcing } from './support/enforce.js';
-import { ALICE, BOB, journalHome, key, ring, startGate, T0 } from './support/journal-gate.js';
+import { ALICE, BOB, journalHome, key, lockTable, ring, startGate, T0 } from './support/journal-gate.js';
 import type { JournalHome } from './support/journal-gate.js';
 
 const HOUR = 3_600_000;
@@ -410,8 +411,43 @@ describe('SS-9: what a clock reset does to one record', () => {
     await lowerSessions(many, { mark: mark + 1, to: mark }, { key: 'ask', version: (await many.get('ask'))!.version }, (line) => seen.push(line));
     expect(seen.filter((line) => line !== 'batch')).toHaveLength(1);
     const change = { expect: {}, put: { x: 1 } };
-    await writeAtReset(watched(memory, () => ({ ok: false, conflict: 'durable_timeout' })).store, [change], guard);
     await expect(writeAtReset(watched(memory, () => ({ ok: false, conflict: 'superseded' })).store, [change], guard)).rejects.toThrow('the journal refused a batch of sessions or stored answers: superseded');
+  });
+
+  it('a batch that outlasts the durable wait is known to have ended before the next one: a lost one is made again one change at a time, and one that failed, or is not known in time, stops the start', async () => {
+    const run = async (end: string | undefined, wait: ResetGuard['wait'] = (ended) => ended) => {
+      const memory = createMemoryStateStore();
+      await memory.commit(put([['ask', 1]]));
+      const sent: number[] = [];
+      let open = 0;
+      // The first batch is only queued when it is answered; `end` is what becomes of it.
+      const commit: StateStore['commit'] = async (batch, options) => {
+        expect(open).toBe(0);
+        if (sent.push(Object.keys(batch.put).length) > 1) return memory.commit(batch);
+        open += 1;
+        setTimeout(() => {
+          open -= 1;
+          if (end === undefined) void memory.commit(batch).then(() => options!.onLate!());
+          else options!.onLost!(end);
+        }, 20);
+        return { ok: false, conflict: 'durable_timeout' };
+      };
+      const changes = Array.from({ length: 66 }, (_, i) => ({ expect: { [`k${i}`]: 0 }, put: { [`k${i}`]: i } }));
+      const guard: ResetGuard = { key: 'ask', version: (await memory.get('ask'))!.version, wait };
+      const error = await writeAtReset({ ...memory, commit }, changes, guard).then(() => undefined, (e: Error) => e.message);
+      return { sent, error, made: (await keysOf(memory, 'k')).length };
+    };
+    expect(await run(undefined)).toEqual({ sent: [64, 2], error: undefined, made: 66 });
+    expect(await run('version:k3')).toEqual({ sent: [64, ...Array<number>(64).fill(1), 2], error: undefined, made: 66 });
+    expect(await run('journal_failed')).toEqual({ sent: [64], error: 'the journal failed', made: 0 });
+    expect(await run('superseded')).toEqual({ sent: [64], error: 'the journal refused a batch of sessions or stored answers: superseded', made: 0 });
+    // It fell with an earlier batch of this start; the request still waits.
+    expect(await run('version:ask')).toEqual({ sent: [64], error: 'another copy that started at the same time wrote first', made: 0 });
+    const unknown = { sent: [64], error: "the journal didn't confirm a batch of sessions or stored answers in time", made: 0 };
+    expect(await run(undefined, async () => ({ ok: false, conflict: 'durable_timeout' }))).toEqual(unknown);
+    // A guard that waits for nothing never takes a queued batch for written.
+    const store = watched(createMemoryStateStore(), () => ({ ok: false, conflict: 'durable_timeout' })).store;
+    expect(await commitAtReset(store, { put: {} }, { key: 'ask', version: 0 })).toEqual({ ok: false, conflict: 'durable_timeout' });
   });
 });
 
@@ -477,8 +513,9 @@ async function deployment() {
       execFileSync('cp', ['-pR', dir, `${dir}-after`]);
       dir = `${dir}-after`;
     },
-    async start(principal: LoadedKeyRing, wall: number, { sweepMs = 0, io = {} }: { readonly sweepMs?: number; readonly io?: JournalIo } = {}): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
-      generation += 1;
+    async start(principal: LoadedKeyRing, wall: number, { sweepMs = 0, io = {}, beside = false }: { readonly sweepMs?: number; readonly io?: JournalIo; readonly beside?: boolean } = {}): Promise<{ readonly assembled: Assembled; readonly store: StateStore; readonly log: string[]; readonly time: { t: number }; stop(): Promise<void> }> {
+      // `beside`: another copy of the same generation.
+      if (!beside) generation += 1;
       const file = join(root, `manifest-${generation}.json`);
       writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'over-time', generation }, hooks: {}, rulebook: RULES, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
       const time = { t: wall };
@@ -633,12 +670,38 @@ describe('served starts', () => {
     const { d, mark, was } = await aheadWithRequest();
     const { raw, stalled } = stalling('write', new Promise(() => undefined));
     const starting = d.start(old, T0, { io: { raw, clockResetWaitMs: 300 } });
-    await expect(starting).rejects.toThrow(clockResetRefusal(d.dir, "couldn't be recorded (the journal didn't confirm it within 300 ms)"));
+    await expect(starting).rejects.toThrow(clockResetRefusal(d.dir, "couldn't be recorded (the journal didn't confirm it in time)"));
     await stalled;
     d.died();
     const copy = await d.start(old, T0 + HOUR);
     expect((await copy.store.get<ClockResetRequest>(CLOCK_RESET_KEY))!.value.processed).toMatchObject({ at: T0 + HOUR });
     expect((await copy.store.get<SessionRecord>(keyOf(ALICE.userKey)))!.value).toEqual({ ...was, startedAt: T0, lastActivity: T0, reset: mark });
+    await copy.stop();
+  });
+
+  it("SS-9: all batches of one clock reset share one time to wait: a disk that is late with each of them ends the start, and the next one goes on", served, async () => {
+    const d = await deployment();
+    const mark = T0 + 3 * DAY;
+    const copy = await d.start(old, mark);
+    const many = Array.from({ length: 640 }, (_, i) => [keyOf(`p-${i}`), session(mark, nameOf(`p-${i}`))] as const);
+    for (let i = 0; i < many.length; i += 200) expect(await copy.store.commit(put(many.slice(i, i + 200)))).toEqual({ ok: true });
+    await copy.store.commit({ put: { [CLOCK_RESET_KEY]: { v: 1, requestedAt: T0, highWater: mark, processed: null } } });
+    copy.time.t = T0;
+    // Ten batches, each on disk 100 ms after it was answered `durable_timeout`; the reset waits 500 ms in all.
+    const commit = copy.store.commit.bind(copy.store);
+    const late = vi.spyOn(copy.store, 'commit').mockImplementation(async (batch, options) => {
+      const done = await commit(batch);
+      setTimeout(() => (done.ok ? options!.onLate!() : options!.onLost!(done.conflict)), 100);
+      return { ok: false, conflict: 'durable_timeout' };
+    });
+    const journal = copy.assembled.journal!;
+    const reset = (ms: number) => applyClockReset(copy.assembled, { ...journal, io: { ...journal.io, clockResetWaitMs: ms } }, { store: journal.store()! });
+    await expect(reset(500)).rejects.toThrow("the journal didn't confirm a batch of sessions or stored answers in time");
+    expect(late.mock.calls.length).toBeLessThan(10);
+    late.mockRestore();
+    await reset(60_000);
+    for await (const [, { value }] of copy.store.scan(SESSION_PREFIX)) expect(value).toMatchObject({ lastActivity: T0, reset: mark });
+    expect((await copy.store.get<ClockResetRequest>(CLOCK_RESET_KEY))!.value.processed).toMatchObject({ at: T0 });
     await copy.stop();
   });
 
@@ -712,6 +775,62 @@ describe('served starts', () => {
 });
 
 describe('two copies reset one journal at once', () => {
+  // The other copy holds the write lock with its first batch of 64 at a disk that doesn't answer, and stops after it. `later`: how long
+  // after this copy's first batch was answered `durable_timeout` (its durable wait is 100 ms) the disk answers again.
+  it.each([
+    ['answers', 50],
+    ['answers', 500],
+    ['sessions', 50],
+    ['sessions', 500],
+  ] as const)('SS-9: what only a lost batch of %s would have lowered is lowered all the same; the disk is back %i ms after a batch timed out', served, async (what, later) => {
+    const d = await deployment();
+    const table = lockTable();
+    const mark = T0 + 3 * DAY;
+    let release!: () => void;
+    let reached!: () => void;
+    const back = new Promise<void>((resolve) => (release = resolve));
+    const atDisk = new Promise<void>((resolve) => (reached = resolve));
+    const write: (typeof nodeRawFs)['write'] = async (fd, buffer, offset, length, position) => {
+      if (Buffer.from(buffer.buffer, buffer.byteOffset + offset, length).includes(`"reset":${mark}`)) {
+        reached();
+        await back;
+      }
+      return nodeRawFs.write(fd, buffer, offset, length, position);
+    };
+    const copy = await d.start(old, mark, { io: { raw: nodeRawFs, locks: table.provider() } });
+    const other = await d.start(old, mark, { io: { raw: { ...nodeRawFs, write }, locks: table.provider() }, beside: true });
+    const ids = Array.from({ length: 150 }, (_, i) => `p-${i}`);
+    const hold = { kind: 'call', status: 'completed', executions: [], resultUntil: mark + HOUR, tombstoneUntil: mark + 40 * DAY };
+    const entries = ids.flatMap((id): [string, unknown][] => (what === 'sessions' ? [[keyOf(id), session(mark, nameOf(id))]] : [[`hold/${id}`, hold], [resultKeyOf(`hold/${id}`), 'sealed']]));
+    const request: ClockResetRequest = { v: 1, requestedAt: T0, highWater: mark, processed: null };
+    // Queued or not, each is in this copy's view; the last one lands after them all.
+    void copy.store.commit(put([[keyOf('last'), session(mark, nameOf('last'))], ...entries]));
+    await vi.waitFor(async () => expect((await other.store.get(keyOf('last'), { fresh: true })) !== undefined).toBe(true), { timeout: 30_000 });
+    void copy.store.commit({ put: { [CLOCK_RESET_KEY]: request } });
+    await vi.waitFor(async () => expect((await other.store.get(CLOCK_RESET_KEY, { fresh: true })) !== undefined).toBe(true), { timeout: 30_000 });
+    copy.time.t = other.time.t = T0;
+
+    const guard = { key: CLOCK_RESET_KEY, version: (await other.store.get(CLOCK_RESET_KEY))!.version };
+    const one = watched(other.store, (_batch, n) => (n === 1 ? undefined : new Promise(() => undefined))).store;
+    const stops = what === 'sessions' ? lowerSessions(one, { mark, to: T0 }, guard) : lowerAnswers(one, { mark, to: T0 }, guard);
+    void stops.catch(() => undefined);
+    await atDisk;
+    const commit = copy.store.commit.bind(copy.store);
+    vi.spyOn(copy.store, 'commit').mockImplementation(async (batch, options) => {
+      const done = await commit(batch, options);
+      if (!done.ok && done.conflict === 'durable_timeout') setTimeout(release, later);
+      return done;
+    });
+    const journal = copy.assembled.journal!;
+    await applyClockReset(copy.assembled, journal, { store: journal.store()! });
+    expect((await copy.store.get<ClockResetRequest>(CLOCK_RESET_KEY))!.value.processed).toMatchObject({ at: T0 });
+    expect(copy.assembled.gate.now()).toBe(T0);
+    const left: string[] = [];
+    for await (const [at, { value }] of copy.store.scan(SESSION_PREFIX)) if ((value as SessionRecord).lastActivity !== T0) left.push(at);
+    for await (const [at, { value }] of copy.store.scan('hold/')) if ((value as CallHoldRecord).resultUntil !== T0 + DAY) left.push(at);
+    expect(left).toEqual([]);
+  });
+
   it('SS-9: whatever one of them has lowered, the other leaves', async () => {
     const mark = T0 + 3 * DAY;
     const store = createMemoryStateStore({ clock: createGateClock({ wall: () => mark }) });
