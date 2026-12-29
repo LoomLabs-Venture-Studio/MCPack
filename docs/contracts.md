@@ -611,7 +611,7 @@ export interface SessionView {
 - **Activity** is a tool's dispatch, the record of an answer the session has something to remember about, and the hand-out of a stored answer. Each joins the tool and its data classes to the session, and starts a new one if the old one ended. A refused call isn't activity.
 - **The same in watch and enforce mode.** What watch mode recorded still counts after a change to enforce.
 - **The view is frozen at every depth** and leaves out the call being judged. `PlanContext` has none.
-- **A mark lasts 48 hours** from the latest such answer **[DOCUMENTED]**, not as long as the session.
+- **A mark lasts 48 hours** from the latest such answer, or until the session ends, if that is sooner **[DOCUMENTED]**.
 - **Limits [DOCUMENTED]** (2.x may raise them, never lower them): at most 64 tools, 32 data classes and 16 scores. Each kind also has its own byte share of the stored record, so long names can fill it sooner. Nothing is ever dropped: a name that doesn't fit sets its `full` flag. Tools join as dispatched, data classes in sorted order. Scores already kept are raised first; then new names above 0 join, the highest score first, equal ones by name. A 0 isn't stored and sets no flag.
 
 **The order: on disk before anybody gets it.** A tool joins the session before it runs. When there is something to remember about an answer, nobody gets the answer until it is on disk:
