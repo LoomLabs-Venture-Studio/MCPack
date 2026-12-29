@@ -225,9 +225,11 @@ describe('22-23: a caller that never reads', () => {
     c.go();
     await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
     c.newer.tryExclusive('handover');
+    const asked = performance.now();
     // The newer version can be alone on the journal long before this copy's process ends.
     await vi.waitFor(() => expect(c.newer.tryExclusive('presence')).toBe(true), { timeout: 20_000 });
     const alone = performance.now();
+    expect(alone - asked).toBeLessThan(ANSWER_WAIT_MS - 1_000);
     expect(c.exits).toEqual([]);
     const refused = await c.copy.gate.callTool(c.copy.stdioPrincipal, 'big', { size: 1 }, new AbortController().signal);
     expect((refused.content as { text: string }[])[0]!.text).toMatch(/^Refused\./);
@@ -285,7 +287,7 @@ describe('22-23: an open subscription', () => {
     const listen = JSON.stringify({
       jsonrpc: '2.0', id: 1, method: 'subscriptions/listen',
       params: {
-        notifications: {},
+        notifications: { toolsListChanged: true },
         _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientInfo': { name: 'c', version: '1' }, 'io.modelcontextprotocol/clientCapabilities': {} },
       },
     });
@@ -340,12 +342,15 @@ describe("22-23: an approver's decision in flight", () => {
     await expect(approver.getHold(holdId)).rejects.toThrow();
     expect(await decision).toEqual({ ok: true, status: 'executing' });
     c.slow(0);
+    const heard = performance.now();
     if (gone !== undefined) await gone;
     else await vi.waitFor(() => expect(c.exits.map((e) => e.code)).toEqual([SUPERSEDED_EXIT_CODE]), { timeout: 40_000 });
     expect(c.ended()).toBe(1);
+    // An answer that was heard holds nothing back.
+    expect(performance.now() - heard).toBeLessThan(ANSWER_WAIT_MS - 500);
   }, 90_000);
 
-  it('a request that is never finished: closing the listener takes the bound at most, and the shutdown cuts it', async () => {
+  it('a request that is never finished: the shutdown waits for it until its bound, and then cuts it', async () => {
     const c = await serve();
     const socketPath = join(c.root, 's');
     const listener = await c.surface.createApproverListener({ socketPath });
@@ -358,6 +363,8 @@ describe("22-23: an approver's decision in flight", () => {
     const start = performance.now();
     await c.copy.handle.destroy({ timeoutMs: 1_500 });
     expect(performance.now() - start).toBeLessThan(4_000);
-    expect((await cut) - start).toBeLessThan(4_500);
+    const open = (await cut) - start;
+    expect(open).toBeGreaterThan(1_300);
+    expect(open).toBeLessThan(4_500);
   }, 30_000);
 });
