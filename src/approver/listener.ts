@@ -54,6 +54,10 @@
  *    `constructor`, `prototype`, depth) and a JSON object (400);
  * 6. the route, as the authenticated principal.
  *
+ * An answer given before the body is read to its end closes the connection,
+ * which lingers briefly so a client still sending gets it; a request behind it
+ * on that connection isn't served (`../transport/linger.ts`).
+ *
  * **The developer approver** (D-18-21, ADR-004 decision 10): a static
  * approver principal whose bearer token is read once at startup from a file
  * that must be a regular file, not a symlink, owned by this user and not
@@ -87,6 +91,7 @@ import { refuseCapitalEntries } from '../transport/allowlist.js';
 import { ANSWER_WAIT_MS } from '../transport/answers.js';
 import type { Answers } from '../transport/answers.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
+import { ignoredAsClosing, lingerOnClose } from '../transport/linger.js';
 import { scanRawJson } from '../transport/raw-scan.js';
 import type { DutyHandle, DutyWork } from '../journal/duties.js';
 import type { ApproverListenerOptions, MCPackApproverListener } from '../types.js';
@@ -453,6 +458,15 @@ function write(res: ServerResponse, answer: ApproverAnswer): void {
   res.end(answer.body);
 }
 
+/**
+ * Write an answer given before the body was read to its end: a `close` one lingers
+ * first, so a client still sending receives it (`../transport/linger.ts`).
+ */
+function writeEarly(req: IncomingMessage, res: ServerResponse, answer: ApproverAnswer): void {
+  if (answer.headers.connection === 'close') lingerOnClose(req.socket);
+  write(res, answer);
+}
+
 /** Parse a body: strict UTF-8, the raw-byte scan, then a JSON object; undefined otherwise. */
 function parseBody(bytes: Uint8Array): object | undefined {
   if (!scanRawJson(bytes).ok) return undefined;
@@ -510,30 +524,30 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // 1. Host and Origin (TCP); no Origin at all on the socket.
     if (place.kind === 'tcp') {
-      if (!validateHostHeader(req.headers.host, options.allowedHosts).ok) return write(res, ANSWERS.forbidden);
-      if (!validateOriginHeader(req.headers.origin, options.allowedOrigins).ok) return write(res, ANSWERS.forbidden);
+      if (!validateHostHeader(req.headers.host, options.allowedHosts).ok) return writeEarly(req, res, ANSWERS.forbidden);
+      if (!validateOriginHeader(req.headers.origin, options.allowedOrigins).ok) return writeEarly(req, res, ANSWERS.forbidden);
     } else if (req.headers.origin !== undefined) {
-      return write(res, ANSWERS.forbidden);
+      return writeEarly(req, res, ANSWERS.forbidden);
     }
     // 2. The path and method.
     const match = matchRoute(req.method, req.url);
-    if (!match.ok) return write(res, match.answer);
+    if (!match.ok) return writeEarly(req, res, match.answer);
     // 3. A POST's media type and declared length, from the headers alone.
     if (match.body) {
-      if (!isJsonContentType(req.headers['content-type'])) return write(res, ANSWERS.unsupportedMediaType);
+      if (!isJsonContentType(req.headers['content-type'])) return writeEarly(req, res, ANSWERS.unsupportedMediaType);
       // Node's parser has already refused a Content-Length that isn't plain digits.
       const declared = req.headers['content-length'];
-      if (declared !== undefined && Number(declared) > options.maxBodyBytes) return write(res, ANSWERS.tooLarge);
+      if (declared !== undefined && Number(declared) > options.maxBodyBytes) return writeEarly(req, res, ANSWERS.tooLarge);
     }
     // 4. Bearer authentication, before any byte of the body is read.
     const principal = await authenticate(req.headers.authorization);
-    if (principal === undefined) return write(res, ANSWERS.unauthorized);
+    if (principal === undefined) return writeEarly(req, res, ANSWERS.unauthorized);
     // 5. The body.
     let body: object | undefined;
     if (match.body) {
       const read = await readLimitedBody(req, options.maxBodyBytes);
       if (!read.ok) {
-        if (read.reason === 'too_large') return write(res, ANSWERS.tooLarge);
+        if (read.reason === 'too_large') return writeEarly(req, res, ANSWERS.tooLarge);
         res.destroy();
         return;
       }
@@ -555,6 +569,8 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
         connectionsCheckingInterval: Math.min(1_000, Math.ceil(options.headersTimeout / 2)),
       },
       (req, res) => {
+        // Behind an answer that closes the connection: not served, authenticated or counted.
+        if (ignoredAsClosing(req.socket)) return;
         const left = input.answers?.begin(() => res.headersSent);
         begun.add(res);
         res.once('close', () => {
