@@ -374,12 +374,12 @@ describe('the drain sends only what is on disk in the journal', () => {
     await compact(a);
     await b.store.catchUp();
     expect(b.store.headSeq).toBe(a.store.headSeq);
-    // It was of the old file: it says nothing of the new one, nor does a write to that one of its name.
+    // It was of the old file: it says nothing of the new one.
     held.release();
     await flushed;
-    expect(await b.write()).toBe(true);
     expect([b.disk.closedUnderSync, b.store.onDiskSeq < b.store.headSeq, b.store.journalMetrics().state]).toEqual([[], true, 'ok']);
-    await b.store.flushRead();
+    // A write to the new one flushes it, and its name first.
+    expect(await b.write()).toBe(true);
     expect(b.store.onDiskSeq).toBe(b.store.headSeq);
   });
 
@@ -415,21 +415,23 @@ describe('the drain sends only what is on disk in the journal', () => {
   });
 
   it('neither the final drain, the stop nor the loss of the duty waits for a flush that began before and hangs', async () => {
-    const ends: ((drain: EvidenceDrain) => Promise<unknown>)[] = [
+    const ends: ((drain: EvidenceDrain, duty: { held: boolean }) => Promise<unknown>)[] = [
       (drain) => drain.finish({ deadline: performance.now() + 100 }),
       (drain) => drain.stop().then(() => drain.quiet()),
-      (drain) => drain.dutyStopped(),
+      // Lost first, as the duties do it: a drain that still holds its duty goes on, and may flush again.
+      (drain, duty) => ((duty.held = false), drain.dutyStopped()),
     ];
     for (const end of ends) {
+      const duty = { held: true, lockHeld: true, fence: () => ({}) };
       const d = await deployment();
       const [a, b] = [await d.start(), await d.start()];
-      const drain = await b.drain({ flushIntervalMs: 0 });
+      const drain = await b.drain({ flushIntervalMs: 0, duty });
       await acknowledged(d, 1);
       await beforeFsync(d, a);
       const held = b.disk.hold(d.file);
       await b.store.catchUp();
       await held.reached;
-      expect(await Promise.race([end(drain).then(() => 'ended'), pause(20_000)])).toBe('ended');
+      expect(await Promise.race([end(drain, duty).then(() => 'ended'), pause(20_000)])).toBe('ended');
       expect(d.sent.map((r) => r.evidenceSeq)).toEqual([1]);
       held.release();
     }

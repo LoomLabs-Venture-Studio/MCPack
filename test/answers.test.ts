@@ -9,7 +9,7 @@
  * scripts, by hand (PR #66).
  */
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import { connect, createServer } from 'node:net';
@@ -21,6 +21,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApproverClient } from '../src/approver/client.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
+import type { RiskEngine } from '../src/contracts.js';
 import { nodeRawFs } from '../src/journal/fileops.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { servingSurface, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
@@ -35,12 +36,28 @@ afterEach(async () => {
 });
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * The size of an answer that can't leave this process while its caller doesn't read. The kernel takes what it has room
+ * for, and an answer it took whole is no longer waited for. Linux lets one TCP connection's buffers grow up to the
+ * last number in each of these files (36 MiB together on a 7.0 kernel), and doesn't always do it; macOS stops at 8 MiB.
+ */
+const unread = (over: 'stdio' | 'http'): number => {
+  if (over === 'stdio') return 5_000_000;
+  const most = (name: string): number => {
+    try {
+      return Number(readFileSync(`/proc/sys/net/ipv4/${name}`, 'utf8').trim().split(/\s+/)[2]);
+    } catch {
+      return 4_194_304;
+    }
+  };
+  return most('tcp_rmem') + most('tcp_wmem') + 1_000_000;
+};
 const ISSUER = 'https://issuer.test';
 const MCP = 'https://gate.test/mcp';
 const APPROVER = 'https://approver.test/v0';
 
-/** One enforcing copy with a journal, and `newer`: another holder of the same locks. */
-async function serve() {
+/** One enforcing copy with a journal, and `newer`: another holder of the same locks. With an `engine`, its response hook is in use (21C's internal option). */
+async function serve(engine?: RiskEngine) {
   const root = mkdtempSync(join(tmpdir(), 'mcpack-ans-'));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const table = lockTable();
@@ -57,7 +74,7 @@ async function serve() {
   ];
   const file = join(root, 'manifest.json');
   writeFileSync(file, JSON.stringify({
-    mcpackManifest: 1, deployment: { id: 'answers', generation: 1 }, evidence: { profile: 'facts' }, hooks: { roleMapping: '1' },
+    mcpackManifest: 1, deployment: { id: 'answers', generation: 1 }, evidence: { profile: 'facts' }, hooks: { roleMapping: '1', ...(engine === undefined ? {} : { riskEngine: engine.version }) },
     rulebook: {
       version: 1, planApproverRole: 'finance', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 60 } },
       tools: {
@@ -84,6 +101,7 @@ async function serve() {
     },
     keys: { request: key('r'), requestState: key('s'), content: key('c'), webhook: key('w'), principal: key('p') },
     manifest: { file, hash: loadManifest(file).hash }, journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 10_000 },
+    ...(engine === undefined ? {} : { riskEngine: engine }),
   } as unknown as MCPackConfig;
   let slowMs = 0;
   /** This process's ends of the sockets: they go with the process. */
@@ -93,7 +111,7 @@ async function serve() {
   };
   const exits: { code: number; at: number }[] = [];
   const copy = await startAssembled(assembleEnforcing(config, {
-    ...createBuildBackend(tools), serverInfo: { name: 'answers', version: '1.0.0' }, holdSweepMs: 100,
+    ...createBuildBackend(tools), serverInfo: { name: 'answers', version: '1.0.0' }, holdSweepMs: 100, ...(engine === undefined ? {} : { sessionRulebook: true }),
     journalIo: {
       allowTmpfsForTests: true, locks: table.provider(), drainPollMs: 5, handover: { everyMs: 20, confirmMs: 20 },
       raw: { ...nodeRawFs, fsync: async (fd) => (await sleep(slowMs), nodeRawFs.fsync(fd)) },
@@ -220,7 +238,7 @@ describe('22-23: a caller that never reads', () => {
   it.each(['stdio', 'http'] as const)('%s: the copy lets go of the journal first, waits 5 s for the caller, and exits; new calls are refused meanwhile', async (over) => {
     const c = await serve();
     const client = await c.client(over);
-    void client.ask(1, 'big', 5_000_000);
+    void client.ask(1, 'big', unread(over));
     await running(c);
     c.go();
     await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
@@ -242,7 +260,7 @@ describe('22-23: a caller that never reads', () => {
   it.each(['stdio', 'http'] as const)('%s: destroy() resolves within its timeoutMs', async (over) => {
     const c = await serve();
     const client = await c.client(over);
-    void client.ask(1, 'big', 5_000_000);
+    void client.ask(1, 'big', unread(over));
     await running(c);
     c.go();
     await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
@@ -278,6 +296,51 @@ describe('22-23: a caller that never reads', () => {
     start = performance.now();
     await other.copy.handle.destroy({ timeoutMs: 20_000 });
     expect(performance.now() - start).toBeLessThan(4_000);
+  }, 60_000);
+});
+
+describe("21C: an answer that the engine's response hook still checks when the copy leaves", () => {
+  /** An engine whose hook takes `ms`, or never answers. */
+  const detector = (ms?: number) => {
+    const hook = { runs: 0 };
+    const engine = {
+      name: 'detector', version: '1', evaluateCall: () => ({ outcome: 'allow', scores: {}, rulesFired: [] }),
+      evaluateResponse: () => ((hook.runs += 1), new Promise((found) => void (ms !== undefined && setTimeout(found, ms, { scores: {}, rulesFired: [] })))),
+    } as unknown as RiskEngine;
+    return { hook, engine };
+  };
+
+  it.each([['a newer version', 'stdio'], ['a newer version', 'http'], ['destroy()', 'stdio'], ['destroy()', 'http']] as const)('%s, %s: the copy waits for the check, and then for the caller that reads late', async (why, over) => {
+    const { hook, engine } = detector(500);
+    const c = await serve(engine);
+    const client = await c.client(over);
+    const answer = client.ask(1, 'big', 5_000_000);
+    c.go();
+    await vi.waitFor(() => expect(hook.runs).toBe(1), { timeout: 20_000, interval: 5 });
+    let gone: Promise<unknown>;
+    if (why === 'destroy()') gone = c.copy.handle.destroy({ timeoutMs: 20_000 }).then(c.endProcess);
+    else {
+      c.newer.tryExclusive('handover');
+      gone = vi.waitFor(() => expect(c.exits.map((e) => e.code)).toEqual([SUPERSEDED_EXIT_CODE]), { timeout: 30_000 });
+    }
+    await sleep(1_500);
+    client.read();
+    expect(await answer).toContain('x'.repeat(5_000_000));
+    await gone;
+  }, 60_000);
+
+  it.each(['stdio', 'http'] as const)('%s: when step 2 is over first, destroy() ends the check, and step 9 waits for that answer until its timeoutMs', async (over) => {
+    const { hook, engine } = detector();
+    const c = await serve(engine);
+    const client = await c.client(over);
+    void client.ask(1, 'big', unread(over));
+    c.go();
+    await vi.waitFor(() => expect(hook.runs).toBe(1), { timeout: 20_000, interval: 5 });
+    const start = performance.now();
+    // Step 2 ends after 600 ms, before the hook's own second. Without step 9 the rest takes a few ms.
+    await c.copy.handle.destroy({ timeoutMs: 1_200 });
+    expect(performance.now() - start).toBeGreaterThan(1_150);
+    expect(c.copy.handle.metrics().responses).toEqual({ checked: 0, unscreened: 1, withheldFailed: 0, withheldSlow: 0 });
   }, 60_000);
 });
 

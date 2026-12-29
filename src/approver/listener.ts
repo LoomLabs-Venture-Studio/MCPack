@@ -88,7 +88,7 @@ import type { Principal } from '../contracts.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
 import { admitPrincipal } from '../identity/limits.js';
 import { refuseCapitalEntries } from '../transport/allowlist.js';
-import { ANSWER_WAIT_MS } from '../transport/answers.js';
+import { ANSWER_WAIT_MS, closeWithConnection } from '../transport/answers.js';
 import type { Answers } from '../transport/answers.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
 import { ignoredAsClosing, lingerOnClose } from '../transport/linger.js';
@@ -578,6 +578,7 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
           left?.();
           if (closing !== undefined && begun.size === 0) cut();
         });
+        closeWithConnection(req, res);
         // Every step answers for itself; anything unforeseen drops the connection.
         handle(req, res).catch(() => res.destroy());
       },

@@ -75,7 +75,7 @@ import { DEFAULT_HASH_ALG } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { escapeForDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
-import { actionKeyOf, decidingIndex, finalTimes, requestKeyOf, resultKeyOf, fittingArgHash } from '../holds/hold-store.js';
+import { actionKeyOf, deadLetterEnded, decidingIndex, finalTimes, requestKeyOf, resultKeyOf, fittingArgHash } from '../holds/hold-store.js';
 import type {
   BatchParts,
   CallHoldRecord,
@@ -547,7 +547,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     for (let again = 0; ; again += 1) {
       if (read === undefined || !operatorRules(ring, operator, role, read.record, false).ok) return undefined;
       const view = await viewOf(ring, holdId, read);
-      if (view.status !== 'uncertain' || view.request !== undefined || read.record.tombstoneUntil !== undefined || again === VIEW_READS_AGAIN) return view;
+      const gone = read.record.tombstoneUntil !== undefined || deadLetterEnded(read.record, holds.now());
+      if (view.status !== 'uncertain' || view.request !== undefined || gone || again === VIEW_READS_AGAIN) return view;
       read = await readDeadLetter(holdId, now, ON_DISK);
     }
   };
@@ -702,7 +703,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     const verifier = verifierOf(tool);
     if (verifier === undefined) return false;
     const stored = await storedOf(holdId, read);
-    if (stored === undefined) return undefined;
+    // The retention may have ended during that read: nothing is asked with a key that counts as deleted.
+    if (stored === undefined || deadLetterEnded(read.record, holds.now())) return undefined;
     return askProofVerifier(verifier, { tool, proofRef, idempotencyKey: stored.idempotencyKey, executionId }, opts.proofVerifierTimeoutMs);
   };
 
@@ -815,11 +817,13 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       const requestKey = requestKeyOf(read.key);
       // A re-dispatch runs the stored request, and a proof is checked with its key.
       const needsRequest = action.action === 'redispatch' || (action.proofRef !== undefined && proof === undefined && verifierOf(record.tool) !== undefined);
-      const noRequest = needsRequest && (await store.get(requestKey, { fresh: true })) === undefined;
+      // Past the retention the request counts as deleted, swept or not: the hold's own record says so.
+      const ended = deadLetterEnded(record, holds.now());
+      const noRequest = needsRequest && (ended || (await store.get(requestKey, { fresh: true })) === undefined);
       const spent = action.action === 'redispatch' && record.executions.length >= PERSISTED_LIMITS.attempts;
       // Each of these says what an earlier action or run did, so the batches it was read from must be on disk.
       if (repeat !== undefined || stale !== undefined || spent || noRequest) {
-        const said = await whetherOnDisk(store, { [read.key]: read.version, [actionKeyOf(read.key)]: log.version, ...(noRequest ? { [requestKey]: 0 } : {}) });
+        const said = await whetherOnDisk(store, { [read.key]: read.version, [actionKeyOf(read.key)]: log.version, ...(noRequest && !ended ? { [requestKey]: 0 } : {}) });
         if (said === 'unavailable') return JOURNAL_UNAVAILABLE;
         if (said === 'read_again') continue;
       }

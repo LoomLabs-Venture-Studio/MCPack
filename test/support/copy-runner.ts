@@ -35,7 +35,8 @@
  * `floodStart`, `floodCount` (the flood's calls not refused, so far),
  * `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
  * the journal file waits, inside a flush and holding the write lock; answers
- * once it does) and `releaseFsync`; and for the clock tests (19-14): `setClock` (the
+ * once it does) and `releaseFsync`; `failFsync` (once what the copy has queued is on disk, its fsyncs `of` the journal file, `'journal'`,
+ * or of its folder, `'folder'`, fail with EIO); and for the clock tests (19-14): `setClock` (the
  * copy's system clock: an offset from the real one, or pinned at a time),
  * `clock` (the gate's time and `metrics().clock`) and `plan` (a plan record's
  * version, status and expiry); and for 22-15: `compact`'s `killAt` (`SIGKILL` just before the copy's n-th change to
@@ -256,6 +257,10 @@ const { fileEvidenceSink } = await load('evidence/file-sink.js');
 // every other file are never held.
 const journalFile = '/' + cfg.journalDir.split('/').pop() + '/journal';
 const journalFds = new Set();
+// 'failFsync': from then on this copy's fsyncs of the journal file, or of its folder, fail.
+const journalFolder = journalFile.slice(0, -'/journal'.length);
+const folderFds = new Set();
+let fsyncFails = null;
 let fsyncHold = null;
 let heldFsync = null;
 // 21B PR 4a: the startup pass's batches written so far, told by the rule their records name (tweak.pass).
@@ -283,13 +288,16 @@ const seamed = {
   open: async (path, flags, mode) => {
     const fd = await nodeRawFs.open(path, flags, mode);
     if (path.endsWith(journalFile)) journalFds.add(fd);
+    if (path.endsWith(journalFolder)) folderFds.add(fd);
     return fd;
   },
   close: async (fd) => {
     journalFds.delete(fd);
+    folderFds.delete(fd);
     return nodeRawFs.close(fd);
   },
   fsync: async (fd) => {
+    if (fsyncFails !== null && (fsyncFails === 'folder' ? folderFds : journalFds).has(fd)) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
     const hold = fsyncHold;
     if (hold !== null && journalFds.has(fd)) {
       fsyncHold = null;
@@ -516,6 +524,7 @@ const ops = {
     open?.();
     return open !== null;
   },
+  failFsync: async ({ of }) => { await store.flush(); fsyncFails = of; },
   arm: async ({ point }) => { arm = point ?? null; },
   failReads: async () => { const all = waitingReads.splice(0); for (const fail of all) fail(new Error('store down')); return all.length; },
   release: async () => { const r = release; release = null; r?.(); return r !== null; },

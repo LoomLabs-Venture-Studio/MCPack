@@ -191,6 +191,18 @@ describe('what a switch does to running limits and pseudonyms', () => {
     await g.close();
   });
 
+  it('a principal-key switch over a dead letter past its retention, not yet swept, re-keys it, so it can still be settled', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    const id = await g.deadLetter();
+    await g.close();
+    h.clock.t += 8 * DAY;
+    g = await startGate(h, { keys: principalSwitched() });
+    expect(g.switched).toMatchObject({ recomputed: 1, notRecomputed: 0 });
+    expect(await g.act(OPS, id, { action: 'settle_done' } as never)).toMatchObject({ ok: true, status: 'completed' });
+    await g.close();
+  });
+
   it('CP-6: a principal-key switch closes no plan or hold, and new pseudonyms use the new key ID; the old hold is still decided under rule AR', async () => {
     const h = await home();
     let g = await startGate(h, { keys: before() });

@@ -221,7 +221,7 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 
 ### `response.*`: the response hook
 
-Not written yet: this build never runs a risk engine's `evaluateResponse` ([contracts §3.5](contracts.md#35-the-response-hook-public-stable)). The IDs are listed because the code that will write them is there.
+Not written yet: no entry point of this build runs a risk engine's `evaluateResponse` ([contracts §3.5](contracts.md#35-the-response-hook-public-stable)). The IDs are listed because the code that writes them is there. On a `completed` record they come after the settlement's own rule; an answer that was checked has the hook's own IDs there instead, and its scores (the 16 highest) in `scores`.
 
 | Rule ID | Records | Meaning |
 |---|---|---|
@@ -237,7 +237,7 @@ These are the causes of a refusal because evidence couldn't be written (decision
 |---|---|---|
 | `evidence.buffer_full` | `denied` | Evidence the sink hasn't acknowledged is within 1 MiB of the buffer's limit. |
 | `journal.disk_low` | `denied` | The journal's filesystem has under 64 MiB free. |
-| `journal.durable_timeout` | `denied`, `uncertain`, `completed` | The call's reservation didn't reach the disk within `journal.durableWaitTimeoutMs`, so the call wasn't run. If the batch reaches the disk later, an `uncertain` record says its usage stays charged. On a `completed` record, with `hold.failed` and `call.not_sent`: an approval, or an operator's run again, reached the disk after its approver was told `journal_unavailable`; nothing ran, and the usage was given back. |
+| `journal.durable_timeout` | `denied`, `uncertain`, `completed` | The call's reservation didn't reach the disk within `journal.durableWaitTimeoutMs`, so the call wasn't run. Or an approver's denial of its plan was read before it was known to be on disk, and that wasn't known in time either. If the batch reaches the disk later, an `uncertain` record says its usage stays charged. On a `completed` record, with `hold.failed` and `call.not_sent`: an approval, or an operator's run again, reached the disk after its approver was told `journal_unavailable`; nothing ran, and the usage was given back. |
 | `journal.failed` | `denied` | The journal failed: a write or an `fsync` to it failed. Calls are refused this way until the copy restarts. MCPack tries to write the `denied` record, but a failed journal takes no more writes, so the record is lost; the server's log line and `metrics().decisions.refusedD9` still count the refusal. |
 | `journal.superseded` | `denied` | A copy of a newer configuration generation started, or a newer version of MCPack is taking the journal over, and this copy is finishing its runs in flight before it exits (see the journal: [a newer configuration](journal.md#a-newer-configuration), [a newer version](journal.md#a-newer-version-beside-an-older-one)). |
 

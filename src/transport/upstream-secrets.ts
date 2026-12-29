@@ -25,7 +25,7 @@ const SEARCHED_SESSION_MIN = 16;
 /** How many characters at the end of a value are searched for first. */
 const TAIL = 16;
 
-/** The text in place of a tool's answer that repeats one of them. */
+/** The text in place of a tool's answer that repeats one of them: the backend's to give ({@link withheldBy}). */
 export const WITHHELD_TEXT =
   'The tool answered, but its reply contained a credential that belongs to MCPack, so the reply is withheld. Do not call the tool again to see it; tell the operator.';
 
@@ -173,8 +173,29 @@ export class UpstreamSecrets {
   }
 }
 
-/** What the caller gets in place of a `tools/call` answer that repeats a secret. An answer that was an error stays one. */
+/** What a withheld answer was; an answer that was an error stays one. */
+export interface Withheld {
+  readonly isError: boolean;
+}
+/** The two marks. Only this module holds them, and what a server sends is parsed anew, so nothing from the wire is one of them. */
+const WITHHELD: Withheld = Object.freeze({ isError: false });
+const WITHHELD_ERROR: Withheld = Object.freeze({ isError: true });
+
+/**
+ * What the SDK's client gets in place of a `tools/call` answer that repeats a secret (21C contracts §1.4): an error whose
+ * `data` is one of MCPack's marks. The client rejects the call with an error that carries the same object.
+ */
 export function withheldAnswer(id: RequestId, answer: Readonly<Record<string, unknown>>): JSONRPCMessage {
   const failed = Object.hasOwn(answer, 'error') || (answer.result as { isError?: unknown } | null)?.isError === true;
-  return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: WITHHELD_TEXT }], ...(failed ? { isError: true } : {}) } };
+  return { jsonrpc: '2.0', id, error: { code: -32_603, message: WITHHELD_TEXT, data: failed ? WITHHELD_ERROR : WITHHELD } };
+}
+
+/** The mark a rejection of the SDK's client carries, compared by identity; undefined for any other. Read without trusting the value. */
+export function withheldBy(error: unknown): Withheld | undefined {
+  try {
+    const data: unknown = (error as { data?: unknown } | null | undefined)?.data;
+    return data === WITHHELD ? WITHHELD : data === WITHHELD_ERROR ? WITHHELD_ERROR : undefined;
+  } catch {
+    return undefined;
+  }
 }

@@ -19,10 +19,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ANSWERS, runRoute } from '../src/approver/routes.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
-import type { Principal } from '../src/contracts.js';
+import type { Principal, ResponseOutput, RiskEngine } from '../src/contracts.js';
 import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { dutyLockName, heartbeatFile } from '../src/journal/duties.js';
+import type { LockProvider } from '../src/journal/locks.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
@@ -184,6 +185,8 @@ interface DeploymentOptions {
   readonly handlerTimeoutMs?: number;
   /** The manifest's configuration generation (default 1): a copy with a higher one supersedes the others. */
   readonly generation?: number;
+  /** A risk engine; with it, sessions are in use (21C's internal option). */
+  readonly engine?: RiskEngine;
 }
 
 /** The rulebook, with `slow` and `refund` timed out after `handlerTimeoutMs` when it is given. */
@@ -217,13 +220,14 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
       ...approverConfig,
       keys,
       rulebook,
+      ...(options.engine === undefined ? {} : { riskEngine: options.engine }),
     };
   } else {
     const file = join(root, options.generation === undefined ? 'manifest.json' : `manifest-g${options.generation}.json`);
     writeFileSync(
       file,
       JSON.stringify({
-        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: options.generation ?? 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
+        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: options.generation ?? 1 }, evidence: { profile: 'facts' }, hooks: options.engine === undefined ? {} : { riskEngine: options.engine.version }, rulebook,
         tools: t.definitions.map((tool) => manifestToolEntry(tool, 'local')),
       }),
     );
@@ -234,11 +238,13 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
       manifest: { file, hash: loadManifest(file).hash },
       journal: { dir: journalDir!, fsyncProbe: 'off', ...options.journalConfig },
       ...(options.evidence === undefined ? {} : { evidence: options.evidence }),
+      ...(options.engine === undefined ? {} : { riskEngine: options.engine }),
     };
   }
   const assembled = assembleEnforcing(config, {
     ...createBuildBackend(t.definitions),
     serverInfo,
+    ...(options.engine === undefined ? {} : { sessionRulebook: true }),
     ...(store === undefined ? {} : { store }),
     ...(journalDir === undefined ? {} : { journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, ...options.journalIo } }),
     evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, ...log, ...options.evidenceIo },
@@ -874,7 +880,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       journalIo: { compaction: { start: () => undefined, stop: () => Promise.reject(new Error('the compaction broke')) } },
     });
     expect(textOf(await call(d, 'ping', { n: 1 }))).toBe('done');
-    await d.started.handle.destroy({ timeoutMs: 500 });
+    // Nothing here waits for the bound: it is only room for a slow disk, as the final drain must send all of it.
+    await d.started.handle.destroy({ timeoutMs: 30_000 });
     const failed = d.logs.filter((line) => line.startsWith('MCPack: at shutdown, '));
     expect(failed).toEqual(
       expect.arrayContaining([
@@ -1009,7 +1016,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       },
       close: async () => void (closed += 1),
     };
-    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: 200 } });
+    // The journal's bound, which destroy() waits out here; the call's reservation must be on disk within it too.
+    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: HELD_WAIT } });
     slow = true;
     expect(textOf(await call(d, 'ping'))).toBe('done');
     await inWrite;
@@ -1170,6 +1178,129 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
   }, 60_000);
 });
 
+// ─── 21C contracts §6.5: a response hook at shutdown ─────────────────────────────
+
+describe('SS-12: destroy() and a direct call whose answer is being checked', () => {
+  const WITHHELD = /^The call ran, but MCPack couldn't confirm that its answer was recorded, so the answer isn't shown\./;
+  /** A hook that answers when `open` is called, or never. */
+  const checking = () => {
+    const state = { runs: 0, aborted: false, open: (): void => undefined };
+    const engine: RiskEngine = {
+      name: 'detector', version: '1',
+      evaluateCall: () => ({ outcome: 'allow', scores: {}, rulesFired: [] }) as never,
+      evaluateResponse: (_ctx, abort) => {
+        state.runs += 1;
+        abort.addEventListener('abort', () => (state.aborted = true));
+        return new Promise<ResponseOutput>((resolve) => (state.open = () => resolve({ scores: { pii: 1 }, rulesFired: [{ id: 'd.pii' }] })));
+      },
+    };
+    return { state, engine };
+  };
+  const settledAs = async (d: Deployment): Promise<unknown> =>
+    (await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed').map((r) => (r as CallerEvidenceRecord).rulesFired);
+
+  it('waits for the hook and its settlement: the answer is given, and what the hook found is on disk', async () => {
+    const { state, engine } = checking();
+    const d = await deployment({ engine });
+    const answer = call(d, 'ping');
+    await vi.waitFor(() => expect(state.runs).toBe(1));
+    let done = false;
+    // Room for a slow runner: the wait for work in flight is half of this.
+    const destroying = d.started.handle.destroy({ timeoutMs: 60_000 }).then(() => (done = true));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect([done, state.aborted]).toEqual([false, false]);
+    state.open();
+    expect(textOf(await answer)).toBe('done');
+    await destroying;
+    expect(await settledAs(d)).toEqual([['quota.completed', 'd.pii']]);
+  });
+
+  it.each([[600], [0]])('a hook that hangs is aborted at the end of step 2, and its answer is marked and given (timeoutMs %i)', async (timeoutMs) => {
+    const { state, engine } = checking();
+    const d = await deployment({ engine });
+    const answer = call(d, 'ping');
+    await vi.waitFor(() => expect(state.runs).toBe(1));
+    const destroying = d.started.handle.destroy({ timeoutMs });
+    // Without a step 2 the check ends at once, not when the hook's own second is over.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(state.aborted).toBe(timeoutMs === 0);
+    await destroying;
+    expect(state.aborted).toBe(true);
+    expect(textOf(await answer)).toBe('done');
+    expect(await settledAs(d)).toEqual([['quota.completed', 'response.timeout']]);
+    expect(d.started.handle.metrics().responses).toEqual({ checked: 0, unscreened: 1, withheldFailed: 0, withheldSlow: 0 });
+  });
+
+  /**
+   * A copy whose `count` answers of one person are being checked, beside another copy that holds the duties: then no
+   * duty's release keeps this one's journal open while the settlements take their turns (QA of PR #80, finding 1).
+   */
+  const besideAnother = async (count: number, boundMs: number, locksOf = (locks: LockProvider): LockProvider => locks) => {
+    const table = lockTable();
+    const { state, engine } = checking();
+    const journalConfig = { durableWaitTimeoutMs: boundMs };
+    const other = await deployment({ engine, journalConfig, journalIo: { locks: table.provider() } });
+    await vi.waitFor(() => expect(Object.values(other.started.handle.metrics().duties!).filter((duty) => duty.held).length).toBeGreaterThanOrEqual(3), { timeout: 30_000 });
+    const d = await deployment({ engine, journalConfig, root: other.root, keys: other.keys, journalIo: { locks: locksOf(table.provider()) } });
+    const answers = Array.from({ length: count }, (_, n) => call(d, 'ping', { n }));
+    await vi.waitFor(() => expect(state.runs).toBe(count), { timeout: 30_000 });
+    return { d, answers };
+  };
+
+  it.each([
+    [2, 0], [2, 100], [2, 1_000],
+    [12, 0], [12, 100], [12, 1_000],
+  ])('%i answers of one person whose hooks hang: each is marked, on disk and given (timeoutMs %i)', async (count, timeoutMs) => {
+    // The bound has room for a slow runner.
+    const { d, answers } = await besideAnother(count, 30_000);
+    await d.started.handle.destroy({ timeoutMs });
+    expect((await Promise.all(answers)).map(textOf)).toEqual(answers.map(() => 'done'));
+    expect(await settledAs(d)).toEqual(answers.map(() => ['quota.completed', 'response.timeout']));
+    expect(d.started.handle.metrics().responses).toEqual({ checked: 0, unscreened: count, withheldFailed: 0, withheldSlow: 0 });
+  }, 90_000);
+
+  it.each([[0], [1_000]])("settlements that can't land are waited for inside the journal's own bound, then withheld (timeoutMs %i)", async (timeoutMs) => {
+    let cut = false;
+    const bound = 4_000;
+    const { d, answers } = await besideAnother(12, bound, (locks) => ({ ...locks, tryExclusive: (name) => !(cut && name === 'write') && locks.tryExclusive(name) }));
+    cut = true;
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs });
+    // D plus the journal's bound once, not twice, plus 2 s for a loaded machine.
+    expect(performance.now() - t0).toBeLessThan(timeoutMs + bound + 2_000);
+    for (const answer of await Promise.all(answers)) expect(textOf(answer)).toMatch(WITHHELD);
+    expect(await settledAs(d)).toEqual([]);
+    expect(d.started.handle.metrics().responses).toEqual({ checked: 0, unscreened: 12, withheldFailed: 12, withheldSlow: 0 });
+  }, 60_000);
+
+  it.each([[false], [true]])('an answer that comes after step 2 is marked without running the hook; once the journal is closed it is withheld (journal: %s)', async (journal) => {
+    const { state, engine } = checking();
+    const d = await deployment({ engine, journal });
+    d.tools.slowGate = latch();
+    const answer = call(d, 'slow');
+    await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1));
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    d.tools.slowGate.open();
+    expect(textOf(await answer)).toMatch(journal ? WITHHELD : /^done$/);
+    expect([state.runs, d.started.handle.metrics().responses!.unscreened]).toEqual([0, 1]);
+    expect(d.logs.filter((line) => line.includes("session couldn't be read"))).toEqual([]);
+  });
+
+  it.each([[600], [0]])("a settlement that can't land gives the fixed text, and destroy() resolves (timeoutMs %i)", async (timeoutMs) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { state, engine } = checking();
+    const fault = faultFs();
+    const d = await deployment({ engine, journalIo: { raw: fault.raw } });
+    const answer = call(d, 'ping');
+    await vi.waitFor(() => expect(state.runs).toBe(1));
+    fault.fail('fsync', 'EIO');
+    await d.started.handle.destroy({ timeoutMs });
+    expect(textOf(await answer)).toMatch(WITHHELD);
+    expect(d.started.handle.metrics().responses).toMatchObject({ unscreened: 1, withheldFailed: 1 });
+    expect(d.logs.filter((line) => line.includes("session couldn't be read"))).toEqual([]);
+  });
+});
+
 describe('§5.1 "Other callers": the three startup failures call destroy({ timeoutMs: 0 })', () => {
   it('a key load that fails, a journal that doesn\'t open, evidence that doesn\'t start: each rejects with its own message, refuses calls, and leaves no lock held', async () => {
     const table = lockTable();
@@ -1275,9 +1406,8 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const own = table.provider();
     let cut = false;
     let exitedAt: number | undefined;
-    const bound = 300;
     const a = await deployment({
-      journalConfig: { durableWaitTimeoutMs: bound },
+      journalConfig: { durableWaitTimeoutMs: WAIT },
       journalIo: {
         locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
         exit: () => void (exitedAt ??= performance.now()),
@@ -1294,11 +1424,13 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const t0 = performance.now();
     await deployment({ root: a.root, keys: a.keys, generation: 2, journalIo: { locks: table.provider() } });
     if (store.supersededBy === null) await store.catchUp();
-    if (freed) setTimeout(() => (cut = false), 1_500);
+    // Past the drain's other waits and the journal's close bound (WAIT), well inside the drain's own (BOUND).
+    const freedAt = WAIT + 1_000;
+    if (freed) setTimeout(() => (cut = false), freedAt);
     await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
     // Freed: soon after. Not freed: the drain's own bound, the resignation's and the journal's close.
-    expect(exitedAt! - t0).toBeGreaterThanOrEqual(freed ? 1_500 - 10 : 5_000 + bound - 10);
-    if (!freed) expect(exitedAt! - t0).toBeLessThan(5_000 + 3 * bound + 5_000);
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual((freed ? freedAt : BOUND) - 10);
+    if (!freed) expect(exitedAt! - t0).toBeLessThan(BOUND + 2 * WAIT + 5_000);
     expect((await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'completed')).toHaveLength(freed ? 1 : 0);
   }, 60_000);
 
@@ -1310,7 +1442,7 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     let exitedAt: number | undefined;
     const a = await deployment({
       handlerTimeoutMs: 100,
-      journalConfig: { durableWaitTimeoutMs: 300 },
+      journalConfig: { durableWaitTimeoutMs: WAIT },
       journalIo: {
         locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
         exit: () => void (exitedAt ??= performance.now()),
@@ -1325,14 +1457,15 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     a.tools.slowGate = gate;
     await call(a, 'slow');
     gate.open();
-    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs: 100, journalIo: { locks: table.provider() } });
+    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs: 100, journalConfig: { durableWaitTimeoutMs: WAIT }, journalIo: { locks: table.provider() } });
     const t0 = performance.now();
     const store = a.started.journal!.store()!;
     if (store.supersededBy === null) await store.catchUp();
-    // Past the drain's other waits and the journal's close bound, well inside the drain's own 5 s.
-    setTimeout(() => (cut = false), 2_500);
+    // Past the drain's other waits and the journal's close bound (WAIT), well inside the drain's own (BOUND).
+    const freedAt = WAIT + 1_000;
+    setTimeout(() => (cut = false), freedAt);
     await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
-    expect(exitedAt! - t0).toBeGreaterThanOrEqual(2_500 - 10);
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual(freedAt - 10);
     const records = (await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'uncertain' || r.phase === 'completed');
     expect(records.map((r) => r.phase).sort()).toEqual(['completed', 'uncertain']);
   }, 60_000);

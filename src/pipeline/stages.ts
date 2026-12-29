@@ -148,26 +148,23 @@ export interface UsageView {
  * One call's memo (P1-3, P1-7): a value that depends only on the call and
  * the content key ring, such as a keyed digest, the operation key or the
  * `authorized` evidence record, is made once, on first use, and reused by
- * every later stage and every attempt of stages 6 to 9. A value is kept with
- * the ring it was made under; asked under another ring, the memo starts
- * over. The pipeline makes a fresh memo for each call, so nothing in it,
- * plan handle digests included, outlives the call.
+ * every later stage and every attempt of stages 6 to 9. A value is kept under
+ * the ring it was made with: a call with a session uses two, the content and
+ * the principal ring, in turn. The pipeline makes a fresh memo for each call,
+ * so nothing in it, plan handle digests included, outlives the call.
  *
  * @since v2.0 (Phase 18)
  */
 export class CallMemo {
-  #ring: LoadedKeyRing | undefined;
-  #values: Map<string, unknown> | undefined;
+  readonly #rings = new Map<LoadedKeyRing, Map<string, unknown>>();
 
   /** The value named `name` under `ring`: `make()` on its first use, the same value after. */
   once<T>(ring: LoadedKeyRing, name: string, make: () => T): T {
-    if (ring !== this.#ring || this.#values === undefined) {
-      this.#ring = ring;
-      this.#values = new Map();
-    }
-    if (this.#values.has(name)) return this.#values.get(name) as T;
+    let values = this.#rings.get(ring);
+    if (values === undefined) this.#rings.set(ring, (values = new Map()));
+    if (values.has(name)) return values.get(name) as T;
     const value = make();
-    this.#values.set(name, value);
+    values.set(name, value);
     return value;
   }
 }
@@ -249,6 +246,11 @@ export interface StagedCall {
    * and on a call no engine read. Internal.
    */
   readonly session?: SessionRead | undefined;
+  /**
+   * The frozen context stage 7 gave the engines, for the response hook (21C contracts §1.4). Set only when answers are
+   * checked; absent on a watch call that enforce would have stopped before stage 7. Internal.
+   */
+  readonly context?: CallContext | undefined;
 }
 
 /**
@@ -371,8 +373,11 @@ export type Settlement =
   | {
       readonly kind: 'result';
       readonly result: CallToolResult;
-      /** What the response hook found, or why it didn't check the answer (21C contracts §1.3); it joins the person's session. */
-      readonly found?: Pick<SessionChange, 'scores' | 'unscreened'>;
+      /**
+       * What the response hook found, or why it didn't check the answer (21C contracts §1.3): it joins the person's
+       * session. `rules`, with the scores, go on the call's `completed` record, after the settlement's own (§5.1).
+       */
+      readonly found?: Pick<SessionChange, 'scores' | 'unscreened'> & { readonly rules?: readonly string[] };
     }
   | { readonly kind: 'timeout' }
   | { readonly kind: 'error'; readonly error: unknown }
@@ -623,6 +628,8 @@ export interface PipelineConfig {
    * until a late result's records are committed.
    */
   readonly track?: ((answered: Promise<void>, decided: Promise<void>) => void) | undefined;
+  /** Internal (21C contracts §1.4): {@link dispatchReserved}'s `check`. Default: no answer is checked. */
+  readonly checkAnswer?: AnswerCheck | undefined;
   /** Internal: the per-person turns (D-18-46). Default: a fresh queue for this pipeline; a test may pass one to watch it. */
   readonly queue?: ReservationQueue | undefined;
   /**
@@ -738,6 +745,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
   const engineOptions = config.engineOptions ?? {};
   const queue = config.queue ?? createReservationQueue();
   const recordsEvidence = config.recordsEvidence !== false;
+  /** The call with stage 7's context, when its answer will be checked. */
+  const withContext = (call: StagedCall, context: CallContext): StagedCall =>
+    config.checkAnswer === undefined ? call : Object.freeze({ ...call, context });
 
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
@@ -779,7 +789,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         stage: 9,
         outcome: 'allow',
         rulesFired: fired,
-        result: await dispatchReserved((call, signal) => config.dispatch(call, signal), staged, input.signal, reserved, config.track),
+        result: await dispatchReserved((call, signal) => config.dispatch(call, signal), staged, input.signal, reserved, config.track, config.checkAnswer),
       };
     };
 
@@ -943,6 +953,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           now,
           ...(session === undefined ? {} : { session: sessionView(session.read.record, session.read.now) }),
         });
+        staged = withContext(staged, ctx);
         const fired: string[] = [];
         const scored: Readonly<Record<string, number>>[] = [];
         const runs: EngineRun[] = [];
@@ -1159,8 +1170,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
               }
               if (decision.outcome === 'hold') held ??= decision;
             }
-            // Hook point (21C): the response hook's scores join these on `completed`.
-            staged = withScores(staged, scored);
+            staged = withContext(withScores(staged, scored), ctx);
           }
           // Stage 8 runs after the turn: a hold reserves nothing.
           if (held !== undefined) break;
@@ -1295,6 +1305,10 @@ export const MAX_RESERVE_ATTEMPTS = 64;
  * configuration waits for that without a limit, and for the rest within its
  * bound (22-15).
  *
+ * `check`, when given, is asked once for an answer that came in time, before
+ * its settlement (21C contracts §1.4). The handler timeout is over by then:
+ * the tool did answer. The call counts as work in flight until it is settled.
+ *
  * @since v2.0 (Phase 18)
  */
 export function dispatchReserved(
@@ -1303,6 +1317,7 @@ export function dispatchReserved(
   signal: AbortSignal,
   reserved: Reserved,
   track?: (answered: Promise<void>, decided: Promise<void>) => void,
+  check?: AnswerCheck,
 ): Promise<CallToolResult> {
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(signal.reason);
@@ -1328,11 +1343,11 @@ export function dispatchReserved(
             controller.abort();
             void settle({ kind: 'timeout' });
           }, limit);
-    const decide = (settlement: Settlement): Promise<unknown> => {
+    const decide = (settlement: Settlement | Promise<Settlement>): Promise<unknown> => {
       decided = true;
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
-      return settle(settlement);
+      return settlement instanceof Promise ? settlement.then(settle) : settle(settlement);
     };
     let running: Promise<CallToolResult>;
     try {
@@ -1342,9 +1357,9 @@ export function dispatchReserved(
       clearTimeout(timer);
       throw error;
     }
-    const answered = running.then(
+    const answered: Promise<unknown> = running.then(
       (result) => {
-        if (!decided) return decide({ kind: 'result', result });
+        if (!decided) return decide(check?.(staged, result, handled) ?? { kind: 'result', result });
         // A result after the timeout still settles; settle never rejects. The failure the backend made from this
         // timeout's own abort is no answer from the tool: dropped, as a rejection is (20-FIX-2).
         return isNoAnswer(result) ? undefined : reserved.settle({ kind: 'late', result });
@@ -1353,10 +1368,19 @@ export function dispatchReserved(
     );
     // Handed over at dispatch, so no waiter sees the backend answer before its settlement is registered. A settle that
     // rejects (an unreserved call's thrown error) has already rejected the call itself.
-    const handled = answered.then(noop, noop);
+    const handled: Promise<void> = answered.then(noop, noop);
     track?.(handled, outcome);
   });
 }
+
+/**
+ * Checks a tool's answer before it is settled, and gives the settlement: the copy that is recorded and returned, and what
+ * was found. It never throws or rejects. Undefined for an answer that isn't checked: it is settled as it is, at once.
+ * `settled` resolves, and never rejects, once the settlement is over and the caller has an answer.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type AnswerCheck = (call: StagedCall, result: CallToolResult, settled: Promise<void>) => Promise<Settlement> | undefined;
 
 const noop = (): void => undefined;
 

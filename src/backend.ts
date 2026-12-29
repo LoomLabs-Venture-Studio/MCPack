@@ -11,6 +11,7 @@ import { filterResultMeta } from './meta/result.js';
 import { describeValue } from './roles.js';
 import { UpstreamNotSentError, UpstreamUnknownError } from './transport/upstream-http.js';
 import type { NotSentReason } from './transport/upstream-http.js';
+import { WITHHELD_TEXT, withheldBy } from './transport/upstream-secrets.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
@@ -361,6 +362,20 @@ export function httpStatusOf(result: CallToolResult): number | undefined {
   return HTTP_STATUS.get(result);
 }
 
+/** The answers an HTTP upstream's transport withheld. */
+const WITHHELD = new WeakSet<CallToolResult>();
+
+/**
+ * True for MCPack's fixed text in place of an answer that repeated its credential (21B contracts draft 4.3; 21C contracts
+ * §1.4). The tool did answer, so it settles as the tool's answer; but nobody gets what it said, so it isn't checked and
+ * leaves nothing on the session. Known by identity: a server that sends the same text gets no mark.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function isWithheld(result: CallToolResult): boolean {
+  return WITHHELD.has(result);
+}
+
 /** The words for each reason (21B contracts draft 3.4), fixed: nothing the server sent is in them. */
 export const NOT_SENT_WORDS: Readonly<Record<NotSentReason, string>> = Object.freeze({
   unreachable: 'the tool server could not be reached',
@@ -400,7 +415,7 @@ export function httpUpstreamFailure(name: string, error: unknown, aborted: boole
  * A backend's result as it goes back (contracts draft 3.7, A-15): its `_meta` filtered ({@link filterResultMeta}), the
  * same object when nothing is removed. Provenance first: whether it is a failure a backend made itself
  * ({@link isNoAnswer}) is read from the original before it is filtered, since the mark is kept by object identity, and
- * a filtered copy of one keeps the mark, with {@link isNotSent} and {@link httpStatusOf}. Nothing here marks any other result: a tool's text that looks like a gate
+ * a filtered copy of one keeps the mark, with {@link isNotSent}, {@link httpStatusOf} and {@link isWithheld}. Nothing here marks any other result: a tool's text that looks like a gate
  * failure is still the tool's answer.
  *
  * @since v2.0 (Phase 21)
@@ -409,10 +424,12 @@ export function filteredResult(result: CallToolResult): CallToolResult {
   const noAnswer = NO_ANSWER.has(result);
   const reason = NOT_SENT.get(result);
   const status = HTTP_STATUS.get(result);
+  const withheld = WITHHELD.has(result);
   const filtered = filterResultMeta(result);
   if (noAnswer) NO_ANSWER.add(filtered);
   if (reason !== undefined) NOT_SENT.set(filtered, reason);
   if (status !== undefined) HTTP_STATUS.set(filtered, status);
+  if (withheld) WITHHELD.add(filtered);
   return filtered;
 }
 
@@ -720,6 +737,8 @@ function joinWords(words: readonly string[]): string {
  *    that isn't valid, and the gate's signal hadn't aborted. An HTTP
  *    upstream's failure has MCPack's own words, and is also marked with why
  *    it wasn't sent ({@link isNotSent}) or its status ({@link httpStatusOf}).
+ *    An answer its transport withheld becomes the fixed text, marked
+ *    {@link isWithheld}.
  *
  * A server that offers more than tools (resources, prompts, completions, logging, instructions) is named once on
  * stderr, after setup, if it has a `subject`: MCPack serves only the tools.
@@ -786,6 +805,12 @@ export async function connectClientBackend(
             },
           );
         } catch (error: unknown) {
+          const withheld = withheldBy(error);
+          if (withheld !== undefined) {
+            const text: CallToolResult = { content: [{ type: 'text', text: WITHHELD_TEXT }], ...(withheld.isError ? { isError: true } : {}) };
+            WITHHELD.add(text);
+            return text;
+          }
           if (isInvalidResultRejection(error)) return invalidResult(name);
           const unanswered = httpUpstreamFailure(name, error, ctx.signal.aborted);
           if (unanswered !== undefined) return unanswered;
