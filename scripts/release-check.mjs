@@ -17,7 +17,8 @@
  *   files npm installed must be the ones it checked. The embeddings adapter
  *   isn't installed beside a pre-release of core: its peer range takes none.
  *   Once a check of what a package holds or says has failed, nothing is
- *   installed or run;
+ *   installed or run. An install that failed on the network is tried again,
+ *   twice at most, and each try is said;
  * - for a version on npm, compares npm's own record of the package, which an
  *   install follows for dependencies, with the packed `package.json`;
  * - with `--docs`, builds the docs site strictly (MkDocs must be installed:
@@ -42,6 +43,8 @@
  *                          `npm install` there first when it is a folder)
  *   --from <folder>        take the three `.tgz` files from this folder
  *   --sdk floor|latest|both     default: both
+ *   --retry-wait <seconds> before an install that failed on the network is
+ *                          tried again (default: 15)
  *   --release <version>    also check that this release is ready (no `none` package)
  *   --same-as <folder>     the same paths, bytes and modes as in the `.tgz` files here
  *   --docs                 also build the docs strictly
@@ -663,16 +666,45 @@ function sdkVersions(corePkg, which) {
   });
 }
 
+/** What npm and Node call a connection that failed. An HTTP answer isn't one, whatever its status. */
+const NETWORK_ERRORS = 'ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN|ERR_SOCKET_TIMEOUT';
+const INSTALL_TRIES = 3;
+
+/**
+ * The network error a failed `npm install` ended with, if it did: npm's own, or the one a dependency's install script
+ * ended with (onnxruntime-node's downloads from a server outside npm; ours have none, which is checked). Only npm's
+ * error lines count: a warning about a download that npm tried again itself doesn't say why the install failed.
+ */
+function networkError(output) {
+  const errors = output.split('\n').filter((line) => line.startsWith('npm error ')).join('\n');
+  const code = /^npm error code (\S+)$/m.exec(errors)?.[1] ?? '';
+  if (new RegExp(`^(?:${NETWORK_ERRORS})$`).test(code)) return code;
+  // A number is the exit code of an install script, whose own error Node prints.
+  return /^\d+$/.test(code) ? new RegExp(`\\bcode: '(${NETWORK_ERRORS})'`).exec(errors)?.[1] : undefined;
+}
+
+/** `npm install` in a new project; again in another new one when it failed on the network, and only then. */
+function installIn(project, specs, label, retryWait) {
+  for (let tried = 1; ; tried += 1) {
+    rmSync(project, { recursive: true, force: true });
+    mkdirSync(project);
+    writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'release-check-user', private: true, type: 'module' }));
+    const install = run('npm', ['install', '--no-audit', '--no-fund', ...specs], { cwd: project });
+    const network = install.ok ? undefined : networkError(install.output);
+    if (network === undefined || tried === INSTALL_TRIES) return install;
+    console.log(`retry ${label}: npm install failed on the network (${network}), try ${tried} of ${INSTALL_TRIES}; again in ${retryWait} s\n${install.output.slice(-3000)}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryWait * 1_000);
+  }
+}
+
 /** False when npm installed other files than the checked ones: none of them is then run. */
-function smoke(packages, which, work) {
+function smoke(packages, which, work, retryWait) {
   const label = `SDK ${which}`;
   const project = join(work, `project-${which}`);
-  mkdirSync(project);
-  writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'release-check-user', private: true, type: 'module' }));
   const core = packages.find((p) => p.key === 'core');
   const sdk = sdkVersions(core.pkg, which);
   const specs = [...packages.map((p) => p.tarball), ...sdk.map((s) => `${s.name}@${s.version}`), 'typescript@~5.8.3', '@types/node@22'];
-  const install = run('npm', ['install', '--no-audit', '--no-fund', ...specs], { cwd: project });
+  const install = installIn(project, specs, label, retryWait);
   if (!check(install.ok, `${label}: npm install in an empty project`, install.output.slice(-3000))) return true;
 
   const installed = (name) => readJson(join(project, 'node_modules', name, 'package.json')).version;
@@ -845,6 +877,7 @@ function options() {
         embeddings: { type: 'string' },
         from: { type: 'string' },
         sdk: { type: 'string', default: 'both' },
+        'retry-wait': { type: 'string', default: '15' },
         release: { type: 'string' },
         'same-as': { type: 'string' },
         docs: { type: 'boolean', default: false },
@@ -857,6 +890,7 @@ function options() {
     throw new UsageError(error.message);
   }
   if (!['floor', 'latest', 'both'].includes(values.sdk)) throw new UsageError('--sdk is floor, latest or both');
+  if (!/^\d{1,3}$/.test(values['retry-wait'])) throw new UsageError('--retry-wait is a number of seconds, 0 to 999');
   if (values.release !== undefined && !/^\d+\.\d+\.\d+$/.test(values.release)) throw new UsageError('--release is a version such as 2.0.0');
   if (values.release !== undefined && [values.oidc, values.embeddings].includes('none')) {
     throw new UsageError('--release checks all three packages: none is not allowed');
@@ -902,7 +936,7 @@ function main() {
       // The adapter's range `^2.0.0` takes no pre-release: npm would refuse to install both.
       const together = packages.filter((p) => p.key !== 'embeddings' || !coreVersion.includes('-'));
       for (const which of values.sdk === 'both' ? ['floor', 'latest'] : [values.sdk]) {
-        if (!smoke(together, which, work)) {
+        if (!smoke(together, which, work, Number(values['retry-wait']))) {
           console.log('not installed: npm wrote other files than the checked ones, so nothing more is installed or run');
           break;
         }

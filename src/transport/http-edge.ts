@@ -17,6 +17,7 @@ import {
 } from '@modelcontextprotocol/server';
 import type { AuthInfo, McpHandlerRequestOptions, McpServerFactory } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
+import { closeWithConnection } from './answers.js';
 import type { Answers } from './answers.js';
 import { principalFromAuthInfo, tokenFreeAuthInfo } from './auth-info.js';
 import { echoRequestId } from './id-echo.js';
@@ -651,6 +652,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
     if (ignoredAsClosing(req.socket)) return;
     const left = opts.answers?.begin(() => res.headersSent);
     if (left !== undefined) res.once('close', left);
+    closeWithConnection(req, res);
     try {
       const target = req.url;
       const refusal = checkHead({
@@ -674,6 +676,9 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       if (awaitingContinue.has(req)) res.writeContinue();
       const parsedBody = await readNodeBody(req, res, auth);
       if (parsedBody === undefined) return;
+      // Nobody can hear its answer any more (its body ended after an answer that ends the connection), and the SDK
+      // wouldn't be told: it isn't run.
+      if (res.destroyed) return;
       // A subscription's stream stays open; it is no answer to wait for.
       if ((parsedBody as { method?: unknown }).method === 'subscriptions/listen') left?.();
       const headers: Record<string, string | string[] | undefined> = { ...req.headers };
