@@ -13,7 +13,7 @@ import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import { describe, expect, it, vi } from 'vitest';
 import { UPSTREAM_MAX_WAITING_LENGTH, UPSTREAM_MAX_WAITING_REPLIES, UpstreamHttpTransport } from '../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../src/transport/upstream-http.js';
-import { UpstreamSecrets, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
+import { UpstreamSecrets, withheldBy, WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
 import type { Fault } from './support/https-upstream.js';
 import { call, cancel, certificates, cleanups, errors, initialize, open, outcome, secretHeaders, serve, settled, turn, until, withSession } from './support/upstream-http-kit.js';
 
@@ -483,7 +483,12 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
   ])('%s: the answer is withheld, isError: %s', async (_name, isError, body) => {
     const { result, answers, count } = await ask(body);
     expect([result, count]).toEqual(['answered', 1]);
-    expect(answers).toEqual([{ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: WITHHELD_TEXT }], ...(isError ? { isError } : {}) } }]);
+    // An error only for the SDK's client: the backend makes the caller's answer of it (21C contracts §1.4).
+    const { error } = answers[0] as { error: { data: unknown } };
+    expect(answers).toEqual([{ jsonrpc: '2.0', id: 1, error: { code: -32_603, message: WITHHELD_TEXT, data: { isError } } }]);
+    // The mark is that very object: the same words from the wire, or a copy of it, are none.
+    expect(withheldBy(error)).toEqual({ isError });
+    expect([withheldBy(structuredClone(error)), withheldBy({ data: { isError } }), withheldBy(undefined)]).toEqual([undefined, undefined, undefined]);
     expect(WITHHELD_TEXT).toBe('The tool answered, but its reply contained a credential that belongs to MCPack, so the reply is withheld. Do not call the tool again to see it; tell the operator.');
   });
 
@@ -491,7 +496,7 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
     const both = [...secretHeaders, { name: 'X-Other', value: 'MARKER-other' }];
     for (const { value } of both) {
       const { answers } = await play(bytes(STREAM_TYPE, withResult(text(`x${value}x`))), { secretHeaders: both });
-      expect(answers).toMatchObject([{ result: { content: [{ text: WITHHELD_TEXT }] } }]);
+      expect(answers).toMatchObject([{ error: { message: WITHHELD_TEXT } }]);
     }
   });
 

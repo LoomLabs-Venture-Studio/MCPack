@@ -1955,6 +1955,36 @@ interface MCPackMetrics {
 }
 ```
 
+Phase 21C adds `responses`. It is `null` in this build: no entry point puts sessions in use yet (§3.6).
+
+<!-- contract: MCPackMetrics members: responses -->
+```ts
+interface MCPackMetrics {
+  /**
+   * Tools' answers and sessions (docs/contracts.md §3.5, §3.6), since this copy started; null when sessions aren't in use.
+   * Each counts answers, once each.
+   * @since v2.0 (Phase 21)
+   */
+  readonly responses: null | {
+    /** Answers the hook checked in time, with well-formed output. */
+    readonly checked: number;
+    /** Answers that left a mark on the session. */
+    readonly unscreened: number;
+    /** Answers not shown to the caller because their record failed. */
+    readonly withheldFailed: number;
+    /** Answers not shown to the caller because their record wasn't on disk when the wait ended. It may have landed later. */
+    readonly withheldSlow: number;
+  };
+}
+```
+
+`checked` and `unscreened` are counted when a check ends, the other two when the caller gets §3.6's fixed text. Without the hook the first two stay 0. Two operator lines go with them **[DOCUMENTED]**, each at most once a minute, the tool's name escaped:
+
+- `MCPack: an answer couldn't be checked (<reason>, tool "<name>"); rules on unscreened answers apply to that person for up to 48 hours.`
+- `MCPack: an answer was withheld (<the journal failed | not on disk after 10 seconds>, tool "<name>", decision <id>).`
+
+Neither is printed when the cause is a damaged session record: a copy prints one line about each such record instead, without a name. The counts are the same.
+
 - **`copy.mode`** is this copy's mode, and **`copy.enforcement`** the report of the separate-OS-user check (§13.4): `checked` and the IDs that `failed`.
 - **`decisions.wouldDeny` and `decisions.wouldHold`** count forwarded calls that enforce mode would have denied or held; `decisions.allowed` counts every forwarded call, so these are counted beside it, not instead. `decisions.held` stays 0 in watch mode. A call forwarded under `clock.unavailable` is in neither `clock.refusals` nor `decisions.refusedClock`.
 - **`plans.wouldDeny` and `plans.wouldHold`** count approved plans that enforce mode would have denied or held; `plans.held` stays 0 in watch.
@@ -2694,7 +2724,7 @@ mcpack manifest pins --upstream <id> --url <https-url> [--bearer <file>] [--secr
 - **The third form** is for a remote server over HTTPS. `--secret-header Authorization:Token=/path` sends `Authorization: Token <content>`; without `:<scheme>` the file's content is sent as it is; `--bearer <file>` is short for `Authorization:Bearer`. The URL, headers and files follow proxy mode's rules, and the connection and the list are read through the same code as the gate. No login test runs and no tool is called: it opens a session, lists every page and ends the session.
   - `--timeout-ms` limits the whole run, from the first connection through `initialize` to the last page of the list. The 10 s limit on each connection stays. In the first form it stays a limit per request.
   - `--url` can't be combined with `--tools`, `--env` or a command after `--`. `--bearer`, `--secret-header`, `--header` and `--ca` need `--url`.
-  - Exit 2, before any file is read: a bad URL; a `--secret-header` that is malformed (no `=`, a bad name, scheme or path), names a reserved header or one already given (`--bearer` and `--header` count, letter case doesn't) or is one of more than 8, `--bearer` included; and a `--header` that breaks proxy mode's rules or is one of more than 16. The message names the option and its number, never what was typed.
+  - Exit 2, before any file is read: a bad URL; a `--secret-header` that is malformed (no `=`, a bad name, scheme or path), names a reserved header or one already given (`--bearer` and `--header` count; letter case doesn't, and `_` counts as `-`) or is one of more than 8, `--bearer` included; and a `--header` that breaks proxy mode's rules or is one of more than 16. The message names the option and its number, never what was typed.
   - Other refusals are proxy mode's startup texts without the `MCPack: ` prefix. A file's refusal names its path.
 - **Output.**
   - Plain: a JSON array sorted by name, one entry per line, ready to paste into `tools`.

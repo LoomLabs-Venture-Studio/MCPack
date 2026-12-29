@@ -153,6 +153,21 @@ export interface MCPackMetrics {
   >;
   readonly approverListener: null | { readonly active: boolean };
   /**
+   * Tools' answers and sessions (docs/contracts.md §3.5, §3.6), since this copy started; null when sessions aren't in use.
+   * Each counts answers, once each.
+   * @since v2.0 (Phase 21)
+   */
+  readonly responses: null | {
+    /** Answers the hook checked in time, with well-formed output. */
+    readonly checked: number;
+    /** Answers that left a mark on the session. */
+    readonly unscreened: number;
+    /** Answers not shown to the caller because their record failed. */
+    readonly withheldFailed: number;
+    /** Answers not shown to the caller because their record wasn't on disk when the wait ended. It may have landed later. */
+    readonly withheldSlow: number;
+  };
+  /**
    * Proxy mode with an HTTP upstream; null otherwise. Counts since this copy started. The first four count `tools/call`
    * requests, each once; one the gate cancelled is `unknown` if it was sent and `notSent` if it wasn't.
    * @since v2.0 (Phase 21)
@@ -282,6 +297,7 @@ export function createMetricsRegistry(at: () => number, required: Pick<MetricsPr
           approverListener: section('approverListener'),
           holdEvents: section('holdEvents'),
           upstream: section('upstream'),
+          responses: section('responses'),
         }),
       );
     },

@@ -1,6 +1,9 @@
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
 import { filteredResult, isNotSent, toolFailure } from './backend.js';
+import { createAnswerCheck } from './engine/answer-check.js';
+import type { AnswerChecker } from './engine/answer-check.js';
+import { hasResponseHook } from './engine/response.js';
 import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
 import type { CallToolArguments, GateMode, Principal } from './contracts.js';
@@ -27,6 +30,7 @@ import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } fro
 import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
+import type { Quotas } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
 import { createCheckBack, storedAnswerOf } from './holds/check-back.js';
@@ -218,6 +222,11 @@ export interface GateOptions {
   readonly mode?: GateMode | undefined;
   /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
   readonly riskEngine?: RiskEngine | undefined;
+  /**
+   * Internal (21C contracts §2.1): sessions are in use, and the engine's response hook with them; `log` prints the
+   * operator's lines. No public entry point sets it yet.
+   */
+  readonly sessions?: { log(line: string): void } | undefined;
   /** Stage 6's plan lookup; default: the gate's own plan store (18-08). A test may inject another. */
   readonly plans?: PlanLookup | undefined;
   /** The state store for plans, plan holds and admission counters; default a fresh in-memory store. */
@@ -526,6 +535,15 @@ export interface Gate {
    * settlement is written or given up. Never, while a tool doesn't answer: its waiter sets a bound.
    */
   outcomesIdle(): Promise<void>;
+  /** Internal (21C contracts §6.5): the end of shutdown's step 2: a response hook still running is aborted, its answer marked. */
+  endChecks(): void;
+  /**
+   * Internal (21C contracts §6.5): resolves once every answer the hook was asked about before this moment is settled: on
+   * disk and given, or withheld. At once when no answer is checked.
+   */
+  checksSettled(): Promise<void>;
+  /** Internal: `metrics().responses`; undefined when sessions aren't in use. */
+  readonly responseMetrics: AnswerChecker['metrics'] | undefined;
 }
 
 /**
@@ -958,8 +976,18 @@ export function createGate(opts: GateOptions): Gate {
   const binding = (): UpstreamBinding => opts.upstreamBinding?.() ?? NO_UPSTREAM_BINDING;
   // What hold statements and signed actions name (18-11).
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
+  // Sessions (21C contracts §2.1): what happens to a direct call's answer, and what the quotas tell of the ones they withhold.
+  const answers =
+    opts.sessions === undefined
+      ? undefined
+      : createAnswerCheck({
+          engine: hasResponseHook(opts.riskEngine) ? opts.riskEngine : undefined,
+          sessionNow: (call) => quotas.sessionNow!(call),
+          log: opts.sessions.log,
+        });
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
-  const quotas = createQuotas({
+  const quotas: Quotas = createQuotas({
+    sessions: answers?.use,
     store,
     contentKey,
     principalKey,
@@ -1187,8 +1215,8 @@ export function createGate(opts: GateOptions): Gate {
         : backend.call(call.tool, args, ctx, callerKeys));
       // The result's `_meta` (21A-24a; draft 3.7, A-15), filtered here, where every backend call passes (the live
       // dispatch, a call without a settler, the run on approval), before anything else reads the result; whether it is
-      // MCPack's own no-answer failure is read from the original first. Hook point (21C; draft 0.5 item 2): the
-      // response hook's projection and fingerprints read this filtered result.
+      // MCPack's own no-answer failure is read from the original first. A direct call's response hook gets a copy of this
+      // filtered result, once the pipeline has seen that it came in time (`checkAnswer`).
       return filteredResult(result);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
@@ -1253,6 +1281,7 @@ export function createGate(opts: GateOptions): Gate {
     // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
     hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
     track: trackAnswer,
+    checkAnswer: answers?.check,
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
@@ -1745,5 +1774,8 @@ export function createGate(opts: GateOptions): Gate {
       return before.idle();
     },
     outcomesIdle: () => outcomes.idle(),
+    endChecks: () => answers?.endChecks(),
+    checksSettled: async () => answers?.settled(),
+    responseMetrics: answers?.metrics,
   };
 }
