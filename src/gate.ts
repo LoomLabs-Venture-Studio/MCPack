@@ -33,7 +33,7 @@ import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipelin
 import type { Quotas } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
-import { createCheckBack, storedAnswerOf } from './holds/check-back.js';
+import { createCheckBack, toConfirm } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs, lowerAnswers } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
 import type { LegacyReport } from './holds/legacy.js';
@@ -1502,16 +1502,17 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
       for (let attempt = 1; ; attempt += 1) {
-        const stored = storedAnswerOf(outcome.result);
+        const asRead = toConfirm(outcome.result);
         const recorded = await recordDenied({
           principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call,
           scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta,
-          expect: stored === undefined ? undefined : { [stored.key]: stored.version },
+          expect: asRead === undefined ? undefined : { [asRead.key]: asRead.version },
         });
-        if (stored === undefined || recorded?.ok === true) break;
-        // A run's stored result goes out only once it is on disk, which this record's landing shows: it expects the hold
-        // as it was read. The hold moved: the check-back is made again (it runs nothing). Anything else: not known.
-        if (recorded?.conflict !== `version:${stored.key}` || attempt === CHECK_BACK_ATTEMPTS) return stored.unconfirmed;
+        if (asRead === undefined || recorded?.ok === true) break;
+        // A run's stored result, or that a pending hold's time is over, goes out only once this record's landing shows
+        // it: it expects the hold as it was read. The hold moved: the check-back is made again (it runs nothing).
+        // Anything else: not known.
+        if (recorded?.conflict !== `version:${asRead.key}` || attempt === CHECK_BACK_ATTEMPTS) return asRead.unconfirmed;
         outcome = await decide();
       }
     }

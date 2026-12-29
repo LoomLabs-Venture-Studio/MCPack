@@ -629,6 +629,18 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
 
+  /**
+   * A closed plan of the caller's: an approver denied it, or a start ended it. The agent is told only once that is on
+   * disk: a denial that is only queued, or that another copy hasn't flushed, can still be lost, and another approver may
+   * then approve the plan.
+   */
+  const closedCheck = async (key: string): Promise<PlanCheck> => {
+    const onDisk = await store.get<PlanRecord>(key, { onDisk: true }).then((entry) => entry?.value.status ?? 'closed', () => undefined);
+    if (onDisk === 'closed') return { ok: false, hint: 'invalid', rule: 'plan.other_principal_or_closed' };
+    if (onDisk === 'pending') return { ok: false, hint: 'pending', rule: 'plan.pending' };
+    return { ok: false, hint: 'invalid', rule: 'journal.durable_timeout', generic: true };
+  };
+
   const check = async (query: PlanQuery): Promise<PlanCheck> => {
     // One path for every handle: the keyed hashes and one read, whatever the
     // handle looks like; "not found" and "another principal's" refuse alike.
@@ -636,9 +648,10 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const key = planKeyOf(ring, query.handle, query.memo);
     const found = await store.get<PlanRecord>(key);
     const record = found?.value;
-    if (record === undefined || !samePrincipal(principalRing(), query.principal, record.principalKey) || record.status === 'closed') {
+    if (record === undefined || !samePrincipal(principalRing(), query.principal, record.principalKey)) {
       return { ok: false, hint: 'invalid', rule: record === undefined ? 'plan.unknown' : 'plan.other_principal_or_closed' };
     }
+    if (record.status === 'closed') return closedCheck(key);
     // A watch copy reads the disposition it stored (21A-19; contracts draft 2.3): a plan enforce would have denied is a plan
     // enforce would not have, and one it would have held is still waiting for an approver.
     if (watching && record.watch?.wouldBe === 'deny') return { ok: false, hint: 'invalid', rule: 'plan.unknown' };
