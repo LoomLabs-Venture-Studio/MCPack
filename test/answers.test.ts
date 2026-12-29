@@ -252,7 +252,7 @@ describe('22-23: a caller that never reads', () => {
     expect(took).toBeLessThan(4_500);
   }, 60_000);
 
-  it('destroy() waits for no answer that will not come: of a tool still running at the runs deadline, of a request its caller cancelled, of a subscription', async () => {
+  it('destroy() waits for no answer that will not come: of a tool still running at the runs deadline, of a request its caller cancelled', async () => {
     const c = await serve();
     const { ask, read } = await c.client('stdio');
     read();
@@ -269,12 +269,49 @@ describe('22-23: a caller that never reads', () => {
     caller.read();
     void caller.ask(2, 'big', 1);
     await running(other);
-    caller.input!.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}\n{"jsonrpc":"2.0","id":3,"method":"subscriptions/listen","params":{}}\n');
+    caller.input!.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}\n');
     await sleep(100);
     other.go();
     await vi.waitFor(() => expect(other.ended()).toBe(1), { timeout: 20_000 });
     start = performance.now();
     await other.copy.handle.destroy({ timeoutMs: 20_000 });
+    expect(performance.now() - start).toBeLessThan(4_000);
+  }, 60_000);
+});
+
+describe('22-23: an open subscription', () => {
+  it.each(['stdio', 'http'] as const)('%s: its stream is no answer to wait for: destroy() resolves at once', async (over) => {
+    const c = await serve();
+    const listen = JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'subscriptions/listen',
+      params: {
+        notifications: {},
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientInfo': { name: 'c', version: '1' }, 'io.modelcontextprotocol/clientCapabilities': {} },
+      },
+    });
+    let heard = '';
+    if (over === 'stdio') {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      output.on('data', (part: Buffer) => (heard += part.toString()));
+      await c.surface.serveStdio({ input, output });
+      input.write(`${listen}\n`);
+    } else {
+      const listener = await c.surface.createHttpListener({ allowedHosts: ['127.0.0.1'] });
+      await new Promise<void>((ready) => listener.server.listen(0, '127.0.0.1', ready));
+      cleanups.push(() => listener.close());
+      const req = request({
+        host: '127.0.0.1', port: (listener.server.address() as AddressInfo).port, path: '/mcp', method: 'POST', agent: false,
+        headers: {
+          authorization: 'Bearer agent', 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2026-07-28', 'mcp-method': 'subscriptions/listen',
+        },
+      }, (res) => void res.on('data', (part: Buffer) => (heard += part.toString())).on('error', () => undefined));
+      req.on('error', () => undefined).end(listen);
+    }
+    await vi.waitFor(() => expect(heard).toContain('notifications/subscriptions/acknowledged'), { timeout: 20_000 });
+    const start = performance.now();
+    await c.copy.handle.destroy({ timeoutMs: 20_000 });
     expect(performance.now() - start).toBeLessThan(4_000);
   }, 60_000);
 });
