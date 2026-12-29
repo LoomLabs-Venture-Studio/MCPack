@@ -13,6 +13,7 @@ import type { BuildToolDefinition, ClientBackend } from '../src/backend.js';
 import type { CallContext, Decision, ResponseContext, ResponseOutput, RiskEngine } from '../src/contracts.js';
 import { ANSWER_LINE_MS, createAnswerCheck } from '../src/engine/answer-check.js';
 import { inTime } from '../src/engine/response.js';
+import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { createHttpBackend } from '../src/http-backend.js';
 import { readHttpUpstreamFiles } from '../src/http-upstream.js';
 import type { HttpUpstream } from '../src/http-upstream.js';
@@ -28,7 +29,7 @@ import { textOf } from './support/counting-upstream.js';
 import { assembleEnforcing } from './support/enforce.js';
 import { startHttpsUpstream } from './support/https-upstream.js';
 import type { Fault } from './support/https-upstream.js';
-import { separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
+import { separateApprover, separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
 import { certificates } from './support/upstream-http-kit.js';
 
 const TOKEN = 'CANARY-credential-0123456789abcdef';
@@ -157,6 +158,38 @@ const stdio = async () => {
   cleanups.push(() => parts.backend.close?.());
   return parts;
 };
+
+describe('one person, data read, then another call: each mode of a server, enforce and watch', () => {
+  it.each([
+    ['build', async () => build(HANDLERS), 'ok'],
+    ['wrap', () => wrapped(HANDLERS), 'ok'],
+    ['HTTP upstream', () => remote(), 'ok'],
+    ['stdio upstream', stdio, 'echo'],
+  ] as const)('%s', { timeout: 30_000 }, async (_name, start, name) => {
+    for (const mode of ['enforce', 'watch'] as const) {
+      const { engine, seen } = detector();
+      const parts = await start();
+      const held = { needsPlan: false, effect: 'read', sideEffects: 'none', dataClasses: ['customer'], hold: { when: [{ id: 'after-customer', session: 'reached', dataClass: 'customer' }], approverRole: 'approver' } };
+      const d = await served(parts, { mode, engine, rulebook: rulebookOf(Object.fromEntries(parts.toolDefinitions.map((t) => [t.name, held]))) });
+      const first = JSON.stringify(await d.call(name));
+      const second = await d.call(name);
+      if (mode === 'watch') {
+        expect([JSON.stringify(second), seen.length]).toEqual([first, 2]);
+        expect((await d.values<CallerEvidenceRecord>('evidence/')).flatMap(({ wouldBe }) => wouldBe ?? [])).toEqual([{ outcome: 'hold', stage: 'rules' }]);
+        continue;
+      }
+      const { hold_id: id, status } = JSON.parse(textOf(second)) as { hold_id: string; status: string };
+      expect([status, seen.length]).toEqual(['held', 1]);
+      const { statementDigest } = (await d.values<CallHoldRecord>('hold/')).find(({ kind }) => kind === 'call')!;
+      expect(await d.gate.approvals.decide(separateApprover(), id, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+      await d.gate.runsIdle();
+      const handedOut = textOf(await d.call(name, { hold_id: id }));
+      expect(seen).toHaveLength(2);
+      expect(seen[1]).toMatchObject({ response: { parts: [{ text: handedOut }] }, session: { dataClasses: ['customer'] } });
+      expect((await d.completed()).map(({ scores, rulesFired }) => [scores, rulesFired.at(-1)])).toEqual([[{ pii: 0.5 }, 'd.pii'], [{ pii: 0.5 }, 'd.pii']]);
+    }
+  });
+});
 
 describe('RH-2: exactly one run for a direct answer that somebody can receive', () => {
   it.each([
