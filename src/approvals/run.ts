@@ -89,7 +89,8 @@
  * in the windows it was first charged to, even past a cap, and recorded as
  * `settlement.contradicted` (ADR-003 §5.4; red team RT-13). Nothing ever runs
  * a hold again by itself; an operator's re-dispatch is this same pass, with
- * the plan's expiry alone as its `notAfter` (ADR-003 §5.10).
+ * the earlier of the plan's expiry and the dead-letter retention's end as its
+ * `notAfter` (ADR-003 §5.10).
  *
  * @since v2.0 (Phase 18)
  */
@@ -466,7 +467,6 @@ export function createRunner(opts: RunnerOptions): Runner {
         ],
       },
       notAfter: input.notAfter ?? record.expiresAt,
-      ended: () => deadLetterEnded(record, opts.now()),
       holdId,
       approval: input.approval,
       contentHash: record.contentHash,
