@@ -330,7 +330,7 @@ describe('reading a record back', () => {
   const good = stored(run([{ classes: ['a', 'b'], scores: { risk: 1 }, unscreened: 'response_error' }]));
 
   it('takes what the merge writes, a reset stamp, more names than this version keeps, and a reason it does not know', () => {
-    for (const record of [good, { ...good, reset: T0 }, { ...good, tools: Array.from({ length: 90 }, (_, i) => `${100 + i}`) }, { ...good, unscreened: { response_later: T0 } }]) {
+    for (const record of [good, { ...good, reset: T0 }, { ...good, tools: Array.from({ length: 90 }, (_, i) => `${100 + i}`) }, { ...good, unscreened: { response_later: T0 } }, { ...good, tools: [], toolsFull: true }]) {
       expect(parseSession(record)).toBe(record);
     }
     // A change keeps all of it.
@@ -357,6 +357,7 @@ describe('reading a record back', () => {
     ['a flag that is a number', { ...good, scoresFull: 0 }],
     ['tools out of order', { ...good, tools: ['b', 'a'] }],
     ['a class twice', { ...good, classes: ['a', 'a'] }],
+    ['no tool and no tool that did not fit', { ...good, tools: [] }],
     ['a tool that is no string', { ...good, tools: [1] }],
     ['classes that are no list', { ...good, classes: { 0: 'a' } }],
     ['a score of 0', { ...good, scores: { risk: 0 } }],
@@ -451,7 +452,7 @@ describe('the names, and one read of them', () => {
 
   it('damage is said, not read around: another shape, another key, two live sessions', async () => {
     const names = sessionNames(later, ALICE.userKey, 'p1');
-    const [active, older] = [run([], emptySession(p2.checkValue, T0)), run([], emptySession(p1.checkValue, T0))];
+    const [active, older] = [run([{}], emptySession(p2.checkValue, T0)), run([{}], emptySession(p1.checkValue, T0))];
     const found = async (put: Record<string, unknown>, at = T0) => {
       const store = createMemoryStateStore();
       await store.commit({ put });

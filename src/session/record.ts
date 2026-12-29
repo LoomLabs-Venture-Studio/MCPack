@@ -211,7 +211,8 @@ const isNumbers = (value: unknown, allowed: (n: unknown) => boolean): boolean =>
 
 /**
  * A stored value as a session record, or undefined when it isn't exactly what {@link mergeSession} writes: the journal is
- * damaged then. More names than this version keeps, and a reason it doesn't know, are fine: 2.x may add them.
+ * damaged then. A record without tools has `toolsFull`: every change has a tool. More names than this version keeps, and
+ * a reason it doesn't know, are fine: 2.x may add them. A mark's end isn't checked against {@link MARK_MS}, which 2.x may change.
  *
  * @since v2.0 (Phase 21)
  */
@@ -230,6 +231,7 @@ export function parseSession(value: unknown): SessionRecord | undefined {
     (!Object.hasOwn(r, 'reset') || isTime(r['reset'])) &&
     [r['scoresFull'], r['toolsFull'], r['classesFull']].every((flag) => typeof flag === 'boolean') &&
     isSortedNames(r['tools']) &&
+    ((r['tools'] as readonly string[]).length > 0 || r['toolsFull'] === true) &&
     isSortedNames(r['classes']) &&
     isNumbers(r['scores'], (n) => Number.isFinite(n) && (n as number) > 0) &&
     isNumbers(r['unscreened'], isTime);
