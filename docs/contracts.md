@@ -2376,8 +2376,8 @@ interface MCPackHandle {
    * - **At once:** every new tool call, `search_tools` and `declare_intent`
    *   included, gets the generic refusal (rule `gate.closing`, recorded when
    *   evidence is on); `approvals.decide` and `approvals.act` answer
-   *   `journal_unavailable`; the approver listener closes; hold-event
-   *   delivery and the timers stop; with a journal, the listener, events,
+   *   `journal_unavailable`; the approver listener stops listening and
+   *   answers what it has begun; hold-event delivery and the timers stop; with a journal, the listener, events,
    *   sweep and compaction duties start stopping.
    * - **Then, in order:** runs on approval and dispatched calls are awaited
    *   until ⌊D/2⌋; with a journal, queued records are flushed and the final
@@ -2386,7 +2386,8 @@ interface MCPackHandle {
    *   checkpoint append, then the drain duty is released and the sink closed,
    *   until D; the duty stops are awaited until D (a compaction already
    *   running to its end); then the journal and the backend close together,
-   *   each within its own bound.
+   *   each within its own bound; then, until D and for at most 5 s, the
+   *   answers already made leave the process.
    *
    * D is `options.timeoutMs`: a whole number of milliseconds from 0 to
    * 600,000, 5,000 by default; 0 means no final drain and no waiting for runs.
@@ -2433,6 +2434,7 @@ interface MCPackHandle {
 | 6. Stop the drain | At most one checkpoint attempt, then the drain duty is released | start + D |
 | 7. Close the sink | `close()`, awaited | start + D; then step 8's bound for a close still pending |
 | 8. The duty stops, then the journal and the backend | Step 1's duty stops are awaited; then the journal and the backend close together, each with its own bound | Below |
+| 9. The answers | The answers already made leave the process | start + D, and at most 5,000 ms |
 
 The deadlines run from the start, so time a step doesn't use passes to the next.
 
@@ -2446,7 +2448,7 @@ The deadlines run from the start, so time a step doesn't use passes to the next.
 - **New calls.** The gate checks the flag first, before it looks at the tool's name. So every new tool call gets the generic refusal `Refused. (decision dec_…)`: direct calls (`search_tools` too), `call_tool`, and `declare_intent`, direct or as `call_tool`'s inner name.
   - When evidence is configured and the principal is usable, a `denied` record with rule `gate.closing` is written before the answer, as for other refusals. From step 8 on, nothing is recorded.
 - **Approvals.** `handle.approvals` `decide` and `act` check the same flag first. They answer `{ ok: false, reason: 'journal_unavailable' }`, with or without a journal. The approver API answers 503 `journal_unavailable`.
-- **The approver listener**, when one was created, closes, with or without a journal. No new connection is accepted, and pending `whenActive()` calls reject (§7.2). `createApproverListener()` called after `destroy()` rejects with `MCPack: handle.destroy() was called; this copy starts no approver listener.`
+- **The approver listener**, when one was created, stops listening at once, with or without a journal, and closes its idle connections. It answers the requests it has begun; what is still open when step 9 ends is cut. No new connection is accepted, and pending `whenActive()` calls reject (§7.2). `createApproverListener()` called after `destroy()` rejects with `MCPack: handle.destroy() was called; this copy starts no approver listener.`
 - **Hold-event delivery** stops for good.
 - **Duties.** The listener, events, sweep and compaction duties start stopping at once, so another copy can take them over. Step 8 awaits their stops:
   - the sweep's stop waits for a sweep in progress, up to `durableWaitTimeoutMs`;
@@ -2492,6 +2494,12 @@ The two closes:
   - wrap mode closes the in-memory client;
   - build mode has nothing to close.
 
+**Step 9, the answers** (2026-12-28; piece 22-23). A tool has run by the time its answer is made, so a caller that hears nothing may call again. Step 9 waits until every answer already made has left the process: what was written to the stdio output, every response begun by `createHttpListener()`'s `server`, and every response of the approver API. *Left* means that the operating system has all of it.
+- **Until** start + D, and for at most 5,000 ms, whichever comes first. With D = 0 it waits for nothing.
+- **Not waited for:** the answer of a call still going at the runs deadline, a request its caller cancelled, a `subscriptions/listen` stream.
+- **Not covered:** `createHttpListener()`'s `fetch`, whose responses the embedder's server sends.
+- It comes last, when the journal's locks are free: a caller that doesn't read never keeps another copy waiting.
+
 Then the promise resolves.
 
 **The true worst case** is D plus the larger of the journal's and the backend's bounds, plus a compaction already in progress:
@@ -2503,11 +2511,11 @@ Then the promise resolves.
 
 - **Without a compaction in progress,** both fit a 10-second stop grace, Docker's default.
 - **A compaction in progress** adds its checkpoint read (up to 10,000 ms) and the compaction itself, which can take seconds on a journal of 100 MiB or more. Overrunning the stop grace means `SIGKILL`. The journal survives it: compaction is crash-safe.
-- **With D = 0,** steps 2, 3 and 5 are skipped, step 6 makes no attempt, step 7 doesn't wait, and step 8 waits only for a compaction already running.
+- **With D = 0,** steps 2, 3, 5 and 9 are skipped, step 6 makes no attempt, step 7 doesn't wait, and step 8 waits only for a compaction already running.
 
 **Other callers.**
 - **Startup failures.** A key load that fails, a journal that doesn't open, and evidence that doesn't start each call `destroy({ timeoutMs: 0 })`.
-- **The generation drain** (a copy superseded by a newer configuration) keeps its own waits for calls and runs in flight. It waits for each call and run until its tool answered or its handler timeout passed, then at most 5,000 ms plus `durableWaitTimeoutMs` for late answers and for records still being written (2026-12-28; PR #49). It then awaits `destroy({ timeoutMs: 0 })`. A superseded copy has already given up every duty, the drain's included, so it has no final drain to send and no duty stop to wait for.
+- **The generation drain** (a copy superseded by a newer configuration) keeps its own waits for calls and runs in flight. It waits for each call and run until its tool answered or its handler timeout passed, then at most 5,000 ms plus `durableWaitTimeoutMs` for late answers and for records still being written (2026-12-28; PR #49). It then awaits `destroy({ timeoutMs: 0 })`, waits at most 5,000 ms for the answers already made to leave the process as step 9 does, and exits (2026-12-28; piece 22-23). A superseded copy has already given up every duty, the drain's included, so it has no final drain to send and no duty stop to wait for.
 - **Callers that ignore the promise** get the steps in order within the bound. A process that exits right after `destroy()` loses the later steps.
 
 ### 15.2 Tool pins: `mcpack manifest pins` and `manifestToolPins` **[PUBLIC, STABLE]**

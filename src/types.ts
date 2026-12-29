@@ -695,8 +695,8 @@ export interface MCPackHandle {
    * - **At once:** every new tool call, `search_tools` and `declare_intent`
    *   included, gets the generic refusal (rule `gate.closing`, recorded when
    *   evidence is on); `approvals.decide` and `approvals.act` answer
-   *   `journal_unavailable`; the approver listener closes; hold-event
-   *   delivery and the timers stop; with a journal, the listener, events,
+   *   `journal_unavailable`; the approver listener stops listening and
+   *   answers what it has begun; hold-event delivery and the timers stop; with a journal, the listener, events,
    *   sweep and compaction duties start stopping.
    * - **Then, in order:** runs on approval and dispatched calls are awaited
    *   until ⌊D/2⌋; with a journal, queued records are flushed and the final
@@ -705,7 +705,8 @@ export interface MCPackHandle {
    *   checkpoint append, then the drain duty is released and the sink closed,
    *   until D; the duty stops are awaited until D (a compaction already
    *   running to its end); then the journal and the backend close together,
-   *   each within its own bound.
+   *   each within its own bound; then, until D and for at most 5 s, the
+   *   answers already made leave the process.
    *
    * D is `options.timeoutMs`: a whole number of milliseconds from 0 to
    * 600,000, 5,000 by default; 0 means no final drain and no waiting for runs.
