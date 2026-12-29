@@ -44,15 +44,16 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 Phase 21 is built in three parts. Phase 21A (watch mode, the `_meta` rules, the single-owner check, holds from two engines, the `argHash` form) is built, and its parts are stated in the sections below. Phase 21B (remote tool servers) and Phase 21C (the response hook) are not. These are marked **[PROVISIONAL]**, and 21C may change them, and nothing else, before it freezes ADR-004:
 
-1. **Data-class labels and session conditions on tool rules.** 21C adds them to the rulebook's types. The hook (§3.5) and the session (§3.6) are settled: their types are stated there and marked [PUBLIC, STABLE]. Sessions are per person (`userKey`).
-2. **The cross-tool-rules adapter's** name and shape. 21C.
-3. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
+1. **The cross-tool-rules adapter's** name and shape. 21C.
+2. **The `toolError` flag** on `completed` records (§9.3): built in 21A, so the flag is set by origin, and still **[PROVISIONAL]** until 21C settles what `completed` carries.
 
 Three items that stood here before 21A are settled by it:
 
 - **Watch-mode evidence.** A watch record shows "enforce would have refused or held this" with `wouldBe` and `cumulativeSkipped` (§9.10). D9 refuses a call in watch mode as in enforce mode, so there is no watch-branch `gap` record (§9.8). Watch mode charges no quota (§9.10, `docs/watch-mode.md`).
 - **The separate-OS-user check's report.** The check, its report lines, its writer-record field and its metric are in §13.4.
 - **What a record's `argHash` covers.** One form for every record of a held call (§9.1).
+
+The hook (§3.5), the session (§3.6) and the rulebook's data classes and session conditions (§3.6) are settled: their types are stated there and marked [PUBLIC, STABLE]. Sessions are per person (`userKey`).
 
 The conformance suite is versioned (§14.1). Phase 21C raises its version when it adds checks for the response hook.
 
@@ -66,6 +67,7 @@ The conformance suite is versioned (§14.1). Phase 21C raises its version when i
 | `RiskEngine` and its types (`Outcome`, `Severity`, `RuleHit`, `Decision`, `CallContext`) | [PUBLIC, STABLE] | Types, `@llvs/mcpack` | §3 |
 | The response hook: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `RESPONSE_TIMEOUT_MS` | [PUBLIC, STABLE]; numbers of the limits [DOCUMENTED] | Types and a value, `@llvs/mcpack` | §3.5 |
 | Sessions: `SessionView`, `UnscreenedMark`, `UnscreenedReason`, `SESSION_IDLE_MS` | [PUBLIC, STABLE]; numbers of names, the wait and its texts [DOCUMENTED] | Types and a value, `@llvs/mcpack` | §3.6 |
+| Data classes and session conditions: `SessionCondition`, `ToolRule.dataClasses` | [PUBLIC, STABLE]; the startup refusals [DOCUMENTED] | Types, `@llvs/mcpack` | §3.6 |
 | `RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS` | [PUBLIC, STABLE] | Values, `@llvs/mcpack` | §3.4 |
 | `RESERVED_TOOLS`, `CallToolArguments`, reserved arguments, refusal texts | [PUBLIC, STABLE]; prose [DOCUMENTED] | `CallToolArguments` type, `@llvs/mcpack`; `RESERVED_TOOLS` in `src/contracts.ts` | §4 |
 | `Limits`, `PlanView`, `PlanRequest`, `PlanContext` | [PUBLIC, STABLE] | Types, `@llvs/mcpack` | §5 |
@@ -628,6 +630,73 @@ For a tool with `sideEffects: 'none'`, from the third sentence on: `This tool ch
 **Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited.
 
 **Groups of agents [DOCUMENTED].** Give each agent its own identity, so each has its own role, and give the agents of one job or owner one `userKey` through a person resolver, so that what one reads and another sends is one session. The cost: one agent's unchecked answer or high score counts for the whole group. Agents with different `userKey`s share nothing.
+
+#### Data classes and session conditions **[PUBLIC, STABLE]**
+
+**Not in use yet.** MCPack's entry points refuse a rulebook with `dataClasses` or a session condition, with the unknown-key refusal. The rest of this part says what 2.0 will do.
+
+A tool's rule says what its answers carry, and `denyIf` and `hold.when` can act on what the person's session holds:
+
+```js
+tools: {
+  read_customer: { needsPlan: false, sideEffects: 'none', dataClasses: ['pii'] },
+  send_email: {
+    needsPlan: false,
+    effect: 'sends an email',
+    hold: { approverRole: 'privacy', when: [{ id: 'after_pii', session: 'reached', dataClass: 'pii' }] },
+  },
+  delete_account: { needsPlan: true, denyIf: [{ id: 'after_bad_answer', session: 'unscreened' }] },
+}
+```
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * A condition on the person's session, in `denyIf` and `hold.when` beside argument conditions. `session` names its kind,
+ * and later versions may add kinds. @since v2.0 (Phase 21)
+ */
+export type SessionCondition =
+  /** An earlier call reached this data class, or the session's set of classes is full. */
+  | { readonly id: string; readonly session: 'reached'; readonly dataClass: string }
+  /** An earlier answer wasn't checked, for any reason, and its mark hasn't ended. */
+  | { readonly id: string; readonly session: 'unscreened' };
+```
+
+<!-- contract: ToolRule members: denyIf dataClasses -->
+```ts
+interface ToolRule {
+  /** Argument hard rules (stage 7), generic refusal; at most 16. */
+  readonly denyIf?: readonly (Condition | SessionCondition)[];
+  /** What this tool's answers carry: labels (docs/contracts.md §3.6). Dispatching the tool adds them to the person's session. @since v2.0 (Phase 21) */
+  readonly dataClasses?: readonly string[];
+}
+```
+
+<!-- contract: HoldRule members: when -->
+```ts
+interface HoldRule {
+  /** Any match holds (OR with the threshold); at most 16. */
+  readonly when?: readonly (Condition | SessionCondition)[];
+}
+```
+
+- **A hit** in `denyIf` is `critical`, in `hold.when` `high`, as for argument conditions. A hold still needs an `effect`, and a session condition in `when` is enough for it. The limit of 16 conditions per list and unique IDs per tool apply.
+- **`reached`** holds when an earlier call reached the class, and also when the session's set of classes is full. **`unscreened`** holds while a mark hasn't ended; no `full` flag affects it.
+- **Both look at earlier calls only.** A call doesn't see its own tool's labels or its own answer.
+- **A label counts from the configuration that has it,** and so does a hook. Labelling a tool today says nothing about its answers from yesterday, or from a copy still finishing under the old configuration.
+- **`dataClasses` is sorted** in the normalised rulebook and absent when not given, so a rulebook without the new keys has the same policy hash as before.
+
+Startup refusals **[DOCUMENTED]** (2.x may raise the numbers, never lower them). `<path>` is the entry's place in the rulebook.
+
+| Text after `MCPack: ` | When |
+|---|---|
+| `<path>.dataClasses must be 1 to 8 different labels, each 1 to 64 characters of a-z, 0-9, "_", "." and "-", starting with a letter or a digit` | A bad list |
+| `the rulebook names <n> data classes; at most 32 are allowed` | Too many in all |
+| `<path>.session must be "reached" or "unscreened"` | Another kind |
+| `<path> must have exactly the keys id, session and dataClass` (for `unscreened`: `id and session`) | A key missing or too many, an argument condition's keys included |
+| `<path>.dataClass is "<label>", which no tool's dataClasses lists` | A typo would never fire |
+
+One warning, not a refusal, since marks may still stand from before: `MCPack: warning: <path> can't fire for new answers: the risk engine has no evaluateResponse.` For an `unscreened` condition without the hook.
 
 ## 4. The wire surface
 

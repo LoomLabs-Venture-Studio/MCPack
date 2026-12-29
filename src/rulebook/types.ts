@@ -51,6 +51,16 @@ export interface Condition {
 }
 
 /**
+ * A condition on the person's session, in `denyIf` and `hold.when` beside argument conditions. `session` names its kind,
+ * and later versions may add kinds. @since v2.0 (Phase 21)
+ */
+export type SessionCondition =
+  /** An earlier call reached this data class, or the session's set of classes is full. */
+  | { readonly id: string; readonly session: 'reached'; readonly dataClass: string }
+  /** An earlier answer wasn't checked, for any reason, and its mark hasn't ended. */
+  | { readonly id: string; readonly session: 'unscreened' };
+
+/**
  * The rulebook.
  *
  * @since v2.0 (Phase 18)
@@ -90,7 +100,9 @@ export interface ToolRule {
    */
   readonly forbiddenFor?: readonly string[];
   /** Argument hard rules (stage 7), generic refusal; at most 16. */
-  readonly denyIf?: readonly Condition[];
+  readonly denyIf?: readonly (Condition | SessionCondition)[];
+  /** What this tool's answers carry: labels (docs/contracts.md §3.6). Dispatching the tool adds them to the person's session. @since v2.0 (Phase 21) */
+  readonly dataClasses?: readonly string[];
   /** 'none' = a read: an error or timeout is `failed`, never a dead letter. 'retryable' = safe to re-dispatch. Default 'once'. */
   readonly sideEffects?: 'none' | 'retryable' | 'once';
   readonly deadLetter?: { readonly role: string; readonly overrideRole?: string; readonly retentionDays?: number };
@@ -165,7 +177,7 @@ export interface HoldRule {
   /** Default 86400. */
   readonly windowSeconds?: number;
   /** Any match holds (OR with the threshold); at most 16. */
-  readonly when?: readonly Condition[];
+  readonly when?: readonly (Condition | SessionCondition)[];
   readonly approverRole: string;
   readonly alsoApprovedBy?: readonly string[];
 }
@@ -244,12 +256,14 @@ export interface NormalisedToolRule {
   readonly hold?: {
     readonly approvalThreshold?: number;
     readonly windowSeconds: number;
-    readonly when: readonly NormalisedCondition[];
+    readonly when: readonly (NormalisedCondition | SessionCondition)[];
     readonly approverRole: string;
     readonly alsoApprovedBy: readonly string[];
   };
   readonly forbiddenFor: readonly string[];
-  readonly denyIf: readonly NormalisedCondition[];
+  readonly denyIf: readonly (NormalisedCondition | SessionCondition)[];
+  /** Sorted, without repeats. Absent when the rule has none, so a rulebook without labels hashes as before (21C). */
+  readonly dataClasses?: readonly string[];
   readonly sideEffects: 'none' | 'retryable' | 'once';
   readonly deadLetter?: { readonly role: string; readonly overrideRole?: string; readonly retentionDays?: number };
   readonly handlerTimeoutMs: number;

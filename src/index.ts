@@ -104,6 +104,7 @@ export type {
   CanonicaliseStep,
   ConditionOp,
   Condition,
+  SessionCondition,
   Rulebook,
   ToolRule,
   TargetRule,
