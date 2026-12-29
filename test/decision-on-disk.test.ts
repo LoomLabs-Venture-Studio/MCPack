@@ -117,10 +117,11 @@ function deployment(options: { readonly modelled?: boolean; readonly after?: { r
     const definitions = [{ name: TOOL, description: 'Refund', inputSchema: SCHEMA }] as unknown as readonly ToolDefinition[];
     const rb = normaliseRulebook(RULEBOOK, { tools: definitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
     // `sync`: this copy's flushes wait for it before their fsync, and count in `syncing`; `write`: the same before their
-    // writes, in `writes`. `late`: its clock is this many ms ahead. `reads`: called before each read of the gate's.
+    // writes, in `writes`. `late`: its clock is this many ms ahead. `reads`: called before each read of the gate's. `tool`:
+    // what the tool answers, instead of `answer`.
     const state: {
       cut: boolean; dead: boolean; failsFsync: boolean; sync?: Promise<void> | undefined; syncing: number; write?: Promise<void> | undefined; writes: number;
-      late: number; reads?: ((key: string) => unknown) | undefined;
+      late: number; reads?: ((key: string) => unknown) | undefined; tool?: Promise<Answer> | undefined;
     } = { cut: false, dead: false, failsFsync: false, syncing: 0, writes: 0, late: 0 };
     const view = disk?.view();
     const raw = view?.raw ?? nodeRawFs;
@@ -169,7 +170,7 @@ function deployment(options: { readonly modelled?: boolean; readonly after?: { r
       backend: {
         call: async (_tool: string, _args: unknown, ctx: { readonly holdId?: string }) => {
           if (ctx.holdId !== undefined) runs.set(ctx.holdId, (runs.get(ctx.holdId) ?? 0) + 1);
-          const text = answer();
+          const text = (await state.tool) ?? answer();
           return { content: [{ type: 'text', text }], ...(text === 'declined' ? { isError: true } : {}) };
         },
       } as never,
@@ -784,6 +785,41 @@ describe("the agent's check-back", () => {
     }
   }, TIMEOUT);
 
+  it('a hold that is only queued is unknown until it is on disk', async () => {
+    const d = deployment();
+    const copy = await d.start(CUTTABLE);
+    const { plan_handle } = await copy.declare();
+    // Takes the block of seals that the next one uses too.
+    await copy.hold(plan_handle);
+    copy.state.cut = true;
+    const back = shortFromNow();
+    // The first call is refused after the wait; the second finds the hold it left queued.
+    const refused = await copy.hold(plan_handle, 101).catch(String);
+    const holdId = await copy.hold(plan_handle, 101).catch(String);
+    const told = await said(copy, holdId);
+    back();
+    expect([refused, holdId.startsWith('hold_'), told]).toEqual([expect.stringContaining('UNAVAILABL'), true, 'Refused.']);
+    copy.state.cut = false;
+    await copy.store.flush();
+    expect(await said(copy, holdId)).toBe('held');
+  }, TIMEOUT);
+
+  it("a run that ends between the check-back's two reads: its result, never that it is no longer kept", async () => {
+    let answer!: (text: Answer) => void;
+    const { copy, holdId } = await held(LONG);
+    copy.state.tool = new Promise((resolve) => (answer = resolve));
+    expect(await copy.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    let reads = 0;
+    copy.state.reads = async (name) => {
+      if (name !== holdKeyOf(keys.content, holdId) || (reads += 1) !== 2) return;
+      copy.state.reads = undefined;
+      answer('refunded');
+      await vi.waitFor(async () => expect((await copy.record(holdId, true)).status).toBe('completed'), { timeout: 20_000, interval: 5 });
+    };
+    expect(await said(copy, holdId)).toBe('refunded');
+    expect(reads).toBe(2);
+  }, TIMEOUT);
+
   it("a stored result is handed out as before: once the run's end is on disk, and the call is running until then", async () => {
     let copy!: Copy;
     const { d, other, holdId } = await held();
@@ -809,6 +845,12 @@ async function unflushed(copy: Copy, work: Promise<unknown>): Promise<void> {
   cleanups.push(copy.kill);
   await copy.disk.hold(JOURNAL).reached;
   work.catch(() => undefined);
+}
+
+/** Every flush of `copy` hangs, until it is released or the test ends. */
+function hangs(copy: Copy): { release(): void } {
+  cleanups.push(copy.kill);
+  return copy.disk.hold(JOURNAL);
 }
 
 describe("another copy's batch that is appended but not flushed", () => {
@@ -865,14 +907,61 @@ describe("another copy's batch that is appended but not flushed", () => {
     expect(await copy.decide(FIN2!, holdId, 'approve')).toEqual(DECIDED);
   }, TIMEOUT);
 
+  it("while it hangs, the agent hears what was so before a run's start or end, or an operator's action", async () => {
+    const approve = await held(SHORT, undefined, true);
+    await unflushed(approve.other, approve.other.decide(FIN1!, approve.holdId, 'approve'));
+    hangs(approve.copy);
+    expect(await said(approve.copy, approve.holdId)).toBe('held');
+    for (const action of ['settle_done', 'redispatch'] as const) {
+      const { other, copy, holdId, run } = await deadLetter(SHORT, true);
+      await unflushed(other, other.act(1, holdId, action, run));
+      hangs(copy);
+      expect(await said(copy, holdId), action).toBe('uncertain');
+    }
+    // The run's end leaves a dead letter.
+    const d = deployment({ modelled: true });
+    const [other, copy] = [await d.start(LONG, () => 'declined'), await d.start(SHORT)];
+    const holdId = await other.hold((await other.declare()).plan_handle);
+    let end!: (text: Answer) => void;
+    other.state.tool = new Promise((resolve) => (end = resolve));
+    expect(await other.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    const ending = other.disk.hold(JOURNAL);
+    cleanups.push(other.kill);
+    end('declined');
+    await ending.reached;
+    hangs(copy);
+    expect(await said(copy, holdId)).toBe('running');
+  }, TIMEOUT);
+
+  it('what another copy deleted counts too; answers that wait at the same time share a flush, and one that is known needs none', async () => {
+    const { d, other, copy, holdId } = await held(FLUSHES, undefined, true);
+    await other.store.commit({ put: { gone: 1 } });
+    await copy.store.catchUp();
+    const flushes = () => copy.disk.synced.filter((path) => path === join(d.journal, 'journal')).length;
+    await copy.store.flushRead();
+    await unflushed(other, other.store.commit({ put: { gone: null } }));
+    await copy.store.catchUp();
+    const before = flushes();
+    expect(await copy.store.commit({ expect: { gone: 0 }, put: {} })).toEqual({ ok: true });
+    expect(flushes()).toBe(before + 1);
+    expect([await copy.store.untilOnDisk(copy.store.headSeq), (await copy.store.get(holdKeyOf(keys.content, holdId), { onDisk: true }))!.version > 0, flushes()]).toEqual([true, true, before + 1]);
+    await other.kill();
+    const third = await d.start(LONG);
+    await third.decide(FIN1!, holdId, 'deny');
+    await Promise.all(Array.from({ length: 20 }, () => copy.gate.approvals.get(FIN1!, holdId)));
+    expect(flushes()).toBe(before + 2);
+  }, TIMEOUT);
+
   it('a hold event is delivered only once its batch is flushed: a webhook hears of nothing that a power cut undoes', async () => {
     const { d, other, copy, holdId } = await held(FLUSHES, undefined, true);
     const heard: string[] = [];
+    // So many of the next flushes are too late.
+    let late = 0;
     const { store } = copy;
     const events = createHoldEventDelivery(
       store,
       [{ name: 'hook', scope: { tenant: FIN1!.tenant!, roles: ['finance'] }, deliver: async (delivery) => (heard.push(...delivery.events.map((e) => `${e.holdId} ${e.status}`)), { ackedThroughSeq: delivery.events.at(-1)?.seq ?? 0 }) }],
-      { contentKey: () => keys.content, now: () => Date.now(), pollIntervalMs: 60_000, tail: { catchUp: () => store.catchUp(), readAfter: (seq, o) => store.readAfter(seq, o), untilOnDisk: (seq) => store.untilOnDisk(seq) } },
+      { contentKey: () => keys.content, now: () => Date.now(), pollIntervalMs: 60_000, tail: { catchUp: () => store.catchUp(), readAfter: (seq, o) => store.readAfter(seq, o), untilOnDisk: async (seq) => (late -= 1) < 0 && store.untilOnDisk(seq) } },
     );
     cleanups.push(() => events.stop());
     await events.poll();
@@ -888,6 +977,17 @@ describe("another copy's batch that is appended but not flushed", () => {
     await events.poll();
     await vi.waitFor(() => expect(heard).toEqual([`${holdId} pending`, `${holdId} denied`]));
     expect((await (await afterCut(d)).record(holdId)).status).toBe('denied');
+    // One that is late keeps back those after it, though they are flushed: the next poll has both, in order.
+    await other.kill();
+    const third = await d.start(LONG);
+    const { plan_handle } = await third.declare();
+    const more = [`${await third.hold(plan_handle, 101)} pending`, `${await third.hold(plan_handle, 102)} pending`];
+    late = 1;
+    await events.poll();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(heard.slice(2)).toEqual([]);
+    await events.poll();
+    await vi.waitFor(() => expect(heard.slice(2)).toEqual(more));
   }, TIMEOUT);
 
   describe('a journal that another copy compacted, dying before the new file\'s name was on disk', () => {
