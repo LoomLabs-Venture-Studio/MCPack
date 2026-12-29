@@ -470,7 +470,7 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 
 ### 3.5 The response hook **[PUBLIC, STABLE]**
 
-**Not in use yet.** This build has the types only. MCPack doesn't call `evaluateResponse`, and drops it from a configured engine at startup. The rest of this section says what 2.0 will do.
+**Not in use yet.** MCPack keeps `evaluateResponse` with a configured engine at startup, but this build never calls it. The rest of this section says what 2.0 will do.
 
 A risk engine with `evaluateResponse` (a detector) looks at a tool's answer after the call ran. It can only raise a score.
 

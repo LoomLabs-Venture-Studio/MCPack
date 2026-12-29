@@ -12,7 +12,7 @@ import type { Readable, Writable } from 'node:stream';
 import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio';
 import { snapshotConfig } from './backend.js';
 import type { ToolBackend } from './backend.js';
-import type { CallContext, GateMode, PlanContext, Principal } from './contracts.js';
+import type { CallContext, GateMode, PlanContext, Principal, ResponseContext } from './contracts.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';
 import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
@@ -1400,13 +1400,17 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
   if (value === undefined) return undefined;
   const engine = value as Partial<RiskEngine> | null;
   const shape = (): never => {
-    throw new Error('MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.');
+    throw new Error(
+      'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function ' +
+        'and, when given, an evaluateResponse function.',
+    );
   };
   if (typeof engine !== 'object' || engine === null) return shape();
   // Each field is read exactly once.
-  const { name, version, evaluateCall, evaluatePlan } = engine;
+  const { name, version, evaluateCall, evaluatePlan, evaluateResponse } = engine;
   if (typeof name !== 'string' || typeof version !== 'string' || typeof evaluateCall !== 'function') return shape();
   if (evaluatePlan !== undefined && typeof evaluatePlan !== 'function') return shape();
+  if (evaluateResponse !== undefined && typeof evaluateResponse !== 'function') return shape();
   for (const [field, text] of [['name', name], ['version', version]] as const) {
     const bytes = Buffer.byteLength(text, 'utf8');
     if (bytes < 1 || bytes > PERSISTED_LIMITS.ruleIdBytes || hasLoneSurrogate(text)) {
@@ -1419,6 +1423,8 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
     version,
     evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
     ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
+    // Kept, and called by nothing yet: 21C's PR 9 switches the response hook on.
+    ...(evaluateResponse === undefined ? {} : { evaluateResponse: (ctx: ResponseContext, signal: AbortSignal) => evaluateResponse.call(engine, ctx, signal) }),
   });
 }
 

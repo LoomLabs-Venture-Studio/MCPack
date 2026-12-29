@@ -12,8 +12,8 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 ### Response hook and sessions (Phase 21C, in progress)
 
 - **The rule-ID prefix `session` is reserved (breaking).** A rulebook rule ID under `session` (or `session` itself) is now a startup error, and an engine that fires one is malformed (`engine.error`). `RESERVED_RULE_PREFIXES` holds it.
-- **Types for the response hook and sessions; types only, not in use yet.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, which MCPack doesn't set yet. MCPack still drops an engine's `evaluateResponse` and keeps no session ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
-- **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional and MCPack never called it.
+- **Types for the response hook and sessions; types only, not in use yet.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, which MCPack doesn't set yet. MCPack keeps an engine's `evaluateResponse` at startup but never calls it, and keeps no session ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
+- **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional and MCPack never called it. An `evaluateResponse` that isn't a function is now refused at startup; it used to be ignored.
 
 ### Enforce mode runs on the durable journal; publishing waits
 
@@ -420,7 +420,7 @@ Phase 18:
 - `MCPack: tool "…" declares reserved argument "plan_handle"; rename it.` (or `"hold_id"`): rename the argument in the tool's schema (in wrap and proxy mode, in the wrapped server or upstream).
 - `MCPack: config.holdPrompt must be 'none' or 'mrtr', but it is …`: use one of the two values, or leave it out.
 - `MCPack: config.holdEvents needs config.keys: …` and `MCPack: config.holdEvents.webhooks need the deployment's webhook key, which signs every delivery: set config.keys.`: configure `keys`.
-- `MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.`: pass a `RiskEngine`.
+- `MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function and, when given, an evaluateResponse function.`: pass a `RiskEngine`.
 - `MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode …`: use verified approver tokens for an HTTP deployment.
 - `MCPack: the developer approver's token file …` (a symlink, not a regular file, a mode other than `600`, or another owner), from `createApproverListener()`: write the token file as the process user with mode `600`.
 - Proxy mode's refusals (`MCPack: proxy mode needs config.upstreams, …`, `MCPack: upstream "…" could not be started (…).` and the others) are listed in [`docs/proxy.md`](./docs/proxy.md#refusals).

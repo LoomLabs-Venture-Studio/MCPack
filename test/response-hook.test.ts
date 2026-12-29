@@ -1,6 +1,6 @@
 /**
  * The runner of the response hook (21C contracts §1.3, PR 2): RH-1 and RH-3, on the runner alone. The gate's calls to
- * it come with PRs 8 and 9.
+ * it come with PRs 8 and 9; until then a served gate never calls an engine's hook, which is tested here too.
  */
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,9 +10,12 @@ import { copyAnswer, projectAnswer } from '../src/engine/projection.js';
 import { runResponseHook, uncheckedAnswer } from '../src/engine/response.js';
 import type { RespondingEngine } from '../src/engine/response.js';
 import { ENGINE_OUTPUT_PROBLEMS, readResponseOutput } from '../src/engine/risk-engine.js';
+import { assemble } from '../src/serve.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import { buildCallerEvidence } from '../src/state/records.js';
 import type { CallerEvidenceInput } from '../src/state/records.js';
-import { testPrincipal } from './support/gate-harness.js';
+import { assembleEnforcing } from './support/enforce.js';
+import { connectGate, testPrincipal } from './support/gate-harness.js';
 
 const ctx: CallContext = Object.freeze({
   decisionId: 'dec_1', principal: testPrincipal(), role: 'reader', tool: { name: 'read', sensitive: false, needsPlan: false },
@@ -193,4 +196,69 @@ describe('RH-3', () => {
     expect(performance.now() - started).toBeGreaterThanOrEqual(3_000);
     expect(signal!.aborted).toBe(true);
   }, 30_000);
+
+  const input = () => ({
+    backend: { call: async () => answer() }, toolDefinitions: [{ name: 'read', inputSchema: { type: 'object' as const, properties: {} } }],
+    serverInfo: { name: 'rh3', version: '1' }, store: createTestMemoryStateStore(),
+  });
+
+  it('an engine given with the hook keeps it after startup, read once; one without it gains nothing', () => {
+    let reads = 0;
+    class Detector {
+      readonly name = 'detector';
+      readonly version = '1';
+      readonly evaluateCall = allow;
+      readonly #score = 7;
+      get evaluateResponse() {
+        reads += 1;
+        return function (this: Detector) {
+          return { scores: { own: this.#score }, rulesFired: [] };
+        };
+      }
+    }
+    const kept = assembleEnforcing({ allowAll: true, riskEngine: new Detector() }, input());
+    const plain = assembleEnforcing({ allowAll: true, riskEngine: { name: 'plain', version: '1', evaluateCall: allow } }, input());
+    try {
+      expect(Object.isFrozen(kept.riskEngine)).toBe(true);
+      expect(kept.riskEngine!.evaluateResponse!({} as ResponseContext, new AbortController().signal)).toEqual({ scores: { own: 7 }, rulesFired: [] });
+      expect(reads).toBe(1);
+      expect('evaluateResponse' in plain.riskEngine!).toBe(false);
+    } finally {
+      void kept.handle.destroy();
+      void plain.handle.destroy();
+    }
+  });
+
+  it.each([[null], [1], ['x'], [{}]])('anything but a function is refused at startup: %j', (evaluateResponse) => {
+    const riskEngine = { name: 'x', version: '1', evaluateCall: allow, evaluateResponse } as unknown as RiskEngine;
+    expect(() => assembleEnforcing({ allowAll: true, riskEngine }, input())).toThrow(
+      'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function and, when given, an evaluateResponse function.',
+    );
+  });
+
+  it.each([
+    ['enforce', assembleEnforcing],
+    ['watch', assemble],
+  ] as const)('until the hook is switched on, a served gate never calls it: %s mode', async (_mode, start) => {
+    const calls = { call: 0, response: 0 };
+    const riskEngine: RiskEngine = {
+      name: 'detector', version: '1',
+      evaluateCall: (c) => ((calls.call += 1), allow(c, new AbortController().signal)),
+      evaluateResponse: () => ((calls.response += 1), { scores: { a: 9 }, rulesFired: [{ id: 'd.one' }] }),
+    };
+    const store = createTestMemoryStateStore();
+    const assembled = start({ allowAll: true, riskEngine }, { ...input(), store });
+    const client = await connectGate(assembled.gate, testPrincipal());
+    try {
+      expect(await client.callTool('read')).toMatchObject(answer());
+      expect(calls).toEqual({ call: 1, response: 0 });
+      const written: string[] = [];
+      for await (const [, entry] of store.scan('evidence/')) written.push(JSON.stringify(entry.value));
+      expect(written).toHaveLength(2);
+      expect(written.join('')).not.toMatch(/d\.one|response\./);
+    } finally {
+      await client.close();
+      await assembled.handle.destroy();
+    }
+  });
 });
