@@ -325,11 +325,22 @@ export interface SessionUse {
   readonly checksAnswers: boolean;
   /** The retired principal key under which startup found live sessions. */
   readonly olderKeyId?: string | undefined;
-  /** Called once for each answer that wasn't given: its record failed, or wasn't on disk when the wait ended. What it throws is ignored. */
-  withheld?(why: 'failed' | 'slow', call: StagedCall): void;
-  /** Called when a session couldn't be read although the journal hasn't failed and the gate isn't closing. What it throws is ignored. */
-  unreadable?(error: unknown): void;
+  /**
+   * Called once for each answer that wasn't given: its record failed, for the reason `damaged` because the person's
+   * session record can't be read, or wasn't on disk when the wait ended. What it throws is ignored.
+   */
+  withheld?(why: 'failed' | 'damaged' | 'slow', call: StagedCall): void;
+  /** Called at each read of a session that gave none though the journal works. What it throws is ignored. */
+  unreadable?(cause: UnreadableSession): void;
 }
+
+/**
+ * Why a session couldn't be read: its record isn't one MCPack writes, or doesn't belong there (`record`: its state key),
+ * or the read threw while the journal hasn't failed and the gate isn't closing.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type UnreadableSession = { readonly record: string } | { readonly error: unknown };
 
 /**
  * What the quotas are built from, once per gate.
@@ -406,9 +417,10 @@ export interface Quotas {
   }): Promise<boolean | 'unavailable'>;
   /**
    * The person's session as it stands now, this call's tool and data classes included: what the response hook sees (21C
-   * contracts §1.4). Undefined when it can't be read. Absent when sessions aren't in use.
+   * contracts §1.4). Undefined when it can't be read, `damaged` when that is because of the record itself. Absent when
+   * sessions aren't in use.
    */
-  sessionNow?(call: StagedCall): Promise<SessionView | undefined>;
+  sessionNow?(call: StagedCall): Promise<SessionView | 'damaged' | undefined>;
   /**
    * Release an `uncertain` operation's usage (an operator action, recorded as
    * evidence with the operator's keyed digest). False when there is no such
@@ -546,6 +558,9 @@ function callCommitRule(conflict: string): string {
   if (conflict === 'superseded') return SUPERSEDED_CALL_RULE;
   return D9_RULES[conflict] ?? 'quota.store_refused';
 }
+
+/** How the conflict of a batch that needs a damaged session record begins (21C contracts §6.3); the problem follows. */
+const SESSION_DAMAGED = 'session_damaged:';
 
 /** A store rejection as a conflict name: the journal's failed state, or any other error. */
 function rejectionConflict(error: unknown): string {
@@ -1004,11 +1019,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const readPerson = async (names: SessionNames): Promise<SessionRead | Extract<BatchEnd, { readonly conflict: string }>> => {
     try {
       const read = await readSession(store, names, { now: clock });
-      return read.kind === 'read' ? read : { kind: 'failed', conflict: `session_damaged:${read.problem}` };
+      if (read.kind === 'read') return read;
+      tell(() => sessions?.unreadable?.({ record: read.key }));
+      return { kind: 'failed', conflict: `${SESSION_DAMAGED}${read.problem}` };
     } catch (error: unknown) {
       const conflict = rejectionConflict(error);
       // A closed store at shutdown is no surprise.
-      if (conflict !== 'journal_failed' && opts.closing?.() !== true) tell(() => sessions?.unreadable?.(error));
+      if (conflict !== 'journal_failed' && opts.closing?.() !== true) tell(() => sessions?.unreadable?.({ error }));
       return { kind: 'failed', conflict };
     }
   };
@@ -1196,18 +1213,18 @@ export function createQuotas(opts: QuotaOptions): Quotas {
    */
   const answerOnDisk = (call: StagedCall, result: CallToolResult, settlement: Change): { readonly answer: Promise<CallToolResult>; readonly ended: Promise<unknown> } => {
     const ended = attempts({ ...settlement, onStalled: ignore }).then(
-      (settled) => settled?.end.kind === 'landed',
-      () => false,
+      (settled) => (settled?.end.kind === 'landed' ? 'landed' : settled?.end.conflict.startsWith(SESSION_DAMAGED) === true ? 'damaged' : 'failed'),
+      () => 'failed' as const,
     );
     let timer: ReturnType<typeof setTimeout> | undefined;
     const slow = new Promise<'slow'>((resolve) => {
       timer = setTimeout(resolve, ANSWER_WAIT_MS, 'slow');
       timer.unref();
     });
-    const answer = Promise.race([ended, slow]).then((landed) => {
+    const answer = Promise.race([ended, slow]).then((how) => {
       clearTimeout(timer);
-      if (landed === true) return result;
-      tell(() => sessions?.withheld?.(landed === 'slow' ? 'slow' : 'failed', call));
+      if (how === 'landed') return result;
+      tell(() => sessions?.withheld?.(how, call));
       return fixed(ruleOf(call.tool)?.sideEffects === 'none' ? QUOTA_TEXTS.withheldNoEffects : QUOTA_TEXTS.withheld, call.decisionId);
     });
     return { answer, ended };
@@ -1803,10 +1820,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return end !== undefined && decisionUnavailable(end.conflict) ? 'unavailable' : false;
   };
 
-  const sessionNow = async (call: StagedCall): Promise<SessionView | undefined> => {
+  const sessionNow = async (call: StagedCall): Promise<SessionView | 'damaged' | undefined> => {
     const read = await readPerson(personOf(call));
+    if (read.kind !== 'read') return read.conflict.startsWith(SESSION_DAMAGED) ? 'damaged' : undefined;
     // Joined again, as its settlement will be: a session that ended while the tool ran shows this call all the same.
-    return read.kind === 'read' ? sessionView(joinSession(read, reachOf(call)).record, read.now) : undefined;
+    return sessionView(joinSession(read, reachOf(call)).record, read.now);
   };
 
   return {

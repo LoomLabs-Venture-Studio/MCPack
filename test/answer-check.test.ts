@@ -109,6 +109,9 @@ const altered = (methods: (inner: StateStore) => Partial<StateStore>): StateStor
 };
 const MARKED = (reason: string) => ({ unscreened: { [reason]: expect.any(Number) } });
 
+const DAMAGED_LINE =
+  "MCPack: a person's session record in the journal can't be read (it is damaged, or was edited by hand); that person's calls are refused, and the answers of calls that already run are withheld.";
+
 // ─── RH-2: which answers are checked ────────────────────────────────────────────
 
 const HANDLERS: Record<string, Handler> = {
@@ -378,6 +381,45 @@ describe('the context, the counts and the lines', () => {
       expect.stringMatching(/^MCPack: an answer couldn't be checked \(response_error, tool "ok"\)/),
       expect.stringMatching(/^MCPack: an answer was withheld \(the journal failed, tool "ok", decision dec_[\w-]+\)\.$/),
     ]);
+  });
+
+  // QA of PR #80, finding 2.
+  it.each([
+    ['a value that is no session', (): object => ({ v: 0, tools: 'SECRET' })],
+    ["another key's check value", (value: object): object => ({ ...value, keyCheck: 'SECRET' })],
+  ])('a damaged session record, %s: one line for the record, however many calls meet it; the answer is withheld and counted', async (_what, damage) => {
+    let damaged = false;
+    const store = altered((inner) => ({ getMany: async (keys, options) => (await inner.getMany(keys, options)).map((entry) => (damaged && entry.version !== 0 ? { ...entry, value: damage(entry.value as object) } : entry)) as never }));
+    const { engine, seen } = detector();
+    const d = await served(build({ ok: () => ((damaged = true), said('fine')) }), { engine, store });
+    expect(textOf(await d.call('ok'))).toMatch(/^The call ran, but MCPack couldn't confirm that its answer was recorded/);
+    expect(seen).toHaveLength(0);
+    for (let i = 0; i < 3; i += 1) expect(textOf(await d.call('ok'))).toMatch(/^Refused\./);
+    // Not that the journal failed, which it didn't, nor that a mark was left, which nobody can write.
+    expect(d.lines).toEqual([DAMAGED_LINE]);
+    expect(d.handle.metrics().responses).toEqual({ checked: 0, unscreened: 1, withheldFailed: 1, withheldSlow: 0 });
+    const denied = (await d.values<CallerEvidenceRecord>('evidence/')).filter((record) => record.phase === 'denied');
+    expect(denied.map((record) => record.rulesFired)).toEqual([['quota.store_refused'], ['quota.store_refused'], ['quota.store_refused']]);
+  });
+
+  it('a session record damaged after the check: the same one line, and the answer counts as checked', async () => {
+    let damaged = false;
+    const store = altered((inner) => ({ getMany: async (keys, options) => (await inner.getMany(keys, options)).map((entry) => (damaged && entry.version !== 0 ? { ...entry, value: 0 } : entry)) as never }));
+    const { engine } = detector(() => ((damaged = true), FOUND));
+    const d = await served(build({ ok: HANDLERS.ok! }), { engine, store });
+    expect(textOf(await d.call('ok'))).toMatch(/^The call ran, but MCPack couldn't confirm/);
+    expect(d.lines).toEqual([DAMAGED_LINE]);
+    expect(d.handle.metrics().responses).toEqual({ checked: 1, unscreened: 0, withheldFailed: 1, withheldSlow: 0 });
+  });
+
+  it('each damaged record is told once, and no two within a minute: the second one at the next call that meets it', () => {
+    const lines: string[] = [];
+    let now = 5;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const { use } = createAnswerCheck({ engine: undefined, sessionNow: async () => undefined, log: (line) => void lines.push(line) });
+    const meet = (at: number, record: string): number => ((now = at), use.unreadable!({ record }), lines.length);
+    expect([meet(5, 'session/a'), meet(6, 'session/a'), meet(7, 'session/b'), meet(5 + ANSWER_LINE_MS, 'session/a'), meet(5 + ANSWER_LINE_MS, 'session/b'), meet(5 + 3 * ANSWER_LINE_MS, 'session/b')]).toEqual([1, 1, 1, 1, 2, 2]);
+    expect(lines).toEqual([DAMAGED_LINE, DAMAGED_LINE]);
   });
 
   it('a log that throws changes nothing for the caller', async () => {

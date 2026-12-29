@@ -1983,6 +1983,8 @@ interface MCPackMetrics {
 - `MCPack: an answer couldn't be checked (<reason>, tool "<name>"); rules on unscreened answers apply to that person for up to 48 hours.`
 - `MCPack: an answer was withheld (<the journal failed | not on disk after 10 seconds>, tool "<name>", decision <id>).`
 
+Neither is printed when the cause is a damaged session record: a copy prints one line about each such record instead, without a name. The counts are the same.
+
 - **`copy.mode`** is this copy's mode, and **`copy.enforcement`** the report of the separate-OS-user check (§13.4): `checked` and the IDs that `failed`.
 - **`decisions.wouldDeny` and `decisions.wouldHold`** count forwarded calls that enforce mode would have denied or held; `decisions.allowed` counts every forwarded call, so these are counted beside it, not instead. `decisions.held` stays 0 in watch mode. A call forwarded under `clock.unavailable` is in neither `clock.refusals` nor `decisions.refusedClock`.
 - **`plans.wouldDeny` and `plans.wouldHold`** count approved plans that enforce mode would have denied or held; `plans.held` stays 0 in watch.

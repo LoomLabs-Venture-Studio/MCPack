@@ -65,6 +65,8 @@ export interface SessionRead {
  */
 export interface SessionDamaged {
   readonly kind: 'damaged';
+  /** The state key of the record that can't be used: a keyed digest, no name. */
+  readonly key: string;
   readonly problem: 'not_a_session' | 'other_key' | 'two_sessions';
 }
 
@@ -77,15 +79,15 @@ export async function readSession(store: Pick<StateStore, 'getMany'>, names: Ses
   const all = names.older === undefined ? [names.active] : [names.active, names.older];
   const found = await store.getMany(all.map(({ key }) => key), { fresh: true });
   const now = clock.now();
-  const damaged = (problem: SessionDamaged['problem']): SessionDamaged => Object.freeze({ kind: 'damaged', problem });
+  const damaged = (key: string, problem: SessionDamaged['problem']): SessionDamaged => Object.freeze({ kind: 'damaged', key, problem });
   let live: SessionRecord | undefined;
-  for (const [i, { keyCheck }] of all.entries()) {
+  for (const [i, { key, keyCheck }] of all.entries()) {
     if (found[i]!.version === 0) continue;
     const record = parseSession(found[i]!.value);
-    if (record === undefined) return damaged('not_a_session');
-    if (record.keyCheck !== keyCheck) return damaged('other_key');
+    if (record === undefined) return damaged(key, 'not_a_session');
+    if (record.keyCheck !== keyCheck) return damaged(key, 'other_key');
     if (sessionEnded(record, now)) continue;
-    if (live !== undefined) return damaged('two_sessions');
+    if (live !== undefined) return damaged(key, 'two_sessions');
     live = record;
   }
   return Object.freeze({
