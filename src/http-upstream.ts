@@ -76,7 +76,7 @@ const CREDENTIAL_NAMES: ReadonlySet<string> = new Set(
   // One literal: the IE-2 guard (test/guards.test.ts) allows exactly this string.
   'key apikey accesskey secretkey privatekey token apitoken accesstoken authtoken idtoken refreshtoken bearer bearertoken auth authorization secret clientsecret apisecret password passwd pwd pass credential credentials sig signature jwt pat cookie session sessionid'.split(' '),
 );
-/** `headers` also refuses a plain name with one of these endings. */
+/** A header of `headers` or a query parameter is also refused for a plain name with one of these endings. */
 const CREDENTIAL_ENDINGS: readonly string[] = ['key', 'token', 'secret', 'password', 'signature'];
 
 /** One validated HTTP upstream: a frozen copy of the entry. */
@@ -152,6 +152,12 @@ function plainName(name: string): string {
   return name.toLowerCase().replace(/^x[-_]/, '').replace(/[-_.]/g, '');
 }
 
+/** The entry of the list, or the ending, that makes `name` credential-like; `undefined` when none does. */
+function credentialMatch(name: string): string | undefined {
+  const plain = plainName(name);
+  return CREDENTIAL_NAMES.has(plain) ? plain : CREDENTIAL_ENDINGS.find((ending) => plain.endsWith(ending));
+}
+
 export function isPath(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -173,9 +179,12 @@ export function readUrl(value: unknown, at: string): string {
     // Node's error quotes the input.
     throw new Error(invalid);
   }
-  if (url.protocol !== 'https:') {
+  // `new URL` also reads `https:host` and `https:/host` as `https://host`, so the text is asked.
+  if (url.protocol !== 'https:' || !/^https:\/\//i.test(value)) {
     throw new Error(`${at} must start with https://: MCPack sends tool calls and credentials only over verified TLS, on this machine too. See docs/proxy.md.`);
   }
+  // `new URL` skips any further slash: `https:///host` would be `https://host`.
+  if (value.charAt('https://'.length) === '/') throw new Error(invalid);
   // Node connects to 443 for port 0.
   if (url.port === '0') throw new Error(`${at} must have a port from 1 to 65535, or none.`);
   if (url.username !== '' || url.password !== '') {
@@ -183,11 +192,13 @@ export function readUrl(value: unknown, at: string): string {
   }
   // `url.hash` is empty for an empty fragment, so the text is asked.
   if (value.includes('#')) throw new Error(`${at} must not have a fragment (#).`);
+  // The host as typed, which `new URL` would decode.
+  if (/^[^/?]*%/.test(value.slice('https://'.length))) throw new Error(`${at} must name its host without percent-encoding.`);
   for (const name of url.searchParams.keys()) {
-    const plain = plainName(name);
-    if (CREDENTIAL_NAMES.has(plain)) {
+    const match = credentialMatch(name);
+    if (match !== undefined) {
       throw new Error(
-        `${at} has a query parameter named like a credential ("${plain}"): the configuration isn't private. Put the credential in a file and name it in secretHeaders.`,
+        `${at} has a query parameter named like a credential ("${match}"): the configuration isn't private. Put the credential in a file and name it in secretHeaders.`,
       );
     }
   }
@@ -215,22 +226,24 @@ function headerEntries(value: unknown, label: string, max: number): [string, unk
   return entries;
 }
 
-/** The rules every header name keeps, in both options; `given` holds the lower-case names so far. */
+/**
+ * The rules every header name keeps, in both options. Many servers read `_` in a name as `-`, so the two compare as one;
+ * `given` holds the names so far, as compared.
+ */
 export function checkHeaderName(name: string, index: number, label: string, given: Set<string>): void {
   const at = `MCPack: ${label}`;
   if (!HEADER_NAME.test(name)) throw new Error(`${at} entry ${index} is not named by a header name of 1 to 64 characters.`);
-  const lower = name.toLowerCase();
+  const lower = name.toLowerCase().replaceAll('_', '-');
   const prefix = RESERVED_PREFIXES.find((start) => lower.startsWith(start.toLowerCase()));
   const reserved = RESERVED.get(lower) ?? (prefix === undefined ? undefined : `a header that starts with ${prefix}`);
   if (reserved !== undefined) throw new Error(`${at} can't set ${reserved}: MCPack or HTTP itself sets it.`);
-  if (given.has(lower)) throw new Error(`${at} entry ${index} names a header that is already given; header names ignore letter case.`);
+  if (given.has(lower)) throw new Error(`${at} entry ${index} names a header that is already given; header names ignore letter case, and "_" counts as "-".`);
   given.add(lower);
 }
 
 /** A plain header's name and value: neither credential-like nor more than a header can carry. */
 export function readPlainHeader(name: string, value: unknown, at: string): HttpUpstream['headers'][number] {
-  const plain = plainName(name);
-  if (CREDENTIAL_NAMES.has(plain) || CREDENTIAL_ENDINGS.some((ending) => plain.endsWith(ending))) {
+  if (credentialMatch(name) !== undefined) {
     throw new Error(`${at} is named like a credential: the configuration isn't private. Put the value in a file and name it in secretHeaders.`);
   }
   if (typeof value !== 'string' || !HEADER_VALUE.test(value) || value.startsWith(' ') || value.endsWith(' ')) {

@@ -19,6 +19,12 @@ npm run check:invisible
 ```
 
 - The multi-process suites run the built files, so build first: `npm run test:multi`.
+- The fuzzers: `npm run fuzz` runs the cases a pull request runs. A finding prints its seed and case,
+  and the command that runs that case again. If the fault is in a released version, report it
+  privately (above). `test/fuzz/run.ts` says how to save a case, `npm run fuzz:self-test` checks that
+  planted faults are found. CI runs seed 1 only: its logs are public, and a seed and a case number are
+  enough to replay a fault before it is fixed. Run other seeds on your own machine:
+  `npm run fuzz -- --seed 7 --minutes 20`.
 - CI runs on Linux, with some jobs on macOS as well. Some tests are known to fail on macOS.
 - The OIDC adapter: `npm --prefix packages/mcpack-oidc test` (also `typecheck` and
   `typecheck:test`).

@@ -3,8 +3,7 @@
  * answer, with its time limit and its output check. The hook can only raise a score or fire a rule ID. It never stops
  * an answer: whatever it does, {@link runResponseHook} resolves, and the caller returns the answer as the tool sent it.
  *
- * Nothing calls this yet (21C contracts §11): the gate's calls come with PRs 8 and 9, with the session's marks, the
- * `completed` record and the operator's line.
+ * `answer-check.ts` calls it for a direct call's answer, once sessions are switched on.
  *
  * @since v2.0 (Phase 21)
  */
@@ -46,6 +45,10 @@ export interface ResponseCheck {
 /** An engine with the hook. */
 export type RespondingEngine = RiskEngine & Required<Pick<RiskEngine, 'evaluateResponse'>>;
 
+export function hasResponseHook(engine: RiskEngine | undefined): engine is RespondingEngine {
+  return engine?.evaluateResponse !== undefined;
+}
+
 const NO_SCORES: Readonly<Record<string, number>> = Object.freeze(Object.create(null) as Record<string, number>);
 
 /**
@@ -67,7 +70,27 @@ function checkOf(raw: unknown): ResponseCheck {
   return Object.freeze({ scores: Object.freeze(scores), rules: Object.freeze(reading.output.rules.map((rule) => rule.id)) });
 }
 
-const TIME_UP = Symbol('time up');
+/** What {@link inTime} gives when the time was over first. */
+export const TIME_UP = Symbol('time up');
+
+/**
+ * `work`, or {@link TIME_UP} after `RESPONSE_TIMEOUT_MS`, or sooner when something calls the function that `running` holds
+ * meanwhile. `work` is listened to to its end, so a failure after the limit is handled, and ignored.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export async function inTime<T>(work: Promise<T>, running?: Set<() => void>): Promise<T | typeof TIME_UP> {
+  let stop!: () => void;
+  const timeUp = new Promise<typeof TIME_UP>((resolve) => (stop = () => resolve(TIME_UP)));
+  const timer = setTimeout(stop, RESPONSE_TIMEOUT_MS);
+  running?.add(stop);
+  try {
+    return await Promise.race([work, timeUp]);
+  } finally {
+    clearTimeout(timer);
+    running?.delete(stop);
+  }
+}
 
 /**
  * Run the hook once on an answer. Never rejects.
@@ -79,28 +102,24 @@ const TIME_UP = Symbol('time up');
  * - The time limit runs on the steady clock until the output has been read and checked. So a hook that held the thread
  *   past it, in its code or in a getter of its output, is a timeout although its answer is there before the timer can
  *   fire. At the limit `signal` aborts, and what the hook does later is ignored.
+ * - The clock starts after the projection, right before the hook is called. So neither this answer's copy nor one made
+ *   before it counts. A copy of another answer made while the hook works does: it holds the thread.
+ * - `running`: holds, while the hook works, the function that ends the check at once, as if the time were over.
  *
  * @since v2.0 (Phase 21)
  */
-export async function runResponseHook(engine: RespondingEngine, ctx: CallContext, copy: CallToolResult | undefined): Promise<ResponseCheck> {
+export async function runResponseHook(engine: RespondingEngine, ctx: CallContext, copy: CallToolResult | undefined, running?: Set<() => void>): Promise<ResponseCheck> {
   if (copy === undefined) return uncheckedAnswer('response_error');
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let started = performance.now();
   let check: ResponseCheck | undefined;
   try {
     const given: ResponseContext = Object.freeze({ ...ctx, response: projectAnswer(copy) });
-    const timeUp = new Promise<typeof TIME_UP>((resolve) => {
-      timer = setTimeout(() => resolve(TIME_UP), RESPONSE_TIMEOUT_MS);
-    });
     started = performance.now();
-    // The race listens to both to their end, so a failure after the limit is handled, and ignored.
-    const raw = await Promise.race([Promise.resolve().then(() => engine.evaluateResponse(given, controller.signal)), timeUp]);
+    const raw = await inTime(Promise.resolve().then(() => engine.evaluateResponse(given, controller.signal)), running);
     if (raw !== TIME_UP) check = checkOf(raw);
   } catch {
     check = uncheckedAnswer('response_error');
-  } finally {
-    clearTimeout(timer);
   }
   if (check !== undefined && performance.now() - started < RESPONSE_TIMEOUT_MS) return check;
   controller.abort();

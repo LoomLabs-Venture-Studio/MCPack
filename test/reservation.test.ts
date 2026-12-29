@@ -1374,7 +1374,7 @@ function queueFixture(hooks: PipelineHooks = {}, plans?: (f: QuotaFixture) => Pl
  * The default gate (its own plan store, quotas, holds and pipeline) with the
  * workload's rule, over a memory store that counts lost compare-and-sets.
  */
-function queueGate(opts: { readonly contentKey?: LoadedKeyRing; readonly wrap?: (memory: MemoryStateStore) => StateStore } = {}): {
+function queueGate(opts: { readonly contentKey?: LoadedKeyRing; readonly principalKey?: LoadedKeyRing; readonly sessions?: boolean; readonly wrap?: (memory: MemoryStateStore) => StateStore } = {}): {
   readonly store: StateStore;
   readonly effects: string[];
   conflicts(): number;
@@ -1415,6 +1415,8 @@ function queueGate(opts: { readonly contentKey?: LoadedKeyRing; readonly wrap?: 
     serverInfo: { name: 'queue-test', version: '0.0.0' },
     schemas: new Map(Object.entries(QUEUE_SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, holdSweepMs: 0,
     ...(opts.contentKey === undefined ? {} : { contentKey: () => opts.contentKey! }),
+    ...(opts.principalKey === undefined ? {} : { principalKey: () => opts.principalKey! }),
+    ...(opts.sessions === true ? { sessions: { log: () => undefined } } : {}),
   });
   const signal = new AbortController().signal;
   return {
@@ -1585,16 +1587,20 @@ function countingRing(id = 'count'): { readonly ring: LoadedKeyRing; hmacs(): nu
 }
 
 describe('P1-3: keyed digests once per call', () => {
-  it('a plan-gated call computes each keyed digest once (6; was 10), the plan key again on every call', async () => {
+  it.each([false, true])('a plan-gated call computes each keyed digest once (6; was 10), the plan key again on every call; sessions: %s', async (sessions) => {
     const { ring, hmacs } = countingRing();
-    const g = queueGate({ contentKey: ring });
+    const person = countingRing('person');
+    const g = queueGate({ contentKey: ring, principalKey: person.ring, sessions });
     const handle = await g.declare(10);
     for (let i = 1; i <= 3; i += 1) {
       const before = hmacs();
+      const named = person.hmacs();
       expect((await g.call(noteArgs(i, handle))).isError).toBeFalsy();
       // Plan key, usage window, target, rolling cap, call arguments, operation. The principal's
       // digest is kept since declare_intent; the plan key is never kept across calls.
       expect(hmacs() - before).toBe(6);
+      // The session's name, under the other ring: stage 7 and stage 9 both need it.
+      expect(person.hmacs() - named).toBe(sessions ? 1 : 0);
     }
     g.destroy();
   });
@@ -1626,7 +1632,7 @@ describe('P1-3: keyed digests once per call', () => {
     expect(hmacs()).toBe(touched + 1);
   });
 
-  it('the call memo makes each value once per ring and starts over under another; without a memo every use makes it', () => {
+  it('the call memo makes each value once per ring, however often the rings take turns; without a memo every use makes it', () => {
     const memo = new CallMemo();
     const a = testRing();
     const b = testRing();
@@ -1636,17 +1642,18 @@ describe('P1-3: keyed digests once per call', () => {
     expect(memo.once(a, 'x', make)).toBe(1);
     expect(memo.once(a, 'y', make)).toBe(2);
     expect(memo.once(b, 'x', make)).toBe(3);
-    expect(memo.once(a, 'x', make)).toBe(4);
+    expect(memo.once(a, 'x', make)).toBe(1);
+    expect(memo.once(b, 'x', make)).toBe(3);
+    expect(onceFor(undefined, a, 'x', make)).toBe(4);
     expect(onceFor(undefined, a, 'x', make)).toBe(5);
-    expect(onceFor(undefined, a, 'x', make)).toBe(6);
-    expect(onceFor(memo, a, 'x', make)).toBe(4);
+    expect(onceFor(memo, a, 'x', make)).toBe(1);
   });
 });
 
 // ─── P1-7: built once per call, not once per attempt ────────────────────────────
 
 describe('P1-7: the argument hash, operation key and authorized record once per call', () => {
-  it('a reservation that another writer makes conflict three times still computes 6 digests and builds one authorized record', async () => {
+  it.each([false, true])('a reservation that another writer makes conflict three times still computes 6 digests and builds one authorized record; sessions: %s', async (sessions) => {
     const { ring, hmacs } = countingRing();
     const attempts: { opKeys: string[]; authorized: unknown }[] = [];
     let interfere = 3;
@@ -1668,7 +1675,7 @@ describe('P1-7: the argument hash, operation key and authorized record once per 
         return memory.commit(batch, commitOpts);
       },
     });
-    const g = queueGate({ contentKey: ring, wrap });
+    const g = queueGate({ contentKey: ring, wrap, sessions });
     const handle = await g.declare(10);
     const before = hmacs();
     expect((await g.call(noteArgs(1, handle))).isError).toBeFalsy();

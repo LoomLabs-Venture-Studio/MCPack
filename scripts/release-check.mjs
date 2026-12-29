@@ -216,7 +216,10 @@ function readTarball(file) {
       if (text(156, 1) === 'x') throw new Error(`${shown} is a pax record: npm pack writes one for a name that is too long or not plain ASCII, and ours have none`);
       const inside = path.slice(path.indexOf('/') + 1);
       const mode = parseInt(text(100, 8), 8);
-      const bytes = tar.subarray(at + 512, at + 512 + parseInt(text(124, 12), 8));
+      const size = parseInt(text(124, 12), 8);
+      // Such a size takes 11 digits: `packed()` would write a header of 513 bytes, which no reader takes.
+      if (size >= 8 ** 10) throw new Error(`${shown} says it has 8^10 bytes or more, which npm pack's header has no room for`);
+      const bytes = tar.subarray(at + 512, at + 512 + size);
       const again = packed(`package/${inside}`, mode, bytes);
       const differs = again.findIndex((byte, i) => byte !== tar[at + i]);
       if (differs >= 0) throw new Error(`byte ${at + differs} of the tar, in ${shown}, is not what npm pack writes`);
@@ -240,10 +243,10 @@ function readTarball(file) {
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 /** What differs between two maps of path to a text that stands for what is there. */
-function differences(a, b) {
+function differences(a, b, describe = () => 'differs') {
   return [...new Set([...a.keys(), ...b.keys()])]
     .filter((path) => a.get(path) !== b.get(path))
-    .map((path) => `${path} ${!a.has(path) ? 'is missing' : !b.has(path) ? 'is extra' : 'differs'}`)
+    .map((path) => `${path} ${!a.has(path) ? 'is missing' : !b.has(path) ? 'is extra' : describe(a.get(path), b.get(path))}`)
     .slice(0, 8)
     .join(', ');
 }
@@ -362,7 +365,9 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
   check(has(pkg.main) && has(pkg.types), `${name}: main and types point at packed files`);
 
   const bin = pkg.bin ?? {};
-  check(same(Object.entries(bin).map(String), Object.entries(spec.bin).map(String)), `${name}: commands`, JSON.stringify(bin));
+  // As JSON, not as text: `["a.js"]` reads as `a.js` there, and npm drops the command.
+  const commands = (map) => Object.entries(map).map((entry) => JSON.stringify(entry));
+  check(same(commands(bin), commands(spec.bin)), `${name}: commands`, JSON.stringify(bin));
   for (const [command, target] of Object.entries(spec.bin)) {
     const file = files.includes(target);
     check(file, `${name}: command ${command} is packed`, target);
@@ -380,13 +385,16 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
   }
   const dependencies = Object.keys(pkg.dependencies ?? {});
   check(same(dependencies, spec.dependencies), `${name}: runtime dependencies are ${spec.dependencies.join(', ') || 'none'}`, dependencies.join(', '));
-  const more = ['optionalDependencies', 'bundleDependencies', 'bundledDependencies'].filter((field) => Object.keys(pkg[field] ?? {}).length > 0);
+  const more = ['optionalDependencies', 'bundleDependencies', 'bundledDependencies'].filter(
+    // `true` has no keys and bundles every dependency, so for the bundle fields being there is enough.
+    (field) => (field === 'optionalDependencies' ? Object.keys(pkg[field] ?? {}).length > 0 : pkg[field] !== undefined),
+  );
   check(more.length === 0, `${name}: no optional or bundled dependencies`, more.join(', '));
   const hooks = ['preinstall', 'install', 'postinstall'].filter((hook) => pkg.scripts?.[hook] !== undefined);
   check(hooks.length === 0, `${name}: no install script`, hooks.join(', '));
   // What a package can change about its own upload: npm takes a `tag` field before the command's `--tag next`,
-  // makes a command of every file in `directories.bin`, and takes any setting in `publishConfig` that the command doesn't give.
-  for (const field of ['tag', 'directories']) check(pkg[field] === undefined, `${name}: package.json has no "${field}"`, `it is ${JSON.stringify(pkg[field])}`);
+  // makes a command of every file in `directories.bin`, fails a global install on a `man` entry it can't use, and takes any setting in `publishConfig` that the command doesn't give.
+  for (const field of ['tag', 'directories', 'man']) check(pkg[field] === undefined, `${name}: package.json has no "${field}"`, `it is ${JSON.stringify(pkg[field])}`);
   const publish = JSON.stringify(pkg.publishConfig ?? {});
   check(['{}', '{"access":"public"}'].includes(publish), `${name}: publishConfig is at most {"access":"public"}`, publish);
 }
@@ -465,8 +473,12 @@ function checkAgainstSource({ spec, pkg, root, files }, repo) {
 
 /** `--same-as`: the same paths, and the same bytes and mode at each, as the local pack. */
 function checkSame(p, other) {
-  const all = ({ entries }) => new Map([...entries].map(([path, { mode, bytes }]) => [path, `${mode} ${sha256(bytes)}`]));
-  const differ = differences(all(p), all(other));
+  const all = ({ entries }) => new Map([...entries].map(([path, { mode, bytes }]) => [path, `${mode.toString(8)} ${sha256(bytes)}`]));
+  // A pack made under another umask has other modes and the same bytes: say which of the two it is.
+  const differ = differences(all(p), all(other), (mine, theirs) => {
+    const [[mode, hash], [localMode, localHash]] = [mine.split(' '), theirs.split(' ')];
+    return hash === localHash ? `differs in mode only (${mode}, ${localMode} in the local pack)` : 'differs';
+  });
   check(differ === '', `${p.spec.name}: same files as the local pack`, differ);
 }
 

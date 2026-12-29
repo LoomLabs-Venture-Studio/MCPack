@@ -218,9 +218,11 @@ export interface MCPackProxyConfig extends MCPackConfig {
 **The URL:**
 
 - A string of 1 to 2,048 visible ASCII characters (0x21 to 0x7E) without a backslash, which Node's `URL` accepts. An international host name is written in its `xn--` form.
-- The scheme is `https:`. The port, when given, is 1 to 65535; the default is 443. Port 0 is refused because Node connects to 443 for it (probed).
+- The scheme is `https:`, and the text as given starts with `https://`, in any letter case, followed by something that isn't a `/`: `https:host`, `https:/host` and `https:///host`, which `URL` reads as `https://host`, are refused.
+- The host is written without percent-encoding: no `%` between `//` and the next `/` or `?`.
+- The port, when given, is 1 to 65535; the default is 443. Port 0 is refused because Node connects to 443 for it (probed).
 - No user name, no password, and no `#`, an empty fragment included.
-- A query is allowed, because some hosted servers choose features with one. Each parameter's name is taken from `url.searchParams`, so after percent-decoding, and compared as a *plain name* (below). A credential-like one is refused.
+- A query is allowed, because some hosted servers choose features with one. Each parameter's name is taken from `url.searchParams`, so after percent-decoding, and compared as a *plain name* (below). One that is credential-like, or ends with `key`, `token`, `secret`, `password` or `signature`, is refused.
 - IP addresses are allowed, IPv6 in brackets. The certificate must name that address.
 - MCPack uses `new URL(value).href` everywhere, the fingerprint included.
 
@@ -228,7 +230,7 @@ export interface MCPackProxyConfig extends MCPackConfig {
 
 **A credential in the URL's path isn't supported in 2.0,** and MCPack can't recognise one. `docs/proxy.md` says so.
 
-**Header names**, in both options, are 1 to 64 HTTP token characters, and unique across both without regard to case. MCPack or HTTP itself sets these, so they are refused: `Host`, `Accept`, `Accept-Encoding`, `Connection`, `Content-Encoding`, `Content-Length`, `Content-Type`, `Expect`, `Keep-Alive`, `Last-Event-ID`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `User-Agent`, and any name that starts with `Proxy-` or `Mcp-`.
+**Header names**, in both options, are 1 to 64 HTTP token characters, and unique across both without regard to case. `_` counts as `-` there, for the reserved names and the reserved prefixes, because many servers read them as one; a name that is accepted is sent as written. MCPack or HTTP itself sets these, so they are refused: `Host`, `Accept`, `Accept-Encoding`, `Connection`, `Content-Encoding`, `Content-Length`, `Content-Type`, `Expect`, `Keep-Alive`, `Last-Event-ID`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`, `User-Agent`, and any name that starts with `Proxy-` or `Mcp-`.
 
 **`headers`** also refuses a name whose plain name is credential-like or ends with `key`, `token`, `secret`, `password` or `signature`. A value is 1 to 1,024 characters from 0x20 to 0x7E and doesn't start or end with a space.
 
@@ -237,6 +239,8 @@ export interface MCPackProxyConfig extends MCPackConfig {
 *Added by the lead after QA of PR 8, 2026-12-28:* `_` is allowed after the first letter too (`Api_Key` could not be configured otherwise), and §1.3's text for a bad scheme reads `letters, digits, "-" or "_"`.
 
 **An empty `headers` or `secretHeaders` object** counts as not given, in every rule that asks (§2.7, §5.1, §5.3).
+
+*Changed on 2026-12-29 with the board's approval (22-PLAN.md, question 4):* the two `https://` and host bullets, the query endings and `_` as `-` above, and their rows in §1.3.
 
 ### 1.3 Refusals of the entry **[DOCUMENTED]**
 
@@ -247,17 +251,18 @@ export interface MCPackProxyConfig extends MCPackConfig {
 | Another transport | `MCPack: L.transport must be 'stdio' or 'http', but it is <kind>.` |
 | An unknown key, a stdio key such as `command` included | `MCPack: L has an unknown key (key <n>); with transport 'http' it accepts "id", "transport", "url", "headers", "secretHeaders", "caFile", "idleTimeoutMs".` |
 | `url` isn't a string | `MCPack: L.url must be a string, but it is <kind>.` |
-| Bad characters, too long, or not a URL | `MCPack: L.url must be an absolute https:// URL of at most 2,048 visible ASCII characters, without a backslash.` |
-| Another scheme | `MCPack: L.url must start with https://: MCPack sends tool calls and credentials only over verified TLS, on this machine too. See docs/proxy.md.` |
+| Bad characters, too long, not a URL, or `https:///` | `MCPack: L.url must be an absolute https:// URL of at most 2,048 visible ASCII characters, without a backslash.` |
+| Another scheme, or a value that doesn't start with `https://` | `MCPack: L.url must start with https://: MCPack sends tool calls and credentials only over verified TLS, on this machine too. See docs/proxy.md.` |
 | Port 0 | `MCPack: L.url must have a port from 1 to 65535, or none.` |
 | A user name or password | `MCPack: L.url must not hold a user name or a password: the configuration isn't private. Put the credential in a file and name it in secretHeaders.` |
 | A fragment | `MCPack: L.url must not have a fragment (#).` |
-| A credential-like query parameter | `MCPack: L.url has a query parameter named like a credential ("<entry of the fixed list>"): the configuration isn't private. Put the credential in a file and name it in secretHeaders.` |
+| A percent-encoded host | `MCPack: L.url must name its host without percent-encoding.` |
+| A query parameter that is credential-like or has such an ending | `MCPack: L.url has a query parameter named like a credential ("<entry of the fixed list, or the ending>"): the configuration isn't private. Put the credential in a file and name it in secretHeaders.` |
 | `H` isn't an object | `MCPack: L.H must be an object of header names, but it is <kind>.` |
 | Too many | `MCPack: L.H must name at most <16 or 8> headers, but it names <n>.` |
 | A bad header name | `MCPack: L.H entry <n> is not named by a header name of 1 to 64 characters.` |
 | A reserved header | `MCPack: L.H can't set <name from the fixed list>: MCPack or HTTP itself sets it.` For a prefix: `a header that starts with Mcp-` or `Proxy-` |
-| The same header twice | `MCPack: L.H entry <n> names a header that is already given; header names ignore letter case.` |
+| The same header twice | `MCPack: L.H entry <n> names a header that is already given; header names ignore letter case, and "_" counts as "-".` |
 | A credential-like name in `headers` | `MCPack: L.headers entry <n> is named like a credential: the configuration isn't private. Put the value in a file and name it in secretHeaders.` |
 | A bad value in `headers` | `MCPack: L.headers entry <n> must be 1 to 1,024 printable ASCII characters, without a space at either end.` |
 | A bad value object | `MCPack: L.secretHeaders entry <n> must be { file, scheme? }.` |

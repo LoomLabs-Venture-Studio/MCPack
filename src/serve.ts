@@ -51,7 +51,7 @@ import { configKeyProvider } from './keys/config-provider.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS, loadDeploymentKeys } from './keys/provider.js';
 import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing } from './keys/provider.js';
 import type { Digest } from './crypto/digest.js';
-import { normaliseRulebook, policyHash } from './rulebook/validate.js';
+import { normaliseRulebook, policyHash, rulebookUsesSessions } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
 import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, UpstreamBinding } from './manifest/fingerprint.js';
@@ -645,8 +645,9 @@ export interface AssembleInternals {
   /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
   readonly holdSweepMs?: number;
   /**
-   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions. Only MCPack's own tests build
-   * this input, until sessions are switched on.
+   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions, keep sessions when they or an
+   * engine's response hook are there, and run the hook. Only MCPack's own tests build this input, until sessions are
+   * switched on.
    */
   readonly sessionRulebook?: boolean;
 }
@@ -833,6 +834,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
   // refuses startup, so admission's own check of it is only a guard.
   if (gated) assertHoldsFit(names, Object.keys(roles ?? {}), rulebook, config.riskEngine !== undefined);
+  // In use (21C contracts §2.1) with a label, a session condition or the engine's response hook; else nothing of a session exists.
+  const usesSessions = sessions && (riskEngine?.evaluateResponse !== undefined || rulebookUsesSessions(rulebook));
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
   const toolSource: ToolSource = Object.freeze({
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
@@ -938,6 +941,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     policyHash: rulebookHash ?? policyHash(null),
     mode,
     riskEngine,
+    ...(usesSessions ? { sessions: { log: (line: string) => log(line) } } : {}),
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
     callerStatus,
@@ -1060,6 +1064,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
       records: () => ({ ...(journalSlot.store?.recordMetrics() ?? { sizeP99Bytes: 0, nearCap: 0 }), ...gate.recordMetrics() }),
     },
   );
+
+  if (gate.responseMetrics !== undefined) metrics.register('responses', gate.responseMetrics);
 
   const log = (line: string): void => (evidenceIo.log ?? ((text: string) => console.error(text)))(line);
   const handle: MCPackHandle = Object.freeze({
@@ -1452,7 +1458,7 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
     version,
     evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
     ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
-    // Kept, and called by nothing yet: 21C's PR 9 switches the response hook on.
+    // Kept; called only with the internal option `sessionRulebook` until sessions are switched on (21C).
     ...(evaluateResponse === undefined ? {} : { evaluateResponse: (ctx: ResponseContext, signal: AbortSignal) => evaluateResponse.call(engine, ctx, signal) }),
   });
 }
@@ -1734,13 +1740,17 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * the journal's bound, holds under a double fault); when that is spent it stops
  * waiting for its write lock, fails what is queued and returns, as its own
  * bound does.
+ *
+ * `checked` (21C contracts §6.5) is waited for in the same way: the settlements of the answers the response hook was
+ * asked about. Those of one person take turns, so at the end of step 2 most of them aren't queued yet, and a closed store
+ * takes no more. With D = 0 nothing else waits for them. What isn't settled when the bound is over is withheld.
  */
-async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = []): Promise<void> {
+async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = [], checked?: Promise<void>): Promise<void> {
   const closeBy = performance.now() + boundMs;
   const clockRecords = slot.settleClock?.();
   // 20-RV-10: the drain duty's release and step 1's duty stops are waited for first, so the release can still read the
   // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
-  await within(closeBy, Promise.all([released, ...stops]));
+  await within(closeBy, Promise.all([released, checked, ...stops]));
   // One deadline for step 8: the store closes in the time left, then stops waiting, as its own bound does.
   await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
   await clockRecords;
@@ -1780,6 +1790,9 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
   let idle = false;
   if (timeoutMs > 0) await step(c, 'waiting for the work in flight', async () => void (idle = await within(runsBy, workIdle(c))));
+  // A response hook that still runs ends here, and its answer is settled as unchecked (21C contracts §6.5). Step 8 waits
+  // for those settlements, inside the journal's bound.
+  c.gate.endChecks();
   // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink. The
   // final drain owns its deadline (20-RV-4): it sends until then, and commits the position of a write the sink
   // acknowledged before it, even a moment after; the shutdown waits for it until start + D at most.
@@ -1820,7 +1833,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
   const closeBy = performance.now() + (c.journalBoundMs ?? 0);
   await Promise.all([
-    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops)),
+    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops, c.gate.checksSettled())),
     late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);
