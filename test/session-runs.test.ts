@@ -39,6 +39,9 @@ const RULEBOOK = {
     send_email: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { when: [reached], approverRole: 'finance' } },
     post: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { ...HELD, when: [...HELD.when, reached] } },
     wipe: { needsPlan: false, effect: 'wipe', sideEffects: 'once', hold: HELD, denyIf: [{ id: 'unsure', session: 'unscreened' }] },
+    // Each is refused once the other has run.
+    to_press: { needsPlan: false, effect: 'send', sideEffects: 'once', dataClasses: ['press'], hold: HELD, denyIf: [{ id: 'after-legal', session: 'reached', dataClass: 'legal' }] },
+    to_legal: { needsPlan: false, effect: 'send', sideEffects: 'once', dataClasses: ['legal'], hold: HELD, denyIf: [{ id: 'after-press', session: 'reached', dataClass: 'press' }] },
     // Each has a rule on the class it reaches itself.
     pay_once: { ...PAID, hold: HELD, denyIf: [{ id: 'one-payment', session: 'reached', dataClass: 'once' }] },
     pay_asked: { ...PAID, hold: { ...HELD, when: [...HELD.when, { id: 'second-payment', session: 'reached', dataClass: 'once' }] } },
@@ -64,6 +67,7 @@ interface Options {
   readonly mode?: GateMode;
   /** The response hook; `false`: an engine without one. */
   readonly hook?: false | ((ctx: ResponseContext) => unknown);
+  /** What the engine is asked; it answers once a promise that this returns is over. */
   readonly sees?: (ctx: CallContext) => unknown;
   readonly durableWaitTimeoutMs?: number;
 }
@@ -78,7 +82,11 @@ async function gateOn(d: ReturnType<typeof deployment>, { mode = 'enforce', hook
   const answers: ((tool: string) => Promise<CallToolResult> | CallToolResult)[] = [];
   const riskEngine = {
     name: 'detector', version: '1',
-    evaluateCall: (ctx: CallContext) => (sees?.(ctx), { outcome: 'allow', rulesFired: [], scores: {} }),
+    evaluateCall: (ctx: CallContext) => {
+      const seen = sees?.(ctx);
+      const allow = { outcome: 'allow', rulesFired: [], scores: {} };
+      return seen instanceof Promise ? seen.then(() => allow) : allow;
+    },
     ...(hook === false ? {} : { evaluateResponse: (ctx: ResponseContext) => (checked.push(ctx), hook(ctx)) }),
   } as unknown as RiskEngine;
   const shared = { contentKey: () => keys.content, principalKey: () => keys.principal, requestKey: () => REQUEST };
@@ -320,6 +328,30 @@ describe('SS-6: check 7 sees the session as it is at the run', () => {
     if (tool === 'pay_asked') return expect(await g.approve(await g.held(tool))).toMatchObject({ ok: true, status: 'executing' });
     await g.call(tool);
     expect((await g.records('denied', tool)).at(-1)!.rulesFired).toEqual(['one-payment']);
+  });
+
+  it('two calls at the same moment, each refused after the other: both direct ones run, of two runs on approval one does', async () => {
+    let asks = (): Promise<void> | undefined => undefined;
+    /** From now on the engine answers once it has been asked about both. */
+    const together = (): void => {
+      let come = 0;
+      const both = later<void>();
+      asks = () => ((come += 1) === 2 && both.resolve(), both.promise);
+    };
+    const g = await newGate({ sees: () => asks() });
+    together();
+    expect((await Promise.all([g.call('to_press'), g.call('to_legal')])).map(({ text }) => text)).toEqual(['to_press data', 'to_legal data']);
+    // Neither runs now that both have.
+    for (const tool of ['to_press', 'to_legal']) expect((await g.call(tool)).text).not.toContain('data');
+
+    asks = () => undefined;
+    // On two copies: on one, a person's approvals take turns.
+    const d = deployment(cleanups);
+    const copies = [await gateOn(d, { sees: () => asks() }), await gateOn(d, { sees: () => asks() })] as const;
+    const held = [await copies[0].held('to_press'), await copies[1].held('to_legal')] as const;
+    together();
+    const decided = await Promise.all(copies.map((copy, i) => copy.approve(held[i]!)));
+    expect(decided.map((d) => (d as { readonly status?: string }).status).sort()).toEqual(['executing', 'refused']);
   });
 
   it('one that keeps changing: the approver is asked to try again, nothing ran, and the hold stays pending', async () => {
