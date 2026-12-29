@@ -634,6 +634,11 @@ export interface AssembleInternals {
   readonly enforceIo?: EnforceIo;
   /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
   readonly holdSweepMs?: number;
+  /**
+   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions. Only MCPack's own tests build
+   * this input, until sessions are switched on.
+   */
+  readonly sessionRulebook?: boolean;
 }
 
 /** `assemble`'s second argument: the backend and what it served, plus {@link AssembleInternals}. */
@@ -805,6 +810,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           roles,
           mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
+          sessions: input.sessionRulebook === true,
+          responseHook: typeof config.riskEngine?.evaluateResponse === 'function',
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
