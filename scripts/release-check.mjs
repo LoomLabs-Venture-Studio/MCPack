@@ -362,7 +362,9 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
   check(has(pkg.main) && has(pkg.types), `${name}: main and types point at packed files`);
 
   const bin = pkg.bin ?? {};
-  check(same(Object.entries(bin).map(String), Object.entries(spec.bin).map(String)), `${name}: commands`, JSON.stringify(bin));
+  // As JSON, not as text: `["a.js"]` reads as `a.js` there, and npm drops the command.
+  const commands = (map) => Object.entries(map).map((entry) => JSON.stringify(entry));
+  check(same(commands(bin), commands(spec.bin)), `${name}: commands`, JSON.stringify(bin));
   for (const [command, target] of Object.entries(spec.bin)) {
     const file = files.includes(target);
     check(file, `${name}: command ${command} is packed`, target);
