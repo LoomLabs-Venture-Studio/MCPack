@@ -2,17 +2,17 @@
 phase: 22
 slug: hardening-docs-and-release
 status: draft
-threats_total: 129
-threats_covered: 108
-threats_limit: 9
-threats_planned: 3
-threats_open: 12
+threats_total: 130
+threats_covered: 111
+threats_limit: 10
+threats_planned: 0
+threats_open: 9
 created: 2026-12-27
 ---
 
 # Phase 22: the threat list, Phases 17 to 21B
 
-One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`, TM-117 at `6566e70`. TM-13, TM-114, TM-115, TM-118, TM-120, TM-122 to TM-129 and the 21B rows that changed were read against `beb76cd`. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
+One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and for each new one since: what stops it, the code, and the test or the accepted limit. Checked against `main` at `563672f`; TM-02, TM-03, TM-07, TM-15, TM-31, TM-57, TM-63, TM-107 and TM-116 again at `6cb3d0a`, TM-117 at `6566e70`; TM-214 to TM-216 with 21B PR 12. TM-13, TM-114, TM-115, TM-118, TM-120, TM-122 to TM-129 and the 21B rows that changed were read against `beb76cd`. Phase 21C's rows and the final audit come later (pieces 21 and release step 3 of `22-PLAN.md`).
 
 **Check it:** `node scripts/check-threats.mjs`. It fails when a threat has no row or two, a named test doesn't exist, is skipped or is expected to fail, or a named limit isn't in the public docs. A named test that runs only under a condition (a platform) is listed. With `--release` it also fails while a row is planned or open. It can't tell whether a test proves its row.
 
@@ -20,7 +20,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 
 - **ID.** TM-01 to TM-73 are the threat model's. TM-101 on are new since. TM-201 to TM-221 are the 21B contracts' section 9, rows 1 to 21.
 - **Status.** `covered`: a test fails without the defence. `limit`: accepted, and in the public docs. `planned`: 21B hasn't built it; the row names the planned test. `open`: something is missing, and the row says what. `threats_open` counts planned and open rows.
-- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (91 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (26 rows).
+- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (94 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (26 rows).
 - A quoted test name is the start of its title.
 
 ## Threat Register
@@ -134,6 +134,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-118 | Docker Desktop's shared folders pass the filesystem check | `statfs` type `fakeowner` is refused as a virtual filesystem (Linux) | `src/journal/fs-check.ts` | `test/journal-io.test.ts` › "IO-4: statfs type %i is refused"; `test/journal-io.test.ts` › "IO-4: the magic numbers are linux/magic.h's". The test fakes `statfs`. That Docker Desktop reports this number was measured by hand, on one version on a Mac; no test or CI job mounts such a folder | read | covered |
 | TM-119 | 2.0 is published before enforce mode is proven | A release switch only the board sets | `scripts/release-guard.mjs` | `test/release-guard.test.ts` › "the repository itself is refused until Phase 21" | mutation | covered |
 | TM-120 | Evidence files are moved while MCPack runs | A newest file replaced under its name is opened again at the next write. Other changes by hand are not promised to be noticed | `src/evidence/file-sink.ts` | `test/evidence-number-reuse.test.ts` › "a newest file replaced under its name"; Limit: `docs/enforce-mode.md` › "the sink doesn't notice a replaced file and keeps appending to the old one". That sentence is older than the reopening, and says more than is now true | read | limit |
+| TM-121 | A newer version and older copies write one journal, or what the older ones had in flight is lost when it takes over | One more lock: a newer version holds it until it is alone; every older copy finishes, records and leaves, and none starts meanwhile | `src/journal/handover.ts`, `src/serve.ts` | `test/multi-copy/handover.multi.ts` › "%s: every answered call has its records"; `test/handover.test.ts` › "a running copy leaves: no new call"; Limit: `docs/journal.md` › "Whoever can write in the journal's directory can take the lock, and so make every copy leave." | mutation | covered |
 
 ### New since the model: watch mode (21A)
 
@@ -187,9 +188,9 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-211 | The credential is put in the URL | Only https, and common names are refused | `src/http-upstream.ts` | `test/http-upstream-config.test.ts` › "HU-C1: the entry"; Limit: `docs/proxy.md` › "MCPack refuses common credential names in the query, but can't recognise an unusual name, or a credential in the path." | mutation | covered |
 | TM-212 | The agent calls the server directly | Enforce mode tests the login at startup: a server that lets in a missing or wrong credential refuses the start on this machine, and prints a warning elsewhere. Watch mode sends no such test | `src/http-login.ts` | `test/http-enforce.test.ts` › "HU-E2: the login test"; Limit: `docs/enforce-mode.md` › "another, unprotected way into the same server" | read | covered |
 | TM-213 | A name comes to point at this machine | Enforce mode judges the address of every connection before anything is written | `src/http-login.ts`, `src/transport/upstream-http.ts` | `test/http-enforce.test.ts` › "HU-E3: the address rule"; `test/http-sessions.test.ts` › "HU-E3 on a session opened after a 404"; Limit: `docs/enforce-mode.md` › "some addresses of a network interface that is down or has no carrier" | read | covered |
-| TM-214 | Another local user takes the server's port | No trusted certificate, so nothing is sent | - | planned 21B PR 12: TU-4 | - | planned |
-| TM-215 | A file tool exposes the server's own key | A TLS front under a third account | - | planned 21B PR 12: TU-1, TU-3, with the limit in the docs | - | planned |
-| TM-216 | A compromised server reads the gate's keys | It runs as its own user | - | planned 21B PR 12: TU-1, TU-2 | - | planned |
+| TM-214 | Another local user takes the server's port, or the same port on `::1` | No trusted certificate, so nothing is sent; the documented URL names `127.0.0.1` | `src/transport/upstream-http.ts` | `test/separate-user-harness.test.ts` › "TU-4: the job tries the server and its port as the agent" (the `separate-user` job, with real accounts); `test/separate-user-harness.test.ts` › "the job runs the page's own checks of the service"; `test/upstream-http.test.ts` › "HU-T1: no variable or Node option"; Limit: `docs/enforce-mode.md` › "**Any local user can stop the service**" | mutation | covered |
+| TM-215 | A file tool exposes the server's own key and credential | Nothing in MCPack; the docs advise a TLS front under a third account, which no test builds. The gate's keys and journal stay out of reach (TM-216) | - | Limit: `docs/enforce-mode.md` › "**A tool that reads files or runs code for the agent undoes part of it.**" | - | limit |
+| TM-216 | A compromised server reads the gate's keys or journal | In the documented deployment it runs as its own user, and the page's commands show that the account, the service and the credential are as documented | `test/harness/separate-user/tool-layout.ts` | `test/separate-user-harness.test.ts` › "TU-1 and TU-2: the job tries the gate's keys, journal and process as the tool server" (the `separate-user` job, with real accounts); `test/separate-user-harness.test.ts` › "the job runs the page's own checks of the service"; Limit: `docs/enforce-mode.md` › "A stdio tool server runs as the gate's own OS user." | mutation | covered |
 | TM-217 | A compromised server lies in its results | - | - | Open: as TM-53, and no public page says it | - | open |
 | TM-218 | The server changes its tools while the gate runs | Compared at each new session with the startup pins; then every call is refused until a restart | `src/http-sessions.ts` | `test/http-sessions.test.ts` › "HU-S2: the tools of a new session"; Limit: `docs/proxy.md` › "Tool names, descriptions and input schemas are compared at startup and at each new session, not in between, and a changed output schema, title or annotation isn't noticed at all." | read | covered |
 | TM-219 | The server exhausts memory or connections | Limits on headers, body, stream, nesting, replies and the tool list. Each call in progress has its own connection and up to 10 MiB | `src/transport/upstream-messages.ts`, `src/transport/upstream-http.ts`, `src/http-backend.ts` | `test/upstream-http.test.ts` › "headers: 16 KiB as Node counts them"; `test/upstream-wire.test.ts` › "10 MiB cover the whole stream"; `test/upstream-wire.test.ts` › "256 levels of nesting"; `test/upstream-wire.test.ts` › "64 replies wait"; `test/http-backend.test.ts` › "HU-L1: the startup refusals"; Limit: `docs/proxy.md` › "Each call in progress can take up to 10 MiB for its answer.". These bound each call and the list, not how many calls are in progress | mutation | covered |
@@ -197,8 +198,6 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-221 | One caller changes the session for another | Nothing: every caller of a gate shares its one session | - | Limit: `docs/proxy.md` › "use servers whose actions depend only on each call's arguments and the credential" | - | limit |
 
 ### New since the first list: merged by 2026-12-28
-
-TM-121 is kept for the handover between versions (22-23, not merged).
 
 | Threat ID | Threat | What stops it | Code | Test, limit or gap | Checked | Status |
 |---|---|---|---|---|---|---|
@@ -217,10 +216,9 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 
 ## Not judged here
 
-- Of the multi-process suites, only the tests named in TM-15, TM-31 and TM-57 were run and broken.
+- Of the multi-process suites, only the tests named in TM-15, TM-31, TM-57 and TM-121 were run and broken.
 - `mcpack journal clock-reset` and `accept-truncation` used while copies run, and the approval connector example, have no row yet.
 - The tests of the rows marked `read` on 2026-12-28 were read, not run or broken.
-- `mcpack manifest pins --url` and the example over HTTPS (21B PR 10 and 11) aren't merged; TM-214 to TM-216 wait for PR 12.
 - TM-110's test fails on macOS before any change (issue #13's variable), so it was read there; CI runs it on Linux.
 
 ## Security Audit Trail
@@ -230,5 +228,7 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 | 2026-12-27 | 121 | 92 | 29 | Piece 22-10 (an agent; no human read it) |
 | 2026-12-28 | 121 | 93 | 28 | QA of piece 22-10 and its fix round (agents; no human read it) |
 | 2026-12-28 | 129 | 117 | 12 | The list brought up to date with what had merged; tests read, not run (an agent; no human read it) |
+| 2026-12-28 | 130 | 118 | 12 | Piece 22-23 added TM-121 (an agent; no human read it) |
+| 2026-12-29 | 130 | 121 | 9 | TM-214 to TM-216, with 21B PR 12 (an agent; no human read it) |
 
 **Approval:** pending

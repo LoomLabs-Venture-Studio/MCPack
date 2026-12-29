@@ -94,6 +94,7 @@ async function fileStore(
   const dir = overrides.dir ?? (await journalDir());
   const locks = overrides.locks ?? memoryLocks();
   const store = createFileStateStore({
+    durableWaitTimeoutMs: 30_000,
     dir, fileOps: createFileOps(overrides.raw), locks, setting: SETTING, identity: IDENTITY, policyHash: POLICY, ...overrides,
   });
   cleanups.push(() => store.close());

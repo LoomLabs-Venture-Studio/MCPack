@@ -67,7 +67,7 @@ async function start(options: { root?: string; watch?: boolean; io?: EnforceIo }
     roleMapping: separateApproverMapping('approver'),
     keys,
     manifest: { file, hash: loadManifest(file).hash },
-    journal: { dir: join(dir, 'journal'), fsyncProbe: 'off' },
+    journal: { dir: join(dir, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
   };
   const input = {
     ...createBuildBackend(TOOLS),

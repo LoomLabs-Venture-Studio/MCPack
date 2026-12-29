@@ -487,7 +487,7 @@ describe('KI: mcpack keys init (20-CONTRACTS-DRAFT §5.3)', () => {
           defaultRole: 'agent',
           keys: fileKeyProvider({ path }),
           manifest: { file: manifest, hash: loadManifest(manifest).hash },
-          journal: { dir: join(home, 'journal'), fsyncProbe: 'off' },
+          journal: { dir: join(home, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
         },
         {
           ...createBuildBackend(PING),

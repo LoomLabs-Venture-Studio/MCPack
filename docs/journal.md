@@ -57,7 +57,8 @@ Not configurable: the 5 s clock tolerance between copies, the reserved disk spac
   journal.kept-<unix ms>            only after a compaction met a journal.kept whose evidence may not be sent: yours to check and move away
   journal.compact.tmp               only while a compaction writes its snapshot
   quarantine/                       bytes cut from the journal (a repaired torn tail, an accepted truncation)
-  locks/                            lock files; only MCPack's lock module opens anything here
+  locks/                            lock files; only MCPack's lock module opens anything here. handover.lock is a newer
+                                    version's, to take the journal over
   duties/                           one heartbeat file per single duty (<name>.hb), touched every second, never flushed
   approver/                         the approver socket (approver.sock), when the listener is on its default path
   evidence/                         the default evidence sink's files and checkpoints.jsonl (see evidence.md)
@@ -125,7 +126,7 @@ In this order, refusing with an `MCPack: …` message at the first problem:
 
 1. checks the filesystem (before anything is created on it);
 2. creates or checks the directory and its subdirectories;
-3. opens the lock files and takes the shared presence lock, then checks in a child process that the locks hold (on Node 22, Node prints an `ExperimentalWarning` for SQLite, which the locks use; it is harmless);
+3. opens the lock files, refuses while [a newer version takes the journal over](#a-newer-version-beside-an-older-one), and takes the shared presence lock, then checks in a child process that the locks hold (on Node 22, Node prints an `ExperimentalWarning` for SQLite, which the locks use; it is harmless);
 4. measures `fsync` (unless `fsyncProbe: 'off'`);
 5. refuses an empty or missing journal when a `journal.kept` is there ([what to do](#when-the-journal-is-empty-or-missing)); without one, this is a first start and the journal is created. Refuses a `journal.kept` that is there but can't be read ([what to do](#when-journalkept-cant-be-read)). Then reads the journal from the start, batch by batch, verifying every checksum and both hash chains, and restores the gate's clock to the highest time it holds (since the last clock reset, if there was one);
 6. repairs a torn last batch (a crash during a write), copying the cut bytes to `quarantine/` and recording a `gap` record; **any other damage refuses startup** and prints both ways to recover (see [Recovering a damaged journal](#recovering-a-damaged-journal));
@@ -165,7 +166,7 @@ In enforce mode the directory is part of the check's private set: its owner, its
 
 - **A slow disk:** a call whose records aren't on disk within `durableWaitTimeoutMs` gets the generic refusal (`Refused. (decision dec_…)`) and doesn't run. If its records reach the disk later after all, what it reserved stays charged, marked uncertain, for an operator to release. An approval held up that long is answered `journal_unavailable`, and never runs if it is recorded later: its hold ends as never sent, and its usage is given back ([after a 503](approvals.md#after-a-503-journal_unavailable)). These refusals count in `metrics().decisions.refusedD9` and `metrics().journal.durableTimeouts`.
 - **A slow disk after the call ran:** the caller waits at most `durableWaitTimeoutMs` for the call's final record too, and then gets its answer. The settlement goes on: once its batch lands it is done, and if another copy's write came first it is made again. A run's result can be collected with its `hold_id` only once it is on disk; until then the check-back says that the call was approved and is running.
-- **A write or `fsync` error** puts the journal in the failed state: nothing more is written or acknowledged, gated calls are refused, and `metrics().journal.state` is `'failed'`. `fsync` is never retried, because after a failed `fsync` the data's state is unknown. Restart the gate once the disk is fixed; recovery checks the journal before serving again.
+- **A write or `fsync` error** puts the journal in the failed state: nothing more is written or acknowledged, gated calls are refused, and `metrics().journal.state` is `'failed'`. The flush that the evidence drain asks for counts as well. `fsync` is never retried, because after a failed `fsync` the data's state is unknown. Restart the gate once the disk is fixed; recovery checks the journal before serving again.
 
 ## Several copies of a deployment
 
@@ -181,6 +182,7 @@ Copies on several machines, for example behind a load balancer, would each keep 
 
 - **One writer at a time, per batch.** A copy takes the journal's write lock for each batch it writes. Under the lock it first reads what the other copies wrote since its last batch (catch-up) and checks its batch against that, then appends, flushes and releases. A copy's calls are queued and written together (group commit), so a busy copy takes the lock about once per flush, not once per call. The lock's connection waits in a worker thread, so waiting for it doesn't block the copy's event loop.
 - **Reads that decide catch up first.** Plan and quota checks, approver reads, check-backs and `search_tools` read what the other copies wrote before they answer.
+- **Evidence is sent once it is on disk.** A copy can read another copy's batch before that copy's `fsync`, and a power cut then loses the batch. So the copy that sends evidence sends a record only when it knows that the record is on disk: it flushed the journal itself after reading the record, or the copy that wrote the record's batch has written another one since (a copy writes again only after its `fsync` succeeded), or a compaction has replaced the journal since (it flushes the old file first). Otherwise it flushes the journal for this, at most once a second (once more at shutdown), without the write lock, so no call waits for it. A copy that runs alone never needs that extra flush for its own records. If the flush fails, the copy stops as after any failed `fsync` ([above](#when-the-disk-is-slow-or-fails)), and sends nothing until it is restarted. One case it can't know of: another copy's `fsync` failed on a journal that was compacted a moment ago, before this copy had opened the new file.
 - **Conflicts are decided again, never charged twice.** When two copies change the same plan or quota at once, the copy that writes second finds its batch out of date at its flush; those calls go through the plan checks, rules, hold admission and reservation again on the new state. `metrics().journal.conflicts.crossCopy` counts them.
 - **Fairness.** A busy copy that writes batch after batch gives the lock up for 0.2 ms after a flush when another copy has written in the last 5 seconds, so an occasional copy isn't kept waiting. A copy alone never waits.
 - **Gate time** is shared too: see [the gate's clock](#the-gates-clock).
@@ -230,9 +232,11 @@ A copy with a higher `deployment.generation` (a new manifest) can start beside r
 MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.
 ```
 
-It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
+It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), lets its callers read their answers, and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
 
 **A tool that never answers delays the exit, for a limited time.** The copy waits until every call and run it started has an outcome: the tool's answer, or its timeout (`handlerTimeoutMs`, 30 s by default). A tool that still hasn't answered then has 5 s plus `durableWaitTimeoutMs` more, so that a late answer is recorded; after that the copy exits. The call stays as its timeout recorded it: `uncertain` and charged, or, for a tool with `sideEffects: 'none'`, failed and given back (its late answer changes nothing, but the copy waits the same time). An answer after the exit is not recorded.
+
+**The last answers.** The copy exits only when every answer it made has left the process: what it wrote to stdout, every HTTP response it began, and the approver API's answers. It waits at most 5 s for a caller that doesn't read, and it has closed the journal and let its locks go before, so the next copy doesn't wait for that caller. An approver whose decision was in flight hears what became of it: the listener stops listening at once, but answers what it has begun. With `createHttpListener()`'s `fetch`, your own server sends the responses, so MCPack can't wait for them.
 
 **A call without a timeout is waited for with no limit:** any call in watch mode, and a call of a tool without a rulebook entry. The copy refuses new calls all the while. Stop the process to end it.
 
@@ -248,7 +252,30 @@ Stop every copy and start again: recovery checks the journal before anything is 
 
 ### A newer version beside an older one
 
-A later MCPack may write a newer journal format, which this version can't read. **Stop every older copy before the first newer one starts.** If a newer copy starts beside an older one anyway:
+A later MCPack may write a newer journal format, which this version can't read. It must then be alone on the journal when it begins. This version makes room for it by itself:
+
+1. **The newer copy takes a lock,** `locks/handover.lock`, and waits.
+2. **Every running copy of this version sees it within about 5 seconds and leaves,** as it does for [a newer configuration](#a-newer-configuration): it refuses new calls (rule `journal.superseded`), gives up its duties, finishes and records its runs in flight, lets its callers read their answers (at most 5 s for one that doesn't read), and exits with code 75. It logs, once:
+
+   ```
+   MCPack: a newer version of MCPack is taking over this journal; this copy (writer 3, pid 4121) stops taking new calls, finishes 1 run in flight, and exits.
+   ```
+
+   It doesn't go back, also when the newer copy gives up. A supervisor that restarts it starts a new copy.
+3. **A copy of this version that starts meanwhile refuses,** so a supervisor that keeps restarting it doesn't hold the newer copy up: `MCPack: a newer version of MCPack is taking over this journal; this version won't start beside it. Upgrade this copy or stop it.` `mcpack journal restore`, `accept-truncation` and `clock-reset` refuse too (exit 1).
+4. **Once it is alone, the newer copy writes its first batch and serves.** Calls that were answered keep their records, holds that wait can be approved there, and it sends the evidence that wasn't sent yet. From that batch on, this version refuses to start on the journal.
+
+**In between, calls are refused or find no server.** With idle copies that takes about 5 seconds. A tool that is still running adds up to its `handlerTimeoutMs`, and one that never answers 5 s plus `durableWaitTimeoutMs` more.
+
+**When an older copy doesn't leave,** the newer one can't begin. It waits for a limited time, then refuses to start and names the processes that are still there. Stop them, then start it again. The causes:
+
+- the process is paused (a debugger, `SIGSTOP`). It still holds its place; once it goes on, it leaves by itself if the newer copy still waits, and serves on if not;
+- it waits for a call without a timeout: any call in [watch mode](watch-mode.md), and a call of a tool without a rulebook entry;
+- it is a development build from before this lock existed.
+
+Whoever can write in the journal's directory can take the lock, and so make every copy leave. That is the gate's own user, who can already stop every copy by holding the write lock.
+
+**If a newer copy writes beside an older one all the same** (a version that doesn't wait, or a lock file somebody removed):
 
 1. **The older copy stops at its next read of the journal.** A call that reads the journal brings that on at once; an idle copy reads it at least about every 5 seconds. It logs why, once:
 
@@ -299,7 +326,7 @@ The deadlines run from the call, on the steady clock, so time a step doesn't use
 
 | Step | What happens | Ends by |
 |---|---|---|
-| 1. Stop taking work | At once: every new call gets the generic refusal `Refused. (decision dec_…)` (`search_tools`, `call_tool` and `declare_intent` included), recorded as a `denied` record with rule `gate.closing`; `decide` and `act` answer `journal_unavailable` (the approver API answers 503); the approver listener closes; hold-event delivery and the timers stop; the listener, events, sweep and compaction duties start stopping, so another copy can take them over. The drain duty is kept | — |
+| 1. Stop taking work | At once: every new call gets the generic refusal `Refused. (decision dec_…)` (`search_tools`, `call_tool` and `declare_intent` included), recorded as a `denied` record with rule `gate.closing`; `decide` and `act` answer `journal_unavailable` (the approver API answers 503); the approver listener stops listening, closes its idle connections and answers the requests it has begun; hold-event delivery and the timers stop; the listener, events, sweep and compaction duties start stopping, so another copy can take them over. The drain duty is kept | — |
 | 2. Runs in flight | Runs on approval and calls in flight are waited for, and settlements that a slow disk or another copy holds up. Nothing in flight takes no time | start + ⌊D/2⌋ |
 | 3. Flush | Everything queued is written, so the final drain sees it. Only when step 5 runs | start + ⌊7D/8⌋ |
 | 4. The target | The journal head's last evidence record, now | — |
@@ -307,12 +334,18 @@ The deadlines run from the call, on the steady clock, so time a step doesn't use
 | 6. Stop the drain | At most one checkpoint attempt, not retried after a conflict, only with time left. Then the drain duty is released: another copy takes it from this copy's position | start + D |
 | 7. Close the sink | Its `close()`, waited for | start + D, then the journal's bound for a close still pending |
 | 8. The duty stops, then the journal and the backend | Step 1's duty stops and settlements still held up are waited for until start + D, and a compaction already running to its end (it can't be interrupted). Then the journal (it flushes what is left, writes the clock records and releases its locks) and the backend (proxy mode stops the upstream) close together, each within its own bound | Below |
+| 9. The answers | Every answer already made leaves the process: what was written to stdout, and every HTTP response begun, the approver API's too. A caller that doesn't read is waited for at most 5 s. Then the approver API's connections still open are cut | start + D |
 
 What is left at a deadline isn't lost:
 
 - **A run on approval still going at start + ⌊D/2⌋** is left `running`, as after a crash: once its deadline passes, the sweep of whichever copy holds the sweep duty marks it `uncertain`, and it becomes a dead letter for an operator. A call still going keeps its `authorized` record with no `completed` one.
 - **A settlement still held up at start + D** is left as after a crash too: its usage stays reserved.
 - **Evidence the final drain doesn't send** stays in the journal; the next copy to hold the drain duty sends it. So do records written after the target, such as refusals of calls that arrive meanwhile.
+
+**A caller that reads late still gets its answer,** as long as it reads before step 9 ends. An answer has left once the operating system has all of it; the process can exit then. What MCPack can't see:
+
+- with `createHttpListener()`'s `fetch`, your own server sends the response: let it finish before you exit;
+- `listener.close()` of `createHttpListener()` cuts its connections at once: call it after `destroy()`.
 
 **The worst case** is D plus the larger of the journal's and the backend's bounds, plus a compaction in progress:
 
@@ -323,7 +356,7 @@ What is left at a deadline isn't lost:
 
 Without a compaction in progress, both fit a 10-second stop grace (Docker's default). A compaction in progress adds its checkpoint read (up to 10 s) and the compaction itself, which can take seconds on a journal of 100 MiB or more. A stop grace that runs out means `SIGKILL`, which the journal survives: compaction is crash-safe.
 
-**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only; a compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
+**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs or for callers to read their answers, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only; a compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
 
 **Past a deadline, the order still holds.** A step still running is no longer waited for, but the next step doesn't run under it. The sink is closed only once no write to it is in flight, even a write that ignores its abort. The journal's close writes everything the store took, then waits, within its own bound, for the drain's last write and checkpoint append before it releases its locks. So no other copy takes the drain and writes to the same sink meanwhile. A sink write still running past the journal's bound is the one case left: the locks are released all the same.
 
@@ -361,6 +394,9 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A damaged journal | `MCPack: the journal is damaged and the gate won't start.`, followed by where, what a truncation would discard, and the commands for both ways to recover. |
 | An empty or missing journal beside `journal.kept` | `MCPack: the journal is empty, but its journal.kept (the journal from before the last compaction) is there, so this isn't a first start and the gate won't start: …` (or `… is missing, …`). [What to do](#when-the-journal-is-empty-or-missing) |
 | A newer generation started (at run time) | `MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
+| A newer version takes the journal over (at startup) | `MCPack: a newer version of MCPack is taking over this journal; this version won't start beside it. Upgrade this copy or stop it.` |
+| The same (at run time) | `MCPack: a newer version of MCPack is taking over this journal; this copy (writer 3, pid 4121) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
+| The same (`mcpack journal restore`, `accept-truncation`, `clock-reset`; exit 1) | `mcpack: a newer version of MCPack is taking over this journal: let it finish or stop it, then run this again with the version that runs on the journal; nothing was changed` |
 | A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
 | A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
 | A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |

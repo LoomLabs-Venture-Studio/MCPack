@@ -35,6 +35,10 @@ import {
   cappedSinks,
   downAckingSinks,
   droppingSinks,
+  phaseSkippingSinks,
+  firstPhaseRoutingSinks,
+  unknownNotLastDroppingSinks,
+  loneUnknownDroppingSinks,
   emptyAnswerOnAbortSinks,
   fieldCuttingSinks,
   fileSinks,
@@ -285,7 +289,7 @@ describe('the journal stand-in: core\'s drain and buffer over it', () => {
 
 /** A suite run takes a few seconds at most; a generous bound (only timeout tests get short ones). */
 const SUITE_MS = 60_000;
-const ORDER = ['I1', 'I2', 'I3', 'I4', 'I5', 'O1', 'O2', 'O3', 'S1', 'S2', 'S3', 'B1', 'B2'];
+const ORDER = ['I1', 'I2', 'I3', 'I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1', 'B2'];
 
 const failing = (report: ConformanceReport): string[] => report.results.filter((r) => r.status === 'fail').map((r) => r.id);
 const result = (report: ConformanceReport, id: string): CheckResult => report.results.find((r) => r.id === id)!;
@@ -335,18 +339,18 @@ describe('checkEvidenceSink: sinks that keep the contract', () => {
   it('a correct sink: ok, nothing unchecked, every check passes; each check on fresh storage; every sink closed', async () => {
     const h = memorySinks();
     const report = await checkEvidenceSink(h.open, hooks(h));
-    expect(report).toMatchObject({ suiteVersion: 1, contracts: 'adr004-v1', kind: 'evidence_sink', subject: 'memory', ok: true, notChecked: [] });
+    expect(report).toMatchObject({ suiteVersion: 2, contracts: 'adr004-v1', kind: 'evidence_sink', subject: 'memory', ok: true, notChecked: [] });
     expect(report.results.map((r) => r.id)).toEqual(ORDER);
     expect(report.results.every((r) => r.status === 'pass' && r.level === 'required')).toBe(true);
     expect(report.results.map((r) => r.property)).toEqual([
-      ...Array(5).fill('idempotent_ack'), ...Array(3).fill('record_ordering'), ...Array(3).fill('fail_closed'), 'buffer_draining', 'buffer_draining',
+      ...Array(5).fill('idempotent_ack'), ...Array(4).fill('record_ordering'), ...Array(3).fill('fail_closed'), 'buffer_draining', 'buffer_draining',
     ]);
     // Storage names the suite picks: [a-z0-9-]{1,32}, one per check (I4 opens two instances over one).
     const names = [...h.storages.keys()];
-    expect(names).toHaveLength(12);
+    expect(names).toHaveLength(13);
     for (const name of names) expect(name).toMatch(/^[a-z0-9-]{1,32}$/);
-    expect(h.counts.opened).toBe(15);
-    expect(h.counts.closed).toBe(15);
+    expect(h.counts.opened).toBe(16);
+    expect(h.counts.closed).toBe(16);
     // B2's advisory figures, from B1's measured rate.
     expect(result(report, 'B2').measurements).toEqual({ recordsPerSecond: expect.any(Number), drain256MiBSeconds: expect.any(Number) });
     expect(result(report, 'B2').measurements!.recordsPerSecond).toBeGreaterThan(0);
@@ -403,7 +407,7 @@ describe('checkEvidenceSink: the reference file sink (draft §3.5; ROADMAP SC1)'
   it('with a fault hook through its I/O seam: ok, nothing unchecked', async () => {
     const h = fileSinks(join(root, 'with-fault'));
     const report = await checkEvidenceSink(h.open, { readBack: h.readBack, fault: h.fault });
-    expect(formatReport(report).split('\n')[0]).toBe('file: ok (evidence_sink; conformance suite 1, adr004-v1)');
+    expect(formatReport(report).split('\n')[0]).toBe('file: ok (evidence_sink; conformance suite 2, adr004-v1)');
     expect(report).toMatchObject({ subject: 'file', ok: true, notChecked: [] });
     expect(failing(report)).toEqual([]);
     expect(h.refused.count).toBeGreaterThan(0);
@@ -427,22 +431,26 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     // 20-RV-8: reads what it holds now, but not atomically with its append: two instances writing at the same moment store records twice.
     ['reads what it holds and appends in two steps (not atomic across instances)', racingSinks, ['I4']],
     // 20-RV-8: O3 reads back in order, unsorted.
-    ['reverses a batch whose records carry an unknown field', probeReorderingSinks, ['O3']],
+    ['reverses a batch whose records carry an unknown field', probeReorderingSinks, ['O3', 'O4']],
     // O2 asserts "and O1 holds", so a sink that reorders fails both; so does every check that reads back what it wrote.
-    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
+    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
     // #6: replays and overlaps, read back in order, unchanged, and through verifyEvidenceChain.
     ['moves a replayed record to the end', replayReorderingSinks, ['I4']],
     ['changes the records of a batch that overlaps what it holds', overlapChangingSinks, ['I4', 'S3']],
     ['answers {} under an already-aborted signal', emptyAnswerOnAbortSinks, ['S1']],
     ['moves a replayed record to the end and answers {} under an aborted signal (the review\'s)', reorderingEmptyAnswerSinks, ['I4', 'S1']],
     // I5: what it acknowledges must be held with every record before it.
-    ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
-    ['drops a field it does not know', droppingSinks, ['O3']],
+    ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['drops a field it does not know', droppingSinks, ['O3', 'O4']],
+    ['skips records of a phase it does not know, and acknowledges them', phaseSkippingSinks, ['O4']],
+    ['drops a batch that starts with a phase it does not know', firstPhaseRoutingSinks, ['O4']],
+    ['drops a record of a phase it does not know unless it ends its batch', unknownNotLastDroppingSinks, ['O4']],
+    ['drops a batch of one record of a phase it does not know', loneUnknownDroppingSinks, ['O4']],
     ['keeps its records in ts order', byTsSinks, ['O2']],
     // A sink that loses text: every check that reads back finds records changed, failing verifyEvidenceChain.
-    ['stores text through an ASCII-only encoding', asciiSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
-    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
-    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
+    ['stores text through an ASCII-only encoding', asciiSinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
+    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['I4', 'O1', 'O2', 'O3', 'O4', 'S2', 'S3', 'B1']],
     ['ignores an already-aborted signal and acknowledges', abortIgnoringSinks, ['S1']],
     ['leaves a torn record after an abort', tearingSinks, ['S2']],
     ['acknowledges while its storage is down', downAckingSinks, ['S3']],
@@ -595,7 +603,7 @@ describe('checkEvidenceSink: hooks and sinks that misbehave', () => {
   it('readBack that rejects or returns no array fails the checks that read back', async () => {
     const h = memorySinks();
     const rejects = await checkEvidenceSink(h.open, { readBack: () => Promise.reject(new Error('x')), fault: h.fault });
-    expect(failing(rejects)).toEqual(['I4', 'I5', 'O1', 'O2', 'O3', 'S1', 'S2', 'S3', 'B1']);
+    expect(failing(rejects)).toEqual(['I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1']);
     expect(result(rejects, 'O1').message).toBe('readBack rejected');
     const notArray = await checkEvidenceSink(h.open, { readBack: async () => 'records' as never, fault: h.fault });
     expect(result(notArray, 'O1').message).toBe('readBack did not return an array');

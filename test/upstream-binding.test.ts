@@ -136,7 +136,7 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
   const config = {
     roles: { agent: { tools: '*' }, approver: { tools: '*' }, ...(start.small === true ? { lead: { tools: '*' } } : {}), ...Object.fromEntries((large?.alternates ?? []).map((role) => [role, { tools: '*' }])) }, defaultRole: 'agent', roleMapping: [...separateApproverMapping('approver'), ...(start.small === true ? [{ when: { issuer: LEAD.issuer, subject: LEAD.subject }, role: 'lead' }] : [])],
     keys: { request: only(...of.request), requestState: only('s1'), content: large === undefined ? only(...of.content) : { active: LARGE_KEY }, webhook: only('w1'), principal: only(...of.principal) },
-    manifest: { file, hash: loadManifest(file).hash }, journal: { dir: h.dir, fsyncProbe: 'off' },
+    manifest: { file, hash: loadManifest(file).hash }, journal: { dir: h.dir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
   } as MCPackConfig;
   const input: AssembleInput = {
     ...createBuildBackend(tools), serverInfo: { name: 'binding', version: '1.0.0' }, holdSweepMs: 0, enforceIo: HEALTHY_IO,

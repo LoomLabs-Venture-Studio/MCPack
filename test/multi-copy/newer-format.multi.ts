@@ -177,6 +177,7 @@ const raw = Object.freeze({
 const root = await prepareJournalDir(dir, { fileOps: createFileOps() });
 const locks = await openJournalLocks(root, { probe: async () => 'blocked' });
 const store = createFileStateStore({
+  durableWaitTimeoutMs: 30_000,
   dir: root, fileOps: createFileOps(raw), locks, policyHash: 'sha384:' + 'b'.repeat(96),
   setting: { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'k1' },
   identity: { generation: null, fingerprint: 'sha384:' + 'f'.repeat(96), manifest: null, mode: 'enforce' },

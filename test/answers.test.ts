@@ -1,470 +1,370 @@
-// The response hook on direct calls (21C PR 8; 21C contracts §1.2 to §1.4, §5.1 to §5.3): RH-2 (direct calls), RH-4,
-// RH-5, and what a detector, a log or a count can't do. Reached through the internal option: no entry point has it yet.
+/**
+ * 22-23: a copy that leaves lets its callers read their answers
+ * (`src/transport/answers.ts`; docs/journal.md "Stopping a copy" and "A newer
+ * version beside an older one"), in process, over real sockets.
+ *
+ * The end of the process is played by destroying the process's own ends of
+ * those sockets: what the operating system has by then still arrives, what is
+ * in this process's buffers is lost, as at a real exit. Real exits: QA's
+ * scripts, by hand (PR #66).
+ */
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { request } from 'node:http';
+import type { IncomingMessage } from 'node:http';
+import { connect, createServer } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { Server } from '@modelcontextprotocol/server';
-import type { CallToolResult } from '@modelcontextprotocol/server';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createBuildBackend, createWrapBackend } from '../src/backend.js';
-import type { BuildToolDefinition, ClientBackend } from '../src/backend.js';
-import type { CallContext, Decision, ResponseContext, ResponseOutput, RiskEngine } from '../src/contracts.js';
-import { ANSWER_LINE_MS, createAnswers } from '../src/engine/answers.js';
-import { inTime } from '../src/engine/response.js';
-import { createHttpBackend } from '../src/http-backend.js';
-import { readHttpUpstreamFiles } from '../src/http-upstream.js';
-import type { HttpUpstream } from '../src/http-upstream.js';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createApproverClient } from '../src/approver/client.js';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import { nodeRawFs } from '../src/journal/fileops.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
-import { dispatchReserved } from '../src/pipeline/stages.js';
-import { createProxyBackend, PROXY_PEER_MISSING, readUpstreams } from '../src/proxy.js';
-import { assemble, startAssembled } from '../src/serve.js';
-import type { SessionRecord } from '../src/session/record.js';
-import type { CallerEvidenceRecord, StateStore } from '../src/state/store.js';
-import { createTestMemoryStateStore } from '../src/state/test-only.js';
-import { WITHHELD_TEXT } from '../src/transport/upstream-secrets.js';
-import { textOf } from './support/counting-upstream.js';
+import { servingSurface, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import { ANSWER_WAIT_MS, createAnswers } from '../src/transport/answers.js';
+import type { MCPackConfig } from '../src/types.js';
 import { assembleEnforcing } from './support/enforce.js';
-import { startHttpsUpstream } from './support/https-upstream.js';
-import type { Fault } from './support/https-upstream.js';
-import { separateApproverMapping, stdioWithApproverApi } from './support/separate-approver.js';
-import { certificates } from './support/upstream-http-kit.js';
+import { lockTable } from './support/journal-gate.js';
 
-const TOKEN = 'CANARY-credential-0123456789abcdef';
-const dir = mkdtempSync(join(tmpdir(), 'mcpack-answers-'));
-const [ca, token] = [join(dir, 'ca.pem'), join(dir, 'token')];
-beforeAll(async () => {
-  await writeFile(ca, certificates.ca);
-  await writeFile(token, TOKEN, { mode: 0o600 });
-});
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {
-  vi.restoreAllMocks();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-const said = (text: string, extra: object = {}): CallToolResult => ({ content: [{ type: 'text', text }], ...extra });
-const allow = () => ({ outcome: 'allow', scores: {}, rulesFired: [] }) as unknown as Decision;
-const FOUND: ResponseOutput = { scores: { pii: 0.5 }, rulesFired: [{ id: 'd.pii' }] };
-type Hook = (ctx: ResponseContext, signal: AbortSignal) => unknown;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const ISSUER = 'https://issuer.test';
+const MCP = 'https://gate.test/mcp';
+const APPROVER = 'https://approver.test/v0';
 
-/** An engine with the hook, and what the hook was given. */
-function detector(hook: Hook = () => FOUND, evaluateCall: (ctx: CallContext) => Decision = allow) {
-  const seen: ResponseContext[] = [];
-  const engine = { name: 'detector', version: '1', evaluateCall, evaluateResponse: (ctx: ResponseContext, signal: AbortSignal) => (seen.push(ctx), hook(ctx, signal)) };
-  return { engine: engine as unknown as RiskEngine, seen };
-}
-
-type Handler = BuildToolDefinition['handler'];
-const tool = (name: string) => ({ name, inputSchema: { type: 'object' as const, properties: { q: {} } } });
-const build = (handlers: Record<string, Handler>) => createBuildBackend(Object.entries(handlers).map(([name, handler]) => ({ ...tool(name), handler })));
-const rulebookOf = (tools: Record<string, object>) => ({ version: 1, planApproverRole: 'approver', planCaps: {}, tools });
-const KEYS = Object.fromEntries(['request', 'requestState', 'content', 'webhook', 'principal'].map((id, n) => [id, { active: { id, key: new Uint8Array(32).fill(n + 1) }, retired: [] }]));
-
-interface Options {
-  readonly mode?: 'enforce' | 'watch';
-  readonly engine?: RiskEngine | undefined;
-  readonly rulebook?: object;
-  readonly store?: StateStore;
-  readonly log?: (line: string) => void;
-}
-let manifests = 0;
-function sealed(parts: Pick<ClientBackend, 'toolDefinitions'>, { rulebook = null, engine }: { readonly rulebook?: object | null; readonly engine?: RiskEngine | undefined }) {
-  const file = join(dir, `manifest-${(manifests += 1)}.json`);
-  const tools = parts.toolDefinitions.map((definition) => manifestToolEntry(definition, 'local'));
-  const hooks = engine === undefined ? {} : { riskEngine: engine.version };
-  writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'answers', generation: 1 }, evidence: { profile: 'facts' }, hooks, rulebook, tools }));
-  return { file, hash: loadManifest(file).hash };
-}
-async function served(parts: Pick<ClientBackend, 'backend' | 'toolDefinitions'>, options: Options = {}) {
-  const store = options.store ?? createTestMemoryStateStore();
-  const lines: string[] = [];
+/** One enforcing copy with a journal, and `newer`: another holder of the same locks. */
+async function serve() {
+  const root = mkdtempSync(join(tmpdir(), 'mcpack-ans-'));
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const table = lockTable();
+  const newer = table.provider();
+  const schema = { type: 'object' as const, properties: { size: { type: 'integer', minimum: 0 } }, required: ['size'] };
+  let began = 0;
+  let ended = 0;
+  let go: () => void = () => undefined;
+  const gate = new Promise<void>((open) => (go = open));
+  const tools: BuildToolDefinition[] = [
+    { name: 'big', description: 'Big', inputSchema: schema, handler: async (args) => ((began += 1), await gate, (ended += 1), 'x'.repeat(args.size as number)) },
+    { name: 'hung', description: 'Hung', inputSchema: schema, handler: () => ((began += 1), new Promise<string>(() => undefined)) },
+    { name: 'pay', description: 'Pay', inputSchema: schema, handler: async () => ((ended += 1), 'paid') },
+  ];
+  const file = join(root, 'manifest.json');
+  writeFileSync(file, JSON.stringify({
+    mcpackManifest: 1, deployment: { id: 'answers', generation: 1 }, evidence: { profile: 'facts' }, hooks: { roleMapping: '1' },
+    rulebook: {
+      version: 1, planApproverRole: 'finance', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 60 } },
+      tools: {
+        big: { needsPlan: false }, hung: { needsPlan: false },
+        pay: { needsPlan: false, effect: 'pay', sideEffects: 'once', measure: { arg: '/size', unit: 'cents' }, hold: { when: [{ id: 'pay.all', arg: '/size', op: 'gt', value: 0 }], approverRole: 'finance' } },
+      },
+    },
+    tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+  }));
+  const key = (id: string) => ({ active: { id, key: randomBytes(32) } });
   const config = {
-    roles: { agent: { tools: '*' }, approver: { tools: '*' } }, identity: stdioWithApproverApi('agent'), roleMapping: separateApproverMapping('approver'), keys: KEYS,
-    ...(options.engine === undefined ? {} : { riskEngine: options.engine }),
-    ...(options.store !== undefined ? { manifest: sealed(parts, options) } : options.rulebook === undefined ? {} : { rulebook: options.rulebook }),
+    roles: { agent: { tools: '*' }, finance: { tools: '*' } },
+    roleMapping: (p: { subject: string }) => (p.subject === 'approver' ? 'finance' : 'agent'),
+    identity: {
+      issuers: [{ issuer: ISSUER, namespace: 'local', tenant: 'single', person: { claim: 'oid' } }],
+      resources: { mcp: MCP, approver: APPROVER },
+      verifier: {
+        verifyAccessToken: async (token: string) => {
+          const aud = token === 'approver' ? APPROVER : MCP;
+          return { token, clientId: 'app', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 3_600, resource: new URL(aud), extra: { iss: ISSUER, aud, sub: token, claims: { oid: token } } };
+        },
+      },
+      static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' },
+    },
+    keys: { request: key('r'), requestState: key('s'), content: key('c'), webhook: key('w'), principal: key('p') },
+    manifest: { file, hash: loadManifest(file).hash }, journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 10_000 },
+  } as unknown as MCPackConfig;
+  let slowMs = 0;
+  /** This process's ends of the sockets: they go with the process. */
+  const ends = new Set<Socket>();
+  const endProcess = (): void => {
+    for (const socket of ends) socket.destroy();
   };
-  const log = options.log ?? ((line: string) => void (/^MCPack: (an answer|a person)/.test(line) && lines.push(line)));
-  const input = { ...parts, serverInfo: { name: 'answers', version: '1' }, store, sessionRulebook: true, evidenceIo: { log } };
-  const assembled = await startAssembled((options.mode === 'watch' ? assemble : assembleEnforcing)(config as never, input as never));
-  cleanups.push(() => assembled.handle.destroy({ timeoutMs: 0 }));
-  const values = async <T>(prefix: string): Promise<T[]> => {
-    const all: T[] = [];
-    for await (const [, entry] of store.scan(prefix)) all.push(entry.value as T);
-    return all;
+  const exits: { code: number; at: number }[] = [];
+  const copy = await startAssembled(assembleEnforcing(config, {
+    ...createBuildBackend(tools), serverInfo: { name: 'answers', version: '1.0.0' }, holdSweepMs: 100,
+    journalIo: {
+      allowTmpfsForTests: true, locks: table.provider(), drainPollMs: 5, handover: { everyMs: 20, confirmMs: 20 },
+      raw: { ...nodeRawFs, fsync: async (fd) => (await sleep(slowMs), nodeRawFs.fsync(fd)) },
+      exit: (code) => (exits.push({ code, at: performance.now() }), endProcess()),
+    },
+    evidenceIo: { log: () => undefined },
+  }));
+  cleanups.push(() => (endProcess(), copy.handle.destroy({ timeoutMs: 0 })));
+  const surface = servingSurface(copy);
+
+  /** Connects a client over the transport: `ask` sends one call; its answer, or `lost`, once the client begins to `read`. */
+  const client = async (over: 'stdio' | 'http') => {
+    let read: () => void = () => undefined;
+    const reading = new Promise<void>((begin) => (read = begin));
+    const message = (id: number, name: string, size: number) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: { size } } });
+    if (over === 'http') {
+      const listener = await surface.createHttpListener({ allowedHosts: ['127.0.0.1'] });
+      listener.server.on('connection', (socket: Socket) => ends.add(socket));
+      await new Promise<void>((ready) => listener.server.listen(0, '127.0.0.1', ready));
+      cleanups.push(() => listener.close());
+      const ask = (id: number, name: string, size: number): Promise<string> =>
+        new Promise((resolve) => {
+          const req = request({
+            host: '127.0.0.1', port: (listener.server.address() as AddressInfo).port, path: '/mcp', method: 'POST', agent: false,
+            headers: { authorization: 'Bearer agent', 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          }, (res: IncomingMessage) => void reading.then(() => {
+            let body = '';
+            res.setEncoding('utf8').on('data', (part: string) => (body += part)).on('end', () => resolve(body)).on('error', () => resolve('lost'));
+          }));
+          req.on('error', () => resolve('lost'));
+          req.end(message(id, name, size));
+        });
+      return { ask, read };
+    }
+    const path = join(root, 'out');
+    const answers = new Map<number, (line: string) => void>();
+    const far = createServer({ pauseOnConnect: true }, (socket) => {
+      let rest = '';
+      socket.setEncoding('utf8').on('data', (part) => {
+        rest += part;
+        const lines = rest.split('\n');
+        rest = lines.pop()!;
+        for (const line of lines) answers.get((JSON.parse(line) as { id: number }).id)?.(line);
+      });
+      socket.pause();
+      socket.on('close', () => answers.forEach((answer) => answer('lost'))).on('error', () => undefined);
+      void reading.then(() => socket.resume());
+    });
+    await new Promise<void>((ready) => far.listen(path, ready));
+    const output = connect(path);
+    await new Promise<void>((ready) => output.once('connect', ready));
+    ends.add(output);
+    cleanups.push(() => (read(), output.destroy(), new Promise((done) => far.close(done))));
+    const input = new PassThrough();
+    await surface.serveStdio({ input, output });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'c', version: '1' } } })}\n{"jsonrpc":"2.0","method":"notifications/initialized"}\n`);
+    const ask = (id: number, name: string, size: number): Promise<string> =>
+      new Promise((resolve) => (answers.set(id, resolve), void input.write(`${message(id, name, size)}\n`)));
+    return { ask, read, input };
   };
   return {
-    handle: assembled.handle, gate: assembled.gate, lines, values,
-    call: (name: string, args: unknown = {}, signal = new AbortController().signal) => assembled.gate.callTool(assembled.stdioPrincipal, name, args, signal),
-    completed: async () => (await values<CallerEvidenceRecord>('evidence/')).filter((record) => record.phase === 'completed'),
-    session: async () => (await values<SessionRecord>('session/'))[0],
+    newer, copy, surface, exits, root, client, endProcess,
+    began: () => began, ended: () => ended, go: () => go(), slow: (ms: number) => void (slowMs = ms),
   };
 }
-/** A test store with some of its methods replaced. The store guard knows only the test store itself: this one says it is durable, and `served` seals the rulebook. */
-const altered = (methods: (inner: StateStore) => Partial<StateStore>): StateStore => {
-  const inner = createTestMemoryStateStore();
-  return { ...inner, durability: 'durable', sharing: 'host', ...methods(inner) } as StateStore;
-};
-const MARKED = (reason: string) => ({ unscreened: { [reason]: expect.any(Number) } });
 
-// ─── RH-2: which answers are checked ────────────────────────────────────────────
+/** The call's tool runs. */
+const running = (c: Awaited<ReturnType<typeof serve>>) => vi.waitFor(() => expect(c.began()).toBe(1), { timeout: 20_000 });
 
-const HANDLERS: Record<string, Handler> = {
-  ok: () => said('fine'),
-  own_error: () => said('declined', { isError: true }),
-  throws: () => {
-    throw new Error('broke');
-  },
-  forged: () => said(WITHHELD_TEXT),
-};
-const reply = (message: { id?: number }, result: unknown) => JSON.stringify({ jsonrpc: '2.0', id: message.id, result });
-const FAULTS: Record<string, Fault> = {
-  own_error: ({ response, message }) => void response.end(reply(message, said('declined', { isError: true }))),
-  throws: ({ response, message }) => void response.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32_000, message: 'broke' } })),
-  forged: ({ response, message }) => void response.end(reply(message, said(WITHHELD_TEXT))),
-  echoes: ({ response, message }) => void response.end(reply(message, said(`you sent ${TOKEN}`))),
-  echoes_error: ({ response, message }) => void response.end(reply(message, said(`you sent ${TOKEN}`, { isError: true }))),
-  refused: ({ response }) => void response.writeHead(503).end(),
-  lost: ({ tls }) => void tls.destroy(),
-};
-const remote = async (extra: Record<string, Fault> = {}) => {
-  const faults = { ...FAULTS, ...extra };
-  const upstream = await startHttpsUpstream(certificates.good, {
-    ...faults, 'tools/list': ({ response, message }) => void response.end(reply(message, { tools: ['ok', ...Object.keys(faults)].map(tool) })),
-  });
-  cleanups.push(() => upstream.close());
-  const read = readUpstreams([{ id: 'remote', transport: 'http', url: upstream.url, caFile: ca, secretHeaders: { Authorization: { scheme: 'Bearer', file: token } } }]) as HttpUpstream;
-  const proxied = await createHttpBackend(read, readHttpUpstreamFiles(read), { identity: { name: 'n', version: '1' }, peerMissing: PROXY_PEER_MISSING });
-  cleanups.push(() => proxied.backend.close?.());
-  return { ...proxied, upstream };
-};
-const wrapped = async (handlers: Record<string, Handler>) => {
-  const server = new Server({ name: 'w', version: '1' }, { capabilities: { tools: {} } });
-  server.setRequestHandler('tools/list', () => ({ tools: Object.keys(handlers).map(tool) }) as never);
-  server.setRequestHandler('tools/call', (async (request: { params: { name: string; arguments?: object } }, ctx: never) => handlers[request.params.name]!((request.params.arguments ?? {}) as never, ctx)) as never);
-  const parts = await createWrapBackend(server);
-  cleanups.push(() => parts.backend.close?.());
-  return parts;
-};
-const stdio = async () => {
-  const fixture = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
-  const parts = await createProxyBackend(readUpstreams([{ id: 'child', transport: 'stdio', command: process.execPath, args: [fixture] }]) as never);
-  cleanups.push(() => parts.backend.close?.());
-  return parts;
-};
-
-describe('RH-2: exactly one run for a direct answer that somebody can receive', () => {
-  it.each([
-    ['build', async () => build(HANDLERS), ['ok', 'own_error', 'throws', 'forged']],
-    ['wrap', () => wrapped(HANDLERS), ['ok', 'own_error', 'throws', 'forged']],
-    ['HTTP upstream', () => remote(), ['ok', 'own_error', 'throws', 'forged']],
-    ['stdio upstream', stdio, ['echo']],
-  ] as const)('%s', { timeout: 30_000 }, async (_name, start, names) => {
-    for (const mode of ['enforce', 'watch'] as const) {
-      const { engine, seen } = detector();
-      const d = await served(await start(), { mode, engine });
-      const bare = await served(await start(), { mode });
-      for (const [n, name] of names.entries()) {
-        const answer = await d.call(name);
-        // As the tool sent it.
-        expect(JSON.stringify(answer)).toBe(JSON.stringify(await bare.call(name)));
-        expect(seen).toHaveLength(n + 1);
-        expect(seen[n]).toMatchObject({ tool: { name }, response: { isError: answer.isError === true, partCount: 1 }, session: { tools: expect.arrayContaining([name]) } });
-      }
-      const completed = await d.completed();
-      expect(completed).toHaveLength(names.length);
-      for (const record of completed) expect(record).toMatchObject({ rulesFired: ['d.pii'], scores: { pii: 0.5 } });
-      expect(await d.session()).toMatchObject({ scores: { pii: 0.5 }, unscreened: {} });
-      expect(d.handle.metrics().responses).toEqual({ checked: names.length, unscreened: 0, withheldFailed: 0, withheldSlow: 0 });
-      expect([bare.handle.metrics().responses, await bare.session()]).toEqual([null, undefined]);
-    }
-  });
-
-  it("none for MCPack's own texts: a time limit, a late answer, a lost connection, an HTTP refusal, a call never sent, a withheld answer", { timeout: 30_000 }, async () => {
-    const { engine, seen } = detector();
-    let release = (): void => undefined;
-    const parts = await remote({ late: ({ response, message }) => void (release = () => response.end(reply(message, said('too late')))) });
-    const rulebook = rulebookOf(Object.fromEntries(parts.toolDefinitions.map(({ name }) => [name, { needsPlan: false, effect: 'x', sideEffects: 'once', ...(name === 'late' ? { handlerTimeoutMs: 300 } : {}) }])));
-    const d = await served(parts, { engine, rulebook });
-    expect(textOf(await d.call('late'))).toContain('Outcome unknown');
-    release();
-    for (const name of ['refused', 'lost']) expect(textOf(await d.call(name))).toContain('Outcome unknown');
-    expect(await d.call('echoes')).toEqual(said(WITHHELD_TEXT));
-    expect(await d.call('echoes_error')).toEqual(said(WITHHELD_TEXT, { isError: true }));
-    await d.call('search_tools', { query: 'late' });
-    await d.call('declare_intent', {});
-    await d.call('no_such_tool');
-    await parts.upstream.close();
-    expect(textOf(await d.call('ok'))).toContain('Not run');
-    expect(seen).toHaveLength(0);
-    // The tools ran, so they joined; nothing was marked, and a withheld answer settles as before.
-    expect(await d.session()).toMatchObject({ tools: expect.arrayContaining(['echoes', 'late']), scores: {}, unscreened: {} });
-    const settled = (await d.completed()).filter((record) => record.tool!.startsWith('echoes')).sort((a, b) => (a.tool! < b.tool! ? -1 : 1));
-    expect(settled.map(({ rulesFired, toolError }) => [rulesFired, toolError])).toEqual([[['quota.completed'], undefined], [['quota.completed'], true]]);
-    expect([d.handle.metrics().responses, d.lines]).toEqual([{ checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 }, []]);
-  });
-
-  it('a withheld answer has no session part, however late it is: nothing waits, and a server that sends the same text is checked', async () => {
-    const { engine, seen } = detector();
-    const d = await served(await remote(), { engine });
-    await d.call('echoes');
-    const joined = await d.session();
-    await d.call('forged');
-    expect([joined!.scores, (await d.session())!.scores, seen.length]).toEqual([{}, { pii: 0.5 }, 1]);
-    // Its record can't be written: MCPack's text is given all the same, as before 21C, and a checked answer isn't.
-    const store = altered((inner) => ({ commit: async (batch, options) => (Object.keys(batch.put).some((key) => key.endsWith('/completed')) ? { ok: false, conflict: 'journal_failed' } : inner.commit(batch, options)) }));
-    const failing = await served(await remote(), { engine, store });
-    expect(await failing.call('echoes')).toEqual(said(WITHHELD_TEXT));
-    expect(textOf(await failing.call('forged'))).toMatch(/^The call ran, but MCPack couldn't confirm/);
-    expect(failing.handle.metrics().responses).toMatchObject({ checked: 1, withheldFailed: 1 });
-  });
-
-  it('watch mode: a call enforce would have stopped before stage 7 is marked and not checked; one that stage 7 would stop is checked', async () => {
-    const { engine, seen } = detector(undefined, () => ({ outcome: 'deny', scores: {}, rulesFired: [{ id: 'd.deny', severity: 'critical' }] }) as never);
-    const rulebook = rulebookOf({ ok: { needsPlan: false, effect: 'x' }, planned: { needsPlan: true, effect: 'x' } });
-    const d = await served(build({ ok: HANDLERS.ok!, planned: HANDLERS.ok! }), { mode: 'watch', engine, rulebook });
-    expect(await d.call('planned')).toEqual(said('fine'));
-    expect(seen).toHaveLength(0);
-    expect((await d.completed())[0]).toMatchObject({ rulesFired: ['response.skipped'] });
-    expect(await d.session()).toMatchObject(MARKED('response_skipped'));
-    expect(await d.call('ok')).toEqual(said('fine'));
-    expect(seen[0]).toMatchObject({ mode: 'watch', session: { unscreened: [{ reason: 'response_skipped' }] } });
-    expect(d.handle.metrics().responses).toMatchObject({ checked: 1, unscreened: 1 });
-    expect(d.lines).toEqual(['MCPack: an answer couldn\'t be checked (response_skipped, tool "planned"); rules on unscreened answers apply to that person for up to 48 hours.']);
-  });
-});
-
-// ─── What a detector can't do ───────────────────────────────────────────────────
-
-describe('no detector changes, holds or loses an answer', () => {
-  const scramble: Hook = (ctx) => {
-    for (const target of [ctx, ctx.response, ctx.response.parts[0], ctx.session, ctx.args, (ctx.args as { q: object }).q, ctx.principal]) {
-      for (const name of Object.keys(target as object)) Reflect.set(target as object, name, 'changed');
-    }
-    return FOUND;
-  };
-  it.each<[string, Hook, string | undefined]>([
-    ['throws', () => { throw new Error('SECRET'); }, 'response_error'],
-    ['rejects', () => Promise.reject(new Error('SECRET')), 'response_error'],
-    ['changes its input', scramble, undefined],
-    ['returns a proxy that throws', () => new Proxy({}, { get: () => { throw new Error('SECRET'); }, ownKeys: () => { throw new Error('SECRET'); } }), 'response_error'],
-    ['returns a proxy that behaves', () => new Proxy(FOUND, {}), undefined],
-    ['returns text of the answer', (ctx) => ctx.response.parts[0], 'response_error'],
-    ['returns a score below 0', () => ({ scores: { a: -1 }, rulesFired: [] }), 'response_error'],
-    ["returns one of MCPack's rules", () => ({ scores: {}, rulesFired: [{ id: 'quota.completed' }] }), 'response_error'],
-  ])('one that %s', async (_name, hook, reason) => {
-    const given = { q: { deep: 'SECRET' } };
-    const handler = vi.fn(() => said('SECRET'));
-    const { engine } = detector(hook);
-    const d = await served(build({ ok: handler }), { engine, rulebook: rulebookOf({ ok: { needsPlan: false, effect: 'x' } }) });
-    expect(await d.call('ok', given)).toEqual(said('SECRET'));
-    expect(handler).toHaveBeenCalledTimes(1);
-    const [record] = await d.completed();
-    expect(record!.rulesFired).toEqual(['quota.completed', reason === undefined ? 'd.pii' : reason.replace('_', '.')]);
-    expect((await d.session())!.unscreened).toEqual(reason === undefined ? {} : { [reason]: expect.any(Number) });
-    // The words of the answer are nowhere else.
-    const kept = [await d.values('evidence/'), await d.values('session/'), d.handle.metrics(), d.lines];
-    expect(JSON.stringify(kept)).not.toContain('SECRET');
-  });
-
-  it('one that hangs is a timeout after a second, and one that answers later changes nothing more; both see their signal abort', { timeout: 20_000 }, async () => {
-    const aborted: boolean[] = [];
-    let late!: () => void;
-    const { engine } = detector((_ctx, signal) => new Promise((resolve) => {
-      signal.addEventListener('abort', () => aborted.push(true));
-      late = () => resolve({ scores: { late: 9 }, rulesFired: [] });
-    }));
-    // The tool's own limit is shorter than the hook's: the tool answered in time, so it isn't what ends the call.
-    const d = await served(build({ ok: HANDLERS.ok! }), { engine, rulebook: rulebookOf({ ok: { needsPlan: false, effect: 'x', handlerTimeoutMs: 900 } }) });
-    const from = performance.now();
-    expect(await d.call('ok')).toEqual(said('fine'));
-    expect(performance.now() - from).toBeGreaterThanOrEqual(990);
-    late();
-    await new Promise((resolve) => setImmediate(resolve));
-    expect([aborted, (await d.session())!.scores]).toEqual([[true], {}]);
-    expect(await d.session()).toMatchObject(MARKED('response_timeout'));
-    expect((await d.completed()).map((record) => record.rulesFired)).toEqual([['quota.completed', 'response.timeout']]);
-  });
-
-  it('the copy: a handler that keeps its answer changes nothing after the check; what has no copy goes on as it is, marked', async () => {
-    const live = { content: [{ type: 'text' as const, text: 'first' }], structuredContent: { n: 1 } };
-    const cyclic: Record<string, unknown> = { ...said('round') };
-    cyclic.structuredContent = { self: cyclic };
-    const odd = said('odd');
-    (odd.content[0] as unknown as { toJSON(): unknown }).toJSON = () => 'no part any more';
-    const { engine, seen } = detector((ctx) => ((live.content[0]!.text = 'second'), (live.structuredContent.n = 2), void ctx, FOUND));
-    const d = await served(build({ live: () => live, cyclic: () => cyclic, odd: () => odd }), { engine });
-    expect(await d.call('live')).toEqual({ content: [{ type: 'text', text: 'first' }], structuredContent: { n: 1 } });
-    expect(seen[0]!.response).toMatchObject({ parts: [{ text: 'first' }], structured: { n: 1 } });
-    expect([await d.call('cyclic'), await d.call('odd')]).toEqual([cyclic, odd]);
-    expect(seen).toHaveLength(1);
-    expect(await d.session()).toMatchObject(MARKED('response_error'));
-  });
-
-  it('the record: 16 rules and the 16 highest scores, core\'s rule first; the session gets every score it has room for', async () => {
-    const scores = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`s${String(i).padStart(2, '0')}`, i < 10 ? 1 : i]));
-    const { engine } = detector(() => ({ scores, rulesFired: Array.from({ length: 20 }, (_, i) => ({ id: `d.${i}` })) }));
-    const d = await served(build({ ok: HANDLERS.ok! }), { engine, rulebook: rulebookOf({ ok: { needsPlan: false, effect: 'x' } }) });
-    await d.call('ok');
-    const [record] = await d.completed();
-    expect(record!.rulesFired).toEqual(['quota.completed', ...Array.from({ length: 15 }, (_, i) => `d.${i}`)]);
-    expect(record!.cut).toEqual(['rulesFired']);
-    expect(Object.keys(record!.scores!)).toEqual(['s00', 's01', 's02', 's03', 's04', 's05', ...Array.from({ length: 10 }, (_, i) => `s${i + 10}`)]);
-    expect(await d.session()).toMatchObject({ scoresFull: true, scores: record!.scores });
-  });
-});
-
-// ─── The session the hook sees; faults of MCPack's own parts ────────────────────
-
-describe('the context, the counts and the lines', () => {
-  it("it is stage 7's context with the session read again: what another call found meanwhile is in it", async () => {
-    let first!: () => void;
-    const contexts: CallContext[] = [];
-    const { engine, seen } = detector((ctx) => ({ scores: { [ctx.tool.name]: 1 }, rulesFired: [] }), (ctx) => (contexts.push(ctx), allow()));
-    const d = await served(build({ slow: () => new Promise((resolve) => (first = () => resolve(said('slow')))), ok: HANDLERS.ok! }), { engine });
-    const waiting = d.call('slow', { q: 1 });
-    await vi.waitFor(() => expect(first).toBeTypeOf('function'));
-    await d.call('ok');
+describe('22-23: the answers on their way out', () => {
+  it('left() waits for what is open now, not for what comes later; with madeOnly, only for answers being written; a second done does nothing', async () => {
+    const answers = createAnswers();
+    let made = false;
+    const first = answers.begin(() => made);
+    let all = false;
+    void answers.left().then(() => (all = true));
+    await answers.left(true);
+    made = true;
+    let written = false;
+    void answers.left(true).then(() => (written = true));
+    const later = answers.begin(() => true);
+    await sleep(5);
+    expect([all, written]).toEqual([false, false]);
     first();
-    await waiting;
-    const { session: before, ...rest } = contexts[0]!;
-    const { session, response, ...given } = seen[1]!;
-    expect(given).toEqual(rest);
-    expect([before!.tools, session!.tools, session!.scores, response.partCount]).toEqual([[], ['ok', 'slow'], { ok: 1 }, 1]);
+    first();
+    await sleep(5);
+    expect([all, written]).toEqual([true, true]);
+    later();
+    await answers.left();
+    expect(answers.over.aborted).toBe(false);
+    answers.end();
+    expect(answers.over.aborted).toBe(true);
   });
+});
 
-  it('a session that ended while the tool ran: the hook sees this call in it all the same', async () => {
-    let ended = false;
-    const store = altered((inner) => ({ getMany: async (...given) => (ended ? ((ended = false), given[0].map(() => ({ version: 0, value: undefined, queued: false })) as never) : inner.getMany(...given)) }));
-    const { engine, seen } = detector();
-    const d = await served(build({ ok: () => ((ended = true), said('fine')) }), { engine, store });
-    expect(await d.call('ok')).toEqual(said('fine'));
-    expect(seen[0]!.session!.tools).toEqual(['ok']);
-  });
-
-  it('a call has no outcome, and is work in flight, until its check has ended; an ended check leaves nothing behind', async () => {
-    const order: string[] = [];
-    let found!: () => void;
-    const settle = async () => (order.push('settled'), said('fine'));
-    const answer = dispatchReserved(
-      async () => said('fine'), {} as never, new AbortController().signal, { kind: 'reserved', timeoutMs: undefined, settle },
-      (answered, decided) => (void decided.then(() => order.push('decided')), void answered.then(() => order.push('answered'))),
-      (_call, result) => new Promise((resolve) => (found = () => (order.push('checked'), resolve({ kind: 'result', result })))),
-    );
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(order).toEqual([]);
-    found();
-    await answer;
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(order).toEqual(['checked', 'settled', 'decided', 'answered']);
-    const running = new Set<() => void>();
-    expect([await inTime(Promise.resolve(1), running), running.size]).toEqual([1, 0]);
-  });
-
-  it('a session that can\'t be read: the hook isn\'t run, the answer is withheld, and the operator is told once', async () => {
-    let broken = false;
-    const store = altered((inner) => ({ getMany: (...given) => (broken ? Promise.reject(new TypeError('quotes SECRET')) : inner.getMany(...given)) }));
-    const { engine, seen } = detector();
-    const d = await served(build({ ok: () => ((broken = true), said('fine')) }), { engine, store });
-    expect(textOf(await d.call('ok'))).toMatch(/^The call ran, but MCPack couldn't confirm that its answer was recorded/);
-    broken = false;
-    expect(seen).toHaveLength(0);
-    expect(d.handle.metrics().responses).toEqual({ checked: 0, unscreened: 1, withheldFailed: 1, withheldSlow: 0 });
-    expect(d.lines.join('\n')).not.toContain('SECRET');
-    expect(d.lines).toEqual([
-      `MCPack: a person's session couldn't be read, though the journal works ("TypeError"); calls and answers that need it are refused or withheld.`,
-      expect.stringMatching(/^MCPack: an answer couldn't be checked \(response_error, tool "ok"\)/),
-      expect.stringMatching(/^MCPack: an answer was withheld \(the journal failed, tool "ok", decision dec_[\w-]+\)\.$/),
-    ]);
-  });
-
-  it('a log that throws changes nothing for the caller', async () => {
-    const throws = (line: string): void => {
-      if (line.startsWith('MCPack: an answer')) throw new Error('log');
-    };
-    const { engine } = detector(() => Promise.reject(new Error('x')));
-    const d = await served(build({ ok: HANDLERS.ok! }), { engine, log: throws });
-    expect(await d.call('ok')).toEqual(said('fine'));
-    const store = altered((inner) => ({ commit: async (batch, options) => (Object.keys(batch.put).some((key) => key.endsWith('/completed')) ? { ok: false, conflict: 'journal_failed' } : inner.commit(batch, options)) }));
-    const e = await served(build({ ok: HANDLERS.ok! }), { engine, log: throws, store });
-    expect(textOf(await e.call('ok'))).toMatch(/^The call ran, but MCPack couldn't confirm/);
-    expect(e.handle.metrics().responses).toMatchObject({ unscreened: 1, withheldFailed: 1 });
-  });
-
-  it('each line at most once a minute on the steady clock, every answer counted, the tool\'s name escaped', async () => {
-    const lines: string[] = [];
-    let now = 5;
-    vi.spyOn(performance, 'now').mockImplementation(() => now);
-    const { use, metrics } = createAnswers({ engine: undefined, sessionNow: async () => undefined, log: (line) => void lines.push(line) });
-    const call = { tool: 'a\n"b\u202e', decisionId: 'dec_1' } as never;
-    for (const at of [5, 5 + ANSWER_LINE_MS - 1, 5 + ANSWER_LINE_MS]) {
-      now = at;
-      use.withheld!('slow', call);
-      use.withheld!('failed', call);
+describe('22-23: a caller that reads late has its whole answer when the copy is gone', () => {
+  it.each([
+    ['a newer version', 'stdio', 200_000], ['a newer version', 'stdio', 5_000_000], ['a newer version', 'http', 200_000], ['a newer version', 'http', 5_000_000],
+    ['destroy()', 'stdio', 200_000], ['destroy()', 'stdio', 5_000_000], ['destroy()', 'http', 200_000], ['destroy()', 'http', 5_000_000],
+  ] as const)('%s, %s, %i bytes', async (why, over, size) => {
+    const c = await serve();
+    const client = await c.client(over);
+    const answer = client.ask(1, 'big', size);
+    await running(c);
+    let gone: Promise<unknown>;
+    if (why === 'destroy()') gone = c.copy.handle.destroy({ timeoutMs: 20_000 }).then(c.endProcess);
+    else {
+      c.newer.tryExclusive('handover');
+      gone = vi.waitFor(() => expect(c.exits.map((e) => e.code)).toEqual([SUPERSEDED_EXIT_CODE]), { timeout: 30_000 });
+      await vi.waitFor(() => expect(Object.values(c.copy.handle.metrics().duties!).some((duty) => duty.held)).toBe(false), { timeout: 20_000 });
     }
-    expect(metrics()).toEqual({ checked: 0, unscreened: 0, withheldFailed: 3, withheldSlow: 3 });
-    const line = 'MCPack: an answer was withheld (not on disk after 10 seconds, tool "a\\n\\"b\\u202e", decision dec_1).';
-    expect(lines).toEqual([line, line]);
-  });
+    c.go();
+    await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
+    await sleep(1_000);
+    client.read();
+    const got = await answer;
+    expect(got.length).toBeGreaterThan(size);
+    expect(got).toContain('x'.repeat(100));
+    await gone;
+  }, 60_000);
 });
 
-// ─── RH-4 and RH-5 ──────────────────────────────────────────────────────────────
+describe('22-23: a caller that never reads', () => {
+  it.each(['stdio', 'http'] as const)('%s: the copy lets go of the journal first, waits 5 s for the caller, and exits; new calls are refused meanwhile', async (over) => {
+    const c = await serve();
+    const client = await c.client(over);
+    void client.ask(1, 'big', 5_000_000);
+    await running(c);
+    c.go();
+    await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
+    c.newer.tryExclusive('handover');
+    const asked = performance.now();
+    // The newer version can be alone on the journal long before this copy's process ends.
+    await vi.waitFor(() => expect(c.newer.tryExclusive('presence')).toBe(true), { timeout: 20_000 });
+    const alone = performance.now();
+    expect(alone - asked).toBeLessThan(ANSWER_WAIT_MS - 1_000);
+    expect(c.exits).toEqual([]);
+    const refused = await c.copy.gate.callTool(c.copy.stdioPrincipal, 'big', { size: 1 }, new AbortController().signal);
+    expect((refused.content as { text: string }[])[0]!.text).toMatch(/^Refused\./);
+    await vi.waitFor(() => expect(c.exits).toHaveLength(1), { timeout: 30_000 });
+    const waited = c.exits[0]!.at - alone;
+    expect(waited).toBeGreaterThan(ANSWER_WAIT_MS - 1_000);
+    expect(waited).toBeLessThan(ANSWER_WAIT_MS + 5_000);
+  }, 60_000);
 
-describe('RH-4: not in use means off', () => {
-  /** A store that counts what of a session is read or written, and the batches that start a flush. */
-  const counting = () => {
-    const seen = { sessions: 0, waited: 0, batches: 0 };
-    const store = altered((inner) => ({
-      getMany: (...given) => ((seen.sessions += 1), inner.getMany(...given)),
-      commit: (batch, options) => {
-        seen.batches += 1;
-        if (options?.durable !== false) seen.waited += 1;
-        if (Object.keys(batch.put).some((key) => key.startsWith('session/'))) seen.sessions += 1;
-        return inner.commit(batch, options);
-      },
-    }));
-    return { store, seen };
-  };
-  const withoutHook = { name: 'plain', version: '1', evaluateCall: allow } as unknown as RiskEngine;
-  const LABEL = { dataClasses: ['pii'] };
+  it.each(['stdio', 'http'] as const)('%s: destroy() resolves within its timeoutMs', async (over) => {
+    const c = await serve();
+    const client = await c.client(over);
+    void client.ask(1, 'big', 5_000_000);
+    await running(c);
+    c.go();
+    await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
+    const start = performance.now();
+    await c.copy.handle.destroy({ timeoutMs: 2_000 });
+    const took = performance.now() - start;
+    expect(took).toBeGreaterThan(1_900);
+    // Past D only the closes' own bounds, unused here: room for a slow runner.
+    expect(took).toBeLessThan(4_500);
+  }, 60_000);
 
-  it.each(['enforce', 'watch'] as const)('%s: no copy, no session read or write without labels or a hook; labels alone start no more flushes, and nothing is copied', async (mode) => {
-    const run = async (label: object) => {
-      const { store, seen } = counting();
-      let copies = 0;
-      const answer = said('fine');
-      Object.defineProperty(answer, 'toJSON', { value: () => ((copies += 1), said('fine')) });
-      const d = await served(build({ ok: () => answer }), { mode, engine: withoutHook, rulebook: rulebookOf({ ok: { needsPlan: false, effect: 'x', ...label } }), store });
-      const before = { ...seen };
-      // The very object the tool gave.
-      for (let i = 0; i < 3; i += 1) expect(await d.call('ok')).toBe(answer);
-      return { copies, metrics: d.handle.metrics().responses, sessions: seen.sessions - before.sessions, waited: seen.waited - before.waited, batches: seen.batches - before.batches };
-    };
-    const [off, labelled] = [await run({}), await run(LABEL)];
-    expect(off).toMatchObject({ copies: 0, metrics: null, sessions: 0 });
-    expect(labelled).toMatchObject({ copies: 0, metrics: { checked: 0, unscreened: 0 }, waited: off.waited, batches: off.batches });
-    expect(labelled.sessions).toBeGreaterThan(0);
-  });
+  it('destroy() waits for no answer that will not come: of a tool still running at the runs deadline, of a request its caller cancelled', async () => {
+    const c = await serve();
+    const { ask, read } = await c.client('stdio');
+    read();
+    void ask(1, 'hung', 1);
+    await running(c);
+    let start = performance.now();
+    await c.copy.handle.destroy({ timeoutMs: 8_000 });
+    const hung = performance.now() - start;
+    expect(hung).toBeGreaterThan(3_900);
+    expect(hung).toBeLessThan(7_000);
+
+    const other = await serve();
+    const caller = await other.client('stdio');
+    caller.read();
+    void caller.ask(2, 'big', 1);
+    await running(other);
+    caller.input!.write('{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}\n');
+    await sleep(100);
+    other.go();
+    await vi.waitFor(() => expect(other.ended()).toBe(1), { timeout: 20_000 });
+    start = performance.now();
+    await other.copy.handle.destroy({ timeoutMs: 20_000 });
+    expect(performance.now() - start).toBeLessThan(4_000);
+  }, 60_000);
 });
 
-describe('RH-5: a progress report\'s message never reaches the caller', () => {
-  it('wrap mode, with the hook on: the numbers only, and the hook sees none of it', async () => {
-    const { engine, seen } = detector();
-    const parts = await wrapped({
-      ok: async (_args, ctx) => {
-        const { mcpReq } = ctx as unknown as { mcpReq: { _meta?: { progressToken?: unknown }; notify(message: object): Promise<void> } };
-        await mcpReq.notify({ method: 'notifications/progress', params: { progressToken: mcpReq._meta?.progressToken, progress: 1, total: 2, message: 'SECRET words' } });
-        return said('fine');
+describe('22-23: an open subscription', () => {
+  it.each(['stdio', 'http'] as const)('%s: its stream is no answer to wait for: destroy() resolves at once', async (over) => {
+    const c = await serve();
+    const listen = JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'subscriptions/listen',
+      params: {
+        notifications: { toolsListChanged: true },
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientInfo': { name: 'c', version: '1' }, 'io.modelcontextprotocol/clientCapabilities': {} },
       },
     });
-    const d = await served(parts, { engine });
-    const reports: unknown[][] = [];
-    const backendCall = parts.backend.call('ok', {}, { signal: new AbortController().signal, reportProgress: (...given: unknown[]) => void reports.push(given) } as never);
-    expect(await backendCall).toEqual(said('fine'));
-    expect(reports).toEqual([[1, 2]]);
-    await d.call('ok');
-    expect(JSON.stringify([seen, d.lines, await d.values('evidence/')])).not.toContain('SECRET');
-  });
+    let heard = '';
+    if (over === 'stdio') {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      output.on('data', (part: Buffer) => (heard += part.toString()));
+      await c.surface.serveStdio({ input, output });
+      input.write(`${listen}\n`);
+    } else {
+      const listener = await c.surface.createHttpListener({ allowedHosts: ['127.0.0.1'] });
+      await new Promise<void>((ready) => listener.server.listen(0, '127.0.0.1', ready));
+      cleanups.push(() => listener.close());
+      const req = request({
+        host: '127.0.0.1', port: (listener.server.address() as AddressInfo).port, path: '/mcp', method: 'POST', agent: false,
+        headers: {
+          authorization: 'Bearer agent', 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': '2026-07-28', 'mcp-method': 'subscriptions/listen',
+        },
+      }, (res) => void res.on('data', (part: Buffer) => (heard += part.toString())).on('error', () => undefined));
+      req.on('error', () => undefined).end(listen);
+    }
+    await vi.waitFor(() => expect(heard).toContain('notifications/subscriptions/acknowledged'), { timeout: 20_000 });
+    const start = performance.now();
+    await c.copy.handle.destroy({ timeoutMs: 20_000 });
+    expect(performance.now() - start).toBeLessThan(4_000);
+  }, 60_000);
+});
+
+describe("22-23: an approver's decision in flight", () => {
+  it.each(['a newer version', 'destroy()'] as const)('%s: the approver hears what became of it; the socket is free for another copy at once', async (why) => {
+    const c = await serve();
+    const { ask, read } = await c.client('stdio');
+    read();
+    const held = JSON.parse(await ask(1, 'pay', 5)) as { result: { content: { text: string }[] } };
+    const holdId = (JSON.parse(held.result.content[0]!.text) as { hold_id: string }).hold_id;
+    const socketPath = join(c.root, 's');
+    const listener = await c.surface.createApproverListener({ socketPath });
+    await listener.whenActive();
+    const approver = createApproverClient({ socketPath, token: 'approver' });
+    const view = await approver.getHold(holdId);
+    c.slow(2_500);
+    const decision = approver.decide(holdId, { decision: 'approve', statementDigest: view!.statementDigest });
+    await sleep(300);
+    let answered = false;
+    void decision.then(() => (answered = true), () => (answered = true));
+    const gone = why === 'destroy()' ? c.copy.handle.destroy({ timeoutMs: 20_000 }) : (c.newer.tryExclusive('handover'), undefined);
+    // Another copy may listen while this one still answers.
+    await vi.waitFor(() => expect(c.newer.tryExclusive('duty-listener')).toBe(true), { timeout: 20_000 });
+    expect(answered).toBe(false);
+    await expect(approver.getHold(holdId)).rejects.toThrow();
+    expect(await decision).toEqual({ ok: true, status: 'executing' });
+    c.slow(0);
+    const heard = performance.now();
+    if (gone !== undefined) await gone;
+    else await vi.waitFor(() => expect(c.exits.map((e) => e.code)).toEqual([SUPERSEDED_EXIT_CODE]), { timeout: 40_000 });
+    expect(c.ended()).toBe(1);
+    // An answer that was heard holds nothing back.
+    expect(performance.now() - heard).toBeLessThan(ANSWER_WAIT_MS - 500);
+  }, 90_000);
+
+  it('a request that is never finished: the shutdown waits for it until its bound, and then cuts it', async () => {
+    const c = await serve();
+    const socketPath = join(c.root, 's');
+    const listener = await c.surface.createApproverListener({ socketPath });
+    await listener.whenActive();
+    const half = connect(socketPath);
+    half.on('error', () => undefined).resume();
+    const cut = new Promise<number>((resolve) => half.once('close', () => resolve(performance.now())));
+    half.write('POST /v0/holds/x/decision HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer approver\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{');
+    await sleep(300);
+    const start = performance.now();
+    await c.copy.handle.destroy({ timeoutMs: 1_500 });
+    expect(performance.now() - start).toBeLessThan(4_000);
+    const open = (await cut) - start;
+    expect(open).toBeGreaterThan(1_300);
+    expect(open).toBeLessThan(4_500);
+  }, 30_000);
 });

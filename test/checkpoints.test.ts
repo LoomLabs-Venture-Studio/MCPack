@@ -204,7 +204,7 @@ async function deployment(options: { generation?: number; keys?: DeploymentKeysC
         defaultRole: 'agent',
         keys,
         manifest: manifestOf(over.generation ?? options.generation ?? 1),
-        journal: { dir: journalDir, fsyncProbe: 'off' },
+        journal: { dir: journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
       const input = {
@@ -838,6 +838,93 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     await vi.waitFor(() => expect(error).toHaveBeenCalledTimes(1));
     await c.close();
   });
+
+  /** The file sink of `dir`; while `disk.failing`, each flush of its checkpoint file fails. */
+  const failingCheckpoints = (dir: string): { readonly sink: EvidenceSink; readonly disk: { failing: boolean } } => {
+    const disk = { failing: false };
+    const io: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      open: async (path, flags, mode) => {
+        const handle = await fsp.open(path, flags, mode);
+        const sync = async (): Promise<void> => {
+          if (disk.failing) throw new Error('EIO: i/o error, fsync');
+          await handle.sync();
+        };
+        return path.endsWith(CHECKPOINTS_FILE) ? new Proxy(handle, { get: (target, name) => (name === 'sync' ? sync : Reflect.get(target, name, target)) }) : handle;
+      },
+    };
+    return { sink: createFileEvidenceSink({ dir }, io), disk };
+  };
+
+  it('a flush of checkpoints.jsonl that failed: this copy adds none until it is restarted, one line on stderr says so, and evidence goes on', async () => {
+    const d = await deployment();
+    const dir = join(d.journalDir, '..', 'evidence');
+    const { sink, disk } = failingCheckpoints(dir);
+    const logs: string[] = [];
+    const started = await d.start({ evidence: { sink, checkpointIntervalMs: 1000 }, io: { log: (line) => logs.push(line) } });
+    const file = join(dir, CHECKPOINTS_FILE);
+    const metrics = () => started.handle.metrics().evidence!;
+    disk.failing = true;
+    await ping(started);
+    await vi.waitFor(() => expect(metrics().checkpointFailures).toBe(1), { timeout: 30_000, interval: 10 });
+    // The disk is well again, and the next append comes: it is refused all the same.
+    disk.failing = false;
+    const left = readFileSync(file, 'utf8');
+    await ping(started);
+    await drained(started);
+    await vi.waitFor(() => expect(metrics().checkpointFailures).toBeGreaterThanOrEqual(3), { timeout: 30_000, interval: 10 });
+    expect(readFileSync(file, 'utf8')).toBe(left);
+    const said = logs.filter((line) => line.includes('checkpoint'));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain(`MCPack: warning: a flush of the checkpoint file ${file} failed (EIO: i/o error, fsync), so its last lines may not be on disk. This copy adds no more checkpoints until it is restarted: unless another copy adds them, new records have none.`);
+    await stop(started);
+    // A new process goes on from the line that is there.
+    const { checkpoints } = parseCheckpointsFile(left) as { checkpoints: readonly Checkpoint[] };
+    const again = await d.start({ evidence: { sink: fileEvidenceSink({ dir }), checkpointIntervalMs: 1000 } });
+    expect(metrics().lastCheckpointSeq).toBeLessThan(checkpoints.at(-1)!.seq);
+    await ping(again);
+    await vi.waitFor(() => {
+      const after = parseCheckpointsFile(readFileSync(file, 'utf8')) as { checkpoints: readonly Checkpoint[] };
+      expect(after.checkpoints.length).toBeGreaterThan(checkpoints.length);
+    }, { timeout: 30_000, interval: 10 });
+    await stop(again);
+  }, 60_000);
+
+  it("a copy whose flush of checkpoints.jsonl failed runs on past journal.kept's deadline: the alarm_gap follows the file's last line, and the next start goes on", async () => {
+    const d = await deployment();
+    const { sink, disk } = failingCheckpoints(join(d.journalDir, '..', 'evidence'));
+    let ahead = 0;
+    const evidence = { sink, checkpointIntervalMs: 1000 };
+    const journal = { wall: () => Date.now() + ahead, compactionTimers: false };
+    const started = await d.start({ evidence, journal });
+    const metrics = () => started.handle.metrics();
+    disk.failing = true;
+    await ping(started);
+    await vi.waitFor(() => expect(metrics().evidence!.checkpointFailures).toBeGreaterThan(0), { timeout: 30_000, interval: 10 });
+    disk.failing = false;
+    const last = (await sink.checkpoints!.latest(signal()).catch(() => null))?.seq;
+    await ping(started);
+    await drained(started);
+    const store = started.journal!.store()!;
+    const anchoredSeq = metrics().evidence!.lastCheckpointSeq;
+    expect(await store.compact({ eventsFloor: Number.MAX_SAFE_INTEGER, checkpoints: true, anchoredSeq, fence: {} })).toMatchObject({ done: true });
+    await vi.waitFor(() => expect(metrics().duties!.compaction.held).toBe(true), { timeout: 30_000, interval: 10 });
+    await drained(started);
+    const kept = join(d.journalDir, 'journal.kept');
+    expect(existsSync(kept)).toBe(true);
+    ahead = 25 * 3_600_000;
+    await vi.waitFor(async () => {
+      await started.journal!.compaction()!.tick();
+      expect(existsSync(kept)).toBe(false);
+    }, { timeout: 30_000, interval: 10 });
+    await stop(started);
+    const again = await d.start({ evidence: { ...evidence, sink: fileEvidenceSink({ dir: join(d.journalDir, '..', 'evidence') }) }, journal });
+    expect(last).toBeGreaterThan(anchoredSeq!);
+    const gaps = (await journalEvidence(again)).filter((record) => record.phase === 'alarm_gap');
+    expect(gaps).toMatchObject([{ unverifiable: { fromSeq: last! + 1 } }]);
+    await stop(again);
+  }, 60_000);
 });
 
 describe('CK-3: an empty declared store with a non-empty journal is refused until the one-time confirmation', () => {
@@ -1366,8 +1453,16 @@ describe('CK-4: the reference store refuses a non-extending append and acknowled
     await expect(store.latest(signal())).rejects.toThrow("the last line of checkpoints.jsonl isn't a checkpoint: its fields are");
     writeFileSync(file, `${'x'.repeat(70_000)}\n`);
     await expect(store.latest(signal())).rejects.toThrow('checkpoints.jsonl has a line over 65536 bytes');
-    writeFileSync(file, 'x'.repeat(70_000));
+    writeFileSync(file, `${canonicalise(first, { undefinedMembers: 'omit' })}\n${'\n'.repeat(70_000)}`);
     await expect(store.latest(signal())).rejects.toThrow('checkpoints.jsonl has no checkpoint line in its last 65536 bytes');
+    // A torn line can be longer than the window (Phase 22): what a crash lost reads as zeros.
+    for (const before of ['', `${canonicalise(first, { undefinedMembers: 'omit' })}\n`]) {
+      writeFileSync(file, before + '\0'.repeat(200_000));
+      expect(await store.latest(signal())).toEqual(before === '' ? null : first);
+      expect(await store.append(before === '' ? first : second, signal())).toEqual({ ok: true });
+      expect(await store.latest(signal())).toEqual(before === '' ? first : second);
+      expect(readFileSync(file, 'utf8')).not.toContain('\0');
+    }
     const aborted = new AbortController();
     aborted.abort(new Error('stopped'));
     await expect(store.append(first, aborted.signal)).rejects.toThrow('stopped');

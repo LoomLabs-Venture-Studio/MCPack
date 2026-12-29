@@ -71,6 +71,20 @@
  * commit conflict, but a stale miss would refuse what another copy just made
  * (a plan, a hold).
  *
+ * **What is on disk** (Phase 22). Catch-up without the lock reads another
+ * copy's batch as soon as it is appended, before that copy's `fsync`; if both
+ * lose their power then, the batch is gone and its numbers are used again.
+ * {@link FileStateStore.onDiskSeq} is how far this copy knows better, by any of:
+ * - its own `fsync` of the file succeeded after it had read that far (a flush,
+ *   or {@link FileStateStore.flushRead}, which the drain asks for);
+ * - the copy that wrote a batch wrote another one after it: a copy appends
+ *   again only once its `fsync` succeeded. Another copy's later batch proves
+ *   less: the lock is also free when the first copy died before its `fsync`;
+ * - the file opens with a snapshot: a compaction flushes the journal it
+ *   replaces, so everything before the snapshot is on disk.
+ * What is in a file that replaced the journal counts only once its name is on
+ * disk too: until then a power cut brings the old file back.
+ *
  * **The failed state** (ADR-001 §4.4, §4.8): besides a failed write or
  * `fsync`, a catch-up that finds damage other than a torn tail (a forged line
  * whose chain link is wrong, T-J1), a batch under this copy's own writer
@@ -95,7 +109,7 @@
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { fstatSync, readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { canonicalise } from '../canonical.js';
@@ -123,7 +137,7 @@ import type {
   TwoPhaseCommit,
   Versioned,
 } from '../state/store.js';
-import { catchUpFresh, catchUpLocked, nodeJournalStat } from './catch-up.js';
+import { catchUpFresh, catchUpLocked, closeBoth, nodeJournalStat } from './catch-up.js';
 import type { CatchUpOptions, JournalCursor, JournalStat } from './catch-up.js';
 import { CARRIED_KEY, evidenceTagMismatch, methodRank, prepareRecord, sameSetting, zeroDigest } from './chain.js';
 import type { EvidenceBody, PreparedRecord, SettingChange, UnchainedRecord } from './chain.js';
@@ -424,6 +438,16 @@ export interface FileStateStore extends StateStore {
    * drain reads only durable records). Resolves at once when the store isn't open or the journal failed.
    */
   flush(): Promise<void>;
+  /** The last seq this copy knows to be on disk (module comment, "What is on disk"); it may know less than is true. */
+  readonly onDiskSeq: number;
+  /**
+   * `fsync` the journal as this copy has read it, other copies' batches included, so that {@link onDiskSeq} is at least
+   * the {@link headSeq} of the call. It takes no lock, and no commit waits for it: it has a descriptor of its own, so
+   * that it and a commit's `fsync` both hear of an error. A failed `fsync` is a failed write's
+   * (module comment, "The failed state"): it rejects, and this copy stops, for a later one could succeed without the
+   * bytes the kernel dropped.
+   */
+  flushRead(): Promise<void>;
   /** The highest configuration generation read above this copy's, or null (ADR-001 §4.7 item 10). */
   readonly supersededBy: number | null;
   journalMetrics(): JournalMetrics;
@@ -850,6 +874,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   /** The kept file read for the drain (`readAfter` below the current file): its descriptor, inode and batches. */
   let keptReader: { fd: number; ino: number; batches: BatchLocation[]; lastSeq: number } | null = null;
   const compactions = { count: 0, lastAt: null as number | null };
+  /** The current file's last seq known to be on disk, whether the file's name is, and the last seq each writer wrote in it. */
+  let flushedSeq = 0;
+  let nameFlushed = false;
+  const lastBy = new Map<number, number>();
 
   let state: 'new' | 'opening' | 'open' | 'closed' = 'new';
   let writer: JournalWriter | undefined;
@@ -1042,7 +1070,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const noteBatch = (offset: number, firstSeq: number, count: number, time: number, writer: number): void => {
     const last = batches[batches.length - 1];
     if (last !== undefined && last.offset === offset) last.count = Math.max(last.count, count);
-    else batches.push({ offset, firstSeq, count });
+    else {
+      batches.push({ offset, firstSeq, count });
+      flushedSeq = Math.max(flushedSeq, lastBy.get(writer) ?? 0);
+      lastBy.set(writer, firstSeq + count - 1);
+    }
     if (fileStartedAt === null) {
       fileStartedAt = time;
       fileFirstSeq = firstSeq;
@@ -1452,6 +1484,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     sealedDeletedAt = null;
     snapshotThrough = 0;
     recordsSinceSnapshot = 0;
+    flushedSeq = 0;
+    nameFlushed = false;
+    lastBy.clear();
     closeKeptReader();
   };
 
@@ -1483,9 +1518,57 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (latest.seq < record.record.seq) collecting = { records: [], through: null };
   };
 
+  /** The `fsync`s running outside the writer, each with its descriptor. */
+  const flushing = new Set<{ readonly fd: number; readonly ended: Promise<unknown> }>();
+  /** Closes a journal descriptor once no {@link flushFollowed} runs on it, without waiting for that: a closed one's number may name another file. */
+  const closeJournalFd = (journalFd: number): Promise<void> => {
+    const busy = [...flushing].filter((f) => f.fd === journalFd).map((f) => f.ended);
+    if (busy.length === 0) return fileOps.close(journalFd);
+    void Promise.all(busy).then(() => fileOps.close(journalFd)).catch(() => undefined);
+    return Promise.resolve();
+  };
+  /** What catch-up works through: it closes the descriptor of a file that was replaced. */
+  const catchUpOps: FileOps = Object.create(fileOps, { close: { value: closeJournalFd } }) as FileOps;
+
+  /**
+   * `fsync` the file this copy follows through `journalFd`, one of the cursor's two: a descriptor opened after another
+   * copy's `fsync` failed wouldn't say so. Never two at once on one descriptor, for the same reason.
+   */
+  const flushFollowed = async (journalFd: number): Promise<void> => {
+    const [file, through] = [files, headSeq];
+    const run = (async () => {
+      if (!nameFlushed) await fileOps.fsyncDir(options.dir);
+      await fileOps.fsync(journalFd);
+    })();
+    const entry = { fd: journalFd, ended: run.catch(() => undefined) };
+    flushing.add(entry);
+    try {
+      await run;
+    } catch (error: unknown) {
+      writer!.failFrom(error);
+      throw error;
+    } finally {
+      flushing.delete(entry);
+    }
+    if (file !== files) return;
+    nameFlushed = true;
+    flushedSeq = Math.max(flushedSeq, through);
+  };
+
+  /** {@link FileStateStore.flushRead}'s flushes, one after the other. */
+  let lastFlushRead: Promise<unknown> = Promise.resolve();
+  const flushRead = async (): Promise<void> => {
+    await oneFile();
+    const { fd: readFd, flushFd } = cursor!;
+    if (flushFd === undefined) return;
+    // Of any other file it would say nothing about this one.
+    const [read, flushed] = [fstatSync(readFd, { bigint: true }), fstatSync(flushFd, { bigint: true })];
+    if (read.dev === flushed.dev && read.ino === flushed.ino) await flushFollowed(flushFd);
+  };
+
   const catchUpOptions = (): CatchUpOptions => ({
     path,
-    fileOps,
+    fileOps: catchUpOps,
     stat,
     now: options.wallNow ?? Date.now,
     onBatch: applyOthers,
@@ -1813,7 +1896,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       fd = await fileOps.open(path, 'r+');
       // Under the write lock nothing replaces the file, so the path's identity is the descriptor's.
       const id = stat(path);
-      cursor = { fd, identity: { dev: id.dev, ino: id.ino }, offset: result.bytes, chain: result.chain };
+      cursor = { fd, flushFd: await fileOps.open(path, 'r'), identity: { dev: id.dev, ino: id.ino }, offset: result.bytes, chain: result.chain };
       const lost = await startupKept();
       writer = new JournalWriter({
         fileOps,
@@ -1840,6 +1923,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         superseded: () => supersededBy !== null,
         othersActive: () => clock.now() - othersAt < OTHERS_ACTIVE_MS,
         beforeLock: () => catchUp(),
+        onFlushed: () => (flushedSeq = cursor!.chain.headSeq),
         onPrepended(records, at) {
           records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time));
           noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length, at.time, writerNumber!);
@@ -1886,6 +1970,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           ? startupFailure.error
           : new Error(`MCPack: internal: the journal refused this copy's startup batch (${startupFailure.conflict}).`);
       }
+      // Whoever put this file here may have died before its name was on disk.
+      if (bytes !== null) await fileOps.fsyncDir(options.dir);
+      nameFlushed = true;
       quarantineSeen = quarantineMtime();
       state = 'open';
       failedOpen = false;
@@ -1907,7 +1994,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           await ownLock.close();
           ownLock = undefined;
         }
-        if (fd !== undefined) await fileOps.close(fd).catch(() => undefined);
+        if (fd !== undefined) await closeBoth(fileOps, { fd, flushFd: cursor?.flushFd });
         fd = undefined;
         cursor = undefined;
         writer = undefined;
@@ -1922,6 +2009,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         sealedDeletedAt = null;
         snapshotThrough = 0;
         recordsSinceSnapshot = 0;
+        flushedSeq = 0;
+        nameFlushed = false;
+        lastBy.clear();
         alarmGaps.length = 0;
         collecting = null;
         activeSetting = setting;
@@ -2008,6 +2098,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept != null) return { done: false, reason: 'kept_waiting' };
     const chain = cursor!.chain;
     if (chain.head === null || chain.evidenceHead === null || recordsSinceSnapshot === 0) return { done: false, reason: 'nothing' };
+    // The last batch may be of a copy that died before its fsync. The snapshot goes on from its numbers, and other copies
+    // take what is before a snapshot to be on disk.
+    // The writer's descriptor: under the lock nothing else flushes through it, and the drain's flush may hang.
+    if (!nameFlushed || flushedSeq < chain.headSeq) await flushFollowed(cursor!.fd);
     await freeKeptName();
     const head = { seq: chain.headSeq, hash: chain.head, evidenceSeq: chain.evidenceSeq, evidenceHash: chain.evidenceHead };
     const at = clock.now();
@@ -2042,9 +2136,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     const tmp = join(options.dir, SNAPSHOT_TEMP_FILE);
     await removeDurably(tmp);
     const newFd = await createFileDurably(fileOps, tmp);
+    let newFlushFd: number | undefined;
     const locations: BatchLocation[] = [];
     let offset = 0;
     try {
+      newFlushFd = await fileOps.open(tmp, 'r');
       for (const batch of sealed.batches) {
         await fileOps.appendAt(newFd, batch.bytes, offset);
         locations.push({ offset, firstSeq: seqOf(batch.records[0]!), count: batch.records.length });
@@ -2054,16 +2150,17 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       await linkDurably(fileOps, path, keptPath);
       await renameDurably(fileOps, tmp, path);
     } catch (error: unknown) {
-      await fileOps.close(newFd).catch(() => undefined);
+      await closeBoth(fileOps, { fd: newFd, flushFd: newFlushFd });
       throw error;
     }
 
     // The copy follows the new file (§4.6 step 3): its descriptor, identity, length and chain.
-    const oldFd = cursor!.fd;
+    const old = { ...cursor! };
     const id = stat(path);
     files += 1;
     movingFile = true;
     cursor!.fd = newFd;
+    cursor!.flushFd = newFlushFd;
     cursor!.identity = { dev: id.dev, ino: id.ino };
     cursor!.offset = offset;
     cursor!.chain = sealed.chain;
@@ -2109,6 +2206,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       sealedDeletedAt = null;
       snapshotThrough = snapshot.compaction.throughSeq;
       recordsSinceSnapshot = 0;
+      flushedSeq = headSeq;
+      nameFlushed = true;
+      lastBy.clear();
       closeKeptReader();
       // Queued batches that read what the snapshot dropped fail and retry, as after another copy's write.
       if (dropped.size > 0) revalidate(dropped);
@@ -2116,7 +2216,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       compactions.lastAt = at;
     };
     const after = async (): Promise<void> => {
-      await fileOps.close(oldFd).catch(() => undefined);
+      await closeBoth(catchUpOps, old);
     };
     return { outcome: { done: true, restatementSeq: head.seq + 1, keptFile: needsKept, bytes: offset }, finish, after };
   };
@@ -2302,7 +2402,15 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     await writer!.drain({ timeoutMs: closeOptions.timeoutMs ?? options.closeTimeoutMs ?? timeoutMs });
     await catching;
     if (ownsWriteLock) await ownLock?.close();
-    await fileOps.close(cursor!.fd).catch(() => undefined);
+    await closeBoth(catchUpOps, cursor!);
+  };
+
+  /** Resolves once the view and the descriptor are of one file ({@link movingFile}); throws what stopped the copy, or that it closed. */
+  const oneFile = async (): Promise<void> => {
+    for (ensureOpen(); movingFile; ensureOpen()) {
+      if (writer!.failure !== null) throw writer!.failure.error;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
   };
 
   return {
@@ -2340,6 +2448,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     },
     async flush() {
       if (state === 'open') await writer!.flushQueued();
+    },
+    get onDiskSeq() {
+      return Math.max((fileFirstSeq ?? 1) - 1, nameFlushed ? flushedSeq : 0);
+    },
+    flushRead() {
+      const run = lastFlushRead.then(flushRead);
+      lastFlushRead = run.catch(() => undefined);
+      return run;
     },
     get writerNumber() {
       return writerNumber;

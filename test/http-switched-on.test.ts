@@ -155,7 +155,7 @@ async function recorded(tools: readonly string[]) {
   const manifest = join(root, 'manifest.json');
   const pins = tools.map((name) => manifestToolEntry({ name, inputSchema: { type: 'object' } }, 'remote'));
   await writeFile(manifest, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'switched-on', generation: 1 }, rulebook: null, tools: pins }), { mode: 0o600 });
-  return { config: { keys: KEYS, manifest: { file: manifest, hash: loadManifest(manifest).hash }, journal: { dir: journal, fsyncProbe: 'off' }, evidence: { sink: fileEvidenceSink({ dir: sink }) } }, journal, sink };
+  return { config: { keys: KEYS, manifest: { file: manifest, hash: loadManifest(manifest).hash }, journal: { dir: journal, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 }, evidence: { sink: fileEvidenceSink({ dir: sink }) } }, journal, sink };
 }
 
 // ─── HU-K1 ─────────────────────────────────────────────────────────────────────

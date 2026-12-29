@@ -72,6 +72,11 @@ export interface FileIdentity {
 export interface JournalCursor {
   /** The open descriptor (`r+`) this copy reads and writes through. */
   fd: number;
+  /**
+   * A second descriptor of the same file, opened right after {@link fd}, for an `fsync` that runs beside the writer's
+   * (Phase 22): the kernel tells each descriptor of a failed write once, so of two running on one, only one hears of it.
+   */
+  flushFd?: number;
   /** The identity of the file behind {@link fd}. */
   identity: FileIdentity;
   /** Bytes read, validated and applied: where the next batch starts. */
@@ -181,27 +186,34 @@ function asCatchUpError(error: unknown): unknown {
   return error;
 }
 
+/** Closes a cursor's descriptors; an error of that is ignored. */
+export async function closeBoth(fileOps: FileOps, { fd, flushFd }: { readonly fd: number; readonly flushFd?: number | undefined }): Promise<void> {
+  for (const open of [fd, flushFd]) if (open !== undefined) await fileOps.close(open).catch(() => undefined);
+}
+
 /** How often {@link openCurrent} opens a file that is replaced under it before it gives up. */
 const OPEN_TRIES = 10;
 
 /**
- * Opens the journal path and checks that what it opened is the file `stat`
+ * Opens the journal path, twice ({@link JournalCursor.flushFd}), and checks that what it opened is the file `stat`
  * describes. Without the lock another compaction may have replaced the file
  * since: then the one now there is read, to its own size. Every descriptor
  * that isn't returned is closed.
  */
-async function openCurrent(options: CatchUpOptions, stat: ReturnType<JournalStat>): Promise<{ readonly fd: number; readonly stat: ReturnType<JournalStat> }> {
+async function openCurrent(options: CatchUpOptions, stat: ReturnType<JournalStat>): Promise<{ readonly fd: number; readonly flushFd: number; readonly stat: ReturnType<JournalStat> }> {
   let wanted = stat;
   for (let tries = 0; tries < OPEN_TRIES; tries += 1) {
     const fd = await options.fileOps.open(options.path, 'r+');
+    let flushFd: number | undefined;
     let kept = false;
     try {
+      flushFd = await options.fileOps.open(options.path, 'r');
       const now = (options.stat ?? nodeJournalStat)(options.path);
       kept = sameFile(now, wanted);
-      if (kept) return { fd, stat: wanted };
+      if (kept) return { fd, flushFd, stat: wanted };
       wanted = now;
     } finally {
-      if (!kept) await options.fileOps.close(fd).catch(() => undefined);
+      if (!kept) await closeBoth(options.fileOps, { fd, flushFd });
     }
   }
   throw new Error(`MCPack: the journal file was replaced each time catch-up opened it (${OPEN_TRIES} tries).`);
@@ -222,7 +234,7 @@ async function reopen(
   first: ReturnType<JournalStat>,
   repair: boolean,
 ): Promise<CatchUpResult> {
-  const { fd, stat } = await openCurrent(options, first);
+  const { fd, flushFd, stat } = await openCurrent(options, first);
   let told = false;
   const replaced = (): void => {
     if (told) return;
@@ -235,12 +247,13 @@ async function reopen(
   });
   const chain = JournalChain.empty(options.chainOptions);
   const follow = async (offset: number): Promise<void> => {
-    const old = cursor.fd;
+    const old = { ...cursor };
     cursor.fd = fd;
+    cursor.flushFd = flushFd;
     cursor.identity = { dev: stat.dev, ino: stat.ino };
     cursor.offset = offset;
     cursor.chain = chain;
-    await options.fileOps.close(old).catch(() => undefined);
+    await closeBoth(options.fileOps, old);
   };
   let offset: number;
   let gap: GapInput | null = null;
@@ -259,7 +272,7 @@ async function reopen(
     replaced();
   } catch (error) {
     if (told) await follow(tally.end());
-    else await options.fileOps.close(fd).catch(() => undefined);
+    else await closeBoth(options.fileOps, { fd, flushFd });
     throw asCatchUpError(error);
   }
   await follow(offset);
