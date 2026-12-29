@@ -41,7 +41,9 @@
  *    `v: 1` hold has no digest and never passes). A hold for one rule more or
  *    one rule fewer, from another engine, or for another role, is a reason no
  *    person has seen, and refuses the run even though a person approved it;
- *    so does a deny. Nothing holding at the run passes.
+ *    so does a deny. Nothing holding at the run passes. With sessions in use
+ *    the rules see the person's session as it is at the run, so an approval
+ *    can end because the session got worse while it waited (21C contracts §2.5).
  *    An engine error or timeout refuses the decision instead
  *    (`engine_unavailable`), and the hold stays pending.
  *
@@ -53,8 +55,9 @@
  * plan's expiry: the grant, the hold's move to `executing` with a new
  * execution, the reservation (an operation named by the execution ID), the
  * `approval` and `authorized` records (both durable before the upstream sees
- * the call, RA-5), and a `hold.decided` event. A conflict starts again from
- * check 1.
+ * the call, RA-5), and a `hold.decided` event. With sessions in use it also
+ * joins the tool to the person's session, and expects the session that check 7
+ * read. A conflict starts again from check 1.
  *
  * **A start batch that isn't on disk within the durable wait** refuses the
  * decision (`journal_unavailable`), and nothing is dispatched. It may still
@@ -95,7 +98,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { httpStatusOf, isNoAnswer, isNotSent, NOT_SENT_WORDS } from '../backend.js';
+import { httpStatusOf, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import type { GateMode, Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
@@ -107,12 +110,13 @@ import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
 import type { BatchParts, CallHoldRecord, EngineRun, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
-import { D9_RULES, operationKeyOf } from '../pipeline/reserve.js';
+import { beforeTry, D9_RULES, highestScores, operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
 import { CallMemo, dispatchReserved } from '../pipeline/stages.js';
-import type { PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, StagedCall } from '../pipeline/stages.js';
+import type { AnswerCheck, PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, StagedCall } from '../pipeline/stages.js';
 import { readMeasure } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
+import { sessionView } from '../session/record.js';
 import { buildHoldEvent } from '../state/records.js';
 import type { ApprovalEvidence, ReadOptions } from '../state/store.js';
 import type { CallerStatusAsk } from './caller-status.js';
@@ -166,6 +170,8 @@ export interface RunnerOptions {
   roleOf(principal: Principal): string | undefined;
   /** The pipeline's per-person turns (D-18-46): the same queue. */
   readonly queue: ReservationQueue;
+  /** The response hook (21C contracts §1.4), as the pipeline has it: asked once about an answer that will be stored for collection. */
+  readonly checkAnswer?: AnswerCheck | undefined;
   /** Send the run to the tool with the run's handler context. */
   dispatch(call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult>;
   /**
@@ -202,6 +208,8 @@ export interface RunAttempt {
   readonly notAfter?: number | undefined;
   /** The new execution's ID; default a fresh one. A re-dispatch names it first, so its evidence can (18-12). */
   readonly executionId?: string | undefined;
+  /** How many passes of this decision came before, each lost to another change (21C contracts §2.4). */
+  readonly lost?: number | undefined;
 }
 
 /**
@@ -379,12 +387,12 @@ export function createRunner(opts: RunnerOptions): Runner {
     if (!read.ok || !read.capsHaveRoom) {
       return final(read.ok ? 'over_limits' : 'rules_changed', read.ok ? 'quota.rolling_cap' : read.rule, read.ok);
     }
-    const staged: StagedCall = Object.freeze({
-      ...base,
-      plan,
-      ...(plan === undefined ? {} : { planHandle: stored.planHandle! }),
-      usage: read.view,
-    });
+
+    // Check 7 sees the person's session as it is now, not as it was when the call was held (21C contracts §2.5), and the
+    // start batch below expects it unchanged. A session that can't be read starts nothing, and the hold stays pending.
+    const session = await quotas.hooks.session?.(base);
+    if (session?.ok === false) return { kind: 'refuse', reason: 'journal_unavailable', rule: session.rule };
+    let context: CallContext | undefined;
 
     // Check 7: the rule engine, then the configured engine, on the stored request.
     if (engines.length > 0) {
@@ -401,7 +409,9 @@ export function createRunner(opts: RunnerOptions): Runner {
         policyHash,
         mode,
         now,
+        ...(session === undefined ? {} : { session: sessionView(session.read.record, session.read.now) }),
       });
+      context = ctx;
       const runs: EngineRun[] = [];
       for (const engine of engines) {
         const decision =
@@ -413,6 +423,15 @@ export function createRunner(opts: RunnerOptions): Runner {
       // FU-13, across holders: only the very hold the approver answered passes; nothing holding passes as today.
       if (!sameHold(record, runs, rule)) return final('rules_changed', 'rules.other_hold');
     }
+
+    const staged: StagedCall = Object.freeze({
+      ...base,
+      plan,
+      ...(plan === undefined ? {} : { planHandle: stored.planHandle! }),
+      usage: read.view,
+      ...(session === undefined ? {} : { session: session.read }),
+      ...(opts.checkAnswer === undefined ? {} : { context }),
+    });
 
     // The start batch: the hold moves to executing with a new execution, under one compare-and-set
     // with the reservation and the decision's own parts.
@@ -461,7 +480,7 @@ export function createRunner(opts: RunnerOptions): Runner {
       holdId,
       approval: input.approval,
       contentHash: record.contentHash,
-      landedLate: () => settle(run, execution, rule?.sideEffects ?? 'once', { kind: 'started_late' }),
+      landedLate: () => settle(staged, run, execution, rule?.sideEffects ?? 'once', { kind: 'started_late' }),
     });
     if (typeof outcome !== 'object' || outcome.kind === 'retry') return { kind: 'retry' };
     if (outcome.kind === 'refused') {
@@ -485,8 +504,13 @@ export function createRunner(opts: RunnerOptions): Runner {
   /**
    * Settle one execution and its operation in one durable batch, by the tool's `sideEffects`. `started_late`: its start
    * batch landed after the decision was refused, so it was never dispatched.
+   *
+   * An answer of the tool that the batch stores for collection is checked first, once, and joins the person's session in
+   * that batch (21C contracts §1.4, §2.4). Whether it is stored is read with the hold, so an answer nobody can collect (an
+   * uncertain run's, an earlier run's, one that came after an operator's settlement) is neither checked nor joined.
    */
   const settle = async (
+    call: StagedCall,
     run: RunContext,
     execution: StoredExecution,
     sideEffects: NormalisedToolRule['sideEffects'],
@@ -533,12 +557,18 @@ export function createRunner(opts: RunnerOptions): Runner {
     }
     const late = settlement.kind === 'late';
     const opStatus: OperationRecord['status'] = outcome;
+    // The tool's own answer: not a failure MCPack made, nor its text in place of one that repeated its credential.
+    const answer = answered && result !== undefined && !isWithheld(result) ? result : undefined;
+    let unchecked = answer !== undefined && opts.checkAnswer !== undefined;
+    let found: Extract<Settlement, { readonly kind: 'result' }>['found'];
+    let asked = false;
     // The operation lives as long as its hold (its `keepUntil` stays null, 18-12). What it becomes doesn't depend
     // on `late` (contracts draft §4.3): an on-time result meets an operator's settlement as a late one does.
-    await quotas.settleOperation({
+    const settleNow = () => quotas.settleOperation({
       opKey: execution.opKey,
       now,
       throughTimeouts: true,
+      ...(answer === undefined ? {} : { session: { call, found } }),
       change: (op) => {
         // The run's own settlement. A tool error after uncertain (§4.3 (a)) leaves it uncertain, its usage kept; the
         // hold store adds one record and no event (at most one hold.uncertain event per execution).
@@ -557,8 +587,8 @@ export function createRunner(opts: RunnerOptions): Runner {
             ? 'charge'
             : 'keep'
           : usage,
-      extra: () =>
-        holds.executionParts({
+      extra: async () => {
+        const parts = await holds.executionParts({
           holdId: run.holdId,
           executionId: run.executionId,
           outcome,
@@ -570,10 +600,24 @@ export function createRunner(opts: RunnerOptions): Runner {
           ...(unsent === undefined ? {} : { notSent: true as const }),
           ...(startedLate ? { startedLate: true as const } : {}),
           ...(httpStatus === undefined ? {} : { httpStatus }),
+          ...(unchecked ? { unchecked } : {}),
+          ...(found === undefined ? {} : { found: { rules: found.rules, scores: highestScores(found.scores) } }),
           now,
-        }),
+        });
+        asked = parts?.unchecked === true;
+        return asked ? undefined : parts;
+      },
     });
-    return result;
+    let landed = await settleNow();
+    if (asked) {
+      // The hook runs outside every turn and batch, then the settlement is made with what it found.
+      let settled!: () => void;
+      const checked = await opts.checkAnswer!(call, answer!, new Promise<void>((resolve) => (settled = resolve)));
+      if (checked?.kind === 'result') ({ result, found } = checked);
+      unchecked = false;
+      landed = await settleNow().finally(settled);
+    }
+    return landed === true ? result : undefined;
   };
 
   /**
@@ -590,7 +634,7 @@ export function createRunner(opts: RunnerOptions): Runner {
       timeoutMs: rule?.handlerTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS,
       settle: (settlement) => {
         // settle never rejects (settleOperation catches), so the chain never breaks.
-        const done = order.then(() => settle(run, execution, sideEffects, settlement));
+        const done = order.then(() => settle(staged, run, execution, sideEffects, settlement));
         order = done;
         const tracked = done.finally(() => running.delete(tracked));
         running.add(tracked);
@@ -630,6 +674,9 @@ export function createRunner(opts: RunnerOptions): Runner {
       if (!opts.isVisible(record.tool, opts.roleOf(stored.principal))) {
         return { kind: 'final', refusal: 'tool_not_available', rule: 'role.not_visible' };
       }
+
+      // With sessions, a person's busy agents can make a start lose: past the first few it waits a moment, outside the turn.
+      if (quotas.hooks.session !== undefined) await beforeTry(input.lost ?? 0);
 
       // Checks 4 to 7 and the start batch, in the caller's turn, at the head of the line (D-18-46).
       const person = stored.principal.userKey;

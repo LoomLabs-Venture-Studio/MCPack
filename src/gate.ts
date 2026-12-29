@@ -29,7 +29,7 @@ import { D9_CAUSE_RULES } from './evidence/buffer.js';
 import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
-import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
+import { beforeTry, D9_RULES, callArgHash, createQuotas, idempotencyKeyOf, lostToAnother } from './pipeline/reserve.js';
 import type { Quotas } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
@@ -226,9 +226,9 @@ export interface GateOptions {
   readonly riskEngine?: RiskEngine | undefined;
   /**
    * Internal (21C contracts §2.1): sessions are in use, and the engine's response hook with them; `log` prints the
-   * operator's lines. No public entry point sets it yet.
+   * operator's lines, and `olderKeyId` names the retired principal key under which the start found live sessions (§6.3).
    */
-  readonly sessions?: { log(line: string): void } | undefined;
+  readonly sessions?: { log(line: string): void; olderKeyId?(): string | undefined } | undefined;
   /** Stage 6's plan lookup; default: the gate's own plan store (18-08). A test may inject another. */
   readonly plans?: PlanLookup | undefined;
   /** The state store for plans, plan holds and admission counters; default a fresh in-memory store. */
@@ -987,7 +987,7 @@ export function createGate(opts: GateOptions): Gate {
   const binding = (): UpstreamBinding => opts.upstreamBinding?.() ?? NO_UPSTREAM_BINDING;
   // What hold statements and signed actions name (18-11).
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
-  // Sessions (21C contracts §2.1): what happens to a direct call's answer, and what the quotas tell of the ones they withhold.
+  // Sessions (21C contracts §2.1): what happens to a tool's answer, and what the quotas tell of the ones they withhold.
   const answers =
     opts.sessions === undefined
       ? undefined
@@ -995,6 +995,7 @@ export function createGate(opts: GateOptions): Gate {
           engine: hasResponseHook(opts.riskEngine) ? opts.riskEngine : undefined,
           sessionNow: (call) => quotas.sessionNow!(call),
           log: opts.sessions.log,
+          olderKeyId: opts.sessions.olderKeyId,
           damaged: opts.unreadableSessions?.met,
         });
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
@@ -1163,8 +1164,12 @@ export function createGate(opts: GateOptions): Gate {
      * `call_tool.shape` or a refusal before the name is read.
      */
     readonly meta?: CallerMeta | undefined;
-    /** The versions the record is written against ({@link commitDenied}); what comes back says whether it landed. */
-    readonly expect?: Readonly<Record<string, number>> | undefined;
+    /**
+     * A check-back that hands out a stored answer: the hold's version, against which the record is written
+     * ({@link commitDenied}), with the join of the tool to the caller's session when sessions are in use (21C contracts
+     * §2.4). What comes back says whether it landed.
+     */
+    readonly handsOut?: Readonly<Record<string, number>> | undefined;
   }): Promise<CommitResult | undefined> => {
     const ring = contentKey();
     const { call } = input;
@@ -1201,7 +1206,11 @@ export function createGate(opts: GateOptions): Gate {
       facts: call === undefined || profile === 'minimal' ? null : callFacts(ruleOf(call.tool), call, ring),
       ...(input.meta === undefined || profile === 'minimal' ? {} : { meta: metaEvidenceOf(forwardingNothing(input.meta), ring, profile === 'raw').meta }),
     });
-    return commitDenied(store, record, input.expect);
+    const { handsOut, principal, tool } = input;
+    const { handOut } = quotas;
+    return handsOut === undefined || handOut === undefined || tool === null
+      ? commitDenied(store, record, handsOut)
+      : commitDenied(store, record, handsOut, (batch) => handOut({ principal, tool }, batch));
   };
 
   /**
@@ -1352,6 +1361,7 @@ export function createGate(opts: GateOptions): Gate {
     queue,
     now,
     track: trackAnswer,
+    checkAnswer: answers?.check,
     dispatch: (call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult> =>
       toBackend(
         call,
@@ -1506,12 +1516,14 @@ export function createGate(opts: GateOptions): Gate {
         const recorded = await recordDenied({
           principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call,
           scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta,
-          expect: stored === undefined ? undefined : { [stored.key]: stored.version },
+          handsOut: stored === undefined ? undefined : { [stored.key]: stored.version },
         });
         if (stored === undefined || recorded?.ok === true) break;
         // A run's stored result goes out only once it is on disk, which this record's landing shows: it expects the hold
-        // as it was read. The hold moved: the check-back is made again (it runs nothing). Anything else: not known.
-        if (recorded?.conflict !== `version:${stored.key}` || attempt === CHECK_BACK_ATTEMPTS) return stored.unconfirmed;
+        // as it was read. The hold or the session moved: the check-back is made again (it runs nothing). Anything else:
+        // not known.
+        if (recorded === undefined || !lostToAnother(recorded.conflict) || attempt === CHECK_BACK_ATTEMPTS) return stored.unconfirmed;
+        if (answers !== undefined) await beforeTry(attempt);
         outcome = await decide();
       }
     }

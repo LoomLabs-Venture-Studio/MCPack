@@ -42,6 +42,8 @@ export interface AnswerCheckOptions {
    * start and the sweep tell from too (`createUnreadableSessions`), so that one record gives one line.
    */
   readonly damaged?: ((record: string) => void) | undefined;
+  /** The retired principal key under which the start found live sessions, once it has looked (`SessionUse.olderKeyId`). */
+  readonly olderKeyId?: (() => string | undefined) | undefined;
 }
 
 /** @since v2.0 (Phase 21) */
@@ -58,7 +60,7 @@ export interface AnswerChecker {
 }
 
 /** @since v2.0 (Phase 21) */
-export function createAnswerCheck({ engine, sessionNow, log, damaged }: AnswerCheckOptions): AnswerChecker {
+export function createAnswerCheck({ engine, sessionNow, log, damaged, olderKeyId }: AnswerCheckOptions): AnswerChecker {
   const counts = { checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 };
   const printed = new Map<string, number>();
   /** Whether the line was printed. */
@@ -124,6 +126,9 @@ export function createAnswerCheck({ engine, sessionNow, log, damaged }: AnswerCh
           },
     use: Object.freeze({
       checksAnswers: engine !== undefined,
+      get olderKeyId() {
+        return olderKeyId?.();
+      },
       withheld: (why: 'failed' | 'damaged' | 'slow', call: StagedCall) => {
         counts[why === 'slow' ? 'withheldSlow' : 'withheldFailed'] += 1;
         // The journal works, and the record's own line is printed.

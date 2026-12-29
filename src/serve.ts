@@ -941,7 +941,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     policyHash: rulebookHash ?? policyHash(null),
     mode,
     riskEngine,
-    ...(usesSessions ? { sessions: { log: (line: string) => log(line) } } : {}),
+    ...(usesSessions ? { sessions: { log: (line: string) => log(line), olderKeyId: () => contentKeySlot.olderSessionKey } } : {}),
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
     callerStatus,
@@ -1479,7 +1479,7 @@ type KeySlot = {
   request?: LoadedKeyRing;
   requestState?: LoadedKeyRing;
   principal?: LoadedKeyRing;
-  /** The older principal key under which this start found live sessions ({@link olderSessionKey}); the gate reads sessions from a later PR on. */
+  /** The older principal key under which this start found live sessions ({@link olderSessionKey}): the gate reads a person's session under it too. */
   olderSessionKey?: string;
 };
 
