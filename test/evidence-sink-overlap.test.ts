@@ -96,7 +96,7 @@ describe('R2-1: instances over one directory, writing at the same moment (§9.4 
       mkdir: (path, options) => fsp.mkdir(path, options),
       readdir: (path) => fsp.readdir(path),
       open: async (path, flags, mode) => {
-        if (fail && flags === 'a') {
+        if (fail && flags.startsWith('a')) {
           fail = false;
           throw new Error('EIO: planted');
         }
@@ -124,7 +124,7 @@ describe('R2-1: instances over one directory, writing at the same moment (§9.4 
       readdir: (path) => fsp.readdir(path),
       open: async (path, flags, mode) => {
         const handle = await fsp.open(path, flags, mode);
-        if (flags !== 'a') return handle;
+        if (!flags.startsWith('a')) return handle;
         return new Proxy(handle, {
           get(target, prop) {
             if (prop !== 'write') return bound(target, prop);
@@ -201,7 +201,7 @@ describe('20-RV-8: checkpoint appends of instances over one directory take turns
       readdir: (path) => fsp.readdir(path),
       open: async (path, flags, mode) => {
         const handle = await fsp.open(path, flags, mode);
-        if (flags !== 'a' || !path.includes('evidence-')) return handle;
+        if (!flags.startsWith('a') || !path.includes('evidence-')) return handle;
         return new Proxy(handle, {
           get(target, prop) {
             if (prop !== 'write') return bound(target, prop);

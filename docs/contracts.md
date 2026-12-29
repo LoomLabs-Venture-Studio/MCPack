@@ -582,7 +582,7 @@ The hook runs once, before the first try to record the answer. Its context is th
 
 ### 3.6 Sessions **[PUBLIC, STABLE]**
 
-**Not in use yet.** This build has the types only. MCPack keeps no session, and `CallContext.session` is always absent. The rest of this section says what 2.0 will do.
+**Not in use yet.** This build has the types and the code of the stored record, which no call uses. MCPack keeps no session, and `CallContext.session` is always absent. The rest of this section says what 2.0 will do.
 
 **One session per person** (`userKey`, §2), shared by every agent, client and copy that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
 
@@ -626,7 +626,7 @@ export interface SessionView {
 - **Activity** is a tool's dispatch, the record of an answer the session has something to remember about, and the hand-out of a stored answer. Each joins the tool and its data classes to the session, and starts a new one if the old one ended. A refused call isn't activity.
 - **The same in watch and enforce mode.** What watch mode recorded still counts after a change to enforce.
 - **The view is frozen at every depth** and leaves out the call being judged. `PlanContext` has none.
-- **A mark lasts 48 hours** from the latest such answer **[DOCUMENTED]**, not as long as the session.
+- **A mark lasts 48 hours** from the latest such answer, or until the session ends, if that is sooner **[DOCUMENTED]**.
 - **Limits [DOCUMENTED]** (2.x may raise them, never lower them): at most 64 tools, 32 data classes and 16 scores. Each kind also has its own byte share of the stored record, so long names can fill it sooner. Nothing is ever dropped: a name that doesn't fit sets its `full` flag. Tools join as dispatched, data classes in sorted order. Scores already kept are raised first; then new names above 0 join, the highest score first, equal ones by name. A 0 isn't stored and sets no flag.
 
 **The order: on disk before anybody gets it.** A tool joins the session before it runs. When there is something to remember about an answer, nobody gets the answer until it is on disk:
@@ -639,7 +639,7 @@ export interface SessionView {
 
 > `The call ran, but MCPack couldn't confirm that its answer was recorded, so the answer isn't shown. Don't call the tool again: what it does may already be done. Ask the operator. (decision <id>)`
 
-For a tool with `sideEffects: 'none'`, from the third sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
+For a tool with `sideEffects: 'none'`, from the second sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
 
 **Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited.
 
@@ -2069,14 +2069,14 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
   - Checks run one after another, because D4 replaces `globalThis.Date` for the whole process while it runs.
   - The suite runs core's drain with fast timings of its own (no pacing, short backoff). They aren't options, so the drain's scheduling stays internal.
 - **One process.** Everything runs in the caller's process (§14.6).
-- **Versions.** `SUITE_VERSION` is `1` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check, so the version is unchanged; Phase 21C raises it when it adds response-hook and watch-mode checks.
+- **Versions.** `SUITE_VERSION` is `2` and `CONTRACTS` is `'adr004-v1'` in 2.0.0. Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21A added no check. Phase 21C added the response-hook checks (RD1 to RF4) and O4, and raised it from 1 to 2.
 
 ### 14.2 Exports
 
 <!-- contract: elsewhere -->
 ```ts
-/** The suite's version: 1 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
-export const SUITE_VERSION: number = 1;
+/** The suite's version: 2 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
+export const SUITE_VERSION: number = 2;
 
 /** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (docs/contracts.md §14.1). Typed `string`, so a later suite can change it. */
 export const CONTRACTS: string = 'adr004-v1';
@@ -2146,6 +2146,10 @@ The three checks, and the inputs they and an adapter's own tests use:
  * to an engine with `evaluatePlan`, and the advisory checks (D4, D5, F4, F5)
  * never count.
  *
+ * For an engine with `evaluateResponse`, RD1, RD2 and RF1–RF4 follow, over
+ * `responses`; without it they are skipped and don't count. A hook that holds
+ * the thread without yielding can't be stopped, only reported once it returns.
+ *
  * Invalid options, or an `engine` that isn't an object, reject with
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
  * fault: a throw, a hang or malformed output is a check's result.
@@ -2162,7 +2166,7 @@ export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOpt
 
 /**
  * Check an evidence sink against ADR-004 v1 (docs/contracts.md §9.4, §14.4):
- * I1–I5 (idempotent acknowledgements), O1–O3 (record ordering), S1–S3
+ * I1–I5 (idempotent acknowledgements), O1–O4 (record ordering), S1–S3
  * (failing closed) and B1–B2 (draining core's buffer), in that order, each
  * on fresh storage. `open` makes a new instance over the storage named;
  * `options.readBack` reads what a storage holds. Without `options.fault`, S3
@@ -2235,13 +2239,23 @@ export function planContext(partial?: Partial<PlanContext>): PlanContext;
  * - `clockStepBackMs` (default 0, at most a day): `ts` goes back by this much at the middle record, a clock
  *   reset (O2). With a `count` of 1 there is no step; otherwise `ts` only rises.
  * - `probeField` (default false): every caller record carries `"conformanceProbe": 1`, inside both chains (O3).
+ * - `probePhase` (default false): every tenth record is of the phase `conformance_probe`, which no MCPack version
+ *   uses, inside both chains (O4).
  *
  * `count` is a whole number from 1 to 1,000,000. Invalid input throws
  * `MCPack: …`.
  *
  * @since v2.0 (Phase 20)
  */
-export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(
+  count: number,
+  options: SampleRecordOptions & { readonly probePhase: true },
+): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(
+  count: number,
+  options?: SampleRecordOptions & { readonly probePhase?: false },
+): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
+export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceWireRecord[]; readonly setting: HashSetting };
 ```
 
 **What `ok` means.**
@@ -2251,6 +2265,7 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
   - C6 and X4 by `location` (§14.4);
   - R4 for a local store, or a store declared to have no credentials;
   - the plan checks for an engine without `evaluatePlan`, but PF3 given `mustNotAllowPlans`;
+  - RD1, RD2 and RF1 to RF4 for an engine without `evaluateResponse`, so an engine written for suite 1 still passes;
   - F3 without `mustNotAllow`, and PF3 without `mustNotAllowPlans`. They test the author's own policy, not the contract, so a missing input is not a gap in the check. Given their input, they are required. Core allows every plan for an engine without `evaluatePlan`, so such an engine given `mustNotAllowPlans` fails PF3.
 - Advisory checks never affect `ok`.
 
@@ -2279,7 +2294,21 @@ export interface RiskEngineCheckOptions {
   readonly stubWallClock?: boolean; // D4; default true; false skips D4 (advisory)
   readonly seed?: number; // default 1
   readonly label?: string;
+  /** RD and RF; default 200 generated (seeded), when the engine has evaluateResponse. */
+  readonly responses?: readonly ResponseContext[];
 }
+```
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * A valid, deep-frozen ResponseContext with fixed defaults (a `callContext`
+ * and a one-part text answer); `partial` replaces members. The caller's
+ * objects are copied, never frozen.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function responseContext(partial?: Partial<ResponseContext>): ResponseContext;
 ```
 
 **`checkEvidenceSink(open, options)`:**
@@ -2379,6 +2408,8 @@ export interface SampleRecordOptions {
   readonly clockStepBackMs?: number;
   /** Add `"conformanceProbe": 1` to every caller record, inside both chains, as O3 uses. No MCPack record ever uses this key. */
   readonly probeField?: boolean;
+  /** Make every tenth record one of a phase no MCPack version uses, `conformance_probe`, inside both chains, as O4 uses. */
+  readonly probePhase?: boolean;
 }
 ```
 
@@ -2407,6 +2438,12 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | F4 *(advisory)* | fail_closed | Called with an already-aborted signal, the engine settles within 100 ms, by rejecting or by resolving with any outcome but `allow`. Core ignores what an aborted call returns, so F4 checks that the engine stops work, not safety |
 | F5 *(advisory)* | fail_closed | No output has more than 16 rules or 16 scores (core would drop the rest, §3.3 rule 6) |
 | PD1–PD3, PF1–PF3 | as D1–D3, F1–F3 | The same over `plans`, through `evaluatePlan`. PF3 uses `mustNotAllowPlans` and runs only when it is given, then also for an engine without `evaluatePlan`, through `runEngine`, which allows every plan for one. The others don't apply to an engine without `evaluatePlan` |
+| RD1 | determinism | With `evaluateResponse`: each response context gives the same output evaluated `repeats` times, and shuffled, 8 at a time |
+| RD2 | determinism | …and as a `structuredClone` (which it doesn't change), and with another `decisionId` |
+| RF1 | fail_closed | The output is well-formed by §3.5: no `outcome` or `hold`, scores of at least 0, at most 256 rules and 256 scores |
+| RF2 | fail_closed | Every call settles, its output read, within `RESPONSE_TIMEOUT_MS`. Measurements (advisory): p50 and p99 ms. A hook that holds the thread without yielding can't be stopped; it fails once it returns |
+| RF3 *(advisory)* | fail_closed | Aborted just after it started, the call settles within 100 ms |
+| RF4 | fail_closed | No score name or rule ID contains a marker word that the answer contained. The suite adds a word of its own (`zq` and 16 hex digits from the seed) around every text of each answer, as a member of `structuredContent` and `_meta`, and as the type of one more part; letter case is ignored. It can't see a name made from the answer in another way, such as a shortened or hashed one. A call with such an answer that doesn't settle within `RESPONSE_TIMEOUT_MS` fails RF4 |
 
 **Evidence sink** (`sampleEvidenceRecords` gives the records: their rule IDs, roles and tool names include text outside ASCII and outside the BMP, and some records are near the 16 KiB record limit; "raw answer" means the sink's own `ackedThroughSeq`, before core clamps it):
 
@@ -2420,6 +2457,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
 | O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, once each and in `evidenceSeq` order (`readBack` is not sorted before it is judged), and pass `verifyEvidenceChain` |
+| O4 | record_ordering | Records of a phase the version doesn't know (`conformance_probe`, every tenth record), with an unknown field, are stored and read back unchanged, once each and in `evidenceSeq` order. Such a record is sent first, in the middle, last and alone in a batch |
 | S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is a whole number no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
 | S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn, in order, passing `verifyEvidenceChain` |
 | S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n: each record once, unchanged, in order, passing `verifyEvidenceChain` |
@@ -2499,8 +2537,8 @@ interface MCPackHandle {
    * - **At once:** every new tool call, `search_tools` and `declare_intent`
    *   included, gets the generic refusal (rule `gate.closing`, recorded when
    *   evidence is on); `approvals.decide` and `approvals.act` answer
-   *   `journal_unavailable`; the approver listener closes; hold-event
-   *   delivery and the timers stop; with a journal, the listener, events,
+   *   `journal_unavailable`; the approver listener stops listening and
+   *   answers what it has begun; hold-event delivery and the timers stop; with a journal, the listener, events,
    *   sweep and compaction duties start stopping.
    * - **Then, in order:** runs on approval and dispatched calls are awaited
    *   until ⌊D/2⌋; with a journal, queued records are flushed and the final
@@ -2509,7 +2547,8 @@ interface MCPackHandle {
    *   checkpoint append, then the drain duty is released and the sink closed,
    *   until D; the duty stops are awaited until D (a compaction already
    *   running to its end); then the journal and the backend close together,
-   *   each within its own bound.
+   *   each within its own bound; then, until D and for at most 5 s, the
+   *   answers already made leave the process.
    *
    * D is `options.timeoutMs`: a whole number of milliseconds from 0 to
    * 600,000, 5,000 by default; 0 means no final drain and no waiting for runs.
@@ -2556,6 +2595,7 @@ interface MCPackHandle {
 | 6. Stop the drain | At most one checkpoint attempt, then the drain duty is released | start + D |
 | 7. Close the sink | `close()`, awaited | start + D; then step 8's bound for a close still pending |
 | 8. The duty stops, then the journal and the backend | Step 1's duty stops are awaited; then the journal and the backend close together, each with its own bound | Below |
+| 9. The answers | The answers already made leave the process | start + D, and at most 5,000 ms |
 
 The deadlines run from the start, so time a step doesn't use passes to the next.
 
@@ -2569,7 +2609,7 @@ The deadlines run from the start, so time a step doesn't use passes to the next.
 - **New calls.** The gate checks the flag first, before it looks at the tool's name. So every new tool call gets the generic refusal `Refused. (decision dec_…)`: direct calls (`search_tools` too), `call_tool`, and `declare_intent`, direct or as `call_tool`'s inner name.
   - When evidence is configured and the principal is usable, a `denied` record with rule `gate.closing` is written before the answer, as for other refusals. From step 8 on, nothing is recorded.
 - **Approvals.** `handle.approvals` `decide` and `act` check the same flag first. They answer `{ ok: false, reason: 'journal_unavailable' }`, with or without a journal. The approver API answers 503 `journal_unavailable`.
-- **The approver listener**, when one was created, closes, with or without a journal. No new connection is accepted, and pending `whenActive()` calls reject (§7.2). `createApproverListener()` called after `destroy()` rejects with `MCPack: handle.destroy() was called; this copy starts no approver listener.`
+- **The approver listener**, when one was created, stops listening at once, with or without a journal, and closes its idle connections. It answers the requests it has begun; what is still open when step 9 ends is cut. No new connection is accepted, and pending `whenActive()` calls reject (§7.2). `createApproverListener()` called after `destroy()` rejects with `MCPack: handle.destroy() was called; this copy starts no approver listener.`
 - **Hold-event delivery** stops for good.
 - **Duties.** The listener, events, sweep and compaction duties start stopping at once, so another copy can take them over. Step 8 awaits their stops:
   - the sweep's stop waits for a sweep in progress, up to `durableWaitTimeoutMs`;
@@ -2615,6 +2655,12 @@ The two closes:
   - wrap mode closes the in-memory client;
   - build mode has nothing to close.
 
+**Step 9, the answers** (2026-12-28; piece 22-23). A tool has run by the time its answer is made, so a caller that hears nothing may call again. Step 9 waits until every answer already made has left the process: what was written to the stdio output, every response begun by `createHttpListener()`'s `server`, and every response of the approver API. *Left* means that the operating system has all of it.
+- **Until** start + D, and for at most 5,000 ms, whichever comes first. With D = 0 it waits for nothing.
+- **Not waited for:** the answer of a call still going at the runs deadline, a request its caller cancelled, a `subscriptions/listen` stream.
+- **Not covered:** `createHttpListener()`'s `fetch`, whose responses the embedder's server sends.
+- It comes last, when the journal's locks are free: a caller that doesn't read never keeps another copy waiting.
+
 Then the promise resolves.
 
 **The true worst case** is D plus the larger of the journal's and the backend's bounds, plus a compaction already in progress:
@@ -2626,11 +2672,11 @@ Then the promise resolves.
 
 - **Without a compaction in progress,** both fit a 10-second stop grace, Docker's default.
 - **A compaction in progress** adds its checkpoint read (up to 10,000 ms) and the compaction itself, which can take seconds on a journal of 100 MiB or more. Overrunning the stop grace means `SIGKILL`. The journal survives it: compaction is crash-safe.
-- **With D = 0,** steps 2, 3 and 5 are skipped, step 6 makes no attempt, step 7 doesn't wait, and step 8 waits only for a compaction already running.
+- **With D = 0,** steps 2, 3, 5 and 9 are skipped, step 6 makes no attempt, step 7 doesn't wait, and step 8 waits only for a compaction already running.
 
 **Other callers.**
 - **Startup failures.** A key load that fails, a journal that doesn't open, and evidence that doesn't start each call `destroy({ timeoutMs: 0 })`.
-- **The generation drain** (a copy superseded by a newer configuration) keeps its own waits for calls and runs in flight. It waits for each call and run until its tool answered or its handler timeout passed, then at most 5,000 ms plus `durableWaitTimeoutMs` for late answers and for records still being written (2026-12-28; PR #49). It then awaits `destroy({ timeoutMs: 0 })`. A superseded copy has already given up every duty, the drain's included, so it has no final drain to send and no duty stop to wait for.
+- **The generation drain** (a copy superseded by a newer configuration) keeps its own waits for calls and runs in flight. It waits for each call and run until its tool answered or its handler timeout passed, then at most 5,000 ms plus `durableWaitTimeoutMs` for late answers and for records still being written (2026-12-28; PR #49). It then awaits `destroy({ timeoutMs: 0 })`, waits at most 5,000 ms for the answers already made to leave the process as step 9 does, and exits (2026-12-28; piece 22-23). A superseded copy has already given up every duty, the drain's included, so it has no final drain to send and no duty stop to wait for.
 - **Callers that ignore the promise** get the steps in order within the bound. A process that exits right after `destroy()` loses the later steps.
 
 ### 15.2 Tool pins: `mcpack manifest pins` and `manifestToolPins` **[PUBLIC, STABLE]**

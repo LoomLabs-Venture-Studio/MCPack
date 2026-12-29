@@ -33,9 +33,9 @@ import { ROLES, ROOT, RULE_ENGINE_REF, RULE_MUST_NOT_ALLOW, builtConformance, re
 import { memoryCheckpointStores } from './support/memory-checkpoint-store.js';
 
 /** The engine checks, in the order the suite runs them. */
-const ENGINE_CHECKS = ['D1', 'D2', 'D3', 'D5', 'D4', 'F1', 'F2', 'F3', 'F4', 'F5', 'PD1', 'PD2', 'PD3', 'PF1', 'PF2', 'PF3'];
+const ENGINE_CHECKS = ['D1', 'D2', 'D3', 'D5', 'D4', 'F1', 'F2', 'F3', 'F4', 'F5', 'PD1', 'PD2', 'PD3', 'PF1', 'PF2', 'PF3', 'RD1', 'RD2', 'RF1', 'RF2', 'RF3', 'RF4'];
 /** The sink checks, in the order the suite runs them. */
-const SINK_CHECKS = ['I1', 'I2', 'I3', 'I4', 'I5', 'O1', 'O2', 'O3', 'S1', 'S2', 'S3', 'B1', 'B2'];
+const SINK_CHECKS = ['I1', 'I2', 'I3', 'I4', 'I5', 'O1', 'O2', 'O3', 'O4', 'S1', 'S2', 'S3', 'B1', 'B2'];
 /** The store checks, in the order the suite runs them. */
 const STORE_CHECKS = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'R1', 'R2', 'R3', 'R4', 'X1', 'X2', 'X3', 'X4', 'V1', 'V2'];
 /** The sink's throughput check (B1) writes for a while: generous, as on a slow runner. */
@@ -112,7 +112,7 @@ describe('without Vitest (draft §3.5): plain node scripts', () => {
     const child = runScript('check-engine.mjs', { CHECK_ENGINE_BROKEN: '0' });
     expect([child.status, child.stderr]).toEqual([0, '']);
     const lines = child.stdout.trimEnd().split('\n');
-    expect(lines[0]).toBe('inline-engine@1.0.0: ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(lines[0]).toBe('inline-engine@1.0.0: ok (risk_engine; conformance suite 2, adr004-v1)');
     expect(lines).toHaveLength(1 + ENGINE_CHECKS.length);
     expect(lines.filter((l) => l.startsWith('FAIL'))).toEqual([]);
     for (const id of ['D1', 'D2', 'D3', 'F1', 'F2']) expect(lines).toContainEqual(expect.stringMatching(new RegExp(`^PASS {8}${id} `)));
@@ -123,7 +123,7 @@ describe('without Vitest (draft §3.5): plain node scripts', () => {
     const child = runScript('check-engine.mjs', { CHECK_ENGINE_BROKEN: '1' });
     expect([child.status, child.stderr]).toEqual([1, '']);
     const lines = child.stdout.trimEnd().split('\n');
-    expect(lines[0]).toBe('inline-engine@1.0.0: not ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(lines[0]).toBe('inline-engine@1.0.0: not ok (risk_engine; conformance suite 2, adr004-v1)');
     expect(lines[1]).toMatch(/^FAIL {8}F1 fail_closed, required, [\d.]+ ms: 200 of 200 contexts gave output that isn't well-formed \(docs\/contracts\.md §3\.3 rule 4\); first: context 0: a rule ID is one of MCPack's reserved rule IDs, or under a reserved prefix$/);
   }, 60_000);
 
@@ -143,7 +143,7 @@ describe('without Vitest (draft §3.5): plain node scripts', () => {
     const child = runScript('check-sink.mjs', { TMPDIR: tmp });
     expect([child.status, child.stderr]).toEqual([1, '']);
     const lines = child.stdout.trimEnd().split('\n');
-    expect(lines[0]).toBe('file: not ok (evidence_sink; conformance suite 1, adr004-v1)');
+    expect(lines[0]).toBe('file: not ok (evidence_sink; conformance suite 2, adr004-v1)');
     // S3 needs the fault hook no outside script can write for the file sink (§3.5): not checked, so not ok.
     expect(lines[1]).toMatch(/^NOT CHECKED S3 fail_closed, required, [\d.]+ ms: not run: options\.fault was not given/);
     expect(lines.slice(1).map((line) => /^(PASS|FAIL|SKIP|NOT CHECKED) +(\S+) /.exec(line)?.slice(1))).toEqual([

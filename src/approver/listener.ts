@@ -54,6 +54,10 @@
  *    `constructor`, `prototype`, depth) and a JSON object (400);
  * 6. the route, as the authenticated principal.
  *
+ * An answer given before the body is read to its end closes the connection,
+ * which lingers briefly so a client still sending gets it; a request that
+ * arrives after the answer isn't served (`../transport/linger.ts`).
+ *
  * **The developer approver** (D-18-21, ADR-004 decision 10): a static
  * approver principal whose bearer token is read once at startup from a file
  * that must be a regular file, not a symlink, owned by this user and not
@@ -84,7 +88,10 @@ import type { Principal } from '../contracts.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
 import { admitPrincipal } from '../identity/limits.js';
 import { refuseCapitalEntries } from '../transport/allowlist.js';
+import { ANSWER_WAIT_MS } from '../transport/answers.js';
+import type { Answers } from '../transport/answers.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
+import { ignoredAsClosing, lingerOnClose } from '../transport/linger.js';
 import { scanRawJson } from '../transport/raw-scan.js';
 import type { DutyHandle, DutyWork } from '../journal/duties.js';
 import type { ApproverListenerOptions, MCPackApproverListener } from '../types.js';
@@ -194,6 +201,10 @@ export interface ApproverListenerInput {
   readonly defaultSocketPath?: string | undefined;
   /** An enforce copy (21A-12b; CTO 2026-12-16): the refusal for a socket the listener would put under the temporary directory. */
   readonly refuseDefaultSocket?: string | undefined;
+  /** Internal (22-23): where requests are entered, for the shutdown to wait for their answers; `over` cuts what is open. */
+  readonly answers?: Answers | undefined;
+  /** How long a listener that stops goes on answering what it has begun (22-23). Default {@link ANSWER_WAIT_MS}. */
+  readonly answerBoundMs?: number | undefined;
 }
 
 /** The refusal for an approver socket under the temporary directory, in an enforce copy (draft §1.9, A-14, B-21A-16). */
@@ -447,6 +458,15 @@ function write(res: ServerResponse, answer: ApproverAnswer): void {
   res.end(answer.body);
 }
 
+/**
+ * Write an answer given before the body was read to its end: a `close` one lingers
+ * first, so a client still sending receives it (`../transport/linger.ts`).
+ */
+function writeEarly(req: IncomingMessage, res: ServerResponse, answer: ApproverAnswer): void {
+  if (answer.headers.connection === 'close') lingerOnClose(req.socket);
+  write(res, answer);
+}
+
 /** Parse a body: strict UTF-8, the raw-byte scan, then a JSON object; undefined otherwise. */
 function parseBody(bytes: Uint8Array): object | undefined {
   if (!scanRawJson(bytes).ok) return undefined;
@@ -464,7 +484,14 @@ function parseBody(bytes: Uint8Array): object | undefined {
 interface Approver {
   readonly options: ReturnType<typeof readListenerOptions>;
   readonly place: Place;
-  newServer(): Server;
+  newServer(): Serving;
+}
+
+/** A server that answers what it has begun before it closes. */
+interface Serving {
+  readonly server: Server;
+  /** Stop listening (another copy may listen at the same place then), answer what has begun, then close the rest. */
+  close(): Promise<void>;
 }
 
 /** Validate the options and read the developer token once; refusals as {@link startApproverListener}'s. */
@@ -497,30 +524,30 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // 1. Host and Origin (TCP); no Origin at all on the socket.
     if (place.kind === 'tcp') {
-      if (!validateHostHeader(req.headers.host, options.allowedHosts).ok) return write(res, ANSWERS.forbidden);
-      if (!validateOriginHeader(req.headers.origin, options.allowedOrigins).ok) return write(res, ANSWERS.forbidden);
+      if (!validateHostHeader(req.headers.host, options.allowedHosts).ok) return writeEarly(req, res, ANSWERS.forbidden);
+      if (!validateOriginHeader(req.headers.origin, options.allowedOrigins).ok) return writeEarly(req, res, ANSWERS.forbidden);
     } else if (req.headers.origin !== undefined) {
-      return write(res, ANSWERS.forbidden);
+      return writeEarly(req, res, ANSWERS.forbidden);
     }
     // 2. The path and method.
     const match = matchRoute(req.method, req.url);
-    if (!match.ok) return write(res, match.answer);
+    if (!match.ok) return writeEarly(req, res, match.answer);
     // 3. A POST's media type and declared length, from the headers alone.
     if (match.body) {
-      if (!isJsonContentType(req.headers['content-type'])) return write(res, ANSWERS.unsupportedMediaType);
+      if (!isJsonContentType(req.headers['content-type'])) return writeEarly(req, res, ANSWERS.unsupportedMediaType);
       // Node's parser has already refused a Content-Length that isn't plain digits.
       const declared = req.headers['content-length'];
-      if (declared !== undefined && Number(declared) > options.maxBodyBytes) return write(res, ANSWERS.tooLarge);
+      if (declared !== undefined && Number(declared) > options.maxBodyBytes) return writeEarly(req, res, ANSWERS.tooLarge);
     }
     // 4. Bearer authentication, before any byte of the body is read.
     const principal = await authenticate(req.headers.authorization);
-    if (principal === undefined) return write(res, ANSWERS.unauthorized);
+    if (principal === undefined) return writeEarly(req, res, ANSWERS.unauthorized);
     // 5. The body.
     let body: object | undefined;
     if (match.body) {
       const read = await readLimitedBody(req, options.maxBodyBytes);
       if (!read.ok) {
-        if (read.reason === 'too_large') return write(res, ANSWERS.tooLarge);
+        if (read.reason === 'too_large') return writeEarly(req, res, ANSWERS.tooLarge);
         res.destroy();
         return;
       }
@@ -531,18 +558,50 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
     write(res, await runRoute(input.queue, principal, match.route, body));
   };
 
-  const newServer = (): Server =>
-    createServer(
+  const newServer = (): Serving => {
+    const begun = new Set<ServerResponse>();
+    let closing: Promise<void> | undefined;
+    const cut = (): void => server.closeAllConnections();
+    const server = createServer(
       {
         requestTimeout: options.requestTimeout,
         headersTimeout: options.headersTimeout,
         connectionsCheckingInterval: Math.min(1_000, Math.ceil(options.headersTimeout / 2)),
       },
       (req, res) => {
+        // Arrived after an answer that closes the connection: not served, authenticated or counted.
+        if (ignoredAsClosing(req.socket)) return;
+        const left = input.answers?.begin(() => res.headersSent);
+        begun.add(res);
+        res.once('close', () => {
+          begun.delete(res);
+          left?.();
+          if (closing !== undefined && begun.size === 0) cut();
+        });
         // Every step answers for itself; anything unforeseen drops the connection.
         handle(req, res).catch(() => res.destroy());
       },
     );
+    /**
+     * 22-23: a decision in flight is carried out, so its approver hears of it. Listening ends at once, and idle
+     * connections close with it (Node); the rest are cut once nothing begun is left, past the bound, or when the
+     * shutdown is over.
+     */
+    const close = (): Promise<void> =>
+      (closing ??= new Promise<void>((resolve) => {
+        const bound = setTimeout(cut, input.answerBoundMs ?? ANSWER_WAIT_MS);
+        // An open connection keeps the process alive; the bound alone doesn't.
+        bound.unref();
+        input.answers?.over.addEventListener('abort', cut, { once: true });
+        server.close(() => {
+          clearTimeout(bound);
+          input.answers?.over.removeEventListener('abort', cut);
+          resolve();
+        });
+        if (begun.size === 0 || input.answers?.over.aborted === true) cut();
+      }));
+    return { server, close };
+  };
   return { options, place, newServer };
 }
 
@@ -603,14 +662,6 @@ function listen(server: Server, at: { readonly path: string } | { readonly port:
   });
 }
 
-/** Close a server and drop its connections. */
-function closeServer(server: Server): Promise<void> {
-  return new Promise<void>((resolve) => {
-    server.closeAllConnections();
-    server.close(() => resolve());
-  });
-}
-
 /**
  * Start the approver API's listener; resolves once it is listening. Refuses
  * with `MCPack: …` on Windows, for unsafe or unknown options, an unsafe socket
@@ -625,11 +676,9 @@ export async function startApproverListener(
 ): Promise<MCPackApproverListener> {
   const { place, newServer } = await prepareApprover(input, env);
   if (place.kind === 'socket') await prepareSocket(place.path, env.uid);
-  const server = newServer();
-  await listen(server, place.kind === 'socket' ? { path: place.path } : { port: place.port, host: place.host });
-  let closing: Promise<void> | undefined;
   // Node removes the socket file when the server closes.
-  const close = (): Promise<void> => (closing ??= closeServer(server));
+  const { server, close } = newServer();
+  await listen(server, place.kind === 'socket' ? { path: place.path } : { port: place.port, host: place.host });
   let address: MCPackApproverListener['address'];
   if (place.kind === 'socket') {
     try {
@@ -789,7 +838,7 @@ export async function startApproverListenerDuty(
     lastLine = line;
   };
 
-  let bound: { readonly server: Server; readonly ino: number | undefined; readonly address: MCPackApproverListener['address'] } | undefined;
+  let bound: { readonly serving: Serving; readonly ino: number | undefined; readonly address: MCPackApproverListener['address'] } | undefined;
   let binding: Promise<void> | undefined;
   let duty: DutyHandle | undefined;
   let temps = 0;
@@ -815,7 +864,8 @@ export async function startApproverListenerDuty(
     // Another copy renaming its socket into place between the check and the removal loses it until its next beat
     // (it binds again then); renaming the path away to check it would take a live socket from its clients.
     if (place.kind === 'socket' && (await stillOurs(place.path, current.ino))) await fs.rm(place.path, { force: true });
-    await closeServer(current.server);
+    // Not awaited: the duty goes to another copy at once, while this one answers what it has begun (22-23).
+    void current.serving.close();
   };
 
   /** Whether the socket path is free to take: nothing there, a leftover, or a paused holder's socket. */
@@ -839,7 +889,8 @@ export async function startApproverListenerDuty(
 
   const bindOnce = async (): Promise<void> => {
     if (bound !== undefined || duty?.held !== true) return;
-    const server = newServer();
+    const serving = newServer();
+    const { server } = serving;
     if (place.kind === 'tcp') {
       // A fixed port is the setup for several copies: one holder binds it. With port 0, two copies holding the duty
       // at once (a takeover's short overlap) would each listen, on two ports.
@@ -850,7 +901,7 @@ export async function startApproverListenerDuty(
         return;
       }
       const at = server.address() as { address: string; port: number };
-      bound = { server, ino: undefined, address: Object.freeze({ host: at.address, port: at.port }) };
+      bound = { serving, ino: undefined, address: Object.freeze({ host: at.address, port: at.port }) };
       return;
     }
     if (!(await pathFree(place.path)) || duty?.held !== true) return;
@@ -865,11 +916,11 @@ export async function startApproverListenerDuty(
       // copy's that a rename at the same moment put there, and this copy's stop would then remove that live socket.
       const ino = (await fs.lstat(temp)).ino;
       await fs.rename(temp, place.path);
-      bound = { server, ino, address: Object.freeze({ socketPath: place.path }) };
+      bound = { serving, ino, address: Object.freeze({ socketPath: place.path }) };
       lastLine = undefined;
       // A duty lost meanwhile: the duty's stop() unbinds once this bind settled.
     } catch (error: unknown) {
-      await closeServer(server);
+      await serving.close();
       await fs.rm(temp, { force: true });
       logOnce(`MCPack: the approver API could not listen (${codeOf(error)}).`);
     }
@@ -883,7 +934,7 @@ export async function startApproverListenerDuty(
           // Another copy's socket replaced this one's (or it was removed): bind again while the duty is this copy's.
           const stale = bound;
           bound = undefined;
-          await closeServer(stale.server);
+          void stale.serving.close();
         }
         await bindOnce();
       } finally {

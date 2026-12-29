@@ -729,6 +729,7 @@ describe('the upstream ID is recorded in evidence', () => {
       durability: 'durable',
       sharing: 'host',
       open: () => memory.open(),
+      getMany: memory.getMany,
       get: (key, opts) => memory.get(key, opts),
       commit: (batch, opts) => {
         received.push(batch);
@@ -1636,7 +1637,7 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
           defaultRole: 'agent',
           keys: deploymentKeys,
           manifest: manifestOf(generation),
-          journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+          journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
           enforce: enforceFixture(),
           upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })],
         },

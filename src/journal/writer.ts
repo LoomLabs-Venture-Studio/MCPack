@@ -178,6 +178,8 @@ export interface JournalWriterOptions {
    * {@link beforeWrite}'s catch-up: every queued entry that is {@link WriterEntry.fenced} then fails `superseded`.
    */
   readonly superseded?: () => boolean;
+  /** A batch's `fsync` succeeded, so every byte before the cursor is on disk, other copies' batches included (Phase 22). */
+  readonly onFlushed?: () => void;
   /** The records {@link beforeWrite} asked for were written. */
   readonly onPrepended?: (records: readonly JournalRecord[], at: WrittenAt) => void;
   /**
@@ -657,6 +659,7 @@ export class JournalWriter {
     const batchOffset = cursor.offset;
     cursor.chain = next;
     cursor.offset += bytes.length;
+    this.#o.onFlushed?.();
     this.#releaseFlushLock();
     if (prepend.length > 0) this.#o.onPrepended?.(records.slice(0, prepend.length), { batchOffset, firstIndex: 0, time });
     let index = prepend.length;

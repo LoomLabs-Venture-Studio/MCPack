@@ -478,3 +478,10 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 1. Recognising copied data waits for 2.1 (this replaces the answer to Q10). In 2.0 a rule can act on what a person's agents have read, so harmless calls after it are held too.
 2. No field for an agent's own identity now; what `userKey` and `quotaKey` mean is fixed (§7.4). From the records alone, an auditor can't connect the agents of one person or team.
 3. With a detector on, an answer waits up to 10 seconds for the disk and is then withheld, a payment's confirmation included.
+
+## The user's decisions of 2026-12-28 and 29, after the signature
+
+- **21B, "approve the changes" (2026-12-28):** the additions that QA of 21B's PRs 7 and 8 led to are part of the signed text: §1.2 and §1.3, §1.4, §2.6, §3.6, §4.3 and §5.3 of `21B-CONTRACTS-DRAFT.md`, each dated there.
+- **21C, corrections:** §1.2 and §7.2 (2026-12-28), §2.2, §2.3 and §2.4 (2026-12-29). The text said more than is true, or contradicted itself; no behaviour changed.
+- **21C, two new rules (2026-12-29):** a later `clock-reset` with an earlier time lowers stamped answers and sessions again (§6.4); a session record nobody can read is deleted after 24 hours and a minute without a change (§6.3).
+- **`docs/contracts.md` §15.1 (2026-12-29):** step 9, a copy that stops gives its callers up to 5 s to read their answers (22-23).

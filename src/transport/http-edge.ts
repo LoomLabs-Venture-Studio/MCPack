@@ -1,7 +1,6 @@
 import { createServer } from 'node:http';
 import { refuseCapitalEntries } from './allowlist.js';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
-import type { Socket } from 'node:net';
 import {
   DEFAULT_MAX_REQUEST_BODY_SIZE,
   OAuthError,
@@ -18,8 +17,10 @@ import {
 } from '@modelcontextprotocol/server';
 import type { AuthInfo, McpHandlerRequestOptions, McpServerFactory } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
+import type { Answers } from './answers.js';
 import { principalFromAuthInfo, tokenFreeAuthInfo } from './auth-info.js';
 import { echoRequestId } from './id-echo.js';
+import { ignoredAsClosing, lingerOnClose } from './linger.js';
 import {
   BATCH_REFUSED_BODY,
   EMPTY_REQUEST_BODY,
@@ -119,6 +120,11 @@ export interface HttpEdgeOptions {
    * fresh one. Default: none.
    */
   onScanRefused?: (principal: Principal, reason: RawScanReason | 'hook') => string | Promise<string>;
+  /**
+   * Internal (22-23): where the Node face enters its requests, for the shutdown to wait for their answers. The fetch
+   * face doesn't: the caller's own server sends its answers. Default: none.
+   */
+  answers?: Answers | undefined;
   /** Loads `@modelcontextprotocol/node`. Injectable so a missing package can be tested. */
   importNode?: () => Promise<NodeAdapterModule>;
 }
@@ -240,25 +246,12 @@ function writeAnswer(res: ServerResponse, answer: Answer): void {
  * read. The connection lingers like every other early answer (see
  * {@link lingerOnClose}), so a client still uploading receives the whole 413 instead of
  * a reset. The request stays paused: no more of the body is read, and the socket is
- * destroyed when the client closes or after {@link LINGER_MS}.
+ * destroyed when the client closes or after the linger.
  */
 function answerTooLarge(req: IncomingMessage, res: ServerResponse): void {
   lingerOnClose(req.socket);
   writeAnswer(res, TOO_LARGE);
 }
-
-/**
- * How long a connection stays open, discarding input, after an answer sent before
- * its body was read.
- */
-const LINGER_MS = 2_000;
-
-/**
- * Sockets closing after an answer sent before the body was read, each with the
- * number of later requests that arrived on it. No later request on such a socket is
- * served (see the top of the edge's listener).
- */
-const closing = new WeakMap<Socket, number>();
 
 /**
  * Requests that arrived with `Expect: 100-continue` on a server from
@@ -267,36 +260,6 @@ const closing = new WeakMap<Socket, number>();
  * without a valid token gets its 401 without ever being asked to send its body.
  */
 const awaitingContinue = new WeakSet<IncomingMessage>();
-
-/**
- * Later requests ignored on a closing socket before it is destroyed. A well-behaved
- * client sends none after `Connection: close`, and a pipelining client a few at most;
- * past this, the connection is destroyed, so a flood can't make Node parse and hold
- * requests for the whole linger.
- */
-const MAX_REQUESTS_WHILE_CLOSING = 8;
-
-/**
- * Makes this socket close gracefully after its `Connection: close` answer.
- *
- * Node calls `socket.destroySoon()` once such an answer is written. Destroying a
- * socket while the client is still sending its body makes the TCP stack send a
- * reset, and the client can lose the answer it was about to read (measured: most
- * clients sending 1 to 4 MiB lost an early 401). Here the socket half-closes instead
- * (FIN after the answer) while Node keeps reading and discarding the unread body,
- * and it is destroyed when the client closes or after {@link LINGER_MS}. Nothing is
- * buffered. Node keeps parsing what arrives meanwhile, so the socket is also marked
- * as closing: any later request on it is never served.
- */
-function lingerOnClose(socket: Socket): void {
-  closing.set(socket, 0);
-  socket.destroySoon = (): void => {
-    socket.end();
-    const timer = setTimeout(() => socket.destroy(), LINGER_MS);
-    timer.unref();
-    socket.once('close', () => clearTimeout(timer));
-  };
-}
 
 function toResponse(answer: Answer): Response {
   // A 204 may not carry a body, not even an empty one, in a fetch Response.
@@ -684,17 +647,10 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
 
   const listener = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // A request on a connection that already got an answer with `Connection: close`
-    // (QA W3-M1): never checked, authenticated, built or answered, and no state is
-    // kept for it. It is left unread rather than destroyed at once, because destroying
-    // the socket while the client is still sending would reset the connection and the
-    // client could lose the first answer; past MAX_REQUESTS_WHILE_CLOSING it is
-    // destroyed anyway.
-    const later = closing.get(req.socket);
-    if (later !== undefined) {
-      if (later >= MAX_REQUESTS_WHILE_CLOSING) req.socket.destroy();
-      else closing.set(req.socket, later + 1);
-      return;
-    }
+    // is dropped before anything is done with it.
+    if (ignoredAsClosing(req.socket)) return;
+    const left = opts.answers?.begin(() => res.headersSent);
+    if (left !== undefined) res.once('close', left);
     try {
       const target = req.url;
       const refusal = checkHead({
@@ -718,6 +674,8 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       if (awaitingContinue.has(req)) res.writeContinue();
       const parsedBody = await readNodeBody(req, res, auth);
       if (parsedBody === undefined) return;
+      // A subscription's stream stays open; it is no answer to wait for.
+      if ((parsedBody as { method?: unknown }).method === 'subscriptions/listen') left?.();
       const headers: Record<string, string | string[] | undefined> = { ...req.headers };
       delete headers.authorization;
       const edgeReq: EdgeNodeRequest = {

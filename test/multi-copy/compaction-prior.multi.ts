@@ -49,6 +49,7 @@ const DEPLOYMENT = 'cp15';
 /** A store over `h`, with its own in-process locks and the home's clock. */
 function storeOf(h: JournalHome, extra: Partial<Parameters<typeof createFileStateStore>[0]> = {}): FileStateStore {
   return createFileStateStore({
+    durableWaitTimeoutMs: 30_000,
     dir: h.dir,
     fileOps: createFileOps(),
     locks: memoryLocks(),
@@ -127,6 +128,7 @@ describe('21A-18: a snapshot a Phase 20 build wrote', () => {
     const cps = checkpointStore();
     const open = (setting: HashSetting, anchor?: Awaited<ReturnType<typeof readStartupAnchor>>) =>
       prior.store.createFileStateStore({
+        durableWaitTimeoutMs: 30_000,
         dir: h.dir,
         fileOps: prior.ops.createFileOps(),
         locks: memoryLocks(),

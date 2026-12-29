@@ -1955,7 +1955,7 @@ describe('EN-13c-7: a proxy start with a declared program (board decision of 202
       defaultRole: 'agent',
       keys: { request: key('req-1'), requestState: key('rs-1'), content: key('ct-1'), webhook: key('wh-1'), principal: key('pr-1') },
       manifest: { file: manifest, hash: loadManifest(manifest).hash },
-      journal: { dir: journal, fsyncProbe: 'off' },
+      journal: { dir: journal, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       enforce: { ...enforceFixture(), ...(declaredPrograms === undefined ? {} : { declaredPrograms }) },
       upstreams: [{ id: 'billing', transport: 'stdio', command, args: [FIXTURE, `--log=${log}`] }],
     });

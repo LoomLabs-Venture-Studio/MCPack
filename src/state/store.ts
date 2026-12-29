@@ -154,7 +154,25 @@ export interface CommitOptions {
    * with exactly one call of `onLate` or `onLost`. A batch that puts nothing never calls either: it writes nothing.
    */
   readonly onLost?: (conflict: string) => void;
+  /**
+   * 21C (contracts §2.4): the store sets no durable wait for this batch: its commit is answered once the batch is on disk
+   * or has ended without, never `durable_timeout`. For a settlement whose caller keeps its own time.
+   */
+  readonly untimed?: boolean;
 }
+
+/**
+ * How a batch ended, for whoever waits for it (21C contracts §2.4, "Words"). **[INTERNAL]** Only `landed` releases an
+ * answer that waits, or starts a tool.
+ *
+ * - `landed`: on disk, with everything it relied on.
+ * - `lost`: another batch changed something it expected, and nothing of it was written. Read again and try again.
+ * - `failed`: this copy won't write it.
+ * - `unknown`: the wait is over and the batch is still queued. It may still land.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type BatchEnd = { readonly kind: 'landed' } | { readonly kind: 'lost' | 'failed' | 'unknown'; readonly conflict: string };
 
 /**
  * Options of {@link StateStore.get}. **[INTERNAL]**
@@ -170,6 +188,20 @@ export interface CommitOptions {
 export interface ReadOptions {
   readonly fresh?: boolean;
   readonly onDisk?: boolean;
+}
+
+/**
+ * One key as {@link StateStore.getMany} read it. **[INTERNAL]**
+ *
+ * @since v2.0 (Phase 21)
+ */
+export interface KeyRead {
+  /** What `expect` must name for this key; 0 when it is absent. */
+  readonly version: number;
+  /** Undefined when it is absent. */
+  readonly value: unknown;
+  /** This copy wrote what was read, an absence (a deletion) included, and it isn't on disk yet: it may never be. */
+  readonly queued: boolean;
 }
 
 /**
@@ -233,6 +265,13 @@ export interface StateStore {
   open(): Promise<RecoveryReport>;
   /** May be one catch-up behind other copies; `fresh` catches up first. A stale read can only make a later commit conflict. */
   get<T>(key: string, opts?: ReadOptions): Promise<Versioned<T> | undefined>;
+  /**
+   * Several state keys at one instant, in the order given: after at most one catch-up, and with nothing in between, so a
+   * batch that moves a value from one key to another is seen whole or not at all. `fresh` as in {@link get}; without it,
+   * a miss catches up first, as there. A copy whose journal failed answers what it has, as there: only a commit tells.
+   * It refuses the keys of evidence records and outbox entries. @since v2.0 (Phase 21)
+   */
+  getMany(keys: readonly string[], opts?: Pick<ReadOptions, 'fresh'>): Promise<readonly KeyRead[]>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
   /** `timeoutMs`: how long a durable store may wait for its write lock and queued batches before it stops waiting, releases what it can and returns (20-RV-10: the shutdown's time left); default the store's own bound. */

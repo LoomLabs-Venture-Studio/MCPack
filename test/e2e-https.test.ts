@@ -75,4 +75,26 @@ describe("the HTTPS example's upstream", () => {
     child.stdin.end();
     expect(await exited).toBe(0);
   });
+
+  it('is a service with --port: an empty stdin leaves it listening, and SIGTERM stops it', { timeout: 60_000 }, async () => {
+    const files = { cert: join(dir, 'https/server.pem'), key: join(dir, 'https/server.key'), token: join(dir, 'https/server-token') };
+    // A service manager's stdin is /dev/null, which ends at once. Port 0: the system picks one, as without the option.
+    const child = spawn(process.execPath, [EXAMPLE('https-upstream.mjs'), '--port=0', `--cert=${files.cert}`, `--key=${files.key}`, `--token-file=${files.token}`], {
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    stops.push(() => child.kill('SIGKILL'));
+    const exited = new Promise<number | null>((resolve) => child.on('close', resolve));
+    const line = await new Promise<string>((resolve) => createInterface({ input: child.stdout }).once('line', resolve));
+    const status = await new Promise<number | undefined>((resolve, reject) => {
+      request(line.replace('https-upstream: listening ', ''), { method: 'POST', ca: readFileSync(join(dir, 'https/ca.pem')), agent: false }, (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      })
+        .on('error', reject)
+        .end();
+    });
+    expect(status).toBe(401);
+    child.kill('SIGTERM');
+    expect(await exited).toBe(0);
+  });
 });
