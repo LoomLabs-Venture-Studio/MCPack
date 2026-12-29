@@ -17,6 +17,12 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **Types for the response hook and sessions; types only, not in use yet.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, which MCPack doesn't set yet. MCPack reads each member of `config.riskEngine` once at startup (one that throws when read stops startup with `MCPack: config.riskEngine.<member> could not be read.`), keeps `evaluateResponse` but never calls it, and keeps no session ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
 - **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional and MCPack never called it. An `evaluateResponse` that isn't a function is now refused at startup; it used to be ignored.
 
+### Security policy and package details (Phase 22)
+
+- [`SECURITY.md`](./SECURITY.md) says how to report a vulnerability privately and which versions get security fixes: 1.1.x for six months after the release of 2.0.0.
+- [`CONTRIBUTING.md`](./CONTRIBUTING.md) says how to build and test, and what stays out of the public repository.
+- `package.json` names the license (MIT), the repository, the home page and the issue tracker.
+
 ### Enforce mode runs on the durable journal; publishing waits
 
 - **Enforce mode with a rulebook or a risk engine keeps its state in the durable journal (Phase 19).** Plans, holds, approvals, quotas and evidence are kept on disk in `journal.dir`, survive restarts and crashes, and are shared by every copy of the deployment on its machine. Such a deployment needs `journal`, `keys` (with the new `principal` key) and a `manifest`; without `journal.dir` it refuses to start (`MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: …`). Phase 18's in-memory store stays for MCPack's own tests. Without a rulebook or a risk engine, 2.0 runs as a role gate and keeps no evidence unless you configure a journal.
