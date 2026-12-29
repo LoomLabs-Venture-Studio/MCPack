@@ -110,6 +110,8 @@ function storeOf(h: JournalHome, extra: Partial<Parameters<typeof createFileStat
     identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
     policyHash: POLICY,
     idleFlushMs: 1,
+    // No test here is about the 2 s default: they only write to make the file grow.
+    durableWaitTimeoutMs: 30_000,
     log: (line) => h.logs.push(line),
     ...extra,
   });
@@ -2703,13 +2705,15 @@ describe('item 5: snapshotBytes at the edges (the independent review\'s T1 to T4
     expect(b.journalMetrics().compactions).toBe(0);
     // A writes past twice the snapshot; B's next look compacts.
     while (statSync(join(h.dir, JOURNAL_FILE)).size < 2 * size + 20 * KiB) {
-      expect(await a.commit({ put: { 'live/churn': { v: 0, pad: 'z'.repeat(10_000) } } })).toEqual({ ok: true });
+      // Ten records a commit: each commit is one flush, and on a slow disk forty flushes are most of a minute.
+      const put = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`live/churn${i}`, { v: 0, pad: 'z'.repeat(10_000) }]));
+      expect(await a.commit({ put })).toEqual({ ok: true });
     }
     await duty.tick();
     expect(b.journalMetrics().compactions).toBe(1);
     await b.close();
     await a.close();
-  });
+  }, 180_000);
 });
 
 describe('carry 28 (20-10): the compaction duty reports a commit refused on its fence', () => {

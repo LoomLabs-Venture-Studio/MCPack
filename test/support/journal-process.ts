@@ -133,7 +133,7 @@ const assembled = assemble(
     defaultRole: 'agent',
     keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
     manifest: { file: cfg.manifestFile, hash: loadManifest(cfg.manifestFile).hash },
-    journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
+    journal: { dir: cfg.journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
     roleMapping: [{ when: { issuer: approverIssuer, subject: 'separate-approver' }, role: 'approver' }],
     // 21A-09a: this child enforces, through the internal seam (as journalIo is reached); no public option does this.
     enforce: {

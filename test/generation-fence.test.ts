@@ -79,6 +79,7 @@ async function pair(): Promise<Pair> {
   const clock = createGateClock({ wall: () => home.clock.t });
   const start = async (generation: number | null): Promise<FileStateStore> => {
     const store = createFileStateStore({
+      durableWaitTimeoutMs: 30_000,
       dir: home.dir,
       fileOps: createFileOps(),
       locks: table.provider(),

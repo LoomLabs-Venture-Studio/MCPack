@@ -88,6 +88,7 @@ const S384: HashSetting = { alg: 'sha384', contentKeyId: 'c1', principalKeyId: '
 
 function storeOf(h: JournalHome, setting: HashSetting, extra: Partial<Parameters<typeof createFileStateStore>[0]> = {}): FileStateStore {
   return createFileStateStore({
+    durableWaitTimeoutMs: 30_000,
     dir: h.dir,
     fileOps: createFileOps(),
     locks: memoryLocks(),
@@ -748,7 +749,7 @@ async function servedHolding(
     defaultRole: 'agent',
     keys: keyConfig(content),
     manifest: { file, hash: loadManifest(file).hash },
-    journal: { dir: h.dir, fsyncProbe: 'off' },
+    journal: { dir: h.dir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
     // B-21A-4: enforce mode has no developer approver; a separate, verified approver decides.
     roleMapping: separateApproverMapping('approver'),
   };
@@ -882,7 +883,7 @@ async function served(
     defaultRole: 'agent',
     keys: keyConfig(content),
     manifest: { file, hash: loadManifest(file).hash },
-    journal: { dir: h.dir, fsyncProbe: 'off' },
+    journal: { dir: h.dir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
     ...(Object.keys(evidence).length === 0 ? {} : { evidence: evidence as never }),
   };
   const assembled = assembleEnforcing(config, {

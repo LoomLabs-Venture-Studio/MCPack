@@ -196,6 +196,7 @@ async function startCopy(at = home(), options: CopyOptions = {}) {
   const lock = { cut: false };
   const locks = at.locks.provider();
   const store = createFileStateStore({
+    durableWaitTimeoutMs: 30_000,
     dir: await prepareJournalDir(join(at.dir, 'journal'), { fileOps }),
     fileOps,
     locks: { ...locks, tryExclusive: (name) => !(lock.cut && name === 'write') && locks.tryExclusive(name) },

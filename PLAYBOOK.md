@@ -152,10 +152,34 @@ Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agen
 |---|---|---|
 | Tests that fail by chance or on a slow runner, 22-16 (#54) | Merged; also a test that no raw plan handle is left on disk (TM-13) | $7.57 (engineer) |
 | An approver's decision answered only from what is on disk (#57) | Merged. Opus QA: nothing serious; two rare wrong answers fixed (`expired` told too early; a good proof refused unasked) | $29.30 (engineer $11.29, QA $8.39, fixes $5.27 and $4.35) |
-| Evidence acknowledged only when it is on disk on both sides (#56) | Open. Opus QA on a real ext4: writing lost lines again in place doesn't bring them to the disk (80 of 80 trials lost them). Reworked: a failed batch is taken back, or the file copied; the re-check is running | $42.91 so far (engineer $14.48, QA $15.73, fixes $12.70) |
+| Evidence acknowledged only when it is on disk on both sides (#56) | Open on 2026-12-29, waiting for CI. Three QA passes on a real ext4. Two parts were redesigned: which files the sink may remove (the user decided to finish it, 2026-12-28), and the checkpoint file (a whole line is never cut) | about $84 |
 
-**After #56, one PR: what is told outside is on disk** (Opus, $10 to $18 or a little more): the agent's check-back, another copy's batch that isn't flushed yet, hold events, and commits into a journal that compaction has just replaced.
-**Then:** PR 9, once the board has said yes to the changed text; PRs 10 to 12; the threat list brought up to date with everything merged since 2026-12-27 (each new test read against its row); 22-4 and 22-8 when the machine is quiet. **21C** (contracts signed by the board on 2026-12-28, #30; $84 to $225): round 1 is PR 1 (shared types, Sonnet) and PR 5 (unknown phases, Opus); the rounds are in §11 of its draft.
+**After #56, one PR: what is told outside is on disk** (being built since 2026-12-29; Opus, $10 to $18 or a little more): the agent's check-back, another copy's batch that isn't flushed yet, hold events, and commits into a journal that compaction has just replaced.
+**Merged 2026-12-28 and 29** (each PR says what checked it; no human read the code):
+
+| Work | PR | Agents' cost |
+|---|---|---|
+| 21B PR 9: remote tool servers over HTTPS switched on | #60 | $8.87 |
+| 21B PR 10: `mcpack manifest pins --url` | #70 | $3.88 |
+| 21B PR 11: the end-to-end example over HTTPS | #69 | $3.62 |
+| 21C PR 1: shared types | #58 | $2.05 |
+| 21C PR 2: the bounded copy, the projection, the hook's runner | #62 | $12.53 |
+| 21C PR 3: the session record and `getMany` | #67 | $16.82 |
+| 21C PR 4: data labels and session conditions in the rulebook | #59 | $6.44 |
+| 21C PR 5: readers accept a later version's evidence phases | #61 | $17.77 |
+| 22-1: security policy, contributor guide, package fields | #63 | $0.75 |
+| 22-10: the threat list brought up to date | #68 | $1.89 |
+
+**Open on 2026-12-29:** 21B PR 12 (the tool server's own user, #73, fix round); 21C PR 6 (sessions over time, #71), PR 7 (the order for direct calls, #72), PR 10 (conformance suite 2, #74); 22-3 (the publishing job, #64); 22-4 (fuzzing, being built); 22-18 (agents with their own identity, #76); 22-23 (the handover between versions, #66); tests that fail on a slow runner (#75).
+
+**Decisions (the user, 2026-12-28 and 29):**
+1. GitHub's safety settings are on (private vulnerability reports, dependency alerts, secret scanning, no forced push or deletion of `main`).
+2. 2.0 is published through GitHub, each release approved by the user on npm; a trial with `2.0.0-rc.1` comes first. Before it the user reserves `@llvs/mcpack-oidc` with an empty placeholder.
+3. **An older copy steps aside when a newer version starts** (22-23; ADR-001 §4.7 item 13), and nothing in flight is lost: a leaving copy finishes its calls and gives its callers up to 5 s to read their answers (`docs/contracts.md` §15.1, step 9). To be reviewed again for 2.1 or the cluster work: issue #65.
+4. Corrections of signed 21C text (§1.2, §2.2, §2.3, §2.4, §7.2) and two new rules (§6.3, §6.4): dated in the draft.
+5. The release check rebuilds each package and compares it byte for byte (#64).
+
+**21C** (contracts signed by the board on 2026-12-28, #30; $84 to $225): next are PR 8, then PR 9, which switches sessions on, then 11, 12 and 13; the rounds are in §11 of its draft.
 
 **The damaged snapshot, acceptance criteria** (merged 2026-12-28 as #34, which says how each was checked; the fault is under "Carried from QA"):
 - [ ] A journal whose compaction snapshot is incomplete is damage, never a clean file or a torn tail: cut at any batch boundary inside it, cut inside its last batch, one bit flipped there, or that batch overwritten with NUL bytes. Also when the record that says where the snapshot ends is itself in the lost part.
@@ -198,12 +222,12 @@ Phase 22's pieces are under Sprint 7. #27 to #53, less #30, cost $261.29 in agen
 **Plan:** `.planning/phases/22-hardening-docs-and-release/22-PLAN.md`: 22 pieces of work, their acceptance criteria, what each waits for, the fuzzing, and the release in 13 steps. In this file they are 22-1 to 22-22, so as not to be taken for 21B's PRs.
 **Merged 2026-12-28:** the plan (#29, $6.27); 22-2, the release rehearsal (#33, $3.77); 22-7, Docker Desktop's shared folders refused (#40, $1.55); 22-10, the threat list and its check (#37, $13.83); 22-11, the migration guide (#31, $4.35); 22-12, the embeddings adapter 1.2.0 beside 1.1.x and 2.0 (#47, $2.14; not published); 22-14, a newer journal format stops a running copy (#41, $11.02); 22-15 (#49, in the table above).
 **1.1.2 is on npm since 2026-12-28** (22-13; branch `release/1.1.x`, tag `v1.1.2`; `main` records it in #39, $0.46). The user published it.
-**Can start now:** 22-1 (merges only after question 1), 22-4 and 22-8; 22-5 after 22-4. 22-16 is running.
+**Next (2026-12-29):** 22-8 when the machine is quiet, then 22-9; 22-5 after 22-4 (which became two PRs); 22-17 after question 4 below; 22-6, 19, 20 and 21 after 21C.
 **What checked the plan:** the lead read all of it and checked against the code and GitHub: the cited lines for the two journal faults, the filesystem list and the key limit; the repository's settings; the docs address that answers 404; and that `c0c25d3`, the base of the 1.1.x branch, is the public repository's own first commit. The two journal faults aren't reproduced yet; 22-14 and 22-15 do that first.
 **Estimate:** $200 to $380, and $40 to $120 for what the fuzzing, the busy-server test and the audit find. It was made from 21B's costs before they were corrected, so it is probably high.
 **For the board (section 8 of the plan), open since 2026-12-27:**
-- [ ] 1. Turn on GitHub's safety settings for the public repository (22-1 waits for this)
-- [ ] 2. How to publish to npm (22-3 waits for this)
+- [x] 1. Turn on GitHub's safety settings for the public repository (yes, 2026-12-28)
+- [x] 2. How to publish to npm (through GitHub, each release approved by the user; 2026-12-28)
 - [ ] 3. Release 2.0 with the limit on changing a busy deployment's content key, or lift it first
 - [ ] 4. Refuse sloppy addresses and headers for remote tool servers before 2.0 (22-17; it changes §1.2 of the signed 21B text)
 

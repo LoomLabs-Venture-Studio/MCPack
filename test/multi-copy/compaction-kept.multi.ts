@@ -65,7 +65,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const locks = await openJournalLocks(cfg.dir);
 if (!locks.tryShared('presence')) throw new Error('the presence lock is taken');
-const store = createFileStateStore({ dir: cfg.dir, fileOps: createFileOps(), locks, setting: cfg.setting, identity: cfg.identity, policyHash: cfg.policyHash, log });
+const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir: cfg.dir, fileOps: createFileOps(), locks, setting: cfg.setting, identity: cfg.identity, policyHash: cfg.policyHash, log });
 await store.open();
 const now = () => store.clock.now();
 

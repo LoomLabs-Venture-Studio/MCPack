@@ -3,14 +3,15 @@
  * root-owned at /opt/mcpack-gate/gate.mjs and started by the reference launcher, which gives it no argument.
  *
  * - **What it serves** is read from deployment.json beside it, which the installer writes root-owned: the profile
- *   (`flow`, the counting upstream with holds and the approver API; or `perl`, a declared program), the launcher's
- *   facts as the operator states them, and the private directory. Its paths are relative to where this file lies,
- *   so the dry run serves the same bytes from under a staging root.
+ *   (`flow`, the counting upstream with holds and the approver API; `tool`, the same with the tools behind the HTTPS
+ *   server that runs as mcpack-tool, on a journal of its own; or `perl`, a declared program), the launcher's facts as
+ *   the operator states them, and the private directory. Its paths are relative to where this file lies, so the dry
+ *   run serves the same bytes from under a staging root.
  * - **Enforce mode** with no argument: `config.enforce` is the launcher's statement, `paths` names the token table,
- *   `upstreamCode` this directory, and the perl profile declares Perl. `--watch` (only a client of the gate's own
+ *   `upstreamCode` this directory (none for the remote server), and the perl profile declares Perl. `--watch` (only a client of the gate's own
  *   user can pass it: the launcher passes none) leaves `config.enforce` out: watch mode, T-J4 (i), on a journal of its
  *   own (`watch-journal`: a journal refuses a second configuration under one generation).
- * - **The approver API** (flow profile, enforce): `identity.verifier` checks a presented token against the private
+ * - **The approver API** (flow and tool profiles, enforce): `identity.verifier` checks a presented token against the private
  *   token table (SHA-256 digests; the values never reach this file), each entry naming its audience, subject and
  *   person; `roleMapping` puts the two approver subjects in `finance`. The listener takes the journal's socket.
  * - **Its lines**, on stderr (stdout carries only MCP): `su-gate: ready pid <pid>`, `su-gate: metrics().copy <JSON>`,
@@ -72,7 +73,8 @@ const declaration = {
 };
 
 function flowConfig() {
-  const journalDir = join(priv, watch ? 'watch-journal' : 'journal');
+  const remote = deployment.profile === 'tool' ? deployment.tool : undefined;
+  const journalDir = join(priv, remote !== undefined ? 'tool-journal' : watch ? 'watch-journal' : 'journal');
   const tokens = JSON.parse(readFileSync(join(priv, 'tokens.json'), 'utf8'));
   const verifier = {
     verifyAccessToken: async (token) => {
@@ -96,15 +98,23 @@ function flowConfig() {
       { when: { issuer: ISSUER, subject: 'agent-approver' }, role: 'finance' },
     ],
     upstreams: [
-      {
-        id: 'counting',
-        transport: 'stdio',
-        command: process.execPath,
-        args: [join(here, 'counting-upstream.mjs'), `--ledger=${join(priv, 'ledger.jsonl')}`, `--journal=${join(journalDir, 'journal')}`],
-        secretFiles: { UPSTREAM_TOKEN: join(priv, 'upstream-token') },
-      },
+      remote !== undefined
+        ? {
+            id: 'counting',
+            transport: 'http',
+            url: remote.url,
+            secretHeaders: { Authorization: { scheme: 'Bearer', file: join(priv, 'tool-token') } },
+            caFile: join(here, 'tool-ca.pem'),
+          }
+        : {
+            id: 'counting',
+            transport: 'stdio',
+            command: process.execPath,
+            args: [join(here, 'counting-upstream.mjs'), `--ledger=${join(priv, 'ledger.jsonl')}`, `--journal=${join(journalDir, 'journal')}`],
+            secretFiles: { UPSTREAM_TOKEN: join(priv, 'upstream-token') },
+          },
     ],
-    manifest: { file: join(priv, 'manifest-flow.json'), hash: deployment.flow.manifestHash },
+    manifest: remote !== undefined ? { file: join(priv, 'manifest-tool.json'), hash: remote.manifestHash } : { file: join(priv, 'manifest-flow.json'), hash: deployment.flow.manifestHash },
     keys: fileKeyProvider({ path: join(priv, 'keys.json') }),
     journal: { dir: journalDir },
     identity: {
@@ -113,7 +123,7 @@ function flowConfig() {
       verifier,
       static: AGENT,
     },
-    ...(watch ? {} : { enforce: { launcher: deployment.launcher, paths: [join(priv, 'tokens.json')], upstreamCode: [here], declaration } }),
+    ...(watch ? {} : { enforce: { launcher: deployment.launcher, paths: [join(priv, 'tokens.json')], ...(remote !== undefined ? {} : { upstreamCode: [here] }), declaration } }),
   };
 }
 

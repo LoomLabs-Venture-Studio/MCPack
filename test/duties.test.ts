@@ -1390,7 +1390,7 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     const heartbeat = memoryHeartbeat();
     const clock = { wall: 1_000_000, mono: 0 };
     const copy = async () => {
-      const store = createFileStateStore({ dir, fileOps: createFileOps(), locks: table.provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
+      const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir, fileOps: createFileOps(), locks: table.provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
       await store.open();
       cleanups.push(() => store.close());
       const logs: string[] = [];
@@ -1855,7 +1855,7 @@ interface Journal {
 
 async function fileStore(dir?: string): Promise<Journal> {
   const root = dir ?? (await prepareJournalDir(join(await tempRoot(), 'journal'), { fileOps: createFileOps() }));
-  const store = createFileStateStore({ dir: root, fileOps: createFileOps(), locks: lockTable().provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
+  const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir: root, fileOps: createFileOps(), locks: lockTable().provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
   await store.open();
   cleanups.push(() => store.close());
   return { dir: root, store };

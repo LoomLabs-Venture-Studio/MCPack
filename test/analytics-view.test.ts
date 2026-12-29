@@ -621,7 +621,7 @@ async function deployment(): Promise<Deployment> {
     journalDir,
     async start() {
       const assembled = assembleEnforcing(
-        { roles: JOURNAL_ROLES, defaultRole: 'agent', keys, manifest, journal: { dir: journalDir, fsyncProbe: 'off' } },
+        { roles: JOURNAL_ROLES, defaultRole: 'agent', keys, manifest, journal: { dir: journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 } },
         {
           ...createBuildBackend(journalTools()),
           serverInfo: { name: 'an-test', version: '1.0.0' },
