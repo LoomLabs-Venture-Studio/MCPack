@@ -19,6 +19,9 @@
  * allowed for it, only where the journal shows it: a call refused and never
  * run, with a `denied` and an `uncertain` record; an approval answered
  * `journal_unavailable`, its hold `failed` and never run, its usage given back.
+ * Whoever asks again then is told the hold's status, `executing` too
+ * (docs/approvals.md, "After a 503"): a yes only if the approval on disk was
+ * decided after that question.
  *
  * Test-only; never imported from `src/`.
  * @since v2.0 (Phase 22)
@@ -68,6 +71,7 @@ interface Slot {
 }
 
 interface JournalEvidence {
+  readonly ts: number;
   readonly evidenceSeq: number;
   readonly hash: string;
   readonly phase: string;
@@ -144,7 +148,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
   };
 
   const calls: { readonly amount: number; readonly answer: CallAnswer | undefined }[] = [];
-  const holds: { readonly holdId: string; readonly amount: number; approved: boolean; unavailable: boolean }[] = [];
+  const holds: { readonly holdId: string; readonly amount: number; approved: boolean; unavailable: boolean; askedAt: number }[] = [];
   let loading = true;
   let amount = 100;
   const next = (): number => ((amount += 1) % 1_000 === 0 ? (amount += 1) : amount);
@@ -163,6 +167,9 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
       }
     };
     const approve = async (copy: CopyProcess, hold: (typeof holds)[number]): Promise<void> => {
+      const clock = await ask<{ readonly now: number }>(copy, 'clock', {});
+      if (clock === undefined) return;
+      hold.askedAt = clock.now;
       const decided = await ask<{ readonly ok: boolean; readonly reason?: string }>(copy, 'approve', { holdId: hold.holdId, as: 'fin1' });
       if (decided?.ok === true) hold.approved = true;
       if (decided?.reason === 'journal_unavailable') hold.unavailable = true;
@@ -175,7 +182,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
           const answer = await ask<CallAnswer>(copy, 'call', { tool: 'refund', args: { amount: id, plan_handle: planHandle } });
           const held = answer === undefined || !answer.text.startsWith('{') ? undefined : (JSON.parse(answer.text) as { hold_id?: string }).hold_id;
           if (held !== undefined) {
-            holds.push({ holdId: held, amount: id, approved: false, unavailable: false });
+            holds.push({ holdId: held, amount: id, approved: false, unavailable: false, askedAt: 0 });
             const other = pick();
             if ((random() < 0.5 || holds.filter((h) => !h.approved).length > 30) && other !== undefined) await approve(other, holds.at(-1)!);
           }
@@ -270,14 +277,17 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     const fired = (r: JournalEvidence, ...rules: readonly string[]): boolean => rules.every((rule) => r.rulesFired?.includes(rule) === true);
     const cameLate = (finals: readonly JournalEvidence[]): boolean =>
       finals.map((r) => r.phase).sort().join() === 'denied,uncertain' && finals.every((r) => fired(r, 'journal.durable_timeout'));
+    const toldYes = (hold: (typeof holds)[number]): boolean => hold.approved && journal.some((r) => r.phase === 'approval' && r.holdId === hold.holdId && r.ts >= hold.askedAt);
     const approvedLate = (hold: (typeof holds)[number]): boolean =>
-      hold.unavailable && journal.some((r) => r.phase === 'completed' && r.holdId === hold.holdId && fired(r, 'hold.failed', 'call.not_sent', 'journal.durable_timeout'));
+      hold.unavailable && !toldYes(hold) && journal.some((r) => r.phase === 'completed' && r.holdId === hold.holdId && fired(r, 'hold.failed', 'call.not_sent', 'journal.durable_timeout'));
     for (const a of authorized) {
       const finals = journal.filter((r) => FINAL.has(r.phase) && r.decisionId.replace(/\.(completed|uncertain)$/, '') === a.decisionId);
-      if (cameLate(finals)) {
-        check(killed.has(a.writer) || calls.some((c) => c.amount === a.amount && c.answer?.text.startsWith('Refused.') === true), `amount ${a.amount}: its record came too late, and its caller wasn't refused`);
-        continue;
+      // `denied` says that it never ran, whoever was killed. (A copy that lived and gave no answer is found below.)
+      const answer = calls.find((c) => c.amount === a.amount)?.answer;
+      if (finals.some((r) => r.phase === 'denied')) {
+        check(count('seen', a.amount!) === 0 && (answer === undefined || answer.text.startsWith('Refused.')), `amount ${a.amount}: denied, but it ran ${count('seen', a.amount!)} times and its caller got: ${answer?.text}`);
       }
+      if (cameLate(finals)) continue;
       if (!killed.has(a.writer)) check(finals.length === 1, `amount ${a.amount}: authorized by writer ${a.writer}, which lived, with ${finals.length} final records`);
       if (finals.some((r) => r.phase === 'uncertain')) check(mayBeUncertain(a.writer, a.amount), `amount ${a.amount}: uncertain, though its copy lived and its tool answered`);
     }
