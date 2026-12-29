@@ -355,6 +355,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
     - **The older copy's side** ships from 2.0 on (`src/journal/handover.ts`).
       - A look takes the lock shared and lets it go at once. *Held* means busy at every try for 500 ms: a moment's busy answer can be a newer copy that finds nothing to take over. The lock's file is put in place whole, because SQLite also answers busy while another process makes a lock's table (seen in 40 of 40 pairs of processes).
       - A running copy looks every 4 s, whatever duties it holds and also in the failed state, never on a call's path. Held: it drains as for a higher generation (item 10), and never goes back. A copy still starting finishes its start first; its first look follows at once.
+      - A drain, for either reason, finishes everything the gate took before it began, also a call or an approval whose `authorized` record is still on its way to the disk. Until this piece it counted tools already called only, and closed the journal under such a call (3 of 97 rounds of the long run).
       - A starting copy looks before it takes the presence lock, and refuses. The offline commands that write do the same.
       - It never takes the lock exclusively.
     - **The newer version's side** is a set of rules until a version needs it; `test/support/newer-build.ts` is the only code of them.

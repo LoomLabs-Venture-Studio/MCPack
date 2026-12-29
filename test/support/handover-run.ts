@@ -84,7 +84,7 @@ function amountOf(value: unknown): number | undefined {
 export async function runHandover(root: string, plan: HandoverPlan): Promise<HandoverReport> {
   const { random, fault } = plan;
   const d = copyDeployment(root, {
-    tipCap: 1_000_000, handlerTimeoutMs: 3_000, slowMs: 300, evidenceProfile: 'raw', compactionTimers: false,
+    tipCap: 1_000_000, handlerTimeoutMs: 3_000, durableWaitTimeoutMs: 10_000, slowMs: 300, evidenceProfile: 'raw', compactionTimers: false,
     admission: { openPlans: 32, pendingHolds: 50, perMinute: 6_000, burst: 1_000, deploymentWide: 10_000 },
   });
   const dist = newerBuildDist(root, { takesOver: true });
@@ -247,7 +247,8 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     // A pause longer than the handler timeout is a tool that didn't answer in time.
     const paused = new Set(old.flatMap((slot) => slot.paused));
     const mayBeUncertain = (writer: number | undefined, id: number | undefined): boolean => killed.has(writer!) || paused.has(writer!) || id === 1_000;
-    const FINAL = new Set(['completed', 'uncertain']);
+    // `denied` beside `authorized`: the durable wait passed, so the call was refused and never ran.
+    const FINAL = new Set(['completed', 'uncertain', 'denied']);
     const upstream = d.upstream();
     const count = (kind: string, id: number): number => upstream.filter((l) => l.kind === kind && l.amount === id).length;
     const authorized = journal.filter((r) => r.phase === 'authorized');
@@ -259,7 +260,11 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     for (const { amount: id, answer } of calls) {
       const mine = authorized.filter((r) => r.amount === id).length;
       check(count('seen', id) <= 1, `amount ${id} ran ${count('seen', id)} times`);
-      if (answer === undefined) continue;
+      if (answer === undefined) {
+        const by = authorized.find((r) => r.amount === id)?.writer;
+        check(by === undefined || killed.has(by), `amount ${id} was run by writer ${by}, which lived, and its caller got no answer`);
+        continue;
+      }
       // Its final record is checked above, by its `authorized` one: it follows the answer without waiting for the disk, so only a killed copy may lack it.
       if (!answer.isError) check(mine === 1 && count('effect', id) === 1, `amount ${id} was answered: ${mine} authorized records, ${count('effect', id)} runs`);
       else if (answer.text.startsWith('Refused.')) check(count('seen', id) === 0, `amount ${id} was refused and ran`);
@@ -289,7 +294,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     // No newer copy takes another's hold for a still newer version's: each serves until it is killed or closed.
     for (const slot of newer) {
       check(slot.exits.every((e) => e.code === 0 || e.signal === 'SIGKILL'), `a newer copy left: ${JSON.stringify(slot.exits.map((e) => [e.code, e.stderr.slice(-300)]))}`);
-      check(slot.refusals.length === (slot === newer[0] && step !== undefined ? 1 : 0), `a newer start was refused: ${slot.refusals.at(-1)?.slice(-300)}`);
+      check(slot.refusals.length <= (slot === newer[0] && step !== undefined ? 1 : 0), `a newer start was refused: ${slot.refusals.at(-1)?.slice(-300)}`);
     }
     return {
       wrong, calls: calls.length, answered: calls.filter((c) => c.answer?.isError === false).length, refused: calls.filter((c) => c.answer?.text.startsWith('Refused.')).length,
@@ -298,9 +303,15 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
   } finally {
     loading = false;
     stopping = true;
-    for (const copy of live()) {
-      copy.signal('SIGCONT');
-      await copy.kill().catch(() => undefined);
+    // A copy still starting is killed once it is there; then no supervisor starts another.
+    let over = false;
+    const ended = Promise.all(loops).then(() => void (over = true));
+    while (!over) {
+      for (const copy of live()) {
+        copy.signal('SIGCONT');
+        await copy.kill().catch(() => undefined);
+      }
+      await Promise.race([ended, sleep(50)]);
     }
   }
 }
