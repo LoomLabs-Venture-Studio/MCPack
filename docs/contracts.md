@@ -567,7 +567,7 @@ The hook runs once, before the first try to record the answer. Its context is th
 
 ### 3.6 Sessions **[PUBLIC, STABLE]**
 
-**Not in use yet.** This build has the types only. MCPack keeps no session, and `CallContext.session` is always absent. The rest of this section says what 2.0 will do.
+**Not in use yet.** This build has the types and the code of the stored record, which no call uses. MCPack keeps no session, and `CallContext.session` is always absent. The rest of this section says what 2.0 will do.
 
 **One session per person** (`userKey`, §2), shared by every agent, client and copy that acts for them. It is in use when the rulebook labels tools with data classes or has a session condition, or when the engine has `evaluateResponse`. Otherwise nothing is read, written or built, and `ctx.session` is absent.
 

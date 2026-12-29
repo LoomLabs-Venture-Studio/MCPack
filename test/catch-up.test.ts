@@ -1017,6 +1017,7 @@ describe('fresh reads and the writer', () => {
     // A miss catches up without being asked: a stat to see that there is more, one to read it.
     expect(await read(['now', 'old'])).toMatchObject({ values: [1, undefined], stats: 2 });
     expect(await read(['now', 'other'])).toMatchObject({ values: [1, 1], stats: 0 });
+    expect(await read(['now', 'other'], true)).toMatchObject({ values: [1, 1], stats: 1 });
     expect(await read(['now', 'other', 'old'], true)).toMatchObject({ values: [1, 1, undefined], queued: [false, false, false], stats: 1 });
 
     // B's flushes wait: what it queued is read, and may never land.

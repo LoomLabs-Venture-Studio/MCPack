@@ -250,7 +250,8 @@ export interface StateStore {
   /**
    * Several state keys at one instant, in the order given: after at most one catch-up, and with nothing in between, so a
    * batch that moves a value from one key to another is seen whole or not at all. `fresh` as in {@link get}; without it,
-   * a miss catches up first, as there. It refuses the keys of evidence records and outbox entries. @since v2.0 (Phase 21)
+   * a miss catches up first, as there. A copy whose journal failed answers what it has, as there: only a commit tells.
+   * It refuses the keys of evidence records and outbox entries. @since v2.0 (Phase 21)
    */
   getMany(keys: readonly string[], opts?: Pick<ReadOptions, 'fresh'>): Promise<readonly KeyRead[]>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
