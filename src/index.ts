@@ -60,6 +60,9 @@ export { readFileSinkRecords } from './evidence/file-sink-reader.js';
 export type { EvidenceSink, CheckpointStore, Checkpoint } from './contracts.js';
 export { verifyEvidenceChain } from './evidence/verify.js';
 export type { EvidenceChainOptions, EvidenceChainResult, EvidenceChainProblem } from './evidence/verify.js';
+// Phase 21 — evidence of a later version's phases (docs/contracts.md §9.1)
+export { isKnownEvidenceRecord } from './evidence/verify.js';
+export type { EvidenceWireRecord, UnknownPhaseRecord } from './contracts.js';
 export type { EvidenceProfile } from './evidence/profile.js';
 export type {
   EvidenceRecord,

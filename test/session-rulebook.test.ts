@@ -335,7 +335,7 @@ describe('SC-1: every public entry refuses the new keys, as unknown keys', () =>
     ).rejects.toThrow(refused);
   });
 
-  it("with the option off, the risk engine's evaluateResponse is never read", async () => {
+  it.each([[false], [true]])('with the option %j, the hook is read exactly once at startup', async (sessionRulebook) => {
     let reads = 0;
     const riskEngine = {
       name: 'e',
@@ -343,19 +343,35 @@ describe('SC-1: every public entry refuses the new keys, as unknown keys', () =>
       evaluateCall: () => {
         throw new Error('not called');
       },
-      get evaluateResponse(): never {
+      get evaluateResponse() {
         reads += 1;
-        throw new Error('getter ran');
+        return () => ({ scores: {}, rulesFired: [] });
       },
     };
     const rulebook = rulebookOf({ echo: { needsPlan: false } }) as unknown as Rulebook;
     const server = await startBuild(
       { ...local, keys: keyConfig(), rulebook, riskEngine },
-      { store: createTestMemoryStateStore() },
+      { store: createTestMemoryStateStore(), sessionRulebook },
     );
     cleanups.push(() => server.handle.destroy());
-    expect(reads).toBe(0);
+    expect(reads).toBe(1);
   });
+
+  it.each(['name', 'version', 'evaluateCall', 'evaluatePlan', 'evaluateResponse'])(
+    "a getter of the risk engine's %s that throws stops startup, without the engine's text",
+    async (member) => {
+      const riskEngine = { name: 'e', version: '1', evaluateCall: () => undefined as never };
+      Object.defineProperty(riskEngine, member, {
+        get: () => {
+          throw new Error('secret engine text');
+        },
+      });
+      const rulebook = rulebookOf({ echo: { needsPlan: false } }) as unknown as Rulebook;
+      await expect(
+        startBuild({ ...local, keys: keyConfig(), rulebook, riskEngine }, { store: createTestMemoryStateStore() }),
+      ).rejects.toThrow(new Error(`MCPack: config.riskEngine.${member} could not be read.`));
+    },
+  );
 
   it('the internal option opens it, and tells the validator whether the engine has the hook', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});

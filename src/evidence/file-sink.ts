@@ -3,7 +3,7 @@
  * D-19-24; plan 19-09). The default sink when `config.evidence.sink` isn't
  * set: `fileEvidenceSink({ dir: '<journal.dir>/evidence' })`.
  *
- * - **Files.** One `EvidenceRecord` per line, as JSON (its canonical form:
+ * - **Files.** One evidence record per line, as JSON (its canonical form:
  *   the drain reads records back from the journal's canonical frames), in
  *   `evidence-<first evidenceSeq, 16 digits>.jsonl`. A file is closed for
  *   writing when the next line would take it past `maxFileBytes` (default
@@ -71,11 +71,11 @@ import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { canonicalise } from '../canonical.js';
+import type { EvidenceWireRecord } from '../contracts.js';
 import { escapeForDisplay } from '../display.js';
 import { isLinkRefusal, ownFinding } from '../keys/file-provider.js';
 import type { FileFinding } from '../keys/file-provider.js';
 import { describeValue } from '../roles.js';
-import type { EvidenceRecord } from '../state/store.js';
 import { appendVerdict, checkpointProblem, laterCheckpointVersion } from './checkpoint.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from './sink.js';
 
@@ -580,7 +580,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   /** One write, taking the directory's turn: every instance over it in this process queues here (module comment). */
-  const writeInTurn = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
+  const writeInTurn = async (batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     signal.throwIfAborted();
     const key = await keyOfDir();
     signal.throwIfAborted();
@@ -621,14 +621,14 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   /** Refuse a batch unless it goes on from the records held (module comment). */
-  const checkNumbers = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<void> => {
+  const checkNumbers = async (batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<void> => {
     const replayed = batch.filter((record) => record.evidenceSeq <= held);
     /** What the batch says the sink holds. */
     const claims: { readonly evidenceSeq: number; readonly hash: string }[] = [...replayed];
     const next = batch.find((record) => record.evidenceSeq > held);
     if (held > 0 && next?.evidenceSeq === held + 1) claims.push({ evidenceSeq: held, hash: next.evidencePrev });
     const unread = heldHash === undefined ? claims : claims.filter((claim) => claim.evidenceSeq < held);
-    let missing: EvidenceRecord | undefined;
+    let missing: EvidenceWireRecord | undefined;
     for (const plainly of [false, true]) {
       const stored = unread.length === 0 ? new Map<number, readonly string[]>() : await readHeld(unread[0]!.evidenceSeq, unread.at(-1)!.evidenceSeq, plainly, signal);
       if (heldHash !== undefined) stored.set(held, [heldHash]);
@@ -641,7 +641,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     throw new EvidenceNumberError(recordNotHeld(resolvedDir, missing!.evidenceSeq));
   };
 
-  const writeBatch = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
+  const writeBatch = async (batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     await refresh();
     await ready();
     await checkNumbers(batch, signal);
@@ -820,7 +820,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   const sink: EvidenceSink = Object.freeze({
     name: 'file',
     destination: sinkDestination,
-    write: (batch: readonly EvidenceRecord[], signal: AbortSignal) => serial(() => writeInTurn(batch, signal)),
+    write: (batch: readonly EvidenceWireRecord[], signal: AbortSignal) => serial(() => writeInTurn(batch, signal)),
     checkpoints,
     close: () => serial(closeCurrent),
   });
