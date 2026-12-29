@@ -53,6 +53,8 @@ await serveStdio();
 
 ## An upstream's credentials: `secretFiles`
 
+This is about a stdio tool server, which runs as the gate's own user ([what it can read](#how-the-upstream-runs)). For a remote one, see [the credential file](#the-credential-file).
+
 A credential belongs in a file, not in MCPack's environment. `secretFiles: { TRACKER_TOKEN: '/srv/mcpack-gate/private/tracker-token' }` makes the gate read that file once, after the startup check and before the upstream starts, in both modes, and give the value to the upstream's environment as `TRACKER_TOKEN`: not to MCPack's own environment, not to an argument.
 
 The file is read as the key file is: opened without following a link, a regular file this user owns, with no group or other access; at most 4,096 bytes of UTF-8 without a NUL; one trailing `\n` or `\r\n` is removed and any other line break is refused. An empty file is an empty value. POSIX only. A file that fails stops startup with
@@ -74,6 +76,8 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 - **Lowercase names can't be listed** in this release (for example `http_proxy` or `no_proxy`).
 
 ## How the upstream runs
+
+> A stdio tool server runs as the gate's own OS user. It can read the gate's deployment keys, and read and change its journal. In enforce mode MCPack checks that its code belongs to root, so an agent can't replace it. It doesn't contain a tool server that is malicious, or that an agent can trick into reading or writing files. For that, run the server as its own user and give MCPack its URL ([how](enforce-mode.md#the-tool-server-as-its-own-user)).
 
 - **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
 - **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
@@ -181,7 +185,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-No `upstreamCode` is needed: MCPack starts no program. Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, start with `"tools": []` and paste the entries the first refusal prints ([tool pins](manifest.md#tool-pins)); `mcpack manifest pins` can't read a URL yet; its `--tools` form takes a file that holds the array of tools from the server's `tools/list` (the `tools` member, not the whole result).
+No `upstreamCode` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, start with `"tools": []` and paste the entries the first refusal prints ([tool pins](manifest.md#tool-pins)); `mcpack manifest pins` can't read a URL yet; its `--tools` form takes a file that holds the array of tools from the server's `tools/list` (the `tools` member, not the whole result).
 
 ### The entry
 

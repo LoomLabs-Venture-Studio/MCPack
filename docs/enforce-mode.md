@@ -154,7 +154,7 @@ sudo -n -u mcpack-gate /usr/local/sbin/mcpack-gate-launcher
 
 ### The gate
 
-`/opt/mcpack-gate/gate.mjs`, root-owned. A proxy gate with one stdio upstream, its credential in a secret file:
+`/opt/mcpack-gate/gate.mjs`, root-owned. A proxy gate with one stdio upstream, its credential in a secret file. That upstream runs as the gate's user and can read its keys; to keep a tool server away from them, [give it its own user](#the-tool-server-as-its-own-user):
 
 ```js
 import { readFileSync } from 'node:fs';
@@ -311,6 +311,8 @@ A name that starts `NODE_`, `LD_`, `DYLD_`, `npm_` or `BASH_FUNC_`, or is one of
 
 ## A proxy upstream's credentials
 
+This is about a tool server MCPack starts itself, which runs as the gate's own user and [can read the gate's files](#a-proxy-upstreams-launch). A remote server's credential goes in [`secretHeaders`](#a-remote-tool-server).
+
 `upstreams[].secretFiles` maps up to 16 variable names to absolute paths. The gate reads each file itself, once, after the check and before the upstream starts, and gives the value to the upstream's environment only: not MCPack's own environment, not an argument. Read the file as MCPack reads the key file:
 
 - opened with `O_NOFOLLOW`, a regular file this user owns, with no group or other access;
@@ -327,6 +329,8 @@ In enforce mode each file and its directories are in the private set too, so the
 Rotating a credential is a new configuration generation: the fingerprint holds each secret file's keyed digest and the values of the variables the gate forwards, so two copies given different credentials are refused as different configurations.
 
 ## A proxy upstream's launch
+
+> A stdio tool server runs as the gate's own OS user. It can read the gate's deployment keys, and read and change its journal. In enforce mode MCPack checks that its code belongs to root, so an agent can't replace it. It doesn't contain a tool server that is malicious, or that an agent can trick into reading or writing files. For that, run the server as its own user and give MCPack its URL ([how](#the-tool-server-as-its-own-user)).
 
 In enforce mode MCPack must be able to verify what an upstream runs. The `upstream` check judges each upstream before it starts, so before any secret file is read:
 
@@ -415,7 +419,7 @@ MCPack: upstream "<id>" is a remote server: MCPack can't see what code it runs, 
 **What nothing here can judge:**
 
 - which code the server runs, who controls it, and whether it changes;
-- which user it runs as;
+- which user it runs as ([its own](#the-tool-server-as-its-own-user), if it is on this machine);
 - whether the agent can reach it some other way (the login test below finds some mistakes);
 - whether opening a session or listing its tools has side effects. MCPack does both at every start.
 
@@ -462,6 +466,128 @@ The first two are refusals, the third is the warning. **Someone has to read the 
 - an agent that has a valid credential of its own.
 
 **What it costs.** The test, the session and the tool list share 30 seconds. A server that stays silent instead of refusing takes 10 of them (a lower `idleTimeoutMs` ends the wait sooner), and counts as one that didn't refuse. Each start makes one login attempt with a wrong credential, which some services count. An answer such as 400 or 429 to it doesn't count as a refusal, so a gate that restarts in a loop can fail to start against a server on this machine that limits logins. In watch mode the test doesn't run and no address is checked, because there the agent usually shares the gate's user.
+
+### The tool server as its own user
+
+A tool server on the gate's machine can run as a third account, `mcpack-tool`. MCPack doesn't start it: the system's service manager does, and the gate reaches it by HTTPS on `127.0.0.1`. Then a hijacked tool server can't read the gate's keys, credential file, manifest or journal, can't write the journal, and can't read the gate's environment or memory, list its open files or signal it.
+
+The `separate-user` CI job builds this layout on Ubuntu 24.04 with the example's HTTPS server, starts a gate in enforce mode on it, and checks the paths, the five steps and what the agent and the tool server can do, with the real accounts. **The gate itself checks only part of it:** its own files, the CA file, and that the server refuses a missing and a wrong credential. It can't see which user the server runs as.
+
+It adds to [the reference layout](#the-reference-layout):
+
+| Path | Owner and mode | Holds |
+|---|---|---|
+| `/opt/mcpack-tool` | root, no group or other write | The tool server's code |
+| `/etc/systemd/system/mcpack-tool.service` | root:root 0644 | The service file |
+| `/srv/mcpack-tool` | **mcpack-tool 0700** | Its data, its certificate and private key, and its own copy of the credential |
+| `/opt/mcpack-gate/tool-ca.pem` | root:root 0644 | The CA certificate, named by `caFile` |
+| `/srv/mcpack-gate/private/tool-token` | mcpack-gate 0600 | The gate's copy of the credential |
+
+**1. The account.** It is in no group of the gate's or the agent's, and has no `sudo` grant, no added capability and no access to a container runtime. No other account may act as it either: one that can, can read the credential.
+
+```sh
+sudo useradd --system --user-group --home-dir /srv/mcpack-tool --no-create-home --shell /usr/sbin/nologin mcpack-tool
+sudo install -d -o root -g root -m 0755 /opt/mcpack-tool
+sudo install -d -o mcpack-tool -g mcpack-tool -m 0700 /srv/mcpack-tool
+```
+
+Install the server's code under `/opt/mcpack-tool` as root, as the gate's code was.
+
+**2. The certificate.** In a root shell (`sudo -i`), make a CA, sign one certificate for the address `127.0.0.1`, and delete the CA's private key, so nobody can sign another under that CA:
+
+```sh
+cd "$(mktemp -d -p /dev/shm)"
+umask 077
+openssl req -x509 -newkey rsa:3072 -nodes -days 365 -subj '/CN=mcpack-tool CA' -keyout ca-key.pem -out tool-ca.pem
+openssl req -new -newkey rsa:3072 -nodes -subj '/CN=127.0.0.1' -keyout key.pem -out server.csr
+printf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n' > server.ext
+openssl x509 -req -days 365 -in server.csr -CA tool-ca.pem -CAkey ca-key.pem -set_serial 1 -extfile server.ext -out cert.pem
+rm ca-key.pem server.csr server.ext
+install -o mcpack-tool -g mcpack-tool -m 0600 cert.pem key.pem /srv/mcpack-tool/
+install -o root -g root -m 0644 tool-ca.pem /opt/mcpack-gate/tool-ca.pem
+rm cert.pem key.pem tool-ca.pem
+```
+
+`CA:FALSE` matters: a server certificate that is itself a CA could sign others. After 365 days it has expired, and MCPack sends the server nothing. To renew it, repeat this step with a new CA, raise `deployment.generation` and restart both. It ends no waiting approval.
+
+**3. The credential.** 32 random bytes, in one file for each user. In the same root shell:
+
+```sh
+token=$(openssl rand -hex 32)
+printf '%s\n' "$token" | install -o mcpack-tool -g mcpack-tool -m 0600 /dev/stdin /srv/mcpack-tool/token
+printf '%s\n' "$token" | install -o mcpack-gate -g mcpack-gate -m 0600 /dev/stdin /srv/mcpack-gate/private/tool-token
+unset token
+```
+
+The server must answer 401 to every request without it, not only to the first. The credentials of the service behind the tool server, such as a payment provider's key, now belong to `mcpack-tool`; the gate never holds them.
+
+**4. The service.** The server must listen on `127.0.0.1` only. `server.js` stands for yours:
+
+```ini
+# /etc/systemd/system/mcpack-tool.service (root:root 0644)
+[Unit]
+Description=The tool server behind MCPack
+
+[Service]
+User=mcpack-tool
+Group=mcpack-tool
+UMask=0077
+WorkingDirectory=/srv/mcpack-tool
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ExecStart=/opt/mcpack-node/bin/node /opt/mcpack-tool/server.js
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now mcpack-tool
+```
+
+**5. The gate.** In [the gate's file](#the-gate), replace the upstream and leave `upstreamCode` out:
+
+```js
+  upstreams: [{
+    id: 'billing',
+    transport: 'http',
+    url: 'https://127.0.0.1:17443/mcp',
+    secretHeaders: { Authorization: { scheme: 'Bearer', file: `${priv}/tool-token` } },
+    caFile: '/opt/mcpack-gate/tool-ca.pem',
+  }],
+```
+
+**The URL has the exact address the server listens on, never `localhost`.** That name can mean `::1` first, so another local user who opens the same port there would stop every call while the real server runs.
+
+Then [check it](#check-it-then-start-it), with these options in place of the stdio upstream's `--path` and `--upstream-code`:
+
+```sh
+--path /srv/mcpack-gate/private/tool-token --ca /opt/mcpack-gate/tool-ca.pem --upstream-code /opt/mcpack-tool --service-file /etc/systemd/system/mcpack-tool.service
+```
+
+`owner` and `mode` must pass. The command doesn't look at `/srv/mcpack-tool` or at the account: check those with `sudo stat -c '%a %U:%G %n' /srv/mcpack-tool /srv/mcpack-tool/*`, `id mcpack-tool` and `sudo -l -U mcpack-tool`.
+
+**Who can do what:**
+
+| Local user | Reads the gate's keys or journal | Calls the tool server directly | Pretends to be the tool server |
+|---|---|---|---|
+| The agent's | No | It can connect, but has no credential, so it is refused | It can take the port while the server is down, but has no trusted certificate, so it receives nothing |
+| The tool server's | No | It is the server | It is the server |
+| The gate's | Yes | Yes | No: it can't read the certificate's key |
+| root | Yes | Yes | Yes |
+
+**What this layout doesn't do:**
+
+- **A tool that reads files or runs code for the agent undoes part of it.** It acts as `mcpack-tool`, so it can read that user's credential and certificate key. The agent can then call the server without the gate, or take its place when it is down. It still can't reach the gate's keys or journal. For such a server, keep the credential check and the certificate in a TLS front under a third account of its own, with the tool server behind it on a Unix socket that only the front can open.
+- **A server that supports only plain HTTP** needs a TLS front too, with the server on a Unix socket in `/srv/mcpack-tool`. If it can only listen on a port, that port is open to every local user, and MCPack can't see it. That layout isn't safe.
+- **A server that speaks only stdio** needs a bridge program that serves it over HTTPS as `mcpack-tool`. MCPack doesn't supply one.
+- **Any local user can stop the service** by taking the port while the server is down. Calls are then answered as not sent, and stderr names the certificate.
+- **Any local user can fill a shared disk,** and under 64 MiB free the gate refuses calls. Give `/srv/mcpack-tool` a file system of its own, or a quota.
+- **In a container,** publish the server's port on `127.0.0.1`, name that address, and mount none of the gate's directories.
+
+A TLS front, a stdio bridge and a server in a container are advice: the CI job doesn't build them.
 
 ## `mcpack enforce check`
 
