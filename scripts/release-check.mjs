@@ -216,7 +216,10 @@ function readTarball(file) {
       if (text(156, 1) === 'x') throw new Error(`${shown} is a pax record: npm pack writes one for a name that is too long or not plain ASCII, and ours have none`);
       const inside = path.slice(path.indexOf('/') + 1);
       const mode = parseInt(text(100, 8), 8);
-      const bytes = tar.subarray(at + 512, at + 512 + parseInt(text(124, 12), 8));
+      const size = parseInt(text(124, 12), 8);
+      // Such a size takes 11 digits: `packed()` would write a header of 513 bytes, which no reader takes.
+      if (size >= 8 ** 10) throw new Error(`${shown} says it has 8^10 bytes or more, which npm pack's header has no room for`);
+      const bytes = tar.subarray(at + 512, at + 512 + size);
       const again = packed(`package/${inside}`, mode, bytes);
       const differs = again.findIndex((byte, i) => byte !== tar[at + i]);
       if (differs >= 0) throw new Error(`byte ${at + differs} of the tar, in ${shown}, is not what npm pack writes`);

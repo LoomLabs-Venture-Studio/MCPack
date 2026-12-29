@@ -410,6 +410,7 @@ describe('release-check: a tarball that npm pack would not write', () => {
     ['a file that others may write to', () => added({ name: 'package/dist/a.js', mode: 0o666, body: OTHER }), A],
     ['a wrong header checksum', () => added({ name: 'package/dist/a.js', body: OTHER, checksum: 1 }), A],
     ['a size past the end', () => added({ name: 'package/dist/a.js', size: '7777777777 \0' }), A],
+    ['a size of 8^10 bytes', () => added({ name: 'package/dist/a.js', size: '10000000000 ' }), '"package/dist/a.js" says it has 8^10 bytes or more'],
     ['a size below nothing', () => added({ name: 'package/dist/a.js', size: '-000002000 \0', body: OTHER }), A],
     ['a size that is not octal', () => added({ name: 'package/dist/a.js', size: `\x80${'\0'.repeat(11)}` }), A],
     ['an entry after the end', () => gzip(Buffer.concat([tar(good()), tar([{ name: 'package/dist/a.js', body: OTHER }])])), NO_END],
