@@ -459,8 +459,8 @@ describe('journal accept-truncation', () => {
     const failed = await cli([...args, '--yes'], { fileOps: createFileOps(faults.raw) });
     expect(failed.code).toBe(MCPACK_EXIT.io);
     expect(failed.stderr).toMatch(/^mcpack: the journal failed \(fsync(Dir)?: EIO\); nothing more is written or acknowledged until a restart\.\n$/);
-    // A read error while recomputing the list, and a directory that can't be examined.
-    const unreadable = await cli([...args, '--yes'], { fileOps: createFileOps(faultFs().fail('read', 'EIO').raw) });
+    // A read error while recomputing the list (the look for a newer format, which decides nothing then, met the first), and a directory that can't be examined.
+    const unreadable = await cli([...args, '--yes'], { fileOps: createFileOps(faultFs().fail('read', 'EIO').fail('read', 'EIO').raw) });
     expect(unreadable).toMatchObject({ code: MCPACK_EXIT.io, stderr: 'mcpack: EIO: injected fault, read\n' });
     const hidden = await cli([...args, '--yes'], { fileOps: createFileOps(faultFs().fail('lstat', 'EACCES').raw) });
     expect(hidden).toMatchObject({ code: MCPACK_EXIT.io, stderr: 'mcpack: EACCES: injected fault, lstat\n' });
@@ -834,8 +834,8 @@ describe('21A-02: a journal of a newer format is refused by every command, with 
       expect(run.stdout).toBe('');
       expect(readFileSync(path)).toEqual(before);
       expect(statSync(path).mtimeMs).toBe(mtime);
-      expect(readdirSync(dir).filter((name) => name.startsWith('journal'))).toEqual(['journal']);
-      expect(readdirSync(join(dir, 'quarantine'))).toEqual([]);
+      // Refused before the directory is prepared: not even its subdirectories are made.
+      expect(readdirSync(dir)).toEqual(['journal']);
     }
   });
 
@@ -865,6 +865,22 @@ describe('21A-02: a journal of a newer format is refused by every command, with 
     const run = await cli(['journal', 'clock-reset', dir, '--yes']);
     expect(run).toMatchObject({ code: MCPACK_EXIT.refused, stdout: '', stderr: `${TEXT}\n` });
     expect(readFileSync(path)).toEqual(before);
+  });
+
+  it('the commands that write say so before they ask for a lock: a copy that runs holds the presence lock', CHILD, async () => {
+    const { dir } = newerJournal();
+    const current = journalDir(smallJournal(2).bytes(), 'current').dir;
+    await holdPresence(dir);
+    await holdPresence(current);
+    for (const argv of [
+      ['journal', 'accept-truncation', dir, '--after-seq', '1', '--discard-digest', `sha384:${'0'.repeat(96)}`, '--yes'],
+      ['journal', 'clock-reset', dir, '--yes'],
+      ['journal', 'restore', current, '--from', dir, '--yes'],
+    ]) {
+      expect(await cli(argv)).toEqual({ code: MCPACK_EXIT.refused, stdout: '', stderr: `${TEXT}\n` });
+    }
+    // Over a newer version's journal, a backup of this version's is what `restore` is for: only the running copy stops it.
+    expect(await cli(['journal', 'restore', dir, '--from', current, '--yes'])).toEqual({ code: MCPACK_EXIT.refused, stdout: '', stderr: `mcpack: ${COPY_RUNNING}\n` });
   });
 
   it('journal restore refuses a backup of a newer format (exit 1), and the journal in place is as it was', async () => {

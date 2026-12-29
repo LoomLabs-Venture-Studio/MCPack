@@ -14,7 +14,7 @@
  *
  * Runs through `npm run test:multi`; its children run `dist/` (build first).
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -114,6 +114,23 @@ describe("22-23: an older copy that doesn't leave", () => {
     expect(await tip(newer, 4)).toMatchObject({ isError: false });
     expect(d.effects('tip').map((line) => line.amount)).toEqual([4]);
   }, 180_000);
+});
+
+describe('an older version that is started again after a newer one took the journal over', () => {
+  it('refuses with the newer-version text without any lock: another process holds all of them', async () => {
+    const dir = root();
+    const d = copyDeployment(dir, { tipCap: 100 });
+    const newer = await start(d, { dist: newerBuildDist(dir, { takesOver: true }), tweak: { mode: 'enforce' } });
+    expect(await tip(newer)).toMatchObject({ isError: false });
+    await newer.close();
+    const written = readFileSync(d.journalPath);
+    const holder = await startLockHelper(d.root);
+    procs.push(holder);
+    await holder.request('open', { dir: d.journalDir });
+    for (const name of ['handover', 'presence', 'write']) await holder.request('hold', { dir: d.journalDir, name, mode: 'exclusive' });
+    await expect(d.start()).rejects.toThrow(newerFormatMessage(NEWER_FORMAT));
+    expect(readFileSync(d.journalPath)).toEqual(written);
+  }, 60_000);
 });
 
 describe('22-23: what is on its way to the disk when the drain begins', () => {

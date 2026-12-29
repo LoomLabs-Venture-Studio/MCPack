@@ -71,7 +71,9 @@
  *
  * **Every copy stopped.** `restore`, `accept-truncation` and `clock-reset` check the journal
  * directory as the gate does (this user's, mode 0700), take the presence lock
- * exclusively, and refuse (exit 1) while any copy holds it. They need `--yes`,
+ * exclusively, and refuse (exit 1) while any copy holds it. A journal (for
+ * `restore`, a backup) that a newer MCPack wrote in is refused before any lock
+ * is taken. They need `--yes`,
  * or a "yes" typed on a terminal; without either they refuse before reading
  * anything.
  *
@@ -112,7 +114,7 @@ import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, isUnknownPhase, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { HANDOVER_COMMAND_REFUSAL, handoverHeld } from './handover.js';
 import { openJournalLocks } from './locks.js';
-import { discardListAfter, inspectJournal, newerFormatMessage, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { discardListAfter, inspectJournal, lookForNewerFormat, newerFormatMessage, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────
@@ -1137,6 +1139,12 @@ function refuseAsStartup(ctx: Ctx, message: string, code: number): number {
   return code;
 }
 
+/** Before any lock: the refusal of a journal a newer version wrote in, printed, or null ({@link lookForNewerFormat}). */
+async function refuseNewerUnlocked(ctx: Ctx, path: string): Promise<number | null> {
+  const newer = await lookForNewerFormat(path, ctx.ops);
+  return newer === null ? null : refuseAsStartup(ctx, newer.message, MCPACK_EXIT.refused);
+}
+
 /** An empty journal beside a kept file, which startup refuses: `verified` with that as its damage. */
 function lostJournal(verified: Verified): Verified {
   const description = journalLostMessage(false);
@@ -1471,6 +1479,9 @@ async function journalRestore(dir: string, from: string, yes: boolean, ctx: Ctx)
   if (!(await exists(ctx.ops, backup))) return ctx.fail(`there is no journal to restore at ${backup}`, MCPACK_EXIT.io);
   const [here, there] = [await ctx.ops.stat(root), await ctx.ops.stat(backupDir)];
   if (here.dev === there.dev && here.ino === there.ino) return ctx.fail('--from must be a backup directory, not the journal directory itself (see mcpack --help)', MCPACK_EXIT.usage);
+  // The backup's format only: restoring an older backup over a newer version's journal is the way back.
+  const newer = await refuseNewerUnlocked(ctx, backup);
+  if (newer !== null) return newer;
 
   const result = await withCopiesStopped(root, ctx.ops, () => restoreLocked(root, backup, yes, ctx));
   return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
@@ -1555,6 +1566,8 @@ async function journalAcceptTruncation(dir: string, afterSeqText: string, given:
   if (missing !== null) return missing;
   const path = join(root, JOURNAL_FILE);
   if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
+  const newer = await refuseNewerUnlocked(ctx, path);
+  if (newer !== null) return newer;
   const result = await withCopiesStopped(root, ctx.ops, () => acceptLocked(root, Number(afterSeqText), given, yes, ctx));
   return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
@@ -1655,6 +1668,8 @@ async function journalClockReset(dir: string, yes: boolean, ctx: Ctx): Promise<n
   if (missing !== null) return missing;
   const path = join(root, JOURNAL_FILE);
   if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
+  const newer = await refuseNewerUnlocked(ctx, path);
+  if (newer !== null) return newer;
   const result = await withCopiesStopped(root, ctx.ops, () => clockResetLocked(root, yes, ctx));
   return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
