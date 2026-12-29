@@ -311,7 +311,7 @@ describe('release-check: the packed packages', () => {
     expect(run.status).toBe(2);
   });
 
-  it.each([[['--sdk', 'newest']], [['--release', '2.0.0', '--oidc', 'none']], [['--release', 'v2']], [['--core', 'none']], [['--core', 'no-such-thing']], [['--bogus']]])(
+  it.each([[['--sdk', 'newest']], [['--release', '2.0.0', '--oidc', 'none']], [['--release', 'v2']], [['--core', 'none']], [['--core', 'no-such-thing']], [['--retry-wait', 'soon']], [['--bogus']]])(
     'exits 2 on bad arguments %j',
     (args) => {
       expect(spawnSync(process.execPath, [SCRIPT, ...args, '--static'], { encoding: 'utf8' }).status).toBe(2);
@@ -530,9 +530,10 @@ describe('release-check: a tarball that npm pack would not write', () => {
 /**
  * An `npm` in front of the real one that leaves a file when it is asked to
  * install. With `writes`, the install succeeds and puts only each package's
- * `package.json` there; without it, it fails.
+ * `package.json` there; without it, it fails. The first installs fail with
+ * the texts in `fails`, one each, and leave a file behind.
  */
-function standInNpm(writes?: Record<Key, Fixture>): { env: NodeJS.ProcessEnv; installed: string } {
+function standInNpm(writes?: Record<Key, Fixture>, fails: readonly string[] = []): { env: NodeJS.ProcessEnv; installed: string } {
   const bin = tempDir();
   const installed = join(bin, 'installed');
   const real = process.env['PATH']!.split(delimiter).map((folder) => join(folder, 'npm')).find((file) => existsSync(file))!;
@@ -544,7 +545,13 @@ if (args[0] !== 'install') {
   const run = require('node:child_process').spawnSync(${JSON.stringify(real)}, args, { stdio: 'inherit' });
   process.exit(run.status ?? 1);
 }
-fs.appendFileSync(${JSON.stringify(installed)}, 'install\\n');
+fs.appendFileSync(${JSON.stringify(installed)}, fs.existsSync('left-behind') ? 'install over a failed one\\n' : 'install\\n');
+const failure = ${JSON.stringify(fails)}[fs.readFileSync(${JSON.stringify(installed)}, 'utf8').split('\\n').length - 2];
+if (failure !== undefined) {
+  fs.writeFileSync('left-behind', '');
+  console.error(failure);
+  process.exit(1);
+}
 for (const pkg of ${JSON.stringify(packages)}) {
   fs.mkdirSync('node_modules/' + pkg.name, { recursive: true });
   fs.writeFileSync('node_modules/' + pkg.name + '/package.json', JSON.stringify(pkg));
@@ -608,6 +615,48 @@ describe('release-check: nothing is installed from a package that failed', () =>
     expect(run.stdout).toContain('not installed: a tarball was refused');
     expect(run.status).toBe(1);
     expect(existsSync(npm.installed)).toBe(false);
+  });
+
+  /** npm 10's lines when a dependency's install script failed: as onnxruntime-node's did on 2026-12-29, shortened. */
+  const scriptFailed = (code: string): string => [
+    'npm error code 1', 'npm error path /tmp/project-floor/node_modules/onnxruntime-node', 'npm error command failed',
+    'npm error command sh -c node ./script/install', 'npm error AggregateError [ETIMEDOUT]: ', `npm error   code: '${code}',`,
+  ].join('\n');
+  const network: [string, string, string][] = [
+    ["a dependency's install script could not download", scriptFailed('ETIMEDOUT'), 'ETIMEDOUT'],
+    ['npm could not reach the registry', 'npm error code ECONNRESET\nnpm error network aborted', 'ECONNRESET'],
+  ];
+  // Only `package.json` is written, so the checks after the install fail, as in the case below: these are about npm.
+  const EMPTY = 'npm install in an empty project';
+  const installs = (npm: { installed: string }): string => readFileSync(npm.installed, 'utf8');
+
+  it.each(network)('installs again, in a new project, and says so, when %s', (_what, text, code) => {
+    const npm = standInNpm(fixtures(), [text, text]);
+    const run = checkInstalling(fixtures(), npm, ['--sdk', 'floor', '--retry-wait', '0']);
+    expect(run.out).toContain(`ok    SDK floor: ${EMPTY}`);
+    for (const tried of [1, 2]) expect(run.out).toContain(`retry SDK floor: npm install failed on the network (${code}), try ${tried} of 3; again in 0 s\n${text}`);
+    expect(installs(npm)).toBe('install\n'.repeat(3));
+  });
+
+  it.each(network)('fails after the third try when %s each time', (_what, text) => {
+    const npm = standInNpm(fixtures(), [text, text, text]);
+    const run = checkInstalling(fixtures(), npm, ['--sdk', 'floor', '--retry-wait', '0']);
+    expectOneFailure(run, EMPTY);
+    expect(installs(npm)).toBe('install\n'.repeat(3));
+  });
+
+  it.each([
+    ['the peers cannot be resolved, after a warning about the network', "npm warn network code: 'ETIMEDOUT'\nnpm error code ERESOLVE\nnpm error ERESOLVE could not resolve"],
+    ['a version is not on npm', 'npm error code ETARGET\nnpm error notarget No matching version found'],
+    ['the registry answers with an error', 'npm error code E503\nnpm error 503 Service Unavailable'],
+    ["a dependency's install script fails on its own", scriptFailed('ENOENT').replace('AggregateError [ETIMEDOUT]', 'Error')],
+    ['npm says nothing', ''],
+  ])('installs once when %s', (_what, text) => {
+    const npm = standInNpm(fixtures(), [text]);
+    const run = checkInstalling(fixtures(), npm, ['--sdk', 'floor', '--retry-wait', '0']);
+    expectOneFailure(run, EMPTY);
+    expect(run.out).not.toContain('retry');
+    expect(installs(npm)).toBe('install\n');
   });
 
   it('runs nothing, and installs no more, when npm wrote other files than the checked ones', () => {
