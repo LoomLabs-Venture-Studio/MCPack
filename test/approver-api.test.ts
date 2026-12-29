@@ -152,6 +152,7 @@ function failingStore(inner: StateStore): StateStore & { failWith?: (batch: Comm
     sharing: 'host' as const,
     clock: (inner as { clock?: unknown }).clock,
     open: () => inner.open(),
+    getMany: inner.getMany,
     get: <T>(key: string, opts?: { readonly fresh?: boolean }) => inner.get<T>(key, opts),
     scan: (prefix: string, opts?: { readonly limit?: number }) => inner.scan(prefix, opts),
     close: () => inner.close(),

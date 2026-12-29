@@ -91,6 +91,7 @@ function spied(inner: MemoryStateStore): Spied {
   return {
     durability: inner.durability, sharing: inner.sharing, clock: inner.clock, reads, writes,
     open: () => inner.open(),
+    getMany: (keys, opts) => (reads.push(...keys), inner.getMany(keys, opts)),
     get: (key, opts) => (reads.push(key), inner.get(key, opts)),
     scan: (prefix, opts) => (reads.push(`${prefix}*`), inner.scan(prefix, opts)),
     commit: (batch: CommitBatch, opts) => (writes.push(...Object.keys(batch.put ?? {})), inner.commit(batch, opts)),
