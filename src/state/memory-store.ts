@@ -28,7 +28,8 @@
  * @since v2.0 (Phase 18)
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
-import type { CommitBatch, CommitResult, RecoveryReport, StateStore, Versioned } from './store.js';
+import { assertStateKeys } from './records.js';
+import type { CommitBatch, CommitResult, KeyRead, RecoveryReport, StateStore, Versioned } from './store.js';
 
 // ─── The gate's time ────────────────────────────────────────────────────────────
 
@@ -262,6 +263,14 @@ export function createMemoryStateStore(options: { readonly clock?: GateClock } =
     async get<T>(key: string): Promise<Versioned<T> | undefined> {
       ensureOpen();
       return readEntry(data.get(key)) as Versioned<T> | undefined;
+    },
+    async getMany(keys: readonly string[]): Promise<readonly KeyRead[]> {
+      ensureOpen();
+      assertStateKeys(keys);
+      return keys.map((key) => {
+        const entry = readEntry(data.get(key));
+        return Object.freeze({ version: entry?.version ?? 0, value: entry?.value, queued: false });
+      });
     },
     commit,
     async *scan(prefix: string, opts: { readonly limit?: number } = {}): AsyncIterable<readonly [string, Versioned<unknown>]> {
