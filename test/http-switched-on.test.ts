@@ -445,6 +445,35 @@ describe('the operator lines through the gate', () => {
     expect(printed.slice(1)).toEqual([`${U} ended the session (HTTP 404); a new one is open.`, AGAIN]);
   }, 30_000);
 
+  it('a session whose opening began before a failure prints no "answers again"', async () => {
+    const late: Array<() => void> = [];
+    let hold = false;
+    const upstream = await server({
+      initialize: ({ response, answer: right }) => {
+        const open = () => void response.setHeader('Mcp-Session-Id', `${SESSION}-again`).end(right);
+        if (hold) late.push(open);
+        else open();
+      },
+      // Says nothing about the server's state, so the call that waits for the session clears none itself.
+      unavailable: status(503),
+      ended: status(404),
+      slow: ({ response }) => void late.push(() => void response.writeHead(401).end()),
+    });
+    const { call } = await gate(upstream.url);
+    const running = call('slow');
+    await vi.waitFor(() => expect(late).toHaveLength(1));
+    await call('ended');
+    hold = true;
+    const opening = call('unavailable');
+    await vi.waitFor(() => expect(late).toHaveLength(2));
+    // The call on the old session is refused while the new one is being opened.
+    late[0]!();
+    await running;
+    late[1]!();
+    await opening;
+    expect(printed).toEqual([`${U} refuses MCPack's credential (HTTP 401).`, `${U} ended the session (HTTP 404); a new one is open.`]);
+  }, 30_000);
+
   it('a call the caller gives up says nothing about the server', async () => {
     const upstream = await server({ ok: replies(text('done')), silent: () => {} });
     const { call, proxy } = await gate(upstream.url);
@@ -558,22 +587,26 @@ describe('each line at most once a minute, by a steady clock', () => {
 
   it('a failure whose line is held back still stops an earlier answer from clearing the state', () => {
     const made = monitor();
-    call(made, down);
-    call(made, {});
-    expect(lines.splice(0)).toEqual([DOWN_CODE, AGAIN]);
-    const earlier = made.onRequest('tools/call');
-    call(made, down);
-    earlier({});
-    expect(lines).toEqual([]);
-    // Sent after the failure, so it may clear; but the last line said "answers again", so there is nothing to say.
-    call(made, {});
-    expect(lines).toEqual([]);
-    // A session opening that started before a failure.
-    clock.at = UPSTREAM_LINE_MS;
-    const since = made.mark();
+    call(made, { error: new UpstreamUnknownError(401) });
     call(made, down);
     lines.length = 0;
-    made.reopened(undefined, since);
+    const earlier = made.onRequest('tools/call');
+    // Its line was said less than a minute ago.
+    call(made, { error: new UpstreamUnknownError(401) });
+    earlier({});
+    expect(lines).toEqual([]);
+    call(made, {});
+    expect(lines).toEqual([AGAIN]);
+  });
+
+  it('a call that was running when the tools were found changed does not clear the state', () => {
+    const made = monitor();
+    call(made, down);
+    lines.length = 0;
+    const earlier = made.onRequest('tools/call');
+    made.toolsChanged();
+    lines.length = 0;
+    earlier({});
     expect(lines).toEqual([]);
   });
 
