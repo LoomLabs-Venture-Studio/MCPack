@@ -335,6 +335,28 @@ describe('SC-1: every public entry refuses the new keys, as unknown keys', () =>
     ).rejects.toThrow(refused);
   });
 
+  it("with the option off, the risk engine's evaluateResponse is never read", async () => {
+    let reads = 0;
+    const riskEngine = {
+      name: 'e',
+      version: '1',
+      evaluateCall: () => {
+        throw new Error('not called');
+      },
+      get evaluateResponse(): never {
+        reads += 1;
+        throw new Error('getter ran');
+      },
+    };
+    const rulebook = rulebookOf({ echo: { needsPlan: false } }) as unknown as Rulebook;
+    const server = await startBuild(
+      { ...local, keys: keyConfig(), rulebook, riskEngine },
+      { store: createTestMemoryStateStore() },
+    );
+    cleanups.push(() => server.handle.destroy());
+    expect(reads).toBe(0);
+  });
+
   it('the internal option opens it, and tells the validator whether the engine has the hook', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const config = { name: 'sc1', version: '1.0.0', tools: [echo], roles: ROLES, defaultRole: 'privacy', keys: keyConfig() };

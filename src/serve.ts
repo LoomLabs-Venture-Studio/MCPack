@@ -813,7 +813,9 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
           sessions,
-          responseHook: typeof config.riskEngine?.evaluateResponse === 'function',
+          // Read only with sessions on: nothing else uses the hook yet. 21C PR 2 makes `readRiskEngine` keep
+          // `evaluateResponse`; this flag then reads that copy, never `config.riskEngine` again.
+          responseHook: sessions && typeof config.riskEngine?.evaluateResponse === 'function',
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
