@@ -54,6 +54,8 @@ export interface State {
 
 export interface Request extends Readonly<Record<'via' | 'method' | 'target' | 'host' | 'origin' | 'type', string>> {
   readonly body: Buffer;
+  /** Not all of it came. */
+  readonly short: boolean;
   /** Whom the token names, when it is good for this API. */
   readonly who: Who | undefined;
 }
@@ -244,7 +246,11 @@ function act(s: State, hold: Hold | undefined, who: Who, body: Json): Outcome[] 
     against.push(refused(s, 409, 'stale_statement'));
   }
   const written = reason !== undefined && reason.trim() !== '' && reason.length <= 500;
-  if (action === 'settle_not_done' && proofRef !== PROOF && !(who.role === 'ops-lead' && written)) against.push(refused(s, 403, 'override_required'));
+  // A proof is checked with the stored request's key, so it counts only while that is kept: until the hold is final.
+  const proven = proofRef === PROOF && (hold.status === 'uncertain' || hold.running);
+  const override = refused(s, 403, 'override_required');
+  const needsOverride = action === 'settle_not_done' && !(who.role === 'ops-lead' && written);
+  if (needsOverride && !proven) against.push(override);
   if (against.length > 0) return against;
 
   const actions = [...hold.actions, { who, action: action!, at, ...(action === 'redispatch' ? { run: hold.runs.length } : {}) }];
@@ -254,7 +260,9 @@ function act(s: State, hold: Hold | undefined, who: Who, body: Json): Outcome[] 
   // An earlier run's settlement leaves the hold where its latest run put it.
   const status = action === 'settle_done' ? 'completed' : 'not_done';
   const after = change(s, hold, { actions, runs: hold.runs.map((end, n) => (n === at ? 'settled' : end)), ...(latest ? { status, ...ended(s, hold) } : {}) });
-  return (latest ? [status] : statusesOf(hold)).map((status) => ({ status: 200, body: { ok: true, status }, after }));
+  const settled = (latest ? [status] : statusesOf(hold)).map((now) => ({ status: 200, body: { ok: true, status: now }, after }));
+  // While the later run goes on, the request may be gone by the time the proof is checked.
+  return needsOverride && hold.running ? [...settled, override] : settled;
 }
 
 // ─── A request ─────────────────────────────────────────────────────────────────
@@ -272,6 +280,8 @@ export function expected(s: State, q: Request): Outcome[] {
   if (verb !== undefined && q.body.length > LIMIT) early.push(other(s, 413));
   if (q.who === undefined) early.push(error(s, 401, 'invalid_token'));
   const { who } = q;
+  // What never came whole decides nothing: no answer, or Node's own.
+  if (q.short) early.push({ status: 0, body: undefined, after: s }, { status: 400, body: undefined, after: s });
   if (early.length > 0 || who === undefined) return early;
 
   const hold = s.holds.find((h) => h.id === id);
