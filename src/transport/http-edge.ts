@@ -702,9 +702,9 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       else closing.set(req.socket, later + 1);
       return;
     }
-    closeWithConnection(req, res);
     const left = opts.answers?.begin(() => res.headersSent);
     if (left !== undefined) res.once('close', left);
+    closeWithConnection(req, res);
     try {
       const target = req.url;
       const refusal = checkHead({

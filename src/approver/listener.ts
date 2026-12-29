@@ -555,7 +555,6 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
         connectionsCheckingInterval: Math.min(1_000, Math.ceil(options.headersTimeout / 2)),
       },
       (req, res) => {
-        closeWithConnection(req, res);
         const left = input.answers?.begin(() => res.headersSent);
         begun.add(res);
         res.once('close', () => {
@@ -563,6 +562,7 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
           left?.();
           if (closing !== undefined && begun.size === 0) cut();
         });
+        closeWithConnection(req, res);
         // Every step answers for itself; anything unforeseen drops the connection.
         handle(req, res).catch(() => res.destroy());
       },

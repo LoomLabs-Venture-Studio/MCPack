@@ -198,7 +198,7 @@ describe('the MCP edge: a request that gets no answer is forgotten when its conn
     // The answers come when nobody is there any more.
     h.refuse();
     await sleep(50);
-    expect([...h.closes.values()]).toEqual([1, 1, 1]);
+    expect([...h.closes].map(([res, times]) => [res.destroyed, times])).toEqual([[true, 1], [true, 1], [true, 1]]);
   });
 });
 

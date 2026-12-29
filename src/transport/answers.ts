@@ -61,7 +61,7 @@ const unclosed = new WeakMap<Socket, Set<ServerResponse>>();
  * Node closes the response being written then, and none that waits behind it;
  * whatever is kept until a response closes (an entry of the register, a call of
  * the SDK's that is cancelled when its caller leaves) would be kept for good.
- * Call it for every request that is served, before anything waits for `res`.
+ * Call it for every request that is served, as it arrives.
  *
  * A connection carries one listener for all its open responses, and none once
  * they have closed.
