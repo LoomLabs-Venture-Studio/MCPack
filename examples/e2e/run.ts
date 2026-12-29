@@ -261,13 +261,14 @@ interface HttpsUpstream {
 }
 
 /** Start `https-upstream.mjs` with the run's certificate and token; its URL is its first line. */
-async function startHttpsUpstream(files: HttpsFiles, ledger: string, journal: string, fault: Fault | undefined): Promise<HttpsUpstream> {
+async function startHttpsUpstream(files: HttpsFiles, ledger: string, journal: string, fault: Fault | undefined, onSpawn: (kill: () => void) => void): Promise<HttpsUpstream> {
   const env = { ...getDefaultEnvironment(), ...(fault === 'https-deliver-twice' ? { MCPACK_E2E_FAULT: fault } : {}) };
   const child = spawn(
     process.execPath,
     [HTTPS_UPSTREAM, `--cert=${files.cert}`, `--key=${files.key}`, `--token-file=${files.serverToken}`, `--ledger=${ledger}`, `--journal=${journal}`],
     { env, stdio: ['pipe', 'pipe', 'pipe'] },
   );
+  onSpawn(() => child.kill('SIGKILL'));
   const lines: string[] = [];
   const exited = new Promise<void>((resolve) => child.on('close', () => resolve()));
   for (const stream of [child.stdout, child.stderr]) createInterface({ input: stream }).on('line', (line) => lines.push(line));
@@ -405,11 +406,21 @@ try {
 
   // ── The HTTPS form: certificates, the token and the server, before the gate ─
   if (https) {
+    // Ctrl-C and SIGTERM stop the server and remove the certificates, keys and token files, then end the run as
+    // the signal does (the gate stops as its stdin ends). SIGKILL can't be caught.
+    let killUpstream: () => void = () => undefined;
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      process.once(signal, () => {
+        killUpstream();
+        rmSync(join(runDir, 'https'), { recursive: true, force: true });
+        process.kill(process.pid, signal);
+      });
+    }
     httpsFiles = makeHttpsFiles(runDir);
     secret = httpsFiles.token;
     // The wrong-CA self-test: the gate's CA file holds a CA that signed nothing the server presents.
     if (fault === 'https-wrong-ca') writeFileSync(httpsFiles.ca, readFileSync(httpsFiles.otherCa));
-    httpsUpstream = await startHttpsUpstream(httpsFiles, ledgerFile, join(journalDir, 'journal'), fault);
+    httpsUpstream = await startHttpsUpstream(httpsFiles, ledgerFile, join(journalDir, 'journal'), fault, (kill) => (killUpstream = kill));
     out(`upstream: https-upstream.mjs at ${httpsUpstream.url}, with a certificate and a token made for this run`);
   }
 
@@ -445,8 +456,8 @@ try {
   /** What the agent sent to the upstream's tools directly, in order, as the ledger should show it (the arguments as sent, the forwarded `_meta`). */
   const sentToUpstream: ExpectedWatchDelivery[] = [];
   let requests = 0;
-  /** Everything the gate answered the agent: the HTTPS run searches it for the token. */
-  const answers: unknown[] = [];
+  /** Everything the gate answered the agent, `initialize` included: the HTTPS run searches it for the token. */
+  const answers: unknown[] = [agent.getServerVersion(), agent.getInstructions(), agent.getServerCapabilities(), agent.getNegotiatedProtocolVersion()];
   /** One request, with the agent's `_meta` (`agentMeta`, every value unique to the request). `plan_handle` is the gate's, never forwarded. */
   const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> => {
     requests += 1;
@@ -880,19 +891,22 @@ try {
       ["the gate's answers to the agent", [JSON.stringify(answers)]],
       ...(fault === 'https-echo-token' ? [['an output added by this self-test', [`Authorization: Bearer ${token}`]] as const] : []),
     ];
+    // The two token files hold the token, so the same walk and the same read must find both: otherwise the
+    // search didn't search, and finding nothing elsewhere would prove nothing.
     const files = filesUnder(runDir);
-    const searched = files.filter((file) => file !== gateToken && file !== serverToken);
+    const holding = files.filter((file) => readFileSync(file).includes(token));
+    const isTokenFile = (file: string): boolean => file === gateToken || file === serverToken;
+    const inTokenFiles = holding.filter(isTokenFile).length;
+    const searched = files.filter((file) => !isTokenFile(file));
     const found = [
-      ...searched.filter((file) => readFileSync(file).includes(token)),
+      ...holding.filter((file) => !isTokenFile(file)),
       ...outputs.filter(([, lines]) => lines.some((line) => line.includes(token))).map(([name]) => name),
     ];
-    // The two token files must hold it: a search that found it nowhere at all would prove nothing.
-    const inTokenFiles = [gateToken, serverToken].filter((file) => readFileSync(file).includes(token)).length;
     check(
       found.length === 0 && inTokenFiles === 2,
       'auditor',
       `the token appears in none of the run's ${searched.length} files or its output (this run's, the gate's, the upstream's, the mcpack commands', the answers to the agent), only in the 2 token files`,
-      inTokenFiles === 2 ? `the token appears in: ${found.join(', ')}` : `the token is in ${inTokenFiles} of the 2 token files`,
+      inTokenFiles === 2 ? `the token appears in: ${found.join(', ')}` : `the search found the token in ${inTokenFiles} of the 2 token files`,
     );
   }
 

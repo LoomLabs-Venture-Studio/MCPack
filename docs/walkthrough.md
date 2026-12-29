@@ -20,7 +20,7 @@ npm run example:e2e
 
 - **Build first.** The example imports the package by its own name, `@llvs/mcpack`, which resolves to the built `dist/`.
 - **One line per step.** Each step prints `PASS` or `FAIL`. The first line is the mode line, `watch mode: this run's agent and gate share a user, so the gate records and blocks nothing on risk (docs/enforce-mode.md)`. The run exits 0 only when all 23 checks pass, and 1 at the first that fails. It takes a second or two.
-- **A run directory** under the system's temporary directory holds the keys, the journal, the evidence and the upstream's ledger. It must be on a local disk (the journal refuses tmpfs): set `TMPDIR` if yours isn't. A passing run removes it; `npm run example:e2e -- --keep` keeps it, and a failing run always keeps it and prints its path.
+- **A run directory** under the system's temporary directory holds the keys, the journal, the evidence and the upstream's ledger. It must be on a local disk (the journal refuses tmpfs): set `TMPDIR` if yours isn't. In a container the journal needs a volume (set `TMPDIR` to a directory on one), since MCPack warns about a journal on overlayfs and the run fails on that line. A passing run removes it; `npm run example:e2e -- --keep` keeps it, and a failing run always keeps it and prints its path.
 - **POSIX only.** The journal and `fileKeyProvider` need Linux or macOS. On native Windows the example refuses and points to WSL.
 
 ## Over HTTPS
@@ -31,7 +31,7 @@ npm run example:e2e -- --upstream https
 
 The same run, with the gate given the tool server's URL instead of its command ([a remote tool server](proxy.md#a-remote-tool-server)). It needs `openssl` on `PATH` (OpenSSL or LibreSSL). Without it the run fails.
 
-- At the start of the run it makes, in the run directory's `https/` folder, a certificate authority, a server certificate for `127.0.0.1` signed by it, a second authority that signs nothing, and a random token in two files (the gate reads one, the server the other). The folder is removed when the run ends, also when it fails or `--keep` is given. Nothing of it is in the repository.
+- At the start of the run it makes, in the run directory's `https/` folder, a certificate authority, a server certificate for `127.0.0.1` signed by it, a second authority that signs nothing, and a random token in two files (the gate reads one, the server the other). The folder is removed when the run ends, also when it fails, `--keep` is given, or it is stopped by Ctrl-C or SIGTERM. SIGKILL leaves it: the run directory is a temporary one, and the certificates are valid for a day. Nothing of it is in the repository.
 - `run.ts` starts [`https-upstream.mjs`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/https-upstream.mjs): a real SDK server on `127.0.0.1` with the same two tools and ledger, which answers 401 without the token.
 - `gate.ts` is given the URL. Its upstream entry names the token file in `secretHeaders` and the authority in `caFile`.
 
