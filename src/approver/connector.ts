@@ -214,7 +214,7 @@ export function runApprovalConnector(options: RunApprovalConnectorOptions): Appr
         throw new TypeError("MCPack: an approval connector's decision must be 'approve' or 'deny'.");
       }
       const answer = await ctx.decide(decision);
-      // The hold stays pending until the gate can answer: retried with the delivery.
+      // Retried with the delivery, which presents the hold again only while it is pending.
       if (!answer.ok && RETRYABLE.has(answer.reason)) throw new Error('MCPack: the decision can be retried later.');
     } catch (error: unknown) {
       presented.delete(view.holdId);

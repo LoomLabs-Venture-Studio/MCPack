@@ -234,6 +234,8 @@ export interface MCPackProxyConfig extends MCPackConfig {
 
 **The scheme**, when given, is a letter followed by up to 31 letters, digits or `-`.
 
+*Added by the lead after QA of PR 8, 2026-12-28:* `_` is allowed after the first letter too (`Api_Key` could not be configured otherwise), and §1.3's text for a bad scheme reads `letters, digits, "-" or "_"`.
+
 **An empty `headers` or `secretHeaders` object** counts as not given, in every rule that asks (§2.7, §5.1, §5.3).
 
 ### 1.3 Refusals of the entry **[DOCUMENTED]**
@@ -278,6 +280,8 @@ Each failure refuses startup with `MCPack: upstream "<id>": secret file <n> (<pa
 - `holds a character a header can't carry`: only 0x20 to 0x7E are allowed;
 - `starts or ends with a space`;
 - `already starts with its scheme`: the content starts with the entry's `scheme`, compared without regard to case, followed by a space (0x20). With the scheme `Bearer`, `bearer abc` is refused and `Bearer9f…` is not.
+
+*Added by the lead after QA of PR 8, 2026-12-28:* an `Authorization` or `Proxy-Authorization` entry without a `scheme`, whose file's value holds a space or a tab (so it may start with a scheme, however written; a tab is refused by the rule for characters above), refuses startup in both modes with `MCPack: upstream "<id>": the file of secretHeaders.<name> starts with an authentication scheme; name it in scheme and keep only the credential in the file.`, because §5.3's second request would otherwise be refused for its form alone.
 
 ### 1.5 The CA file
 
@@ -382,6 +386,7 @@ Names are resolved by the operating system for every connection, and MCPack does
 |---|---|---|
 | Name lookup, TCP and TLS together | 10 s | *Not sent* |
 | Startup in total: the login test (§5.3), `initialize`, every page of `tools/list` | 30 s | Startup is refused |
+| Each request of the login test (§5.3), its connection included *(added by the lead after QA of PR 8, 2026-12-28)* | 10 s | No answer |
 | A new session in total (§3.6) | 30 s | The attempt fails |
 | Response headers | 16 KiB | *Unknown* |
 | Response body: one JSON answer, or a whole event stream | 10 MiB, as a stdio message | *Unknown* |
@@ -585,10 +590,12 @@ Something behind the server, such as a load balancer that retries, can still run
 
 - **Only its own session.** The answer ends the session its request was sent on, compared by object, and only if that is still the current one. A late 404 from an old session changes nothing.
 - **At most one new session a minute because of a 400.** A second 400 within 60 s of the last such ending leaves the session in place.
+- **A replaced session that a 400 ended gets one `DELETE`** when its last call is done, because a 400 doesn't say that the server ended it; one that a 404 ended gets none, and neither does one whose ID the server also gave to another session in use, or one still there when the backend closes (§3.7). *(Added by the lead after QA of PR 7, 2026-12-28.)*
 - **The call that met it** is *unknown*, as every HTTP refusal, and is never repeated.
 
 **The next call opens a new session,** and calls that arrive meanwhile wait for the same attempt: a new transport and client, `initialize`, and every page of `tools/list`, in 30 s together.
 
+- **Attempts start at most once a second,** by a steady clock: calls that need a session sooner wait for the next attempt together, within their own time limits, and one that gives up first is never sent; after a quiet second an attempt starts at once. *(Added by the lead after QA of PR 7, 2026-12-28.)*
 - **A waiting call that times out or is cancelled** leaves the wait alone; the attempt goes on for the others. It was never sent, and it is settled by today's rule for the gate's own aborts.
 - **The attempt fails** on any error, a failed first page included (`listAllTools` returns `[]` for one today, `src/backend.ts:561`, and isn't used here). The waiting calls are *not sent*, with the reason of the failure, and the next call tries again. **A failed list is never "changed tools".** If the server had already given this attempt a session ID, one `DELETE` ends that session, within 2 s and with its answer ignored; when the backend is closing, only the current session gets one (§3.7).
 - **The tools must be the same.** Only a list read to its end is compared: its pins (`manifestToolPins`) with the startup list's, manifest or not. A complete list with no tools in it differs. If they differ, this copy refuses every later call as *not sent* (`tools_changed`) until a restart, ends the new session, and says so once on stderr.
@@ -654,6 +661,7 @@ Some servers print request headers in an error or a debugging tool. MCPack searc
 The text: `The tool answered, but its reply contained a credential that belongs to MCPack, so the reply is withheld. Do not call the tool again to see it; tell the operator.`
 
 - Each withheld message adds one to `metrics().upstream.withheld`. The first in a minute prints an operator line (§7.6).
+- Every message, on whichever session it comes, is searched for the ID of every session in use: the current one, one being opened, and an old one until its last call has ended and its `DELETE` or close is done; a new session's own ID is compared only with the credentials when it is kept, so a server may give the same ID again. *(Added by the lead after QA of PR 7, 2026-12-28.)*
 - A session ID is searched for only if it has at least 16 characters: a shorter one would match ordinary text. A credential has at least 8 (§1.4).
 - The walk is iterative and stops at 256 levels (§2.6). **Probed:** 9.8 MiB searched for nine values in 30 ms.
 
@@ -696,7 +704,7 @@ In enforce mode only, at startup, after the credential is read and before the re
 
 **The login test.** With `secretHeaders`, MCPack sends two `initialize` requests to the server, one after the other. Both have the plain `headers`. The first has no secret header. The second has each secret header with its scheme and 64 random hex digits in place of its value. **The server must answer 401 or 403 to both.** If either opens a session, MCPack ends it with one `DELETE`.
 
-**On this machine** means that the connection's remote address, without an IPv4-in-IPv6 prefix or a zone, is a loopback address (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), the socket's own local address, or any address in `os.networkInterfaces()`, read for that connection.
+**On this machine** means that the connection's remote address, without an IPv4-in-IPv6 prefix or a zone, is a loopback address (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), the socket's own local address, or any address in `os.networkInterfaces()`, read for that connection. *Added by the lead after QA of PR 8, 2026-12-28:* so does a connection whose own local address is a loopback address.
 
 | | On this machine | Elsewhere |
 |---|---|---|
@@ -704,7 +712,7 @@ In enforce mode only, at startup, after the credential is read and before the re
 | The login test fails or gets no answer | Startup is refused | The second line of §7.6. If the real session then can't open, startup is refused as usual |
 | The login test passes | Starts | Starts |
 
-**On every later connection,** if the test didn't pass at startup and the address is now on this machine, the exchange ends before anything is written (§2.1, step 2): *not sent*, `untrusted`. So a name that later points at the machine doesn't get past the rule.
+**On every later connection,** if the test didn't pass at startup and the address is now on this machine, the exchange ends before anything is written (§2.1, step 2): *not sent*, `untrusted`. So a name that later points at the machine doesn't get past the rule. *Added by the lead after QA of PR 8, 2026-12-28:* a pass counts only for the side it happened on, so a connection to this machine needs both requests to have been refused on this machine, and otherwise ends the same way (at startup with §2.7's refusal).
 
 **The test finds some mistakes, not all.** It misses: a server that checks `initialize` but not `tools/call`; another, unprotected endpoint; a server in a container reached by the container's own address, which isn't one of the machine's; an address that belongs to a router or load balancer; and an agent with a valid credential of its own. `docs/enforce-mode.md` lists them, and says to publish a container's port on `127.0.0.1` and use that. It also says that each start makes one failed login attempt, which some services count.
 

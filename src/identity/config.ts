@@ -102,7 +102,6 @@ export interface IdentityConfig {
   issuerMetadata?: ReadonlyMap<string, IssuerMetadata> | Readonly<Record<string, IssuerMetadata>>;
   resolver?: IdentityResolver;
   static?: StaticPrincipalConfig;
-  allowStaticOverHttp?: boolean;
   /** For the Protected Resource Metadata document. Default: the trusted issuer URLs, in config order. */
   authorizationServers?: readonly string[];
 }
@@ -135,7 +134,6 @@ export interface IdentitySnapshot {
   readonly verifier?: OAuthTokenVerifier;
   readonly resolver?: IdentityResolver;
   readonly static?: Readonly<StaticPrincipalConfig>;
-  readonly allowStaticOverHttp: boolean;
   readonly authorizationServers: readonly string[];
 }
 
@@ -172,7 +170,6 @@ export function snapshotIdentityConfig(input: IdentityConfig | undefined): Ident
     return Object.freeze({
       issuers: new ReadonlyIssuerMap([]),
       resources: Object.freeze({}),
-      allowStaticOverHttp: false,
       authorizationServers: Object.freeze([]),
     });
   }
@@ -201,13 +198,6 @@ export function snapshotIdentityConfig(input: IdentityConfig | undefined): Ident
 
   const staticConfig = snapshotStatic(own(input, 'static'));
 
-  const allowStaticOverHttp = own(input, 'allowStaticOverHttp');
-  if (allowStaticOverHttp !== undefined && typeof allowStaticOverHttp !== 'boolean') {
-    throw new Error(
-      `MCPack: identity.allowStaticOverHttp must be true or false, but it is ${describeValue(allowStaticOverHttp)}.`,
-    );
-  }
-
   const servers = own(input, 'authorizationServers');
   let authorizationServers: readonly string[];
   if (servers === undefined) {
@@ -227,7 +217,6 @@ export function snapshotIdentityConfig(input: IdentityConfig | undefined): Ident
     ...(verifier !== undefined ? { verifier } : {}),
     ...(resolver !== undefined ? { resolver: resolver as IdentityResolver } : {}),
     ...(staticConfig !== undefined ? { static: staticConfig } : {}),
-    allowStaticOverHttp: allowStaticOverHttp === true,
     authorizationServers,
   };
   return Object.freeze(snapshot);
@@ -242,7 +231,6 @@ const IDENTITY_KEYS: readonly string[] = [
   'issuerMetadata',
   'resolver',
   'static',
-  'allowStaticOverHttp',
   'authorizationServers',
 ];
 const ISSUER_KEYS: readonly string[] = ['issuer', 'namespace', 'tenant', 'person', 'publicSubjects', 'claims'];

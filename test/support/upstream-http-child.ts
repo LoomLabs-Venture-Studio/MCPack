@@ -9,7 +9,7 @@ import { UpstreamHttpTransport } from '../../src/transport/upstream-http.js';
 import type { UpstreamHttpOptions } from '../../src/transport/upstream-http.js';
 
 export interface ChildInput {
-  readonly transport: UpstreamHttpOptions;
+  readonly transport: Omit<UpstreamHttpOptions, 'allowPeer'>;
   /** Sent and awaited before anything else. */
   readonly initialize?: JSONRPCMessage;
   /** Called and awaited first. */
@@ -29,7 +29,7 @@ export interface ChildResult {
 }
 
 const input = JSON.parse(process.argv[2]!) as ChildInput;
-const transport = new UpstreamHttpTransport(input.transport);
+const transport = new UpstreamHttpTransport({ ...input.transport, allowPeer: undefined });
 await transport.start();
 if (input.initialize !== undefined) await transport.send(input.initialize);
 let id = 0;

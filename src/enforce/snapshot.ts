@@ -95,6 +95,7 @@ function copyValue(
   seen: Map<object, unknown>,
   depth: number,
   keep: readonly string[] = [],
+  keepOdd: readonly string[] = [],
 ): unknown {
   if (typeof value !== 'object' || value === null) return value;
   const known = seen.get(value);
@@ -116,7 +117,10 @@ function copyValue(
   seen.set(value, copy);
   for (const key of ownKeysOnce(value, label)) {
     const member = readOnce(value, key, keyLabel(label, key));
-    copy[key] = keep.includes(key) ? member : copyValue(member, keyLabel(label, key), bytes, seen, depth + 1);
+    copy[key] =
+      keep.includes(key) || (keepOdd.includes(key) && isOdd(member, keyLabel(label, key)))
+        ? member
+        : copyValue(member, keyLabel(label, key), bytes, seen, depth + 1);
   }
   return Object.freeze(copy);
 }
@@ -133,6 +137,18 @@ export function unnamed<T>(label: string, read: () => T): T {
   }
 }
 
+/** An object that isn't a plain one: a class instance, a `Map`. A copy of its own keys could be empty. */
+function isOdd(value: unknown, label: string): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  return unnamed(label, () => {
+    const prototype = Object.getPrototypeOf(value) as object | null;
+    return prototype !== null && Object.getPrototypeOf(prototype) !== null;
+  });
+}
+
+/** The members of an upstream entry that are kept as given when they are no plain object, so their check can refuse them. */
+const UPSTREAM_KEPT_ODD: readonly string[] = ['headers', 'secretHeaders', 'secretFiles'];
+
 /** `config.upstreams` copied as {@link copyValue} copies it, with every refusal stopping at its entry. */
 function copyUpstreams(value: unknown, seen: Map<object, unknown>): unknown {
   const label = 'config.upstreams';
@@ -147,7 +163,7 @@ function copyUpstreams(value: unknown, seen: Map<object, unknown>): unknown {
   for (const key of unnamed(label, () => Object.keys(list))) {
     if (!INDEX.test(key) || Number(key) >= length) continue;
     const at = `${label}[${key}]`;
-    copy[Number(key)] = unnamed(at, () => copyValue(list[Number(key)], at, false, seen, 1));
+    copy[Number(key)] = unnamed(at, () => copyValue(list[Number(key)], at, false, seen, 1, [], UPSTREAM_KEPT_ODD));
   }
   return Object.freeze(copy);
 }

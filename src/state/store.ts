@@ -131,7 +131,7 @@ export type ConflictCode =
 /**
  * Options of {@link StateStore.commit}. **[INTERNAL]**
  *
- * @since v2.0 (Phase 18); `onQueued` and `onLate` since Phase 19
+ * @since v2.0 (Phase 18); `onQueued` and `onLate` since Phase 19, `onLost` since Phase 21
  */
 export interface CommitOptions {
   /** `false`: a post-dispatch record; resolves once queued and rides the next flush (ADR-001 §4.1). */
@@ -143,19 +143,43 @@ export interface CommitOptions {
    * commit settles at once.
    */
   readonly onQueued?: (result: CommitResult) => void;
-  /** D-19-11: called when a batch whose durable wait timed out (`durable_timeout`) reaches the disk after all. */
+  /**
+   * Called when a batch whose commit was answered before it was on disk reaches the disk: one whose durable wait timed
+   * out (`durable_timeout`; D-19-11), or a queued `durable: false` one (22-15).
+   */
   readonly onLate?: () => void;
+  /**
+   * 21B (PR 5c): called when such a batch ends without reaching the disk, with the conflict that ended it: nothing of it
+   * was written. `journal_failed` when the journal failed or closed first: then it isn't known. Each such batch ends
+   * with exactly one call of `onLate` or `onLost`. A batch that puts nothing never calls either: it writes nothing.
+   */
+  readonly onLost?: (conflict: string) => void;
 }
 
 /**
- * Options of {@link StateStore.scan} (D-19-16): `fresh` catches up on other
- * copies first (19-08; one copy has nothing to catch up on).
+ * Options of {@link StateStore.get}. **[INTERNAL]**
  *
- * @since v2.0 (Phase 19)
+ * - `fresh`: catch up on other copies first (19-08).
+ * - `onDisk` (Phase 21): leave out what this copy only has queued. A plain read sees it, so that the copy's next batch
+ *   can follow it, but it may never be written: what is told to a person comes from an `onDisk` read, or from a commit
+ *   that expects what was read. It covers this copy's own batches. One that another copy appended and hasn't flushed
+ *   yet is read as catch-up gives it.
+ *
+ * @since v2.0 (Phase 21)
  */
-export interface ScanOptions {
-  readonly limit?: number;
+export interface ReadOptions {
   readonly fresh?: boolean;
+  readonly onDisk?: boolean;
+}
+
+/**
+ * Options of {@link StateStore.scan} (D-19-16): `fresh` and `onDisk` as in
+ * {@link ReadOptions}.
+ *
+ * @since v2.0 (Phase 19); `onDisk` since Phase 21
+ */
+export interface ScanOptions extends ReadOptions {
+  readonly limit?: number;
 }
 
 /**
@@ -191,7 +215,11 @@ export interface RecoveryReport {
  * on other copies' batches, checks `expect` against that head, and resolves
  * only once the batch is durable (unless `durable: false`, used for
  * post-dispatch records, which are queued in order and become durable with
- * the copy's next batch). `open` takes the shared presence lock, then the
+ * the copy's next batch). A batch that puts nothing asks whether what it
+ * expects is on disk: it writes nothing and takes no lock, and resolves once
+ * this copy's queued batches that wrote those versions have ended, at once
+ * when there are none (`durable_timeout` past the durable wait, `version:<key>`
+ * when one of them wasn't written). `open` takes the shared presence lock, then the
  * write lock to recover before the gate accepts calls. It repairs only a
  * defined torn tail and rejects every other kind of damage (ADR-001 §4.5). A
  * short write or an fsync error puts the copy's store in a failed state in
@@ -204,7 +232,7 @@ export interface StateStore {
   readonly sharing: 'process' | 'host' | 'cluster';
   open(): Promise<RecoveryReport>;
   /** May be one catch-up behind other copies; `fresh` catches up first. A stale read can only make a later commit conflict. */
-  get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
+  get<T>(key: string, opts?: ReadOptions): Promise<Versioned<T> | undefined>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
   /** `timeoutMs`: how long a durable store may wait for its write lock and queued batches before it stops waiting, releases what it can and returns (20-RV-10: the shutdown's time left); default the store's own bound. */

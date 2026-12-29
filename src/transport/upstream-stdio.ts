@@ -170,7 +170,8 @@ export class UpstreamStdioTransport implements Transport {
     try {
       child = spawn(this.options.command, [...this.options.args], {
         env: { ...this.options.env },
-        ...(this.options.cwd === undefined ? {} : { cwd: this.options.cwd }),
+        // Own, also when there is none: Node would read an inherited one.
+        cwd: Object.hasOwn(this.options, 'cwd') ? this.options.cwd : undefined,
         shell: false,
         stdio: ['pipe', 'pipe', 'inherit'],
         windowsHide: true,

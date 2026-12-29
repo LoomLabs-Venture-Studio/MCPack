@@ -2,8 +2,11 @@ import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce } from './
 import type { ClientBackend } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
-import { has, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
+import { has, isPlain, kindOf, readHttpUpstream, readHttpUpstreamFiles, readUpstreamId, secretValue } from './http-upstream.js';
 import type { HttpUpstream } from './http-upstream.js';
+import { createHttpBackend } from './http-backend.js';
+import { remoteServerLine } from './http-login.js';
+import { modeOf } from './enforce/config.js';
 import { launchSensitive } from './enforce/names.js';
 import { checkedFileReason, readCheckedFile } from './keys/file-provider.js';
 import type { SecretFileInput } from './manifest/fingerprint.js';
@@ -12,7 +15,7 @@ import { PROXY_CONFIG_KEYS, assemble, checkAtStartup, servingSurface, snapshotFo
 import type { AssembleInternals } from './serve.js';
 import { UpstreamStartError, UpstreamStdioTransport } from './transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from './transport/upstream-stdio.js';
-import type { MCPackProxyConfig, MCPackServer } from './types.js';
+import type { MCPackConfig, MCPackProxyConfig, MCPackServer } from './types.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -141,6 +144,11 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
   if (names.length > SECRET_FILES_MAX) {
     throw new Error(`MCPack: ${label} must name at most ${SECRET_FILES_MAX} variables, but it names ${names.length}.`);
   }
+  // A `Map` or class instance keeps what it holds out of its own keys: it would count as not given, and a credential
+  // would be dropped without a word (as for `secretHeaders`).
+  if (!isPlain(value, label)) {
+    throw new Error(`MCPack: ${label} must be an object of variable names to absolute paths, but it is a class instance.`);
+  }
   const upstream = `upstream ${JSON.stringify(id)}`;
   const entries: SecretFileEntry[] = [];
   for (const name of names) {
@@ -188,8 +196,8 @@ function readSecretFileNames(value: unknown, id: string, env: readonly string[],
  * - `args` that are not strings without NUL characters;
  * - `env` names that don't match `[A-Z_][A-Z0-9_]*` (duplicates are kept once);
  * - an empty `cwd`, or one with a NUL character;
- * - `secretFiles` (21A-13a) that aren't an object of at most 16 variable
- *   names, none launch-sensitive or also in `env`, to absolute paths.
+ * - `secretFiles` (21A-13a) that aren't a plain object (a `Map` or class
+ *   instance is refused) of at most 16 variable names, none launch-sensitive or also in `env`, to absolute paths.
  *
  * No refusal repeats a command, an argument, an `env` entry or a directory:
  * they may carry secrets (an `env` entry written as `NAME=value`).
@@ -300,14 +308,14 @@ export function readSecretFiles(upstream: ProxyUpstream): SecretFileRead[] {
         const code = (error as { code?: unknown } | null)?.code;
         throw refuse(`can't be read (${typeof code === 'string' ? code : 'error'})`);
       }
-      if (!('bytes' in read)) throw refuse(checkedFileReason(read));
+      if (!has(read, 'bytes')) throw refuse(checkedFileReason(read));
       const bytes = read.bytes;
       if (bytes.length > SECRET_FILE_MAX_BYTES) {
         bytes.fill(0);
         throw refuse('is over 4,096 bytes');
       }
       const secret = secretValue(bytes);
-      if ('reason' in secret) {
+      if (has(secret, 'reason')) {
         bytes.fill(0);
         throw refuse(secret.reason);
       }
@@ -414,13 +422,15 @@ export async function createProxyBackend(
     command: upstream.command,
     args: upstream.args,
     env: childEnv,
-    ...(upstream.cwd === undefined ? {} : { cwd: upstream.cwd }),
+    // Own, also when there is none: an inherited `cwd` is never the directory.
+    cwd: Object.hasOwn(upstream, 'cwd') ? upstream.cwd : undefined,
     ...opts.transport,
   });
   const inner = new ClientClass({ ...PROXY_CLIENT_INFO });
   let built: ClientBackend;
   try {
     built = await connectClientBackend(inner, transport, {
+      subject: `upstream ${JSON.stringify(upstream.id)}`,
       noTools: `MCPack: no tools found on upstream ${JSON.stringify(upstream.id)}.`,
       defaultServerInfo: PROXY_CLIENT_INFO,
       connectError: (error) => connectFailure(upstream.id, error),
@@ -515,10 +525,52 @@ export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPa
  */
 export interface ProxyInternals extends AssembleInternals {
   /**
-   * Judge an HTTP upstream's entry and read its files (contracts §1.2 to §1.5) instead of refusing it. No public entry
-   * passes it: MCPack can't connect to an HTTP upstream yet.
+   * Accept an HTTP upstream (21B) instead of refusing it. No public entry passes it: HTTP upstreams are switched on once
+   * sessions and the enforce check are in.
    */
   readonly httpUpstreams?: boolean;
+}
+
+/**
+ * {@link startProxy} for an HTTP upstream, after the check (21B contracts §5.7, steps 3 to 8). The files are read once,
+ * where `secretFiles` are, and their bytes are kept until the fingerprint and the binding are made, then zeroed. In
+ * enforce mode the operator line about a remote server is printed before anything is sent to it (§5.1), on stderr:
+ * stdout is the protocol's.
+ */
+async function startHttpProxy(snapshot: MCPackConfig, upstream: HttpUpstream, internal: ProxyInternals): Promise<MCPackServer> {
+  const files = readHttpUpstreamFiles(upstream);
+  const log = internal.evidenceIo?.log ?? ((line: string) => console.error(line));
+  const enforce = modeOf(snapshot) === 'enforce';
+  try {
+    if (enforce) log(remoteServerLine(upstream.id));
+    const proxied = await createHttpBackend(upstream, files, {
+      identity: PROXY_CLIENT_INFO,
+      peerMissing: PROXY_PEER_MISSING,
+      ...(enforce ? { enforce: { log } } : {}),
+    });
+    try {
+      const assembled = assemble(snapshot, {
+        ...internal,
+        backend: proxied.backend,
+        toolDefinitions: proxied.toolDefinitions,
+        serverInfo: proxied.serverInfo,
+        configKeys: PROXY_CONFIG_KEYS,
+        upstream: {
+          id: upstream.id,
+          http: proxied.route,
+          secrets: files.secretHeaders.map(({ name, path, bytes }) => Object.freeze({ name, path, bytes })),
+          ...(files.caBytes === undefined ? {} : { ca: files.caBytes }),
+        },
+      });
+      return servingSurface(await startAssembled(assembled));
+    } catch (error: unknown) {
+      await proxied.backend.close?.();
+      throw error;
+    }
+  } finally {
+    for (const read of files.secretHeaders) read.bytes.fill(0);
+    files.caBytes?.fill(0);
+  }
 }
 
 /**
@@ -548,11 +600,7 @@ export async function startProxy(config: MCPackProxyConfig, internal: ProxyInter
   // Before anything starts or any credential is read: the upstream runs as the gate's user, with its credentials.
   checkAtStartup(snapshot, internal);
   // An own key only: nothing inherited turns a stdio upstream into an HTTP one.
-  if (has(upstream, 'transport')) {
-    // The files are read where `secretFiles` are (contracts §1.4). There is nothing to hand them to yet.
-    for (const read of readHttpUpstreamFiles(upstream).secretHeaders) read.bytes.fill(0);
-    throw new Error("MCPack: internal: connecting to an HTTP upstream isn't built yet.");
-  }
+  if (has(upstream, 'transport')) return startHttpProxy(snapshot, upstream, internal);
   // §1.5 step 3: the secret files, read by the gate itself, once, after the check and before the upstream starts.
   const secrets = readSecretFiles(upstream);
   try {

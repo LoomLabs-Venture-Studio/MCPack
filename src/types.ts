@@ -477,6 +477,7 @@ export interface HttpUpstreamConfig {
   /**
    * Request headers that are secret: name → the file MCPack reads the value from, and an optional scheme.
    * `{ Authorization: { scheme: 'Bearer', file: '/…/token' } }` sends `Authorization: Bearer <the file's content>`.
+   * An `Authorization` file that starts with a scheme itself is refused.
    * Each file is read once at startup with the key file's checks. A reply that repeats a value is withheld. At most 8. POSIX only.
    */
   readonly secretHeaders?: Readonly<Record<string, { readonly file: string; readonly scheme?: string }>>;

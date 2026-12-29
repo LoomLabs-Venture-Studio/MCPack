@@ -8,12 +8,12 @@
  *   truncation is offered when the first batch is format 2, and when format 2
  *   follows format 1 the truncation it offers has an empty discard list (it
  *   would cut every 21A batch: never accept it).
- * - **Paused** while a 21A copy writes (and, in a second run, compacts) and
- *   then resumed, it fails at its first write and writes nothing after a
- *   format-2 batch; the upstream never sees its call. It is paused only
- *   while a lock helper holds the journal's write lock
+ * - **Paused** while a 21A copy starts and writes (and, in a second run,
+ *   compacts) and then resumed, it fails at its first write and writes nothing
+ *   after a format-2 batch; the upstream never sees its call. It is paused
+ *   only while a lock helper holds the journal's write lock
  *   (`stopOutsideWriteLock`, 21A-fix6), so it never keeps that lock while
- *   paused.
+ *   paused, and before the 21A copy starts, so it can't meet format 2 first.
  *
  * Needs the commit in the checkout (CI: `fetch-depth: 0`): missing locally the
  * tests skip, under `CI` they fail. Runs through `npm run test:multi`; its
@@ -157,9 +157,12 @@ describe('21A-02: a copy built from Phase 20 over a 21A journal (§4, B-21A-5)',
       const d = copyDeployment(root(), { compactionTimers: false });
       const old = await start(d, { dist: prior });
       await writeSome(d, old, 2);
+      // Stopped before the 21A copy starts, which writes format 2 at once. The older copy writes on its own about a second
+      // after a call (the drain's position): between that start and the stop, that would be its first write, it would keep
+      // the write lock (below), and the stop would wait for that lock for ever.
+      await stopOutsideWriteLock(old, d);
       // A Phase 20 copy's fingerprint is `fingerprint: 1` (21A-03): the 21A copy is generation 2.
       const a = await start(d, { generation: 2 });
-      await stopOutsideWriteLock(old, d);
       for (let i = 0; i < 3; i += 1) expect(await tip(a)).toMatchObject({ isError: false });
       if (how === 'compacts') expect(await a.request('compact')).toMatchObject({ done: true });
       expect(await tip(a)).toMatchObject({ isError: false });

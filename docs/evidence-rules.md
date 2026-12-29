@@ -134,7 +134,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.earlier_execution` | `completed`, `uncertain` | With a late result: the execution that answered isn't the hold's latest, because an operator ran the hold again since. A run that was never sent doesn't count as the latest. |
 | `hold.expired` | `expired` | A pending hold passed its expiry undecided. Its stored request is deleted. |
 | `hold.facts_unshowable` | `denied` | The call would be held, but its target can't be read, or its facts are over 1 KiB, so an approver couldn't see them. |
-| `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Or a run on approval was never sent, whatever the tool's side effects; with `call.not_sent`. Its usage is released; there is no dead letter for that run. |
+| `hold.failed` | `completed` | A run on approval of a tool without side effects (`sideEffects: 'none'`) returned an error, or didn't answer in time. Or a run on approval was never sent, whatever the tool's side effects; with `call.not_sent`, and with `journal.durable_timeout` when its approval reached the disk too late. Its usage is released; there is no dead letter for that run. |
 | `hold.handler_timeout` | `uncertain` | A run on approval didn't answer within its handler timeout. It becomes a dead letter. With `hold.uncertain`. |
 | `hold.legacy` | `expired` | A call hold written by an earlier development build of 2.0 was still pending or approved at the first start of a build with this rule, so it was expired: MCPack can't tell how many engines held it (a `v: 1` record) or, in proxy mode, which tool server it was made for. Its stored request is deleted. A hold already running or uncertain is left to settle. |
 | `hold.lost_reply` | `uncertain` | A run on approval failed without an answer: in wrap and proxy mode, the connection to the tool was lost mid-call. It becomes a dead letter. With `hold.uncertain`. A build-mode handler that throws gives a tool error instead (`hold.tool_error`), unless what it throws is the gate's own abort reason: that is no answer. |
@@ -227,7 +227,7 @@ These are the causes of a refusal because evidence couldn't be written (decision
 |---|---|---|
 | `evidence.buffer_full` | `denied` | Evidence the sink hasn't acknowledged is within 1 MiB of the buffer's limit. |
 | `journal.disk_low` | `denied` | The journal's filesystem has under 64 MiB free. |
-| `journal.durable_timeout` | `denied`, `uncertain` | The call's reservation didn't reach the disk within `journal.durableWaitTimeoutMs`, so the call wasn't run. If the batch reaches the disk later, an `uncertain` record says its usage stays charged. |
+| `journal.durable_timeout` | `denied`, `uncertain`, `completed` | The call's reservation didn't reach the disk within `journal.durableWaitTimeoutMs`, so the call wasn't run. If the batch reaches the disk later, an `uncertain` record says its usage stays charged. On a `completed` record, with `hold.failed` and `call.not_sent`: an approval, or an operator's run again, reached the disk after its approver was told `journal_unavailable`; nothing ran, and the usage was given back. |
 | `journal.failed` | `denied` | The journal failed: a write or an `fsync` to it failed. Calls are refused this way until the copy restarts. MCPack tries to write the `denied` record, but a failed journal takes no more writes, so the record is lost; the server's log line and `metrics().decisions.refusedD9` still count the refusal. |
 | `journal.superseded` | `denied` | A copy of a newer configuration generation started, and this copy is finishing its runs in flight before it exits (see [the journal](journal.md#a-newer-configuration)). |
 
@@ -300,7 +300,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 
 | Rule ID | Records | Meaning |
 |---|---|---|
-| `call.not_sent` | `completed`; `uncertain` | The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it. On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. HTTP upstreams only. |
+| `call.not_sent` | `completed`; `uncertain` | The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it (HTTP upstreams only). On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. With `journal.durable_timeout`, for any upstream: a run on approval that was never started, because its approval reached the disk too late. |
 | `call_tool.shape` | `denied` | A `call_tool` call's arguments aren't a string `name` and, optionally, an object `arguments`. The record names the tool `call_tool`. |
 | `caller.check_unavailable` | `approval`, `dead_letter` | A run on approval wasn't started: the caller-status hook threw, answered neither true nor false, or didn't answer in time (5 s by default). The hold stays as it was. |
 | `caller.inactive` | `completed`, `dead_letter` (deny) | A run on approval was refused: the caller-status hook says the caller is no longer active. With `hold.caller_inactive`. |

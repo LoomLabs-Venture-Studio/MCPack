@@ -46,6 +46,22 @@ export function restatement(setting: HashSetting = SETTING, ts = T0): UnchainedR
   return evidence({ ts, phase: 'checkpoint', decisionId: 'cp_restate', policyHash: POLICY_HASH, reason: 'restatement', nextHash: setting });
 }
 
+/** The state record with which a compaction snapshot says where it starts and ends. */
+export function compactionRecord(restatementSeq: number, throughSeq: number): UnchainedRecord {
+  return stateRecord('mcpack/compaction', { v: 0, at: T0, restatementSeq, throughSeq, eventsFloor: 0, kept: null });
+}
+
+/** A journal that is a compaction snapshot of four batches, seq 100–107, whose compaction record is in batch `recordIn` (0–3). */
+export function smallSnapshot(recordIn: number): JournalBuilder {
+  const b = new JournalBuilder({ writer: 3 });
+  const start = { seq: 100, prev: digestTag('sha384', 'aa'), evidenceSeq: 40, evidencePrev: digestTag('sha384', 'bb') };
+  for (let i = 0; i < 4; i += 1) {
+    const second = i === recordIn ? compactionRecord(100, 107) : stateRecord(`usage/b${i}`, { used: i });
+    b.add([i === 0 ? restatement() : stateRecord(`usage/a${i}`, { used: i }), second], { ...(i === 0 ? { start } : {}), time: T0 });
+  }
+  return b;
+}
+
 export function eventRecord(holdId: string, at = T0): UnchainedRecord {
   return {
     kind: 'event',

@@ -20,12 +20,21 @@
  *   valid batches and stops at the first incomplete one (it may be a batch
  *   another copy is writing right now). It never repairs. A batch whose
  *   checksums are valid but which fails validation (a forged line, T-J1) is
- *   damage either way, and throws.
+ *   damage either way, and throws; so is a replaced file whose snapshot isn't
+ *   whole, since compaction flushes it before the rename.
+ *
+ * **A newer format** stops both the same way (22-14): a header whose checksum
+ * is valid and whose format is above what this version reads was written by a
+ * newer MCPack, so it throws `JOURNAL_NEWER_FORMAT` with startup's text. The
+ * header alone decides, even while its payload is still being written. A
+ * header that isn't whole yet fails its checksum and names no format.
  *
  * **File identity** (ADR-001 §4.7 item 9). Both start with one `stat` of the
  * journal's path: a different device or inode means compaction (19-15)
  * replaced the file, so the cursor reopens the path and the caller rebuilds
  * its view from the start of the new file ({@link CatchUpHooks.onReplaced}).
+ * A new file refused at its first batch leaves the view, and the cursor, as
+ * they were; refused later, both are the new file's up to there.
  * The same identity and size mean nothing to read: that `stat` is the whole
  * cost of an uncontended catch-up (ADR-001 §4.7 item 11). A file shorter than
  * `offset` lost bytes this copy had already applied: damage.
@@ -41,7 +50,7 @@ import { JournalChain } from './chain.js';
 import type { ChainOptions } from './chain.js';
 import type { FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, HEADER_BYTES } from './format.js';
-import { JournalDamagedError, JournalNewerFormatError, recover } from './recover.js';
+import { JournalDamagedError, isNewerFormat, JournalNewerFormatError, recover } from './recover.js';
 import type { GapInput, RecoveredBatch } from './recover.js';
 
 /**
@@ -84,7 +93,7 @@ export type JournalStat = (path: string) => { readonly dev: number; readonly ino
 export interface CatchUpHooks {
   /** One valid batch, in order, after the chain accepted it. Throwing stops catch-up (the failed state). */
   onBatch(batch: RecoveredBatch): void;
-  /** The file was replaced: drop the view before the new file's batches arrive from its start. */
+  /** The file was replaced: drop the view. Called right before the new file's first batch, or once it is read when it has none. */
   onReplaced(): void;
 }
 
@@ -148,15 +157,18 @@ function sameFile(a: FileIdentity, b: FileIdentity): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-/** Wraps a batch callback so it counts what it applied. */
-function counting(onBatch: CatchUpHooks['onBatch']): { readonly onBatch: CatchUpHooks['onBatch']; readonly count: () => number } {
+/** Wraps a batch callback so it counts what it applied, and says where that ends in the file (0 for nothing). */
+function counting(onBatch: CatchUpHooks['onBatch']): { readonly onBatch: CatchUpHooks['onBatch']; readonly count: () => number; readonly end: () => number } {
   let n = 0;
+  let end = 0;
   return {
     onBatch(batch) {
       onBatch(batch);
       n += 1;
+      end = batch.offset + HEADER_BYTES + batch.header.payloadBytes;
     },
     count: () => n,
+    end: () => end,
   };
 }
 
@@ -169,47 +181,88 @@ function asCatchUpError(error: unknown): unknown {
   return error;
 }
 
+/** How often {@link openCurrent} opens a file that is replaced under it before it gives up. */
+const OPEN_TRIES = 10;
+
+/**
+ * Opens the journal path and checks that what it opened is the file `stat`
+ * describes. Without the lock another compaction may have replaced the file
+ * since: then the one now there is read, to its own size. Every descriptor
+ * that isn't returned is closed.
+ */
+async function openCurrent(options: CatchUpOptions, stat: ReturnType<JournalStat>): Promise<{ readonly fd: number; readonly stat: ReturnType<JournalStat> }> {
+  let wanted = stat;
+  for (let tries = 0; tries < OPEN_TRIES; tries += 1) {
+    const fd = await options.fileOps.open(options.path, 'r+');
+    let kept = false;
+    try {
+      const now = (options.stat ?? nodeJournalStat)(options.path);
+      kept = sameFile(now, wanted);
+      if (kept) return { fd, stat: wanted };
+      wanted = now;
+    } finally {
+      if (!kept) await options.fileOps.close(fd).catch(() => undefined);
+    }
+  }
+  throw new Error(`MCPack: the journal file was replaced each time catch-up opened it (${OPEN_TRIES} tries).`);
+}
+
 /**
  * The file was replaced (module comment): open the new one, rebuild from its
  * start (under the lock, `recover` may repair its tail), then close the old
- * descriptor. `stat` is the new file's (read once, before opening).
+ * descriptor. `first` is the new file's `stat` (read once, before opening).
+ *
+ * When the new file is refused after its first batch, the caller's view is
+ * already the new file's, and says where in it each record is. So the cursor
+ * moves to the new file all the same: a stopped copy still answers reads.
  */
 async function reopen(
   cursor: JournalCursor,
   options: CatchUpOptions,
-  stat: ReturnType<JournalStat>,
+  first: ReturnType<JournalStat>,
   repair: boolean,
 ): Promise<CatchUpResult> {
-  const fd = await options.fileOps.open(options.path, 'r+');
-  const tally = counting(options.onBatch);
-  options.onReplaced();
+  const { fd, stat } = await openCurrent(options, first);
+  let told = false;
+  const replaced = (): void => {
+    if (told) return;
+    told = true;
+    options.onReplaced();
+  };
+  const tally = counting((batch) => {
+    replaced();
+    options.onBatch(batch);
+  });
+  const chain = JournalChain.empty(options.chainOptions);
+  const follow = async (offset: number): Promise<void> => {
+    const old = cursor.fd;
+    cursor.fd = fd;
+    cursor.identity = { dev: stat.dev, ino: stat.ino };
+    cursor.offset = offset;
+    cursor.chain = chain;
+    await options.fileOps.close(old).catch(() => undefined);
+  };
   let offset: number;
-  let chain: JournalChain;
   let gap: GapInput | null = null;
   try {
     if (repair) {
       const result = await recover(options.path, options.fileOps, {
+        resume: { offset: 0, chain },
         onBatch: tally.onBatch,
         now: options.now ?? Date.now,
-        ...(options.chainOptions === undefined ? {} : { chainOptions: options.chainOptions }),
       });
       offset = result.bytes;
-      chain = result.chain;
       gap = result.gap;
     } else {
-      chain = JournalChain.empty(options.chainOptions);
       offset = await readComplete(options.fileOps, fd, 0, stat.size, chain, tally.onBatch);
     }
+    replaced();
   } catch (error) {
-    await options.fileOps.close(fd).catch(() => undefined);
+    if (told) await follow(tally.end());
+    else await options.fileOps.close(fd).catch(() => undefined);
     throw asCatchUpError(error);
   }
-  const old = cursor.fd;
-  cursor.fd = fd;
-  cursor.identity = { dev: stat.dev, ino: stat.ino };
-  cursor.offset = offset;
-  cursor.chain = chain;
-  await options.fileOps.close(old).catch(() => undefined);
+  await follow(offset);
   return { batches: tally.count(), replaced: true, gap };
 }
 
@@ -265,7 +318,9 @@ export async function catchUpFresh(cursor: JournalCursor, options: CatchUpOption
  * `chain` (advanced in place) and handed to `onBatch`. Stops at the first
  * batch that isn't complete yet (a missing or unreadable header, or a payload
  * cut short or failing its checksum): another copy may be writing it.
- * Throws {@link CatchUpError} for a complete batch the chain refuses.
+ * Throws {@link CatchUpError} for a header of a newer format, for a complete
+ * batch the chain refuses, and when what it read ends inside the snapshot
+ * that opens the file.
  * Resolves with the offset after the last batch applied.
  */
 async function readComplete(
@@ -281,10 +336,13 @@ async function readComplete(
   while (at + HEADER_BYTES <= size) {
     if ((await fileOps.readAt(fd, head, at)) < HEADER_BYTES) break;
     const decoded = decodeHeader(head);
-    // Known limit (21A, §4): a header this version can't decode, a newer format's included, stops this unlocked read
-    // silently, so it serves what it had until the next locked catch-up (before this copy's next write) fails the copy.
-    // Refusing here too is Phase 22's, before the 2.0 release.
-    if (!decoded.ok) break;
+    if (!decoded.ok) {
+      // `format` comes only from a header whose checksum is valid, so a half-written one never gets here (module comment).
+      if (decoded.problem === 'format' && decoded.fields !== undefined && isNewerFormat(decoded.fields.format)) {
+        throw asCatchUpError(new JournalNewerFormatError(decoded.fields.format, at));
+      }
+      break;
+    }
     const header = decoded.header;
     const payload = new Uint8Array(header.payloadBytes);
     if ((await fileOps.readAt(fd, payload, at + HEADER_BYTES)) < header.payloadBytes) break;
@@ -300,5 +358,6 @@ async function readComplete(
     onBatch({ offset: at, header, records: check.records });
     at += HEADER_BYTES + header.payloadBytes;
   }
+  if (chain.snapshotProblem !== null) throw new CatchUpError('JOURNAL_DAMAGED', `MCPack: catch-up found the journal damaged: ${chain.snapshotProblem}.`);
   return at;
 }

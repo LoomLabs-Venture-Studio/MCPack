@@ -16,6 +16,18 @@
  *   `{ v: 0, evidenceSeq, seq }`: the last evidence record the sink
  *   acknowledged, and its journal `seq` (where reading resumes). It belongs
  *   to the deployment, not to a sink: a newly configured sink starts there.
+ *   It is never made up: it says what a sink acknowledged, or it is missing.
+ * - **Evidence that is gone** (Phase 22). The numbers after the position may
+ *   be in no file: the kept file (`src/journal/compaction.ts`) was moved away
+ *   or damaged while it waited, or an accepted truncation cut the position
+ *   itself. The drain looks again (another copy may have sent them
+ *   meanwhile), names the numbers on stderr ({@link evidenceMissingLine}) and
+ *   goes on with the first evidence record there is. Before it sends that
+ *   one, it records durably, beside the position, how far it skipped
+ *   (`skipped`): later acknowledgements are then never taken for the skipped
+ *   evidence's, so a kept file that comes back isn't deleted, and no later
+ *   start goes back to it (a sink that holds higher numbers may take them
+ *   for replays). An I/O error is not "gone": it is tried again.
  * - **Reading.** Durable records after the position, through the file
  *   store's `readAfter`, in pages; each evidence record is measured into the
  *   buffer (`EvidenceBuffer.observe`) as it is read, so the buffer is known
@@ -30,7 +42,10 @@
  *   position, aborted past `sinkTimeoutMs`. A write that throws, rejects,
  *   times out or acknowledges nothing new is a failure and is retried with
  *   backoff (100 ms doubling to 5 s). The acknowledgement never moves back,
- *   and never past the batch's last record.
+ *   and never past the batch's last record. When the file sink refuses a
+ *   batch over its numbers ({@link EvidenceNumberError}: the journal's
+ *   evidence went back), its text goes to the operator log at once, and not
+ *   again until the text changes or the sink has acknowledged something.
  * - **Recording.** The new position is a compare-and-set batch on
  *   `mcpack/sink` (state alone, so the D9 reserve takes it), written with
  *   `durable: false`: it rides the next flush. A crash before it lands only
@@ -64,11 +79,13 @@
  * @since v2.0 (Phase 19)
  */
 import { refusedOnFence } from '../journal/duties.js';
+import { KeptFileUnreadableError } from '../journal/compaction.js';
 import { JournalFailedError } from '../journal/fileops.js';
 import type { JournalRecord } from '../journal/format.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, Versioned } from '../state/store.js';
 import type { DrainStatus, EvidenceBuffer } from './buffer.js';
 import type { Checkpointer } from './checkpoint.js';
+import { EvidenceNumberError } from './file-sink.js';
 import type { EvidenceSink } from './sink.js';
 
 /** The drain's position in state **[INTERNAL]**. @since v2.0 (Phase 19) */
@@ -106,13 +123,22 @@ export interface Position {
   readonly seq: number;
 }
 
+/** What {@link SINK_POSITION_KEY} holds: what the sink acknowledged, and how far the drain skipped evidence that was gone. */
+interface StoredPosition extends Position {
+  readonly skipped?: Position;
+}
+
 /**
  * What the drain needs of the file store.
  *
  * @since v2.0 (Phase 19)
  */
 export interface DrainStore extends FenceStore {
-  readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
+  /**
+   * `fresh`: the kept file is looked at again, not taken for what an earlier read found (only a store that has one).
+   * Refused once the store stopped: what it lacks then says nothing about what is gone.
+   */
+  readAfter(seq: number, opts?: { readonly limit?: number; readonly fresh?: boolean }): Promise<readonly JournalRecord[]>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   /** The last durable seq. */
   readonly headSeq: number;
@@ -297,18 +323,64 @@ function sizeOf(record: EvidenceRecord): number {
   return Buffer.byteLength(JSON.stringify(record), 'utf8');
 }
 
+const NO_POSITION: Position = Object.freeze({ evidenceSeq: 0, seq: 0 });
+
+function positionIn(value: unknown): Position {
+  const { evidenceSeq, seq } = (typeof value === 'object' && value !== null ? value : NO_POSITION) as Partial<Position>;
+  const valid = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+  return valid(evidenceSeq) && valid(seq) ? { evidenceSeq, seq } : NO_POSITION;
+}
+
+/** The stored value: `{ evidenceSeq: 0, seq: 0 }` where there is no position (or it isn't two whole numbers: everything is sent again, which the sink skips). */
+function readStored(entry: Versioned<unknown> | undefined): StoredPosition {
+  const skipped = positionIn((entry?.value as Partial<StoredPosition> | undefined)?.skipped);
+  return { ...positionIn(entry?.value), ...(skipped.evidenceSeq > 0 ? { skipped } : {}) };
+}
+
+/** Where sending goes on: after what the sink acknowledged, or what was skipped after that. */
+const reached = ({ skipped, evidenceSeq, seq }: StoredPosition): Position => (skipped !== undefined && skipped.evidenceSeq > evidenceSeq ? skipped : { evidenceSeq, seq });
+
 /**
- * The stored position, or `{ evidenceSeq: 0, seq: 0 }` when there is none (or
- * it isn't two whole numbers: everything is sent again, which the sink skips).
+ * Where the drain goes on from: the stored position, or `{ evidenceSeq: 0,
+ * seq: 0 }` when there is none.
  *
  * @since v2.0 (Phase 19)
  */
 export function readPosition(entry: Versioned<unknown> | undefined): Position {
-  const value = entry?.value as Partial<Position> | undefined;
-  const valid = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
-  if (value === undefined || !valid(value.evidenceSeq) || !valid(value.seq)) return { evidenceSeq: 0, seq: 0 };
-  return { evidenceSeq: value.evidenceSeq, seq: value.seq };
+  return reached(readStored(entry));
 }
+
+/**
+ * The operator line when evidence the sink isn't known to have can't be read
+ * any more **[DOCUMENTED]**: at each start until the sink has acknowledged
+ * something after it.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function evidenceMissingLine(from: number, through: number): string {
+  return (
+    `MCPack: warning: evidenceSeq ${from === through ? from : `${from} to ${through}`} won't be sent: nothing records that the evidence sink acknowledged it, ` +
+    `and it couldn't be read from the journal or from journal.kept (missing, damaged, another journal's, or begun after it). Sending goes on at ` +
+    `evidenceSeq ${through + 1}. Check whether the sink has what is before it. See docs/journal.md (Evidence that can't be sent).`
+  );
+}
+
+/**
+ * The operator line when the kept file, which has evidence still to be sent,
+ * can't be read while the gate runs **[DOCUMENTED]**: once, until
+ * {@link KEPT_FILE_READ_AGAIN_LINE}.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function keptFileUnreadLine(code: string): string {
+  return (
+    `MCPack: warning: journal.kept can't be read (${code}), and evidence the sink hasn't acknowledged is read from it. Nothing after that evidence is sent ` +
+    `until it can be read; the gate tries again every few seconds and says when it goes on. See docs/journal.md (When journal.kept can't be read).`
+  );
+}
+
+/** The operator line once that read worked again **[DOCUMENTED]**. @since v2.0 (Phase 22) */
+export const KEPT_FILE_READ_AGAIN_LINE = 'MCPack: journal.kept can be read again; sending evidence goes on.';
 
 /**
  * Resolves with the write's answer, or rejects past `ms` (the controller is
@@ -409,6 +481,9 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   const writes = new Set<Promise<void>>();
   const counts = { sinkWrites: 0, sinkFailures: 0, lastAckAt: null as number | null };
 
+  /** The sink's refusal over its numbers that the operator log has: said again only when it changes, or after an acknowledgement. */
+  let refusalSaid: string | undefined;
+
   /** Follow a write until it settles, whatever the drain stopped waiting for. */
   const track = (writing: unknown): void => {
     const settled = Promise.resolve(writing).then(
@@ -445,6 +520,36 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     }
   };
 
+  /** The highest `evidenceSeq` an {@link evidenceMissingLine} named: each is named once. */
+  let named = 0;
+  const nameMissing = (from: number, through: number): void => {
+    if (through <= named) return;
+    named = through;
+    buffer.say(evidenceMissingLine(from, through));
+  };
+  /** How far evidence was skipped, until that is recorded: nothing after it is sent before. */
+  let skipping: Position | undefined;
+
+  /**
+   * After the evidence record `after`, at `seq`, the next one read was `next`, not `after + 1`. Whether what is between
+   * them is gone, looked at again from there, the kept file included: another copy may have sent it since (the kept
+   * file then goes too), or a compaction or the operator put another file there.
+   */
+  const isGone = async (seq: number, after: number, next: number): Promise<boolean> => {
+    await store.catchUp?.();
+    if (readPosition(await store.get(SINK_POSITION_KEY)).evidenceSeq >= next - 1) return false;
+    for (let from = seq; ; ) {
+      const records = await store.readAfter(from, { limit: READ_PAGE, fresh: from === seq });
+      const found = records.find((r) => r.kind === 'evidence' && (r.record as unknown as EvidenceRecord).evidenceSeq > after);
+      if (found !== undefined) return (found as unknown as { record: EvidenceRecord }).record.evidenceSeq === next;
+      if (records.length < READ_PAGE) return false;
+      from = seqOf(records[records.length - 1]!);
+    }
+  };
+
+  /** The seq of the last evidence record measured, where a second look starts. */
+  let measuredAt = 0;
+
   /** Read what is new after the cursor, measuring each evidence record. */
   const readNew = async (): Promise<void> => {
     for (;;) {
@@ -453,9 +558,20 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         cursor = seqOf(record);
         if (record.kind !== 'evidence') continue;
         const evidence = record.record as unknown as EvidenceRecord;
-        if (evidence.evidenceSeq <= buffer.headEvidenceSeq) continue;
+        const head = buffer.headEvidenceSeq;
+        if (evidence.evidenceSeq <= head) continue;
+        if (evidence.evidenceSeq > head + 1) {
+          // Until that is settled, this record isn't read: a look that fails is made again from before it.
+          cursor = measuredAt;
+          if (await isGone(measuredAt, head, evidence.evidenceSeq)) nameMissing(head + 1, evidence.evidenceSeq - 1);
+          // It is there after all: read from before it again.
+          else if (readPosition(await store.get(SINK_POSITION_KEY)).evidenceSeq < evidence.evidenceSeq - 1) return readNew();
+          cursor = seqOf(record);
+          buffer.skip(evidence.evidenceSeq - 1);
+        }
         const bytes = sizeOf(evidence);
         buffer.observe(evidence.evidenceSeq, bytes);
+        measuredAt = cursor;
         keep(evidence, bytes);
       }
       if (records.length < READ_PAGE || stopped) return;
@@ -476,11 +592,39 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         const evidence = record.record as unknown as EvidenceRecord;
         if (evidence.evidenceSeq <= position.evidenceSeq) continue;
         if (evidence.evidenceSeq > buffer.headEvidenceSeq) return;
+        if (window.length === 0 && evidence.evidenceSeq > position.evidenceSeq + 1) {
+          if (!(await isGone(position.seq, position.evidenceSeq, evidence.evidenceSeq))) {
+            await adopt();
+            beyond = true;
+            return;
+          }
+          nameMissing(position.evidenceSeq + 1, evidence.evidenceSeq - 1);
+          position = skipping = { evidenceSeq: evidence.evidenceSeq - 1, seq: evidence.seq - 1 };
+          buffer.ack(position.evidenceSeq);
+        }
         keep(evidence, sizeOf(evidence));
         if (beyond) return;
       }
       if (records.length < READ_PAGE || from >= cursor) return;
     }
+  };
+
+  /** The read that last failed on the kept file, once that was said. */
+  let unread: (() => Promise<void>) | undefined;
+  /** Runs `read` ({@link readNew} or {@link refill}); says once that the kept file can't be read, and once that it can again. */
+  const reading = async (read: () => Promise<void>): Promise<void> => {
+    try {
+      await read();
+    } catch (error: unknown) {
+      if (error instanceof KeptFileUnreadableError && unread === undefined && sending() && !stopped && !final) {
+        unread = read;
+        buffer.say(keptFileUnreadLine(error.code));
+      }
+      throw error;
+    }
+    if (unread !== read) return;
+    unread = undefined;
+    buffer.say(KEPT_FILE_READ_AGAIN_LINE);
   };
 
   const failed = (): void => {
@@ -496,25 +640,28 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   };
 
   /**
-   * Record the new position (compare-and-set); false to try again later. It rides the next flush, but the final
-   * drain's is durable (20-11a): on disk before the next write, and before the drain duty is released.
+   * Record the new position, or without one how far evidence was skipped (compare-and-set); false to try again later.
+   * A position rides the next flush, but the final drain's is durable (20-11a): on disk before the next write, and
+   * before the drain duty is released.
    */
-  const record = async (next: Position): Promise<boolean> => {
+  const record = async (acknowledged: Position | undefined, durable: boolean): Promise<boolean> => {
     try {
       // The duty's fence (plan 19-12): a copy that lost the duty records nothing, and adopts nothing either.
       const fence = options.duty === undefined ? {} : options.duty.fence();
       if (fence === null) return false;
-      const current = await store.get<Position>(SINK_POSITION_KEY);
+      const current = await store.get(SINK_POSITION_KEY);
+      const stored = readStored(current);
+      const next: StoredPosition = { ...stored, ...acknowledged, ...(skipping === undefined ? {} : { skipped: skipping }) };
       // A position at or past this one is already there (a late landing): adopt it, and anchor it (the checkpoints),
       // only while this copy is still the duty's holder (review I-10). No commit checks the fence here, so it is read.
-      if (readPosition(current).evidenceSeq >= next.evidenceSeq) {
+      if (reached(stored).evidenceSeq >= reached(next).evidenceSeq) {
         const still = await fenceCurrent(store, fence);
         if (!still) options.duty?.fenceRefused?.(fence);
         return still;
       }
       const result = await store.commit(
         { expect: { ...fence, [SINK_POSITION_KEY]: current?.version ?? 0 }, put: { [SINK_POSITION_KEY]: { v: 0, ...next } } },
-        final ? {} : { durable: false },
+        durable ? {} : { durable: false },
       );
       if (refusedOnFence(fence, result)) options.duty?.fenceRefused?.(fence);
       return result.ok;
@@ -542,10 +689,17 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       await options.beforeSending?.();
       wasSending = true;
     }
-    if (window.length === 0 && (beyond || deadline !== undefined)) await refill();
+    // The backoff holds for a read that failed as for a write.
+    if (deadline === undefined && performance.now() < retryAfter) return false;
+    if (window.length === 0 && (beyond || deadline !== undefined)) {
+      await reading(refill).catch((error: unknown) => {
+        // There is still something to send: the next tries read it again, whether or not new evidence comes.
+        beyond = true;
+        throw error;
+      });
+    }
     if (window.length === 0) return false;
     if (deadline === undefined) {
-      if (performance.now() < retryAfter) return false;
       // Pacing: half a batch or more goes at once; less waits until a second has passed since the last write.
       const full = beyond || windowBytes >= DRAIN_BATCH_BYTES / 2;
       const remaining = sentAt + sendIntervalMs - performance.now();
@@ -564,6 +718,15 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       await options.beforeEachSend();
       if (stopped || !sending()) return false;
     }
+    if (skipping !== undefined) {
+      // On disk before the sink can hold anything after it (module comment).
+      if (!(await record(undefined, true))) {
+        if (!stopped) failed();
+        return false;
+      }
+      skipping = undefined;
+      if (stopped || !sending()) return false;
+    }
     const timeoutMs = deadline === undefined ? options.sinkTimeoutMs : Math.min(options.sinkTimeoutMs, deadline - performance.now());
     // Nothing is sent once the drain stopped (a refill or a reopen may have run across the stop).
     if (timeoutMs <= 0 || stopped) return false;
@@ -577,8 +740,12 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       const writing = sink.write(batch, controller.signal);
       track(writing);
       acked = (await withTimeout(writing, timeoutMs, controller))?.ackedThroughSeq;
-    } catch {
+    } catch (error: unknown) {
       acked = undefined;
+      if (error instanceof EvidenceNumberError && error.message !== refusalSaid) {
+        refusalSaid = error.message;
+        buffer.say(error.message);
+      }
     } finally {
       inFlight = undefined;
     }
@@ -593,10 +760,11 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       return false;
     }
     counts.sinkWrites += 1;
+    refusalSaid = undefined;
     const acknowledged = batch[through - position.evidenceSeq - 1]!;
     const next: Position = { evidenceSeq: through, seq: acknowledged.seq };
     await options.beforeAck?.(through);
-    if ((stopped && !final) || !(await record(next))) {
+    if ((stopped && !final) || !(await record(next, final))) {
       if (!stopped) failed();
       return false;
     }
@@ -636,7 +804,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       try {
         do {
           again = false;
-          await readNew();
+          await reading(readNew);
           if (!sending()) await adopt();
           while (!stopped && !final && (await send())) {
             // Keep sending while the sink keeps up.
@@ -713,8 +881,11 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
 
   return {
     async start(given?: Position): Promise<void> {
-      position = given ?? readPosition(await store.get(SINK_POSITION_KEY));
-      cursor = position.seq;
+      const stored = readStored(await store.get(SINK_POSITION_KEY));
+      position = given ?? reached(stored);
+      // Skipped by an earlier start, and nothing acknowledged after it yet: said again.
+      if (stored.skipped !== undefined && stored.skipped.evidenceSeq > stored.evidenceSeq) nameMissing(stored.evidenceSeq + 1, stored.skipped.evidenceSeq);
+      cursor = measuredAt = position.seq;
       await readNew();
       poll = setInterval(() => {
         buffer.cause();
@@ -779,10 +950,12 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       await running;
       // What the last holder recorded: send from there (a replay the sink skips, at worst).
       const stored = readPosition(await store.get(SINK_POSITION_KEY));
-      if (stored.evidenceSeq > position.evidenceSeq) {
+      if (stored.evidenceSeq > position.evidenceSeq || skipping !== undefined) {
         position = stored;
         buffer.ack(stored.evidenceSeq);
       }
+      // Skipped but not recorded: looked at again.
+      skipping = undefined;
       window = [];
       windowSizes.length = 0;
       windowBytes = 0;

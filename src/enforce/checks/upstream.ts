@@ -34,6 +34,10 @@
  * existing directory, by owner (root's: trusted; the gate user's: private, a nearest directory through the missing path
  * below it, 21A-fix18). So root-owned code isn't enough: it must not be writable by group or others either.
  *
+ * An HTTP upstream (21B contracts §5.1) has no program, argument, working directory or environment to judge, and the
+ * check doesn't use the network: `upstreamCode` isn't required when the only upstream is one, and the check is
+ * `declared`, never `pass`, in both modes: MCPack can't see what the server runs.
+ *
  * Not a proxy deployment (no `config.upstreams`), the check passes and adds nothing: `upstreamCode` names no code that
  * runs.
  *
@@ -94,12 +98,14 @@ export const UPSTREAM_DETAIL = Object.freeze({
   declaredElsewhere: (id: string, program: string, command: string) =>
     `upstream "${id}": config.enforce.declaredPrograms names ${program}, which doesn't lead to its command ${command}`,
   declared: (id: string, program: string) => `upstream "${id}" runs ${program}, which the operator vouches for (config.enforce.declaredPrograms)`,
+  remote: (id: string, origin: string, credential: boolean) =>
+    `upstream "${id}" is a server at ${origin}; MCPack can't see what it runs${credential ? '' : '; no credential is sent'}`,
 });
 
-/** How many characters of a declared program the `declared` detail shows, escaped (as `ancestor_user` shows a name). */
+/** How many characters of a declared program or a server's origin the `declared` detail shows, escaped (as `ancestor_user` shows a name). */
 const DECLARED_SHOWN = 128;
 
-/** A declared program as the `declared` detail shows it: escaped, at most {@link DECLARED_SHOWN} characters. */
+/** A declared program or an origin as the `declared` detail shows it: escaped, at most {@link DECLARED_SHOWN} characters. */
 function shortPath(path: string): string {
   const escaped = showPath(path);
   return escaped.length > DECLARED_SHOWN ? `${escaped.slice(0, DECLARED_SHOWN - 1)}…` : escaped;
@@ -162,6 +168,21 @@ function member(value: unknown, key: string): unknown {
   return typeof value === 'object' && value !== null && Object.hasOwn(value, key) ? (value as Record<string, unknown>)[key] : undefined;
 }
 
+/** An HTTP upstream: a server MCPack reaches by URL and doesn't start. */
+function isRemote(upstream: unknown): boolean {
+  return member(upstream, 'transport') === 'http';
+}
+
+/** The `declared` detail's part for an HTTP upstream (21B contracts §5.1). `readUpstreams` has validated its URL. */
+function remoteDetail(upstream: unknown): string {
+  const url = member(upstream, 'url');
+  const origin = typeof url === 'string' && URL.canParse(url) ? `https://${new URL(url).host}` : 'an address that can\'t be read';
+  const headers = member(upstream, 'secretHeaders');
+  // An empty `secretHeaders` counts as not given.
+  const credential = typeof headers === 'object' && headers !== null && Object.keys(headers).length > 0;
+  return UPSTREAM_DETAIL.remote(escapeForDisplay(String(member(upstream, 'id'))), shortPath(origin), credential);
+}
+
 function strings(value: unknown): readonly string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
@@ -210,6 +231,12 @@ class LaunchJudge {
     const id = escapeForDisplay(typeof member(upstream, 'id') === 'string' ? (member(upstream, 'id') as string) : '');
     const declared = this.enforce.declaredPrograms?.find((entry) => entry.upstream === member(upstream, 'id'));
     try {
+      if (isRemote(upstream)) {
+        // `upstreamCode`'s paths are judged as for a stdio upstream, though none is needed.
+        this.codeRoots();
+        this.declared.push(remoteDetail(upstream));
+        return undefined;
+      }
       const failure = this.launch(id, upstream, declared);
       if (failure === undefined && declared !== undefined) this.declared.push(UPSTREAM_DETAIL.declared(id, shortPath(declared.program)));
       return failure;
@@ -485,13 +512,18 @@ export function judgeUpstreams(input: PathCheckInput, io: UpstreamIo, gate: () =
   if (upstreams === undefined) return NOT_PROXY;
   const enforce = input.enforce;
   const code = enforce?.upstreamCode;
+  const entries: readonly unknown[] = Array.isArray(upstreams) ? upstreams : [upstreams];
   if (enforce === undefined || code === undefined) {
-    return Object.freeze({ failure: UPSTREAM_DETAIL.noCode, trusted: Object.freeze([]), private: Object.freeze([]) });
+    const nothing = { trusted: Object.freeze([]), private: Object.freeze([]) };
+    // Watch mode comes here too, whatever its upstreams are.
+    return entries.length > 0 && entries.every(isRemote)
+      ? Object.freeze({ failure: undefined, declared: entries.map(remoteDetail).join('; '), ...nothing })
+      : Object.freeze({ failure: UPSTREAM_DETAIL.noCode, ...nothing });
   }
   const judge = new LaunchJudge(input, enforce, code, gate, io);
   let failure: string | undefined;
-  for (const upstream of Array.isArray(upstreams) ? upstreams : [upstreams]) failure ??= judge.judge(upstream);
-  // A failure in any upstream is the check's; otherwise one judged under a declaration makes it `declared`.
+  for (const upstream of entries) failure ??= judge.judge(upstream);
+  // A failure in any upstream is the check's; otherwise one judged under a declaration, or remote, makes it `declared`.
   const declared = failure === undefined && judge.declared.length > 0 ? judge.declared.join('; ') : undefined;
   return Object.freeze({
     failure,
@@ -503,7 +535,7 @@ export function judgeUpstreams(input: PathCheckInput, io: UpstreamIo, gate: () =
 
 /**
  * The check's result from its judgment: `fail` with the first failure; else `declared` when an upstream was judged
- * under a declaration, naming each such upstream and its program; else `pass`.
+ * under a declaration, naming each such upstream and its program, or is a remote server; else `pass`.
  *
  * @since v2.0 (Phase 21)
  */

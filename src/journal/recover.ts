@@ -16,10 +16,20 @@
  *   header, or a payload that is cut short or fails its checksum. A batch
  *   whose checksums are valid was written whole, so anything wrong inside it
  *   (unknown flags, a chain break, duplicate keys, a repeated seq) is damage;
+ * - it doesn't start inside the compaction snapshot the file opens with
+ *   (`JournalChain.snapshotProblem`): a snapshot is flushed whole before it
+ *   replaces the journal, so a crash never leaves part of one;
  * - no complete batch appears anywhere after it, at any byte offset;
- * - it is at most 4 MiB;
+ * - it is at most one batch: 4 MiB of payload and its 44-byte header;
  * - when its header is readable: it is the next batch (its first seq follows
  *   the last good one) and only NUL bytes follow its declared end.
+ *
+ * **The search never takes a caller's text for a header.** Goals, tool names,
+ * arguments and other strings a caller chose are in the payload as they are,
+ * and a checksum has no key, so a valid one proves nothing about who wrote the
+ * bytes. {@link BatchReader.findHeader} therefore also needs a byte that no
+ * text holds ({@link TEXT_BYTE_MIN}), and so does a newer format's header in
+ * any place ({@link isNewerFormat}).
  *
  * {@link recover} copies a torn tail to `quarantine/torn-<first seq>-<unix
  * ms>.bin` and `fsync`s the copy, then truncates the journal, `fsync`s it and
@@ -28,7 +38,9 @@
  * where the damage is, the discard list (every complete batch from the damage
  * on, with the calls, holds, approvals and quota changes it recorded, by ID
  * only), its digest, and both recovery commands (§11.1). The file is left
- * untouched.
+ * untouched. A file that ends before its snapshot does is damaged at its end
+ * (`snapshot_incomplete`): the discard list is empty, and accepting the
+ * truncation accepts the loss of the snapshot's missing records.
  *
  * The caller holds the write lock (or the presence lock exclusively).
  *
@@ -60,11 +72,28 @@ import {
   READ_FORMATS,
 } from './format.js';
 
-/** The longest tail that can be a torn tail: one batch's payload limit, 4 MiB (§2.6). @since v2.0 (Phase 19) */
-export const TORN_TAIL_MAX_BYTES: number = MAX_PAYLOAD_BYTES;
+/** The longest tail that can be a torn tail: one batch, its header and the 4 MiB payload limit (§2.6). @since v2.0 (Phase 19) */
+export const TORN_TAIL_MAX_BYTES: number = HEADER_BYTES + MAX_PAYLOAD_BYTES;
 
 /** The scan buffer: how much of the file is searched for batch markers per read. */
 const SCAN_CHUNK = 1024 * 1024;
+
+/**
+ * The lowest byte a record's text can hold: canonical JSON escapes every
+ * control character, and everything else in it is a space or above. A header
+ * is taken for one only with a byte below it where it keeps the high half of
+ * its format number (byte 5), so every format up to 8,191 is found and no
+ * text is. Old payload can sit anywhere, right after the last good batch too
+ * (an offline write stopped between its flush and its cut), so no place is
+ * trusted on a checksum alone. For the search:
+ * - in a payload, a marker can only be inside a string, and at least the
+ *   string's closing quote and a bracket come after it, so bytes 4 and 5 are
+ *   text, never the length before the next record;
+ * - where the disk lost a block, NULs may follow a marker. If they start at
+ *   byte 5, everything after byte 4 is NUL, the checksum too, and no byte 4
+ *   makes that checksum right.
+ */
+const TEXT_BYTE_MIN = 0x20;
 
 /** The payload buffer's first size; it doubles as needed, up to one batch. */
 const MIN_PAYLOAD_BUFFER = 64 * 1024;
@@ -139,11 +168,12 @@ export interface RecoveryResult extends JournalSummary {
 /**
  * What made a batch invalid: a header problem, a payload that runs past the
  * end of the file (`incomplete`), a payload problem, or a problem with the
- * batch's contents.
+ * batch's contents. `journal_lost` is `mcpack journal verify`'s only: an empty
+ * journal beside a kept file.
  *
  * @since v2.0 (Phase 19)
  */
-export type DamageKind = HeaderProblem | 'incomplete' | PayloadProblem | BatchProblem['kind'] | 'newer_format';
+export type DamageKind = HeaderProblem | 'incomplete' | PayloadProblem | BatchProblem['kind'] | 'newer_format' | 'journal_lost';
 
 /**
  * The first invalid batch of a journal that isn't a torn tail.
@@ -449,17 +479,23 @@ class BatchReader {
   }
 
   /**
-   * The next offset at or after `from` (before the end of the file) where a
-   * batch marker starts, or -1. Each chunk after the first starts three bytes
-   * before the previous one ended, so a marker that straddles two is found.
+   * The next batch header at or after `from`, at any byte offset, or null: a
+   * marker, a format number that can't be text ({@link TEXT_BYTE_MIN}) and a
+   * valid header checksum. Everything is checked in the scan buffer, so bytes
+   * full of markers cost no more reads than any others. Each chunk after the
+   * first starts 43 bytes before the previous one ended, so a header that
+   * straddles two is found.
    */
-  async findMarker(from: number): Promise<number> {
-    for (let at = from; ; at += SCAN_CHUNK - (BATCH_MAGIC.length - 1)) {
+  async findHeader(from: number): Promise<{ readonly offset: number; readonly decoded: DecodedHeader } | null> {
+    for (let at = from; at + HEADER_BYTES <= this.size; at += SCAN_CHUNK - (HEADER_BYTES - 1)) {
       const chunk = await this.chunk(at);
-      const found = chunk.indexOf(BATCH_MAGIC);
-      if (found >= 0) return at + found;
-      if (at + chunk.length >= this.size) return -1;
+      for (let i = chunk.indexOf(BATCH_MAGIC); i >= 0 && i + HEADER_BYTES <= chunk.length; i = chunk.indexOf(BATCH_MAGIC, i + 1)) {
+        if ((chunk[i + 5] as number) >= TEXT_BYTE_MIN) continue;
+        const decoded = decodeHeader(chunk.subarray(i, i + HEADER_BYTES));
+        if (decoded.ok || decoded.problem !== 'header_checksum') return { offset: at + i, decoded };
+      }
     }
+    return null;
   }
 
   /** Whether every byte in [from, size) is NUL. */
@@ -486,7 +522,7 @@ interface Invalid {
   readonly problem: BatchProblem | null;
 }
 
-/** Reads valid batches from `offset`; stops at the first invalid one. */
+/** Reads valid batches from `offset`; stops at the first invalid one, or at the end of a file that ends inside its snapshot. */
 async function scanForward(reader: BatchReader, chain: JournalChain, onBatch: RecoveryOptions['onBatch'], start = 0): Promise<Invalid | null> {
   let offset = start;
   while (offset < reader.size) {
@@ -499,7 +535,10 @@ async function scanForward(reader: BatchReader, chain: JournalChain, onBatch: Re
     await onBatch?.({ offset, header: batch.header, records: check.records });
     offset += HEADER_BYTES + batch.header.payloadBytes;
   }
-  return null;
+  const cut = chain.snapshotProblem;
+  if (cut === null) return null;
+  const problem: BatchProblem = { kind: 'snapshot_incomplete', seq: null, detail: `is missing: ${cut}` };
+  return { offset, kind: problem.kind, header: null, decoded: null, problem };
 }
 
 /** The phases whose records count as calls, holds and approvals in a discard list. */
@@ -552,22 +591,49 @@ function describeBatch(offset: number, batch: CompleteBatch): DiscardedBatch {
   };
 }
 
-/** Every complete batch at or after `from`, found at any byte offset. */
-async function completeBatchesFrom(reader: BatchReader, from: number): Promise<DiscardedBatch[]> {
-  const found: DiscardedBatch[] = [];
-  let at = from;
-  while (at + HEADER_BYTES <= reader.size) {
-    const marker = await reader.findMarker(at);
-    if (marker < 0) break;
-    const batch = await reader.complete(marker);
+/** A batch of a format above what this version reads. */
+interface NewerBatch {
+  readonly format: number;
+  readonly offset: number;
+}
+
+/**
+ * Whether a header's format number is a newer MCPack's: above what this
+ * version writes, and one no text spells (below 8,192, {@link TEXT_BYTE_MIN}).
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function isNewerFormat(format: number): boolean {
+  return format > FORMAT_VERSION && format >>> 8 < TEXT_BYTE_MIN;
+}
+
+/** The newer format a header names, if it does. Its checksum is valid ({@link decodeHeader}). */
+function newerFormatIn(decoded: DecodedHeader | null, offset: number): NewerBatch | null {
+  if (decoded === null || decoded.ok || decoded.problem !== 'format' || decoded.fields === undefined) return null;
+  return isNewerFormat(decoded.fields.format) ? { format: decoded.fields.format, offset } : null;
+}
+
+/**
+ * Every complete batch at or after `from`, and the first header of a newer
+ * format outside them, found at any byte offset. A header whose batch isn't
+ * complete doesn't say where the next one starts (bytes may be missing from
+ * its payload), so the search goes on right after its first byte.
+ */
+async function batchesFrom(reader: BatchReader, from: number): Promise<{ readonly batches: readonly DiscardedBatch[]; readonly newer: NewerBatch | null }> {
+  const batches: DiscardedBatch[] = [];
+  let newer: NewerBatch | null = null;
+  for (let at = from; ; ) {
+    const found = await reader.findHeader(at);
+    if (found === null) return { batches, newer };
+    newer ??= newerFormatIn(found.decoded, found.offset);
+    const batch = await reader.complete(found.offset);
     if (isComplete(batch)) {
-      found.push(describeBatch(marker, batch));
-      at = marker + HEADER_BYTES + batch.header.payloadBytes;
+      batches.push(describeBatch(found.offset, batch));
+      at = found.offset + HEADER_BYTES + batch.header.payloadBytes;
     } else {
-      at = marker + 1;
+      at = found.offset + 1;
     }
   }
-  return found;
 }
 
 function makeDiscardList(journalPath: string, afterSeq: number, truncateAt: number, size: number, batches: readonly DiscardedBatch[]): DiscardList {
@@ -617,37 +683,23 @@ function predicateOf(invalid: Invalid): string {
 type TailVerdict =
   | { readonly torn: true; readonly newer?: undefined; readonly offset: number; readonly bytes: number }
   | { readonly torn: false; readonly newer?: undefined; readonly damage: JournalDamage; readonly list: DiscardList; readonly digest: Digest; readonly message: string }
-  | { readonly torn: false; readonly newer: { readonly format: number; readonly offset: number } };
+  | { readonly torn: false; readonly newer: NewerBatch };
 
-/**
- * The first header at or after `from`, at any byte offset, whose checksum is valid and whose format is above what this
- * version reads (a valid checksum, so it was written so). A broken header proves nothing about its writer, so it is skipped.
- */
-async function newerFormatFrom(reader: BatchReader, from: number): Promise<{ readonly format: number; readonly offset: number } | null> {
-  let at = from;
-  while (at + HEADER_BYTES <= reader.size) {
-    const marker = await reader.findMarker(at);
-    if (marker < 0) return null;
-    const decoded = await reader.header(marker);
-    if (!decoded.ok && decoded.problem === 'format' && decoded.fields !== undefined && decoded.fields.format > FORMAT_VERSION) {
-      return { format: decoded.fields.format, offset: marker };
-    }
-    at = marker + 1;
-  }
-  return null;
-}
-
-async function judgeTail(journalPath: string, reader: BatchReader, invalid: Invalid, afterSeq: number): Promise<TailVerdict> {
+async function judgeTail(journalPath: string, reader: BatchReader, invalid: Invalid, chain: JournalChain): Promise<TailVerdict> {
   const at = invalid.offset;
+  const afterSeq = chain.headSeq;
   // A newer MCPack's batch is neither a torn tail nor damage: no discard list, no digest, nothing to accept (21A, §4).
   // Behind damage or a torn tail too: a newer batch that follows is never cut by a truncation.
-  const newer = await newerFormatFrom(reader, at);
+  // The batch's own header is judged first: one of a newer format is that, however long the tail.
+  const own = newerFormatIn(invalid.decoded, at);
+  if (own !== null) return { torn: false, newer: own };
+  const { batches, newer } = await batchesFrom(reader, at);
   if (newer !== null) return { torn: false, newer };
   const tail = reader.size - at;
-  const batches = await completeBatchesFrom(reader, at);
   let why: string | null = null;
   if (TEAR_KINDS.has(invalid.kind)) {
     if (at === 0) why = 'no valid batch comes before it';
+    else if (chain.snapshotProblem !== null) why = chain.snapshotProblem;
     else if (batches.length > 0) why = 'valid batches follow it';
     else if (tail > TORN_TAIL_MAX_BYTES) why = `the damaged tail is ${tail} bytes, more than one batch (4 MiB)`;
     else if (invalid.header !== null && invalid.header.firstSeq !== afterSeq + 1) why = `it isn't the batch after seq ${afterSeq}`;
@@ -752,7 +804,7 @@ export async function recover(journalPath: string, fileOps: FileOps, options: Re
       return { ...summaryOf(chain, reader.size), status: reader.size === 0 ? 'empty' : 'clean', chain, gap: null };
     }
     const afterSeq = chain.headSeq;
-    const verdict = await judgeTail(journalPath, reader, invalid, afterSeq);
+    const verdict = await judgeTail(journalPath, reader, invalid, chain);
     if (verdict.newer !== undefined) throw new JournalNewerFormatError(verdict.newer.format, verdict.newer.offset);
     if (!verdict.torn) throw new JournalDamagedError(verdict.message, verdict.damage, verdict.list, verdict.digest);
     const now = options.now ?? Date.now;
@@ -776,7 +828,7 @@ export async function inspectJournal(journalPath: string, fileOps: FileOps, opti
     const invalid = await scanForward(reader, chain, options.onBatch);
     const base = { ...summaryOf(chain, reader.size), tornTail: null, damage: null, discard: null, discardDigest: null, message: null };
     if (invalid === null) return base;
-    const verdict = await judgeTail(journalPath, reader, invalid, chain.headSeq);
+    const verdict = await judgeTail(journalPath, reader, invalid, chain);
     if (verdict.torn) return { ...base, tornTail: { offset: verdict.offset, bytes: verdict.bytes } };
     if (verdict.newer !== undefined) {
       // Not damage to repair: `damage` is set so a caller that only asks "is it intact" refuses, but it carries no discard list or digest.
@@ -818,7 +870,7 @@ export async function discardListAfter(
         throw truncationPointError(`seq ${afterSeq} is inside the batch that ends at seq ${chain.headSeq}; truncate after a batch's last seq.`);
       }
     }
-    const list = makeDiscardList(journalPath, afterSeq, at, reader.size, await completeBatchesFrom(reader, at));
+    const list = makeDiscardList(journalPath, afterSeq, at, reader.size, (await batchesFrom(reader, at)).batches);
     return { list, digest: discardListDigest(list), truncateAt: at };
   });
 }

@@ -1,5 +1,5 @@
 site_name: MCPack
-site_url: https://loomlabs-venture-studio.github.io/mcpack
+site_url: https://loomlabs-venture-studio.github.io/MCPack/
 site_description: Role-based access control and lazy, queryable tool discovery for MCP servers.
 site_author: LoomLabs
 
@@ -52,6 +52,7 @@ extra_css:
 nav:
   - Home: index.md
   - Documentation: docs.md
+  - Migrating from 1.1: migration-v2.md
   - Walkthrough: walkthrough.md
   - Enforce mode: enforce-mode.md
   - A real-machine run: enforce-live-run.md

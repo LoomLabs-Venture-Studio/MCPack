@@ -33,7 +33,7 @@ import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/s
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import { contentHashOf, createHoldStore, holdKeyOf, holdRulesDigestOf, requestKeyOf, resultKeyOf, TRUNCATED_RESULT_TEXT } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest, StoredResult } from '../src/holds/hold-store.js';
-import { createPlanStore, planKeyOf, principalDigest, requesterOf } from '../src/plans/plan-store.js';
+import { admissionKeyOfPerson, createPlanStore, planKeyOf, principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT, newDecisionId, PLAN_HINT_TEXTS } from '../src/pipeline/refusals.js';
 import { createQuotas } from '../src/pipeline/reserve.js';
@@ -61,6 +61,9 @@ import {
   startGate,
 } from './support/journal-gate.js';
 import type { JournalEvidence } from './support/journal-gate.js';
+
+/** Over 1.2 s on a developer machine: room for a runner five times slower than that. */
+const SLOW_TEST_TIMEOUT = 30_000;
 
 const ISS = 'https://issuer.example.com';
 const TENANT = 'corp/t1';
@@ -903,6 +906,55 @@ describe('RA-1 (single copy): at most once', () => {
     expect((await f.scan('hold-grant/')).length).toBe(1);
   });
 
+  /**
+   * Takes away the two records a start batch also expects but that a hold can be without: its dedupe entry and the
+   * person's admission record. What is left to stop a second run is the hold's version and its grant.
+   */
+  const withoutSideRecords = async (f: ReturnType<typeof fixture>, holdId: string): Promise<void> => {
+    const { dedupeKey, userKey } = await f.record(holdId);
+    for (const key of [dedupeKey, admissionKeyOfPerson(userKey)]) {
+      await f.memory.commit({ expect: { [key]: (await f.memory.get(key))!.version }, put: { [key]: null } });
+    }
+  };
+
+  it('RA-1: the hold\'s version and its grant stop the second of two approvers at once, with no other record of the hold to conflict on → one run', async () => {
+    const f = fixture({ rulebook: { ...RULEBOOK, tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools.issue_refund!, hold: { ...RULEBOOK.tools.issue_refund!.hold!, alsoApprovedBy: ['lead'] } } } } });
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    await withoutSideRecords(f, holdId);
+    const answers = await Promise.all([f.decide(BOB, holdId), f.decide(CAROL, holdId)]);
+    expect(answers.map((a) => (a.ok ? a.status : a.reason)).sort()).toEqual(['already_decided', 'executing']);
+    await f.settled();
+    expect(f.calls).toHaveLength(1);
+    expect((await f.record(holdId)).executions).toHaveLength(1);
+  });
+
+  it('RA-1: a denial that lands while the start batch waits at the lock → the hold\'s version stops the batch; nothing runs', async () => {
+    let gate: (() => void) | undefined;
+    let reached: (() => void) | undefined;
+    const atLock = new Promise<void>((resolve) => (reached = resolve));
+    const f = fixture({
+      rulebook: { ...RULEBOOK, tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools.issue_refund!, hold: { ...RULEBOOK.tools.issue_refund!.hold!, alsoApprovedBy: ['lead'] } } } },
+      wrap: (memory) =>
+        around(memory, async (batch) => {
+          if (gate === undefined && Object.keys(batch.put).some((k) => k.startsWith('hold-grant/'))) {
+            const waiting = new Promise<void>((resolve) => (gate = resolve));
+            reached!();
+            await waiting;
+          }
+        }),
+    });
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    await withoutSideRecords(f, holdId);
+    const approval = f.decide(BOB, holdId);
+    await atLock;
+    expect(await f.decide(CAROL, holdId, 'deny')).toEqual({ ok: true, status: 'denied' });
+    gate!();
+    expect(await approval).toEqual({ ok: false, reason: 'already_decided' });
+    await f.settled();
+    expect(f.calls).toHaveLength(0);
+    expect((await f.record(holdId)).status).toBe('denied');
+  });
+
   it('RA-1: a stale budget: another writer spends the plan\'s last unit while the start batch waits at the lock → it conflicts, re-checks, refuses with over_limits; the total never exceeds the budget', async () => {
     let gate: (() => void) | undefined;
     let reached: (() => void) | undefined;
@@ -1533,7 +1585,7 @@ describe('EO: a tool error for an execution already uncertain adds one uncertain
         expect(await holds.executionParts({ holdId, executionId, outcome: 'uncertain', errorClass, decisionId: newDecisionId(), late, now: f.now() })).toBeUndefined();
       }
     }
-  });
+  }, SLOW_TEST_TIMEOUT);
 
   it('EO-noop: a conflict on the new record\'s evidence key (expected absent) is a no-op, not an error: nothing is written', async () => {
     let injected = false;

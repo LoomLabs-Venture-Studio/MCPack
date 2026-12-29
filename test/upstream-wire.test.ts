@@ -47,7 +47,7 @@ async function play(fault: Fault, options: Partial<UpstreamHttpOptions> = {}) {
 /** The SDK's client on a transport of its own, connected. */
 async function connect(faults: Record<string, Fault>, options: Partial<UpstreamHttpOptions> = {}) {
   const upstream = await serve(certificates.good, faults);
-  const transport = new UpstreamHttpTransport({ url: upstream.url, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000, ...options });
+  const transport = new UpstreamHttpTransport({ url: upstream.url, allowPeer: undefined, secretHeaders, ca: [certificates.ca], idleTimeoutMs: 300_000, ...options });
   const client = new Client({ name: 'test', version: '1' }, { supportedProtocolVersions: ['2025-06-18', '2025-03-26'] });
   cleanups.push(() => client.close());
   await client.connect(transport);
@@ -309,6 +309,24 @@ describe("HU-W2: the server's own messages on a call's stream", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('the replies that wait go out in the order the server asked', async () => {
+    const held: Array<{ id: unknown; release: () => void }> = [];
+    const silent = await serve(certificates.good, {
+      reply: ({ response, message }) => void held.push({ id: message.id, release: () => response.writeHead(202).end() }),
+    });
+    const { transport } = await open(silent.url);
+    const replies = [1, 2, 3, 4, 5, 6, 7].map((id) => transport.send({ jsonrpc: '2.0', id, result: {} }));
+    await until(() => held.length === 4);
+    // One place at a time comes free, so each one that waited arrives alone.
+    for (const [at, id] of [5, 6, 7].entries()) {
+      held[at]!.release();
+      await until(() => held.length === 5 + at);
+      expect(held.at(-1)!.id).toBe(id);
+    }
+    for (const reply of held.slice(3)) reply.release();
+    await Promise.all(replies);
+  });
+
   it('64 replies wait, of 1 MiB together; one over either is dropped, and none that waits keeps its sender waiting', async () => {
     expect([UPSTREAM_MAX_WAITING_REPLIES, UPSTREAM_MAX_WAITING_LENGTH]).toEqual([64, 1_048_576]);
     const silent = await serve(certificates.good, { reply: () => {} });
@@ -523,11 +541,14 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
     expect(Math.min(...found)).toBeGreaterThan(5_000);
   });
 
-  // Judged against a short value that takes the same steps, so a slow machine changes both. `includes` took 500 times as long.
+  // Judged against a short value that takes the same steps, so a slow machine changes both. `includes` takes hundreds of
+  // times as long. The text is long enough for milliseconds a search, and short enough for coverage on a slow CI runner,
+  // which the default 5 s limit didn't allow for at 4 times this length.
   it('the longest session ID takes no longer to search for than a short one, however both and the text repeat themselves', () => {
     const as = (count: number): string => 'a'.repeat(count);
     const near = `b${as(1_022)}`;
-    const rows = [[`ab${as(30)}`, as(2 ** 21)], [`ab${as(1_022)}`, as(2 ** 21)], [`${as(512)}b${as(511)}`, as(2 ** 21)], [`b${as(1_023)}`, near.repeat(2 ** 11)]] as const;
+    const long = 2 ** 19;
+    const rows = [[`ab${as(30)}`, as(long)], [`ab${as(1_022)}`, as(long)], [`${as(512)}b${as(511)}`, as(long)], [`b${as(1_023)}`, near.repeat(long / 1_024)]] as const;
     const best = rows.map(() => Infinity);
     for (let round = 0; round < 5; round++) {
       for (const [index, [id, searched]] of rows.entries()) {
@@ -539,7 +560,7 @@ describe('HU-K2: a message that repeats a credential or the session ID', () => {
       }
     }
     expect(Math.max(...best)).toBeLessThan(best[0]! * 10);
-  });
+  }, 30_000);
 
   it('printing the transport shows neither, also during a call', async () => {
     const upstream = await serve(certificates.good, withSession(session));

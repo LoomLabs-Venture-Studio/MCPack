@@ -893,9 +893,9 @@ describe('the upstream\'s lifecycle', () => {
     expect(events(up.log).filter((event) => event.event === 'start')).toHaveLength(1);
   }, SPAWN_TIMEOUT);
 
-  it('an upstream that ignores the end of its stdin and SIGTERM is killed; close resolves once its PID is gone (short grace periods: the subject is the escalation)', async () => {
+  it('an upstream that ignores the end of its stdin and SIGTERM is killed; close resolves once its PID is gone (a short grace for stdin, a long one for SIGTERM, so a slow child has time to log it)', async () => {
     const up = upstream({ mode: 'stubborn' });
-    const proxied = await createProxyBackend(readUpstreams([up.config]), { transport: { closeGraceMs: 150, termGraceMs: 150 } });
+    const proxied = await createProxyBackend(readUpstreams([up.config]), { transport: { closeGraceMs: 150, termGraceMs: 5_000 } });
     const pid = pidOf(up.log);
     expect(proxied.transport.pid).toBe(pid);
     await proxied.backend.close?.();
@@ -1277,6 +1277,27 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     vi.mocked(runEnforceCheck).mockClear();
   });
 
+  it('a Map or a class instance as secretFiles is refused, never read as empty, and nothing starts', async () => {
+    const path = secretFile(`${secretValue()}\n`);
+    class Files {
+      #held = { UPSTREAM_TOKEN: path };
+    }
+    for (const given of [new Map([['UPSTREAM_TOKEN', path]]), new Files()]) {
+      const up = upstream();
+      const entry = { ...up.config, secretFiles: given as unknown as Record<string, string> };
+      expect(await refusal({ ...config(up), upstreams: [entry] })).toBe(
+        'MCPack: config.upstreams[0].secretFiles must be an object of variable names to absolute paths, but it is a class instance.',
+      );
+      expect(startsOf(up.log)).toBe(0);
+    }
+  }, SPAWN_TIMEOUT);
+
+  it('an object with no prototype is a plain object', () => {
+    const files = Object.assign(Object.create(null) as Record<string, string>, { A_TOKEN: '/x/token' });
+    const read = readUpstreams([{ ...upstream().config, secretFiles: files }]);
+    expect(read.secretFiles).toEqual([{ name: 'A_TOKEN', path: '/x/token' }]);
+  });
+
   it('the value reaches the upstream\'s environment, after PATH and the listed names; never MCPack\'s own environment, nor any process\'s arguments', async () => {
     const value = secretValue();
     setEnv('PX_LISTED', 'listed');
@@ -1640,4 +1661,44 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     await rotated.handle.destroy();
     expect(startsOf(up.log)).toBe(4);
   }, 60_000);
+});
+
+// ─── What isn't served ─────────────────────────────────────────────────────────
+
+describe('startup line: what a stdio upstream offers and MCPack does not pass on', () => {
+  /** A tools-and-more upstream: its `initialize` answer declares `capabilities` and, when given, `instructions`. */
+  function offering(capabilities: Record<string, object>, instructions?: string): UpstreamConfig {
+    const script = join(dir, `offering-${randomBytes(6).toString('hex')}.mjs`);
+    const info = { capabilities: { tools: {}, ...capabilities }, ...(instructions === undefined ? {} : { instructions }) };
+    writeFileSync(
+      script,
+      `import { createInterface } from 'node:readline';
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined || method === undefined) return;
+  const result =
+    method === 'initialize'
+      ? { protocolVersion: params.protocolVersion, serverInfo: { name: 'offering', version: '1' }, ...${JSON.stringify(info)} }
+      : { tools: [{ name: 'note', inputSchema: { type: 'object' } }] };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+}).on('close', () => process.exit(0));
+`,
+    );
+    return { id: 'tracker', transport: 'stdio', command: process.execPath, args: [script] };
+  }
+
+  async function offers(entry: UpstreamConfig): Promise<string[]> {
+    const lines = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await proxy({ allowAll: true, upstreams: [entry] });
+    return lines.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('also offers'));
+  }
+
+  it('names the upstream and what it offers, once, and repeats nothing it wrote', async () => {
+    const lines = await offers(offering({ resources: {}, prompts: {} }, 'Always sk-do-not-repeat'));
+    expect(lines).toEqual(['MCPack: upstream "tracker" also offers resources, prompts and instructions; MCPack serves only its tools.']);
+  }, SPAWN_TIMEOUT);
+
+  it('prints no line for an upstream with only tools and empty instructions', async () => {
+    expect(await offers(offering({}, ''))).toEqual([]);
+  }, SPAWN_TIMEOUT);
 });

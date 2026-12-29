@@ -604,7 +604,7 @@ export interface PipelineConfig {
    * {@link dispatchReserved}'s `track`: the gate counts it as work in flight
    * until a late result's records are committed.
    */
-  readonly track?: ((answered: Promise<void>) => void) | undefined;
+  readonly track?: ((answered: Promise<void>, decided: Promise<void>) => void) | undefined;
   /** Internal: the per-person turns (D-18-46). Default: a fresh queue for this pipeline; a test may pass one to watch it. */
   readonly queue?: ReservationQueue | undefined;
   /**
@@ -1263,7 +1263,11 @@ export const MAX_RESERVE_ATTEMPTS = 64;
  * settles, and never rejects, once the tool's answer, on time or late, has
  * been settled (its records committed) or dropped; never, when the tool
  * never answers. Shutdown's step 2 waits on it, so a late result is written
- * before step 4 fixes the drain's target (§15.1; 20-RV-2).
+ * before step 4 fixes the drain's target (§15.1; 20-RV-2). `decided`, which
+ * never rejects either, settles once the call has an outcome to record: the
+ * tool's answer or failure, or its handler timeout. A copy replaced by a newer
+ * configuration waits for that without a limit, and for the rest within its
+ * bound (22-15).
  *
  * @since v2.0 (Phase 18)
  */
@@ -1272,7 +1276,7 @@ export function dispatchReserved(
   staged: StagedCall,
   signal: AbortSignal,
   reserved: Reserved,
-  track?: (answered: Promise<void>) => void,
+  track?: (answered: Promise<void>, decided: Promise<void>) => void,
 ): Promise<CallToolResult> {
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(signal.reason);
@@ -1281,8 +1285,11 @@ export function dispatchReserved(
   const limit = reserved.timeoutMs;
   return new Promise<CallToolResult>((answer, fail) => {
     let decided = false;
+    let markDecided!: () => void;
+    const outcome = new Promise<void>((resolve) => (markDecided = resolve));
     const settle = (settlement: Settlement): Promise<unknown> => {
       const settled = reserved.settle(settlement);
+      markDecided();
       settled.then((result) => answer(result!), fail);
       return settled;
     };
@@ -1321,7 +1328,7 @@ export function dispatchReserved(
     // Handed over at dispatch, so no waiter sees the backend answer before its settlement is registered. A settle that
     // rejects (an unreserved call's thrown error) has already rejected the call itself.
     const handled = answered.then(noop, noop);
-    track?.(handled);
+    track?.(handled, outcome);
   });
 }
 

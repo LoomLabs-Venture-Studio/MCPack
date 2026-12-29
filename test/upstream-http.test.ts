@@ -379,7 +379,7 @@ it("the SDK's Client runs on it: a new TLS connection each time, and a failed ca
   const upstream = await serve();
   const resumed: boolean[] = [];
   upstream.server.on('secureConnection', (socket) => resumed.push(socket.isSessionReused()));
-  const transport = new UpstreamHttpTransport({ url: upstream.url, ca: [certificates.ca], idleTimeoutMs: 5_000 });
+  const transport = new UpstreamHttpTransport({ url: upstream.url, allowPeer: undefined, ca: [certificates.ca], idleTimeoutMs: 5_000 });
   const client = new Client({ name: 'test', version: '1' }, { supportedProtocolVersions: ['2025-06-18'] });
   await client.connect(transport);
   expect(await client.callTool({ name: 'ok' })).toMatchObject({ content: [{ type: 'text', text: 'done' }] });
@@ -398,4 +398,67 @@ it('close() ends open exchanges and leaves no socket or timer: the process exits
   await Promise.all([transport.close(), transport.close()]);
   expect(onclose).toHaveBeenCalledTimes(1);
   expect(await outcome(transport.send(call('ok')))).toBe('unreachable');
+});
+
+describe('endSession: the DELETE that ends a session (§3.6)', () => {
+  it('ends the open calls, then sends one DELETE without a body, whatever is asked again; its answer is ignored', async () => {
+    for (const answer of ['unavailable', 'reset', 'ok']) {
+      const upstream = await serve(certificates.good, { ...withSession('MARKER-session'), DELETE: ({ response, tcp }) => (answer === 'reset' ? tcp.resetAndDestroy() : response.writeHead(answer === 'ok' ? 200 : 405).end('MARKER')) });
+      const { transport } = await open(upstream.url);
+      const onclose = (transport.onclose = vi.fn());
+      await transport.send(initialize);
+      transport.setProtocolVersion('2025-06-18');
+      const waiting = outcome(transport.send(call('silent')));
+      await until(() => upstream.received.length === 2);
+      await Promise.all([transport.endSession(), transport.endSession(), transport.close()]);
+      expect(await waiting).toBe('unknown');
+      expect(upstream.messages('DELETE')).toHaveLength(1);
+      expect(upstream.received).toHaveLength(3);
+      const { host, ...headers } = upstream.received[2]!.headers;
+      expect([host, headers, upstream.received[2]!.body]).toEqual([
+        `127.0.0.1:${upstream.port}`,
+        {
+          'x-plain': 'MARKER-plain',
+          accept: 'application/json, text/event-stream',
+          'accept-encoding': 'identity',
+          'user-agent': 'mcpack',
+          'mcp-protocol-version': '2025-06-18',
+          authorization: 'Bearer MARKER-credential',
+          'mcp-session-id': 'MARKER-session',
+          connection: 'close',
+        },
+        '',
+      ]);
+      expect(onclose).toHaveBeenCalledTimes(1);
+      expect(await outcome(transport.send(call('ok')))).toBe('unreachable');
+    }
+  });
+
+  it('sends none without a session or for close alone, and one when it is asked for after close', async () => {
+    const upstream = await serve();
+    const { transport } = await open(upstream.url);
+    await transport.send(initialize);
+    await transport.endSession();
+    const other = await serve(certificates.good, withSession('MARKER-session'));
+    const closed = (await open(other.url)).transport;
+    await closed.send(initialize);
+    await closed.close();
+    expect([upstream.messages('DELETE'), other.messages('DELETE')]).toEqual([[], []]);
+    await Promise.all([closed.endSession(), closed.endSession()]);
+    expect(other.messages('DELETE')).toHaveLength(1);
+  });
+
+  it('a server that never answers the DELETE is waited for 2 s', async () => {
+    const upstream = await serve(certificates.good, { ...withSession('MARKER-session'), DELETE: () => {} });
+    const { transport } = await open(upstream.url);
+    await transport.send(initialize);
+    fakeTimers();
+    const ending = transport.endSession().then(() => 'over');
+    await until(() => upstream.messages('DELETE').length === 1);
+    vi.advanceTimersByTime(1_999);
+    expect(await settled(ending)).toBe('pending');
+    vi.advanceTimersByTime(1);
+    expect(await ending).toBe('over');
+    await until(() => upstream.open() === 0);
+  });
 });

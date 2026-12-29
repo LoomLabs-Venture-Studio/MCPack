@@ -436,6 +436,25 @@ describe('HU-O6: an earlier attempt may have been sent', () => {
     }
   });
 
+  it.each([
+    ['settle_done', 'completed', ONE_CALL],
+    ['settle_not_done', 'not_done', NOTHING],
+  ] as const)('HU-O6: a run found not sent after an operator settled that same run (%s): nothing changes, and nothing is given back again', async (action, status, charged) => {
+    const f = await fixture();
+    const sending = later<Meets>();
+    const holdId = await f.approved('once', sending.promise);
+    f.advance(120_000);
+    expect(await f.sweep()).toMatchObject({ uncertain: 1 });
+    expect(await f.act(holdId, action)).toEqual({ ok: true, status });
+    const before = [await f.hold(holdId), await f.operations(), await f.final(), await f.kept(holdId), await f.events('hold.completed')];
+    f.advance(1_000);
+    sending.resolve(NOT_SENT);
+    await f.settled();
+    expect([await f.hold(holdId), await f.operations(), await f.final(), await f.kept(holdId), await f.events('hold.completed')]).toEqual(before);
+    expect(await f.charged()).toEqual(charged);
+    expect(textOf(await f.checkBack(holdId))).toContain(HOLD_TEXTS[status]);
+  });
+
   it("HU-O6: the first run's late answer, during or after an unsent second one, completes the hold", async () => {
     for (const during of [true, false]) {
       const f = await fixture();

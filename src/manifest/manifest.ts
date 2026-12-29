@@ -157,12 +157,28 @@ export interface Manifest {
  */
 export interface ToolSource {
   readonly upstream: string;
-  readonly route?: {
-    readonly command: string;
-    readonly args: readonly string[];
-    readonly env: readonly string[];
-    readonly cwd?: string;
-  };
+  readonly route?: StdioRoute | HttpRoute;
+}
+
+/** Where a stdio upstream's calls go. */
+export interface StdioRoute {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: readonly string[];
+  readonly cwd?: string;
+}
+
+/**
+ * Where an HTTP upstream's calls go (21B contracts §5.4): the validated entry without its ID. Only `http` routes have
+ * a `transport` member.
+ */
+export interface HttpRoute {
+  readonly transport: 'http';
+  readonly url: string;
+  readonly headers: readonly { readonly name: string; readonly value: string }[];
+  readonly secretHeaders: readonly { readonly name: string; readonly path: string; readonly scheme?: string }[];
+  readonly caFile?: string;
+  readonly idleTimeoutMs: number;
 }
 
 /**

@@ -5,13 +5,13 @@
  * so this lives in the multi-copy suite, the only one whose CI job fetches full
  * history; missing locally the test skips, under `CI` it fails.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readStartupAnchor, appendVerdict } from '../../src/evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../../src/evidence/sink.js';
-import { createCompactionDuty, COMPACTION_INTERVAL_MS, KEPT_FILE } from '../../src/journal/compaction.js';
+import { createCompactionDuty, COMPACTION_INTERVAL_MS, COMPACTION_KEY, KEPT_FILE } from '../../src/journal/compaction.js';
 import type { DutyHandle } from '../../src/journal/duties.js';
 import { createFileStateStore, JOURNAL_FILE } from '../../src/journal/file-store.js';
 import type { FileStateStore } from '../../src/journal/file-store.js';
@@ -171,6 +171,18 @@ describe('21A-18: a snapshot a Phase 20 build wrote', () => {
     const again = storeOf(h, { setting: next, startupCheck: anchor2 });
     await again.open();
     expect((await again.get(named))?.value).toMatchObject({ holds: [T0 + 3_600_000] });
+    // Its kept file waits for the sink here too. Settled, then left behind by a crash before the deletion, it is known
+    // for the file that snapshot replaced, and the next start deletes it without a word.
+    expect(existsSync(keptPath(h))).toBe(true);
+    const kept = readFileSync(keptPath(h));
+    const record = (await again.get<object>(COMPACTION_KEY))!;
+    expect(await again.commit({ put: { [COMPACTION_KEY]: { ...record.value, kept: null } } })).toEqual({ ok: true });
     await again.close();
+    expect(readFileSync(keptPath(h)).equals(kept)).toBe(true);
+    const last = storeOf(h, { setting: next });
+    await last.open();
+    await last.close();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(h.logs).toEqual([]);
   });
 });

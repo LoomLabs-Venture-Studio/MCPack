@@ -51,7 +51,7 @@ import { keyCheckValue, retiredRing } from '../keys/provider.js';
 import type { DeploymentKeys, LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import type { Assembled } from '../serve.js';
 import { sha384Hex } from './manifest.js';
-import type { ToolSource } from './manifest.js';
+import type { HttpRoute, StdioRoute, ToolSource } from './manifest.js';
 
 /**
  * The key purposes the fingerprint covers, in order. A purpose without a
@@ -67,6 +67,9 @@ const ROUTE_LABEL = 'mcpack-fingerprint-route-v1';
 
 /** The domain label of a secret file's keyed digest (21A-13a reads the files; draft §1.3). @since v2.0 (Phase 21) */
 export const SECRET_FILE_LABEL = 'mcpack-secret-file-v1';
+
+/** The domain label of an HTTP upstream's CA file's keyed digest (21B contracts §5.4). @since v2.0 (Phase 21) */
+export const UPSTREAM_CA_LABEL = 'mcpack-upstream-ca-v1';
 
 /** The domain label of the upstream binding ({@link upstreamBinding}; 21B draft §5.5). @since v2.0 (Phase 21) */
 export const UPSTREAM_BINDING_LABEL = 'mcpack-upstream-binding-v1';
@@ -132,6 +135,8 @@ export interface FingerprintOptions {
   readonly evidence?: EvidenceFingerprint | null;
   readonly forwardedEnv?: Readonly<Record<string, string>>;
   readonly secretFiles?: readonly SecretFileInput[];
+  /** An HTTP upstream's CA file's bytes, when `caFile` is given. */
+  readonly upstreamCa?: Uint8Array;
 }
 
 /** One key as the fingerprint names it: the ID and the check value, never the bytes. */
@@ -219,8 +224,46 @@ function identityConfig(identity: IdentitySnapshot): unknown {
     verifier: identity.verifier === undefined ? null : 'code',
     resolver: identity.resolver === undefined ? null : 'code',
     static: identity.static === undefined ? null : { ...identity.static },
-    allowStaticOverHttp: identity.allowStaticOverHttp,
     authorizationServers: identity.authorizationServers,
+  };
+}
+
+const isHttp = (route: StdioRoute | HttpRoute): route is HttpRoute => Object.hasOwn(route, 'transport');
+
+const byName = (a: { readonly name: string }, b: { readonly name: string }): number => (a.name < b.name ? -1 : 1);
+
+const plainHeaders = (route: HttpRoute): readonly { readonly name: string; readonly value: string }[] =>
+  route.headers.map(({ name, value }) => ({ name: name.toLowerCase(), value })).sort(byName);
+
+/** Each secret header with its file's bytes. Header names are unique, so each has one file of its own name. */
+function secretParts(route: HttpRoute, options: FingerprintOptions): readonly { readonly name: string; readonly scheme: string | null; readonly path: string; readonly bytes: Uint8Array }[] {
+  return route.secretHeaders
+    .map((header) => {
+      const file = (options.secretFiles ?? []).find((read) => read.name === header.name);
+      if (file === undefined) throw new Error('MCPack: internal: a secret header without its file.');
+      const scheme = Object.hasOwn(header, 'scheme') ? header.scheme! : null;
+      return { name: header.name.toLowerCase(), scheme, path: header.path, bytes: file.bytes };
+    })
+    .sort(byName);
+}
+
+/** The HTTP form of the route (21B contracts §5.4): names in lower case, both lists sorted by name. */
+function httpRouteConfig(upstream: string, route: HttpRoute, keys: DeploymentKeys, options: FingerprintOptions): unknown {
+  const ca = Object.hasOwn(route, 'caFile') ? route.caFile! : undefined;
+  if (ca !== undefined && options.upstreamCa === undefined) throw new Error('MCPack: internal: a CA file without its bytes.');
+  return {
+    upstream,
+    transport: 'http',
+    url: route.url,
+    headers: plainHeaders(route),
+    secretHeaders: secretParts(route, options).map(({ name, scheme, path, bytes }) => ({
+      name,
+      scheme,
+      file: path,
+      digest: keyedDigest(keys.content, SECRET_FILE_LABEL, bytes),
+    })),
+    ca: ca === undefined ? null : { path: ca, digest: keyedDigest(keys.content, UPSTREAM_CA_LABEL, options.upstreamCa!) },
+    idleTimeoutMs: route.idleTimeoutMs,
   };
 }
 
@@ -232,6 +275,7 @@ function identityConfig(identity: IdentitySnapshot): unknown {
 function routeConfig(source: ToolSource, keys: DeploymentKeys, options: FingerprintOptions): unknown {
   const route = source.route;
   if (route === undefined) return { upstream: source.upstream };
+  if (isHttp(route)) return httpRouteConfig(source.upstream, route, keys, options);
   const files = [...(options.secretFiles ?? [])]
     .map((file) => ({ name: file.name, path: file.path, digest: keyedDigest(keys.content, SECRET_FILE_LABEL, file.bytes) }))
     .sort((a, b) => (a.name < b.name ? -1 : 1));
@@ -241,7 +285,7 @@ function routeConfig(source: ToolSource, keys: DeploymentKeys, options: Fingerpr
     command: route.command,
     args: route.args,
     env: route.env,
-    cwd: route.cwd ?? null,
+    cwd: Object.hasOwn(route, 'cwd') ? route.cwd : null,
     environment: options.forwardedEnv ?? {},
     secretFiles: files,
   };
@@ -296,13 +340,27 @@ function secretValueBytes(bytes: Uint8Array): Uint8Array {
  * which argument or variable names the account.
  */
 function bindingInput(route: NonNullable<ToolSource['route']>, ring: LoadedKeyRing, options: FingerprintOptions): unknown {
+  if (isHttp(route)) {
+    // Without file paths, the CA file and the idle time: none of them decides where a call goes or as whom.
+    return {
+      v: 1,
+      transport: 'http',
+      url: route.url,
+      headers: plainHeaders(route),
+      secretHeaders: secretParts(route, options).map(({ name, scheme, bytes }) => ({
+        name,
+        scheme,
+        digest: keyedDigest(ring, SECRET_FILE_LABEL, secretValueBytes(bytes)),
+      })),
+    };
+  }
   return {
     v: 1,
     transport: 'stdio',
     command: route.command,
     args: route.args,
     env: route.env,
-    cwd: route.cwd ?? null,
+    cwd: Object.hasOwn(route, 'cwd') ? route.cwd : null,
     environment: options.forwardedEnv ?? {},
     secretFiles: (options.secretFiles ?? [])
       .map((file) => ({ name: file.name, digest: keyedDigest(ring, SECRET_FILE_LABEL, secretValueBytes(file.bytes)) }))

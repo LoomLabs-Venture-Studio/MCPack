@@ -501,7 +501,7 @@ describe('HandleStore: setup refusals (fail closed)', () => {
 
   it.each([0, -1, NaN, Infinity, '1000', null])('ttlMs %s is refused', (ttlMs) => {
     expect(() => new HandleStore({ prefix: 'ses_', ttlMs: ttlMs as number })).toThrow(
-      'MCPack: handle ttlMs must be a positive finite number',
+      'MCPack: config.session.ttl must be a positive finite number of milliseconds',
     );
   });
 

@@ -18,7 +18,7 @@ import type { HttpUpstream } from '../src/http-upstream.js';
 import { HTTP_UPSTREAM_REFUSED, createMCPackProxy, readUpstreams, startProxy } from '../src/proxy.js';
 import type { HttpUpstreamConfig } from '../src/index.js';
 import type { MCPackProxyConfig } from '../src/types.js';
-import { HEALTHY_IO, enforceFixture } from './support/enforce.js';
+import { HEALTHY_IO, degraded, enforceFixture } from './support/enforce.js';
 
 /** What the source opened, and the two seams: the owner `fstat` reports and whether the enforce check is skipped. */
 const seams = vi.hoisted(() => ({
@@ -64,7 +64,8 @@ vi.mock('../src/enforce/check.js', async (importOriginal) => {
 
 const MARKER = 'Zq9SECRETmarker';
 const TOKEN = 'token-0123456789';
-const NOT_BUILT = "MCPack: internal: connecting to an HTTP upstream isn't built yet.";
+/** Nothing listens on port 1, so a start that read its files ends here, and no test reaches the network. */
+const UNREACHED = 'MCPack: upstream "remote" could not be reached (ECONNREFUSED); nothing was sent to it.';
 const L = 'config.upstreams[0]';
 
 let dir: string;
@@ -116,14 +117,14 @@ async function file(content: string | Uint8Array, mode = 0o600): Promise<string>
 const entry = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
   id: 'remote',
   transport: 'http',
-  url: 'https://tools.example.com/mcp',
+  url: 'https://127.0.0.1:1/mcp',
   ...extra,
 });
 
 /** Start with the internal option on, which no public entry passes. */
-function start(upstream: unknown, extra: Record<string, unknown> = {}): Promise<unknown> {
+function start(upstream: unknown, extra: Record<string, unknown> = {}, enforceIo = HEALTHY_IO): Promise<unknown> {
   const config = { allowAll: true, upstreams: [upstream], ...extra } as unknown as MCPackProxyConfig;
-  return startProxy(config, { httpUpstreams: true, enforceIo: HEALTHY_IO });
+  return startProxy(config, { httpUpstreams: true, enforceIo });
 }
 
 async function refusal(run: Promise<unknown> | (() => unknown)): Promise<Error> {
@@ -141,7 +142,7 @@ describe('the type and the public entries (AC1, AC2)', () => {
   const full: HttpUpstreamConfig = {
     id: 'remote',
     transport: 'http',
-    url: 'https://tools.example.com/mcp',
+    url: 'https://127.0.0.1:1/mcp',
     headers: { 'X-Org-Id': '42' },
     secretHeaders: { Authorization: { scheme: 'Bearer', file: '/nonexistent/token' } },
     caFile: '/nonexistent/ca.pem',
@@ -186,7 +187,7 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
   const CA = `MCPack: ${L}.caFile must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.`;
   const IDLE = `MCPack: ${L}.idleTimeoutMs must be a whole number from 1000 to 3600000.`;
   const PATH = `${S} entry 1: file must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.`;
-  const SCHEME = `${S} entry 1: scheme must be a letter followed by up to 31 letters, digits or "-", such as "Bearer".`;
+  const SCHEME = `${S} entry 1: scheme must be a letter followed by up to 31 letters, digits, "-" or "_", such as "Bearer".`;
   const SHAPE = `${S} entry 1 must be { file, scheme? }.`;
   const many = (n: number, header: (i: number) => unknown): Record<string, unknown> =>
     Object.fromEntries(Array.from({ length: n }, (_, i) => [`x-h${i}`, header(i)]));
@@ -476,7 +477,7 @@ describe('HU-C2: the files (§1.4, §1.5)', () => {
     const badCa = await file(leaf);
     expect((await refusal(start(entry({ caFile: badCa }), extra()))).message).toBe(caText(badCa, "holds a certificate that isn't a CA's (block 1)"));
     const good = await file(`${TOKEN}\n`);
-    expect((await refusal(start(entry({ ...secret(good), caFile: await file(ca) }), extra()))).message).toBe(NOT_BUILT);
+    expect((await refusal(start(entry({ ...secret(good), caFile: await file(ca) }), extra()))).message).toBe(UNREACHED);
   });
 
   it('gives the value without its line break, keeps the bytes, and opens each file once without following links', async () => {
@@ -511,6 +512,51 @@ describe('HU-C2: the files (§1.4, §1.5)', () => {
     const path = await file(content);
     const error = await refusal(start(entry(secret(path, scheme))));
     expect(error.message).toBe(secretText(path, reason));
+  });
+
+  const inFile = (name: string): string =>
+    `MCPack: upstream "remote": the file of secretHeaders.${name} starts with an authentication scheme; name it in scheme and keep only the credential in the file.`;
+
+  it.each(modes)('refuses an Authorization file that brings its scheme, in %s mode, and shows nothing of it', async (_mode, extra) => {
+    for (const [name, content] of [
+      ['Authorization', `Bearer ${TOKEN}`],
+      ['authorization', `basic  ${TOKEN}\n`],
+      ['AUTHORIZATION', `A1!#$%&'*+-.^_\`|~ ${TOKEN}`],
+      // A scheme written in a way no rule of form would name: any space is enough.
+      ['Authorization', `Bearer: ${TOKEN}`],
+      ['Authorization', `"Bearer" ${TOKEN}`],
+      ['Authorization', `a/b= ${TOKEN}`],
+    ] as const) {
+      const upstream = entry({ secretHeaders: { [name]: { file: await file(content) } } });
+      expect((await refusal(start(upstream, extra()))).message).toBe(inFile(name));
+    }
+  });
+
+  it('judges the scheme for the two authorization headers only, and a value only by its spaces', async () => {
+    const read = async (name: string, content: string, scheme?: string) =>
+      readHttpUpstreamFiles({ ...parsed({}), secretHeaders: [{ name, path: await file(content), ...(scheme === undefined ? {} : { scheme }) }] });
+    // `secretHeaders` can't name this one today: `Proxy-` is reserved.
+    await expect(read('Proxy-Authorization', `Bearer ${TOKEN}`)).rejects.toThrow(inFile('Proxy-Authorization'));
+    for (const [name, content, scheme] of [
+      ['X-Api-Key', `Bearer ${TOKEN}`],
+      ['X-Authorization', `Bearer ${TOKEN}`],
+      ['Authorization', `Bearer${TOKEN}`],
+      // The login test sends the scheme that is named.
+      ['Authorization', `two ${TOKEN}`, 'Bearer'],
+    ] as const) {
+      expect((await read(name, content, scheme)).secretHeaders[0]!.value).toBe(content);
+    }
+  });
+
+  it('refuses an Authorization file with a tab, whatever stands before it', async () => {
+    const path = await file(`Bearer:\t${TOKEN}`);
+    const error = await refusal(start(entry(secret(path))));
+    expect(error.message).toBe(secretText(path, "holds a character a header can't carry"));
+  });
+
+  it('takes "_" in a scheme, so that Api_Key can be named', async () => {
+    const read = readHttpUpstreamFiles(parsed(secret(await file(TOKEN), 'Api_Key')));
+    expect(read.secretHeaders[0]!.scheme).toBe('Api_Key');
   });
 
   it('accepts a value that starts with the scheme without a space, and 8 bytes', async () => {
@@ -611,8 +657,8 @@ describe('the files: hardening', () => {
     const token = await file(TOKEN);
     const caFile = await file(ca);
     const upstream = entry({ secretHeaders: { Authorization: { file: token } }, caFile });
-    const error = await refusal(start(upstream, { enforce: enforceFixture() }));
-    expect(error.message).not.toBe(NOT_BUILT);
+    const error = await refusal(start(upstream, { enforce: enforceFixture() }, degraded('root')));
+    expect(error.message).toMatch(/^MCPack: config\.enforce is given, but the separate-OS-user check failed: root \(/);
     const opened = seams.opened.map((open) => open.path);
     expect(opened).not.toContain(token);
     expect(opened).not.toContain(caFile);
