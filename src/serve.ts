@@ -2071,8 +2071,11 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
   // The tool calls the gate dispatched that haven't answered (19-08; counted with or without a journal since 20-11a).
   const dispatched = SHUTDOWNS.get(assembled.gate)!.dispatched;
   log(line(dispatched.count));
+  const taken = assembled.gate.takenIdle();
   const done = (async (): Promise<void> => {
     try {
+      // 22-23: what the gate took before this moment is refused, or dispatched and answered.
+      await taken;
       // Every call and run has an outcome first: its tool's answer, or its handler timeout.
       while (assembled.gate.undecided() > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
       // Every outcome is on disk before the exit, a late answer's too, within a bound: a settlement the journal's lock

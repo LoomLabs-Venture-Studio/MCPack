@@ -9,16 +9,19 @@
  *   `SIGKILL` at every step, is made by hand; its numbers are in PR #66.
  * - **An older copy that doesn't leave:** paused, or waiting for a call
  *   without a timeout.
+ * - **What is on its way to the disk** when a copy begins to leave: found by
+ *   the long run (3 of 88 rounds), here held still.
  *
  * Runs through `npm run test:multi`; its children run `dist/` (build first).
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createFileOps } from '../../src/journal/fileops.js';
 import { HANDOVER_START_REFUSAL } from '../../src/journal/handover.js';
-import { newerFormatMessage } from '../../src/journal/recover.js';
-import { copyDeployment, stopOutsideWriteLock } from '../support/copy-runner.js';
+import { inspectJournal, newerFormatMessage } from '../../src/journal/recover.js';
+import { copyDeployment, startLockHelper, stopOutsideWriteLock } from '../support/copy-runner.js';
 import type { CallAnswer, CopyDeployment, CopyProcess, StartOptions } from '../support/copy-runner.js';
 import { runHandover } from '../support/handover-run.js';
 import type { HandoverFault } from '../support/handover-run.js';
@@ -111,4 +114,34 @@ describe("22-23: an older copy that doesn't leave", () => {
     expect(await tip(newer, 4)).toMatchObject({ isError: false });
     expect(d.effects('tip').map((line) => line.amount)).toEqual([4]);
   }, 180_000);
+});
+
+describe('22-23: what is on its way to the disk when the drain begins', () => {
+  // The tool isn't called yet then: a drain that waits for running tools only would close the journal under it.
+  it.each(['a call', 'an approval'] as const)('%s whose record is being flushed runs, is answered and has its final record before the copy exits', async (what) => {
+    const d = copyDeployment(root(), { tipCap: 100, durableWaitTimeoutMs: 20_000 });
+    const old = await start(d);
+    const { plan_handle: planHandle } = await old.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 10 });
+    const holdId = (JSON.parse((await old.request<CallAnswer>('call', { tool: 'refund', args: { amount: 150, plan_handle: planHandle } })).text) as { hold_id: string }).hold_id;
+    const newer = await startLockHelper(d.root);
+    procs.push(newer);
+    await newer.request('open', { dir: d.journalDir });
+
+    const held = old.request('holdFsync');
+    const answer = what === 'a call' ? tip(old) : old.request('approve', { holdId, as: 'fin1' });
+    await held;
+    await newer.request('hold', { dir: d.journalDir, name: 'handover', mode: 'exclusive' });
+    await vi.waitFor(() => expect(old.stderr).toContain('is taking over this journal; this copy'), { timeout: 30_000 });
+    // Many polls of a drain that finds no tool running.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await old.request('releaseFsync');
+    expect(await answer).toMatchObject(what === 'a call' ? { isError: false, text: 'done tip' } : { ok: true, status: 'executing' });
+    expect((await old.exited).code).toBe(75);
+    expect(d.effects(what === 'a call' ? 'tip' : 'refund')).toHaveLength(1);
+    const phases: string[] = [];
+    await inspectJournal(d.journalPath, createFileOps(), {
+      onBatch: ({ records }) => void phases.push(...records.flatMap((r) => (r.kind === 'evidence' ? [r.record.phase] : []))),
+    });
+    expect(phases.filter((phase) => phase === 'authorized' || phase === 'completed')).toEqual(['authorized', 'completed']);
+  }, 60_000);
 });
