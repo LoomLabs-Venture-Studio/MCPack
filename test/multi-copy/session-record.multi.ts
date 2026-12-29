@@ -1,7 +1,8 @@
 /**
- * One person's session, written by two copies in processes of their own (21C contracts §2.3).
+ * One person's session, written by two copies in processes of their own (21C contracts §2.3, §2.4 "One read", §6.3).
  * Each change is read, joined and committed against the versions read, and tried again when the other copy was first,
- * as the gate will do it. Every order of the two copies' changes ends in the same record.
+ * as the gate will do it. Every order of the two copies' changes ends in the same record; and a copy that reads while
+ * the other moves a session to its name under a new principal key always finds exactly one.
  */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -29,7 +30,11 @@ const { createFileOps } = await load('journal/fileops.js');
 const { createFileStateStore } = await load('journal/file-store.js');
 const { validateRing } = await load('keys/provider.js');
 const { joinSession, readSession, sessionNames } = await load('session/store.js');
-const principal = validateRing({ active: { id: 'p1', key: new Uint8Array(32).fill(1) }, retired: [] }, 'principal', 'test');
+const p1 = { id: 'p1', key: new Uint8Array(32).fill(1) };
+const p2 = { id: 'p2', key: new Uint8Array(32).fill(2) };
+const before = validateRing({ active: p1, retired: [] }, 'principal', 'test');
+const after = validateRing({ active: p2, retired: [p1] }, 'principal', 'test');
+const namesOf = (person, moved) => (moved ? sessionNames(after, person, 'p1') : sessionNames(before, person));
 const root = await prepareJournalDir(dir, { fileOps: createFileOps() });
 const locks = await openJournalLocks(root, { probe: async () => 'blocked' });
 const store = createFileStateStore({
@@ -39,11 +44,11 @@ const store = createFileStateStore({
 });
 await store.open();
 const ops = {
-  async join({ person, changes }) {
+  async join({ person, moved, changes }) {
     let lost = 0;
     for (const { at, ...change } of changes) {
       for (;;) {
-        const read = await readSession(store, sessionNames(principal, person), { now: () => at });
+        const read = await readSession(store, namesOf(person, moved), { now: () => at });
         if (read.kind !== 'read') throw new Error(read.problem);
         const committed = await store.commit({ expect: read.versions, put: joinSession(read, change).put });
         if (committed.ok) break;
@@ -53,7 +58,23 @@ const ops = {
     }
     return lost;
   },
-  read: ({ person, at }) => readSession(store, sessionNames(principal, person), { now: () => at }),
+  read: ({ person, at }) => readSession(store, namesOf(person, true), { now: () => at }),
+  /** Reads the persons' sessions over and over, until each is under its new name; how often it found not exactly one. */
+  async watch({ persons, at }) {
+    const wrong = [];
+    let reads = 0;
+    for (let left = persons; left.length > 0; ) {
+      const next = [];
+      for (const person of left) {
+        const read = await readSession(store, namesOf(person, true), { now: () => at });
+        reads += 1;
+        if (read.kind !== 'read' || read.record === undefined) wrong.push(read);
+        else if (read.record.keyCheck !== after.active.checkValue) next.push(person);
+      }
+      left = next;
+    }
+    return { reads, wrong };
+  },
   async close() {
     await store.close();
     setImmediate(() => process.exit(0));
@@ -138,4 +159,18 @@ it('more names than fit: the flags are the same in both orders, and which names 
   const first = (record: SessionRecord): number => record.tools.filter((tool) => tool.startsWith('a_')).length;
   expect([ab!, ba!].map((record) => [record.toolsFull, record.tools.length, first(record)])).toEqual([[true, 64, 40], [true, 64, 24]]);
   expect({ ...ba!, tools: [] }).toEqual({ ...ab!, tools: [] });
+});
+
+it('while one copy moves sessions to a new principal key, the other always finds exactly one', async () => {
+  const [a, b] = await twoCopies();
+  const persons = Array.from({ length: 25 }, (_, i) => `person-${i}`);
+  for (const person of persons) await a.request('join', { person, changes: [{ at: T0, tool: 'read', classes: ['pii'] }] });
+  const watched = b.request<{ reads: number; wrong: unknown[] }>('watch', { persons, at: T0 });
+  // Answered after the watch began: its first pass finds the first person where they were.
+  expect((await b.request<Found>('read', { person: persons[0]!, at: T0 })).record).toMatchObject({ tools: ['read'] });
+  for (const person of persons) await a.request('join', { person, moved: true, changes: [{ at: T0, tool: 'send', classes: [] }] });
+  const { reads, wrong } = await watched;
+  expect(wrong).toEqual([]);
+  expect(reads).toBeGreaterThan(persons.length);
+  expect((await b.request<Found>('read', { person: persons[0]!, at: T0 })).record).toMatchObject({ tools: ['read', 'send'], classes: ['pii'] });
 });

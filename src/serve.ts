@@ -51,7 +51,7 @@ import { configKeyProvider } from './keys/config-provider.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS, loadDeploymentKeys } from './keys/provider.js';
 import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing } from './keys/provider.js';
 import type { Digest } from './crypto/digest.js';
-import { normaliseRulebook, policyHash } from './rulebook/validate.js';
+import { normaliseRulebook, policyHash, rulebookUsesSessions } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
 import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, UpstreamBinding } from './manifest/fingerprint.js';
@@ -97,6 +97,8 @@ import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
+import { commitAtReset, createUnreadableSessions, notWritten, olderSessionKey } from './session/over-time.js';
+import type { ResetGuard, UnreadableSessions } from './session/over-time.js';
 import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, lowerGenerationRefusal, SwitchNeededError } from './journal/file-store.js';
 import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
 import { createCompactionDuty } from './journal/compaction.js';
@@ -280,6 +282,8 @@ export interface JournalIo {
   readonly approverHealthTimeoutMs?: number;
   /** The system clock the journal's gate clock reads (19-14: clock tests, never a real clock change); default `Date.now`. */
   readonly wall?: () => number;
+  /** How long a start waits for a clock reset that is queued to reach the disk (21C); default {@link CLOCK_RESET_WAIT_MS}. */
+  readonly clockResetWaitMs?: number;
 }
 
 /**
@@ -641,8 +645,9 @@ export interface AssembleInternals {
   /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
   readonly holdSweepMs?: number;
   /**
-   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions. Only MCPack's own tests build
-   * this input, until sessions are switched on.
+   * Internal (tests; 21C): accept a rulebook's `dataClasses` and session conditions, keep sessions when they or an
+   * engine's response hook are there, and run the hook. Only MCPack's own tests build this input, until sessions are
+   * switched on.
    */
   readonly sessionRulebook?: boolean;
 }
@@ -786,7 +791,9 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
         });
   const wall = input.journalIo?.wall;
   const journalClock = journalConfig === undefined ? undefined : createGateClock(wall === undefined ? {} : { wall });
-  const journalSlot: JournalSlot = {};
+  const journalSlot: JournalSlot = {
+    ...(journalConfig === undefined ? {} : { unreadableSessions: createUnreadableSessions(evidenceIo.log ?? ((line: string) => console.error(line)), (id) => contentKeySlot.principal?.byId(id) !== undefined) }),
+  };
   const journalStore =
     journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);
   assertStoreAllowed({ rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
@@ -827,6 +834,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   // 21A-16a (contracts draft 5.3, "Hold limits" 4): a tool whose largest stored hold can't fit the journal's record limit
   // refuses startup, so admission's own check of it is only a guard.
   if (gated) assertHoldsFit(names, Object.keys(roles ?? {}), rulebook, config.riskEngine !== undefined);
+  // In use (21C contracts §2.1) with a label, a session condition or the engine's response hook; else nothing of a session exists.
+  const usesSessions = sessions && (riskEngine?.evaluateResponse !== undefined || rulebookUsesSessions(rulebook));
   // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
   const toolSource: ToolSource = Object.freeze({
     upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
@@ -932,6 +941,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
     policyHash: rulebookHash ?? policyHash(null),
     mode,
     riskEngine,
+    ...(usesSessions ? { sessions: { log: (line: string) => log(line) } } : {}),
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
     callerStatus,
@@ -948,6 +958,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           sweepFence: () => journalSlot.sweepDuty?.fence() ?? null,
           sweepFenceRefused: (fence: Readonly<Record<string, number>>) => journalSlot.sweepDuty?.fenceRefused(fence),
           authorityRead: () => authorityRead(journalSlot),
+          unreadableSessions: journalSlot.unreadableSessions,
         }),
     // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
     ...(buffer === undefined
@@ -1053,6 +1064,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
       records: () => ({ ...(journalSlot.store?.recordMetrics() ?? { sizeP99Bytes: 0, nearCap: 0 }), ...gate.recordMetrics() }),
     },
   );
+
+  if (gate.responseMetrics !== undefined) metrics.register('responses', gate.responseMetrics);
 
   const log = (line: string): void => (evidenceIo.log ?? ((text: string) => console.error(text)))(line);
   const handle: MCPackHandle = Object.freeze({
@@ -1445,7 +1458,7 @@ function readRiskEngine(value: unknown): RiskEngine | undefined {
     version,
     evaluateCall: (ctx: CallContext, signal: AbortSignal) => evaluateCall.call(engine, ctx, signal),
     ...(evaluatePlan === undefined ? {} : { evaluatePlan: (ctx: PlanContext, signal: AbortSignal) => evaluatePlan.call(engine, ctx, signal) }),
-    // Kept, and called by nothing yet: 21C's PR 9 switches the response hook on.
+    // Kept; called only with the internal option `sessionRulebook` until sessions are switched on (21C).
     ...(evaluateResponse === undefined ? {} : { evaluateResponse: (ctx: ResponseContext, signal: AbortSignal) => evaluateResponse.call(engine, ctx, signal) }),
   });
 }
@@ -1460,7 +1473,15 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
 }
 
 /** What the gate reads after startup: the key rings (content, request, requestState of 18-17, principal of 19-05) and the upstream binding (21B draft §5.5). */
-type KeySlot = { binding?: UpstreamBinding; ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing; principal?: LoadedKeyRing };
+type KeySlot = {
+  binding?: UpstreamBinding;
+  ring?: LoadedKeyRing;
+  request?: LoadedKeyRing;
+  requestState?: LoadedKeyRing;
+  principal?: LoadedKeyRing;
+  /** The older principal key under which this start found live sessions ({@link olderSessionKey}); the gate reads sessions from a later PR on. */
+  olderSessionKey?: string;
+};
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
@@ -1719,13 +1740,17 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * the journal's bound, holds under a double fault); when that is spent it stops
  * waiting for its write lock, fails what is queued and returns, as its own
  * bound does.
+ *
+ * `checked` (21C contracts §6.5) is waited for in the same way: the settlements of the answers the response hook was
+ * asked about. Those of one person take turns, so at the end of step 2 most of them aren't queued yet, and a closed store
+ * takes no more. With D = 0 nothing else waits for them. What isn't settled when the bound is over is withheld.
  */
-async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = []): Promise<void> {
+async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = [], checked?: Promise<void>): Promise<void> {
   const closeBy = performance.now() + boundMs;
   const clockRecords = slot.settleClock?.();
   // 20-RV-10: the drain duty's release and step 1's duty stops are waited for first, so the release can still read the
   // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
-  await within(closeBy, Promise.all([released, ...stops]));
+  await within(closeBy, Promise.all([released, checked, ...stops]));
   // One deadline for step 8: the store closes in the time left, then stops waiting, as its own bound does.
   await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
   await clockRecords;
@@ -1765,6 +1790,9 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
   let idle = false;
   if (timeoutMs > 0) await step(c, 'waiting for the work in flight', async () => void (idle = await within(runsBy, workIdle(c))));
+  // A response hook that still runs ends here, and its answer is settled as unchecked (21C contracts §6.5). Step 8 waits
+  // for those settlements, inside the journal's bound.
+  c.gate.endChecks();
   // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink. The
   // final drain owns its deadline (20-RV-4): it sends until then, and commits the position of a write the sink
   // acknowledged before it, even a moment after; the shutdown waits for it until start + D at most.
@@ -1805,7 +1833,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
   const closeBy = performance.now() + (c.journalBoundMs ?? 0);
   await Promise.all([
-    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops)),
+    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops, c.gate.checksSettled())),
     late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);
@@ -1942,6 +1970,8 @@ export interface JournalSlot {
   eventsDuty?: DutyHandle;
   /** The sweep duty's work, and the fence the gate's sweep commits carry (19-FIX-duties I-2, N-3). */
   sweepDuty?: SweepDuty;
+  /** What this copy remembers of session records that nobody can read (21C): the startup check's line, and the sweep's. */
+  unreadableSessions?: UnreadableSessions;
   /** Checkpoint appends in flight (19-12): the drain duty is released only once they settled. */
   checkpointAppends?: Set<Promise<unknown>>;
   /** Whether this copy has an approver listener (one per copy with duties). */
@@ -2185,6 +2215,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
           ...(journal.evidence.enableCheckpointsAtSeq === undefined ? {} : { enableAtSeq: journal.evidence.enableCheckpointsAtSeq }),
         });
   const log = EVIDENCE_IO.get(assembled.gate)?.log;
+  let older: string | undefined;
   const makeStore = (startupCheck: Awaited<ReturnType<typeof readAnchor>>): FileStateStore =>
     createFileStateStore({
       dir,
@@ -2196,6 +2227,16 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       policyHash: assembled.policyHash ?? policyHash(null),
       durableWaitTimeoutMs: config.durableWaitTimeoutMs,
       ...(startupCheck === undefined ? {} : { startupCheck }),
+      // 21C contracts §6.3: before this copy's writer record, so that a start it refuses stops no copy that serves, and
+      // before a key switch is written.
+      checkState: async (state, journalSetting) => {
+        const unreadable: string[] = [];
+        try {
+          older = await checkSessionKeys(state, journal.clock, keys.principal, journalSetting.principalKeyId, (key) => unreadable.push(key));
+        } finally {
+          slot.unreadableSessions?.tell(unreadable);
+        }
+      },
       // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
       // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
       onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
@@ -2229,6 +2270,8 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     report = await store.open({ switching });
   }
   slot.store = store;
+  const keySlot = CONTENT_KEY_SLOTS.get(assembled.gate);
+  if (keySlot !== undefined && older !== undefined) keySlot.olderSessionKey = older;
   if (switching) {
     // ADR-004 decision 9 steps 1–2: closing records in bounded batches, then the carried list and the announcement.
     const rulebook = assembled.rulebook;
@@ -2411,6 +2454,34 @@ export function clockResetRefusal(dir: string, failed: string): string {
   );
 }
 
+/**
+ * The check of the live sessions' principal keys at startup ({@link olderSessionKey}). A clock reset that waits is
+ * performed only later in the start, so the sessions are judged as it will leave them, at the time it will give.
+ * Otherwise one that ends before the old mark would keep a start waiting until the mark, not until the time it names.
+ */
+async function checkSessionKeys(store: Pick<StateStore, 'get' | 'scan'>, clock: JournalSetup['clock'], ring: LoadedKeyRing, journalKeyId: string, unreadable: (key: string) => void): Promise<string | undefined> {
+  const request = (await store.get(CLOCK_RESET_KEY))?.value;
+  const mark = clock.now();
+  if (!isPendingClockReset(request)) return olderSessionKey(store, { ring, journalKeyId, now: mark, unreadable });
+  const to = request.requestedAt;
+  return olderSessionKey(store, { ring, journalKeyId, now: Math.max(to, mark - (clock.alarm()?.stepMs ?? 0)), reset: { mark, to }, unreadable });
+}
+
+/** How long a start waits, on the steady clock, for the batches of its clock reset to reach the disk once the durable wait is over: all of them together. */
+const CLOCK_RESET_WAIT_MS = 60_000;
+
+/** {@link ResetGuard.wait}: one time for all that a clock reset waits for, not one for each batch. */
+function waitInAll(journal: JournalSetup): NonNullable<ResetGuard['wait']> {
+  let left: number | undefined;
+  return async (ended) => {
+    left ??= journal.io.clockResetWaitMs ?? CLOCK_RESET_WAIT_MS;
+    const began = performance.now();
+    const known = await within(began + left, ended);
+    left -= performance.now() - began;
+    return known ? ended : { ok: false, conflict: 'durable_timeout' };
+  };
+}
+
 /** An error's text for a refusal: MCPack's without its prefix and final period. */
 const failureText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/^MCPack: /, '').replace(/\.$/, '');
 
@@ -2421,7 +2492,8 @@ const failureText = (error: unknown): string => (error instanceof Error ? error.
  * request ({@link CLOCK_RESET_KEY}); the first copy to start then:
  * 1. expires, at the old high-water mark, every plan and hold that had
  *    expired by then (`Gate.expireAtMark`: the hold sweep's normal records
- *    and events, and plans moved to the request's time, `requestedAt`);
+ *    and events, and plans moved to the request's time, `requestedAt`), and
+ *    then lowers the stored answers and the sessions, if there are any (21C);
  * 2. writes the `clock` reset record `{ event: 'reset', wall, highWater,
  *    stepMs, expiredAtReset }`, where `wall` is the system clock but never
  *    earlier than the request's time (CL-4: two copies may each do step 1,
@@ -2436,6 +2508,12 @@ const failureText = (error: unknown): string => (error instanceof Error ? error.
  * A copy that loses the race writes nothing more: its expiry's batches and
  * its record expect the request's version, and it applied the winner's reset
  * when it caught up.
+ *
+ * On a slow disk a batch can outlast the durable wait. The start then waits
+ * until it has landed or ended without, at most {@link CLOCK_RESET_WAIT_MS}
+ * for all of them together, so every batch of step 1 has ended before step
+ * 2's is committed. It refuses when one failed or isn't known by then: the
+ * next start goes on where this one stopped.
  *
  * Exported for tests only (CL-4's race, the refusals); never part of the
  * public API.
@@ -2455,13 +2533,14 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
   // whichever writes the reset, and however the copies' system clocks differ or step back in between, every
   // copy's clock drops to a time no earlier than any expiry move.
   const to = found.value.requestedAt;
-  const guard = { key: CLOCK_RESET_KEY, version: found.version };
+  const guard: ResetGuard = { key: CLOCK_RESET_KEY, version: found.version, wait: waitInAll(journal) };
   const dir = journal.config.dir;
+  const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
   let expired: number;
   try {
-    expired = await assembled.gate.expireAtMark({ mark, to, guard });
+    expired = await assembled.gate.expireAtMark({ mark, to, guard, log });
   } catch (error: unknown) {
-    throw new Error(clockResetRefusal(dir, `couldn't be completed (the journal failed while plans and holds were expired at the old time: ${failureText(error)})`), {
+    throw new Error(clockResetRefusal(dir, `couldn't be completed (the journal failed while plans and holds, stored answers or sessions were lowered: ${failureText(error)})`), {
       cause: error,
     });
   }
@@ -2474,22 +2553,22 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
   const processed: ClockResetRequest = { ...found.value, processed: { at: wall, decisionId: record.decisionId } };
   let committed: CommitResult;
   try {
-    committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }));
+    // While it is only queued the gate's time is the old mark. A session just lowered looks ended there, so its person's
+    // next call would start an empty one over it (21C): nothing is served before this batch has ended.
+    committed = await commitAtReset(store, withRecords({ put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }), guard);
   } catch (error: unknown) {
     throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal failed: ${failureText(error)})`), { cause: error });
   }
   if (committed.ok) {
-    const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
     log(clockResetLine(mark, wall, expired));
     // CTO decision 2: what was created during the jump keeps its later expiry; the operator gets the list.
     const warning = clockJumpWarning(wall, Math.max(0, mark - wall), await assembled.gate.openCreatedAfter(wall));
     if (warning !== undefined) log(warning);
     return;
   }
-  // Another copy processed it first (its reset applied as this copy caught up), or the batch is still queued
-  // (a durable-wait timeout: the reset applies when it lands).
-  if (committed.conflict.startsWith('version:') || committed.conflict === 'durable_timeout') return;
-  throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal refused it: ${committed.conflict})`));
+  // Another copy processed it first: its reset applied as this copy caught up.
+  if (committed.conflict.startsWith('version:')) return;
+  throw new Error(clockResetRefusal(dir, `couldn't be recorded (${notWritten('it', committed.conflict)})`));
 }
 
 // ─── Evidence: the sink, the drain and D9's buffer (19-09) ─────────────────────
@@ -2611,7 +2690,11 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
     ...(fileStore === undefined
       ? {}
       : {
-          tail: { catchUp: () => fileStore.catchUp(), readAfter: (seq: number, o?: { readonly limit?: number }) => fileStore.readAfter(seq, o) },
+          tail: {
+            catchUp: () => fileStore.catchUp(),
+            readAfter: (seq: number, o?: { readonly limit?: number }) => fileStore.readAfter(seq, o),
+            untilOnDisk: (seq: number) => fileStore.untilOnDisk(seq),
+          },
           fence: () => journalSlot?.duties === undefined ? null : eventsFence(journalSlot),
           // Carry 27: a refused fence is re-read at once.
           fenceRefused: (fence: Readonly<Record<string, number>>) => journalSlot?.eventsDuty?.fenceRefused(fence),
@@ -2707,7 +2790,8 @@ export async function startAssembled(
       // server or credential, is ended, with its records, before anything is served.
       await endLegacy(assembled, journalSlot);
     } catch (error: unknown) {
-      await assembled.handle.destroy({ timeoutMs: 0 });
+      // The journal can't close, or give up its locks, while the disk doesn't answer a write. The refusal is told all the same.
+      await within(performance.now() + DEFAULT_DESTROY_TIMEOUT_MS + journal.config.durableWaitTimeoutMs, assembled.handle.destroy({ timeoutMs: 0 }));
       throw error;
     }
     const store = journalSlot.store!;

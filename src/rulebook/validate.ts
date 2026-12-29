@@ -445,6 +445,17 @@ function readCondition(
   return rec<NormalisedCondition>({ id, arg: pointer, of, op, value: normalValue, canonicalise: Object.freeze(steps) });
 }
 
+/**
+ * Whether a rulebook puts sessions in use (21C contracts §2.1): a tool with data classes, or a session condition.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function rulebookUsesSessions(rulebook: NormalisedRulebook | undefined): boolean {
+  return Object.values(rulebook?.tools ?? {}).some(
+    (rule) => rule.dataClasses !== undefined || [...rule.denyIf, ...(rule.hold?.when ?? [])].some((condition) => 'session' in condition),
+  );
+}
+
 /** A condition on the person's session: an object with a `session` key (Phase 21C). */
 function readSessionCondition(raw: Record<string, unknown>, path: string, ctx: Ctx): SessionCondition {
   const session = raw.session;

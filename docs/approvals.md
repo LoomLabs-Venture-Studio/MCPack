@@ -141,6 +141,12 @@ MCPack tells and shows only what is on disk. While the first decision waits for 
 
 `expired` is told in the same way, only once it is on disk. Until then the answer is `journal_unavailable`, even past the hold's time, because an approval that another copy took in time can still be recorded, and the call then runs.
 
+The same holds for what another copy recorded. A copy can read another copy's decision a moment before that copy has flushed it, and a power cut would then undo it. So the copy you ask flushes the journal itself before it answers or shows such a decision, unless it already knows that it is on disk. That takes one flush. If the disk doesn't manage it within `journal.durableWaitTimeoutMs`, a decision is answered `journal_unavailable` and a view or list fails (503 `unavailable` from the approver API; `handle.approvals.get` and the others reject): try again.
+
+The agent's check-back follows the same rule. Until a decision is on disk, the agent reads that the call is held, or running, as before it. An agent that asks after the hold's time is told that it expired and did not run only once no approval can be recorded any more; until then it reads that the call is held. To know that, the copy must write to the journal. So a call can read as held long past its `expires_at`: for as long as a copy that stopped after a disk failure, or that is stuck, keeps the journal's write lock ([when the disk is slow or fails](journal.md#when-the-disk-is-slow-or-fails)). No approval is taken meanwhile. Once that copy is stopped, the next check-back says that the call expired.
+
+The same call sent again names the hold that is already there only once that hold is on disk; until then the answer is `UNAVAILABLE`, as to the first call. And a call under a plan that an approver just denied reads that the plan is still waiting for approval until the denial is on disk. If that can't be known within `journal.durableWaitTimeoutMs`, the call gets the generic refusal.
+
 | Status | What it means |
 |---|---|
 | `pending` | The decision isn't recorded, or not yet. Decide again. If the first decision is recorded meanwhile, it wins: the same decision again gets the hold's status, another one `already_decided`. |
@@ -207,7 +213,7 @@ proofVerifiers: {
 },
 ```
 
-Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below). The verifier isn't asked once the stored request is gone, because the idempotency key went with it; the action's evidence record then has no `proofVerified`.
+Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below). The verifier isn't asked once the stored request is gone, because the idempotency key went with it; the action's evidence record then has no `proofVerified`. Settling the latest run deletes the request, so an earlier run can then only be settled as not done by an override.
 
 ### `developerApprover`
 
@@ -246,7 +252,7 @@ The approver API is a thin HTTP adapter over the in-process approval queue, `han
 
 ## Dead letters and the override role
 
-A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. (A first run that was never sent is no dead letter: the hold is `failed`, and the agent is told that nothing was sent and that the approval is used up, so it must ask again.) Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it:
+A run on approval whose outcome is unknown (its handler timed out, or its copy died mid-run) becomes a **dead letter**: status `uncertain`. Nothing re-runs it automatically. (A first run that was never sent is no dead letter: the hold is `failed`, and the agent is told that nothing was sent and that the approval is used up, so it must ask again.) Its request is kept for the tool's `deadLetter.retentionDays` (default 7), and an operator settles it. The end counts from that moment by MCPack's clock, before the sweep has deleted the request: the views no longer show it, and `redispatch` answers `request_deleted`. A `redispatch` whose start is already being written when the time ends can still run.
 
 ```ts
 rulebook: {
@@ -311,7 +317,7 @@ holdEvents: {
 
 An event carries only `v`, `eventId`, `type`, `holdId`, `kind`, `status`, `approverRole` (plus `approverRoles` for a plan hold), `seq` and `at`: no arguments, facts, identities or results. A receiver that needs more asks the approver API with its own token. **An event never authorises anything**: no MCPack endpoint accepts one, and a forged one could at most prompt a screen to refresh.
 
-Delivery is **at least once, in `seq` order**. Deduplicate by `eventId`.
+Delivery is **at least once, in `seq` order**. Deduplicate by `eventId`. An event is delivered only once the change it reports is on disk, whichever copy made it, so a power cut never undoes what a receiver was told.
 
 ### The webhook wire format
 
@@ -596,7 +602,7 @@ Every string that comes from the API, including hold IDs, tool names, reasons an
 | `1` | Refused or failed: an unknown hold (or not yours), a `--digest` that isn't the hold's, a decision the API refused (`already_decided`, `self_approval`, `expired`, `stale_statement`, …), an approval whose run was refused at its checks, an unsafe socket or token file, a `--journal` whose listener recorded no socket yet, the API refusing the token (401), the API unreachable or answering unexpectedly, or Windows. |
 | `2` | Usage error: no command or an unknown one, a missing or extra argument, an invalid hold ID, an unknown, repeated, empty or inapplicable option, a bad `--status` or `--limit`, more than one of `--socket`, `--journal` and `--url`, a `--url` the client refuses, or no `--token-file`. Nothing is sent. |
 
-Errors go to stderr, each line starting with `mcpack-approve: `.
+Errors go to stderr, each line starting with `mcpack-approve: `. When the API can't answer now (503), the line ends with `Try again later.`
 
 ## What MCPack records
 

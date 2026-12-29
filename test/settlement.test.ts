@@ -908,9 +908,10 @@ describe('an approval that lands after its approver was told journal_unavailable
     beforeSettling(copy.store, () => settling.promise);
     copy.lock.cut = true;
     expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
-    // The approval is only queued, so its repeat is answered as it was. Neither copy runs anything.
+    // The approval is only queued, so its repeat is answered as it was, and the agent isn't told of it. Neither copy runs anything.
     expect(await copy.until(decide(copy))).toEqual(UNAVAILABLE);
-    expect(await copy.until(checkBack(copy))).toContain('approved and is running');
+    const told = await copy.until(checkBack(copy));
+    expect([told.includes('"status":"held"'), told.includes('approved and is running')]).toEqual([true, false]);
     expect((await other.hold(holdId)).status).toBe('pending');
     copy.lock.cut = false;
     await vi.waitFor(async () => expect((await other.hold(holdId)).status).toBe('executing'), { timeout: 20_000 });
@@ -1085,6 +1086,9 @@ describe('a check-back never hands out a result that is not on disk', () => {
     const [copy, other] = [await startCopy(at, options), await startCopy(at, options)];
     const plan_handle = await copy.plan();
     const holdId = await copy.approved(plan_handle);
+    // The other copy knows that the run's start is on disk, so what it answers below is about the run's end.
+    await other.store.catchUp();
+    await other.store.flushRead();
     const settled = async (by = copy) => void (await vi.waitFor(async () => expect((await by.hold(holdId)).status).toBe('failed'), { timeout: 20_000 }));
     return { copy, other, tool, plan_handle, holdId, settled, ask: (by = copy) => by.call(ALICE, TOOL, { hold_id: holdId }) };
   };

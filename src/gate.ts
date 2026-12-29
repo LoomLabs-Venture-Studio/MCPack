@@ -1,6 +1,9 @@
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
 import { filteredResult, isNotSent, toolFailure } from './backend.js';
+import { createAnswerCheck } from './engine/answer-check.js';
+import type { AnswerChecker } from './engine/answer-check.js';
+import { hasResponseHook } from './engine/response.js';
 import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
 import type { CallToolArguments, GateMode, Principal } from './contracts.js';
@@ -27,10 +30,11 @@ import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } fro
 import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
+import type { Quotas } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
-import { createCheckBack, storedAnswerOf } from './holds/check-back.js';
-import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import { createCheckBack, toConfirm } from './holds/check-back.js';
+import { createHoldStore, deadLetterRetentionMs, lowerAnswers } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
 import type { LegacyReport } from './holds/legacy.js';
 import { NO_UPSTREAM_BINDING } from './manifest/fingerprint.js';
@@ -48,6 +52,8 @@ import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
 import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
+import { commitsAtReset, hasSessions, lowerSessions, sweepSessions } from './session/over-time.js';
+import type { ResetGuard, UnreadableSessions } from './session/over-time.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
@@ -218,6 +224,11 @@ export interface GateOptions {
   readonly mode?: GateMode | undefined;
   /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
   readonly riskEngine?: RiskEngine | undefined;
+  /**
+   * Internal (21C contracts §2.1): sessions are in use, and the engine's response hook with them; `log` prints the
+   * operator's lines. No public entry point sets it yet.
+   */
+  readonly sessions?: { log(line: string): void } | undefined;
   /** Stage 6's plan lookup; default: the gate's own plan store (18-08). A test may inject another. */
   readonly plans?: PlanLookup | undefined;
   /** The state store for plans, plan holds and admission counters; default a fresh in-memory store. */
@@ -325,6 +336,8 @@ export interface GateOptions {
    * epoch record at once. Only with `sweepFence`.
    */
   readonly sweepFenceRefused?: ((fence: Readonly<Record<string, number>>) => void) | undefined;
+  /** Internal (21C contracts §6.3): what this copy's sweep remembers of session records that nobody can read. Undefined: they are left. */
+  readonly unreadableSessions?: UnreadableSessions | undefined;
   /**
    * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
    * that carries authority, `search_tools` and the check-back. It catches up
@@ -437,8 +450,15 @@ export interface Gate {
    * also expects `guard`, the request's version: once another copy processed
    * the request, nothing more is written. Resolves with the plans and holds
    * it expired.
+   *
+   * Then, when the journal holds sessions (21C contracts §6.4): every stored
+   * answer is lowered ({@link lowerAnswers}), and after that every session
+   * ({@link lowerSessions}), so a start that stops in between never leaves an
+   * answer that outlives its session. Each batch has ended before the next is
+   * sent. Rejects when one failed, or isn't known to be on disk in time.
+   * `log`: the operator's, for a reset that takes long.
    */
-  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
+  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: ResetGuard; readonly log?: (line: string) => void }): Promise<number>;
   /**
    * Internal (21A-16b; contracts draft 4, A-26; 21B draft §5.5): the startup pass ({@link runLegacyPass}), run once the
    * journal is open and before serving. Ends every hold and plan made for another tool server or credential
@@ -526,6 +546,15 @@ export interface Gate {
    * settlement is written or given up. Never, while a tool doesn't answer: its waiter sets a bound.
    */
   outcomesIdle(): Promise<void>;
+  /** Internal (21C contracts §6.5): the end of shutdown's step 2: a response hook still running is aborted, its answer marked. */
+  endChecks(): void;
+  /**
+   * Internal (21C contracts §6.5): resolves once every answer the hook was asked about before this moment is settled: on
+   * disk and given, or withheld. At once when no answer is checked.
+   */
+  checksSettled(): Promise<void>;
+  /** Internal: `metrics().responses`; undefined when sessions aren't in use. */
+  readonly responseMetrics: AnswerChecker['metrics'] | undefined;
 }
 
 /**
@@ -700,8 +729,8 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 
 /**
  * `store`, with each batch passed through `change` as it is committed: the
- * clock records' retry rides the next batch (D-19-18), and the clock reset's
- * sweep guards every batch with the request's version (19-14). Keeps the
+ * clock records' retry rides the next batch (D-19-18). The clock reset's sweep
+ * commits through `commitsAtReset` and takes the rest from here. Keeps the
  * store's gate clock, which the gate and `notAfter` read.
  *
  * Exported for tests only; never part of the public API.
@@ -958,8 +987,19 @@ export function createGate(opts: GateOptions): Gate {
   const binding = (): UpstreamBinding => opts.upstreamBinding?.() ?? NO_UPSTREAM_BINDING;
   // What hold statements and signed actions name (18-11).
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
+  // Sessions (21C contracts §2.1): what happens to a direct call's answer, and what the quotas tell of the ones they withhold.
+  const answers =
+    opts.sessions === undefined
+      ? undefined
+      : createAnswerCheck({
+          engine: hasResponseHook(opts.riskEngine) ? opts.riskEngine : undefined,
+          sessionNow: (call) => quotas.sessionNow!(call),
+          log: opts.sessions.log,
+          damaged: opts.unreadableSessions?.met,
+        });
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
-  const quotas = createQuotas({
+  const quotas: Quotas = createQuotas({
+    sessions: answers?.use,
     store,
     contentKey,
     principalKey,
@@ -1053,20 +1093,23 @@ export function createGate(opts: GateOptions): Gate {
             return;
           }
           // D-18-51: nothing expires or is decided while the clock alarm is active; the first tick after it clears sweeps.
-          now();
+          const at = now();
           if (clockState.active) {
             clockState.sweepsPaused += 1;
             return;
           }
           // Its commits carry the duty's fence (19-FIX-duties I-2): a copy that lost the duty commits nothing.
+          const duty = fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) };
           sweeping = holdStore
-            .sweep(fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) })
-            .then(
-              (report) => countSweep(report),
-              () => {
-                sweepCounts.errors += 1;
-              },
-            )
+            .sweep(duty)
+            .then((report) => {
+              countSweep(report);
+              // Then the sessions that have ended (21C contracts §6.4), under the same fence.
+              return sweepSessions(store, { now: at, ...duty, ...(opts.unreadableSessions === undefined ? {} : { unreadable: opts.unreadableSessions }) });
+            })
+            .catch(() => {
+              sweepCounts.errors += 1;
+            })
             .finally(() => {
               sweepCounts.sweeps += 1;
               sweeping = undefined;
@@ -1187,8 +1230,8 @@ export function createGate(opts: GateOptions): Gate {
         : backend.call(call.tool, args, ctx, callerKeys));
       // The result's `_meta` (21A-24a; draft 3.7, A-15), filtered here, where every backend call passes (the live
       // dispatch, a call without a settler, the run on approval), before anything else reads the result; whether it is
-      // MCPack's own no-answer failure is read from the original first. Hook point (21C; draft 0.5 item 2): the
-      // response hook's projection and fingerprints read this filtered result.
+      // MCPack's own no-answer failure is read from the original first. A direct call's response hook gets a copy of this
+      // filtered result, once the pipeline has seen that it came in time (`checkAnswer`).
       return filteredResult(result);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
@@ -1253,6 +1296,7 @@ export function createGate(opts: GateOptions): Gate {
     // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
     hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
     track: trackAnswer,
+    checkAnswer: answers?.check,
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
@@ -1458,16 +1502,17 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
       for (let attempt = 1; ; attempt += 1) {
-        const stored = storedAnswerOf(outcome.result);
+        const asRead = toConfirm(outcome.result);
         const recorded = await recordDenied({
           principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call,
           scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta,
-          expect: stored === undefined ? undefined : { [stored.key]: stored.version },
+          expect: asRead === undefined ? undefined : { [asRead.key]: asRead.version },
         });
-        if (stored === undefined || recorded?.ok === true) break;
-        // A run's stored result goes out only once it is on disk, which this record's landing shows: it expects the hold
-        // as it was read. The hold moved: the check-back is made again (it runs nothing). Anything else: not known.
-        if (recorded?.conflict !== `version:${stored.key}` || attempt === CHECK_BACK_ATTEMPTS) return stored.unconfirmed;
+        if (asRead === undefined || recorded?.ok === true) break;
+        // A run's stored result, or that a pending hold's time is over, goes out only once this record's landing shows
+        // it: it expects the hold as it was read. The hold moved: the check-back is made again (it runs nothing).
+        // Anything else: not known.
+        if (recorded?.conflict !== `version:${asRead.key}` || attempt === CHECK_BACK_ATTEMPTS) return asRead.unconfirmed;
         outcome = await decide();
       }
     }
@@ -1665,15 +1710,22 @@ export function createGate(opts: GateOptions): Gate {
         });
       });
     },
-    async expireAtMark({ mark, to, guard }) {
+    async expireAtMark({ mark, to, guard, log }) {
       // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
-      const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
+      const { commit, check } = commitsAtReset(store, guard);
+      const guarded: StateStore = { ...changingBatches(store, (batch) => batch), commit };
       // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07). Without
       // the sweep duty's fence (19-FIX-duties I-2): it runs before the duties start, and the request's version guards it.
-      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep();
+      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep({ loweredFrom: mark });
       sweepCounts.sweeps += 1;
       countSweep(report);
-      return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      check(); // The sweep counts an error and goes on.
+      const expired = report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+      if (await hasSessions(store)) {
+        await lowerAnswers(store, { mark, to }, guard);
+        await lowerSessions(store, { mark, to }, guard, log);
+      }
+      return expired;
     },
     legacyPass: (stopIfSuperseded) => runLegacyPass({ store, holds: holdStore, now, binding: binding(), stopIfSuperseded }),
     async openCreatedAfter(at) {
@@ -1745,5 +1797,8 @@ export function createGate(opts: GateOptions): Gate {
       return before.idle();
     },
     outcomesIdle: () => outcomes.idle(),
+    endChecks: () => answers?.endChecks(),
+    checksSettled: async () => answers?.settled(),
+    responseMetrics: answers?.metrics,
   };
 }

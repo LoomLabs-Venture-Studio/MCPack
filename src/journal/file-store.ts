@@ -16,7 +16,9 @@
  * the record that last wrote it (D-19-17), so it never repeats across a
  * delete, a recreate or a restart. With `onDisk`, a read leaves the queued
  * writes out, and a commit that puts nothing waits for those it expects
- * ({@link StateStore}): an approver is told and shown only what is on disk.
+ * ({@link StateStore}); both flush what another copy appended and may not have
+ * flushed ({@link FileStateStore.untilOnDisk}). So an agent, an approver and a
+ * webhook are told only what is on disk, whichever copy wrote it.
  *
  * **Evidence and outbox entries** (D-19-15). `evidence/…` and `outbox/…`
  * puts become `evidence` and `event` records, chained with a `seq`. The store
@@ -76,14 +78,17 @@
  * lose their power then, the batch is gone and its numbers are used again.
  * {@link FileStateStore.onDiskSeq} is how far this copy knows better, by any of:
  * - its own `fsync` of the file succeeded after it had read that far (a flush,
- *   or {@link FileStateStore.flushRead}, which the drain asks for);
+ *   or {@link FileStateStore.flushRead}, which the drain asks for, and
+ *   {@link FileStateStore.untilOnDisk} for what is about to be told);
  * - the copy that wrote a batch wrote another one after it: a copy appends
  *   again only once its `fsync` succeeded. Another copy's later batch proves
  *   less: the lock is also free when the first copy died before its `fsync`;
  * - the file opens with a snapshot: a compaction flushes the journal it
  *   replaces, so everything before the snapshot is on disk.
  * What is in a file that replaced the journal counts only once its name is on
- * disk too: until then a power cut brings the old file back.
+ * disk too: until then a power cut brings the old file back. The copy that put
+ * it there may have died before it flushed the directory, so a copy that
+ * follows it flushes the directory before it writes there.
  *
  * **The failed state** (ADR-001 §4.4, §4.8): besides a failed write or
  * `fsync`, a catch-up that finds damage other than a torn tail (a forged line
@@ -366,6 +371,12 @@ export interface FileStoreOptions {
    * journal is left as recovery left it.
    */
   readonly startupCheck?: StartupCheck;
+  /**
+   * Runs after `startupCheck.verify`, under the write lock and before this copy writes anything, and refuses startup by
+   * throwing (21C contracts §6.3). A serving copy that reads this copy's `writer` record may drain and exit, so a refusal
+   * that comes from the state has to come before it. `setting` is the journal's: before a startup switch, the one it replaces.
+   */
+  readonly checkState?: (state: Pick<StateStore, 'get' | 'scan'>, setting: HashSetting) => Promise<void>;
 }
 
 /**
@@ -448,6 +459,12 @@ export interface FileStateStore extends StateStore {
    * bytes the kernel dropped.
    */
   flushRead(): Promise<void>;
+  /**
+   * Whether the record at `seq`, which this copy has read, is on disk, before somebody outside is told of it. Known: at
+   * once. Else after a {@link flushRead}, which every caller of that moment shares; false when that isn't done within the
+   * durable wait. Rejects when the flush failed, or the store closed.
+   */
+  untilOnDisk(seq: number): Promise<boolean>;
   /** The highest configuration generation read above this copy's, or null (ADR-001 §4.7 item 10). */
   readonly supersededBy: number | null;
   journalMetrics(): JournalMetrics;
@@ -643,6 +660,26 @@ export function catchUpFailedLine(writer: number | null, detail: string): string
   );
 }
 
+const FAILED_STEPS: Readonly<Record<JournalFailure['op'], string>> = Object.freeze({
+  write: 'a write to the journal',
+  fsync: "the journal's flush",
+  fsyncDir: "the flush of the journal's folder",
+  ftruncate: "cutting off the journal's torn end",
+});
+
+/**
+ * The operator line when a write or a flush failed and stopped this copy (Phase 22; ADR-001 §4.4) **[DOCUMENTED]**: what
+ * failed and why, and that this is the copy to stop. Whoever asked for the flush: a call, the drain, a view, a webhook.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function journalFailedLine(writer: number | null, failure: JournalFailure): string {
+  return (
+    `MCPack: ${FAILED_STEPS[failure.op]} failed (${failure.message}). This copy (writer ${writer ?? 'unknown'}, pid ${process.pid}) stopped writing ` +
+    'and keeps the write lock: every copy on this journal refuses gated calls until this one is stopped.'
+  );
+}
+
 /** A catch-up failure as the failed state's error (catch-up.ts errors keep their code). */
 function catchUpFailure(error: unknown): JournalFailedError {
   if (error instanceof JournalFailedError) return error;
@@ -833,6 +870,9 @@ const OK: CommitResult = Object.freeze({ ok: true });
 
 const conflict = (code: string): CommitResult => Object.freeze({ ok: false, conflict: code });
 
+/** An `onDisk` read whose record couldn't be flushed within the durable wait. */
+const NOT_ON_DISK = "MCPack: the journal's disk didn't answer in time, so what it holds can't be shown yet; try again.";
+
 /**
  * Create the file store over a prepared journal directory. Nothing is read
  * or written until {@link FileStateStore.open}.
@@ -1003,7 +1043,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const read = async (key: string, onDisk = false): Promise<Versioned<unknown> | undefined> => {
     if (key.startsWith(EVIDENCE_PREFIX)) return readEvidence(key);
     if (key.startsWith(OUTBOX_PREFIX)) return readOutbox(key);
-    return readState(key, onDisk);
+    const entry = readState(key, onDisk);
+    // The entry as it was read: a change since then is a later one, and doesn't undo it.
+    if (onDisk && entry !== undefined && !(await untilOnDisk(entry.version))) throw new Error(NOT_ON_DISK);
+    return entry;
   };
 
   // ─── Applying records (recovery and durable batches) ──────────────────────
@@ -1161,15 +1204,24 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   /**
    * A batch that puts nothing ({@link StateStore}): on disk once this copy's queued batches that wrote what it expects
    * are. `expect` holds in the copy's view, so each is the last one queued on its key; the ones before it land first or
-   * fail it with them (the cascade).
+   * fail it with them (the cascade). What isn't queued may be of another copy that hasn't flushed it: up to the last of
+   * those, or up to all that was read when a key isn't there, for what deleted it left no version.
    */
   const expectedOnDisk = (expect: CommitBatch['expect']): TwoPhaseCommit => {
     const waitsFor = new Map<QueuedBatch, string>();
+    let through = 0;
     for (const key of Object.keys(expect ?? {})) {
       const queued = pending.get(key)?.at(-1)?.batch ?? pendingSpecial.get(key)?.batch;
       if (queued !== undefined) waitsFor.set(queued, key);
+      else through = Math.max(through, view.get(key)?.version ?? evidence.get(key)?.seq ?? outbox.get(key)?.version ?? headSeq);
     }
-    if (waitsFor.size === 0) return settledBoth(OK);
+    // This copy's own flush covers what other copies wrote before it.
+    if (waitsFor.size === 0) {
+      if (through <= onDiskSeq()) return settledBoth(OK);
+      const flushed = untilOnDisk(through).then((is) => (is ? OK : conflict('durable_timeout')));
+      flushed.catch(() => undefined);
+      return { queued: Promise.resolve(OK), durable: flushed };
+    }
     const durable = new Promise<CommitResult>((resolve, reject) => {
       const timeout = setTimeout(() => resolve(conflict('durable_timeout')), timeoutMs);
       timeout.unref();
@@ -1576,6 +1628,41 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     chainOptions: JOURNAL_CHAIN_OPTIONS,
   });
 
+  const onDiskSeq = (): number => Math.max((fileFirstSeq ?? 1) - 1, nameFlushed ? flushedSeq : 0);
+
+  /** A {@link flushRead} in its turn, unless `known` by then: one before it covered what this one is for. */
+  const flushReadInTurn = (known: () => boolean = () => false): Promise<void> => {
+    const run = lastFlushRead.then(() => (known() ? undefined : flushRead()));
+    lastFlushRead = run.catch(() => undefined);
+    return run;
+  };
+
+  /** {@link FileStateStore.untilOnDisk}. */
+  const untilOnDisk = async (seq: number): Promise<boolean> => {
+    const known = (): boolean => seq <= onDiskSeq();
+    if (known()) return true;
+    let waiting = true;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<false>((resolve) => {
+      timeout = setTimeout(() => resolve(false), timeoutMs);
+      timeout.unref();
+    });
+    const flushed = (async (): Promise<true> => {
+      for (await flushReadInTurn(known); waiting && !known(); await flushReadInTurn(known)) {
+        // The file was replaced under the flush, which then said nothing.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return true;
+    })();
+    flushed.catch(() => undefined);
+    try {
+      return await Promise.race([flushed, late]);
+    } finally {
+      waiting = false;
+      clearTimeout(timeout);
+    }
+  };
+
   /** After a catch-up: the hash setting must be the one this copy writes under (a switch is 19-15's, at startup), then the stale queued batches fail. */
   const settle = (): void => {
     const keys = touched;
@@ -1591,14 +1678,23 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   /** The catch-up failure that stopped this copy. Its view may end partway through a file, inside the snapshot too. */
   let stop: JournalFailedError | null = null;
-  /** A catch-up failure as the failed state's error, logged once for the operator. */
+  let saidStopped = false;
+  /**
+   * Why this copy stopped, logged once for the operator: the write or flush that failed, whoever met it first, or what a
+   * catch-up `found`. A failed write while the copy opens or closes isn't: the start is refused with it, or the lock goes.
+   */
+  const sayStopped = (found?: JournalFailure): void => {
+    const line = fileOps.failure !== null && state === 'open' ? journalFailedLine(writerNumber, fileOps.failure) : found && catchUpFailedLine(writerNumber, found.message);
+    if (saidStopped || line === undefined) return;
+    saidStopped = true;
+    log(line);
+  };
+  /** A catch-up failure as the failed state's error. */
   const stopped = (error: unknown): JournalFailedError => {
     const failure = catchUpFailure(error);
     movingFile = false;
-    if (stop === null) {
-      stop = failure;
-      log(catchUpFailedLine(writerNumber, failure.failure.message));
-    }
+    stop ??= failure;
+    sayStopped(failure.failure);
     return failure;
   };
 
@@ -1629,6 +1725,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       } catch (error: unknown) {
         touched = null;
         throw stopped(error);
+      }
+      // Once for each file another copy put there: until its name is on disk, a power cut takes what is written into it.
+      if (!nameFlushed) {
+        await fileOps.fsyncDir(options.dir);
+        nameFlushed = true;
       }
       // A gap record a crash lost (19-04's double fault, with several copies): a copy cut a dead writer's torn
       // tail into quarantine and died before writing its gap. The journal then ends right where the cut was,
@@ -1813,6 +1914,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     node: process.version,
   });
 
+  /** The recovered state, for {@link FileStoreOptions.checkState}: under the write lock nothing is newer. */
+  const recovered: Pick<StateStore, 'get' | 'scan'> = {
+    get: async <T>(key: string) => view.get(key) as Versioned<T> | undefined,
+    async *scan(prefix) {
+      for (const [key, entry] of view) if (key.startsWith(prefix)) yield [key, entry] as const;
+    },
+  };
+
   const open = async (openOptions: { readonly switching?: boolean } = {}): Promise<RecoveryReport> => {
     if (state !== 'new') throw new Error('MCPack: internal: the journal store was already opened.');
     state = 'opening';
@@ -1890,6 +1999,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       }
       collecting = null;
       options.startupCheck?.verify({ status: result.status, headSeq: result.headSeq, evidenceSeq: result.evidenceSeq, ...(beforeJournal ? { beforeJournal } : {}) });
+      await options.checkState?.(recovered, activeSetting);
 
       writerNumber = Math.max(result.maxWriter ?? 0, writers.maxWriter) + 1;
       if (writerNumber > MAX_WRITER) throw new Error('MCPack: the journal has run out of writer numbers; compact or restore it.');
@@ -1924,6 +2034,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         othersActive: () => clock.now() - othersAt < OTHERS_ACTIVE_MS,
         beforeLock: () => catchUp(),
         onFlushed: () => (flushedSeq = cursor!.chain.headSeq),
+        onFailed: () => sayStopped(),
         onPrepended(records, at) {
           records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time));
           noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length, at.time, writerNumber!);
@@ -2450,13 +2561,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (state === 'open') await writer!.flushQueued();
     },
     get onDiskSeq() {
-      return Math.max((fileFirstSeq ?? 1) - 1, nameFlushed ? flushedSeq : 0);
+      return onDiskSeq();
     },
-    flushRead() {
-      const run = lastFlushRead.then(flushRead);
-      lastFlushRead = run.catch(() => undefined);
-      return run;
-    },
+    flushRead: () => flushReadInTurn(),
+    untilOnDisk,
     get writerNumber() {
       return writerNumber;
     },

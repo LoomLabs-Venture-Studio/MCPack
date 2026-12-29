@@ -275,7 +275,11 @@ describe('D9-1, D9-2: the buffer at its limit in enforce mode', () => {
     expect(metrics(s).journal!.state).toBe('failed');
     expect(metrics(s).decisions.refusedD9).toBe(4);
     expect(metrics(s).evidence!.atLimit).toBe(true);
-    expect(s.logs).toEqual(["MCPack: evidence can't be written (journal failed); gated calls are refused."]);
+    // The copy also names the cause, and itself as the one to stop (#78).
+    expect(s.logs).toEqual([
+      expect.stringMatching(/^MCPack: a write to the journal failed \(.*EIO.*\)\. This copy \(writer \d+, pid \d+\) stopped writing and keeps the write lock/),
+      "MCPack: evidence can't be written (journal failed); gated calls are refused.",
+    ]);
   });
 
   it('D9-2 (disk too slow): a durable wait that times out logs "disk too slow" once', async () => {

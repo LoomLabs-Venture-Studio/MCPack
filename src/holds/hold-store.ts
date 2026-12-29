@@ -74,6 +74,9 @@ import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEven
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
 import type { WindowRecord } from '../pipeline/rolling.js';
+import { writeAtReset } from '../session/over-time.js';
+import type { Change, ResetGuard } from '../session/over-time.js';
+import type { ClockLowering } from '../session/record.js';
 
 const CONTENT_LABEL = 'mcpack-hold-content-v1';
 const DEDUPE_LABEL = 'mcpack-hold-dedupe-v1';
@@ -94,6 +97,17 @@ export function mintHoldId(): string {
 /** The store key of a hold's sealed request. */
 export function requestKeyOf(holdKey: string): string {
   return `hold-request/${holdKey.slice('hold/'.length)}`;
+}
+
+/**
+ * Whether a dead letter's retention has ended, by gate time. From that moment
+ * its stored request counts as deleted, whether or not the sweep has run
+ * (ADR-003 §5.10: kept for at most the retention). The principal-key switch
+ * still reads one for the caller's pseudonym alone: nothing is shown or sent,
+ * and a hold left with the old pseudonym couldn't be settled.
+ */
+export function deadLetterEnded(record: { readonly status?: unknown; readonly deadLetterUntil?: unknown }, now: number): boolean {
+  return record.status === 'uncertain' && typeof record.deadLetterUntil === 'number' && now >= record.deadLetterUntil;
 }
 
 /** The store key of a hold's sealed result. */
@@ -466,6 +480,11 @@ export interface CallHoldRecord {
   readonly finishedAt?: number;
   /** Until when a stored result is kept. */
   readonly resultUntil?: number;
+  /**
+   * The old high-water mark of the clock reset that lowered `resultUntil` ({@link lowerAnswers}). Its 22 bytes need no
+   * room of their own at admission: that counts eight executions with four times each at 16 digits, and a time has 13.
+   */
+  readonly reset?: number;
   /** Until when the tombstone answers a check-back; then the hold ID is unknown. */
   readonly tombstoneUntil?: number;
 }
@@ -753,6 +772,36 @@ export interface SweepOptions {
    * so the next sweep carries a renewed fence, or the duty is given up.
    */
   readonly fenceRefused?: (fence: Readonly<Record<string, number>>) => void;
+  /**
+   * `Gate.expireAtMark` only: the old high-water mark of the clock reset under way. A hold whose `reset` it is was swept
+   * and then lowered by a start that stopped half way, or by another copy: it is left alone (21C contracts §6.4).
+   */
+  readonly loweredFrom?: number;
+}
+
+/**
+ * Lower the stored answers at a clock reset (21C contracts §6.4), before any session: one that could be collected for
+ * more than 24 hours after the request's time can be collected until then, so that it doesn't outlive its session. One
+ * that had ended at the old mark doesn't come back: the sweep at that mark deleted it, and if it couldn't, this does.
+ * One that this reset has lowered already only looks ended there; a later request with an earlier time lowers it again.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export async function lowerAnswers(store: StateStore, { mark, to }: ClockLowering, guard: ResetGuard): Promise<void> {
+  const last = to + RESULT_RETENTION_MS;
+  const changes: Change[] = [];
+  for await (const [key, { value, version }] of store.scan('hold/', { fresh: true })) {
+    const hold = value as CallHoldRecord | PlanHoldRecord;
+    if (hold.kind !== 'call' || hold.resultUntil === undefined) continue;
+    const result = await store.get(resultKeyOf(key));
+    if (result === undefined) continue;
+    if (hold.resultUntil <= mark && hold.reset !== mark) {
+      changes.push({ expect: { [resultKeyOf(key)]: result.version }, put: { [resultKeyOf(key)]: null } });
+    } else if (hold.resultUntil > last) {
+      changes.push({ expect: { [key]: version }, put: { [key]: { ...hold, resultUntil: last, reset: mark } } });
+    }
+  }
+  await writeAtReset(store, changes, guard);
 }
 
 /**
@@ -1336,8 +1385,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       // Fresh (I-2): what another copy changed is seen before anything is decided from it.
       for await (const [key, entry] of store.scan('hold/', { fresh: true })) {
         const value = entry.value as CallHoldRecord | PlanHoldRecord;
-        if (value.kind === 'call') found.push([key, entry.version, value]);
-        else planHolds.push([key, entry.version, value]);
+        if (value.kind !== 'call') planHolds.push([key, entry.version, value]);
+        else if (value.reset === undefined || value.reset !== sweepOpts.loweredFrom) found.push([key, entry.version, value]);
       }
       /** One call hold. */
       const one = async (key: string, version: number, record: CallHoldRecord): Promise<void> => {

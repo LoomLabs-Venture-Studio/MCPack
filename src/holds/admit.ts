@@ -34,8 +34,10 @@
  *    denied (`record_too_large`). The sealed request and the stored hold at
  *    its largest are guards: within the bounds above they always fit.
  * 5. **Dedupe.** The same principal, plan and keyed content hash while a hold
- *    is pending returns that hold. A hit on a hold past its expiry moves it to
- *    `expired` in the batch that creates the new hold (H-5).
+ *    is pending returns that hold, once it is on disk; until then, past the
+ *    durable wait, the answer is the first call's (`UNAVAILABLE`). A hit on a
+ *    hold past its expiry moves it to `expired` in the batch that creates the
+ *    new hold (H-5).
  * 6. **Admission limits:** pending holds per person (plan holds included,
  *    shared record with 18-08), the creation rate, the deployment-wide cap.
  * 7. **Seals:** one for the request, one for the sealed hold ID, and one per
@@ -57,6 +59,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { whetherOnDisk } from '../approvals/on-disk.js';
 import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf } from '../approvals/statement.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
@@ -680,7 +683,13 @@ export function createHoldAdmission(
         const existing = await holds.readByKey(entry.value.holdKey, { fresh: true });
         if (existing !== undefined && existing.record.status === 'pending') {
           const existingId = holds.holdIdOf(existing.key, existing.record);
-          if (now < existing.record.expiresAt) return heldResult(existingId, call.decisionId, existing.record.expiresAt);
+          if (now < existing.record.expiresAt) {
+            // A hold that is only queued, or that another copy hasn't flushed, can still be lost: then it never was.
+            const standing = await whetherOnDisk(store, { [existing.key]: existing.version });
+            if (standing === 'on_disk') return heldResult(existingId, call.decisionId, existing.record.expiresAt);
+            if (standing === 'unavailable') return unavailable(call.decisionId);
+            continue;
+          }
           stale = existing;
         }
       }
