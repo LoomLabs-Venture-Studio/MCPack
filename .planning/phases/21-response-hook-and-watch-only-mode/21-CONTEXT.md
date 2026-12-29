@@ -470,3 +470,11 @@ Six decisions, given in the terminal. Where one differs from an earlier decision
 5. A server on the same machine that accepts calls without the right login refuses startup; elsewhere it prints a warning.
 6. When the remote server ends the session, MCPack opens a new one if the tools are unchanged.
 7. "Cancel them" also covers agents' plans and servers MCPack starts itself.
+
+## Board decision: the 21C contracts are signed (2026-12-28)
+
+"sign 21C". The board signed `21C-CONTRACTS-DRAFT.md` with the recommendation, option (a), in all three decisions, after a summary of what 21C does, the three questions with what each answer gives up, that agents set up as different people aren't connected, and the rough build cost ($84 to $225, 7 to 25 running hours). The draft's §14 lists what the signature covers, its twenty changes to signed text (§0.2) included.
+
+1. Recognising copied data waits for 2.1 (this replaces the answer to Q10). In 2.0 a rule can act on what a person's agents have read, so harmless calls after it are held too.
+2. No field for an agent's own identity now; what `userKey` and `quotaKey` mean is fixed (§7.4). From the records alone, an auditor can't connect the agents of one person or team.
+3. With a detector on, an answer waits up to 10 seconds for the disk and is then withheld, a payment's confirmation included.

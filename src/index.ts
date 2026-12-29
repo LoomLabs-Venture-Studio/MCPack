@@ -130,6 +130,18 @@ export type {
   PlanView,
 } from './contracts.js';
 
+// Phase 21C — the response hook's and the session's types and constants (docs/contracts.md §3.5, §3.6); not in use yet
+export { RESPONSE_TIMEOUT_MS, SESSION_IDLE_MS } from './contracts.js';
+export type {
+  ProjectedPart,
+  ResultProjection,
+  ResponseContext,
+  ResponseOutput,
+  UnscreenedReason,
+  UnscreenedMark,
+  SessionView,
+} from './contracts.js';
+
 // Phase 18 — approvals and the run on approval (18-11; ADR-004 ApprovalQueue, HoldStatement, SignedAction, CallerStatusCheck)
 export type { ApprovalQueue, ApprovalDecisionResponse } from './approvals/queue.js';
 export type { ApprovalDecisionRequest, ApprovalRefusal } from './approvals/rule-ar.js';

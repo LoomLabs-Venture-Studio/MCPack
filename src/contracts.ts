@@ -6,7 +6,7 @@
  * sit beside the adapter interfaces (`RiskEngine`, `EvidenceSink`, `CheckpointStore`, `Checkpoint`) and the hash
  * and evidence types they use; `src/engine/risk-engine.ts`, `src/evidence/sink.ts` and `src/state/store.ts`
  * re-export those.
- * Types plus `as const` constants only; no runtime logic and no imports.
+ * Types, `as const` constants and number constants only; no runtime logic and no imports.
  * Any change here is an ADR-004 change: docs/contracts.md changes with it.
  */
 
@@ -102,7 +102,7 @@ export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as
  * malformed (`engine.error`); a rulebook rule ID under one is a startup error. Until 2.0.0 the rule-ID catalogue's audit
  * may add or remove entries. From 2.0.0 entries are only added, never removed, and a new one is named in the CHANGELOG.
  */
-export const RESERVED_RULE_PREFIXES = Object.freeze(['approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold', 'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema', 'settlement', 'target', 'tool', 'watch'] as const);
+export const RESERVED_RULE_PREFIXES = Object.freeze(['approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold', 'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema', 'session', 'settlement', 'target', 'tool', 'watch'] as const);
 
 /**
  * MCPack's own rule IDs without a prefix (docs/contracts.md §3.4). A configured engine's rule ID equal to one is
@@ -243,6 +243,8 @@ export interface CallContext {
   readonly policyHash: Digest;
   readonly mode: GateMode;
   readonly now: number;
+  /** The person's session (docs/contracts.md §3.6), without this call. Absent when the deployment uses no sessions. */
+  readonly session?: SessionView;
 }
 
 /**
@@ -285,13 +287,86 @@ export interface RiskEngine {
   readonly version: string;
   evaluateCall(ctx: CallContext, signal: AbortSignal): Decision | Promise<Decision>;
   evaluatePlan?(ctx: PlanContext, signal: AbortSignal): Decision | Promise<Decision>;
-  /** [PROVISIONAL] (docs/contracts.md §0.4), expected to change: response detectors may only raise a score. */
-  evaluateResponse?(
-    ctx: CallContext & { readonly result: unknown },
-    signal: AbortSignal,
-  ):
-    | { readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit[] }
-    | Promise<{ readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit[] }>;
+  /** Optional. Looks at a tool's answer before it is returned (docs/contracts.md §3.5). It has RESPONSE_TIMEOUT_MS, and never blocks the answer. @since v2.0 (Phase 21) */
+  evaluateResponse?(ctx: ResponseContext, signal: AbortSignal): ResponseOutput | Promise<ResponseOutput>;
+}
+
+// ── The response hook and sessions (Phase 21C; docs/contracts.md §3.5, §3.6) ────
+
+/** One content part of a tool's answer as a detector sees it: text cut short, binary data described, never copied. @since v2.0 (Phase 21) */
+export interface ProjectedPart {
+  /** The part's `type`, when it is a short word of [a-z0-9_-] (docs/contracts.md §3.5); otherwise 'unknown'. */
+  readonly type: string;
+  /** UTF-8 bytes of the whole text; the size of base64 data (docs/contracts.md §3.5); 0 for a link or an unknown type. */
+  readonly bytes: number;
+  /** A text part's or embedded resource's text, cut between code points when long (docs/contracts.md §3.5). */
+  readonly text?: string;
+  /** Left out when too long (docs/contracts.md §3.5). */
+  readonly mimeType?: string;
+  /** A resource's or link's URI; left out when too long (docs/contracts.md §3.5). */
+  readonly uri?: string;
+}
+
+/** A bounded, frozen copy of a tool's answer (docs/contracts.md §3.5). The answer itself never reaches an engine. @since v2.0 (Phase 21) */
+export interface ResultProjection {
+  readonly isError: boolean;
+  /** The first parts, in order (docs/contracts.md §3.5). */
+  readonly parts: readonly ProjectedPart[];
+  /** How many parts the answer had. */
+  readonly partCount: number;
+  /** A copy of `structuredContent`, cut (docs/contracts.md §3.5). */
+  readonly structured?: unknown;
+  /** The answer's `_meta` as the caller receives it (docs/contracts.md §4.5), cut the same way. */
+  readonly meta?: Readonly<Record<string, unknown>>;
+  /** True when anything was cut or left out. */
+  readonly truncated: boolean;
+}
+
+/** What `evaluateResponse` is given: the call's context, `session` as it stands now, this call's tool and data classes included, and the projection. @since v2.0 (Phase 21) */
+export type ResponseContext = CallContext & { readonly response: ResultProjection };
+
+/** What `evaluateResponse` returns. No outcome: the call already ran. @since v2.0 (Phase 21) */
+export interface ResponseOutput {
+  /** Finite numbers of at least 0. Each can only raise the session's score of that name. Names are fixed words, never taken from the answer. */
+  readonly scores: Readonly<Record<string, number>>;
+  /** Rule IDs are fixed words too. */
+  readonly rulesFired: readonly RuleHit[];
+}
+
+/** How long the hook has, in ms. @since v2.0 (Phase 21) */
+export const RESPONSE_TIMEOUT_MS = 1_000;
+
+/** How long a session lasts without activity, in ms. @since v2.0 (Phase 21) */
+export const SESSION_IDLE_MS = 86_400_000;
+
+/** Why an earlier answer wasn't checked. An open union: readers ignore a reason they don't know. @since v2.0 (Phase 21) */
+export type UnscreenedReason = 'response_timeout' | 'response_error' | 'response_skipped' | (string & {});
+
+/** Answers that weren't checked, for one reason. @since v2.0 (Phase 21) */
+export interface UnscreenedMark {
+  readonly reason: UnscreenedReason;
+  /** Gate time at which this mark ends (docs/contracts.md §3.6). Each reason has its own. */
+  readonly until: number;
+}
+
+/** The person's session (docs/contracts.md §3.6). Scores and reach only grow until it ends. @since v2.0 (Phase 21) */
+export interface SessionView {
+  /** Gate time, whole ms. */
+  readonly startedAt: number;
+  /** Response scores above 0, each the highest seen; a limited number of names (docs/contracts.md §3.6). */
+  readonly scores: Readonly<Record<string, number>>;
+  /** True once a score above 0 didn't fit: read a missing name as "unknown", not as 0. */
+  readonly scoresFull: boolean;
+  /** Tools dispatched, sorted; a limited number (docs/contracts.md §3.6). */
+  readonly tools: readonly string[];
+  /** True once one didn't fit: read a missing tool as "unknown". */
+  readonly toolsFull: boolean;
+  /** Those tools' data classes, sorted; a limited number (docs/contracts.md §3.6). */
+  readonly dataClasses: readonly string[];
+  /** True once one didn't fit: read a missing class as "possibly reached". */
+  readonly dataClassesFull: boolean;
+  /** Marks that haven't ended, sorted by reason. Earlier answers only, never this call. */
+  readonly unscreened: readonly UnscreenedMark[];
 }
 
 // ── Facts and approvals in evidence ─────────────────────────────────────────
