@@ -171,7 +171,7 @@ async function deployment(options: { readonly holdEvents?: boolean } = {}) {
       identity: stdioWithApproverApi('agent'),
       keys,
       manifest: { file, hash: loadManifest(file).hash },
-      journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+      journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       roleMapping: separateApproverMapping('approver'),
       evidence: { sink },
       ...(options.holdEvents === true

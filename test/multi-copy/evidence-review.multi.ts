@@ -125,7 +125,7 @@ try {
       defaultRole: 'agent',
       keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
-      journal: { dir: cfg.journalDir, fsyncProbe: 'off' },
+      journal: { dir: cfg.journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       evidence: { sink, ...(opt.enableAtSeq === undefined ? {} : { enableCheckpointsAtSeq: opt.enableAtSeq }) },
     },
     {

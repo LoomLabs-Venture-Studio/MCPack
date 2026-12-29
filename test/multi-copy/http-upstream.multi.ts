@@ -86,7 +86,7 @@ describe('HU-F1: a second copy', () => {
       allowAll: true,
       upstreams: [{ id: 'remote', transport: 'http', url, caFile: ca }],
       manifest: { file: manifest, hash: loadManifest(manifest).hash },
-      journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+      journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
     });
     expect(await copy(config(upstream.url))).toBe('ready');
     expect(await copy(config(upstream.url))).toBe('ready');
