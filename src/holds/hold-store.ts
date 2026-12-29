@@ -99,7 +99,9 @@ export function requestKeyOf(holdKey: string): string {
 /**
  * Whether a dead letter's retention has ended, by gate time. From that moment
  * its stored request counts as deleted, whether or not the sweep has run
- * (ADR-003 §5.10: kept for at most the retention).
+ * (ADR-003 §5.10: kept for at most the retention). The principal-key switch
+ * still reads one for the caller's pseudonym alone: nothing is shown or sent,
+ * and a hold left with the old pseudonym couldn't be settled.
  */
 export function deadLetterEnded(record: { readonly status?: unknown; readonly deadLetterUntil?: unknown }, now: number): boolean {
   return record.status === 'uncertain' && typeof record.deadLetterUntil === 'number' && now >= record.deadLetterUntil;

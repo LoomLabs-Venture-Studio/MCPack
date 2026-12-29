@@ -191,6 +191,18 @@ describe('what a switch does to running limits and pseudonyms', () => {
     await g.close();
   });
 
+  it('a principal-key switch over a dead letter past its retention, not yet swept, re-keys it, so it can still be settled', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    const id = await g.deadLetter();
+    await g.close();
+    h.clock.t += 8 * DAY;
+    g = await startGate(h, { keys: principalSwitched() });
+    expect(g.switched).toMatchObject({ recomputed: 1, notRecomputed: 0 });
+    expect(await g.act(OPS, id, { action: 'settle_done' } as never)).toMatchObject({ ok: true, status: 'completed' });
+    await g.close();
+  });
+
   it('CP-6: a principal-key switch closes no plan or hold, and new pseudonyms use the new key ID; the old hold is still decided under rule AR', async () => {
     const h = await home();
     let g = await startGate(h, { keys: before() });
@@ -1185,7 +1197,6 @@ describe('switch: edges', () => {
   describe.each(RETIRING)('a principal-key switch over a hold under %s, its request still there', (_, retiring) => it.each<[string, Fields, boolean]>([
     ['a waiting call hold', {}, false],
     ['a dead letter that is not on the carried list', { status: 'uncertain' }, false],
-    ['a dead letter whose retention ended, not yet swept', { status: 'uncertain', deadLetterUntil: T0 }, true],
     ['an approved v: 1 call hold', { status: 'approved' }, false],
     ['an expired plan hold', { kind: 'plan', status: 'expired' }, true],
     ['an approved plan hold', { kind: 'plan', status: 'approved' }, true],
