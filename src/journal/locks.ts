@@ -349,9 +349,9 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
 
     held: (name) => connections.get(name)?.mode ?? null,
 
-    // Until its table is whole the file is empty, or SQLite's rollback journal lies beside it: that goes in the step that
-    // completes the table, and a holder, who writes nothing, never has one.
-    making: (name) => existsSync(`${fileOf(name)}-journal`) || statSync(fileOf(name), { throwIfNoEntry: false })?.size === 0,
+    // SQLite's rollback journal lies beside the file from the first step of making its table until the last, which
+    // completes the table. A holder of the whole file writes nothing, so it never has one.
+    making: (name) => existsSync(`${fileOf(name)}-journal`),
 
     handOver(name) {
       if (closed) throw new Error("MCPack: the journal's lock files are closed.");
