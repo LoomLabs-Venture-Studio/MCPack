@@ -291,6 +291,19 @@ export function droppingSinks(): SinkHarness {
   });
 }
 
+/** Skips a record of a phase it doesn't know, though it acknowledges it: O4. */
+export function phaseSkippingSinks(): SinkHarness {
+  const phases = new Set(['plan', 'authorized', 'completed', 'denied', 'held', 'approval', 'uncertain', 'dead_letter', 'expired', 'checkpoint', 'clock']);
+  return harness({
+    store: (storage, fresh) => {
+      for (const record of fresh) {
+        if (phases.has(record.phase)) storage.records.push(record);
+        storage.held = Math.max(storage.held, record.evidenceSeq);
+      }
+    },
+  });
+}
+
 /** Stores each record through `encode`, a text encoding that loses characters, read back as JSON. */
 function lossySinks(encode: (json: string) => string): SinkHarness {
   return harness({ store: (storage, fresh) => append(storage, fresh.map((record) => JSON.parse(encode(JSON.stringify(record))) as EvidenceRecord)) });

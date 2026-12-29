@@ -1,6 +1,7 @@
 /**
  * The risk-engine checks of the conformance suite (contracts draft §3.4):
- * D1–D5, F1–F5, PD1–PD3 and PF1–PF3.
+ * D1–D5, F1–F5, PD1–PD3 and PF1–PF3, and, for an engine with
+ * `evaluateResponse` (21C contracts §7.3), RD1, RD2 and RF1–RF4.
  *
  * The F checks judge with core's own code (D-20-05): F2 and F3 go through
  * `runEngine`, and F1 reads raw output with `readEngineOutput`, the output
@@ -23,10 +24,11 @@
  *
  * @since v2.0 (Phase 20)
  */
-import { PERSISTED_LIMITS } from '../contracts.js';
-import { DEFAULT_ENGINE_TIMEOUT_MS, ENGINE_FAILURE_RULES, readEngineOutput, runEngine } from '../engine/risk-engine.js';
+import { PERSISTED_LIMITS, RESPONSE_TIMEOUT_MS } from '../contracts.js';
+import type { ResponseContext } from '../contracts.js';
+import { DEFAULT_ENGINE_TIMEOUT_MS, ENGINE_FAILURE_RULES, readEngineOutput, readResponseOutput, runEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanContext, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { readRiskEngineOptions } from './contexts.js';
+import { deepFreeze, readRiskEngineOptions } from './contexts.js';
 import type { RiskEngineCheckOptions, RiskEngineInputs } from './contexts.js';
 import { runChecks } from './report.js';
 import type { CheckOutcome, CheckSpec, ConformanceProperty, ConformanceReport } from './report.js';
@@ -46,6 +48,7 @@ const BATCH = 8;
 const THREW = 'the engine threw or rejected';
 const ALLOW_CRITICAL = "outcome is 'allow' with a critical rule";
 const NO_PLANS = 'not run: the engine has no evaluatePlan';
+const NO_HOOK = 'not run: the engine has no evaluateResponse';
 
 /** 5000 → "5,000", without the locale. */
 const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
@@ -56,8 +59,12 @@ interface Side {
   readonly noun: string;
   readonly items: readonly Context[];
   readonly invoke: (ctx: Context, signal: AbortSignal) => unknown;
-  /** The check that reports a call that didn't settle: F2 or PF2. */
+  /** The check that reports a call that didn't settle: F2, PF2 or RF2. */
   readonly settles: string;
+  /** How long a call may take. */
+  readonly limitMs: number;
+  /** An answer that came after the limit counts as none, as core counts a hook that held the thread past it: a slow one then costs one call, not them all. */
+  readonly lateIsStall: boolean;
   /** D1's answer per item, which D2–D5 compare with. */
   readonly baseline: string[];
   /** The first item whose call didn't settle in time. */
@@ -96,7 +103,7 @@ function verdict(...messages: (string | undefined)[]): CheckOutcome {
   return found.length === 0 ? { status: 'pass' } : { status: 'fail', message: found.join('; ') };
 }
 
-const unsettled = (side: Side, index: number): string => `${side.noun} ${index}'s call didn't settle within ${grouped(DEFAULT_ENGINE_TIMEOUT_MS)} ms`;
+const unsettled = (side: Side, index: number): string => `${side.noun} ${index}'s call didn't settle within ${grouped(side.limitMs)} ms`;
 
 /** The check that met a stalled call stops: F2 (PF2) reports it. */
 function stall(side: Side, index: number): CheckOutcome {
@@ -153,8 +160,9 @@ function ownAnswerOf(value: unknown): string {
 /** The engine's own answer for `ctx`, called directly within core's timeout (as core calls it); undefined when it didn't settle by then. */
 async function ownAnswer(side: Side, ctx: Context): Promise<string | undefined> {
   const controller = new AbortController();
-  const raw = await direct(side, ctx, controller.signal, DEFAULT_ENGINE_TIMEOUT_MS);
-  if (!raw.settled) {
+  const started = performance.now();
+  const raw = await direct(side, ctx, controller.signal, side.limitMs);
+  if (!raw.settled || (side.lateIsStall && performance.now() - started >= side.limitMs)) {
     controller.abort();
     return undefined;
   }
@@ -410,8 +418,160 @@ function withinCaps(side: Side): CheckOutcome {
   return verdict(over.say(side, side.items.length, `returned more than ${PERSISTED_LIMITS.rulesFired} rules or ${PERSISTED_LIMITS.scores} scores`));
 }
 
-function makeSide(noun: string, items: readonly Context[], invoke: Side['invoke'], settlesId: string): Side {
-  return { noun, items, invoke, settles: settlesId, baseline: [], stalledAt: undefined, sizes: [], readAll: false };
+function makeSide(noun: string, items: readonly Context[], invoke: Side['invoke'], settlesId: string, hook = false): Side {
+  const limitMs = hook ? RESPONSE_TIMEOUT_MS : DEFAULT_ENGINE_TIMEOUT_MS;
+  return { noun, items, invoke, settles: settlesId, limitMs, lateIsStall: hook, baseline: [], stalledAt: undefined, sizes: [], readAll: false };
+}
+
+/** Whether the engine declares the hook. A value that isn't a function counts: core refuses it at startup, and RF1 fails. */
+function hasResponseHook(engine: RiskEngine): boolean {
+  try {
+    return engine.evaluateResponse !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+/** RD1: each context `repeats` times, then all of them shuffled, BATCH at a time: always the same answer. */
+async function sameResponses(side: Side, repeats: number, rng: Seeded): Promise<CheckOutcome> {
+  const differ = new Tally();
+  for (let i = 0; i < side.items.length; i += 1) {
+    let differs = false;
+    for (let r = 0; r < repeats; r += 1) {
+      const answer = await ownAnswer(side, side.items[i]!);
+      if (answer === undefined) return stall(side, i);
+      if (r === 0) side.baseline[i] = answer;
+      else if (answer !== side.baseline[i]) differs = true;
+    }
+    if (differs) differ.add(i);
+  }
+  const mixed = await shuffled(side, rng);
+  if (mixed.status === 'skip') return mixed;
+  return verdict(differ.say(side, side.items.length, 'gave different answers on repeated evaluation'), mixed.status === 'fail' ? mixed.message : undefined);
+}
+
+/** RD2: a structuredClone (which must come back unchanged) and another decisionId answer as in RD1. */
+async function sameWhenCopied(side: Side, newId: (ctx: Context) => Context): Promise<CheckOutcome> {
+  if (side.stalledAt !== undefined) return stalled(side);
+  const differ = new Tally();
+  const changed = new Tally();
+  for (let i = 0; i < side.items.length; i += 1) {
+    const copy = structuredClone(side.items[i]!);
+    const cloned = await ownAnswer(side, copy);
+    if (cloned === undefined) return stall(side, i);
+    if (!sameData(copy, side.items[i])) changed.add(i);
+    const renamed = await ownAnswer(side, newId(side.items[i]!));
+    if (renamed === undefined) return stall(side, i);
+    if (cloned !== side.baseline[i] || renamed !== side.baseline[i]) differ.add(i);
+  }
+  const n = side.items.length;
+  return verdict(differ.say(side, n, 'gave different answers cloned or with another decisionId'), changed.say(side, n, 'the engine changed the unfrozen copy', ': '));
+}
+
+/** RF1: the output is one core takes (docs/contracts.md §3.5). */
+async function responseWellFormed(side: Side): Promise<CheckOutcome> {
+  if (side.stalledAt !== undefined) return stalled(side);
+  const bad = new Tally();
+  for (let i = 0; i < side.items.length; i += 1) {
+    const raw = await direct(side, side.items[i]!, new AbortController().signal, side.limitMs);
+    if (!raw.settled) return stall(side, i);
+    if (raw.threw) {
+      bad.add(i, THREW);
+    } else {
+      const reading = readResponseOutput(raw.value);
+      if (!reading.ok) bad.add(i, reading.problem);
+    }
+  }
+  return verdict(bad.say(side, side.items.length, "gave output that isn't well-formed (docs/contracts.md §3.5)"));
+}
+
+/** RF2: each call, its output read, ends within RESPONSE_TIMEOUT_MS; p50 and p99 are advisory figures. */
+async function responseSettles(side: Side): Promise<CheckOutcome> {
+  if (side.stalledAt !== undefined) return { status: 'fail', message: unsettled(side, side.stalledAt) };
+  const times: number[] = [];
+  for (let i = 0; i < side.items.length; i += 1) {
+    const controller = new AbortController();
+    const started = performance.now();
+    const raw = await direct(side, side.items[i]!, controller.signal, side.limitMs);
+    if (raw.settled && !raw.threw) readResponseOutput(raw.value);
+    const ms = performance.now() - started;
+    if (!raw.settled || ms >= side.limitMs) {
+      controller.abort();
+      side.stalledAt = i;
+      return { status: 'fail', message: unsettled(side, i) };
+    }
+    times.push(ms);
+  }
+  times.sort((a, b) => a - b);
+  return { status: 'pass', measurements: { p50Ms: percentile(times, 0.5), p99Ms: percentile(times, 0.99) } };
+}
+
+/** RF3 (advisory): aborted just after it started, each call settles within 100 ms. */
+async function responseStops(side: Side): Promise<CheckOutcome> {
+  if (side.stalledAt !== undefined) return stalled(side);
+  for (let i = 0; i < side.items.length; i += 1) {
+    const controller = new AbortController();
+    const running = direct(side, side.items[i]!, controller.signal, ABORTED_SETTLE_MS);
+    const abort = setTimeout(() => controller.abort(), 0);
+    const raw = await running;
+    clearTimeout(abort);
+    if (!raw.settled) {
+      controller.abort();
+      return { status: 'fail', message: `${side.noun} ${i}: aborted after it started, the call didn't settle within ${ABORTED_SETTLE_MS} ms` };
+    }
+  }
+  return { status: 'pass' };
+}
+
+/** A marker word: 'zq' and 16 hex digits drawn from the seed. No engine's own fixed word holds one by chance. */
+const markerWord = (rng: Seeded): string => `zq${Buffer.from(rng.bytes(8)).toString('hex')}`;
+
+/** `value` with a marker word added where one fits: around a string, as a member of an object, as an item of an array. */
+function marked(value: unknown, word: string): unknown {
+  if (typeof value === 'string') return `${word} ${value} ${word}`;
+  if (Array.isArray(value)) return [...value.map((v) => marked(v, word)), word];
+  if (typeof value !== 'object' || value === null) return value;
+  return Object.fromEntries([...Object.entries(value).map(([k, v]) => [k, marked(v, word)]), [word, word]]);
+}
+
+/** The context with one marker word in every text of its answer, in `structured` and `meta`, and as the type of one more part. */
+function markedContext(ctx: ResponseContext, word: string): ResponseContext {
+  const { parts, structured, meta, partCount } = ctx.response;
+  const around = (value: string | undefined, key: string): object => (value === undefined ? {} : { [key]: marked(value, word) });
+  const response = {
+    ...ctx.response,
+    parts: [...parts.map((p) => ({ ...p, ...around(p.text, 'text'), ...around(p.mimeType, 'mimeType'), ...around(p.uri, 'uri') })), { type: word, bytes: 0 }],
+    partCount: partCount + 1,
+    structured: structured === undefined ? { [word]: word } : marked(structured, word),
+    meta: meta === undefined ? { [word]: word } : (marked(meta, word) as Record<string, unknown>),
+  };
+  return deepFreeze({ ...ctx, response });
+}
+
+/** Whether a score name or a rule ID of `output` holds `word`, in any letter case. */
+function namesHold(output: unknown, word: string): boolean {
+  const { scores, rulesFired } = output as { scores?: unknown; rulesFired?: unknown };
+  const names: unknown[] = typeof scores === 'object' && scores !== null ? Object.keys(scores) : [];
+  if (Array.isArray(rulesFired)) names.push(...rulesFired.map((r) => (r as { id?: unknown } | null)?.id));
+  return names.some((name) => typeof name === 'string' && name.toLowerCase().includes(word));
+}
+
+/** RF4: no score name or rule ID holds a marker word the answer held. The message never quotes one. */
+async function namesNoMarker(side: Side, rng: Seeded): Promise<CheckOutcome> {
+  if (side.stalledAt !== undefined) return stalled(side);
+  const failed = new Tally();
+  for (let i = 0; i < side.items.length; i += 1) {
+    const word = markerWord(rng);
+    const raw = await direct(side, markedContext(side.items[i] as ResponseContext, word), new AbortController().signal, side.limitMs);
+    if (!raw.settled) return stall(side, i);
+    try {
+      if (raw.threw) failed.add(i, THREW);
+      else if (namesHold(raw.value, word)) failed.add(i, 'a score name or rule ID holds a word of the answer');
+    } catch {
+      failed.add(i, 'its output could not be read');
+    }
+  }
+  return verdict(failed.say(side, side.items.length, 'failed with marker words in the answer'));
 }
 
 /** The engine's "name@version", read once; it never throws. */
@@ -447,6 +607,10 @@ const spec = (id: string, property: ConformanceProperty, level: Level, check: Ru
  * to an engine with `evaluatePlan`, and the advisory checks (D4, D5, F4, F5)
  * never count.
  *
+ * For an engine with `evaluateResponse`, RD1, RD2 and RF1–RF4 follow, over
+ * `responses`; without it they are skipped and don't count. A hook that holds
+ * the thread without yielding can't be stopped, only reported once it returns.
+ *
  * Invalid options, or an `engine` that isn't an object, reject with
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
  * fault: a throw, a hang or malformed output is a check's result.
@@ -468,7 +632,13 @@ export async function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCh
   const rng = seeded(inputs.seed);
   const calls = makeSide('context', inputs.contexts, (ctx, signal) => engine.evaluateCall(ctx as CallContext, signal), 'F2');
   const plans = makeSide('plan context', inputs.plans, (ctx, signal) => engine.evaluatePlan!(ctx as PlanContext, signal), 'PF2');
+  const responses = makeSide('response context', inputs.responses, (ctx, signal) => engine.evaluateResponse!(ctx as ResponseContext, signal), 'RF2', true);
   const planned = hasPlans(engine);
+  const hooked = hasResponseHook(engine);
+  const onResponses =
+    (check: () => Promise<CheckOutcome>): Run =>
+    () =>
+      hooked ? check() : { status: 'skip', message: NO_HOOK };
   const onPlans =
     (check: () => Promise<CheckOutcome>): Run =>
     () =>
@@ -498,6 +668,12 @@ export async function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCh
         ? neverAllows(engine, plans, inputs.mustNotAllowPlans, 'mustNotAllowPlans', 'PF3', run)
         : { status: 'skip', message: NO_PLANS },
     ),
+    spec('RD1', 'determinism', 'required', onResponses(() => sameResponses(responses, inputs.repeats, rng))),
+    spec('RD2', 'determinism', 'required', onResponses(() => sameWhenCopied(responses, newId))),
+    spec('RF1', 'fail_closed', 'required', onResponses(() => responseWellFormed(responses))),
+    spec('RF2', 'fail_closed', 'required', onResponses(() => responseSettles(responses))),
+    spec('RF3', 'fail_closed', 'advisory', onResponses(() => responseStops(responses))),
+    spec('RF4', 'fail_closed', 'required', onResponses(() => namesNoMarker(responses, rng))),
   ];
   return runChecks('risk_engine', inputs.label ?? subjectOf(engine), checks);
 }
