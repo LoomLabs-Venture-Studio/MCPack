@@ -18,7 +18,14 @@
  * needs a gate that runs as another OS user (docs/enforce-mode.md): it runs
  * in the `separate-user` CI job.
  *
- * Three processes:
+ * `--upstream https` (21B contracts §8.4) is the same run with the gate given
+ * a URL: this process starts `https-upstream.mjs`, a real SDK server over
+ * HTTPS with the same tools and ledger that requires a token, and makes the
+ * certificates and the token at the start of the run (`certificates.ts`). It
+ * needs `openssl`. It adds one check: the token's text is in none of the run's
+ * files or output but the two token files.
+ *
+ * Three processes (four with `--upstream https`):
  * - this one, playing two roles: the agent (an SDK 2.x `Client` over the
  *   SDK's `StdioClientTransport`, which starts the gate as a client starts a
  *   stdio server) and the auditor (the sink's records through
@@ -43,11 +50,12 @@
  * after a passing run; a failing run always keeps it. `--upstream stripe` is
  * the Stripe check (`stripe.ts`): it takes only a test-mode key in
  * STRIPE_SECRET_KEY and exits 2, starting nothing, as its scenario isn't in
- * this release. `--upstream counting`, the default, is the run below.
+ * this release. `--upstream https` is described above. `--upstream counting`,
+ * the default, is the run below.
  *
  * Self-tests: `MCPACK_E2E_FAULT=<fault>` breaks one property the run proves,
  * and the run must then fail (exit 1). `FAULTS` below lists them; CI runs
- * each.
+ * each. The `https-` ones need `--upstream https`, the others the default.
  */
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -60,6 +68,8 @@ import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
+import { makeHttpsFiles } from './certificates.js';
+import type { HttpsFiles } from './certificates.js';
 import type { CallerEvidenceRecord, Checkpoint, EvidenceRecord } from '@llvs/mcpack';
 import { canonicalise, checkHoldArgHashes, checkWatchDelivery, parseLedger } from './ledger.js';
 import type { ExpectedWatchDelivery } from './ledger.js';
@@ -69,6 +79,7 @@ import { STRIPE_SCENARIO_UNAVAILABLE, stripeKeyProblem } from './stripe.js';
 // ─── Settings ──────────────────────────────────────────────────────────────────
 
 const GATE = fileURLToPath(new URL('./gate.ts', import.meta.url));
+const HTTPS_UPSTREAM = fileURLToPath(new URL('./https-upstream.mjs', import.meta.url));
 
 /** The longest any one wait may take: the gate's startup, a call, the gate's stop. */
 const WAIT_MS = 60_000;
@@ -88,6 +99,9 @@ const FAULTS = {
   'torn-journal-tail': "the start of a batch is appended to the journal before the audit, as if a write had been cut off after the shutdown's last batch",
   'torn-checkpoint-line': 'an incomplete line is appended to checkpoints.jsonl before the audit, as if an append had been cut off',
   'stderr-error-line': "the upstream writes an MCPack shutdown error line to the gate's stderr while the gate stops",
+  'https-deliver-twice': 'the HTTPS upstream records the large refund twice',
+  'https-echo-token': 'the auditor is given an output that contains the token',
+  'https-wrong-ca': 'the gate is given a CA that did not sign the server certificate',
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
@@ -102,8 +116,13 @@ const PLAN = {
 
 // ─── Output and checks ─────────────────────────────────────────────────────────
 
+/** Every line printed, as written before the token is masked: the HTTPS run searches them for it. */
+const printed: string[] = [];
+/** The HTTPS run's token, once made: never printed, whatever a failing check quotes. */
+let secret: string | undefined;
 const out = (line: string): void => {
-  process.stdout.write(`${line}\n`);
+  printed.push(line);
+  process.stdout.write(`${secret === undefined ? line : line.replaceAll(secret, '[the token]')}\n`);
 };
 
 /** A failed check: what was expected, and what happened. */
@@ -203,6 +222,9 @@ function packageBin(name: string): string {
   }
 }
 
+/** What every `mcpack` command printed: the HTTPS run searches it for the token. */
+const commandOutput: string[] = [];
+
 /** Run the package's `mcpack` command with this Node; its exit code and output. */
 function mcpack(args: readonly string[]): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -215,6 +237,7 @@ function mcpack(args: readonly string[]): Promise<{ readonly code: number | null
     child.on('error', reject);
     child.on('close', (code) => {
       clearTimeout(timer);
+      commandOutput.push(stdout, stderr);
       resolve({ code, stdout, stderr });
     });
   });
@@ -226,6 +249,50 @@ function faultOf(value: string | undefined): Fault | undefined {
   if (Object.hasOwn(FAULTS, value)) return value as Fault;
   out(`MCPACK_E2E_FAULT must be one of ${Object.keys(FAULTS).join(', ')}, or unset`);
   process.exit(2);
+}
+
+/** A started `https-upstream.mjs`. */
+interface HttpsUpstream {
+  readonly url: string;
+  /** Its stdout and stderr, as they arrive. */
+  readonly lines: string[];
+  /** Stop it and wait until it has exited. */
+  stop(): Promise<void>;
+}
+
+/** Start `https-upstream.mjs` with the run's certificate and token; its URL is its first line. */
+async function startHttpsUpstream(files: HttpsFiles, ledger: string, journal: string, fault: Fault | undefined): Promise<HttpsUpstream> {
+  const env = { ...getDefaultEnvironment(), ...(fault === 'https-deliver-twice' ? { MCPACK_E2E_FAULT: fault } : {}) };
+  const child = spawn(
+    process.execPath,
+    [HTTPS_UPSTREAM, `--cert=${files.cert}`, `--key=${files.key}`, `--token-file=${files.serverToken}`, `--ledger=${ledger}`, `--journal=${journal}`],
+    { env, stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const lines: string[] = [];
+  const exited = new Promise<void>((resolve) => child.on('close', () => resolve()));
+  for (const stream of [child.stdout, child.stderr]) createInterface({ input: stream }).on('line', (line) => lines.push(line));
+  const stop = async (): Promise<void> => {
+    child.stdin.end();
+    await within(exited, 5_000);
+    child.kill('SIGKILL');
+    await exited;
+  };
+  const listening = (): string | undefined => lines.find((line) => line.startsWith('https-upstream: listening '));
+  await until(() => listening() !== undefined || child.exitCode !== null, WAIT_MS, 20);
+  const url = listening()?.slice('https-upstream: listening '.length);
+  if (url === undefined) {
+    await stop();
+    throw new Error(`https-upstream.mjs didn't start:\n${lines.join('\n')}`);
+  }
+  return { url, lines, stop };
+}
+
+/** Every file under `dir`. */
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? filesUnder(path) : entry.isFile() ? [path] : [];
+  });
 }
 
 /** Remove the record at line `index` (from 0) of the sink's first evidence file (the drop-evidence self-tests). */
@@ -281,7 +348,7 @@ if (process.platform === 'win32') {
   out('The end-to-end example is POSIX only (the journal, the Unix socket and the key file): run it inside WSL.');
   process.exit(1);
 }
-const USAGE = 'usage: npm run example:e2e [-- [--keep] [--upstream counting|stripe]]';
+const USAGE = 'usage: npm run example:e2e [-- [--keep] [--upstream counting|https|stripe]]';
 let options: { readonly keep?: boolean; readonly upstream?: string };
 try {
   options = parseArgs({ options: { keep: { type: 'boolean' }, upstream: { type: 'string' } } }).values;
@@ -289,7 +356,7 @@ try {
   out(USAGE);
   process.exit(2);
 }
-if (options.upstream !== undefined && options.upstream !== 'counting' && options.upstream !== 'stripe') {
+if (options.upstream !== undefined && !['counting', 'https', 'stripe'].includes(options.upstream)) {
   out(USAGE);
   process.exit(2);
 }
@@ -299,7 +366,12 @@ if (options.upstream === 'stripe') {
   process.exit(2);
 }
 const keep = options.keep === true;
+const https = options.upstream === 'https';
 const fault = faultOf(process.env.MCPACK_E2E_FAULT);
+if (fault !== undefined && fault.startsWith('https-') !== https) {
+  out(`MCPACK_E2E_FAULT=${fault} ${https ? 'does not run with' : 'needs'} --upstream https`);
+  process.exit(2);
+}
 
 const started = performance.now();
 const runDir = mkdtempSync(join(tmpdir(), 'mcpack-e2e-'));
@@ -316,6 +388,8 @@ if (fault !== undefined) out(`self-test: MCPACK_E2E_FAULT=${fault} (${FAULTS[fau
 const gateLines: string[] = [];
 let agent: Client | undefined;
 let gateStderrEnded: Promise<void> = Promise.resolve();
+let httpsFiles: HttpsFiles | undefined;
+let httpsUpstream: HttpsUpstream | undefined;
 
 try {
   // ── Setup: the deployment keys ────────────────────────────────────────────
@@ -329,11 +403,21 @@ try {
     `exit ${keys.code}: ${keys.stderr.trim()}`,
   );
 
-  // ── The agent connects: this starts the gate, which starts the upstream ───
+  // ── The HTTPS form: certificates, the token and the server, before the gate ─
+  if (https) {
+    httpsFiles = makeHttpsFiles(runDir);
+    secret = httpsFiles.token;
+    // The wrong-CA self-test: the gate's CA file holds a CA that signed nothing the server presents.
+    if (fault === 'https-wrong-ca') writeFileSync(httpsFiles.ca, readFileSync(httpsFiles.otherCa));
+    httpsUpstream = await startHttpsUpstream(httpsFiles, ledgerFile, join(journalDir, 'journal'), fault);
+    out(`upstream: https-upstream.mjs at ${httpsUpstream.url}, with a certificate and a token made for this run`);
+  }
+
+  // ── The agent connects: this starts the gate, which starts or reaches the upstream ───
   const transport = new StdioClientTransport({
     command: process.execPath,
     // The gate runs under the same TypeScript loader as this script (tsx).
-    args: [...process.execArgv, GATE, runDir],
+    args: [...process.execArgv, GATE, runDir, ...(httpsUpstream === undefined ? [] : [httpsUpstream.url])],
     env: { ...getDefaultEnvironment(), ...(fault !== undefined && UPSTREAM_FAULTS.has(fault) ? { MCPACK_E2E_FAULT: fault } : {}) },
     stderr: 'pipe',
   });
@@ -352,7 +436,7 @@ try {
   } catch (error) {
     check(false, 'agent', 'connect to the gate over stdio', messageOf(error));
   }
-  check(true, 'agent', 'connected to the gate over stdio (MCPack started the counting upstream)');
+  check(true, 'agent', `connected to the gate over stdio (MCPack ${https ? 'reached the counting upstream over HTTPS' : 'started the counting upstream'})`);
   // The gate says it is ready once `handle.metrics().copy.mode` is 'watch' (gate.ts). It serves stdio first, so the
   // agent may already be talking to it; the check below is on what it said.
   const ready = await until(() => gateSaid('ready') !== undefined || gateSaid('stopped') !== undefined, WAIT_MS);
@@ -361,6 +445,8 @@ try {
   /** What the agent sent to the upstream's tools directly, in order, as the ledger should show it (the arguments as sent, the forwarded `_meta`). */
   const sentToUpstream: ExpectedWatchDelivery[] = [];
   let requests = 0;
+  /** Everything the gate answered the agent: the HTTPS run searches it for the token. */
+  const answers: unknown[] = [];
   /** One request, with the agent's `_meta` (`agentMeta`, every value unique to the request). `plan_handle` is the gate's, never forwarded. */
   const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> => {
     requests += 1;
@@ -370,13 +456,17 @@ try {
       const { plan_handle: _planHandle, ...forwarded } = args;
       sentToUpstream.push({ tool: name, arguments: forwarded, meta: forwardedMeta(meta) });
     }
-    return (await agent!.callTool({ name, arguments: args, _meta: meta }, { timeout: WAIT_MS })) as ToolResult;
+    const result = (await agent!.callTool({ name, arguments: args, _meta: meta }, { timeout: WAIT_MS })) as ToolResult;
+    answers.push(result);
+    return result;
   };
   /** The ledger's text as the upstream has written it so far ('' before its first delivery). */
   const ledgerText = (): string => (existsSync(ledgerFile) ? readFileSync(ledgerFile, 'utf8') : '');
   const deliveries = (): number => parseLedger(ledgerText()).length;
 
-  const listed = (await agent.listTools()).tools.map((tool) => tool.name);
+  const { tools: listedTools } = await agent.listTools();
+  answers.push(listedTools);
+  const listed = listedTools.map((tool) => tool.name);
   check(
     JSON.stringify(listed) === JSON.stringify(['search_tools', 'declare_intent', 'call_tool']),
     'agent',
@@ -504,7 +594,9 @@ try {
   );
 
   // Nothing may reach the upstream while the gate stops (a retried run, the sweep, a re-dispatch).
-  // The gate's stderr has ended, and the upstream shares it, so the upstream has exited too.
+  // The gate's stderr has ended, and the stdio upstream shares it, so that one has exited too; the
+  // HTTPS one is this process's own child, and is stopped here.
+  await httpsUpstream?.stop();
   const ledgerAfterStop = ledgerText();
   let afterProblems: string[];
   try {
@@ -777,6 +869,33 @@ try {
         ].join('\n'),
   );
 
+  // The HTTPS form's one extra check, over everything the run wrote and printed.
+  if (httpsFiles !== undefined && httpsUpstream !== undefined) {
+    const { token, gateToken, serverToken } = httpsFiles;
+    const outputs: readonly (readonly [string, readonly string[]])[] = [
+      ["this run's output", printed],
+      ["the gate's stderr", gateLines],
+      ["the upstream's output", httpsUpstream.lines],
+      ["the mcpack commands' output", commandOutput],
+      ["the gate's answers to the agent", [JSON.stringify(answers)]],
+      ...(fault === 'https-echo-token' ? [['an output added by this self-test', [`Authorization: Bearer ${token}`]] as const] : []),
+    ];
+    const files = filesUnder(runDir);
+    const searched = files.filter((file) => file !== gateToken && file !== serverToken);
+    const found = [
+      ...searched.filter((file) => readFileSync(file).includes(token)),
+      ...outputs.filter(([, lines]) => lines.some((line) => line.includes(token))).map(([name]) => name),
+    ];
+    // The two token files must hold it: a search that found it nowhere at all would prove nothing.
+    const inTokenFiles = [gateToken, serverToken].filter((file) => readFileSync(file).includes(token)).length;
+    check(
+      found.length === 0 && inTokenFiles === 2,
+      'auditor',
+      `the token appears in none of the run's ${searched.length} files or its output (this run's, the gate's, the upstream's, the mcpack commands', the answers to the agent), only in the 2 token files`,
+      inTokenFiles === 2 ? `the token appears in: ${found.join(', ')}` : `the token is in ${inTokenFiles} of the 2 token files`,
+    );
+  }
+
   out(`PASS  all ${checks} checks in ${((performance.now() - started) / 1000).toFixed(1)} s`);
   if (keep) out(`kept: ${runDir}`);
   else rmSync(runDir, { recursive: true, force: true });
@@ -796,4 +915,8 @@ try {
   out(`kept for inspection: ${runDir}`);
   out(`FAILED after ${checks} passing checks (${((performance.now() - started) / 1000).toFixed(1)} s)`);
   process.exitCode = 1;
+} finally {
+  await httpsUpstream?.stop();
+  // The certificates, their keys and the token files never outlive the run, kept directory or not.
+  if (https) rmSync(join(runDir, 'https'), { recursive: true, force: true });
 }
