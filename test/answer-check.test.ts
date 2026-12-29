@@ -160,12 +160,19 @@ const stdio = async () => {
 };
 
 describe('one person, data read, then another call: each mode of a server, enforce and watch', () => {
+  /** How far the system clock is put ahead: a tool that takes its time. */
+  let ahead = 0;
   it.each([
     ['build', async () => build(HANDLERS), 'ok'],
     ['wrap', () => wrapped(HANDLERS), 'ok'],
     ['HTTP upstream', () => remote(), 'ok'],
     ['stdio upstream', stdio, 'echo'],
+    // A run whose answer repeated MCPack's credential: its own fixed text is stored, and nothing of it is checked.
+    ['HTTP upstream, a withheld answer', () => remote({ echoes: (x) => ((ahead += 120_000), FAULTS['echoes']!(x)) }), 'echoes'],
   ] as const)('%s', { timeout: 30_000 }, async (_name, start, name) => {
+    const checks = name === 'echoes' ? 0 : 1;
+    const { now } = Date;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
     for (const mode of ['enforce', 'watch'] as const) {
       const { engine, seen } = detector();
       const parts = await start();
@@ -174,17 +181,24 @@ describe('one person, data read, then another call: each mode of a server, enfor
       const first = JSON.stringify(await d.call(name));
       const second = await d.call(name);
       if (mode === 'watch') {
-        expect([JSON.stringify(second), seen.length]).toEqual([first, 2]);
+        expect([JSON.stringify(second), seen.length]).toEqual([first, 2 * checks]);
         expect((await d.values<CallerEvidenceRecord>('evidence/')).flatMap(({ wouldBe }) => wouldBe ?? [])).toEqual([{ outcome: 'hold', stage: 'rules' }]);
         continue;
       }
       const { hold_id: id, status } = JSON.parse(textOf(second)) as { hold_id: string; status: string };
-      expect([status, seen.length]).toEqual(['held', 1]);
+      expect([status, seen.length]).toEqual(['held', checks]);
       const { statementDigest } = (await d.values<CallHoldRecord>('hold/')).find(({ kind }) => kind === 'call')!;
       expect(await d.gate.approvals.decide(separateApprover(), id, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
       await d.gate.runsIdle();
+      const joined = (await d.session())!.lastActivity;
       const handedOut = textOf(await d.call(name, { hold_id: id }));
-      expect(seen).toHaveLength(2);
+      expect(seen).toHaveLength(2 * checks);
+      if (checks === 0) {
+        expect(handedOut).toBe(WITHHELD_TEXT);
+        // Its tool joined before it ran; the text that came two minutes later joined nothing.
+        expect(joined).toBeLessThan(Date.now() - 60_000);
+        continue;
+      }
       expect(seen[1]).toMatchObject({ response: { parts: [{ text: handedOut }] }, session: { dataClasses: ['customer'] } });
       expect((await d.completed()).map(({ scores, rulesFired }) => [scores, rulesFired.at(-1)])).toEqual([[{ pii: 0.5 }, 'd.pii'], [{ pii: 0.5 }, 'd.pii']]);
     }

@@ -129,20 +129,23 @@ const newGate = async (options?: Options) => gateOn(deployment(cleanups), option
 
 describe("RH-2: a run's answer is checked once, when it will be stored for collection", () => {
   it('a success: before it is sealed, with check 7\'s context and the session of now; its record has what was found; handing it out checks nothing', async () => {
-    const g = await newGate();
-    await g.call('pay');
     const answer = answerOf('Ann') as { content: { text: string }[] };
-    // A handler that keeps its answer and changes it once it was checked.
+    // The tool's code keeps its answer and changes it while it is checked.
+    const g = await newGate({ hook: ({ tool }) => (tool.name === 'read_crm' && (answer.content[0]!.text = 'changed'), FOUND) });
+    await g.call('pay');
     g.checked.length = 0;
-    g.answers(() => (setTimeout(() => (answer.content[0]!.text = 'changed'), 0), answer as never));
+    g.answers(() => answer as never);
     const id = await g.ran('read_crm', 'completed');
     expect(g.checked).toHaveLength(1);
     const [ctx] = g.checked;
     expect(ctx).toMatchObject({ tool: { name: 'read_crm' }, args: { q: 'hold' }, session: { tools: ['pay', 'read_crm'], dataClasses: ['customer', 'money'], scores: { injection: 0.9 } } });
-    const shown = (ctx!.response.parts[0] as { text?: string }).text;
+    expect(ctx!.response.parts[0]).toMatchObject({ text: 'Ann' });
     expect((await g.records('completed', 'read_crm')).at(-1)).toMatchObject({ rulesFired: ['hold.completed', 'd.injection'], scores: { injection: 0.9 } });
-    expect((await g.call('read_crm', { hold_id: id })).text).toBe(shown);
+    expect((await g.call('read_crm', { hold_id: id })).text).toBe('Ann');
     expect(g.checked).toHaveLength(1);
+    const events: string[] = [];
+    for await (const [, { value }] of g.copy.store.scan('outbox/')) events.push((value as { type: string }).type);
+    expect(events.sort()).toEqual(['hold.completed', 'hold.created', 'hold.decided']);
     expect(g.gate.responseMetrics!()).toEqual({ checked: 2, unscreened: 0, withheldFailed: 0, withheldSlow: 0 });
   });
 
@@ -153,12 +156,14 @@ describe("RH-2: a run's answer is checked once, when it will be stored for colle
     ['one that was never sent', 'read_crm', () => httpUpstreamFailure('read_crm', new UpstreamNotSentError('unreachable'), false)!, 'failed', false],
     ['no answer in time', 'read_crm', () => new Promise<never>(() => undefined), 'failed', false],
   ] as const)('%s', async (_name, tool, answer, status, checks) => {
-    const g = await newGate();
-    g.answers(answer as never);
+    const d = deployment(cleanups);
+    const g = await gateOn(d);
+    const started = d.time.now;
+    g.answers(() => ((d.time.now += 2 * 60_000), answer() as never));
     await g.ran(tool, status);
     expect(g.checked).toHaveLength(checks ? 1 : 0);
-    // The tool had joined before it ran; only a checked answer adds its scores.
-    expect(await g.session()).toMatchObject({ tools: [tool], scores: checks ? { injection: 0.9 } : {}, unscreened: {} });
+    // The tool had joined before it ran; only an answer that can be collected adds anything after that.
+    expect(await g.session()).toMatchObject({ tools: [tool], scores: checks ? { injection: 0.9 } : {}, unscreened: {}, lastActivity: checks ? d.time.now : started });
   });
 
   it.each([
@@ -213,7 +218,10 @@ describe("RH-2: a run's answer is checked once, when it will be stored for colle
     await h.approve(id);
     await until(() => h.checked.length).toBe(1);
     h.gate.endChecks();
-    await until(() => h.status(id)).toBe('completed');
+    // Shutdown waits for this before the journal closes.
+    await h.gate.checksSettled();
+    expect(await h.records('completed', 'read_crm')).toHaveLength(1);
+    expect(await h.status(id)).toBe('completed');
     expect(await h.session()).toMatchObject({ unscreened: { response_timeout: expect.any(Number) } });
   });
 });
@@ -329,20 +337,21 @@ describe('SS-4 and SS-5: an approved answer is handed out once it and its sessio
     await until(async () => (await g.call('read_crm', { hold_id: id })).text).toBe('read_crm data');
   });
 
-  it('a hand-out that loses to another change of the session is made again, 64 times at most', async () => {
+  it('a hand-out that loses to a change of the hold or the session is made again, 64 times at most', async () => {
     const d = deployment(cleanups);
     const g = await gateOn(d);
     const id = await g.ran('read_crm', 'completed');
     d.time.now += 2 * 60_000;
     const session = (await g.session())!;
-    let left = 1;
+    const hold = await g.hold(id);
+    let left = 2;
     let tries = 0;
     g.copy.beforeBatch(async (batch, commit) => {
       if (!Object.keys(batch.put).some((k) => k.endsWith('/denied'))) return;
       tries += 1;
-      if ((left -= 1) >= 0) await commit({ put: { [d.sessionKey]: session } });
+      if ((left -= 1) >= 0) await commit({ put: tries === 1 ? { [holdKeyOf(keys.content, id)]: hold } : { [d.sessionKey]: session } });
     });
-    expect([(await g.call('read_crm', { hold_id: id })).text, tries]).toEqual(['read_crm data', 2]);
+    expect([(await g.call('read_crm', { hold_id: id })).text, tries]).toEqual(['read_crm data', 3]);
     d.time.now += 2 * 60_000;
     [left, tries] = [1_000, 0];
     expect((await g.call('read_crm', { hold_id: id })).text).toContain(RUNNING);
