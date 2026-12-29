@@ -15,6 +15,7 @@ import type { ToolBackend } from './backend.js';
 import type { CallContext, GateMode, PlanContext, Principal, ResponseContext } from './contracts.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import { MCPackEngine } from './core.js';
+import { jsonForDisplay } from './display.js';
 import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
 import type { StrictSchema } from './canonical.js';
 import { hasLoneSurrogate } from './canonical.js';
@@ -42,6 +43,8 @@ import type { EnforceCheckResult } from './enforce/check.js';
 import type { EnforceSnapshot } from './enforce/config.js';
 import type { EnforceIo } from './enforce/io.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
+import { ANSWER_WAIT_MS, createAnswers } from './transport/answers.js';
+import type { Answers } from './transport/answers.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
 import { configKeyProvider } from './keys/config-provider.js';
@@ -88,6 +91,7 @@ import { checkJournalFilesystem } from './journal/fs-check.js';
 import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
 import { createFileOps } from './journal/fileops.js';
 import type { RawFs } from './journal/fileops.js';
+import { HANDOVER_START_REFUSAL, handoverDrainLine, handoverHeld, watchHandover } from './journal/handover.js';
 import { openJournalLocks } from './journal/locks.js';
 import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
@@ -108,7 +112,7 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { dirname, join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
-import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen, fileSinkStartupCheck } from './evidence/file-sink.js';
+import { fileEvidenceSink, fileSinkDirectory, fileSinkReopen, fileSinkStartupCheck, onCheckpointDoubt } from './evidence/file-sink.js';
 import { EvidenceBuffer, RESERVE_FREE_BYTES, guardApprovals, isFencedBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
@@ -264,6 +268,8 @@ export interface JournalIo {
   readonly compaction?: DutyWork;
   /** 19-15: run the default compaction duty's timer (default true); tests tick it through {@link JournalSetup.compaction}. */
   readonly compactionTimers?: boolean;
+  /** The looks for a newer version (22-23): their interval and confirmation. */
+  readonly handover?: { readonly everyMs?: number; readonly confirmMs?: number };
   /** 19-15 (T-S3): runs before each closing batch of a startup switch; a throw stops the switch there. */
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   /** 19-15: items per closing batch (tests); default `CLOSE_BATCH_ITEMS`. */
@@ -602,7 +608,7 @@ export function assertUniqueToolNames(names: readonly string[]): void {
   const seen = new Set<string>();
   for (const name of names) {
     if (seen.has(name)) {
-      throw new Error(`MCPack: tool name ${JSON.stringify(name)} appears more than once. Tool names must be unique.`);
+      throw new Error(`MCPack: tool name ${jsonForDisplay(name)} appears more than once. Tool names must be unique.`);
     }
     seen.add(name);
   }
@@ -893,7 +899,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const eventSlot: HoldEventSlot = { store, destroyed: false };
   // The tool calls in flight are counted (19-08; 20-11a: with or without a journal), so a copy that drains, or
   // shuts down, finishes them first.
-  const shutdown: ShutdownState = { listeners: new Set(), dispatched: createWorkCount() };
+  const shutdown: ShutdownState = { listeners: new Set(), dispatched: createWorkCount(), answers: createAnswers() };
   const backend: ToolBackend = Object.freeze({
     // Every argument goes on as given, the caller's forwarded `_meta` keys included (21A-21b).
     call: (...call: Parameters<ToolBackend['call']>) => {
@@ -1565,6 +1571,8 @@ interface ShutdownState {
   readonly listeners: Set<MCPackApproverListener>;
   /** Tool calls dispatched to the backend that haven't answered (19-08's count; 20-11a: with or without a journal). */
   readonly dispatched: WorkCount;
+  /** Every caller's answer that hasn't left this process (22-23). */
+  readonly answers: Answers;
 }
 
 /** Each assembled gate's shutdown state. */
@@ -1649,6 +1657,8 @@ async function step(c: ShutdownContext, what: string, run: () => unknown): Promi
  */
 function stopTakingWork(c: ShutdownContext): Promise<void>[] {
   c.gate.startClosing();
+  // 22-23: a copy that closes already leaves; a drain would end the process under its caller.
+  c.journalSlot?.endHandoverWatch?.();
   c.eventSlot.destroyed = true;
   const stops: Promise<void>[] = [];
   const begin = (what: string, stop: () => Promise<unknown> | undefined): void => {
@@ -1753,7 +1763,8 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   // Step 1: at once.
   const stops = stopTakingWork(c);
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
-  if (timeoutMs > 0) await step(c, 'waiting for the work in flight', () => within(runsBy, workIdle(c)));
+  let idle = false;
+  if (timeoutMs > 0) await step(c, 'waiting for the work in flight', async () => void (idle = await within(runsBy, workIdle(c))));
   // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink. The
   // final drain owns its deadline (20-RV-4): it sends until then, and commits the position of a write the sink
   // acknowledged before it, even a moment after; the shutdown waits for it until start + D at most.
@@ -1798,6 +1809,15 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
     late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);
+  // Step 9 (22-23): the answers made leave the process, until start + D, and no longer than a caller that doesn't read is
+  // waited for. Last, so that no reader keeps the journal's locks from the next copy. A tool still running past step 2's
+  // deadline has no answer to wait for; what the closes settled (a decision's batch) is being written one turn later.
+  if (timeoutMs > 0) {
+    if (!idle) await new Promise<void>((resolve) => setImmediate(resolve));
+    await within(Math.min(endBy, performance.now() + ANSWER_WAIT_MS), c.shutdown.answers.left(!idle));
+  }
+  // A drain waits for them itself (startDrain).
+  if (slot?.draining === undefined) c.shutdown.answers.end();
 }
 
 // ─── The journal (19-07) ────────────────────────────────────────────────────────
@@ -1842,7 +1862,7 @@ export function drainingLine(newer: number, mine: number, runs: number): string 
   );
 }
 
-/** The rule a draining copy's refusals record (19-08): a higher generation decides now. @since v2.0 (Phase 19) */
+/** The rule a draining copy's refusals record (19-08): a higher generation, or a newer version (22-23), decides now. @since v2.0 (Phase 19) */
 export const SUPERSEDED_RULE = 'journal.superseded';
 
 /**
@@ -1912,8 +1932,10 @@ export interface JournalSlot {
   confirmationLogged?: boolean;
   /** 20-04: the attempt at {@link JournalSlot.confirmation} in flight: the duty's start and a send cycle share it. */
   confirmationWrite?: Promise<void>;
-  /** Set once a higher configuration generation was read (19-08): the copy drains, then exits. */
-  draining?: { readonly generation: number; readonly done: Promise<void> };
+  /** Set once a higher configuration generation was read (19-08), or a newer version takes the journal over (22-23): the copy drains, then exits. */
+  draining?: { readonly done: Promise<void> };
+  /** Ends this copy's looks for a newer version (22-23). */
+  endHandoverWatch?: () => void;
   /** Single duties (19-12): this copy's duties, the drain duty as the drain and its checkpoints see it, and the listener's. */
   duties?: Duties;
   drainDuty?: DutyHandle;
@@ -1971,6 +1993,7 @@ export function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: Ev
     clock,
     open: async () => real().open(),
     get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
+    getMany: async (keys: readonly string[], opts?: { readonly fresh?: boolean }) => real().getMany(keys, opts),
     commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => {
       // A draining copy (19-08) starts nothing new: what lets a call run or holds it, and every approver decision,
       // dead-letter action and token-taking plan refusal that writes state, is refused `superseded` (21A-04's fence).
@@ -2057,33 +2080,40 @@ export function legacyUnrecordedSwitchWarning(report: SwitchReport): string {
 
 async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
   if (!(await waitForLock(() => locks.tryShared('presence'), { timeoutMs: waitMs, stepMs: PRESENCE_RETRY_MS }))) {
-    throw new Error(PRESENCE_BUSY);
+    // 22-23: a newer version may have begun, and be alone by now, since this start looked.
+    throw new Error((await handoverHeld(locks)) ? HANDOVER_START_REFUSAL : PRESENCE_BUSY);
   }
 }
 
 /**
- * The generation drain (19-08; ADR-001 §4.7 item 10, T-M5): this copy read
- * a `writer` record with a higher configuration generation. From now on it
+ * The drain (19-08; ADR-001 §4.7 item 10, T-M5): this copy read a `writer`
+ * record with a higher configuration generation, or a newer version takes the
+ * journal over (22-23, `journal/handover.ts`). It never goes back, also when
+ * the newer version gives up. From now on it
  * takes no new gated call (generic refusal, rule {@link SUPERSEDED_RULE}),
  * writes nothing that lets a call run or holds it, and decides no approval or
- * dead-letter action (`journal_unavailable`). It logs §11.2's line, finishes
+ * dead-letter action (`journal_unavailable`). It logs `line`, given the runs in flight, finishes
  * the tool calls it already dispatched and every run on approval's outcome,
- * flushes and closes the journal, and exits ({@link SUPERSEDED_EXIT_CODE}):
+ * flushes and closes the journal, lets the callers read their answers (22-23), and exits ({@link SUPERSEDED_EXIT_CODE}):
  * two rulebooks must not decide side by side. A tool past its handler timeout
  * has its outcome (`uncertain`), so it holds the exit back only for the bound
  * its late answer gets (22-15).
  */
-function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, generation: number): void {
+function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, line: (runs: number) => string): void {
   if (slot.draining !== undefined) return;
+  slot.endHandoverWatch?.();
   // 19-12: a superseded copy gives up its duties at once (the listener among them); it takes none again.
   const resigning = slot.duties?.resign();
   const io = journal.io;
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
   // The tool calls the gate dispatched that haven't answered (19-08; counted with or without a journal since 20-11a).
-  const dispatched = SHUTDOWNS.get(assembled.gate)!.dispatched;
-  log(drainingLine(generation, assembled.manifest?.manifest.deployment.generation ?? 0, dispatched.count));
+  const { dispatched, answers } = SHUTDOWNS.get(assembled.gate)!;
+  log(line(dispatched.count));
+  const taken = assembled.gate.takenIdle();
   const done = (async (): Promise<void> => {
     try {
+      // 22-23: what the gate took before this moment is refused, or dispatched and answered.
+      await taken;
       // Every call and run has an outcome first: its tool's answer, or its handler timeout.
       while (assembled.gate.undecided() > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
       // Every outcome is on disk before the exit, a late answer's too, within a bound: a settlement the journal's lock
@@ -2095,17 +2125,21 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
       // bound (a duty stop still running then, such as a sink write that ignores its abort, isn't waited for longer).
       await within(performance.now() + journal.config.durableWaitTimeoutMs, resigning).catch(() => undefined);
       await assembled.handle.destroy({ timeoutMs: 0 });
+      // 22-23: the locks are free now, so the next copy goes on while the callers read. What was asked before this moment
+      // is answered or refused, and the answer has left this process, or its caller doesn't read.
+      await within(performance.now() + ANSWER_WAIT_MS, answers.left());
     } finally {
+      answers.end();
       (io.exit ?? ((code: number) => process.exit(code)))(SUPERSEDED_EXIT_CODE);
     }
   })();
-  slot.draining = { generation, done: done.catch(() => undefined) };
+  slot.draining = { done: done.catch(() => undefined) };
 }
 
 /**
  * Open the journal (19-03's startup order, then 19-07's): the filesystem
  * check (nothing is created on a refused one), the directory, the lock files,
- * the shared presence lock, the lock self-check, the fsync probe on the
+ * the look for a newer version that takes the journal over (22-23), the shared presence lock, the lock self-check, the fsync probe on the
  * store's own FileOps (an fsync error there fails the journal before
  * serving), then the store: recovery, the generation and fingerprint check,
  * and the `writer` record.
@@ -2124,6 +2158,8 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   const dir = await prepareJournalDir(config.dir, { fileOps });
   const locks = io.locks ?? (await openJournalLocks(dir, io.probe === undefined ? {} : { probe: io.probe }));
   slot.locks = locks;
+  // 22-23: before the presence lock, so that starts that are repeated for ever never keep the newer version waiting.
+  if (await handoverHeld(locks, io.handover?.confirmMs)) throw new Error(HANDOVER_START_REFUSAL);
   await takePresence(locks, io.presenceWaitMs);
   await (locks as { selfCheck?(): Promise<void> }).selfCheck?.();
   slot.probe = await probeFsync(dir, { fileOps, mode: config.fsyncProbe, ceilingMs: config.fsyncBudgetCeilingMs });
@@ -2163,7 +2199,8 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
       // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
       onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
-      onSuperseded: (generation) => startDrain(assembled, journal, slot, generation),
+      onSuperseded: (generation) =>
+        startDrain(assembled, journal, slot, (runs) => drainingLine(generation, manifest.manifest.deployment.generation, runs)),
       onGap: () => journal.evidence.buffer.countStartupGap(),
       ...(journal.io.flushStamps === undefined ? {} : { flushStamps: journal.io.flushStamps }),
       ...(log === undefined ? {} : { log }),
@@ -2237,8 +2274,10 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   );
   if (switching) {
     await store.writeWriterRecord();
-    // Alone no more: the exclusive presence lock becomes this copy's shared one.
+    // Alone no more: the exclusive presence lock becomes this copy's shared one. 22-23: a newer version may have waited for
+    // it since this start looked; it has `handover` first, so this look sees it, and the journal is left to it.
     locks.release('presence');
+    if (await handoverHeld(locks, io.handover?.confirmMs)) throw new Error(HANDOVER_START_REFUSAL);
     await takePresence(locks, io.presenceWaitMs);
   }
   slot.anchorAppended = anchor?.appended;
@@ -2501,6 +2540,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
   // A configured one is the sink itself (readEvidenceConfig returns it as it is; carry 22), so its reopen is on it.
   const reopen = fileSinkReopen(sink);
+  onCheckpointDoubt(sink, io.log ?? ((line: string) => console.error(line)));
   const drain = createEvidenceDrain({
     store,
     sink,
@@ -2717,8 +2757,26 @@ export async function startAssembled(
     });
   }
   // Single duties (19-12), once everything they run exists: a lone copy holds them all when this resolves.
-  if (journal !== undefined && journalSlot?.store !== undefined) await startDuties(assembled, journal, journalSlot, holdEventDelivery);
+  if (journal !== undefined && journalSlot?.store !== undefined) {
+    await startDuties(assembled, journal, journalSlot, holdEventDelivery);
+    lookForNewerVersion(assembled, journal, journalSlot);
+  }
   return Object.freeze({ ...assembled, keys, holdEventDelivery, fingerprint });
+}
+
+/**
+ * From here on this copy looks for a newer version that wants the journal (22-23; ADR-001 §4.7), whatever duties it
+ * holds and whatever state its journal is in: one that stopped writing keeps its locks until it exits, so it has to
+ * leave too. A copy that drains or closes already doesn't look.
+ */
+function lookForNewerVersion(assembled: Assembled, journal: JournalSetup, slot: JournalSlot): void {
+  if (slot.draining !== undefined || SHUTDOWNS.get(assembled.gate)?.promise !== undefined) return;
+  slot.endHandoverWatch = watchHandover({
+    locks: slot.locks!,
+    onHeld: () => startDrain(assembled, journal, slot, (runs) => handoverDrainLine(slot.store!.writerNumber, runs)),
+    log: EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line)),
+    ...journal.io.handover,
+  });
 }
 
 // ─── Single duties (19-12) ──────────────────────────────────────────────────────
@@ -2729,7 +2787,7 @@ export async function startAssembled(
  *
  * @since v2.0 (Phase 19)
  */
-export const SUPERSEDED_READ = 'MCPack: this copy is draining because a higher configuration generation started; it answers no more reads.';
+export const SUPERSEDED_READ = 'MCPack: this copy is draining because a higher configuration generation or a newer version of MCPack started; it answers no more reads.';
 
 /**
  * One listener per copy with a journal (19-12): the listener is a single duty.
@@ -3026,6 +3084,10 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
       const appends = Promise.allSettled([...(slot.checkpointAppends ?? [])]);
       if (reason === 'stopped') await appends;
       else if ((slot.checkpointAppends?.size ?? 0) > 0 && !(await within(by, appends))) say(DRAIN_CHECKPOINT_UNSETTLED_LINE);
+      // 22: once the lock is released, the file sink's files are another copy's to write to, so it forgets what it has
+      // still to undo there. Behind a call that didn't settle, it does so once that has.
+      const forgotten = fileSinkReopen(slot.sink)?.();
+      await (reason === 'stopped' ? forgotten : within(by, forgotten));
     },
   });
   // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).
@@ -3131,6 +3193,7 @@ class ConnectionStdioTransport extends MCPackStdioTransport {
  */
 export function servingSurface(assembled: Assembled): ServingSurface {
   const { gate, engine, runtime, identity, mode, stdio } = assembled;
+  const answers = SHUTDOWNS.get(gate)?.answers;
 
   const serveStdio = async (opts?: StdioServeOptions): Promise<{ close(): Promise<void> }> => {
     const streams = readOptions(opts, STDIO_SERVE_KEYS, 'serveStdio options');
@@ -3159,7 +3222,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       input,
       output,
       // A message the scan refuses is recorded as the stdio principal's tool-less denial (19-05; carry C6).
-      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason) },
+      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason), ...(answers === undefined ? {} : { answers }) },
       release,
     );
     if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.quotaKey, { pinned: true });
@@ -3202,6 +3265,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       scan: noopScan,
       // A body the scan refuses is recorded as the verified caller's tool-less denial (19-05; carry C6).
       onScanRefused: (principal, reason) => gate.scanRefused(principal, reason),
+      answers,
       allowedHosts: options.allowedHosts as readonly string[] | undefined,
       allowedOrigins: options.allowedOrigins as readonly string[] | undefined,
       maxBodyBytes: options.maxBodyBytes as number | undefined,
@@ -3256,6 +3320,9 @@ export function servingSurface(assembled: Assembled): ServingSurface {
         mode === 'enforce' && (assembled.journal === undefined || journalSocketPath(assembled.journal.config.dir) === undefined)
           ? APPROVER_SOCKET_UNDER_TMPDIR
           : undefined,
+      // 22-23: as long as a drain gives what is in flight.
+      answers,
+      answerBoundMs: ANSWER_WAIT_MS + (assembled.journal?.config.durableWaitTimeoutMs ?? 0),
     };
     // 20-11a (draft §5.1 step 1): a closing copy starts no listener; one that started meanwhile is closed.
     if (gate.isClosing()) throw new Error(LISTENER_AFTER_DESTROY);

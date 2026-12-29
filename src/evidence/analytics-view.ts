@@ -225,6 +225,7 @@ export function createAnalyticsView(maxEvents: number = ANALYTICS_VIEW_MAX_EVENT
       sharing: store.sharing,
       open: () => store.open(),
       get: (key, opts) => store.get(key, opts),
+      getMany: (keys, opts) => store.getMany(keys, opts),
       commit,
       scan: (prefix, opts) => store.scan(prefix, opts),
       close: () => store.close(),

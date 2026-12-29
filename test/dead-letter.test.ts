@@ -234,6 +234,7 @@ function around(memory: MemoryStateStore, before: (batch: CommitBatch) => Promis
     sharing: memory.sharing,
     clock: memory.clock,
     open: () => memory.open(),
+    getMany: memory.getMany,
     get: (k, o) => memory.get(k, o),
     scan: (p, o) => memory.scan(p, o),
     close: () => memory.close(),

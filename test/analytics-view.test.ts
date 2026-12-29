@@ -261,6 +261,7 @@ function fakeStore(answer: (opts: CommitOptions | undefined) => Promise<CommitRe
     durability: 'memory',
     sharing: 'process',
     open: async () => ({ records: 7 }) as never,
+    getMany: async () => [],
     get: async () => ({ version: 1, value: 'v' }) as never,
     commit: (batch, opts) => {
       commits.push({ batch, opts });

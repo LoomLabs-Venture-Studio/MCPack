@@ -169,6 +169,41 @@ export function runStoreContract(name: string, makeStore: MakeStore): void {
       expect((await store.commit({ put: { b: 1n } })).ok).toBe(false);
     });
 
+    it('getMany: every key at one instant, in the order given, with the version `expect` takes', async () => {
+      const { store } = await fresh();
+      await store.commit({ put: { a: { n: 1 }, b: { n: 2 } } });
+      const [b, none, a, again] = await store.getMany(['b', 'none', 'a', 'b'], { fresh: true });
+      expect([b, none, a].map((read) => read!.value)).toEqual([{ n: 2 }, undefined, { n: 1 }]);
+      expect([b, none, a].map((read) => read!.queued)).toEqual([false, false, false]);
+      expect(again).toEqual(b);
+      expect([none!.version, a!.version]).toEqual([0, (await store.get('a'))!.version]);
+      expect(Object.isFrozen(a!.value)).toBe(true);
+      expect(await store.getMany(['a'])).toEqual([a]);
+      expect(await store.getMany([])).toEqual([]);
+      // A batch that moves a value from one key to another is seen whole or not at all. It is queued as soon as the
+      // store gives way after its `nth` look at the first key; which look is the read is the store's own affair. The
+      // memory store applies a batch one microtask after the call, the file store queues it within the call.
+      const soon = store.durability === 'memory' ? (run: () => void) => run() : queueMicrotask;
+      for (let nth = 1; nth <= 4; nth += 1) {
+        const [from, to] = [`from-${nth}`, `to-${nth}`];
+        await store.commit({ put: { [from]: nth } });
+        const { version } = (await store.get(from))!;
+        const keys = [from, to];
+        let looks = 0;
+        Object.defineProperty(keys, 0, {
+          get() {
+            if ((looks += 1) === nth) soon(() => void store.commit({ expect: { [from]: version, [to]: 0 }, put: { [from]: null, [to]: nth } }));
+            return from;
+          },
+        });
+        const both = await store.getMany(keys, { fresh: true });
+        expect(both.filter((read) => read.version !== 0).map((read) => read.value)).toEqual([nth]);
+      }
+      for (const special of ['evidence/x', 'outbox/x']) await expect(store.getMany(['a', special])).rejects.toThrow('MCPack: internal: getMany reads state keys only.');
+      await store.close();
+      await expect(store.getMany(['a'])).rejects.toThrow(/closed/);
+    });
+
     it('returns frozen copies and closes', async () => {
       const { store } = await fresh();
       const value = { nested: { n: 1 } };

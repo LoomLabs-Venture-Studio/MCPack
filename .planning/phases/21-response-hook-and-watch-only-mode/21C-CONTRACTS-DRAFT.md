@@ -1,6 +1,7 @@
 # Phase 21C: Contracts draft: response hook, sessions, guarantees and the freeze
 
 **Status:** SIGNED by the board on 2026-12-28 ("sign 21C"), with option (a) in all three decisions. Three independent reviews, a revision, and one independent re-check came first, all by AI models (`21C-REVIEW-RULINGS.md`). A change to this text goes back to the board.
+**Amended** 2026-12-28 and 2026-12-29, each approved by the user: corrections in §1.2, §2.2, §2.3, §2.4 and §7.2 where the text said more than is true or contradicted itself; two new rules in §6.3 and §6.4 (a second, earlier clock reset; a session record nobody can read). Each is marked with its date.
 **What this is:** every contract 21C adds before its code. Where code and signed text disagree later, the code changes, or the question goes back to the board.
 **Code baseline:** `fa84bc4` on `main` (21A, and 21B's PRs 1 to 5b). File and line references are to that commit.
 **Reads with:** `ROADMAP.md` (Phase 21C), `21-CONTEXT.md` (answers Q8 to Q11 and Q13), `21A-CONTRACTS-DRAFT.md`, `21B-CONTRACTS-DRAFT.md`, `AGENT-IDENTITY-SPIKE.md`, `docs/contracts.md` (ADR-004 v1, "v1" below).
@@ -199,7 +200,7 @@ export const RESPONSE_TIMEOUT_MS = 1_000;
 - **The budget is 65,536 bytes in all.** Counted: the UTF-8 bytes of every text, `mimeType`, `uri`, key and string kept, and 8 for every number, boolean, `null`, object and array. When it is spent, nothing more is added.
 - **Text** is cut to 8,192 bytes, or to what is left of the budget, between code points. A lone surrogate becomes U+FFFD first.
 - **In `structured` and `meta`:** at most 8 levels and 4,096 values together; a string is cut at 8,192 bytes; a member whose key is over 1,024 bytes is left out; a value past the 8th level is left out with its key. Members and items come in their own order, so a cut array or object is a prefix. Objects have no prototype.
-- **Bounded:** after the copy, the builder counts before it visits. It never lists the parts, keys or items past a limit.
+- **Bounded:** after the copy, the builder counts before it visits. It never reads a part, member or item past a limit. JavaScript collects an object's keys once when a loop over them starts, which costs less than the copy did (corrected 2026-12-28).
 - **Base64 size:** `floor(length × 3 / 4)`, less one for each `=` among the last two characters. Exact for well-formed data without white space, an estimate otherwise.
 - **Anything cut or left out sets `truncated`.** It isn't a mark on the session: the engine sees it and decides.
 
@@ -296,7 +297,7 @@ export interface SessionView {
 ```
 
 - **The view is frozen at every depth.** `PlanContext` gains nothing: a plan is judged by its caps, and its calls meet the session.
-- **A mark lasts 48 hours** from the latest such answer **[DOCUMENTED]**, not as long as the session: an hour's fault in a detector would otherwise stay for good with an agent that never rests. An approved answer can be collected for half of that.
+- **A mark lasts 48 hours** from the latest such answer, or until the session ends, if that is sooner **[DOCUMENTED]** (corrected 2026-12-29), not as long as the session: an hour's fault in a detector would otherwise stay for good with an agent that never rests. An approved answer can be collected for half of that.
 
 ### 2.3 The record **[INTERNAL; the numbers of names DOCUMENTED: 2.x may raise them, never lower them]**
 
@@ -309,7 +310,7 @@ The key is `session/<name>`. The name is the tagged digest of the `userKey` unde
 
 `keyCheck` is the key's check value, as holds keep it: the same ID with other bytes is another key. `reset` is explained in §6.4.
 
-**Every change is a merge,** so its order doesn't matter: the later time for `lastActivity` and each mark's end, the earlier for `startedAt`, the higher score, the union of names. A `full` flag never goes back.
+**Every change is a merge:** times, marks, flags and kept scores don't depend on its order; which names are kept once a kind is full does (corrected 2026-12-29). It takes the later time for `lastActivity` and each mark's end, the earlier for `startedAt`, the higher score, the union of names. A `full` flag never goes back.
 
 **Limits.** Each kind of name has its own share of the record, so long tool names can't push out classes or scores:
 
@@ -384,7 +385,7 @@ The caller then gets a fixed text **[DOCUMENTED]** with `isError: true`. It does
 
 > `The call ran, but MCPack couldn't confirm that its answer was recorded, so the answer isn't shown. Don't call the tool again: what it does may already be done. Ask the operator. (decision <id>)`
 
-For a tool with `sideEffects: 'none'`, from the third sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
+For a tool with `sideEffects: 'none'`, from the second sentence on (corrected 2026-12-29): `This tool changes nothing, so you can call it again later. (decision <id>)`
 
 #### Turns
 
@@ -544,6 +545,7 @@ They share the journal, so they share sessions.
 | `the principal key can't change again yet: <n> sessions still use "<id>", from before the last change, until <time>.` | Live sessions would need two older keys |
 
 - **`<time>`** is when the last of those sessions ends. It doesn't move while the operator waits: any new activity moves a session to the active key. It is at most 24 hours and a minute after the last copy with the old configuration stopped.
+- **A session record that isn't one MCPack writes** (damaged, or edited by hand) refuses its person's calls (added 2026-12-29). When it hasn't changed for 24 hours and a minute, the sweep and compaction delete it, as they do an ended session, and the operator gets one line, without a name. At startup it counts as a live session of its key.
 
 ### 6.4 Compaction, the sweep, clock reset
 
@@ -555,6 +557,7 @@ They share the journal, so they share sessions.
   3. **In every other session** `startedAt` and `lastActivity` become the request's time when they are later, and a mark's end becomes 48 hours after it when it is later than that. The record gets the same `reset`.
 - **Every answer is lowered before any session.** So a start that stops in between, with `clock-reset` run again hours later, never leaves an answer that outlives its session.
 - **A session or a hold whose `reset` is the old high-water mark is left alone,** by these steps and by the hold sweep at that mark (`Gate.expireAtMark`). So a start that stopped half way, a second copy, or `clock-reset` run again before a start has finished never takes what was just lowered for something that had ended.
+- **But a later request with an earlier time still lowers** (added 2026-12-29). A stamped answer that could still be collected for more than 24 hours after the request's time is lowered again, and so are a stamped session's times and marks. Otherwise an answer could outlive its session after two resets.
 - **A clock that jumps ahead** ends sessions and marks early, as it empties usage windows today. A stated limit.
 
 ### 6.5 `destroy()`
@@ -601,7 +604,7 @@ export type EvidenceWireRecord = EvidenceRecord | UnknownPhaseRecord;
 export function isKnownEvidenceRecord(record: EvidenceWireRecord): record is EvidenceRecord;
 ```
 
-- `EvidenceSink.write` takes `readonly EvidenceWireRecord[]`. A sink written against the narrower type still compiles (CF-2), but at run time it must expect a phase it doesn't know. `EvidenceRecord` stays closed, so a `switch` over known phases stays exhaustive.
+- `EvidenceSink.write` takes `readonly EvidenceWireRecord[]`. A sink that states its batch as `readonly EvidenceRecord[]` still compiles (CF-2); one that leaves the type out and passes the batch on as `EvidenceRecord[]` needs the wider type (corrected 2026-12-28). At run time it must expect a phase it doesn't know. `EvidenceRecord` stays closed, so a `switch` over known phases stays exhaustive.
 - **Readers accept** a phase of 1 to 32 characters of `[a-z_]` that they don't know: `verifyEvidenceChain`, recovery, catch-up, compaction, the drain and `mcpack journal verify`. They check its base fields (`v`, `seq`, `evidenceSeq`, `prev`, `evidencePrev`, `hash`, `ts`, `decisionId`, `policyHash`), the hash over the whole record and both chains, keep every field as stored, and act on none.
 - **They don't check the tags of its other fields.** Today `evidenceTagMismatch` (`src/journal/chain.ts`) runs on every evidence record, and would refuse a later phase with an `approval` or `facts` of its own. A known phase is checked as today.
 - **What `verifyEvidenceChain` can't see,** and the docs say: whether an unknown phase's own fields make sense or were made with the right key; and, as today, the state and event records between two evidence records.

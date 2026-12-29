@@ -246,6 +246,9 @@ function perlLibraries(): readonly string[] {
   return [...new Set(dirs)];
 }
 
+/** The counting upstream and the files it imports from examples/e2e: all of them go into the gate's code. */
+export const UPSTREAM_FILES = ['counting-upstream.mjs', 'counting-tools.mjs'] as const;
+
 /** `stage`: everything install-fixture.sh places that needs no root. Prints what it wrote; never a secret. */
 function stage(root: string, dry: boolean): void {
   const at = dry ? realpathSync(root) : '';
@@ -275,11 +278,11 @@ function stage(root: string, dry: boolean): void {
   chmodSync(layout.launcher, 0o755);
   say(`the reference launcher: ${layout.launcher}`);
 
-  // The gate's code: gate.mjs, its import shim, the counting upstream, and the package closure.
+  // The gate's code: gate.mjs, its import shim, the counting upstream's files, and the package closure.
   rmSync(layout.gateDir, { recursive: true, force: true });
   dir(layout.gateDir, 0o755);
   copyFileSync(join(HERE, 'gate.mjs'), join(layout.gateDir, 'gate.mjs'));
-  copyFileSync(join(REPO, 'examples/e2e/counting-upstream.mjs'), join(layout.gateDir, 'counting-upstream.mjs'));
+  for (const name of UPSTREAM_FILES) copyFileSync(join(REPO, 'examples/e2e', name), join(layout.gateDir, name));
   writeFileSync(join(layout.gateDir, 'mcpack.mjs'), dry ? dryShim(layout.priv) : "export { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';\n");
   const modules = join(layout.gateDir, 'node_modules');
   const closure = packageClosure(REPO, ['@modelcontextprotocol/server', '@modelcontextprotocol/client']);
@@ -288,7 +291,7 @@ function stage(root: string, dry: boolean): void {
   mkdirSync(own, { recursive: true });
   for (const name of ['package.json', 'LICENSE', 'README.md', 'dist']) cpSync(join(REPO, name), join(own, name), { recursive: true });
   normaliseModes(layout.gateDir);
-  say(`the gate's code: ${layout.gateDir} (gate.mjs, counting-upstream.mjs, ${dry ? "mcpack.mjs with MCPack's check seam (dry run)" : 'mcpack.mjs'}; node_modules: @llvs/mcpack and ${closure.join(', ')})`);
+  say(`the gate's code: ${layout.gateDir} (gate.mjs, ${UPSTREAM_FILES.join(', ')}, ${dry ? "mcpack.mjs with MCPack's check seam (dry run)" : 'mcpack.mjs'}; node_modules: @llvs/mcpack and ${closure.join(', ')})`);
 
   // The declared program's script.
   rmSync(layout.perlDir, { recursive: true, force: true });

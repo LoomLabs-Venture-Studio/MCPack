@@ -44,6 +44,8 @@ const server = await createMCPackServer({
 });
 ```
 
+For agents that sign in as themselves, where no person is behind the token, see [agents with their own identity](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/agent-identity.md).
+
 - `createOidcVerifier` checks every option before it makes any request, and throws `MCPack: createOidcVerifier …` naming the option if one is missing, malformed or out of range. A misconfiguration therefore stops startup instead of showing up later as 401s.
 - Then it fetches each issuer's discovery document (`<issuer>/.well-known/openid-configuration`) once:
   - The document must name exactly the configured issuer, or creation fails.

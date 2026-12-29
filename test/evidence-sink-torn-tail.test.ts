@@ -43,21 +43,17 @@ describe('prepare after cutting a torn tail the length of the tail window', () =
     expect(seqs(await readFileSinkRecords(dir))).toEqual([1, 2]);
   });
 
-  it('every torn length around the window: the same, and a valid line over the window is still refused', async () => {
+  it('every torn length around the window, and past it: the same; a valid line over the window is still refused', async () => {
     const { records } = sampleEvidenceRecords(2);
     const first = `${JSON.stringify(records[0])}\n`;
-    for (const torn of [65_534, 65_535, 65_536, 65_537]) {
+    for (const torn of [65_534, 65_535, 65_536, 65_537, 131_072, 1_000_000]) {
       const dir = join(await tempDir(), 'sink');
       mkdirSync(dir, { mode: 0o700 });
       writeFileSync(join(dir, evidenceFileName(1)), `${first}${'x'.repeat(torn)}`);
       const sink = fileEvidenceSink({ dir });
-      // A torn tail past the window has no line end inside it: that is the sink's refusal, as before.
-      if (torn >= 65_536) {
-        await expect(sink.write(records, signal())).rejects.toThrow(/no line end in its last 65536 bytes/);
-      } else {
-        expect(await sink.write(records, signal())).toEqual({ ackedThroughSeq: 2 });
-      }
+      expect(await sink.write(records, signal())).toEqual({ ackedThroughSeq: 2 });
       await sink.close();
+      expect(seqs(await readFileSinkRecords(dir))).toEqual([1, 2]);
     }
     const dir = join(await tempDir(), 'sink');
     mkdirSync(dir, { mode: 0o700 });

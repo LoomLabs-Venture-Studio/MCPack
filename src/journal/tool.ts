@@ -96,6 +96,8 @@ import { escapeForDisplay } from '../display.js';
 import { CheckpointMatcher, CheckpointsFileReader, divergenceDescription, type Divergence, type DivergenceKind } from '../evidence/checkpoint.js';
 import type { Checkpoint } from '../evidence/sink.js';
 import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/cli.js';
+import { pinsFromUrl, urlUpstream } from '../manifest/pins-url.js';
+import type { HttpUpstream } from '../http-upstream.js';
 import { isManifestUpstream } from '../manifest/manifest.js';
 import { isEnvName, pinsFromFile, pinsFromUpstream, PINS_DEFAULT_TIMEOUT_MS, PINS_MAX_TIMEOUT_MS, type PinsOutcome } from '../manifest/pins.js';
 import { runEnforceCheckCommand } from '../enforce/cli.js';
@@ -108,6 +110,7 @@ import { journalLostMessage, KEPT_FILE, KeptFileUnreadableError, lastKeptRecord 
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
 import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, isUnknownPhase, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
+import { HANDOVER_COMMAND_REFUSAL, handoverHeld } from './handover.js';
 import { openJournalLocks } from './locks.js';
 import { discardListAfter, inspectJournal, newerFormatMessage, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
@@ -173,6 +176,13 @@ Commands:
       Print the tools array for a JSON array of tools as tools/list lists
       them ({ name, description?, inputSchema? }): build mode's tools under
       local, a wrapped server's under wrap.
+  manifest pins --upstream <id> --url <https-url> [--bearer <file>]
+                [--secret-header <Name>[:<scheme>]=<file>]... [--header <Name>=<value>]...
+                [--ca <file>] [--timeout-ms N] [--json]
+      As the first form, for a remote server: open a session, list every
+      page, end the session and print the tools array. No tool is called and
+      no login test runs. Run it as the gate's user: a credential file must
+      belong to the user who reads it.
   keys init <file> [--json]
       Write a new key file for fileKeyProvider: the five purposes, key IDs
       r1, s1, c1, w1 and p1, 32 random bytes each, mode 600. Prints the key
@@ -201,7 +211,17 @@ Options:
                 besides PATH; repeat it for each
   --timeout-ms N
                 pins: how long to wait for each answer of the command, in
-                ms (default ${PINS_DEFAULT_TIMEOUT_MS}; 1 to ${PINS_MAX_TIMEOUT_MS})
+                ms (default ${PINS_DEFAULT_TIMEOUT_MS}; 1 to ${PINS_MAX_TIMEOUT_MS}).
+                With --url, the limit for the whole run.
+  --url <https-url>
+                pins: the remote server's URL, as config.upstreams[0].url
+  --bearer <file>
+                pins: send Authorization: Bearer <the file's content>
+  --secret-header <Name>[:<scheme>]=<file>
+                pins: a header whose value is the file's content, after
+                <scheme> and a space; repeat it (at most 8, --bearer included)
+  --header <Name>=<value>
+                pins: a header that isn't a credential; repeat it (at most 16)
   --tools <file>
                 pins: the JSON array of tools to pin, instead of a command
   --gate-user <name|uid>
@@ -217,16 +237,18 @@ Options:
                 tree and each --upstream-code root included); repeat --path
                 and --upstream-code for each
   --ca <file>   enforce check: a remote upstream's CA file (caFile), which
-                must be root's, a regular file and not a link
+                must be root's, a regular file and not a link.
+                pins: the CA file for --url (caFile's rules)
   -h, --help    Print this help
   --version     Print the version
 
 Exit status: 0 done or clean; 1 refused (a copy is running, the digest
 doesn't match, nothing to reset, no confirmation, the key file exists, or
 keys init on Windows) or, for enforce check, a check failed; 2 usage error; 3 damage, mismatch (a checkpoint the
-journal diverges from) or invalid input (a tool that can't be pinned); 4 I/O
-or permission error (also: the command couldn't start or didn't answer, or
-the key file's directory is missing).
+journal diverges from) or invalid input (a tool that can't be pinned, or with
+--url an answer that can't be); 4 I/O or permission error (also: the command
+couldn't start or didn't answer, --url met a connection, certificate, redirect,
+HTTP status or timeout problem, or the key file's directory is missing).
 `;
 
 /**
@@ -320,8 +342,10 @@ const OPTIONS = {
   env: { type: 'string', multiple: true },
   'timeout-ms': { type: 'string' },
   tools: { type: 'string' },
-  /** `manifest pins` from a URL isn't built (21B PR 10): taken only to say so. */
   url: { type: 'string' },
+  bearer: { type: 'string' },
+  'secret-header': { type: 'string', multiple: true },
+  header: { type: 'string', multiple: true },
   'gate-user': { type: 'string' },
   'policy-root': { type: 'string' },
   journal: { type: 'string' },
@@ -345,8 +369,8 @@ type Values = {
       : boolean;
 };
 
-/** The options that may be given more than once (`--env` of `manifest pins`; `--upstream-code` and `--path` of `enforce check`). */
-const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'upstream-code', 'path']);
+/** The options that may be given more than once (`--env`, `--secret-header` and `--header` of `manifest pins`; `--upstream-code` and `--path` of `enforce check`). */
+const REPEATABLE: ReadonlySet<keyof typeof OPTIONS> = new Set(['env', 'secret-header', 'header', 'upstream-code', 'path']);
 
 /** What every command gets: where to print, the file operations, the clock. */
 interface Ctx {
@@ -404,7 +428,7 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
     {
       operand: null,
       afterTerminator: true,
-      options: ['upstream', 'env', 'timeout-ms', 'tools', 'url', 'json'],
+      options: ['upstream', 'env', 'timeout-ms', 'tools', 'url', 'bearer', 'secret-header', 'header', 'ca', 'json'],
       required: new Map([['upstream', 'the upstream the tools are pinned under (local, wrap or the proxy upstream\'s ID)']]),
       run: (_operand, v, ctx, command) => manifestPins(v, command, ctx),
     },
@@ -479,7 +503,10 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
   try {
     parsed = parseArgs({ args: [...argv], options: OPTIONS, allowPositionals: true, strict: true, tokens: true });
   } catch (error: unknown) {
-    return usage(firstSentence(error));
+    // Node quotes an option it doesn't know as typed, and beside --url that may be a mistyped credential.
+    const urlForm = argv.some((arg) => arg === '--url' || arg.startsWith('--url='));
+    const unknownOption = (error as { code?: unknown }).code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION';
+    return usage(urlForm && unknownOption ? 'an option is not known' : firstSentence(error));
   }
   const values = parsed.values as Values;
   if (values.help === true) {
@@ -539,15 +566,39 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
   if (spec.afterTerminator === true) {
     const problem = pinsUsage(values, upstreamCommand);
     if (problem !== undefined) return usage(problem);
+    if (values.url !== undefined) {
+      const built = urlUpstream({
+        upstream: values.upstream!,
+        url: values.url,
+        ...(values.bearer === undefined ? {} : { bearer: values.bearer }),
+        secretHeaders: values['secret-header'] ?? [],
+        headers: values.header ?? [],
+        ...(values.ca === undefined ? {} : { caFile: values.ca }),
+      });
+      if ('problem' in built) return usage(built.problem.replace(/\.$/, ''));
+      return manifestPins(values, undefined, ctx, built.upstream);
+    }
   }
   return spec.run(operand, values, ctx, upstreamCommand);
 }
 
 /** `manifest pins`'s own usage rules: one form, then each value's (none is repeated in a message). */
 function pinsUsage(values: Values, command: readonly string[] | undefined): string | undefined {
-  // Never the value: a URL may hold a credential.
+  // Never the value: a URL or a header may hold a credential.
   if (values.url !== undefined) {
-    return "manifest pins can't read a server's tools from a URL yet; save the array of tools from its tools/list to a file and use --tools, or start the gate and paste the entries it prints";
+    if (values.tools !== undefined || values.env !== undefined || command !== undefined) {
+      return '--url is its own form of manifest pins: --tools, --env and a command after -- do not go with it';
+    }
+  } else {
+    for (const option of ['bearer', 'secret-header', 'header', 'ca'] as const) {
+      if (values[option] !== undefined) return `--${option} needs --url`;
+    }
+  }
+  if (values.url !== undefined) {
+    if (!isManifestUpstream(values.upstream)) {
+      return '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _';
+    }
+    return timeoutUsage(values);
   }
   if (values.tools !== undefined) {
     if (command !== undefined) return '--tools and a command after -- are the two forms of manifest pins; give one of them';
@@ -568,6 +619,10 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
   if (!(values.env ?? []).every(isEnvName)) {
     return '--env takes the name of a variable to copy from this environment ([A-Z_][A-Z0-9_]*), never its value';
   }
+  return timeoutUsage(values);
+}
+
+function timeoutUsage(values: Values): string | undefined {
   const timeout = values['timeout-ms'];
   if (timeout !== undefined && !(/^[1-9][0-9]*$/.test(timeout) && Number(timeout) <= PINS_MAX_TIMEOUT_MS)) {
     return `--timeout-ms must be a whole number of milliseconds from 1 to ${PINS_MAX_TIMEOUT_MS}`;
@@ -582,17 +637,19 @@ function pinsUsage(values: Values, command: readonly string[] | undefined): stri
  * JSON `\u` escapes, exact for the manifest's parser. `invalid` is 3 and `io`
  * is 4.
  */
-async function manifestPins(values: Values, command: readonly string[] | undefined, ctx: Ctx): Promise<number> {
+async function manifestPins(values: Values, command: readonly string[] | undefined, ctx: Ctx, remote?: HttpUpstream): Promise<number> {
   const upstream = values.upstream!;
-  const outcome: PinsOutcome =
-    command === undefined
+  const timeoutMs = values['timeout-ms'] === undefined ? PINS_DEFAULT_TIMEOUT_MS : Number(values['timeout-ms']);
+  const outcome: PinsOutcome = remote
+    ? await pinsFromUrl(remote, timeoutMs)
+    : command === undefined
       ? pinsFromFile(values.tools!, upstream)
       : await pinsFromUpstream({
           upstream,
           command: command[0]!,
           args: command.slice(1),
           env: [...new Set(values.env ?? [])],
-          timeoutMs: values['timeout-ms'] === undefined ? PINS_DEFAULT_TIMEOUT_MS : Number(values['timeout-ms']),
+          timeoutMs,
         });
   if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'invalid' ? MCPACK_EXIT.invalid : MCPACK_EXIT.io);
   if (values.json === true) {
@@ -730,20 +787,25 @@ async function exists(ops: FileOps, path: string): Promise<boolean> {
  * directory as the gate does (`prepareJournalDir`: this user's, mode 0700;
  * missing subdirectories are made), opens its locks and takes the presence
  * lock exclusively. Resolves `'busy'`, without running `body`, while a copy
- * holds it. The locks are closed after, whatever happens.
+ * holds it, and `'handover'` while a newer version takes the journal over
+ * (22-23). The locks are closed after, whatever happens.
  *
  * @since v2.0 (Phase 19)
  */
-export async function withCopiesStopped<T>(root: string, ops: FileOps, body: () => Promise<T>): Promise<T | 'busy'> {
+export async function withCopiesStopped<T>(root: string, ops: FileOps, body: () => Promise<T>): Promise<T | 'busy' | 'handover'> {
   await prepareJournalDir(root, { fileOps: ops });
   const locks = await openJournalLocks(root);
   try {
+    if (await handoverHeld(locks)) return 'handover';
     if (!locks.tryExclusive('presence')) return 'busy';
     return await body();
   } finally {
     locks.close();
   }
 }
+
+/** Why {@link withCopiesStopped} ran nothing. */
+const NOT_RUN = Object.freeze({ busy: COPY_RUNNING, handover: HANDOVER_COMMAND_REFUSAL });
 
 /** Runs `body` on an open descriptor and closes it; a close error never hides the body's. */
 async function withFd<T>(ops: FileOps, fd: number, body: () => Promise<T>): Promise<T> {
@@ -1411,7 +1473,7 @@ async function journalRestore(dir: string, from: string, yes: boolean, ctx: Ctx)
   if (here.dev === there.dev && here.ino === there.ino) return ctx.fail('--from must be a backup directory, not the journal directory itself (see mcpack --help)', MCPACK_EXIT.usage);
 
   const result = await withCopiesStopped(root, ctx.ops, () => restoreLocked(root, backup, yes, ctx));
-  return result === 'busy' ? ctx.fail(COPY_RUNNING, MCPACK_EXIT.refused) : result;
+  return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
 
 /** The restore itself, with every copy stopped. */
@@ -1494,7 +1556,7 @@ async function journalAcceptTruncation(dir: string, afterSeqText: string, given:
   const path = join(root, JOURNAL_FILE);
   if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
   const result = await withCopiesStopped(root, ctx.ops, () => acceptLocked(root, Number(afterSeqText), given, yes, ctx));
-  return result === 'busy' ? ctx.fail(COPY_RUNNING, MCPACK_EXIT.refused) : result;
+  return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
 
 /** The accepted truncation itself, with every copy stopped. */
@@ -1594,7 +1656,7 @@ async function journalClockReset(dir: string, yes: boolean, ctx: Ctx): Promise<n
   const path = join(root, JOURNAL_FILE);
   if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
   const result = await withCopiesStopped(root, ctx.ops, () => clockResetLocked(root, yes, ctx));
-  return result === 'busy' ? ctx.fail(COPY_RUNNING, MCPACK_EXIT.refused) : result;
+  return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
 
 /**

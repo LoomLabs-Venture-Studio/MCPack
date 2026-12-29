@@ -602,6 +602,42 @@ jobs:
           grep -qF 'FAIL  gate      exited with code 0; no MCPack: line' "$log"
           grep -qF 'MCPack: at shutdown, the final drain failed' "$log"
 
+      - name: The end-to-end example over HTTPS (a local server, certificates made by openssl)
+        run: npm run example:e2e -- --upstream https
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=https-deliver-twice fails the run (exit 1)'
+        run: |
+          log="$(mktemp)"
+          code=0
+          MCPACK_E2E_FAULT=https-deliver-twice npm run example:e2e -- --upstream https > "$log" 2>&1 || code=$?
+          cat "$log"
+          echo "MCPACK_E2E_FAULT=https-deliver-twice: exit $code"
+          test "$code" -eq 1
+          grep -qF 'FAIL  ledger    issue_refund inv_1002: delivered exactly once' "$log"
+          grep -qF 'was delivered 2 times, not once' "$log"
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=https-echo-token fails the run (exit 1)'
+        run: |
+          log="$(mktemp)"
+          code=0
+          MCPACK_E2E_FAULT=https-echo-token npm run example:e2e -- --upstream https > "$log" 2>&1 || code=$?
+          cat "$log"
+          echo "MCPACK_E2E_FAULT=https-echo-token: exit $code"
+          test "$code" -eq 1
+          grep -qF 'FAIL  auditor   the token appears in none of' "$log"
+          grep -qF 'the token appears in: an output added by this self-test' "$log"
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=https-wrong-ca fails the run (exit 1)'
+        run: |
+          log="$(mktemp)"
+          code=0
+          MCPACK_E2E_FAULT=https-wrong-ca npm run example:e2e -- --upstream https > "$log" 2>&1 || code=$?
+          cat "$log"
+          echo "MCPACK_E2E_FAULT=https-wrong-ca: exit $code"
+          test "$code" -eq 1
+          grep -qF 'FAIL  agent     connect to the gate over stdio' "$log"
+          grep -qF 'upstream "counting" has a certificate MCPack' "$log"
+
   # The separate-user job (plan 21A-25; contracts draft §1.3, §1.4's vectors, §1.11, T-J4, LA, FU-14): the evidence the
   # board reads before it sets sameUserCheckReady (Q14 item 1). Real accounts on a throwaway runner: the gate's user,
   # the agent, the approver and an administrator; the gate installed as §1.3 says (root's code, Q3's private

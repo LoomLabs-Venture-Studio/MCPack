@@ -729,6 +729,7 @@ describe('the upstream ID is recorded in evidence', () => {
       durability: 'durable',
       sharing: 'host',
       open: () => memory.open(),
+      getMany: memory.getMany,
       get: (key, opts) => memory.get(key, opts),
       commit: (batch, opts) => {
         received.push(batch);

@@ -136,6 +136,7 @@ function pausable(inner: MemoryStateStore): PausableStore {
     durability: inner.durability,
     sharing: inner.sharing,
     open: () => inner.open(),
+    getMany: inner.getMany,
     get: (key, opts) => inner.get(key, opts),
     scan: (prefix, opts) => inner.scan(prefix, opts),
     close: () => inner.close(),
