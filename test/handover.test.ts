@@ -183,6 +183,7 @@ describe('22-23: a copy and a newer version', () => {
     // An offline command's hold still reads as one.
     d.newer.tryExclusive('presence');
     await expect(d.start({ presenceWaitMs: 60 })).rejects.toThrow(PRESENCE_BUSY);
+    d.tries.length = 0;
     const late = expect(d.start({ presenceWaitMs: 300 })).rejects.toThrow(HANDOVER_START_REFUSAL);
     await vi.waitFor(() => expect(d.tries.at(-1)).toBe('presence'));
     d.newer.tryExclusive('handover');

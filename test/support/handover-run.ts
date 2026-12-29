@@ -52,7 +52,9 @@ export interface HandoverReport {
 interface Slot {
   readonly options: StartOptions;
   proc: CopyProcess | undefined;
+  /** The writer numbers of its copies that were killed, and paused. */
   killed: number[];
+  paused: number[];
   exits: { readonly code: number | null; readonly signal: string | null; readonly stderr: string }[];
   refusals: string[];
 }
@@ -106,7 +108,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
       await sleep(100);
     }
   };
-  const slotOf = (options: StartOptions): Slot => ({ options, proc: undefined, killed: [], exits: [], refusals: [] });
+  const slotOf = (options: StartOptions): Slot => ({ options, proc: undefined, killed: [], paused: [], exits: [], refusals: [] });
   const old = [slotOf({}), slotOf({})];
   const step = TAKE_OVER_STEPS.find((s) => s === fault);
   const newer = Array.from({ length: plan.newer }, (_, i) =>
@@ -181,6 +183,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     if (fault === 'old') void sleep(random() * 6_000).then(() => kill(old[1]!));
     if (fault === 'paused') {
       const proc = old[1]!.proc!;
+      old[1]!.paused.push(proc.writer);
       proc.signal('SIGSTOP');
       await sleep(500 + random() * 5_000);
       proc.signal('SIGCONT');
@@ -241,6 +244,9 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     check(chain.ok, `the evidence chain: ${JSON.stringify(chain).slice(0, 200)}`);
 
     const killed = new Set([...old, ...newer].flatMap((slot) => slot.killed));
+    // A pause longer than the handler timeout is a tool that didn't answer in time.
+    const paused = new Set(old.flatMap((slot) => slot.paused));
+    const mayBeUncertain = (writer: number | undefined, id: number | undefined): boolean => killed.has(writer!) || paused.has(writer!) || id === 1_000;
     const FINAL = new Set(['completed', 'uncertain']);
     const upstream = d.upstream();
     const count = (kind: string, id: number): number => upstream.filter((l) => l.kind === kind && l.amount === id).length;
@@ -248,7 +254,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     for (const a of authorized) {
       const finals = journal.filter((r) => FINAL.has(r.phase) && r.decisionId.replace(/\.(completed|uncertain)$/, '') === a.decisionId);
       if (!killed.has(a.writer)) check(finals.length === 1, `amount ${a.amount}: authorized by writer ${a.writer}, which lived, with ${finals.length} final records`);
-      if (finals.some((r) => r.phase === 'uncertain')) check(killed.has(a.writer) || a.amount === 1_000, `amount ${a.amount}: uncertain, though its copy lived and its tool answered`);
+      if (finals.some((r) => r.phase === 'uncertain')) check(mayBeUncertain(a.writer, a.amount), `amount ${a.amount}: uncertain, though its copy lived and its tool answered`);
     }
     for (const { amount: id, answer } of calls) {
       const mine = authorized.filter((r) => r.amount === id).length;
@@ -257,12 +263,12 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
       // Its final record is checked above, by its `authorized` one: it follows the answer without waiting for the disk, so only a killed copy may lack it.
       if (!answer.isError) check(mine === 1 && count('effect', id) === 1, `amount ${id} was answered: ${mine} authorized records, ${count('effect', id)} runs`);
       else if (answer.text.startsWith('Refused.')) check(count('seen', id) === 0, `amount ${id} was refused and ran`);
-      else check(id === 1_000, `amount ${id}: ${answer.text}`);
+      else check(mayBeUncertain(authorized.find((a) => a.amount === id)?.writer, id), `amount ${id}: ${answer.text}`);
     }
     for (const { hold, state } of statuses) {
       check(count('seen', hold.amount) === 1, `hold of ${hold.amount} ran ${count('seen', hold.amount)} times`);
       const by = authorized.find((r) => r.holdId === hold.holdId)?.writer ?? 0;
-      check(state.status === 'completed' || killed.has(by), `hold of ${hold.amount} is ${state.status}, run by writer ${by}`);
+      check(state.status === 'completed' || mayBeUncertain(by, undefined), `hold of ${hold.amount} is ${state.status}, run by writer ${by}`);
     }
     // Usage: every authorized tip and refund is charged once (none of these tools gives its use back).
     const tips = authorized.filter((r) => r.tool === 'tip').length;
@@ -280,6 +286,11 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     }
     const refusals = old.flatMap((slot) => slot.refusals);
     for (const text of refusals) check(/is taking over this journal; this version won't start|was written by a newer version of MCPack/.test(text), `an older start failed otherwise: ${text.slice(-300)}`);
+    // No newer copy takes another's hold for a still newer version's: each serves until it is killed or closed.
+    for (const slot of newer) {
+      check(slot.exits.every((e) => e.code === 0 || e.signal === 'SIGKILL'), `a newer copy left: ${JSON.stringify(slot.exits.map((e) => [e.code, e.stderr.slice(-300)]))}`);
+      check(slot.refusals.length === (slot === newer[0] && step !== undefined ? 1 : 0), `a newer start was refused: ${slot.refusals.at(-1)?.slice(-300)}`);
+    }
     return {
       wrong, calls: calls.length, answered: calls.filter((c) => c.answer?.isError === false).length, refused: calls.filter((c) => c.answer?.text.startsWith('Refused.')).length,
       runsOnApproval: holds.length, drained: exits.filter((e) => e.code === 75).length, refusedStarts: refusals.length, tookMs,

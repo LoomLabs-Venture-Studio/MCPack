@@ -97,18 +97,17 @@ export function watchHandover(options: HandoverWatchOptions): () => void {
   const look = async (): Promise<void> => {
     if (looking) return;
     looking = true;
-    try {
-      const held = await handoverHeld(options.locks, options.confirmMs);
-      if (!held || ended) return;
-      end();
-      options.onHeld();
-    } catch (error: unknown) {
-      if (ended || logged) return;
-      logged = true;
-      options.log(`${error instanceof Error ? error.message : String(error)} Until it can, this copy doesn't notice a newer version that wants the journal.`);
-    } finally {
-      looking = false;
-    }
+    const held = await handoverHeld(options.locks, options.confirmMs).catch((error: unknown) => {
+      if (!ended && !logged) {
+        logged = true;
+        options.log(`${error instanceof Error ? error.message : String(error)} Until it can, this copy doesn't notice a newer version that wants the journal.`);
+      }
+      return false;
+    });
+    looking = false;
+    if (!held || ended) return;
+    end();
+    options.onHeld();
   };
   const timer = setInterval(() => void look(), options.everyMs ?? HANDOVER_LOOK_MS);
   timer.unref();
