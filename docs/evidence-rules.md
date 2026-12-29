@@ -339,11 +339,11 @@ Some IDs are built from a fixed head and a value the code fixes. Each value give
 
 ## Reserved prefixes and IDs
 
-An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`: check your own IDs against them. `checkRiskEngine` (from `@llvs/mcpack/conformance`) fails an engine whose output uses a reserved ID. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `response`, `run`, `schema` and `watch` are kept for later releases.
+An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`: check your own IDs against them. `checkRiskEngine` (from `@llvs/mcpack/conformance`) fails an engine whose output uses a reserved ID. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `response`, `run`, `schema`, `session` and `watch` are kept for later releases.
 
 | List | Entries |
 |---|---|
-| `RESERVED_RULE_PREFIXES` | `approval`, `args`, `call`, `call_tool`, `caller`, `clock`, `dead_letter`, `engine`, `evidence`, `gate`, `hold`, `journal`, `mcpack`, `measure`, `plan`, `quota`, `raw_scan`, `response`, `role`, `rules`, `run`, `schema`, `settlement`, `target`, `tool`, `watch` |
+| `RESERVED_RULE_PREFIXES` | `approval`, `args`, `call`, `call_tool`, `caller`, `clock`, `dead_letter`, `engine`, `evidence`, `gate`, `hold`, `journal`, `mcpack`, `measure`, `plan`, `quota`, `raw_scan`, `response`, `role`, `rules`, `run`, `schema`, `session`, `settlement`, `target`, `tool`, `watch` |
 | `RESERVED_RULE_IDS` | `record_too_large` |
 
 ## Fact names

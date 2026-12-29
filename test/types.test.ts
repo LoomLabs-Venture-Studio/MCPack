@@ -130,6 +130,39 @@ interface CallContext0 {
   readonly policyHash: Digest0;
   readonly mode: root.GateMode;
   readonly now: number;
+  readonly session?: SessionView0;
+}
+interface SessionView0 {
+  readonly startedAt: number;
+  readonly scores: Readonly<Record<string, number>>;
+  readonly scoresFull: boolean;
+  readonly tools: readonly string[];
+  readonly toolsFull: boolean;
+  readonly dataClasses: readonly string[];
+  readonly dataClassesFull: boolean;
+  readonly unscreened: readonly {
+    readonly reason: 'response_timeout' | 'response_error' | 'response_skipped' | (string & {});
+    readonly until: number;
+  }[];
+}
+interface ProjectedPart0 {
+  readonly type: string;
+  readonly bytes: number;
+  readonly text?: string;
+  readonly mimeType?: string;
+  readonly uri?: string;
+}
+interface ResultProjection0 {
+  readonly isError: boolean;
+  readonly parts: readonly ProjectedPart0[];
+  readonly partCount: number;
+  readonly structured?: unknown;
+  readonly meta?: Readonly<Record<string, unknown>>;
+  readonly truncated: boolean;
+}
+interface ResponseOutput0 {
+  readonly scores: Readonly<Record<string, number>>;
+  readonly rulesFired: readonly RuleHit0[];
 }
 interface PlanRequest0 {
   readonly goal: string;
@@ -153,12 +186,7 @@ interface RiskEngine0 {
   readonly version: string;
   evaluateCall(ctx: CallContext0, signal: AbortSignal): Decision0 | Promise<Decision0>;
   evaluatePlan?(ctx: PlanContext0, signal: AbortSignal): Decision0 | Promise<Decision0>;
-  evaluateResponse?(
-    ctx: CallContext0 & { readonly result: unknown },
-    signal: AbortSignal,
-  ):
-    | { readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit0[] }
-    | Promise<{ readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit0[] }>;
+  evaluateResponse?(ctx: CallContext0 & { readonly response: ResultProjection0 }, signal: AbortSignal): ResponseOutput0 | Promise<ResponseOutput0>;
 }
 interface Checkpoint0 {
   readonly v: 0;
@@ -278,6 +306,21 @@ describe('the contract move keeps every public type (20-14b)', () => {
     expectTypeOf<root.RiskEngine>().toEqualTypeOf<RiskEngine0>();
     expectTypeOf<Mutual<root.RiskEngine, RiskEngine0>>().toEqualTypeOf<true>();
     expectTypeOf<Mutual<root.CallContext, CallContext0>>().toEqualTypeOf<true>();
+  });
+
+  it('the hook and session types are exported, one type each, with the signed shapes (21C, FZ-1)', () => {
+    expectTypeOf<root.ProjectedPart>().toEqualTypeOf<contracts.ProjectedPart>();
+    expectTypeOf<root.ResultProjection>().toEqualTypeOf<contracts.ResultProjection>();
+    expectTypeOf<root.ResponseContext>().toEqualTypeOf<contracts.ResponseContext>();
+    expectTypeOf<root.ResponseOutput>().toEqualTypeOf<contracts.ResponseOutput>();
+    expectTypeOf<root.UnscreenedReason>().toEqualTypeOf<contracts.UnscreenedReason>();
+    expectTypeOf<root.UnscreenedMark>().toEqualTypeOf<contracts.UnscreenedMark>();
+    expectTypeOf<root.SessionView>().toEqualTypeOf<contracts.SessionView>();
+    expectTypeOf<Mutual<root.ProjectedPart, ProjectedPart0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.ResultProjection, ResultProjection0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.ResponseOutput, ResponseOutput0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.SessionView, SessionView0>>().toEqualTypeOf<true>();
+    expectTypeOf<root.ResponseContext['response']>().toEqualTypeOf<contracts.ResultProjection>();
   });
 
   it('the sink, the checkpoint store and the checkpoint keep their shapes (§2.2 to §2.4)', () => {
