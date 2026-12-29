@@ -2061,7 +2061,10 @@ it('a cut inside a compaction snapshot that lost the sink\'s position, without j
     expect(await store.commit({ put: Object.fromEntries(Array.from({ length: 80 }, (_, n) => [`aa/${i + n}`, { v: 0, pad }])) })).toEqual({ ok: true });
   }
   await drained(first);
-  expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+  // The drain counts its position as recorded while that is still queued (`durable: false`). A compaction that came
+  // before the writer's idle flush would rightly keep journal.kept for it, and this test is about a journal without one.
+  await store.flush();
+  expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true, keptFile: false });
   await first.handle.destroy();
   await first.journal!.close();
   const bytes = readFileSync(journal);

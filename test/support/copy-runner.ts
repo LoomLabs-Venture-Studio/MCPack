@@ -35,8 +35,8 @@
  * `floodStart`, `floodCount` (the flood's calls not refused, so far),
  * `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
  * the journal file waits, inside a flush and holding the write lock; answers
- * once it does) and `releaseFsync`; `failFsync` (from then on the copy's fsyncs `of` the journal file, `'journal'`, or of its
- * folder, `'folder'`, fail with EIO); and for the clock tests (19-14): `setClock` (the
+ * once it does) and `releaseFsync`; `failFsync` (once what the copy has queued is on disk, its fsyncs `of` the journal file, `'journal'`,
+ * or of its folder, `'folder'`, fail with EIO); and for the clock tests (19-14): `setClock` (the
  * copy's system clock: an offset from the real one, or pinned at a time),
  * `clock` (the gate's time and `metrics().clock`) and `plan` (a plan record's
  * version, status and expiry); and for 22-15: `compact`'s `killAt` (`SIGKILL` just before the copy's n-th change to
@@ -524,7 +524,7 @@ const ops = {
     open?.();
     return open !== null;
   },
-  failFsync: async ({ of }) => { fsyncFails = of; },
+  failFsync: async ({ of }) => { await store.flush(); fsyncFails = of; },
   arm: async ({ point }) => { arm = point ?? null; },
   failReads: async () => { const all = waitingReads.splice(0); for (const fail of all) fail(new Error('store down')); return all.length; },
   release: async () => { const r = release; release = null; r?.(); return r !== null; },

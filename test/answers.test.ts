@@ -9,7 +9,7 @@
  * scripts, by hand (PR #66).
  */
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import { connect, createServer } from 'node:net';
@@ -36,6 +36,22 @@ afterEach(async () => {
 });
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * The size of an answer that can't leave this process while its caller doesn't read. The kernel takes what it has room
+ * for, and an answer it took whole is no longer waited for. Linux lets one TCP connection's buffers grow up to the
+ * last number in each of these files (36 MiB together on a 7.0 kernel), and doesn't always do it; macOS stops at 8 MiB.
+ */
+const unread = (over: 'stdio' | 'http'): number => {
+  if (over === 'stdio') return 5_000_000;
+  const most = (name: string): number => {
+    try {
+      return Number(readFileSync(`/proc/sys/net/ipv4/${name}`, 'utf8').trim().split(/\s+/)[2]);
+    } catch {
+      return 4_194_304;
+    }
+  };
+  return most('tcp_rmem') + most('tcp_wmem') + 1_000_000;
+};
 const ISSUER = 'https://issuer.test';
 const MCP = 'https://gate.test/mcp';
 const APPROVER = 'https://approver.test/v0';
@@ -222,7 +238,7 @@ describe('22-23: a caller that never reads', () => {
   it.each(['stdio', 'http'] as const)('%s: the copy lets go of the journal first, waits 5 s for the caller, and exits; new calls are refused meanwhile', async (over) => {
     const c = await serve();
     const client = await c.client(over);
-    void client.ask(1, 'big', 5_000_000);
+    void client.ask(1, 'big', unread(over));
     await running(c);
     c.go();
     await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
@@ -244,7 +260,7 @@ describe('22-23: a caller that never reads', () => {
   it.each(['stdio', 'http'] as const)('%s: destroy() resolves within its timeoutMs', async (over) => {
     const c = await serve();
     const client = await c.client(over);
-    void client.ask(1, 'big', 5_000_000);
+    void client.ask(1, 'big', unread(over));
     await running(c);
     c.go();
     await vi.waitFor(() => expect(c.ended()).toBe(1), { timeout: 20_000 });
@@ -317,7 +333,7 @@ describe("21C: an answer that the engine's response hook still checks when the c
     const { hook, engine } = detector();
     const c = await serve(engine);
     const client = await c.client(over);
-    void client.ask(1, 'big', 5_000_000);
+    void client.ask(1, 'big', unread(over));
     c.go();
     await vi.waitFor(() => expect(hook.runs).toBe(1), { timeout: 20_000, interval: 5 });
     const start = performance.now();
