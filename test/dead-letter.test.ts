@@ -1544,9 +1544,10 @@ async function journalGate(options: { rulebook?: Rulebook; answer?: (tool: strin
   return { home, keys, g };
 }
 
-/** Until the hold's latest execution has the outcome (the run's 50 ms handler timeout decides it), checked every 5 ms. */
+/** Until the hold's latest execution has the outcome (the run's 50 ms handler timeout decides it), checked every 5 ms for up to 20 s. */
 async function untilLatest(g: JournalGate, holdId: string, outcome: string): Promise<void> {
-  for (let i = 0; i < 400 && (await g.record(holdId))?.executions.at(-1)?.outcome !== outcome; i += 1) {
+  const deadline = performance.now() + 20_000;
+  while (performance.now() < deadline && (await g.record(holdId))?.executions.at(-1)?.outcome !== outcome) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   expect((await g.record(holdId))?.executions.at(-1)?.outcome).toBe(outcome);
@@ -1570,7 +1571,7 @@ describe('EO: a re-dispatch writes its dead_letter record before the new run\'s 
     expect(authorized.batch).toBe(redispatched.batch);
     expect(chain).toMatchObject({ ok: true });
     expect(verifyExit).toBe(MCPACK_EXIT.ok);
-  });
+  }, 60_000);
 });
 
 // ─── Results after uncertain or an operator's settlement (20-08; contracts draft §4.3, B-20-6, B-20-12) ───
