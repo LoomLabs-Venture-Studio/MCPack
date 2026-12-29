@@ -838,6 +838,52 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     await vi.waitFor(() => expect(error).toHaveBeenCalledTimes(1));
     await c.close();
   });
+
+  it('a flush of checkpoints.jsonl that failed: this copy adds none until it is restarted, one line on stderr says so, and evidence goes on', async () => {
+    const d = await deployment();
+    const dir = join(d.journalDir, '..', 'evidence');
+    let failing = false;
+    const io: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      open: async (path, flags, mode) => {
+        const handle = await fsp.open(path, flags, mode);
+        const sync = async (): Promise<void> => {
+          if (failing) throw new Error('EIO: i/o error, fsync');
+          await handle.sync();
+        };
+        return path.endsWith(CHECKPOINTS_FILE) ? new Proxy(handle, { get: (target, name) => (name === 'sync' ? sync : Reflect.get(target, name, target)) }) : handle;
+      },
+    };
+    const logs: string[] = [];
+    const started = await d.start({ evidence: { sink: createFileEvidenceSink({ dir }, io), checkpointIntervalMs: 1000 }, io: { log: (line) => logs.push(line) } });
+    const file = join(dir, CHECKPOINTS_FILE);
+    const metrics = () => started.handle.metrics().evidence!;
+    failing = true;
+    await ping(started);
+    await vi.waitFor(() => expect(metrics().checkpointFailures).toBe(1), { timeout: 30_000, interval: 10 });
+    // The disk is well again, and the next append comes: it is refused all the same.
+    failing = false;
+    const left = readFileSync(file, 'utf8');
+    await ping(started);
+    await drained(started);
+    await vi.waitFor(() => expect(metrics().checkpointFailures).toBeGreaterThanOrEqual(3), { timeout: 30_000, interval: 10 });
+    expect(readFileSync(file, 'utf8')).toBe(left);
+    const said = logs.filter((line) => line.includes('checkpoint'));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain(`MCPack: warning: a flush of the checkpoint file ${file} failed (EIO: i/o error, fsync), so its last lines may not be on disk. This copy adds no more checkpoints until it is restarted.`);
+    await stop(started);
+    // A new process goes on from the line that is there.
+    const { checkpoints } = parseCheckpointsFile(left) as { checkpoints: readonly Checkpoint[] };
+    const again = await d.start({ evidence: { sink: fileEvidenceSink({ dir }), checkpointIntervalMs: 1000 } });
+    expect(metrics().lastCheckpointSeq).toBeLessThan(checkpoints.at(-1)!.seq);
+    await ping(again);
+    await vi.waitFor(() => {
+      const after = parseCheckpointsFile(readFileSync(file, 'utf8')) as { checkpoints: readonly Checkpoint[] };
+      expect(after.checkpoints.length).toBeGreaterThan(checkpoints.length);
+    }, { timeout: 30_000, interval: 10 });
+    await stop(again);
+  }, 60_000);
 });
 
 describe('CK-3: an empty declared store with a non-empty journal is refused until the one-time confirmation', () => {

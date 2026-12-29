@@ -92,7 +92,10 @@
  *   over the same directory in one process take turns for the checkpoint
  *   file too (its own turn, apart from the evidence files'); the
  *   check-then-append isn't atomic across processes, where only the drain
- *   duty's holder appends (19-12).
+ *   duty's holder appends (19-12). A whole line is never cut, by anyone: every
+ *   copy may read it without a lock. After a flush of this file that failed,
+ *   the instance adds nothing to it for as long as the process runs (at the
+ *   store, below).
  * - **Several copies** (plan 19-12): only the drain duty's holder sends, and
  *   to a reference file sink (the default or one configured as
  *   `config.evidence.sink`) only while it also holds the duty's lock, so the
@@ -105,9 +108,15 @@
  *   The sink can't see the lock. What it may rely on: the drain aborts a call's
  *   `signal` first, then waits for the call before it releases the lock (for
  *   `sinkTimeoutMs` and `durableWaitTimeoutMs` together, or at shutdown to the
- *   journal's close bound). So the sink looks at `signal` right before it
- *   removes, cuts or replaces a file, and does none of it once that aborted; and
- *   `close`, which comes after the lock's release, does none of it at all.
+ *   journal's close bound). So the sink looks at `signal` right before each
+ *   step that changes a file (a write, a creation, a cut, a removal, a rename),
+ *   and does none of it once that aborted; `close`, which comes after the lock's
+ *   release, does none of it at all. A cut, a removal or a rename is one
+ *   synchronous call with that look ({@link NODE_IO}), so it can't land later.
+ *   A write already handed to the system can: that is the exception above. At
+ *   startup the checkpoint store's 10 s run out and the lock goes in one step,
+ *   without a wait, so there it can be the one line of an append. Only its own
+ *   copy ("copy-", a random name) does the sink remove whenever it is done with it.
  * - **Retention** is the operator's: old evidence files may be moved or
  *   deleted, never the newest (the sink appends to it, and may put a copy in its place), and best not the one
  *   before it: a replay that reaches into a file moved away is refused
@@ -119,7 +128,7 @@
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, ftruncateSync, renameSync, unlinkSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -253,6 +262,15 @@ function fileChanged(name: string): Error {
   return new Error(`MCPack: the evidence file ${name} changed while the sink copied it, so nothing was acknowledged.`);
 }
 
+/** The operator line when a flush of the checkpoint file failed, once ({@link onCheckpointDoubt}) **[DOCUMENTED]**. */
+function checkpointsDoubtful(path: string, error: unknown): string {
+  return (
+    `MCPack: warning: a flush of the checkpoint file ${escapeForDisplay(path)} failed (${escapeForDisplay(error instanceof Error ? error.message : String(error))}), ` +
+    'so its last lines may not be on disk. This copy adds no more checkpoints until it is restarted. Until then, unless another copy adds them, new records have no checkpoint, ' +
+    'and compaction\'s journal.kept waits for one, for at most 24 hours. Once the disk is well, restart this copy: see docs/evidence.md, "The file sink".'
+  );
+}
+
 /** The file name for a file starting at `evidenceSeq`. @since v2.0 (Phase 19) */
 export function evidenceFileName(evidenceSeq: number): string {
   return `evidence-${String(evidenceSeq).padStart(16, '0')}.jsonl`;
@@ -356,6 +374,8 @@ export interface FileSinkIo {
   /** Default `fs.promises`' (22); optional so existing seams still fit. */
   rename?(from: string, to: string): Promise<void>;
   unlink?(path: string): Promise<void>;
+  /** Default the handle's own. */
+  truncate?(handle: FileHandle, length: number): Promise<void>;
   /** Unused since 19-13 (the checkpoint store reads only its file's tail, through `open`); optional so existing seams still fit. */
   readFile?(path: string, encoding: 'utf8'): Promise<string>;
 }
@@ -368,12 +388,22 @@ const NUMERIC_FLAGS: Readonly<Record<string, number>> = {
   ax: constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_EXCL,
 };
 
-const NODE_IO: FileSinkIo = {
+/**
+ * The real calls. Those that remove, cut or replace a file are done when they return: together with the look at
+ * `signal` right before, one step that nothing comes into. Handed to the thread pool, one could wait there while the
+ * drain's lock goes to another copy. Exported for tests.
+ *
+ * @internal
+ */
+export const NODE_IO = {
   mkdir: (path, options) => fsp.mkdir(path, options),
   readdir: (path) => fsp.readdir(path),
   open: (path, flags, mode, noFollow) =>
     fsp.open(path, noFollow === true && flags in NUMERIC_FLAGS ? NUMERIC_FLAGS[flags]! | (constants.O_NOFOLLOW ?? 0) : flags, mode),
-};
+  rename: async (from, to) => renameSync(from, to),
+  unlink: async (path) => unlinkSync(path),
+  truncate: async (handle, length) => ftruncateSync(handle.fd, length),
+} satisfies FileSinkIo;
 
 /** What the key file's refusal says of each finding (`src/keys/file-provider.ts`), for a file or directory of the sink. */
 function sinkReason(finding: FileFinding, directory: boolean): string {
@@ -468,13 +498,14 @@ interface Batch {
 /**
  * Write all of `data` to `file`. A write the kernel cuts short (the disk fills partway; a signal) resolves with the
  * count it wrote, not an error, so the rest is written in further calls; one that takes no bytes throws, so the
- * caller never acknowledges lines that aren't fully in the file.
+ * caller never acknowledges lines that aren't fully in the file. `signal` is looked at right before each call.
  */
-async function writeAll(file: Appending, data: string | Uint8Array): Promise<void> {
+async function writeAll(file: Appending, data: string | Uint8Array, signal: AbortSignal): Promise<void> {
   const total = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : data.length;
   let written = 0;
   let bytes = typeof data === 'string' ? undefined : data;
   while (written < total) {
+    signal.throwIfAborted();
     // The usual write is one call with the string as it is; a short one continues from the byte it stopped at.
     const { bytesWritten } = bytes === undefined ? await file.handle.write(data as string) : await file.handle.write(bytes, written, total - written);
     if (!(bytesWritten > 0)) throw new Error('MCPack: a write to an evidence file wrote no bytes (the disk may be full).');
@@ -494,6 +525,19 @@ async function lstatOf(path: string): Promise<BigIntStats | undefined> {
 
 /** Each reference file sink's reopen (below), by the sink object: nothing on the frozen public object, no public API. */
 const REOPEN = new WeakMap<object, () => Promise<void>>();
+
+/** Who is told, once, that a reference file sink is in doubt about its checkpoint file, by the sink object. */
+const CHECKPOINT_DOUBT = new WeakMap<object, (line: string) => void>();
+
+/**
+ * Internal: `say` gets the operator line when `sink`, a reference file sink, adds no more checkpoints because a flush
+ * of its checkpoint file failed: once, for that lasts as long as the process (`serve.ts`). Nothing for any other sink.
+ *
+ * @internal
+ */
+export function onCheckpointDoubt(sink: object, say: (line: string) => void): void {
+  CHECKPOINT_DOUBT.set(sink, say);
+}
 
 /** Each reference file sink's resolved directory, by the sink object (the fingerprint names it, draft §1.7). */
 const DIRECTORIES = new WeakMap<object, string>();
@@ -532,9 +576,9 @@ export function fileSinkDirectory(sink: unknown): string | undefined {
  * the same `dir`, `maxFileBytes` and `io`. Since M1 each write also checks
  * whether the files changed (`refresh`), so the reopen is no longer what
  * keeps copies from writing a record twice. It is what makes the sink forget
- * a batch or a checkpoint line that failed and that it couldn't undo yet (22;
- * module comment): `serve.ts` calls it again when the copy gives the duty up,
- * before the lock is released.
+ * a batch that failed and that it couldn't take back yet (22; module
+ * comment): `serve.ts` calls it again when the copy gives the duty up, before
+ * the lock is released.
  * `src/evidence/sink.ts` calls it to recognise a configured one, which it
  * returns as it is (carry 22, 20-02), and `src/serve.ts` to reopen the sink
  * before sending.
@@ -613,8 +657,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   /** One write at a time (the drain never overlaps them; a direct caller might). */
   let queue: Promise<unknown> = Promise.resolve();
 
-  const rename = io.rename ?? fsp.rename;
-  const unlink = io.unlink ?? fsp.unlink;
+  const rename = io.rename ?? NODE_IO.rename;
+  const unlink = io.unlink ?? NODE_IO.unlink;
+  const truncate = io.truncate ?? ((handle: FileHandle, length: number): Promise<void> => handle.truncate(length));
 
   /** The evidence files' names, in order. */
   const evidenceFiles = async (): Promise<string[]> => (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
@@ -625,7 +670,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   /** Open (or create; with `ax`, only that) the file `name`, `bytes` long, for appends only (O_APPEND): a write never lands anywhere but the end. */
-  const openNewest = async (name: string, bytes: number, flags = 'a'): Promise<OpenFile> => {
+  const openNewest = async (name: string, bytes: number, signal: AbortSignal, flags = 'a'): Promise<OpenFile> => {
+    signal.throwIfAborted();
     const handle = await openChecked(join(dir, name), flags, 0o600);
     try {
       return await openFile(handle, name, bytes);
@@ -636,7 +682,8 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   /** Start the evidence file `name` for `batch`. Never one that is there already: it would be somebody else's. */
-  const createFile = async (name: string, batch: Batch): Promise<OpenFile> => {
+  const createFile = async (name: string, batch: Batch, signal: AbortSignal): Promise<OpenFile> => {
+    signal.throwIfAborted();
     const created: Batch['created'][number] = { name };
     batch.created.push(created);
     const handle = await openChecked(join(dir, name), 'ax', 0o600, (made) => {
@@ -665,7 +712,11 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   const prepare = async (signal: AbortSignal): Promise<void> => {
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
     // One that a process left when it died; one that can't be removed now is tried again at the next open.
-    for (const name of await io.readdir(dir)) if (COPY_FILE.test(name) && name !== begun?.copy.name) await unlink(join(dir, name)).catch(() => undefined);
+    for (const name of await io.readdir(dir)) {
+      if (!COPY_FILE.test(name) || name === begun?.copy.name) continue;
+      signal.throwIfAborted();
+      await unlink(join(dir, name)).catch(() => undefined);
+    }
     const newest = (await evidenceFiles()).at(-1);
     heldHash = undefined;
     if (newest === undefined) {
@@ -681,7 +732,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       const keep = await wholeLinesEnd(handle, size);
       if (keep < size) {
         signal.throwIfAborted();
-        await handle.truncate(keep);
+        await truncate(handle, keep);
         await handle.sync();
       }
       if (keep === 0) {
@@ -709,7 +760,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         const hash: unknown = (last as { hash?: unknown }).hash;
         if (typeof hash === 'string') heldHash = hash;
       }
-      const found = await openNewest(newest, keep);
+      const found = await openNewest(newest, keep, signal);
       if (!sameFile(read, found)) {
         await closeFiles([found]);
         throw fileReplaced(newest);
@@ -854,14 +905,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         copy = undefined;
         of = now;
       }
-      copy ??= await openNewest(`copy-${randomBytes(6).toString('hex')}.tmp`, 0, 'ax');
+      copy ??= await openNewest(`copy-${randomBytes(6).toString('hex')}.tmp`, 0, signal, 'ax');
       // Read and written, never `copyFile`: a filesystem that shares blocks between files would share the lost ones.
       const window = Buffer.alloc(COPY_BYTES);
       while (copy.bytes < old.bytes) {
-        signal.throwIfAborted();
         const { bytesRead } = await source.read(window, 0, Math.min(COPY_BYTES, old.bytes - copy.bytes), copy.bytes);
         if (bytesRead === 0) throw fileChanged(old.name);
-        await writeAll(copy, window.subarray(0, bytesRead));
+        await writeAll(copy, window.subarray(0, bytesRead), signal);
       }
       // What was read above came from memory, perhaps: the copy must have what the batch was compared with.
       await checkNumbers(batch, signal, copy.name).catch((error: unknown) => {
@@ -916,7 +966,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     // Longer than this instance made it: another process appended, and what it wrote may be acknowledged.
     if (ours && first !== undefined && before !== undefined && (await first.handle.stat()).size === first.bytes) {
       signal.throwIfAborted();
-      await first.handle.truncate(before);
+      await truncate(first.handle, before);
       first.bytes = before;
       await first.handle.sync();
     }
@@ -941,7 +991,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     /** Write those lines and flush the file. */
     const put = async (file: OpenFile): Promise<void> => {
       if (file === batch.first && text !== '') batch.before = file.bytes;
-      await writeAll(file, text);
+      await writeAll(file, text, signal);
       await file.handle.sync();
     };
     /** Whoever made the newest file, or put it there, may have died before its name was flushed. */
@@ -973,7 +1023,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
           }
           text = '';
           textBytes = 0;
-          current = await createFile(evidenceFileName(seq), batch);
+          current = await createFile(evidenceFileName(seq), batch, signal);
           // Once more: until the next one was there it was the newest, whose replacement is to be noticed.
           if (finished !== undefined) await checkInPlace(finished);
         }
@@ -1008,15 +1058,17 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   // without its "\n" is an append that never completed, so never acknowledged: `latest` ignores it and the next
   // append cuts it first.
   //
-  // What is answered is on disk (22; "What a failed fsync may have lost", module comment). An append that fails, at
-  // whatever step, was never acknowledged: its line is cut off again before this instance reads or appends anything.
-  // Once the sink was reopened or closed it isn't: another copy may have answered from that line. This instance then
-  // answers from the lines before it only, for it knows that the line may be lost.
+  // What is answered is on disk (22; "What a failed fsync may have lost", module comment). A whole line is never cut:
+  // `latest` needs no lock, so another copy may have answered from it as soon as it was there. So when a flush of
+  // the file or of its name fails, this instance is in doubt about what is after the lines before it, and stays so for
+  // as long as the process runs: it answers only while the file's whole lines end with those, appends nothing, and says
+  // so once ({@link onCheckpointDoubt}). Nothing is mended in place, and no copy is made as of an evidence file, for
+  // this one is never rotated. A write that failed or stopped partway is no such case: no flush reported a loss, so the
+  // next append cuts what has no line end, and a line that did get there whole is flushed like another process's.
   // Lines this instance didn't write may be of a process that died before its `fsync`, or before the directory's: both
-  // are flushed before the first answer from them. No copy is made as of an evidence file, for this one is never
-  // rotated. So one case stays open: an `fsync` failed, the line wasn't cut off (the process ended, or it was another
-  // one's), and another process or instance goes on without a reboot. Its flush succeeds, and a power cut can still
-  // take that line and what follows it.
+  // are flushed before the first answer from them. So one case stays open: an `fsync` failed, and another copy, or a
+  // new process without a reboot, goes on from that line. Its flush succeeds, and a power cut can still take that line
+  // and what follows it.
 
   const checkpointsPath = join(dir, CHECKPOINTS_FILE);
 
@@ -1026,64 +1078,29 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   /** The file as this instance last flushed it, with its name. */
   let flushedCheckpoints: BigIntStats | undefined;
-  /** An append that failed and whose line isn't cut off yet: the file, and its size before it. */
-  let failedAppend: { readonly file: Appending; readonly before: number } | undefined;
-  /**
-   * The file an `fsync` failed on with lines this instance can't cut off, for they aren't its own, or may have been
-   * answered from by another copy since: for what is after `through`, another `fsync` proves nothing. It stays open, for
-   * whatever is done to it, it is that file ({@link sameFile}); its size and change time would clear it at the next append.
-   */
-  let doubtful: { readonly handle: FileHandle; readonly through: number } | undefined;
+  /** Where the lines end that are known to be on disk, once a flush of the file failed. */
+  let doubtful: number | undefined;
 
-  const doubt = async (handle: FileHandle, through: number): Promise<void> => {
-    await closeDoubtful();
-    doubtful = { handle, through };
-  };
-  const closeDoubtful = async (): Promise<void> => {
-    await doubtful?.handle.close().catch(() => undefined);
-    doubtful = undefined;
-  };
-
-  /** Cut the line of the append that failed. Throws when that fails too: it is then still to be done. As in `takeBack`, not once `signal` aborted. */
-  const cutFailedAppend = async (signal: AbortSignal): Promise<void> => {
-    const { file, before } = failedAppend!;
-    if ((await file.handle.stat()).size === file.bytes) {
-      signal.throwIfAborted();
-      await file.handle.truncate(before);
-      file.bytes = before;
-      await file.handle.sync();
-      await closeFiles([file]);
-    } else {
-      // Another process appended after it.
-      await doubt(file.handle, before);
-    }
-    failedAppend = undefined;
-  };
-
-  /** Before anything is answered from the file: its lines through `end`, and its name, are on disk. */
-  const flushCheckpoints = async (handle: FileHandle, file: BigIntStats, end: number): Promise<void> => {
-    if (untouched(flushedCheckpoints, file)) return;
-    if (doubtful !== undefined && sameFile(await doubtful.handle.stat({ bigint: true }), file)) {
-      if (end <= doubtful.through) return;
-      throw new Error(`MCPack: an fsync of ${CHECKPOINTS_FILE} failed, so its last lines may not be on disk; this process uses it no more.`);
-    }
+  /** Flush the file, whose lines through `known` are on disk, and with `name` its name too. */
+  const flush = async (handle: FileHandle, known: number, name: boolean): Promise<void> => {
     try {
       await handle.sync();
+      if (name) await syncDir(io, dir);
     } catch (error: unknown) {
-      await doubt(handle, 0);
+      if (doubtful === undefined) CHECKPOINT_DOUBT.get(sink)?.(checkpointsDoubtful(checkpointsPath, error));
+      doubtful = known;
       throw error;
     }
-    await syncDir(io, dir);
-    flushedCheckpoints = file;
   };
+
+  const inDoubt = (): Error => new Error(`MCPack: a flush of ${CHECKPOINTS_FILE} failed, so its last lines may not be on disk; this process adds none until it is restarted.`);
 
   /**
    * The last complete line and where the file's complete lines end; null when the file is missing or holds none.
    * With `passLater`, a last line of a later checkpoint version (§2.4) is returned as it is, whatever its shape, for
    * startup to refuse by name: only `latest` passes it; `append` refuses it, since it can't judge a successor.
    */
-  const tail = async (signal: AbortSignal, passLater = false): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly file: BigIntStats } | null> => {
-    if (failedAppend !== undefined) await cutFailedAppend(signal);
+  const tail = async (passLater = false): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly file: BigIntStats } | null> => {
     let handle: FileHandle;
     try {
       handle = await openChecked(checkpointsPath, 'r');
@@ -1094,6 +1111,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     try {
       const file = await handle.stat({ bigint: true });
       const end = await wholeLinesEnd(handle, Number(file.size));
+      if (doubtful !== undefined && end > doubtful) throw inDoubt();
       const from = Math.max(0, end - TAIL_BYTES);
       const bytes = await readRange(handle, from, end);
       // The last non-empty complete line (blank lines hold no checkpoint).
@@ -1115,10 +1133,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       if (problem !== null && !(passLater && laterCheckpointVersion(value) !== undefined)) {
         throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
       }
-      await flushCheckpoints(handle, file, end);
+      if (!untouched(flushedCheckpoints, file)) {
+        await flush(handle, 0, true);
+        flushedCheckpoints = file;
+      }
       return { latest: value as Checkpoint, end, file };
     } finally {
-      if (doubtful?.handle !== handle) await handle.close();
+      await handle.close();
     }
   };
 
@@ -1138,12 +1159,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const latest = async (signal: AbortSignal): Promise<Checkpoint | null> => {
     signal.throwIfAborted();
-    return (await tail(signal, true))?.latest ?? null;
+    return (await tail(true))?.latest ?? null;
   };
 
   const append = async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
     signal.throwIfAborted();
-    const found = await tail(signal);
+    if (doubtful !== undefined) throw inDoubt();
+    const found = await tail();
     // Rule 1: the store serves the deployment of the chain it holds (learned from its first append); it reads that
     // from the same latest the chain rule judges against, before anything is written.
     if (found !== null && found.latest !== null && cp.deployment !== found.latest.deployment) throw new Error(OTHER_DEPLOYMENT);
@@ -1151,37 +1173,27 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     if (verdict === 'equal') return { ok: true };
     if (verdict === 'conflict') return { ok: false, reason: 'conflict' };
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
+    signal.throwIfAborted();
     const handle = await openChecked(checkpointsPath, 'a', 0o600);
-    let file: BigIntStats;
     try {
-      file = await handle.stat({ bigint: true });
+      let file = await handle.stat({ bigint: true });
       // The line follows what was read above, in the file it was read from.
       if (found === null ? file.size > 0n : !untouched(found.file, file)) throw new Error(`MCPack: ${CHECKPOINTS_FILE} was changed or replaced while the sink read it, so nothing was appended.`);
       if (found !== null && BigInt(found.end) < file.size) {
-        // An append that never completed: cut it, so the new line starts on a line of its own.
+        // An append that never completed, and that no reader answers from: cut it, so the new line starts on a line of its own.
         signal.throwIfAborted();
-        await handle.truncate(found.end);
-        await handle.sync();
+        await truncate(handle, found.end);
+        await flush(handle, found.end, false);
         file = await handle.stat({ bigint: true });
       }
-    } catch (error: unknown) {
-      await handle.close().catch(() => undefined);
-      throw error;
-    }
-    const appending: Appending = { handle, bytes: Number(file.size) };
-    try {
-      await writeAll(appending, `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`);
+      const before = Number(file.size);
+      await writeAll({ handle, bytes: before }, `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`, signal);
       const written = await handle.stat({ bigint: true });
-      await handle.sync();
-      if (!untouched(flushedCheckpoints, file)) await syncDir(io, dir);
+      await flush(handle, before, !untouched(flushedCheckpoints, file));
       flushedCheckpoints = written;
-    } catch (error: unknown) {
-      failedAppend = { file: appending, before: Number(file.size) };
-      // One that fails is tried again before the file is read (`tail`).
-      await cutFailedAppend(signal).catch(() => undefined);
-      throw error;
+    } finally {
+      await handle.close().catch(() => undefined);
     }
-    await handle.close();
     return { ok: true };
   };
 
@@ -1193,21 +1205,18 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   };
 
   /**
-   * Close the files, and forget what failed and isn't undone: from here on they may be another copy's to write to (the
+   * Close the files, and forget the batch that failed and isn't taken back: from here on they may be another copy's to write to (the
    * module comment, "Several copies"), so nothing in them is this instance's to remove or cut any more.
    */
   const letGo = async (): Promise<void> => {
     await closeCurrent();
     await forgetBatch();
-    if (failedAppend !== undefined) await doubt(failedAppend.file.handle, failedAppend.before);
-    failedAppend = undefined;
   };
 
   const closeAll = async (): Promise<void> => {
     await letGo();
     await dropCopy(begun?.copy);
     begun = undefined;
-    await closeDoubtful();
   };
 
   const checkpoints: CheckpointStore = Object.freeze({
@@ -1219,8 +1228,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       if (problem !== null) throw new Error(`MCPack: the checkpoint store refused a checkpoint that isn't valid: ${problem}.`);
       return serial(() => checkpointTurn(() => append(cp, signal), signal));
     },
-    // In turn only when it cuts a line first.
-    latest: (signal: AbortSignal) => serial(() => (failedAppend === undefined ? latest(signal) : checkpointTurn(() => latest(signal), signal))),
+    latest: (signal: AbortSignal) => serial(() => latest(signal)),
   });
 
   const sink: EvidenceSink = Object.freeze({

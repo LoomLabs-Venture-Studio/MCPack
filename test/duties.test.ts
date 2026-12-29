@@ -3164,7 +3164,7 @@ describe('served copies with duties', () => {
     expect(closed).toBe(0);
   }, 60_000);
 
-  // 22 (#56): the file sink undoes a batch or a checkpoint line that failed, and tries again when that fails too. Once the
+  // 22 (#56): the file sink undoes a batch that failed, and tries again when that fails too. A checkpoint line is never cut. Once the
   // copy gave the duty's lock up, what is under those names may be another copy's, acknowledged, on ext4 under the same
   // inode number. The duty stops, and then the sink forgets it.
   describe.each([['a file a record', 1], ['one file', undefined]] as const)('the file sink of a copy that no longer has the drain lock, %s', (_, maxFileBytes) => {
@@ -3238,7 +3238,7 @@ describe('served copies with duties', () => {
       disk.failing = 'checkpoints';
       await vi.waitFor(async () => {
         await pingUntilItRuns(a, signal);
-        expect(disk.touched.map(({ what }) => what)).toContain(`cut ${CHECKPOINTS_FILE}`);
+        expect(a.handle.metrics().evidence!.checkpointFailures).toBeGreaterThan(0);
       }, { timeout: 10_000, interval: 50 });
       await complete(a);
       await fail();

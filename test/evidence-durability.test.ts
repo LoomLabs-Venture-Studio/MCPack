@@ -3,7 +3,9 @@
  * still lose, and the file sink acknowledges none its own files may still lose. The disk is the model of
  * `support/power-cut.ts`, which drops what wasn't fsynced; every copy here is one view of it.
  */
-import { appendFileSync, closeSync, copyFileSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, closeSync, copyFileSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { mkdtemp } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,7 +17,7 @@ import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from '../src/evi
 import type { DrainOptions, EvidenceDrain } from '../src/evidence/drain.js';
 import { checkpointDigest, parseCheckpointsFile } from '../src/evidence/checkpoint.js';
 import { readFileSinkRecords } from '../src/evidence/file-sink-reader.js';
-import { CHECKPOINTS_FILE, createFileEvidenceSink, evidenceFileName, fileSinkReopen } from '../src/evidence/file-sink.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink, evidenceFileName, fileSinkReopen, NODE_IO, onCheckpointDoubt } from '../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { KEPT_FILE } from '../src/journal/compaction.js';
@@ -594,6 +596,24 @@ const changing = (io: FileSinkIo, change: (handle: FileHandle, path: string, fla
   },
 });
 
+/** `io` with every call, its handles' too, through `around`: the call's name, the call itself, and the path (of a rename, the new one). */
+const everyCall = (io: FileSinkIo, around: (name: string, run: () => Promise<unknown>, path: string) => Promise<unknown>): FileSinkIo => ({
+  mkdir: (path, options) => around('mkdir', () => io.mkdir(path, options), path),
+  readdir: (path) => around('readdir', () => io.readdir(path), path) as Promise<string[]>,
+  rename: (from, to) => around('rename', () => io.rename!(from, to), to) as Promise<void>,
+  unlink: (path) => around('unlink', () => io.unlink!(path), path) as Promise<void>,
+  open: async (path, flags, mode) => {
+    const handle = (await around(`open ${flags}`, () => io.open(path, flags, mode), path)) as FileHandle;
+    return new Proxy(handle, {
+      get: (target, name) => {
+        const real: unknown = Reflect.get(target, name, target);
+        if (typeof real !== 'function') return real;
+        return (...args: unknown[]) => around(String(name), async () => (real as (...rest: unknown[]) => unknown).apply(target, args), path);
+      },
+    });
+  },
+});
+
 describe('the file sink acknowledges only what it flushed', () => {
   it('a batch that fails is taken back, from every file it went to; sent again, it goes to new blocks', async () => {
     const [one, three, five] = [1, 3, 5].map(evidenceFileName);
@@ -1126,41 +1146,124 @@ describe('the checkpoint file answers only with what is on disk', () => {
     return (parsed as { checkpoints: readonly Checkpoint[] }).checkpoints.map((cp) => cp.seq);
   };
 
-  it('the line of an append that failed is cut before anything is read or appended: the same one, a newer one, latest', async () => {
-    const second = cpAt(2, first);
-    for (const next of [second, cpAt(3, first)]) {
-      for (const cutFails of [false, true]) {
-        const { dir, disk, view, again } = await sinkAlone();
-        let failing = cutFails;
-        const io = changing(view.io, (handle) => ({
-          truncate: async (length: number) => {
-            if (!failing) return handle.truncate(length);
-            failing = false;
-            throw new Error('EIO');
-          },
-        }));
-        const store = again(io).checkpoints!;
-        await store.append(first, signal());
-        view.failSync(CHECKPOINTS_FILE);
-        await expect(store.append(second, signal())).rejects.toThrow('EIO');
-        expect(await store.latest(signal())).toEqual(first);
-        expect(await store.append(next, signal())).toEqual({ ok: true });
-        expect(held(disk, dir)).toEqual([1, next.seq]);
+  const lineOf = (cp: Checkpoint): string => `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`;
+  const seqsOf = (text: string): number[] => (parseCheckpointsFile(text) as { checkpoints: readonly Checkpoint[] }).checkpoints.map((cp) => cp.seq);
+
+  it('after a flush that failed, the store answers only from the lines before, appends nothing and says so once; the line stays, and another copy goes on from it', async () => {
+    const [second, third] = [cpAt(2, first), cpAt(3, cpAt(2, first))];
+    for (const how of ['first', 'later', 'directory'] as const) {
+      const { dir, view, sink, again } = await sinkAlone();
+      const file = join(dir, CHECKPOINTS_FILE);
+      const said: string[] = [];
+      onCheckpointDoubt(sink, (line) => said.push(line));
+      const store = sink.checkpoints!;
+      if (how === 'later') await store.append(first, signal());
+      const [failing, next] = how === 'later' ? [second, third] : [first, second];
+      view.failSync(how === 'directory' ? dir : CHECKPOINTS_FILE);
+      await expect(store.append(failing, signal())).rejects.toThrow('EIO');
+      const left = `${how === 'later' ? lineOf(first) : ''}${lineOf(failing)}`;
+      for (const then of ['at once', 'reopened', 'closed']) {
+        if (then === 'reopened') await fileSinkReopen(sink)!();
+        if (then === 'closed') await sink.close();
+        await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
+        for (const cp of [failing, next]) await expect(store.append(cp, signal())).rejects.toThrow('adds none until it is restarted');
+        expect(readFileSync(file, 'utf8')).toBe(left);
       }
+      expect(said).toHaveLength(1);
+      expect(said[0]).toContain(`a flush of the checkpoint file ${file} failed (EIO`);
+      const other = again().checkpoints!;
+      expect(await other.latest(signal())).toEqual(failing);
+      expect(await other.append(next, signal())).toEqual({ ok: true });
+      expect(readFileSync(file, 'utf8')).toBe(left + lineOf(next));
+      await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
     }
   });
 
-  it('the directory is flushed until that succeeded once', async () => {
-    const { dir, disk, view, sink } = await sinkAlone();
-    const store = sink.checkpoints!;
-    view.failSync(dir);
-    await expect(store.append(first, signal())).rejects.toThrow('EIO');
-    const newer = cpAt(2, null);
-    expect(await store.append(newer, signal())).toEqual({ ok: true });
-    expect(held(disk, dir)).toEqual([2]);
-    const synced = view.synced.length;
-    await store.append(cpAt(3, newer), signal());
-    expect(view.synced.slice(synced)).toEqual([join(dir, CHECKPOINTS_FILE)]);
+  it('a write that failed leaves no doubt: the next append cuts what has no line end, and a line that got there whole is flushed first', async () => {
+    for (const wrote of [0, 40, Infinity]) {
+      const { dir, disk, view, again } = await sinkAlone();
+      let failing = false;
+      const sink = again(
+        changing(view.io, (handle) => ({
+          write: async (data: string) => {
+            if (!failing) return handle.write(data);
+            failing = false;
+            if (wrote > 0) await handle.write(Buffer.from(data).subarray(0, wrote));
+            throw new Error('ENOSPC');
+          },
+        })),
+      );
+      const said: string[] = [];
+      onCheckpointDoubt(sink, (line) => said.push(line));
+      const store = sink.checkpoints!;
+      await store.append(first, signal());
+      failing = true;
+      await expect(store.append(cpAt(2, first), signal())).rejects.toThrow('ENOSPC');
+      expect((await store.latest(signal()))!.seq).toBe(wrote === Infinity ? 2 : 1);
+      expect(await store.append(cpAt(2, first), signal())).toEqual({ ok: true });
+      expect(held(disk, dir)).toEqual([1, 2]);
+      expect(said).toEqual([]);
+    }
+  });
+
+  it('no call that fails, before or after it did its work, takes a whole line off the file; a copy that reads at every step finds its line again', async () => {
+    const chain = [first];
+    for (let seq = 2; seq <= 5; seq += 1) chain.push(cpAt(seq, chain.at(-1)!));
+    const torn = '{"v":0,"deployment":"d","se';
+    const names = new Set<string>();
+    for (const late of [false, true]) {
+      for (let k = 0, came = true; came; k += 1) {
+        const { dir, view, again } = await sinkAlone();
+        const file = join(dir, CHECKPOINTS_FILE);
+        const other = again(view.io).checkpoints!;
+        writeFileSync(file, `${lineOf(first)}${torn}`, { mode: 0o600 });
+        let wholes = lineOf(first);
+        let made = 0;
+        let watching = true;
+        /** What the other copy reads now is the last whole line, and every whole line there was is still there. */
+        const look = async (): Promise<void> => {
+          if (!watching) return;
+          const text = readFileSync(file, 'utf8');
+          const now = text.slice(0, text.lastIndexOf('\n') + 1);
+          expect(now.startsWith(wholes)).toBe(true);
+          wholes = now;
+          expect(lineOf((await other.latest(signal()))!)).toBe(now.slice(now.lastIndexOf('\n', now.length - 2) + 1));
+        };
+        const io = everyCall(view.io, async (name, run) => {
+          const fails = made++ === k;
+          names.add(name);
+          // A close that fails has closed the file all the same.
+          if (fails && !late && name !== 'close') throw new Error('EIO');
+          const answer = await run();
+          await look();
+          if (fails && name.startsWith('open')) await (answer as FileHandle).close();
+          if (fails) throw new Error('EIO');
+          return answer;
+        });
+        const run = async (sink: EvidenceSink): Promise<void> => {
+          const store = sink.checkpoints!;
+          for (const cp of chain.slice(1, 4)) {
+            await store.append(cp, signal()).catch(() => undefined);
+            await store.latest(signal()).catch(() => undefined);
+          }
+          await fileSinkReopen(sink)!();
+          await store.append(chain[4]!, signal()).catch(() => undefined);
+          await sink.close();
+        };
+        await run(again(io));
+        came = made > k;
+        watching = false;
+        // A new process goes on, whatever was left.
+        const store = again(view.io).checkpoints!;
+        const latest = (await store.latest(signal()))!;
+        expect(await store.append(cpAt(9, latest), signal())).toEqual({ ok: true });
+        const text = readFileSync(file, 'utf8');
+        expect(text.startsWith(wholes)).toBe(true);
+        expect(seqsOf(text)).toEqual([...chain.slice(0, latest.seq).map((cp) => cp.seq), 9]);
+      }
+    }
+    // The calls that this went through: a later one that changes the file belongs here too.
+    expect([...names].sort()).toEqual(['close', 'mkdir', 'open a', 'open r', 'read', 'stat', 'sync', 'truncate', 'write']);
   });
 
   it('what a process that died before its fsync left is flushed with its name before the first answer; when that fails, there is none', async () => {
@@ -1186,8 +1289,6 @@ describe('the checkpoint file answers only with what is on disk', () => {
       await expect(answer(other)).rejects.toThrow('may not be on disk');
     }
   });
-
-  const lineOf = (cp: Checkpoint): string => `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`;
 
   it('an answer without a flush needs the file as it was flushed: not one that was edited, or that another process wrote to meanwhile', async () => {
     const { dir, disk, view, sink } = await sinkAlone();
@@ -1215,22 +1316,49 @@ describe('the checkpoint file answers only with what is on disk', () => {
     expect(view.synced.slice(synced)).toEqual([file, dir]);
   });
 
-  it('a file whose lines may be lost stays refused whatever is appended to it, and no other one is taken for it', async () => {
+  it('the cut of a torn line that could not be flushed is such a failure too; said once, however many calls fail; an append given up before its write leaves no doubt', async () => {
+    const start = async (io: (view: DiskView) => FileSinkIo) => {
+      const { dir, view, again } = await sinkAlone();
+      const file = join(dir, CHECKPOINTS_FILE);
+      writeFileSync(file, `${lineOf(first)}{"v":0,`, { mode: 0o600 });
+      const sink = again(io(view));
+      const said: string[] = [];
+      onCheckpointDoubt(sink, (line) => said.push(line));
+      return { file, view, store: sink.checkpoints!, said };
+    };
+    const cut = await start((view) => changing(view.io, (_handle, _path, flags) => (flags === 'a' ? { sync: () => Promise.reject(new Error('EIO')) } : undefined)));
+    await expect(cut.store.append(cpAt(2, first), signal())).rejects.toThrow('EIO');
+    await expect(cut.store.append(cpAt(2, first), signal())).rejects.toThrow('adds none until it is restarted');
+    expect(await cut.store.latest(signal())).toEqual(first);
+    appendFileSync(cut.file, 'x');
+    cut.view.failSync(CHECKPOINTS_FILE);
+    await expect(cut.store.latest(signal())).rejects.toThrow('EIO');
+    await expect(cut.store.latest(signal())).rejects.toThrow('may not be on disk');
+    expect(cut.said).toHaveLength(1);
+
+    const drain = new AbortController();
+    const given = await start((view) =>
+      changing(view.io, (handle) => ({
+        truncate: async (length: number) => {
+          await handle.truncate(length);
+          drain.abort(new Error('gave up'));
+        },
+      })),
+    );
+    await expect(given.store.append(cpAt(2, first), drain.signal)).rejects.toThrow('gave up');
+    expect(readFileSync(given.file, 'utf8')).toBe(lineOf(first));
+    expect(await given.store.append(cpAt(2, first), signal())).toEqual({ ok: true });
+    expect(given.said).toEqual([]);
+  });
+
+  it('a file whose flush failed stays refused, whatever is appended to it', async () => {
     const { dir, view, sink, again } = await sinkAlone();
-    const file = join(dir, CHECKPOINTS_FILE);
     await sink.checkpoints!.append(first, signal());
-    let open = 0;
-    const store = again(changing(view.io, (handle) => ((open += 1), { close: () => ((open -= 1), handle.close()) }))).checkpoints!;
+    const store = again().checkpoints!;
     view.failSync(CHECKPOINTS_FILE);
     await expect(store.latest(signal())).rejects.toThrow('EIO');
-    appendFileSync(file, lineOf(cpAt(2, first)));
+    appendFileSync(join(dir, CHECKPOINTS_FILE), lineOf(cpAt(2, first)));
     await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
-    // Open for as long as it is refused: its inode number is no other file's until then.
-    expect(open).toBe(1);
-    const bytes = readFileSync(file);
-    unlinkSync(file);
-    writeFileSync(file, bytes, { mode: 0o600 });
-    expect((await store.latest(signal()))!.seq).toBe(2);
   });
 
   it('a line is appended only to the file that was read, as it was read', async () => {
@@ -1258,57 +1386,91 @@ describe('the checkpoint file answers only with what is on disk', () => {
       expect((parseCheckpointsFile(readFileSync(file, 'utf8')) as { checkpoints: readonly Checkpoint[] }).checkpoints.map((cp) => cp.seq)).toEqual([1, 2]);
     }
   });
+});
 
-  it('no line is cut once the sink was reopened or closed, or the drain gave the call up: another copy may have answered from it', async () => {
-    const second = cpAt(2, first);
-    for (const how of ['reopen', 'close', 'gave up', 'gave up, torn'] as const) {
-      const { dir, view, again } = await sinkAlone();
-      const file = join(dir, CHECKPOINTS_FILE);
-      const drain = new AbortController();
-      let cuts = 0;
-      let armed = false;
-      const sink = again(
-        changing(view.io, (handle, _, flags) => ({
-          truncate: async (length: number) => {
-            cuts += 1;
-            if (armed) throw new Error('EIO');
-            return handle.truncate(length);
-          },
-          stat: (options?: { bigint: true }) => {
-            if (armed && how === 'gave up, torn' && flags === 'a') drain.abort(new Error('gave up'));
-            return handle.stat(options);
-          },
-        })),
-      );
-      const store = sink.checkpoints!;
-      await store.append(first, signal());
-      armed = true;
-      if (how === 'gave up, torn') {
-        appendFileSync(file, '{"v":0,');
-        const before = readFileSync(file, 'utf8');
-        await expect(store.append(second, drain.signal)).rejects.toThrow('gave up');
-        expect([cuts, readFileSync(file, 'utf8') === before]).toEqual([0, true]);
-        continue;
+describe('once the drain gave a call up, the sink changes nothing', () => {
+  const setting = { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'p1' } as const;
+  const cp: Checkpoint = { v: 0, deployment: 'd', seq: 1, head: POLICY, evidenceSeq: 1, evidenceHead: POLICY, policyHash: POLICY, setting, ts: T0, prev: null };
+
+  it('no write, creation, cut, removal or rename is asked for after the abort, at whatever call it comes', async () => {
+    const newest = evidenceFileName(1);
+    const scenarios: Readonly<Record<string, { readonly maxFileBytes?: number; run(dir: string, view: DiskView, again: (io: FileSinkIo) => EvidenceSink, io: FileSinkIo, abort: AbortSignal): Promise<unknown>; readonly changes: readonly string[] }>> = {
+      'a batch over three files that fails and is taken back': {
+        maxFileBytes: 700,
+        run: async (_, view, again, io, abort) => {
+          const sink = again(io);
+          await again(view.io).write(span(1, 1), signal());
+          view.failSync(evidenceFileName(5));
+          await sink.write(span(2, 6), abort).catch(() => undefined);
+          await sink.write(span(2, 6), abort);
+        },
+        changes: ['open ax', 'truncate', 'unlink', 'write'],
+      },
+      'a replay in a file of another process, with a torn end and a copy left there': {
+        run: async (dir, view, again, io, abort) => {
+          await again(view.io).write(span(1, 3), signal());
+          appendFileSync(join(dir, newest), '{"torn');
+          writeFileSync(join(dir, 'copy-0123456789ab.tmp'), 'x', { mode: 0o600 });
+          await again(io).write(span(2, 4), abort);
+        },
+        changes: ['open ax', 'rename', 'truncate', 'unlink', 'write'],
+      },
+      'a checkpoint after a torn one': {
+        run: async (dir, _, again, io, abort) => {
+          writeFileSync(join(dir, CHECKPOINTS_FILE), '{"v":0,', { mode: 0o600 });
+          await again(io).checkpoints!.append(cp, abort);
+        },
+        changes: ['truncate', 'write'],
+      },
+      'the first checkpoint': { run: (_dir, _view, again, io, abort) => again(io).checkpoints!.append(cp, abort), changes: ['open a', 'write'] },
+    };
+    for (const [name, { maxFileBytes, run, changes }] of Object.entries(scenarios)) {
+      const seen = new Set<string>();
+      for (let k = 0, came = true; came; k += 1) {
+        const { dir, view, again } = await sinkAlone();
+        const drain = new AbortController();
+        const late: string[] = [];
+        let made = 0;
+        const own = new Set<string>();
+        const io = everyCall(view.io, async (call, go, path) => {
+          const creates = call === 'open ax' || (call === 'open a' && !existsSync(path));
+          if (call === 'open ax' && path.includes('copy-')) own.add(path);
+          // The sink's own copy is nobody else's, whenever it goes.
+          if ((creates || ['write', 'truncate', 'unlink', 'rename'].includes(call)) && !(call === 'unlink' && own.has(path))) {
+            seen.add(call);
+            if (drain.signal.aborted) late.push(`${call} ${path.slice(dir.length + 1)}`);
+          }
+          const answer = await go();
+          if (made++ === k) drain.abort(new Error('gave up'));
+          return answer;
+        });
+        await run(dir, view, (over) => again(over, maxFileBytes), io, drain.signal).catch(() => undefined);
+        came = drain.signal.aborted;
+        expect([name, k, late]).toEqual([name, k, []]);
       }
-      const flush = view.hold(CHECKPOINTS_FILE);
-      view.failSync(CHECKPOINTS_FILE);
-      const appending = store.append(second, drain.signal);
-      await flush.reached;
-      if (how === 'gave up') drain.abort(new Error('gave up'));
-      flush.release();
-      await expect(appending).rejects.toThrow('EIO');
-      expect(cuts).toBe(how === 'gave up' ? 0 : 1);
-      armed = false;
-      cuts = 0;
-      if (how === 'gave up') {
-        // The same drain goes on: the line is still this instance's alone.
-        expect(await store.latest(signal())).toEqual(first);
-        expect(cuts).toBe(1);
-        continue;
-      }
-      await (how === 'reopen' ? fileSinkReopen(sink)!() : sink.close());
-      if (how === 'reopen') await expect(store.latest(signal())).rejects.toThrow('may not be on disk');
-      expect([cuts, readFileSync(file, 'utf8').split('\n').length]).toEqual([0, 3]);
+      expect([name, [...seen].sort()]).toEqual([name, changes]);
     }
+  });
+
+  it('a removal, a cut and a rename are done when the call returns, with every thread of the pool taken', async () => {
+    const { dir } = await sinkAlone();
+    const [a, b, pipe] = [join(dir, 'a'), join(dir, 'b'), join(dir, 'pipe')];
+    writeFileSync(a, 'abc');
+    const handle = await NODE_IO.open(a, 'r+', undefined, false);
+    execFileSync('mkfifo', [pipe]);
+    // Each of these opens takes a thread until somebody writes.
+    const taken = Array.from({ length: Number(process.env['UV_THREADPOOL_SIZE'] ?? 4) }, () => fsp.open(pipe, 'r'));
+    const done = [NODE_IO.truncate(handle, 1)];
+    const seen: unknown[] = [readFileSync(a, 'utf8')];
+    done.push(NODE_IO.rename(a, b));
+    seen.push(existsSync(a), existsSync(b));
+    done.push(NODE_IO.unlink(b));
+    seen.push(existsSync(b));
+    const writer = openSync(pipe, 'r+');
+    for (const reader of taken) await (await reader).close();
+    closeSync(writer);
+    await Promise.all(done);
+    await handle.close();
+    expect(seen).toEqual(['a', false, true, false]);
   });
 });
