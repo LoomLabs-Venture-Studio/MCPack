@@ -30,6 +30,7 @@ const FOUND: ResponseOutput = { scores: { injection: 0.9, none: 0 }, rulesFired:
 const RUNNING = 'was approved and is running';
 const HELD = { when: [{ id: 'asked', arg: '/q', op: 'eq', value: 'hold' }], approverRole: 'finance' };
 const reached = { id: 'after-customer', session: 'reached', dataClass: 'customer' };
+const PAID = { needsPlan: false, effect: 'pay', sideEffects: 'once', dataClasses: ['once'], handlerTimeoutMs: 400, deadLetter: { role: 'finance', overrideRole: 'lead' } };
 const RULEBOOK = {
   version: 1, planApproverRole: 'finance', planCaps: {},
   tools: {
@@ -38,6 +39,9 @@ const RULEBOOK = {
     send_email: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { when: [reached], approverRole: 'finance' } },
     post: { needsPlan: false, effect: 'send', sideEffects: 'once', hold: { ...HELD, when: [...HELD.when, reached] } },
     wipe: { needsPlan: false, effect: 'wipe', sideEffects: 'once', hold: HELD, denyIf: [{ id: 'unsure', session: 'unscreened' }] },
+    // Each has a rule on the class it reaches itself.
+    pay_once: { ...PAID, hold: HELD, denyIf: [{ id: 'one-payment', session: 'reached', dataClass: 'once' }] },
+    pay_asked: { ...PAID, hold: { ...HELD, when: [...HELD.when, { id: 'second-payment', session: 'reached', dataClass: 'once' }] } },
   },
 } as unknown as Rulebook;
 const NAMES = Object.keys(RULEBOOK.tools);
@@ -299,6 +303,23 @@ describe('SS-6: check 7 sees the session as it is at the run', () => {
     expect(await g.approve(id)).toMatchObject({ ok: true, status: 'refused' });
     expect(seen).toEqual([[], ['read_crm']]);
     expect((await g.records('completed', 'post'))[0]!.rulesFired).toEqual(['hold.rules_changed', 'rules.other_hold']);
+  });
+
+  it.each([
+    ['denies: the agent\'s next call is refused by it too', 'pay_once', 'rules.deny'],
+    ['holds: the agent\'s next call is held for it, and runs once approved', 'pay_asked', 'rules.other_hold'],
+  ] as const)("an operator's run again counts what its own first run added; a rule on that %s", async (_name, tool, rule) => {
+    const g = await newGate();
+    g.answers(() => new Promise<never>(() => undefined));
+    const id = await g.ran(tool, 'uncertain');
+    expect((await g.session())!.classes).toEqual(['once']);
+    expect(await g.act(id, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'uncertain', refusal: 'rules_changed' });
+    expect((await g.records('dead_letter', tool)).at(-1)!.rulesFired).toContain(rule);
+    // It is the same dead letter still, and can be settled.
+    expect(await g.act(id, { action: 'settle_not_done', reason: 'looked it up' })).toMatchObject({ ok: true });
+    if (tool === 'pay_asked') return expect(await g.approve(await g.held(tool))).toMatchObject({ ok: true, status: 'executing' });
+    await g.call(tool);
+    expect((await g.records('denied', tool)).at(-1)!.rulesFired).toEqual(['one-payment']);
   });
 
   it('one that keeps changing: the approver is asked to try again, nothing ran, and the hold stays pending', async () => {

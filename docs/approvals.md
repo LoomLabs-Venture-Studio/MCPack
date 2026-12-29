@@ -265,7 +265,7 @@ rulebook: {
 - **`settle_not_done`** with a `proofRef` the tool's `ProofVerifier` confirms: the call had no effect; its reservation is released.
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
 - **After the tool server or its credential changed,** a `ProofVerifier` may look at the new account, find nothing and confirm wrongly. Check the old account, and settle with the override if in doubt.
-- **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold.
+- **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold. Rules on the person's session count what the call's own earlier run added, so a rule on a data class that the tool itself reaches can refuse the run again (`rules_changed`): settle the dead letter, and let the agent call again.
 - **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify an HTTP tool server, or a `redispatch` is [recorded too late](#after-a-503-journal_unavailable), the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.
 - **`httpStatus` on an execution** is the HTTP status the tool server answered with instead of a result. It doesn't prove that nothing happened: a gateway can send one after the work was done.
 
