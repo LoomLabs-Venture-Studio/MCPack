@@ -199,8 +199,8 @@ Review the tools, paste the printed array into `"tools"`, then [hash and pin](ma
 |---|---|
 | `id` | As a stdio upstream's: it names the server in evidence records, pins and refusals. |
 | `transport` | `'http'`. |
-| `url` | An `https://` URL, on this machine too, of at most 2,048 visible ASCII characters. No user name, password or `#`. It isn't private: **never put a credential in it.** MCPack refuses common credential names in the query, but can't recognise an unusual name, or a credential in the path. |
-| `headers` | Optional. Up to 16 request headers that aren't secret. A name that looks like a credential is refused; one MCPack or HTTP sets itself (`Host`, `Content-Type`, `Mcp-*`, `Proxy-*` and the like) too. |
+| `url` | An `https://` URL, on this machine too, of at most 2,048 visible ASCII characters. It is written with `https://` and then the host, the host without percent-encoding. No user name, password or `#`. It isn't private: **never put a credential in it.** MCPack refuses common credential names in the query, and any name ending in `key`, `token`, `secret`, `password` or `signature` (letter case, `-`, `_` and `.` aside), but can't recognise an unusual name, or a credential in the path. |
+| `headers` | Optional. Up to 16 request headers that aren't secret. A name that looks like a credential is refused; one MCPack or HTTP sets itself (`Host`, `Content-Type`, `Mcp-*`, `Proxy-*` and the like) too. In a header name `_` counts as `-`, here and in `secretHeaders`: `Content_Length` is refused as `Content-Length` is, and `X_Org` beside `X-Org` is one header given twice. |
 | `secretHeaders` | Optional. Up to 8 headers, each `{ file, scheme? }`: MCPack sends the file's content, after the scheme and a space if given. A plain object only. POSIX only. |
 | `caFile` | Optional. A PEM file of 1 to 16 CA certificates. **It replaces** Node's public list for this server. Owned by root or the gate's user (root's in enforce mode), not writable by group or others. |
 | `idleTimeoutMs` | Optional. The longest silence while waiting for an answer: 1,000 to 3,600,000, default 300,000. A tool that works longer without sending anything needs more. |

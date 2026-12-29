@@ -201,6 +201,8 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
   const PATH = `${S} entry 1: file must be an absolute path of at most 4,096 bytes, without NUL or a lone surrogate.`;
   const SCHEME = `${S} entry 1: scheme must be a letter followed by up to 31 letters, digits, "-" or "_", such as "Bearer".`;
   const SHAPE = `${S} entry 1 must be { file, scheme? }.`;
+  const ENCODED = `MCPack: ${L}.url must name its host without percent-encoding.`;
+  const TWICE = 'names a header that is already given; header names ignore letter case, and "_" counts as "-".';
   const many = (n: number, header: (i: number) => unknown): Record<string, unknown> =>
     Object.fromEntries(Array.from({ length: n }, (_, i) => [`x-h${i}`, header(i)]));
 
@@ -247,11 +249,11 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
     ['last-event-id', { headers: { 'last-event-id': MARKER } }, reserved('Last-Event-ID')],
     ['a Proxy- header', { headers: { [`proxy-${MARKER}`]: 'v' } }, reserved('a header that starts with Proxy-')],
     ['an Mcp- header', { secretHeaders: { [`MCP-${MARKER}`]: { file: '/f' } } }, reserved('a header that starts with Mcp-', S)],
-    ['a name twice', { headers: { 'X-A': 'v', 'x-a': MARKER } }, `${H} entry 2 names a header that is already given; header names ignore letter case.`],
+    ['a name twice', { headers: { 'X-A': 'v', 'x-a': MARKER } }, `${H} entry 2 names a header that is already given; header names ignore letter case, and "_" counts as "-".`],
     [
       'a name in both',
       { headers: { 'X-A': 'v' }, secretHeaders: { 'x-a': { file: '/f' } } },
-      `${S} entry 1 names a header that is already given; header names ignore letter case.`,
+      `${S} entry 1 names a header that is already given; header names ignore letter case, and "_" counts as "-".`,
     ],
     ['Authorization in headers', { headers: { Authorization: MARKER } }, named(1)],
     ['a cookie in headers', { headers: { 'X-A': 'v', Cookie: MARKER } }, named(2)],
@@ -281,6 +283,46 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
     ['idle as a string', { idleTimeoutMs: MARKER }, IDLE],
   ];
 
+  // 22-17: the four forms refused since 2026-12-29, several spellings of each.
+  const urls = (what: string, text: string, ...given: string[]): void => {
+    for (const url of given) rows.push([`${what}: ${url.replaceAll(MARKER, 'h')}`, { url }, text]);
+  };
+  urls('no slashes', HTTPS, `https:${MARKER}.example`, `HTTPS:/${MARKER}.example/x`, `Https:${MARKER}.example:8443`, `https:[::1]/${MARKER}`);
+  urls('a third slash', BAD_URL, `https:///${MARKER}.example`, `HTTPS:////${MARKER}.example:8443`, `https:///[::1]/${MARKER}`);
+  urls(
+    'an encoded host',
+    ENCODED,
+    `https://${MARKER}%41.example/`,
+    `HTTPS://${MARKER}.ex%61mple:8443/mcp`,
+    `https://%31%32%37.0.0.1:443/${MARKER}`,
+    `https://${MARKER}%2Eexample?a=1`,
+  );
+  urls('the user rule first', USER, `https://${MARKER}@h%41.example/`);
+  urls('the port rule first', PORT, `https://${MARKER}%41.example:0/`);
+  urls('the fragment rule first', FRAGMENT, `https://${MARKER}%41.example#`);
+  for (const [name, match] of [
+    ['github_token', 'token'],
+    ['tavilyApiKey', 'key'],
+    ['X-Signing.Key', 'key'],
+    ['%67ithub_Token', 'token'],
+    ['DB_PASSWORD', 'password'],
+    ['app.secret', 'secret'],
+    ['hub-signature', 'signature'],
+    ['monkey', 'key'],
+  ] as const) {
+    urls('a query ending', query(match), `https://h.example/?${name}=${MARKER}`, `HTTPS://[::1]:8443/mcp?a=1&${name}=${MARKER}`);
+  }
+  rows.push(
+    ['Content_Length', { headers: { Content_Length: MARKER } }, reserved('Content-Length')],
+    ['last_EVENT-id', { headers: { 'last_EVENT-id': MARKER } }, reserved('Last-Event-ID')],
+    ['user_agent as a secret header', { secretHeaders: { user_agent: { file: '/f' } } }, reserved('User-Agent', S)],
+    ['Mcp_Session_Id', { headers: { [`Mcp_Session_${MARKER}`]: 'v' } }, reserved('a header that starts with Mcp-')],
+    ['Proxy_Authorization', { secretHeaders: { Proxy_Authorization: { file: '/f' } } }, reserved('a header that starts with Proxy-', S)],
+    ['X_Org beside X-Org', { headers: { 'X-Org': 'v', X_Org: MARKER } }, `${H} entry 2 ${TWICE}`],
+    ['x-a-b beside X_A_B', { headers: { X_A_B: 'v', 'x-a-b': MARKER } }, `${H} entry 2 ${TWICE}`],
+    ['A_B beside a-b across both', { headers: { 'a-b': 'v' }, secretHeaders: { A_B: { file: '/f' } } }, `${S} entry 1 ${TWICE}`],
+  );
+
   it.each(rows)('%s', async (_name, extra, text) => {
     // A valid file beside the fault shows the refusal comes before anything is read.
     const good = await file(TOKEN);
@@ -292,13 +334,30 @@ describe('HU-C1: the entry (§1.2, §1.3)', () => {
 
   it('accepts the bounds themselves, an IPv6 address, a harmless query and a plain header', () => {
     const upstream = parsed({
-      url: `https://[::1]:65535/${'a'.repeat(100)}?features=all&monkey=1`,
+      url: `https://[::1]:65535/${'a'.repeat(100)}?features=all&monkeys=1`,
       headers: { 'X-Org-Id': 'a'.repeat(1_024), 'X-Keyspace': 'v' },
       secretHeaders: { 'X-Api-Key': { file: '/f', scheme: `a${'-'.repeat(31)}` } },
       idleTimeoutMs: 3_600_000,
     });
     expect(upstream.headers).toHaveLength(2);
     expect(upstream.idleTimeoutMs).toBe(3_600_000);
+  });
+
+  it.each([
+    'https://EXAMPLE.com:8443/mcp?features=a%2Fb',
+    'HTTPS://[::1]/',
+    'https://[::1]:8443/a%20b?q=%41&keys=1',
+    'https://h.example?x=%25',
+    'https://h.example/%2F%41',
+  ])('accepts %s', (url) => {
+    expect(parsed({ url }).url).toBe(new URL(url).href);
+  });
+
+  it('accepts "_" in a header name that is neither reserved nor given twice, and keeps it as written', () => {
+    const upstream = parsed({ headers: { X_Org: 'v', Content_Lengths: 'v' }, secretHeaders: { Api_Key: { file: '/f' } } });
+    expect(upstream.headers.map((header) => header.name)).toEqual(['X_Org', 'Content_Lengths']);
+    expect(upstream.secretHeaders.map((header) => header.name)).toEqual(['Api_Key']);
+    expect(parsed({ headers: { 'X-Org': 'v' } }).headers[0]?.name).toBe('X-Org');
   });
 
   it('refuses secretHeaders on Windows', async () => {
