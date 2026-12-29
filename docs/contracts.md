@@ -31,6 +31,7 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
   - A format's `v` changes only on a breaking change to that format.
 - **Unknown fields.**
   - Readers of evidence records, hold events and `metrics()` must ignore fields they don't know.
+  - Readers of evidence records must also accept a phase they don't know (§9.1).
   - `Checkpoint` is the exception: it is closed (§9.6).
 
 ### 0.3 Where the contract lives
@@ -69,7 +70,7 @@ The conformance suite is versioned (§14.1). Phase 21C raises its version when i
 | Holds, approvals and dead letters: `ApprovalQueue`, `HoldView`, `HoldStatement`, `SignedAction`, `DeadLetterView`, `ProofVerifier`, `CallerStatusCheck` and the types beside them | [PUBLIC, STABLE]; `Hold`, `Plan`, `PlanStatus`, `ApprovalGrant` [INTERNAL] | Types, `@llvs/mcpack`; [docs/approvals.md](approvals.md) | §6 |
 | The approver API, `createApproverClient`, `MCPackApproverListener.whenActive` | [PUBLIC, STABLE] | `@llvs/mcpack`; routes `/v0/` | §7 |
 | `HoldEvent`, `verifyHoldWebhook` | [PUBLIC, STABLE] | `@llvs/mcpack` | §8 |
-| `EvidenceRecord` and its member types | [PUBLIC, STABLE]; rule IDs and fact names [DOCUMENTED] | Types, `@llvs/mcpack` (`CALLER_PHASES`, `GATE_PHASES`, `EvidenceBase` and `ToolRef` are in `src/contracts.ts`) | §9.1–§9.3, §9.9 |
+| `EvidenceRecord` and its member types, `EvidenceWireRecord`, `UnknownPhaseRecord`, `isKnownEvidenceRecord` | [PUBLIC, STABLE]; rule IDs and fact names [DOCUMENTED] | Types and a function, `@llvs/mcpack` (`CALLER_PHASES`, `GATE_PHASES`, `EvidenceBase` and `ToolRef` are in `src/contracts.ts`) | §9.1–§9.3, §9.9 |
 | `EvidenceSink`, `CheckpointStore`, `Checkpoint` | [PUBLIC, STABLE]; `Checkpoint` closed | Types, `@llvs/mcpack`; reference: `fileEvidenceSink` | §9.4–§9.6 |
 | `verifyEvidenceChain`, `readFileSinkRecords` | [PUBLIC, STABLE] | `@llvs/mcpack` | §9.7, §15.4 |
 | `HashAlg`, `Digest`, `KeyedDigest`, `HashSetting` | [PUBLIC, STABLE] | Types, `@llvs/mcpack` (`HASH_ALGS` in `src/contracts.ts`) | §10 |
@@ -1256,8 +1257,31 @@ export type GateEvidenceRecord = EvidenceBase &
       }
   );
 
-/** Every evidence record: a caller record or a gate record. Sinks receive these objects exactly. */
+/** Every evidence record this version knows: a caller record or a gate record. Sinks receive these objects exactly, and those of a later version's phases (`EvidenceWireRecord`). */
 export type EvidenceRecord = CallerEvidenceRecord | GateEvidenceRecord;
+
+/** A stored record of a phase this version doesn't know: only its base fields are typed. @since v2.0 (Phase 21) */
+export type UnknownPhaseRecord = Omit<EvidenceBase, 'phase'> & { readonly phase: string } & { readonly [field: string]: unknown };
+
+/** What a sink, or a reader of stored evidence, may meet. @since v2.0 (Phase 21) */
+export type EvidenceWireRecord = EvidenceRecord | UnknownPhaseRecord;
+```
+
+**Phases a later version adds** (A-21C-11, signed 2026-12-28). A minor release may add a phase; `CALLER_PHASES`, `GATE_PHASES` and `EvidencePhase` gain it then. A copy of that release can write such records to a journal it shares with a copy of this one, and they reach the same sink.
+
+- **Readers accept** a phase of 1 to 32 characters of `[a-z_]` that they don't know: `verifyEvidenceChain`, startup's recovery, another copy's catch-up, compaction, the drain and `mcpack journal verify`. They check the fields of `EvidenceBase`, the hash over the whole record and its place in both chains, keep every field as stored, and act on none. A phase written any other way (another case, another character, longer) is refused as malformed, not taken for a later one.
+- **They don't check its other fields,** the hash tags among them: a later phase may have an `approval` or `facts` of its own. A record of a known phase is checked in full.
+- **Writers stay strict.** A copy writes only the phases it knows. State, event and writer records gain no such rule.
+- **Analytics ignore it.** So do the counts of calls, holds and approvals in a damaged journal's discard list.
+- **`EvidenceRecord` stays closed,** so a `switch` over the known phases stays exhaustive. What a sink receives, and what a reader of stored evidence meets, is an `EvidenceWireRecord`. Narrow it with the guard:
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * True when this version knows the record's phase. It looks at the phase only: give it a record that a sink received or
+ * that `verifyEvidenceChain` accepted. Comparing `record.phase` yourself doesn't narrow the type. @since v2.0 (Phase 21)
+ */
+export function isKnownEvidenceRecord(record: EvidenceWireRecord): record is EvidenceRecord;
 ```
 
 **What `argHash` covers.** Every `argHash` is a keyed hash under the content key, but not every one hashes the same input. Three forms are in use, and two records' `argHash` values are comparable only when they are of the same form:
@@ -1331,6 +1355,10 @@ readonly toolError?: true;
  * `evidence.sinkTimeoutMs`, throws or rejects is a failure: the drain aborts
  * `signal` and sends the same records again later, with backoff.
  *
+ * A record can be of a phase this version doesn't know, when a later one wrote
+ * it to the same journal. Store it as given, like any other
+ * (docs/contracts.md §9.4 rule 4); `isKnownEvidenceRecord` tells them apart.
+ *
  * @since v2.0 (Phase 19)
  */
 export interface EvidenceSink {
@@ -1343,7 +1371,7 @@ export interface EvidenceSink {
    * @since v2.0 (Phase 21)
    */
   readonly destination: string;
-  write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  write(batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Present only when the sink keeps checkpoints. Without it there is no tamper evidence, and a switch isn't anchored outside. */
   readonly checkpoints?: CheckpointStore;
   close(): Promise<void>;
@@ -1375,6 +1403,7 @@ The same text, with `config.evidence.sink.checkpoints.destination`, is the check
 3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time, even when their writes start at the same moment (I4 starts two at once). A record is a replay only if it is the record the storage holds under that number: the same `hash`. A sink acknowledges a number only when it holds that record. When it holds another record, or can't tell, `write` rejects, and nothing of the batch is stored or acknowledged. (These three sentences: 2026-12-28, PR #46.) Each copy of a deployment opens its own instance, and the drain moves between them. Reading what the storage holds and appending must therefore be one step, not two.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
    - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§9.1, §9.3, §9.10) (O3).
+   - Nor a record of a phase it doesn't know (§9.1). A sink whose `write` is typed for `EvidenceRecord[]` still compiles, but it can be handed one at run time. A sink that gives `write`'s batch no type of its own gets `EvidenceWireRecord[]`, and calls `isKnownEvidenceRecord` before it reads a known phase's fields.
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
    - `ts` may go down between records (a clock reset, O2). Order follows `evidenceSeq`, never `ts`.
 5. **Fails closed.**
@@ -1512,6 +1541,10 @@ export interface Checkpoint {
 ### 9.7 `verifyEvidenceChain`
 
 `verifyEvidenceChain(records, { setting })` takes the records a sink holds (`Iterable<unknown>`) and checks their shapes and hash chains under the deployment's hash setting; it reads every method `HashAlg` names (§10). It is how a reader, and the conformance suite (O1–O3), checks what a sink returns. `readFileSinkRecords` (§15.4) reads the reference sink's files in the order it takes them.
+
+It accepts a record of a phase this version doesn't know (§9.1). What it can't see:
+- whether such a record's own fields make sense, or were made with the right key;
+- the state and event records between two evidence records. The journal's own check, `mcpack journal verify`, reads those.
 
 ### 9.8 D9, as a sink sees it
 

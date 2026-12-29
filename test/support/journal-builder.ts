@@ -22,6 +22,7 @@ import {
 import { batchChecksum } from '../../src/journal/checksum.js';
 import {
   BATCH_MAGIC,
+  decodeHeader,
   encodeBatch,
   encodeRecord,
   FORMAT_VERSION,
@@ -178,6 +179,30 @@ export class JournalBuilder {
     };
     const hash = recordHash({ v: 0, kind: 'evidence', record: chained } as unknown as JournalRecord, this.setting.alg);
     return this.raw([{ v: 0, kind: 'evidence', record: { ...chained, hash } } as unknown as JournalRecord], options);
+  }
+
+  /**
+   * Chains `records` by hand as the next batch, as a later version's copy would: valid links and hashes, evidence
+   * phases of its own included, which this version's writer refuses. The chain moves on by the reader's rules, so
+   * the builder goes on after it; a batch the reader refuses throws.
+   */
+  later(records: readonly Extract<UnchainedRecord, { kind: 'state' | 'evidence' }>[], options: { readonly writer?: number; readonly time?: number } = {}): BuiltBatch {
+    const chain = this.chain;
+    let [seq, prev, evidenceSeq, evidencePrev] = [chain.headSeq, chain.head, chain.evidenceSeq, chain.evidenceHead];
+    const sealed = records.map((record) => {
+      const links = { seq: (seq += 1), prev };
+      const { kind } = record;
+      const open = kind === 'evidence' ? { v: 0, kind, record: { ...record.record, ...links, evidenceSeq: (evidenceSeq += 1), evidencePrev } } : { v: 0, ...record, ...links };
+      const hash = recordHash(open as unknown as JournalRecord, this.setting.alg);
+      prev = hash;
+      if (kind === 'evidence') evidencePrev = hash;
+      return (kind === 'evidence' ? { ...open, record: { ...(open as { record: object }).record, hash } } : { ...open, hash }) as unknown as JournalRecord;
+    });
+    const batch = this.raw(sealed, options);
+    const header = decodeHeader(batch.bytes);
+    const check = header.ok ? chain.acceptBatch(header.header, sealed.map(encodeRecord)) : undefined;
+    if (check?.ok !== true) throw new Error(`the reader refuses the later version's batch: ${check === undefined ? 'its header' : check.problem.detail}`);
+    return batch;
   }
 
   /** Frames already-chained records as the next batch, bypassing the chain (forged lines, forks, repeats). */

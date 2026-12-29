@@ -278,7 +278,9 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
     expect(problem(envelope(ev, { seq: 1 }))).toMatch(/an evidence envelope has other keys/);
     expect(problem(envelope([]))).toBe('shape: its evidence record is not an object');
     expect(problem(envelope({ ...ev, v: 1 }))).toBe('shape: its evidence record has an unknown v');
-    expect(problem(envelope({ ...ev, phase: 'other' }))).toBe('shape: its evidence record has an unknown phase');
+    // A reader takes a later version's phase (test/unknown-phases.test.ts), never one written another way.
+    expect(problem(envelope({ ...ev, phase: 'other' }))).toBe('ok');
+    expect(problem(envelope({ ...ev, phase: 'Gap' }))).toBe('shape: its evidence record has an invalid phase; it must be 1 to 32 characters of a-z and _');
     expect(problem(envelope({ ...ev, evidenceSeq: 0 }))).toBe('shape: its evidence record has an invalid seq or evidenceSeq');
     expect(problem(envelope({ ...ev, evidencePrev: 'x' }))).toBe('shape: its evidence record has an invalid evidencePrev');
     const cp = { ...ev, phase: 'checkpoint', reason: 'first', nextHash: SETTING };
@@ -1207,8 +1209,9 @@ describe('§3 evidence shape: every common field required; caller and gate field
 
   /** The shape check's verdict on `body` with valid chain fields added: 'ok', or its detail. */
   const shapeOf = (body: Record<string, unknown>): string => {
-    const r = checkRecordShape({ v: 0, kind: 'evidence', record: { ...body, seq: 2, prev: D, evidenceSeq: 2, evidencePrev: D, hash: D } });
-    return r.ok ? 'ok' : r.detail;
+    const [r, w] = (['reader', 'writer'] as const).map((side) => checkRecordShape({ v: 0, kind: 'evidence', record: { ...body, seq: 2, prev: D, evidenceSeq: 2, evidencePrev: D, hash: D } }, side));
+    expect(w).toEqual(r); // The two sides differ only on a later version's phase, and no body here has one.
+    return r!.ok ? 'ok' : r!.detail;
   };
 
   /**
@@ -1249,7 +1252,7 @@ describe('§3 evidence shape: every common field required; caller and gate field
         [null, 7, digestTag('sha512'), digestTag('sha256'), `sha384:${'AB'.repeat(48)}`, `sha384:${'S0'.repeat(32)}`, `sha384:${'4b'.repeat(47)}`, keyedTag('sha384', 'c1')],
         invalid('policyHash', '§7 fixes it as sha384: and 96 lowercase hex digits'),
       ],
-      ['phase', [undefined, 'other', 7, null], 'its evidence record has an unknown phase'],
+      ['phase', [undefined, 'Other', 7, null], invalid('phase', 'it must be 1 to 32 characters of a-z and _')],
       ['v', [undefined, 1, '0', null], 'its evidence record has an unknown v'],
     ];
     for (const body of [CALLER, GAP]) {

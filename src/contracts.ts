@@ -535,8 +535,14 @@ export type GateEvidenceRecord = EvidenceBase &
       }
   );
 
-/** Every evidence record: a caller record or a gate record. Sinks receive these objects exactly. */
+/** Every evidence record this version knows: a caller record or a gate record. Sinks receive these objects exactly, and those of a later version's phases (`EvidenceWireRecord`). */
 export type EvidenceRecord = CallerEvidenceRecord | GateEvidenceRecord;
+
+/** A stored record of a phase this version doesn't know: only its base fields are typed. @since v2.0 (Phase 21) */
+export type UnknownPhaseRecord = Omit<EvidenceBase, 'phase'> & { readonly phase: string } & { readonly [field: string]: unknown };
+
+/** What a sink, or a reader of stored evidence, may meet. @since v2.0 (Phase 21) */
+export type EvidenceWireRecord = EvidenceRecord | UnknownPhaseRecord;
 
 // ── Evidence sinks and checkpoints (contracts draft §2.2 to §2.4) ─────────────
 
@@ -616,6 +622,10 @@ export interface CheckpointStore {
  * `evidence.sinkTimeoutMs`, throws or rejects is a failure: the drain aborts
  * `signal` and sends the same records again later, with backoff.
  *
+ * A record can be of a phase this version doesn't know, when a later one wrote
+ * it to the same journal. Store it as given, like any other
+ * (docs/contracts.md §9.4 rule 4); `isKnownEvidenceRecord` tells them apart.
+ *
  * @since v2.0 (Phase 19)
  */
 export interface EvidenceSink {
@@ -628,7 +638,7 @@ export interface EvidenceSink {
    * @since v2.0 (Phase 21)
    */
   readonly destination: string;
-  write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  write(batch: readonly EvidenceWireRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Present only when the sink keeps checkpoints. Without it there is no tamper evidence, and a switch isn't anchored outside. */
   readonly checkpoints?: CheckpointStore;
   close(): Promise<void>;

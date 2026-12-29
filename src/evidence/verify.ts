@@ -14,6 +14,7 @@
  *
  * @since v2.0 (Phase 19)
  */
+import type { EvidenceRecord, EvidenceWireRecord } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import type { ChainOptions } from '../journal/chain.js';
 import { createFileOps, type FileOps } from '../journal/fileops.js';
@@ -28,12 +29,21 @@ import {
 } from '../journal/chain.js';
 import {
   checkRecordShape,
+  EVIDENCE_PHASES,
   isHashSetting,
   parseDigest,
   type ChainedEvidence,
   type CheckpointReason,
   type EvidenceEnvelope,
 } from '../journal/format.js';
+
+/**
+ * True when this version knows the record's phase. It looks at the phase only: give it a record that a sink received or
+ * that `verifyEvidenceChain` accepted. Comparing `record.phase` yourself doesn't narrow the type. @since v2.0 (Phase 21)
+ */
+export function isKnownEvidenceRecord(record: EvidenceWireRecord): record is EvidenceRecord {
+  return (EVIDENCE_PHASES as readonly string[]).includes(record.phase);
+}
 
 /**
  * Options of {@link verifyEvidenceChain}.
@@ -108,6 +118,12 @@ export type EvidenceChainResult =
  * setting, and switches one-way (no weaker method, no retired key ID made
  * active again). Deleting, reordering or editing any record is detected.
  *
+ * A record of a phase this version doesn't know (1 to 32 characters of
+ * `[a-z_]`) is a later version's: its §3.1 fields, its place in the chain and
+ * the hash over the whole record are checked the same way, and a phase written
+ * any other way is refused. What this can't see: whether such a record's other
+ * fields make sense, or were made with the right key.
+ *
  * Never throws for bad records; throws a `TypeError` for invalid options.
  *
  * @since v2.0 (Phase 19)
@@ -127,7 +143,7 @@ export function verifyEvidenceChain(records: Iterable<unknown>, options: Evidenc
   let retiredPrincipal = new Set<string>();
   let index = 0;
   for (const raw of records) {
-    const shaped = checkRecordShape({ v: 0, kind: 'evidence', record: raw });
+    const shaped = checkRecordShape({ v: 0, kind: 'evidence', record: raw }, 'reader');
     if (!shaped.ok) {
       const evidenceSeq = (raw as { evidenceSeq?: unknown } | null)?.evidenceSeq;
       return { ok: false, index, evidenceSeq: typeof evidenceSeq === 'number' ? evidenceSeq : null, problem: 'shape', message: `record ${index}: ${shaped.detail}.` };
