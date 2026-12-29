@@ -219,6 +219,16 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 | `engine.error` | `denied` | The configured risk engine threw, or returned output that isn't well formed (a reserved rule ID included), or the built-in engine threw. The call is refused: an engine failure fails closed. On a `declare_intent`, the same failure is `plan.engine_deny`; on a run on approval, `approval.engine_unavailable`. |
 | `engine.timeout` | `denied` | The risk engine didn't answer within 5 s. The call is refused. |
 
+### `response.*`: the response hook
+
+Not written yet: this build never runs a risk engine's `evaluateResponse` ([contracts §3.5](contracts.md#35-the-response-hook-public-stable)). The IDs are listed because the code that will write them is there.
+
+| Rule ID | Records | Meaning |
+|---|---|---|
+| `response.error` | `completed` | The hook threw, its output wasn't well formed, or the answer couldn't be copied. The answer is returned unchecked. |
+| `response.skipped` | `completed` | Watch mode: enforce mode would have stopped the call before the risk engine, so the hook wasn't run. |
+| `response.timeout` | `completed` | The hook didn't answer within 1 s. The answer is returned unchecked. |
+
 ### `evidence.*` and `journal.*`: when evidence can't be written
 
 These are the causes of a refusal because evidence couldn't be written (decision D9; see [Evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)). A call that would run or be held gets the generic refusal and doesn't run; the caller sees nothing about storage. D9 refuses in every mode, and these rules also appear on a refusal at the commit of a call's `authorized` record, when the cause began after MCPack asked (in place of `quota.store_refused`), and `journal.superseded` also when a newer generation began after the call was queued.
@@ -339,7 +349,7 @@ Some IDs are built from a fixed head and a value the code fixes. Each value give
 
 ## Reserved prefixes and IDs
 
-An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`: check your own IDs against them. `checkRiskEngine` (from `@llvs/mcpack/conformance`) fails an engine whose output uses a reserved ID. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `response`, `run`, `schema`, `session` and `watch` are kept for later releases.
+An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`: check your own IDs against them. `checkRiskEngine` (from `@llvs/mcpack/conformance`) fails an engine whose output uses a reserved ID. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `run`, `schema`, `session` and `watch` are kept for later releases.
 
 | List | Entries |
 |---|---|

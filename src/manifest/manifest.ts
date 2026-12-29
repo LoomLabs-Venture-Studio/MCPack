@@ -595,12 +595,12 @@ export function manifestToolEntry(
   try {
     wire = JSON.parse(JSON.stringify(tool.inputSchema ?? null));
   } catch {
-    throw new Error(`MCPack: tool ${q(tool.name)} has an inputSchema that isn't JSON, so the manifest can't pin it.`);
+    throw new Error(`MCPack: tool ${jsonForDisplay(tool.name)} has an inputSchema that isn't JSON, so the manifest can't pin it.`);
   }
   const lone = findLoneSurrogate(wire);
   if (lone !== undefined) {
     throw new Error(
-      `MCPack: tool ${q(tool.name)} has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate at ` +
+      `MCPack: tool ${jsonForDisplay(tool.name)} has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate at ` +
         `${fieldPath('inputSchema', lone.path)}, which canonical JSON (RFC 8785) refuses, so the manifest can't pin it.`,
     );
   }

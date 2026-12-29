@@ -11,14 +11,15 @@
  * belong to enforce mode: the `separate-user` CI job runs them.
  *
  * `run.ts` starts this file as an MCP client starts a stdio server (the SDK's
- * `StdioClientTransport`), with one argument: the run's directory. That
- * directory holds the key file and receives the journal and the upstream's
- * ledger.
+ * `StdioClientTransport`), with the run's directory and, for
+ * `--upstream https`, the URL of a running `https-upstream.mjs`. The directory
+ * holds the key file and receives the journal and the upstream's ledger.
  *
  * Everything below is the package's public API (`@llvs/mcpack`):
  * - `createMCPackProxy` with one stdio upstream, `counting-upstream.mjs`,
  *   started with `process.execPath` (not `npx`, which forks and can leave its
- *   child running);
+ *   child running); or, given a URL, one HTTPS upstream there, with its token
+ *   in `<dir>/https/gate-token` and its CA in `<dir>/https/ca.pem`;
  * - the checked-in `manifest.json` and its hash as a literal. The manifest
  *   holds the rulebook, the deployment's ID and the upstream's tool pins
  *   (made with `mcpack manifest pins`). Any other bytes, or an upstream whose
@@ -41,7 +42,7 @@ import { writeSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
-import type { MCPackServer, StaticPrincipalConfig } from '@llvs/mcpack';
+import type { HttpUpstreamConfig, MCPackServer, StaticPrincipalConfig, UpstreamConfig } from '@llvs/mcpack';
 
 /** What `mcpack manifest hash examples/e2e/manifest.json` prints (test/e2e-manifest.test.ts checks it). */
 const MANIFEST_HASH = 'sha384:bfc82b509901c68a000f785759886a3621676e11c94220fedde5c3023be3b248289deca6e5692440c642103544e103c7';
@@ -100,21 +101,18 @@ process.on('exit', (code) => {
 });
 
 const dir = process.argv[2];
+/** The URL of `https-upstream.mjs`, for the HTTPS form; without one the gate starts the stdio upstream. */
+const url = process.argv[3];
 if (dir === undefined || !isAbsolute(dir)) {
-  await say('usage: gate.ts <run directory, an absolute path>');
+  await say('usage: gate.ts <run directory, an absolute path> [<upstream URL>]');
   await drainStderr();
   process.exit(2);
 }
 
-let gate: MCPackServer;
-try {
-  gate = await createMCPackProxy({
-    roles: {
-      [AGENT_ROLE]: { tools: ['lookup_invoice', 'issue_refund'] },
-      [APPROVER_ROLE]: { tools: [] },
-    },
-    upstreams: [
-      {
+/** The one upstream: the stdio server the gate starts, or the HTTPS server it is given the URL of. */
+const upstream: UpstreamConfig | HttpUpstreamConfig =
+  url === undefined
+    ? {
         id: UPSTREAM_ID,
         transport: 'stdio',
         command: process.execPath,
@@ -124,8 +122,25 @@ try {
         // The upstream gets PATH plus the variables named here. This one is only
         // the example's self-test switch (see counting-upstream.mjs).
         env: ['MCPACK_E2E_FAULT'],
-      },
-    ],
+      }
+    : {
+        id: UPSTREAM_ID,
+        transport: 'http',
+        url,
+        // The token never goes in the configuration: MCPack reads it from this file at startup.
+        secretHeaders: { Authorization: { scheme: 'Bearer', file: join(dir, 'https', 'gate-token') } },
+        // Only this CA is trusted for this server.
+        caFile: join(dir, 'https', 'ca.pem'),
+      };
+
+let gate: MCPackServer;
+try {
+  gate = await createMCPackProxy({
+    roles: {
+      [AGENT_ROLE]: { tools: ['lookup_invoice', 'issue_refund'] },
+      [APPROVER_ROLE]: { tools: [] },
+    },
+    upstreams: [upstream],
     manifest: { file: here('./manifest.json'), hash: MANIFEST_HASH },
     keys: fileKeyProvider({ path: join(dir, 'keys.json') }),
     journal: { dir: join(dir, 'journal') },

@@ -138,7 +138,7 @@ describe('HU-W1: an event stream', () => {
   it('10 MiB cover the whole stream', async () => {
     const filled = (size: number) => (answer: string): Body => `${`:${'x'.repeat(1_022)}\n`.repeat(10_238)}:${'x'.repeat(size - 10_238 * 1_024 - answer.length - 10)}\ndata: ${answer}\n\n`;
     expect((await play(bytes(STREAM_TYPE, filled(10_485_760)))).result).toBe('answered');
-    expect((await play(bytes(STREAM_TYPE, filled(10_485_761)))).result).toBe('unknown');
+    expect((await play(bytes(STREAM_TYPE, filled(10_485_761)))).result).toBe('unknown too_large');
   });
 });
 
