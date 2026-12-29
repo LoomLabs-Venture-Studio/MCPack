@@ -231,13 +231,16 @@ class Exchange {
     });
   }
 
-  /** Ends it without an answer, and closes the connection. `connection` only when the connection is what failed. */
-  fail(error?: unknown, reason: NotSentReason = 'unreachable', connection?: RequestEnd['connection']): void {
+  /**
+   * Ends it without an answer, and closes the connection. `connection` only when the connection is what failed;
+   * `problem` is named only on an *unknown* end.
+   */
+  fail(error?: unknown, reason: NotSentReason = 'unreachable', connection?: RequestEnd['connection'], problem?: AnswerProblem): void {
     // One that has ended may still be held. What it may receive is bounded all the same.
     if (this.ended) return this.release();
     if (this.accepted) return this.end();
     if (!this.sent) this.#connection = connection;
-    this.end(this.sent ? new UpstreamUnknownError() : new UpstreamNotSentError(reason, errorCode(error)));
+    this.end(this.sent ? new UpstreamUnknownError(undefined, problem) : new UpstreamNotSentError(reason, errorCode(error)));
   }
 
   /** Ends it because its caller gave up. True when the server is owed a notice: the connection is then held. */
@@ -357,7 +360,7 @@ class Exchange {
     let size = 0;
     response.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > UPSTREAM_MAX_MESSAGE_BYTES) this.end(new UpstreamUnknownError(undefined, 'too_large'));
+      if (size > UPSTREAM_MAX_MESSAGE_BYTES) this.fail(undefined, undefined, undefined, 'too_large');
       else this.take(question, () => reader.read(chunk));
     });
     response.on('end', () => {
