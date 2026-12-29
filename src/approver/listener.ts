@@ -84,7 +84,7 @@ import type { Principal } from '../contracts.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
 import { admitPrincipal } from '../identity/limits.js';
 import { refuseCapitalEntries } from '../transport/allowlist.js';
-import { ANSWER_WAIT_MS } from '../transport/answers.js';
+import { ANSWER_WAIT_MS, closeWithConnection } from '../transport/answers.js';
 import type { Answers } from '../transport/answers.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
 import { scanRawJson } from '../transport/raw-scan.js';
@@ -555,6 +555,7 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
         connectionsCheckingInterval: Math.min(1_000, Math.ceil(options.headersTimeout / 2)),
       },
       (req, res) => {
+        closeWithConnection(req, res);
         const left = input.answers?.begin(() => res.headersSent);
         begun.add(res);
         res.once('close', () => {

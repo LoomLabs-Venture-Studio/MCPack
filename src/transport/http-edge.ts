@@ -18,6 +18,7 @@ import {
 } from '@modelcontextprotocol/server';
 import type { AuthInfo, McpHandlerRequestOptions, McpServerFactory } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
+import { closeWithConnection } from './answers.js';
 import type { Answers } from './answers.js';
 import { principalFromAuthInfo, tokenFreeAuthInfo } from './auth-info.js';
 import { echoRequestId } from './id-echo.js';
@@ -701,6 +702,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       else closing.set(req.socket, later + 1);
       return;
     }
+    closeWithConnection(req, res);
     const left = opts.answers?.begin(() => res.headersSent);
     if (left !== undefined) res.once('close', left);
     try {
