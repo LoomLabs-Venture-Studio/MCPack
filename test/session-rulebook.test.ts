@@ -310,6 +310,31 @@ describe('SC-1: every public entry refuses the new keys, as unknown keys', () =>
     }
   });
 
+  const refused = 'has the unknown key "dataClasses"; it accepts';
+
+  it.each(ENTRIES)('%s: an inherited sessionRulebook opens nothing', { timeout: 30_000 }, async (_name, start) => {
+    const config = sealed(rulebookOf({ echo: LABELLED }));
+    Object.defineProperty(Object.prototype, 'sessionRulebook', { value: true, configurable: true });
+    try {
+      await expect(
+        start(config).then((server) => {
+          cleanups.push(() => server.handle.destroy());
+        }),
+      ).rejects.toThrow(refused);
+    } finally {
+      delete (Object.prototype as { sessionRulebook?: unknown }).sessionRulebook;
+    }
+  });
+
+  const local = { name: 'sc1', version: '1.0.0', tools: [echo], roles: ROLES, defaultRole: 'privacy' };
+
+  it('the internal option set to false opens nothing', async () => {
+    const rulebook = rulebookOf({ echo: LABELLED }) as unknown as Rulebook;
+    await expect(
+      startBuild({ ...local, keys: keyConfig(), rulebook }, { store: createTestMemoryStateStore(), sessionRulebook: false }),
+    ).rejects.toThrow(refused);
+  });
+
   it('the internal option opens it, and tells the validator whether the engine has the hook', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const config = { name: 'sc1', version: '1.0.0', tools: [echo], roles: ROLES, defaultRole: 'privacy', keys: keyConfig() };

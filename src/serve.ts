@@ -800,6 +800,8 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   assertNoReservedToolNames(names);
   assertNoReservedArguments(input.toolDefinitions);
 
+  // An own property only, so nothing inherited switches it on.
+  const sessions = Object.hasOwn(input, 'sessionRulebook') && input.sessionRulebook === true;
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode: ADMISSION_MODE, allowAll: config.allowAll === true });
   const rulebook =
@@ -810,7 +812,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           roles,
           mode: ADMISSION_MODE,
           keys: config.keys !== undefined,
-          sessions: input.sessionRulebook === true,
+          sessions,
           responseHook: typeof config.riskEngine?.evaluateResponse === 'function',
           path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
