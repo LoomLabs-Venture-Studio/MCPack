@@ -185,7 +185,13 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-No `upstreamCode` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, start with `"tools": []` and paste the entries the first refusal prints ([tool pins](manifest.md#tool-pins)); `mcpack manifest pins` can't read a URL yet; its `--tools` form takes a file that holds the array of tools from the server's `tools/list` (the `tools` member, not the whole result).
+No `upstreamCode` is needed: MCPack starts no program. For a server on the gate's own machine, [run it as its own user](enforce-mode.md#the-tool-server-as-its-own-user). Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, write the manifest with `"tools": []`, then ask the server for them, as the gate's user (the credential file is that user's):
+
+```sh
+sudo -u mcpack-gate /opt/mcpack-node/bin/node /opt/mcpack-gate/node_modules/@llvs/mcpack/dist/bin/mcpack.js manifest pins --upstream billing --url https://mcp.example.com/mcp --header X-Org-Id=acme --bearer /srv/mcpack-gate/private/billing-token
+```
+
+Review the tools, paste the printed array into `"tools"`, then [hash and pin](manifest.md#the-workflow) the manifest. Give `--url`, `--header`, `--secret-header` (or `--bearer`) and `--ca` the same values as the entry. The command sends the credential to the server and runs no login test ([pins from a URL](manifest.md#pins-from-a-url)). You can also start with `"tools": []` and paste the entries the first refusal prints.
 
 ### The entry
 
@@ -249,7 +255,7 @@ On stderr. The first two lines belong to enforce mode and are printed at startup
 | `upstream "<id>" answers again.` | Follows a line that said it doesn't, when something sent after that failure is answered. |
 | `upstream "<id>" ended the session (HTTP <status>); a new one is open.` | Normal for a server that expires sessions. |
 | `upstream "<id>" could not open a new session (...); calls are answered as not sent until it can.` | As for the lines above, for the new session. |
-| `upstream "<id>" now lists other tools than at startup; every call is refused until a restart. ...` | Review the server's tools and restart. With a manifest, the refusal prints the entries to paste; then raise `deployment.generation` and update `config.manifest.hash`. The line names `mcpack manifest pins`, which can't read a URL yet. |
+| `upstream "<id>" now lists other tools than at startup; every call is refused until a restart. ...` | Review the server's tools and restart. With a manifest, `mcpack manifest pins --url` ([pins from a URL](manifest.md#pins-from-a-url)) prints the entries, and so does the refusal; paste them, raise `deployment.generation` and update `config.manifest.hash`. |
 | `upstream "<id>" repeated MCPack's credential or session ID in a reply; the reply was withheld. ...` | Change the credential, and ask the server's owner to stop printing it. |
 
 A remote server's own logs aren't on the gate's stderr.
@@ -305,7 +311,7 @@ After the upstream started (it is stopped before the promise rejects):
 ## Not in this release
 
 - Several upstreams behind one MCPack (planned for v2.x).
-- For a remote server: sign-in with a consent screen (OAuth), certificate pinning, a proxy, and `mcpack manifest pins` from a URL.
+- For a remote server: sign-in with a consent screen (OAuth), certificate pinning and a proxy.
 - Restarting an upstream that exits; signalling its whole process group.
 - An explicit startup timeout, an option to separate the upstream's stderr, and upstreams that serve only protocol 2026-07-28.
 - An upstream's answer after a handler timeout: a wrap or proxy call past its tool's handler timeout stays uncertain for an operator to settle, because the SDK cancels the request and drops any late answer.

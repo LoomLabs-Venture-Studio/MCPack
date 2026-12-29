@@ -315,6 +315,7 @@ function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count
     sharing: memory.sharing,
     clock: memory.clock,
     open: () => memory.open(),
+    getMany: memory.getMany,
     get: (key, o) => memory.get(key, o),
     scan: (prefix, o) => memory.scan(prefix, o),
     close: () => memory.close(),

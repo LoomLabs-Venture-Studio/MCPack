@@ -74,7 +74,7 @@ const listener = await server.createApproverListener();
 - **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Write every entry in lower case: an entry with a capital letter is refused at startup, so the same configuration means the same on every SDK. Direct TLS on the listener is not in this release.
 - **POSIX only** in this release. On Windows, `createApproverListener` refuses to start (named pipes are planned).
 - Options: `maxBodyBytes` (default 64 KiB), `requestTimeoutMs` (30,000), `headersTimeoutMs` (15,000).
-- `handle.destroy()` closes every approver listener the handle created, with or without a journal, at the start of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)); with a journal, another copy then takes the listener duty over. Calling `listener.close()` first is fine too.
+- `handle.destroy()` closes every approver listener the handle created, with or without a journal, at the start of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)). A listener that closes stops listening at once and answers the requests it has begun, so an approver whose decision is in flight hears what became of it; what isn't answered after 5 s (with a journal, plus `durableWaitTimeoutMs`), or when `destroy()` ends, is cut. With a journal, another copy then takes the listener duty over. Calling `listener.close()` first is fine too.
 
 ### Several copies
 
@@ -99,7 +99,7 @@ A deployment with a journal may run as several copies on one machine: Claude Des
 Every request needs `Authorization: Bearer <token>`. Cookies are never read.
 
 - **Verified approvers.** The token is checked by `identity.verifier` for the approver API's own audience, `identity.resources.approver`. A token must carry exactly that one audience: an agent's token for the MCP endpoint is refused here (401), and an approver's token is refused at the MCP endpoint. `roleMapping` turns the approver's principal into a role.
-- **Rule AR** decides which holds an approver sees and may decide: the hold's tenant must be the approver's; the approver's role must be the hold's `approverRole`, one of its `alsoApprovedBy` roles, or, for a plan hold, one of its `approverRoles` (each of which must approve). Nobody approves their own call (`self_approval`).
+- **Rule AR** decides which holds an approver sees and may decide: the hold's tenant must be the approver's; the approver's role must be the hold's `approverRole`, one of its `alsoApprovedBy` roles, or, for a plan hold, one of its `approverRoles` (each of which must approve). Nobody approves their own call (`self_approval`). For agents that sign in as themselves, see [agents with their own identity](agent-identity.md).
 - **The developer approver**, for local development only (below).
 
 Every refusal before the route runs is a fixed answer that repeats nothing from the request. Nothing is logged.

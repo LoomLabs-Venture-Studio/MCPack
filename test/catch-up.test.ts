@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
+import { nodeJournalStat } from '../src/journal/catch-up.js';
 import { prepareRecord } from '../src/journal/chain.js';
 import { WRITERS_KEY } from '../src/journal/compaction.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -39,7 +40,7 @@ import { drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE, S
 import { assembleEnforcing } from './support/enforce.js';
 import type { Assembled, JournalIo, JournalSlot } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
-import type { HashSetting } from '../src/state/store.js';
+import type { HashSetting, KeyRead } from '../src/state/store.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { MCPackConfig } from '../src/types.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
@@ -690,7 +691,7 @@ describe('catch-up puts a copy in the failed state', () => {
     });
   }
 
-  it('a replaced file whose old descriptor can not be closed is followed all the same', async () => {
+  it('a replaced file whose old descriptors can not be closed is followed all the same', async () => {
     const s = await shared();
     let failed = 0;
     let failing = false;
@@ -708,7 +709,7 @@ describe('catch-up puts a copy in the failed state', () => {
     failing = true;
     await a.store.catchUp();
     failing = false;
-    expect(failed).toBe(1);
+    expect(failed).toBe(2);
     expect(a.store.journalMetrics().state).toBe('ok');
     expect(await a.store.readAfter(0)).toEqual(await b.store.readAfter(0));
   });
@@ -1001,6 +1002,57 @@ describe('the fence under the lock (1.7 parts 2 and 3)', () => {
 // ─── Fresh reads, close, the writer ─────────────────────────────────────────
 
 describe('fresh reads and the writer', () => {
+  it('getMany: one catch-up for all its keys, none for known ones; what this copy has queued, a deletion included, is said to be queued', async () => {
+    const s = await shared();
+    const a = await s.open();
+    let stats = 0;
+    const b = await s.open(1, { stat: (path) => ((stats += 1), nodeJournalStat(path)) });
+    expect(await a.store.commit({ put: { old: 1, other: 1 } })).toEqual(OK);
+    expect(await a.store.commit({ expect: { now: 0 }, put: { old: null, now: 1 } })).toEqual(OK);
+    const read = async (keys: readonly string[], fresh?: boolean) => {
+      stats = 0;
+      const found = await b.store.getMany(keys, ...(fresh === undefined ? [] : [{ fresh }]));
+      return { values: found.map((key) => key.value), queued: found.map((key) => key.queued), stats, versions: found.map((key) => key.version) };
+    };
+    // A miss catches up without being asked: a stat to see that there is more, one to read it.
+    expect(await read(['now', 'old'])).toMatchObject({ values: [1, undefined], stats: 2 });
+    expect(await read(['now', 'other'])).toMatchObject({ values: [1, 1], stats: 0 });
+    expect(await read(['now', 'other'], true)).toMatchObject({ values: [1, 1], stats: 1 });
+    expect(await read(['now', 'other', 'old'], true)).toMatchObject({ values: [1, 1, undefined], queued: [false, false, false], stats: 1 });
+
+    // B's flushes wait: what it queued is read, and may never land.
+    b.locks.paused = true;
+    const write = b.store.commitQueued({ put: { other: 2 } });
+    const removal = b.store.commitQueued({ put: { now: null } });
+    const queued = await read(['now', 'other', 'old'], true);
+    expect(queued).toMatchObject({ values: [undefined, 2, undefined], queued: [true, true, false] });
+    expect([queued.versions[0], queued.versions[1]! < 0, queued.versions[2]]).toEqual([0, true, 0]);
+    // Its versions are what a batch that relies on the read expects, an absence included.
+    const next = b.store.commitQueued({ expect: { now: queued.versions[0]!, other: queued.versions[1]! }, put: { third: 3 } });
+    expect(await next.queued).toEqual(OK);
+    b.locks.paused = false;
+    for (const commit of [write, removal, next]) expect(await commit.durable).toMatchObject({ ok: true });
+    expect(await read(['now', 'other', 'old'], true)).toMatchObject({ values: [undefined, 2, undefined], queued: [false, false, false] });
+  });
+
+  it('getMany waits for a view that is being rebuilt from a compacted file', async () => {
+    const fault = faultFs();
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open(1, { fileOps: createFileOps(fault.raw) });
+    for (let n = 1; n <= 3; n += 1) expect(await a.store.commit({ put: { [`k${n}`]: n } })).toEqual(OK);
+    await b.store.catchUp();
+    expect(await a.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    expect(await a.store.commit({ put: { k1: null, k4: 1 } })).toEqual(OK);
+    // Every read of B's rebuild lets another reader in.
+    const asked: Promise<readonly KeyRead[]>[] = [];
+    fault.before('read', () => void asked.push(b.store.getMany(['k1', 'k4', 'k3'], { fresh: true })));
+    await b.store.catchUp();
+    fault.before('read', () => undefined);
+    expect(asked.length).toBeGreaterThan(1);
+    for (const found of await Promise.all(asked.splice(0))) expect(found.map((key) => key.value)).toEqual([undefined, 1, 3]);
+  });
+
   it('a fresh read waits for a catch-up under the lock in progress, joins a queued one, and skips while this copy writes', async () => {
     const fault = faultFs();
     const s = await shared();
@@ -1689,7 +1741,7 @@ describe('catch-up: failures under the lock, stop conditions, re-validation', ()
     const committed: unknown[] = [];
     const slot: JournalSlot = {
       store: { commit: async (batch: unknown) => (committed.push(batch), { ok: true }) } as unknown as FileStateStore,
-      draining: { generation: 2, done: Promise.resolve() },
+      draining: { done: Promise.resolve() },
     };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30 });
     const store = journalSlotStore(slot, createGateClock(), buffer);

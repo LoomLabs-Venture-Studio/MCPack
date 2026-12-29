@@ -167,6 +167,7 @@ async function main(): Promise<number> {
     durability: inner.durability,
     sharing: inner.sharing,
     open: () => inner.open(),
+    getMany: inner.getMany,
     get: async (key, opts) => {
       const result = await inner.get(key, opts);
       if (injectUs > 0 && key === foreignKey) busyWaitUs(injectUs);

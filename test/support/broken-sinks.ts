@@ -291,6 +291,46 @@ export function droppingSinks(): SinkHarness {
   });
 }
 
+/** Skips a record of a phase it doesn't know, though it acknowledges it: O4. */
+export function phaseSkippingSinks(): SinkHarness {
+  return harness({
+    store: (storage, fresh) => {
+      for (const record of fresh) {
+        if (KNOWN_PHASES.has(record.phase)) storage.records.push(record);
+        storage.held = Math.max(storage.held, record.evidenceSeq);
+      }
+    },
+  });
+}
+
+const KNOWN_PHASES = new Set(['plan', 'authorized', 'completed', 'denied', 'held', 'approval', 'uncertain', 'dead_letter', 'expired', 'checkpoint', 'clock']);
+
+/** Acknowledges but drops a whole batch whose first record's phase it doesn't know: O4. */
+export function firstPhaseRoutingSinks(): SinkHarness {
+  return harness({ onBatch: (storage, batch) => (KNOWN_PHASES.has(batch[0]!.phase) ? undefined : skip(storage, batch)) });
+}
+
+/** Keeps a record of a phase it doesn't know only when it is the last of its batch: O4. */
+export function unknownNotLastDroppingSinks(): SinkHarness {
+  return harness({
+    onBatch: (storage, batch, fresh) => {
+      skip(storage, batch);
+      return fresh.filter((r) => KNOWN_PHASES.has(r.phase) || r === batch.at(-1));
+    },
+  });
+}
+
+/** Drops a batch of one record of a phase it doesn't know: O4. */
+export function loneUnknownDroppingSinks(): SinkHarness {
+  return harness({ onBatch: (storage, batch) => (batch.length === 1 && !KNOWN_PHASES.has(batch[0]!.phase) ? skip(storage, batch) : undefined) });
+}
+
+/** Takes `batch` as held without storing it. */
+function skip(storage: MemoryStorage, batch: readonly EvidenceRecord[]): EvidenceRecord[] {
+  storage.held = Math.max(storage.held, ...batch.map((r) => r.evidenceSeq));
+  return [];
+}
+
 /** Stores each record through `encode`, a text encoding that loses characters, read back as JSON. */
 function lossySinks(encode: (json: string) => string): SinkHarness {
   return harness({ store: (storage, fresh) => append(storage, fresh.map((record) => JSON.parse(encode(JSON.stringify(record))) as EvidenceRecord)) });
