@@ -167,7 +167,7 @@ Each PR has its docs and CHANGELOG lines, the lead's review and one QA pass. Cos
 
 **13. What 1.1.x needs.** Opus, $6 to $12. No PR.
 - Go through the security fixes made for 2.0 and check whether 1.1.1 needs any. Results go to the lead only, and follow `SECURITY.md`.
-- Create the branch `release/1.1.x` from `c0c25d3`. Its build is the same, file for file, as npm's 1.1.1 (compared 2026-12-27). It drops `docs.yml`, because a GitHub release for a 1.1.x fix would put the old docs on the site. Such a fix is published with `--tag v1`, so `latest` stays on 2.x.
+- Create the branch `release/1.1.x` from `c0c25d3`. Its build is the same, file for file, as npm's 1.1.1 (compared 2026-12-27). It drops `docs.yml`, because a GitHub release for a 1.1.x fix would put the old docs on the site. Until 2.0.0 is approved, such a fix goes out as `latest`; after that it is published with `--tag v1`, so `latest` stays on 2.x.
 
 ### Later
 

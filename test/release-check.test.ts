@@ -9,11 +9,11 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -379,7 +379,7 @@ describe('release-check: a tarball that holds more than npm pack writes', () => 
     const run = checkCore(tgz());
     expectOneFailure(run, `@llvs/mcpack: the tarball holds plain files under package/, each once, and nothing else: `);
     expect(run.failed[0]).toContain(reason);
-    expect(run.out).toContain('a tarball was refused');
+    expect(run.out).toContain('not installed: a tarball was refused');
     expect(run.out).not.toContain('passed');
   });
 
@@ -401,6 +401,100 @@ describe('release-check: a tarball that holds more than npm pack writes', () => 
     expectOneFailure(checkCore(SECOND_ROOT, ['--same-as', local]), reason);
     writeFileSync(join(local, 'llvs-mcpack-2.0.0.tgz'), SECOND_ROOT);
     expectOneFailure(checkCore(added(), ['--same-as', local]), reason);
+  });
+});
+
+/**
+ * An `npm` in front of the real one that leaves a file when it is asked to
+ * install. With `writes`, the install succeeds and puts only each package's
+ * `package.json` there; without it, it fails.
+ */
+function standInNpm(writes?: Record<Key, Fixture>): { env: NodeJS.ProcessEnv; installed: string } {
+  const bin = tempDir();
+  const installed = join(bin, 'installed');
+  const real = process.env['PATH']!.split(delimiter).map((folder) => join(folder, 'npm')).find((file) => existsSync(file))!;
+  const packages = Object.values(writes ?? {}).map((f) => f.pkg);
+  const script = `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] !== 'install') {
+  const run = require('node:child_process').spawnSync(${JSON.stringify(real)}, args, { stdio: 'inherit' });
+  process.exit(run.status ?? 1);
+}
+fs.appendFileSync(${JSON.stringify(installed)}, 'install\\n');
+for (const pkg of ${JSON.stringify(packages)}) {
+  fs.mkdirSync('node_modules/' + pkg.name, { recursive: true });
+  fs.writeFileSync('node_modules/' + pkg.name + '/package.json', JSON.stringify(pkg));
+}
+process.exit(${writes ? 0 : 1});
+`;
+  writeFileSync(join(bin, 'npm'), script, { mode: 0o755 });
+  return { env: { ...process.env, PATH: `${bin}${delimiter}${process.env['PATH']}` }, installed };
+}
+
+describe('release-check: nothing is installed from a package that failed', () => {
+  /** The full check, install and all, with a stand-in for npm. */
+  function checkInstalling(packages: Record<Key, Fixture>, npm: { env: NodeJS.ProcessEnv }, extra: string[] = []): Run {
+    const root = tempDir();
+    const args = Object.entries(packages).flatMap(([key, fixture]) => [`--${key}`, packTo(root, key, fixture)]);
+    write(join(root, 'repo'), REPO);
+    const run = spawnSync(process.execPath, [SCRIPT, ...args, '--repo', join(root, 'repo'), ...extra], { encoding: 'utf8', env: npm.env });
+    const out = `${run.stdout}${run.stderr}`;
+    return { status: run.status, out, failed: out.split('\n').filter((line) => line.startsWith('FAIL')) };
+  }
+  const localPacks = (): string => {
+    const local = tempDir();
+    for (const [key, fixture] of Object.entries(fixtures())) {
+      packTo(local, key, fixture, `${fixture.pkg.name.slice(1).replace('/', '-')}-${fixture.pkg.version}.tgz`);
+    }
+    return local;
+  };
+
+  it('installs an honest one', () => {
+    const npm = standInNpm();
+    const run = checkInstalling(fixtures(), npm, ['--same-as', localPacks()]);
+    expect(run.out).not.toContain('not installed');
+    expect(existsSync(npm.installed), run.out).toBe(true);
+  });
+
+  it.each<[string, (f: Record<Key, Fixture>) => void, string]>([
+    ['differs from the local pack', (f) => (f.core.files['dist/index.js'] = OTHER), 'same files as the local pack'],
+    ['has an install script', (f) => (f.core.pkg.scripts = { postinstall: 'node x.js' }), 'no install script'],
+    ['has a tag', (f) => (f.core.pkg.tag = 'latest'), 'has no "tag"'],
+  ])('installs nothing when a package %s', (_what, change, text) => {
+    const npm = standInNpm();
+    const packages = fixtures();
+    change(packages);
+    const run = checkInstalling(packages, npm, ['--same-as', localPacks()]);
+    expect(run.failed.join('\n')).toContain(text);
+    expect(run.out).toContain('not installed: a check of the packages failed');
+    expect(run.status).toBe(1);
+    expect(existsSync(npm.installed)).toBe(false);
+  });
+
+  it('installs nothing when one tarball is refused, and still reads the others', () => {
+    const npm = standInNpm();
+    const root = tempDir();
+    const packages = fixtures();
+    packages.oidc.pkg.scripts = { postinstall: 'node x.js' };
+    writeFileSync(join(root, 'core.tgz'), SECOND_ROOT);
+    write(join(root, 'repo'), REPO);
+    const args = ['--core', join(root, 'core.tgz'), '--oidc', packTo(root, 'oidc', packages.oidc), '--embeddings', packTo(root, 'embeddings', packages.embeddings)];
+    const run = spawnSync(process.execPath, [SCRIPT, ...args, '--repo', join(root, 'repo')], { encoding: 'utf8', env: npm.env });
+    expect(run.stdout).toContain('FAIL  @llvs/mcpack-oidc: no install script');
+    expect(run.stdout).toContain('not installed: a tarball was refused');
+    expect(run.status).toBe(1);
+    expect(existsSync(npm.installed)).toBe(false);
+  });
+
+  it('runs nothing, and installs no more, when npm wrote other files than the checked ones', () => {
+    const npm = standInNpm(fixtures());
+    const run = checkInstalling(fixtures(), npm);
+    expect(run.failed, run.out).toHaveLength(3);
+    expect(run.out).toContain('not installed: npm wrote other files');
+    expect(run.out).not.toContain('a tool is called');
+    expect(readFileSync(npm.installed, 'utf8')).toBe('install\n');
+    expect(run.status).toBe(1);
   });
 });
 
@@ -440,7 +534,7 @@ describe('release-check: what npm does with the same file', () => {
 
 describe("release-check: npm's record of a version", () => {
   /** Check core 2.0.0 as a made-up registry serves it, with these changes to the record beside the honest tarball. */
-  async function checkServed(change: Pkg): Promise<Run> {
+  async function checkServed(change: Pkg, mode = ['--static'], extraEnv: NodeJS.ProcessEnv = {}): Promise<Run> {
     const { pkg } = fixtures().core;
     const tgz = added();
     const server = createServer((request, response) => {
@@ -453,8 +547,8 @@ describe("release-check: npm's record of a version", () => {
     const registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
     const root = tempDir();
     write(root, REPO);
-    const args = ['--core', '2.0.0', '--oidc', 'none', '--embeddings', 'none', '--static', '--repo', root];
-    const env = { ...process.env, npm_config_registry: registry, npm_config_cache: tempDir() };
+    const args = ['--core', '2.0.0', '--oidc', 'none', '--embeddings', 'none', ...mode, '--repo', root];
+    const env = { ...process.env, ...extraEnv, npm_config_registry: registry, npm_config_cache: tempDir() };
     const child = spawn(process.execPath, [SCRIPT, ...args], { env });
     let out = '';
     child.stdout.on('data', (d: Buffer) => (out += d));
@@ -463,6 +557,14 @@ describe("release-check: npm's record of a version", () => {
     server.close();
     return { status, out, failed: out.split('\n').filter((line) => line.startsWith('FAIL')) };
   }
+
+  it('installs nothing from a package whose record is false', async () => {
+    const npm = standInNpm();
+    const run = await checkServed({ dependencies: { 'added-dependency': '1.0.0' } }, ['--sdk', 'floor'], npm.env);
+    expectOneFailure(run, "npm's record says");
+    expect(run.out).toContain('not installed: a check of the packages failed');
+    expect(existsSync(npm.installed)).toBe(false);
+  });
 
   it('passes a record that says what the tarball does', async () => {
     const run = await checkServed({ dependencies: {}, scripts: {} });

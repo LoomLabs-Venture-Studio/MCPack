@@ -17,7 +17,9 @@
  *   at the latest, starts a server, calls a tool through an SDK client, runs
  *   `mcpack` and `mcpack-approve`, and compiles a small TypeScript user. The
  *   files npm installed must be the ones it checked. The embeddings adapter
- *   isn't installed beside a pre-release of core: its peer range takes none;
+ *   isn't installed beside a pre-release of core: its peer range takes none.
+ *   Once a check of what a package holds or says has failed, nothing is
+ *   installed or run;
  * - for a version on npm, compares npm's own record of the package, which an
  *   install follows for dependencies, with the packed `package.json`;
  * - with `--docs`, builds the docs site strictly (MkDocs must be installed:
@@ -373,7 +375,8 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
     const range = peers[peer];
     const optional = pkg.peerDependenciesMeta?.[peer]?.optional === true;
     if (want.range !== null) check(range === want.range, `${name}: peer ${peer} is ${want.range}`, `it is ${range}`);
-    else check(typeof range === 'string' && satisfies(coreVersion, range), `${name}: peer ${peer} accepts core ${coreVersion}`, `the range is ${range}`);
+    // No core version: core's tarball was refused and no release was named.
+    else if (coreVersion !== undefined) check(typeof range === 'string' && satisfies(coreVersion, range), `${name}: peer ${peer} accepts core ${coreVersion}`, `the range is ${range}`);
     check(optional === want.optional, `${name}: peer ${peer} is ${want.optional ? 'optional' : 'required'}`);
   }
   const dependencies = Object.keys(pkg.dependencies ?? {});
@@ -649,6 +652,7 @@ function sdkVersions(corePkg, which) {
   });
 }
 
+/** False when npm installed other files than the checked ones: none of them is then run. */
 function smoke(packages, which, work) {
   const label = `SDK ${which}`;
   const project = join(work, `project-${which}`);
@@ -658,9 +662,10 @@ function smoke(packages, which, work) {
   const sdk = sdkVersions(core.pkg, which);
   const specs = [...packages.map((p) => p.tarball), ...sdk.map((s) => `${s.name}@${s.version}`), 'typescript@~5.8.3', '@types/node@22'];
   const install = run('npm', ['install', '--no-audit', '--no-fund', ...specs], { cwd: project });
-  if (!check(install.ok, `${label}: npm install in an empty project`, install.output.slice(-3000))) return;
+  if (!check(install.ok, `${label}: npm install in an empty project`, install.output.slice(-3000))) return true;
 
   const installed = (name) => readJson(join(project, 'node_modules', name, 'package.json')).version;
+  let asChecked = true;
   for (const p of packages) {
     check(installed(p.spec.name) === p.pkg.version, `${label}: ${p.spec.name} ${p.pkg.version} is installed`);
     const at = join(project, 'node_modules', p.spec.name);
@@ -669,8 +674,9 @@ function smoke(packages, which, work) {
       new Map(there.map((f) => [f, sha256(readFileSync(join(at, f)))])),
       new Map(p.files.map((f) => [f, sha256(p.entries.get(f).bytes)])),
     );
-    check(differ === '', `${label}: npm installed the files of ${p.spec.name} that were checked`, differ);
+    if (!check(differ === '', `${label}: npm installed the files of ${p.spec.name} that were checked`, differ)) asChecked = false;
   }
+  if (!asChecked) return false;
   for (const s of sdk) {
     const got = installed(s.name);
     check(which === 'floor' ? got === s.version : got.split('.')[0] === s.version, `${label}: ${s.name} ${got}`, `wanted ${s.version}`);
@@ -728,6 +734,7 @@ function smoke(packages, which, work) {
   );
   const tsc = run(join(project, 'node_modules', '.bin', 'tsc'), ['-p', 'tsconfig.json'], { cwd: project });
   check(tsc.ok, `${label}: a TypeScript user compiles`, tsc.output.slice(-3000));
+  return true;
 }
 
 // ─── Docs and release notes ──────────────────────────────────────────────────
@@ -864,20 +871,31 @@ function main() {
     const other = join(work, 'same-as');
     mkdirSync(other);
     const locals = local === undefined ? [] : packages.map((p) => p && obtain(p.key, local[p.key], other));
-    if ([...packages, ...locals].includes(undefined)) throw new Error('a tarball was refused, so what it holds was not checked');
-    const coreVersion = packages[0].pkg.version;
-    for (const p of packages) {
+    // A refused tarball has nothing more to read; every other package is still checked.
+    const refused = [...packages, ...locals].includes(undefined);
+    const readable = packages.filter(Boolean);
+    const coreVersion = packages[0]?.pkg.version;
+    for (const p of readable) {
       checkPackage(p, values.release ?? coreVersion);
       scanPackage(p);
       checkAgainstSource(p, repo);
     }
-    locals.forEach((pack, i) => checkSame(packages[i], pack));
-    if (values.release !== undefined) checkRelease(values.release, packages, repo);
+    locals.forEach((pack, i) => pack && packages[i] && checkSame(packages[i], pack));
+    if (values.release !== undefined) checkRelease(values.release, readable, repo);
+    // Every failure so far is about what a package holds or says. The docs' come after.
+    const untrusted = failures > 0 || refused;
     if (values.docs) checkDocs(repo, work);
-    if (!values.static) {
+    if (untrusted && (refused || !values.static)) {
+      console.log(`not installed: ${refused ? 'a tarball was refused, so what it holds was not checked' : 'a check of the packages failed'}`);
+    } else if (!values.static) {
       // The adapter's range `^2.0.0` takes no pre-release: npm would refuse to install both.
       const together = packages.filter((p) => p.key !== 'embeddings' || !coreVersion.includes('-'));
-      for (const which of values.sdk === 'both' ? ['floor', 'latest'] : [values.sdk]) smoke(together, which, work);
+      for (const which of values.sdk === 'both' ? ['floor', 'latest'] : [values.sdk]) {
+        if (!smoke(together, which, work)) {
+          console.log('not installed: npm wrote other files than the checked ones, so nothing more is installed or run');
+          break;
+        }
+      }
     }
   } finally {
     if (values.keep) console.log(`kept: ${work}`);
