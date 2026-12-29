@@ -1,39 +1,32 @@
 name: Fuzz
 
-# Seeded fuzzing of the front door (test/fuzz/; plan 22, section 6).
-# - On pull requests: the self-test (planted faults must be found), then the
-#   saved cases and a set count of new ones from seed 1.
-# - Weekly: 60 minutes from a new seed.
-# - By hand: a seed and a length in minutes.
-# A finding prints its seed and case, and no input, because this log is
-# public: `npm run fuzz -- --seed <seed> --only <case>` shows the rest.
+# Seeded fuzzing of the front door (test/fuzz/; plan 22, section 6), on pull
+# requests: the self-test (planted faults must be found), then the saved cases
+# and a set count of new ones from seed 1.
+#
+# Nothing here runs a new seed. This repository's logs are public, and a seed
+# and a case number are enough to replay a fault before it is fixed. Long
+# campaigns with new seeds run on the maintainers' own machines:
+# `npm run fuzz -- --seed <seed> --minutes <minutes>`.
+#
+# A finding prints its seed and case, and no input:
+# `npm run fuzz -- --seed <seed> --only <case>` shows the rest.
 # Time is never judged, except that a case that doesn't end is a finding.
 # Uses no secrets.
 
 on:
   pull_request:
-  schedule:
-    - cron: '43 2 * * 3'
-  workflow_dispatch:
-    inputs:
-      seed:
-        description: 'Seed (empty: a new one)'
-        default: ''
-      minutes:
-        description: 'Minutes to run, up to 330'
-        default: '60'
 
 permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   pull-request:
     name: fuzz (set seed)
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -54,27 +47,3 @@ jobs:
 
       - name: Saved cases, then new ones
         run: npm run fuzz -- --quiet
-
-  campaign:
-    name: fuzz (new seed)
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install
-        run: npm ci
-
-      - name: Saved cases, then new ones for the time given
-        env:
-          SEED: ${{ inputs.seed || github.run_id }}
-          MINUTES: ${{ inputs.minutes || '60' }}
-        run: npm run fuzz -- --quiet --seed "$SEED" --minutes "$MINUTES"
