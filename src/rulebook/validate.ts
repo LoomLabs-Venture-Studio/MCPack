@@ -504,18 +504,18 @@ function checkDataClasses(tools: Readonly<Record<string, NormalisedToolRule>>, p
     throw new Error(`MCPack: the rulebook names ${classes.size} data classes; at most ${MAX_DATA_CLASSES} are allowed`);
   }
   for (const [name, rule] of Object.entries(tools)) {
-    const lists = [
-      ['hold.when', rule.hold?.when ?? []],
-      ['denyIf', rule.denyIf],
-    ] as const;
-    for (const [list, conditions] of lists) {
-      conditions.forEach((c, i) => {
-        if ('session' in c && c.session === 'reached' && !classes.has(c.dataClass)) {
-          fail(`${key(`${path}.tools`, name)}.${list}[${i}].dataClass`, `is ${q(c.dataClass)}, which no tool's dataClasses lists`);
-        }
-      });
-    }
+    const at = key(`${path}.tools`, name);
+    checkReached(rule.hold?.when ?? [], `${at}.hold.when`, classes);
+    checkReached(rule.denyIf, `${at}.denyIf`, classes);
   }
+}
+
+function checkReached(conditions: readonly (NormalisedCondition | SessionCondition)[], path: string, classes: ReadonlySet<string>): void {
+  conditions.forEach((c, i) => {
+    if ('session' in c && c.session === 'reached' && !classes.has(c.dataClass)) {
+      fail(`${path}[${i}].dataClass`, `is ${q(c.dataClass)}, which no tool's dataClasses lists`);
+    }
+  });
 }
 
 // ─── Tool rules ─────────────────────────────────────────────────────────────────
