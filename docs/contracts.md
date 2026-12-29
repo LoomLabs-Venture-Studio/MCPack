@@ -625,7 +625,7 @@ export interface SessionView {
 
 > `The call ran, but MCPack couldn't confirm that its answer was recorded, so the answer isn't shown. Don't call the tool again: what it does may already be done. Ask the operator. (decision <id>)`
 
-For a tool with `sideEffects: 'none'`, from the third sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
+For a tool with `sideEffects: 'none'`, from the second sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
 
 **Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited.
 
