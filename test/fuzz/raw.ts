@@ -94,16 +94,16 @@ type RawCase = StdioCase | HttpCase | FetchCase | HeadCase;
 // ─── What each header value means: said here, not worked out ───────────────────
 
 type Table = Readonly<Record<string, boolean>>;
-const HOSTS: Table = {
+export const HOSTS: Table = {
   '127.0.0.1': true, 'localhost:8080': true, LocalHost: true, '[::1]:80': true,
   'evil.example': false, 'localhost.evil.example': false, '127.0.0.1@evil.example': false, 'local host': false,
   '127.0.0.1, evil.example': false, '127.0.0.1,evil.example': false, 'evil.example, 127.0.0.1': false,
 };
-const ORIGINS: Table = {
+export const ORIGINS: Table = {
   '': true, 'http://localhost:3000': true, 'http://127.0.0.1': true,
   null: false, 'https://evil.example': false, 'http://localhost.evil.example': false, localhost: false,
 };
-const TYPES: Table = {
+export const TYPES: Table = {
   'application/json': true, 'application/json; charset=utf-8': true, 'Application/JSON': true,
   '': false, 'text/plain': false, 'application/jsonx': false, 'text/plain; a=application/json': false,
 };
@@ -584,6 +584,8 @@ export const raw = {
     check(idEchoSteps() <= 3 * (LIMIT + 64), 'finding the id takes steps in proportion to the message', idEchoSteps());
   },
   close: async (): Promise<void> => {
+    // Nothing started when only another target ran.
+    if (http === undefined) return;
     http.server.closeAllConnections();
     http.server.close();
     await http.edge.close();

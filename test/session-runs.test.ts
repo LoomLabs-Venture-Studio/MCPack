@@ -419,6 +419,39 @@ describe('SS-6: check 7 sees the session as it is at the run', () => {
     expect(refused).toEqual([true, true, atTwoDays, false]);
   });
 
+  it.each([
+    ['ends while the run waits for its person\'s turn: nothing is queued, and the request is deleted', 1, { ok: false, reason: 'request_deleted' }, 1],
+    ['has a ms left then: it runs', 0, { ok: true, status: 'executing' }, 2],
+  ] as const)('a dead letter whose retention %s', async (_name, passes, answer, executions) => {
+    const d = deployment(cleanups);
+    const checked = later<void>();
+    let again = false;
+    const g = await gateOn(d, { sees: ({ tool }) => void (again && tool.name === 'pay' && checked.resolve()) });
+    g.answers(() => new Promise<never>(() => undefined));
+    const id = await g.ran('pay', 'uncertain');
+    d.time.now = (await g.hold(id)).deadLetterUntil! - 1;
+    // The session has all of it, so the settlement that holds the turn doesn't make the run check again.
+    await g.call('read_mail');
+    const [stopped, goOn] = [later<void>(), later<void>()];
+    g.copy.beforeBatch(async (batch) => {
+      if (!Object.keys(batch.put).some((k) => k.endsWith('/completed')) || again) return;
+      again = true;
+      stopped.resolve();
+      await goOn.promise;
+    });
+    const settling = g.call('read_mail');
+    await stopped.promise;
+    const acting = g.act(id, { action: 'redispatch' });
+    await checked.promise;
+    // Its checks are over; now it is in line.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    d.time.now += passes;
+    goOn.resolve();
+    expect(await acting).toMatchObject(answer);
+    expect((await settling).text).toBe('read_mail data');
+    expect((await g.hold(id)).executions).toHaveLength(executions);
+  });
+
   it('one that keeps changing: the approver is asked to try again, nothing ran, and the hold stays pending', async () => {
     const g = await newGate();
     await g.call('read_crm');
@@ -561,6 +594,29 @@ describe('SS-3: the session outlives every stored answer, with and without the h
     d.time.now += HOUR;
     expect(json((await g.call('pay', { hold_id: id })).result)['status']).toBe('held');
     expect(await g.session()).toEqual(before);
+  });
+});
+
+describe('a check-back that says a pending hold expired', () => {
+  it('waits for its own record, is made again when the hold moves, and is no activity: it hands out no answer of the tool', async () => {
+    const d = deployment(cleanups);
+    const g = await gateOn(d);
+    await g.call('read_crm');
+    const before = (await g.copy.store.get(d.sessionKey, { fresh: true }))!;
+    const id = await g.held('pay');
+    d.time.now = (await g.hold(id)).expiresAt;
+    const hold = await g.hold(id);
+    let tries = 0;
+    g.copy.beforeBatch(async (batch, commit) => {
+      if (!Object.keys(batch.put).some((k) => k.endsWith('/denied'))) return;
+      if ((tries += 1) === 1) await commit({ put: { [holdKeyOf(keys.content, id)]: hold } });
+    });
+    const told = await g.call('pay', { hold_id: id });
+    expect([json(told.result)['status'], tries]).toEqual(['expired', 2]);
+    expect(await g.copy.store.get(d.sessionKey, { fresh: true })).toEqual(before);
+    // Another agent of the person keeps changing the session: that has no part in it.
+    g.copy.beforeBatch((batch, commit) => (Object.keys(batch.put).some((k) => k.endsWith('/denied')) ? commit({ put: { [d.sessionKey]: before.value } }) : undefined));
+    expect(json((await g.call('pay', { hold_id: id })).result)['status']).toBe('expired');
   });
 });
 

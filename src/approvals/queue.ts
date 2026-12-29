@@ -44,7 +44,9 @@
  *   (`HoldView`, `src/approver/hold-view.ts`), only those in the approver's
  *   tenant that the approver's role may decide (rule AR rules 1 to 3); every
  *   other hold reads as unknown. No evidence is written for a read. They show
- *   the last state on disk, never one that is only queued, and wait for none.
+ *   the last state on disk, never one that is only queued. What another copy
+ *   appended is flushed first; when that fails or takes longer than the
+ *   durable wait, the view rejects.
  *
  * Nothing the agent sends can reach any of this.
  *

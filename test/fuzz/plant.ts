@@ -1,6 +1,7 @@
 /**
- * The fuzzers' self-test (22-4): puts one fault at a time into a copy of `src/` and runs the pull-request campaign on
- * it. Each fault must be found, by the rule it breaks. A fuzzer that went blind, or a copy that doesn't start, fails here.
+ * The fuzzers' self-test (22-4): puts one fault at a time into a copy of `src/` and runs the pull-request campaign of the
+ * target that looks at that file. Each fault must be found, by the rule it breaks. A fuzzer that went blind, or a copy
+ * that doesn't start, fails here.
  *
  * Its output goes to a public log, so it prints neither input nor seed nor case: a real fault in `src/` could stop a
  * planted run. For the rest, make the fault by hand at home and run `npm run fuzz`.
@@ -26,6 +27,8 @@ interface Fault {
 
 /** The model and `src/` disagree on one message. */
 const MODEL = /the answer is the signed one|gets its one signed answer|messages delivered are the ones|nothing else ran/;
+/** The same for the approver API. */
+const ALLOWED = /(every answer|a page) is one the rules allow/;
 /** The same, or a call ran for somebody else. */
 const MODEL_OR_CALLER = new RegExp(`${MODEL.source}|runs for its own caller`);
 /** The connection is let go of while the client still sends. */
@@ -53,6 +56,20 @@ const FAULTS: readonly Fault[] = [
   { name: 'closing: a 413 in mid-read lets go of the connection', file: 'transport/http-edge', from: 'lingerOnClose(req.socket);\n  writeAnswer(res, TOO_LARGE);', to: 'writeAnswer(res, TOO_LARGE);', found: RESET },
   { name: 'text: a second low surrogate passes', file: 'transport/raw-scan', from: 'unit <= 0xdbff && bytes', to: 'bytes', found: MODEL },
   { name: 'origin: the fetch face does not look', file: 'transport/http-edge', from: "origin: request.headers.get('origin'),", to: 'origin: undefined,', found: MODEL },
+  { name: "tenant: another tenant's hold is shown", file: 'approvals/rule-ar', from: 'actor.tenant !== input.tenant)', to: 'false)', found: ALLOWED },
+  { name: "self: a caller's own approval counts", file: 'approvals/rule-ar', from: "self: input.decision === 'approve',", to: 'self: false,', found: ALLOWED },
+  { name: 'self: one person approves through a second client', file: 'approvals/rule-ar', from: "if (approver.person === caller.person) return 'self';", to: '', found: ALLOWED },
+  { name: "self: a hop of the caller's approves", file: 'approvals/rule-ar', from: 'some((key) => pairs.has(key))', to: 'some((key) => key === approver.subject)', found: ALLOWED },
+  { name: 'twice: a decided hold is decided again', file: 'approvals/rule-ar', from: "hold.status !== 'pending' || ", to: '', found: ALLOWED },
+  { name: 'expiry: an approval counts at the last instant', file: 'approvals/rule-ar', from: 'input.now >= hold.expiresAt', to: 'input.now > hold.expiresAt', found: ALLOWED },
+  { name: 'cursor: every page is the first', file: 'approver/routes', from: '...(cursor === undefined ? {} : { cursor }), ', to: '', found: /the pages of a list end|no hold is on two pages/ },
+  { name: "cursor: a dead letters' page skips to the end", file: 'approver/routes', from: 'queue.deadLetters(principal, page)', to: "queue.deadLetters(principal, page.cursor === undefined ? page : { cursor: '~' })", found: /a hold that was there all along/ },
+  { name: 'closing: a closed gate answers 409', file: 'approver/routes', from: 'journalUnavailable: jsonAnswer(503,', to: 'journalUnavailable: jsonAnswer(409,', found: ALLOWED },
+  { name: 'path: an ID is percent-decoded', file: 'approver/routes', from: 'const holdId = parts[3]!;', to: 'const holdId = decodeURIComponent(parts[3]!).trim();', found: ALLOWED },
+  { name: 'twice: a decision is made two times', file: 'approver/listener', from: '// 6. The route.', to: "if (match.route.name === 'decision') await runRoute(input.queue, principal, match.route, body);", found: /recorded once|leaves the record|is one the rules allow/ },
+  { name: 'evidence: a refused attempt is recorded as allowed', file: 'approvals/queue', from: "ctx.decisionId, ctx.now, 'deny', [rule], approval);", to: "ctx.decisionId, ctx.now, 'allow', [rule], approval);", found: /leaves the record/ },
+  { name: 'cookie: a token in a cookie signs in', file: 'approver/listener', from: 'await authenticate(req.headers.authorization)', to: "await authenticate(req.headers.authorization ?? req.headers.cookie?.replace(/^token=/, 'Bearer '))", found: ALLOWED },
+  { name: 'browser: an Origin passes on the socket', file: 'approver/listener', from: '} else if (req.headers.origin !== undefined) {', to: '} else if (false) {', found: ALLOWED },
 ];
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -71,7 +88,8 @@ try {
     const text = readFileSync(path, 'utf8');
     if (text.split(from).length !== 2) throw new Error(`"${from}" is not in src/${file}.ts exactly once: bring the fault "${name}" up to date`);
     writeFileSync(path, text.replace(from, () => to));
-    const { status, stderr } = spawnSync(process.execPath, ['--import', 'tsx', 'test/fuzz/run.ts', '--quiet'], { cwd: copy, encoding: 'utf8', maxBuffer: 1 << 28 });
+    const target = file.startsWith('transport/') ? 'raw' : 'approver';
+    const { status, stderr } = spawnSync(process.execPath, ['--import', 'tsx', 'test/fuzz/run.ts', '--target', target, '--quiet'], { cwd: copy, encoding: 'utf8', maxBuffer: 1 << 28 });
     writeFileSync(path, text);
     const ok = status === 1 && found.test(/^rule: (.*)$/m.exec(stderr)?.[1] ?? '');
     if (!ok) blind += 1;

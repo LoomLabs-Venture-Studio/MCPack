@@ -879,7 +879,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       journalIo: { compaction: { start: () => undefined, stop: () => Promise.reject(new Error('the compaction broke')) } },
     });
     expect(textOf(await call(d, 'ping', { n: 1 }))).toBe('done');
-    await d.started.handle.destroy({ timeoutMs: 500 });
+    // Nothing here waits for the bound: it is only room for a slow disk, as the final drain must send all of it.
+    await d.started.handle.destroy({ timeoutMs: 30_000 });
     const failed = d.logs.filter((line) => line.startsWith('MCPack: at shutdown, '));
     expect(failed).toEqual(
       expect.arrayContaining([
@@ -1014,7 +1015,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       },
       close: async () => void (closed += 1),
     };
-    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: 200 } });
+    // The journal's bound, which destroy() waits out here; the call's reservation must be on disk within it too.
+    const d = await deployment({ evidence: { sink }, journalConfig: { durableWaitTimeoutMs: HELD_WAIT } });
     slow = true;
     expect(textOf(await call(d, 'ping'))).toBe('done');
     await inWrite;
@@ -1403,9 +1405,8 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const own = table.provider();
     let cut = false;
     let exitedAt: number | undefined;
-    const bound = 300;
     const a = await deployment({
-      journalConfig: { durableWaitTimeoutMs: bound },
+      journalConfig: { durableWaitTimeoutMs: WAIT },
       journalIo: {
         locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
         exit: () => void (exitedAt ??= performance.now()),
@@ -1422,11 +1423,13 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     const t0 = performance.now();
     await deployment({ root: a.root, keys: a.keys, generation: 2, journalIo: { locks: table.provider() } });
     if (store.supersededBy === null) await store.catchUp();
-    if (freed) setTimeout(() => (cut = false), 1_500);
+    // Past the drain's other waits and the journal's close bound (WAIT), well inside the drain's own (BOUND).
+    const freedAt = WAIT + 1_000;
+    if (freed) setTimeout(() => (cut = false), freedAt);
     await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
     // Freed: soon after. Not freed: the drain's own bound, the resignation's and the journal's close.
-    expect(exitedAt! - t0).toBeGreaterThanOrEqual(freed ? 1_500 - 10 : 5_000 + bound - 10);
-    if (!freed) expect(exitedAt! - t0).toBeLessThan(5_000 + 3 * bound + 5_000);
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual((freed ? freedAt : BOUND) - 10);
+    if (!freed) expect(exitedAt! - t0).toBeLessThan(BOUND + 2 * WAIT + 5_000);
     expect((await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'completed')).toHaveLength(freed ? 1 : 0);
   }, 60_000);
 
@@ -1438,7 +1441,7 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     let exitedAt: number | undefined;
     const a = await deployment({
       handlerTimeoutMs: 100,
-      journalConfig: { durableWaitTimeoutMs: 300 },
+      journalConfig: { durableWaitTimeoutMs: WAIT },
       journalIo: {
         locks: { ...own, tryExclusive: (name) => !(cut && name === 'write') && own.tryExclusive(name) },
         exit: () => void (exitedAt ??= performance.now()),
@@ -1453,14 +1456,15 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     a.tools.slowGate = gate;
     await call(a, 'slow');
     gate.open();
-    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs: 100, journalIo: { locks: table.provider() } });
+    await deployment({ root: a.root, keys: a.keys, generation: 2, handlerTimeoutMs: 100, journalConfig: { durableWaitTimeoutMs: WAIT }, journalIo: { locks: table.provider() } });
     const t0 = performance.now();
     const store = a.started.journal!.store()!;
     if (store.supersededBy === null) await store.catchUp();
-    // Past the drain's other waits and the journal's close bound, well inside the drain's own 5 s.
-    setTimeout(() => (cut = false), 2_500);
+    // Past the drain's other waits and the journal's close bound (WAIT), well inside the drain's own (BOUND).
+    const freedAt = WAIT + 1_000;
+    setTimeout(() => (cut = false), freedAt);
     await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
-    expect(exitedAt! - t0).toBeGreaterThanOrEqual(2_500 - 10);
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual(freedAt - 10);
     const records = (await evidenceOnDisk(a.journalDir!)).filter((r) => r.phase === 'uncertain' || r.phase === 'completed');
     expect(records.map((r) => r.phase).sort()).toEqual(['completed', 'uncertain']);
   }, 60_000);

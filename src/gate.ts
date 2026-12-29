@@ -33,7 +33,7 @@ import { beforeTry, D9_RULES, callArgHash, createQuotas, idempotencyKeyOf, lostT
 import type { Quotas } from './pipeline/reserve.js';
 import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission, createHoldPrediction } from './holds/admit.js';
-import { createCheckBack, storedAnswerOf } from './holds/check-back.js';
+import { createCheckBack, toConfirm } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs, lowerAnswers } from './holds/hold-store.js';
 import { runLegacyPass } from './holds/legacy.js';
 import type { LegacyReport } from './holds/legacy.js';
@@ -1164,12 +1164,13 @@ export function createGate(opts: GateOptions): Gate {
      * `call_tool.shape` or a refusal before the name is read.
      */
     readonly meta?: CallerMeta | undefined;
+    /** The versions the record is written against ({@link commitDenied}); what comes back says whether it landed. */
+    readonly expect?: Readonly<Record<string, number>> | undefined;
     /**
-     * A check-back that hands out a stored answer: the hold's version, against which the record is written
-     * ({@link commitDenied}), with the join of the tool to the caller's session when sessions are in use (21C contracts
-     * §2.4). What comes back says whether it landed.
+     * A check-back that hands out a run's stored result: with sessions in use, the record's batch joins the tool to the
+     * caller's session (21C contracts §2.4).
      */
-    readonly handsOut?: Readonly<Record<string, number>> | undefined;
+    readonly handsOut?: boolean | undefined;
   }): Promise<CommitResult | undefined> => {
     const ring = contentKey();
     const { call } = input;
@@ -1206,11 +1207,11 @@ export function createGate(opts: GateOptions): Gate {
       facts: call === undefined || profile === 'minimal' ? null : callFacts(ruleOf(call.tool), call, ring),
       ...(input.meta === undefined || profile === 'minimal' ? {} : { meta: metaEvidenceOf(forwardingNothing(input.meta), ring, profile === 'raw').meta }),
     });
-    const { handsOut, principal, tool } = input;
+    const { expect, principal, tool } = input;
     const { handOut } = quotas;
-    return handsOut === undefined || handOut === undefined || tool === null
-      ? commitDenied(store, record, handsOut)
-      : commitDenied(store, record, handsOut, (batch) => handOut({ principal, tool }, batch));
+    return input.handsOut !== true || handOut === undefined || tool === null
+      ? commitDenied(store, record, expect)
+      : commitDenied(store, record, expect, (batch) => handOut({ principal, tool }, batch));
   };
 
   /**
@@ -1512,17 +1513,18 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
       for (let attempt = 1; ; attempt += 1) {
-        const stored = storedAnswerOf(outcome.result);
+        const asRead = toConfirm(outcome.result);
         const recorded = await recordDenied({
           principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call,
           scores: outcome.stage === 7 ? outcome.call?.scores : undefined, rulesCapped: outcome.rulesCapped, meta,
-          handsOut: stored === undefined ? undefined : { [stored.key]: stored.version },
+          expect: asRead === undefined ? undefined : { [asRead.key]: asRead.version },
+          handsOut: asRead?.stored,
         });
-        if (stored === undefined || recorded?.ok === true) break;
-        // A run's stored result goes out only once it is on disk, which this record's landing shows: it expects the hold
-        // as it was read. The hold or the session moved: the check-back is made again (it runs nothing). Anything else:
-        // not known.
-        if (recorded === undefined || !lostToAnother(recorded.conflict) || attempt === CHECK_BACK_ATTEMPTS) return stored.unconfirmed;
+        if (asRead === undefined || recorded?.ok === true) break;
+        // A run's stored result, or that a pending hold's time is over, goes out only once this record's landing shows
+        // it: it expects the hold as it was read. The hold moved, or the session a result joins: the check-back is made
+        // again (it runs nothing). Anything else: not known.
+        if (recorded === undefined || !lostToAnother(recorded.conflict) || attempt === CHECK_BACK_ATTEMPTS) return asRead.unconfirmed;
         if (answers !== undefined) await beforeTry(attempt);
         outcome = await decide();
       }

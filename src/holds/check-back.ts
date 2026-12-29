@@ -15,7 +15,7 @@
  *
  * | Hold | Answer |
  * |---|---|
- * | `pending` | `HeldResult` again (`expired` once past its expiry, before the sweep) |
+ * | `pending` | `HeldResult` again (`expired` once past its expiry, before the sweep, when no approval can land any more) |
  * | `executing` | `HeldResult` with the fixed "approved and running" text |
  * | `completed`, `failed` | the stored result, its `_meta` filtered (contracts draft 3.7), while kept; then `HoldStatusResult` from the tombstone (a `failed` hold that was never sent has its own text) |
  * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text (an `expired` hold a changed tool server ended has its own) |
@@ -23,16 +23,26 @@
  *
  * Past its tombstone's end the hold ID is unknown.
  *
- * **A stored result is handed out only once it is on disk** (21B, PR 5c). What
- * is read here may be queued, or written by another copy, and not on disk yet:
- * if that batch then failed, the agent would have the result of a run whose
- * settlement never happened, and a text saying that usage was given back.
- * So the result is marked with the hold it was read from
- * ({@link storedAnswerOf}), and the gate sends it only after the check-back's
- * own `denied` record has landed in a batch that expects that version. If the
- * hold moved, the check-back is made again; if the batch fails or isn't on
- * disk in time, the agent gets the "approved and running" text and can ask
- * again. Every other answer's record stays best effort.
+ * **Only what is on disk is told** (Phase 22). A decision, a refusal, an
+ * operator's settlement or the start of a run may be queued in this copy, or
+ * appended by another one and not flushed: it can still be lost, and another
+ * approver then decides otherwise. So the answer comes from an `onDisk` read:
+ * without what is queued, the hold is held or running as it is on disk, and
+ * another copy's batch is flushed first. When it can't be flushed in time, the
+ * agent hears what was so before that batch, and can ask again.
+ *
+ * **Two answers need the check-back's own record on disk** (21B, PR 5c): a
+ * stored result, and `expired` for a hold that is still pending past its time.
+ * They are marked with the hold they were read from ({@link toConfirm}), and
+ * the gate sends them only after the check-back's `denied` record has landed
+ * in a batch that expects that version. For a result this shows that the run's
+ * end is on disk; for `expired`, that no approval made in time is still on its
+ * way: a run's start is refused once a batch is written past the hold's time.
+ * If the hold moved, the check-back is made again; if the batch fails or isn't
+ * on disk in time, the agent gets the text for a call that is running, or
+ * held, and can ask again. Every other answer's record stays best effort.
+ * With sessions in use, a stored result's batch also joins the tool to the
+ * caller's session, and one that moved counts as the hold does (Phase 21C).
  *
  * @since v2.0 (Phase 18)
  */
@@ -44,7 +54,7 @@ import { principalDigest } from '../plans/plan-store.js';
 import type { PlanHint } from '../pipeline/refusals.js';
 import { heldResult } from './admit.js';
 import { matchesContentHash, neverSent } from './hold-store.js';
-import type { HoldRefusal, HoldStore, ReadHold } from './hold-store.js';
+import type { CallHoldRecord, HoldRefusal, HoldStore, ReadHold } from './hold-store.js';
 
 /**
  * The fixed hold texts of a check-back (ADR-003 §1 "Hold texts", §5.5).
@@ -90,23 +100,25 @@ export function holdStatusResult(status: StatusName, holdId: string, decisionId:
   };
 }
 
-/** The hold a stored result was read from: its record's key and version, and what the agent gets when that isn't known to be on disk. */
-export interface StoredAnswer {
+/** The hold an answer was read from: its record's key and version, and what the agent gets when the record that must confirm it doesn't land. */
+export interface AnswerToConfirm {
   readonly key: string;
   readonly version: number;
   readonly unconfirmed: CallToolResult;
+  /** It is a run's stored result, so handing it out joins the tool to the caller's session; MCPack's own words don't. */
+  readonly stored: boolean;
 }
 
-const STORED_ANSWERS = new WeakMap<CallToolResult, StoredAnswer>();
+const TO_CONFIRM = new WeakMap<CallToolResult, AnswerToConfirm>();
 
 /**
- * Where a check-back's answer was read from, when it is a run's stored result (module comment); undefined for every
- * other answer, whatever its text says.
+ * Where a check-back's answer was read from, when it is sent only once the check-back's record is on disk (module
+ * comment); undefined for every other answer, whatever its text says.
  *
  * @since v2.0 (Phase 21)
  */
-export function storedAnswerOf(result: CallToolResult): StoredAnswer | undefined {
-  return STORED_ANSWERS.get(result);
+export function toConfirm(result: CallToolResult): AnswerToConfirm | undefined {
+  return TO_CONFIRM.get(result);
 }
 
 /** What stage 3 passes the check-back. `canonicalArgs`: undefined when none were sent, null when they don't parse. */
@@ -155,27 +167,52 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
     if (hold === undefined) hold = own(input, caller, await holds.read(id, { fresh: true }), now);
     if (hold === undefined) return genericRefusal(decisionId);
 
+    const heldAs = ({ expiresAt }: CallHoldRecord): CallToolResult => heldResult(id, decisionId, expiresAt);
+    const running = ({ expiresAt }: CallHoldRecord): CallToolResult => heldResult(id, decisionId, expiresAt, `${HOLD_TEXTS.running} (decision ${decisionId})`);
+    const confirmed = (answer: CallToolResult, { key, version }: ReadHold, unconfirmed: CallToolResult, stored: boolean): CallToolResult => {
+      TO_CONFIRM.set(answer, { key, version, unconfirmed, stored });
+      return answer;
+    };
+    /** The run's stored result, while it is kept. */
+    const resultOf = async (read: ReadHold): Promise<CallToolResult | undefined> => {
+      const { record } = read;
+      if ((record.status !== 'completed' && record.status !== 'failed') || (record.resultUntil !== undefined && now >= record.resultUntil)) return undefined;
+      const stored = await holds.readResult(id, read);
+      // Filtered at delivery (21A-24a; contracts draft 3.7): a result sealed before Phase 21 was stored as the tool
+      // answered it.
+      return stored === undefined ? undefined : confirmed(filterResultMeta(stored), read, running(record), true);
+    };
+    /** What was so before the hold's last change: nothing newer is known to be on disk. */
+    const before = (record: CallHoldRecord): CallToolResult => {
+      const last = record.executions.at(-1);
+      if (last === undefined || (last.outcome === 'running' && record.executions.length === 1)) return heldAs(record);
+      if (last.outcome === 'running' || last.outcome === 'settled_done' || last.outcome === 'settled_not_done') return holdStatusResult('uncertain', id, decisionId, HOLD_TEXTS.uncertain);
+      return running(record);
+    };
+
+    // A result waits for its own record, so it is read with what is queued too. All else is told as it is on disk.
+    const result = await resultOf(hold);
+    if (result !== undefined) return result;
+    try {
+      const onDisk = own(input, caller, await holds.read(id, { onDisk: true }), now);
+      // Only queued so far, or gone since: as an unknown hold.
+      if (onDisk === undefined) return genericRefusal(decisionId);
+      hold = onDisk;
+    } catch {
+      return before(hold.record);
+    }
+
     const { record } = hold;
-    const running = (): CallToolResult => heldResult(id, decisionId, record.expiresAt, `${HOLD_TEXTS.running} (decision ${decisionId})`);
     switch (record.status) {
       case 'pending':
-        if (now >= record.expiresAt) return holdStatusResult('expired', id, decisionId, HOLD_TEXTS.expired);
-        return heldResult(id, decisionId, record.expiresAt);
+        if (now >= record.expiresAt) return confirmed(holdStatusResult('expired', id, decisionId, HOLD_TEXTS.expired), hold, heldAs(record), false);
+        return heldAs(record);
       case 'executing':
-        return running();
+        return running(record);
       case 'completed':
-      case 'failed': {
-        const kept = record.resultUntil === undefined || now < record.resultUntil;
-        const stored = kept ? await holds.readResult(id, hold) : undefined;
-        // Filtered at delivery (21A-24a; contracts draft 3.7): a result sealed before Phase 21 was stored as the tool
-        // answered it.
-        if (stored !== undefined) {
-          const answer = filterResultMeta(stored);
-          STORED_ANSWERS.set(answer, { key: hold.key, version: hold.version, unconfirmed: running() });
-          return answer;
-        }
-        return holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[neverSent(record) ? 'not_sent' : record.status]);
-      }
+      case 'failed':
+        // The run may have ended between the two reads.
+        return (await resultOf(hold)) ?? holdStatusResult(record.status, id, decisionId, HOLD_TEXTS[neverSent(record) ? 'not_sent' : record.status]);
       case 'refused': {
         if (record.refusal === 'rules_changed' || record.refusal === 'upstream_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS[record.refusal]);
         // A secret limit refused the run: no hint that would reveal it (D-18-41).
