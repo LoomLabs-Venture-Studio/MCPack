@@ -1741,7 +1741,7 @@ describe('catch-up: failures under the lock, stop conditions, re-validation', ()
     const committed: unknown[] = [];
     const slot: JournalSlot = {
       store: { commit: async (batch: unknown) => (committed.push(batch), { ok: true }) } as unknown as FileStateStore,
-      draining: { generation: 2, done: Promise.resolve() },
+      draining: { done: Promise.resolve() },
     };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30 });
     const store = journalSlotStore(slot, createGateClock(), buffer);

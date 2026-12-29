@@ -110,6 +110,7 @@ import { journalLostMessage, KEPT_FILE, KeptFileUnreadableError, lastKeptRecord 
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
 import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, isUnknownPhase, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
+import { HANDOVER_COMMAND_REFUSAL, handoverHeld } from './handover.js';
 import { openJournalLocks } from './locks.js';
 import { discardListAfter, inspectJournal, newerFormatMessage, unknownPhasesOf, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
 import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
@@ -786,20 +787,25 @@ async function exists(ops: FileOps, path: string): Promise<boolean> {
  * directory as the gate does (`prepareJournalDir`: this user's, mode 0700;
  * missing subdirectories are made), opens its locks and takes the presence
  * lock exclusively. Resolves `'busy'`, without running `body`, while a copy
- * holds it. The locks are closed after, whatever happens.
+ * holds it, and `'handover'` while a newer version takes the journal over
+ * (22-23). The locks are closed after, whatever happens.
  *
  * @since v2.0 (Phase 19)
  */
-export async function withCopiesStopped<T>(root: string, ops: FileOps, body: () => Promise<T>): Promise<T | 'busy'> {
+export async function withCopiesStopped<T>(root: string, ops: FileOps, body: () => Promise<T>): Promise<T | 'busy' | 'handover'> {
   await prepareJournalDir(root, { fileOps: ops });
   const locks = await openJournalLocks(root);
   try {
+    if (await handoverHeld(locks)) return 'handover';
     if (!locks.tryExclusive('presence')) return 'busy';
     return await body();
   } finally {
     locks.close();
   }
 }
+
+/** Why {@link withCopiesStopped} ran nothing. */
+const NOT_RUN = Object.freeze({ busy: COPY_RUNNING, handover: HANDOVER_COMMAND_REFUSAL });
 
 /** Runs `body` on an open descriptor and closes it; a close error never hides the body's. */
 async function withFd<T>(ops: FileOps, fd: number, body: () => Promise<T>): Promise<T> {
@@ -1467,7 +1473,7 @@ async function journalRestore(dir: string, from: string, yes: boolean, ctx: Ctx)
   if (here.dev === there.dev && here.ino === there.ino) return ctx.fail('--from must be a backup directory, not the journal directory itself (see mcpack --help)', MCPACK_EXIT.usage);
 
   const result = await withCopiesStopped(root, ctx.ops, () => restoreLocked(root, backup, yes, ctx));
-  return result === 'busy' ? ctx.fail(COPY_RUNNING, MCPACK_EXIT.refused) : result;
+  return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
 
 /** The restore itself, with every copy stopped. */
@@ -1550,7 +1556,7 @@ async function journalAcceptTruncation(dir: string, afterSeqText: string, given:
   const path = join(root, JOURNAL_FILE);
   if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
   const result = await withCopiesStopped(root, ctx.ops, () => acceptLocked(root, Number(afterSeqText), given, yes, ctx));
-  return result === 'busy' ? ctx.fail(COPY_RUNNING, MCPACK_EXIT.refused) : result;
+  return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
 
 /** The accepted truncation itself, with every copy stopped. */
@@ -1650,7 +1656,7 @@ async function journalClockReset(dir: string, yes: boolean, ctx: Ctx): Promise<n
   const path = join(root, JOURNAL_FILE);
   if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
   const result = await withCopiesStopped(root, ctx.ops, () => clockResetLocked(root, yes, ctx));
-  return result === 'busy' ? ctx.fail(COPY_RUNNING, MCPACK_EXIT.refused) : result;
+  return typeof result === 'string' ? ctx.fail(NOT_RUN[result], MCPACK_EXIT.refused) : result;
 }
 
 /**
