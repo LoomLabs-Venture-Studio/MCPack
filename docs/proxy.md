@@ -25,7 +25,7 @@ const { handle, serveStdio } = await createMCPackProxy({
   defaultRole: 'agent',
   upstreams: [{
     id: 'tracker',            // names the upstream in evidence records and refusals
-    transport: 'stdio',       // required; the only transport in this release
+    transport: 'stdio',       // required; a remote server is 'http' (below)
     command: 'node',          // run without a shell: looked up on PATH, or a path
     args: ['tracker-server.js'],
     env: ['TRACKER_REGION'],  // the NAMES of variables to copy from MCPack's environment
@@ -181,7 +181,7 @@ const { serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-No `upstreamCode` is needed: MCPack starts no program. Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, start with `"tools": []` and paste the entries the first refusal prints ([tool pins](manifest.md#tool-pins)); `mcpack manifest pins` can't read a URL yet.
+No `upstreamCode` is needed: MCPack starts no program. Enforce mode also tests at each start that the server refuses a missing and a wrong credential ([the login test](enforce-mode.md#the-login-test)). For the manifest's pins, start with `"tools": []` and paste the entries the first refusal prints ([tool pins](manifest.md#tool-pins)); `mcpack manifest pins` can't read a URL yet; its `--tools` form takes a file that holds the array of tools from the server's `tools/list` (the `tools` member, not the whole result).
 
 ### The entry
 
@@ -205,7 +205,7 @@ One file for each secret header, holding **only the credential**: its type (`Bea
 
 **Where it goes and where it doesn't.** MCPack adds it to a request only for the configured URL, after the server's certificate has been verified. It is in no error, line, metric, evidence record or journal entry, and the secret headers and the session ID are added too late for `NODE_DEBUG` to print. Whoever can set the gate's environment or command line can still record what it sends and receives (`--tls-keylog`, Node's debugging options, a debugger); enforce mode fixes both. A heap dump of the gate shows the credential, as it shows the deployment keys.
 
-**When the server repeats it.** Every message from the server is searched for the exact value of each credential and of the session ID. A reply that holds one is withheld whole, the agent is told not to call again, and one line says so. **The search finds only the exact value:** a server that encodes, splits or reverses it, prints it as a JSON number, or prints the decoded name and password of a `Basic` credential gets past it. Such a server has had the credential all along, but the agent then has it too.
+**When the server repeats it.** Every message from the server is searched for the exact value of each credential and of the session ID. **A session ID of fewer than 16 characters isn't searched for,** since it would match ordinary text. A reply that holds one is withheld whole, the agent is told not to call again, and one line says so. **The search finds only the exact value:** a server that encodes, splits or reverses it, prints it as a JSON number, or prints the decoded name and password of a `Basic` credential gets past it. Such a server has had the credential all along, but the agent then has it too.
 
 ### When the server or the credential changes
 
@@ -241,10 +241,10 @@ On stderr. The first two lines belong to enforce mode and are printed at startup
 | `upstream "<id>" has a certificate MCPack doesn't trust (<code>); calls are answered as not sent.` | Expired, another name or an unknown CA. Fix the certificate, or name the private CA in `caFile`. |
 | `upstream "<id>" now answers from this machine, where its login wasn't confirmed; ...` | The name now leads here. Check who changed it; restart if it is right, so the login test runs here. |
 | `upstream "<id>" refuses MCPack's credential (HTTP <status>).` | Expired or revoked. Change it as above. Calls since then may have used up their limits. |
-| `upstream "<id>" answers again.` | Follows a line that said it doesn't. |
+| `upstream "<id>" answers again.` | Follows a line that said it doesn't, when something sent after that failure is answered. |
 | `upstream "<id>" ended the session (HTTP <status>); a new one is open.` | Normal for a server that expires sessions. |
 | `upstream "<id>" could not open a new session (...); calls are answered as not sent until it can.` | As for the lines above, for the new session. |
-| `upstream "<id>" now lists other tools than at startup; every call is refused until a restart. ...` | Review the server's tools, update the manifest, restart. |
+| `upstream "<id>" now lists other tools than at startup; every call is refused until a restart. ...` | Review the server's tools and restart. With a manifest, the refusal prints the entries to paste; then raise `deployment.generation` and update `config.manifest.hash`. The line names `mcpack manifest pins`, which can't read a URL yet. |
 | `upstream "<id>" repeated MCPack's credential or session ID in a reply; the reply was withheld. ...` | Change the credential, and ask the server's owner to stop printing it. |
 
 A remote server's own logs aren't on the gate's stderr.

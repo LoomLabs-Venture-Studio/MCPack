@@ -545,7 +545,7 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
 function pinsUsage(values: Values, command: readonly string[] | undefined): string | undefined {
   // Never the value: a URL may hold a credential.
   if (values.url !== undefined) {
-    return "manifest pins can't read a server's tools from a URL yet; save its tools/list to a file and use --tools, or start the gate and paste the entries it prints";
+    return "manifest pins can't read a server's tools from a URL yet; save the array of tools from its tools/list to a file and use --tools, or start the gate and paste the entries it prints";
   }
   if (values.tools !== undefined) {
     if (command !== undefined) return '--tools and a command after -- are the two forms of manifest pins; give one of them';

@@ -1745,6 +1745,7 @@ describe('manifest pins from a URL (21B PR 10, not in this release)', () => {
     const run = await cli(['manifest', 'pins', '--upstream', 'remote', ...args]);
     expect(run).toMatchObject({ code: MCPACK_EXIT.usage, stdout: '' });
     expect(run.stderr).toContain("manifest pins can't read a server's tools from a URL yet");
+    expect(run.stderr).toContain("save the array of tools from its tools/list to a file");
     expect(run.stderr).not.toContain('SENTINEL');
   });
 });
