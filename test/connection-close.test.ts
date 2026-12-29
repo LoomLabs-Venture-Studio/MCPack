@@ -5,7 +5,7 @@
  * subscription, and what the approver listener has begun.
  */
 import { mkdtempSync, rmSync } from 'node:fs';
-import type { Server as HttpServer, ServerResponse } from 'node:http';
+import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import type { AddressInfo, NetConnectOpts, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -60,7 +60,7 @@ async function expectNothingKept({ answers, kept }: ReturnType<typeof countedAns
   expect(await Promise.race([answers.left().then(() => 'at once'), sleep(1_000)])).toBe('at once');
 }
 
-/** Sends `text` in one write; `ended` once the server has closed its side (this side then closes too). */
+/** Sends `text` in one write; `ended` once the server has closed its side (this side then closes too, unless `allowHalfOpen`). */
 function open(to: NetConnectOpts, text: string): { readonly socket: Socket; readonly ended: Promise<unknown>; readonly got: () => string } {
   const socket = connect(to);
   cleanups.push(() => socket.destroy());
@@ -90,6 +90,8 @@ function post(token: string, message: { method: string; params: object }): strin
   );
 }
 
+const listenersOf = (socket: Socket): number => socket.listenerCount('finish') + socket.listenerCount('close');
+
 /** An edge whose one tool answers `quick` calls and otherwise runs until its call is cancelled. A refused token is refused at `refuse()`. */
 async function startEdge(quick = false) {
   const register = countedAnswers();
@@ -100,6 +102,7 @@ async function startEdge(quick = false) {
   const tools = { running: 0, cancelled: 0 };
   /** How often each response said that it closed. */
   const closes = new Map<ServerResponse, number>();
+  const requests: IncomingMessage[] = [];
   const connections: { readonly socket: Socket; readonly listeners: number }[] = [];
   const edge = await createHttpEdge({
     resourceUrl: 'http://127.0.0.1/mcp',
@@ -128,8 +131,9 @@ async function startEdge(quick = false) {
     },
   });
   const server: HttpServer = createHttpServer(edge);
-  server.on('connection', (socket) => connections.push({ socket, listeners: socket.listenerCount('close') }));
-  server.prependListener('request', (_req, res) => {
+  server.on('connection', (socket) => connections.push({ socket, listeners: listenersOf(socket) }));
+  server.prependListener('request', (req, res) => {
+    requests.push(req);
     closes.set(res, 0);
     res.on('close', () => closes.set(res, closes.get(res)! + 1));
   });
@@ -141,7 +145,7 @@ async function startEdge(quick = false) {
     await edge.close();
   });
   const to = { host: '127.0.0.1', port: (server.address() as AddressInfo).port };
-  return { ...register, register, refuse, left, tools, closes, connections, server, to };
+  return { ...register, register, refuse, left, tools, closes, requests, connections, server, to };
 }
 
 describe('the MCP edge: a request that gets no answer is forgotten when its connection closes', () => {
@@ -169,11 +173,12 @@ describe('the MCP edge: a request that gets no answer is forgotten when its conn
     expect([...h.closes.values()]).toEqual([1, 1, 1]);
   });
 
-  it('a client that leaves while its first call runs: every call and subscription of its connection ends', async () => {
+  it.each(['leaves', 'resets the connection'] as const)('a client that %s while its first call runs: every call and subscription of its connection ends', async (how) => {
     const h = await startEdge();
     const client = open(h.to, post('good', CALL).repeat(2) + post('good', LISTEN));
     await vi.waitFor(() => expect([h.tools.running, h.left.length]).toEqual([2, 3]), SOON);
-    client.socket.destroy();
+    if (how === 'leaves') client.socket.destroy();
+    else client.socket.resetAndDestroy();
     await expectNothingKept(h.register);
     expect(h.left.map((signal) => signal.aborted)).toEqual([true, true, true]);
     await vi.waitFor(() => expect(h.tools.cancelled).toBe(2), SOON);
@@ -202,8 +207,43 @@ describe('the MCP edge: a request that gets no answer is forgotten when its conn
   });
 });
 
+describe('the MCP edge: after an answer that ends the connection, while it stays open for what the client still sends', () => {
+  /** A refused request, one that runs and one whose body isn't finished, in one write; back once the refusal is there. */
+  async function refusedFirst() {
+    const h = await startEdge();
+    const last = post('good', CALL);
+    const client = open({ ...h.to, allowHalfOpen: true }, post('bad', CALL) + post('good', CALL) + last.slice(0, -10));
+    await vi.waitFor(() => expect([h.seen.begun, h.tools.running]).toEqual([3, 1]), SOON);
+    h.refuse();
+    await client.ended;
+    expect(client.got()).toMatch(/^HTTP\/1\.1 401 /);
+    return { ...h, client, rest: last.slice(-10), socket: h.connections[0]!.socket };
+  }
+
+  it('nothing is kept for the requests behind it, and a running call is cancelled', async () => {
+    const h = await refusedFirst();
+    await h.answers.left();
+    await vi.waitFor(() => expect(h.tools.cancelled).toBe(1), SOON);
+    expect([h.kept.size, h.socket.destroyed]).toEqual([0, false]);
+    expect([...h.closes.values()]).toEqual([1, 1, 1]);
+    // Its close adds nothing.
+    h.client.socket.destroy();
+    await vi.waitFor(() => expect(h.socket.closed).toBe(true), SOON);
+    expect([...h.closes.values()]).toEqual([1, 1, 1]);
+  });
+
+  it('a request that is finished only then is not run', async () => {
+    const h = await refusedFirst();
+    await h.answers.left();
+    h.client.socket.write(h.rest);
+    await vi.waitFor(() => expect(h.requests[2]!.readableEnded).toBe(true), SOON);
+    await sleep(50);
+    expect([h.tools.running, h.left.length, h.kept.size]).toEqual([1, 1, 0]);
+  });
+});
+
 describe('the MCP edge: a connection that stays open collects no listeners', () => {
-  it('50 requests one after another leave none; many open at once share one', async () => {
+  it('50 requests one after another leave none; many open at once share theirs', async () => {
     const h = await startEdge(true);
     const client = open(h.to, '');
     const answers = (): number => client.got().split('HTTP/1.1 200 ').length - 1;
@@ -214,17 +254,17 @@ describe('the MCP edge: a connection that stays open collects no listeners', () 
     expect(h.connections).toHaveLength(1);
     const { socket, listeners } = h.connections[0]!;
     // While it is open: Node closes an idle connection after 5 s, and its listeners go with it.
-    const noneLeft = () => vi.waitFor(() => expect([socket.destroyed, socket.listenerCount('close')]).toEqual([false, listeners]), SOON);
+    const noneLeft = () => vi.waitFor(() => expect([socket.destroyed, listenersOf(socket)]).toEqual([false, listeners]), SOON);
     await noneLeft();
     await expectNothingKept(h.register);
 
     let most = 0;
-    h.server.prependListener('request', () => void queueMicrotask(() => (most = Math.max(most, socket.listenerCount('close')))));
+    h.server.prependListener('request', () => void queueMicrotask(() => (most = Math.max(most, listenersOf(socket)))));
     client.socket.write(post('good', CALL).repeat(20));
     await vi.waitFor(() => expect(answers()).toBe(70), SOON);
-    // Node's own for the response being written, and one for all 20.
+    // Node's own for the response being written, and a pair for all 20.
     expect(most).toBeGreaterThan(listeners);
-    expect(most).toBeLessThanOrEqual(listeners + 2);
+    expect(most).toBeLessThanOrEqual(listeners + 3);
     await noneLeft();
     await expectNothingKept(h.register);
     expect(new Set(h.closes.values())).toEqual(new Set([1]));
@@ -306,6 +346,19 @@ describe.skipIf(process.platform === 'win32').each(['a Unix socket', 'loopback T
       h.refuse();
       await client.ended;
       await expectNothingKept(h.register);
+      await expectNothingBegun(h);
+    }, 30_000);
+
+    it('one whose body is not finished, behind an answer that ends the connection: nothing waits for the client', async () => {
+      const h = await startApprover(kind);
+      const half = 'POST /v0/holds/h1/decision HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer good\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{';
+      const client = open({ ...h.to, allowHalfOpen: true }, get('bad', '/v0/holds') + half);
+      await vi.waitFor(() => expect(h.seen.begun).toBe(2), SOON);
+      h.refuse();
+      await client.ended;
+      expect(client.got()).toMatch(/^HTTP\/1\.1 401 /);
+      expect(await Promise.race([h.answers.left().then(() => 'at once'), sleep(1_000)])).toBe('at once');
+      expect(h.kept.size).toBe(0);
       await expectNothingBegun(h);
     }, 30_000);
 

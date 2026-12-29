@@ -728,6 +728,9 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       if (awaitingContinue.has(req)) res.writeContinue();
       const parsedBody = await readNodeBody(req, res, auth);
       if (parsedBody === undefined) return;
+      // Nobody can hear its answer any more (its body ended after an answer that ends the connection), and the SDK
+      // wouldn't be told: it isn't run.
+      if (res.destroyed) return;
       // A subscription's stream stays open; it is no answer to wait for.
       if ((parsedBody as { method?: unknown }).method === 'subscriptions/listen') left?.();
       const headers: Record<string, string | string[] | undefined> = { ...req.headers };
