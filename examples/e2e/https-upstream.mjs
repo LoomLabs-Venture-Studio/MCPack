@@ -12,7 +12,9 @@
  * Arguments: `--cert=`, `--key=`, `--token-file=`, and, as for the stdio
  * upstream, `--ledger=` and `--journal=`. Once it listens it writes one line,
  * `https-upstream: listening <url>`, to stdout. It stops when its stdin ends
- * or on SIGTERM.
+ * or on SIGTERM. With `--port=<port>` it is a service instead: it listens on
+ * that port, and only SIGTERM stops it, since a service manager gives it an
+ * empty stdin.
  *
  * Self-test, by `MCPACK_E2E_FAULT`: `https-deliver-twice`, it records the
  * large refund twice, as if the gate had sent it twice.
@@ -69,9 +71,10 @@ function stop() {
   https.closeAllConnections();
   process.stdin.destroy();
 }
-process.stdin.on('end', stop).resume();
+const port = option('port');
+if (port === undefined) process.stdin.on('end', stop).resume();
 process.on('SIGTERM', stop);
 
-https.listen(0, '127.0.0.1', () => {
+https.listen(Number(port ?? 0), '127.0.0.1', () => {
   process.stdout.write(`https-upstream: listening https://127.0.0.1:${https.address().port}/mcp\n`);
 });
