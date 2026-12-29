@@ -229,7 +229,7 @@ These are the causes of a refusal because evidence couldn't be written (decision
 | `journal.disk_low` | `denied` | The journal's filesystem has under 64 MiB free. |
 | `journal.durable_timeout` | `denied`, `uncertain`, `completed` | The call's reservation didn't reach the disk within `journal.durableWaitTimeoutMs`, so the call wasn't run. If the batch reaches the disk later, an `uncertain` record says its usage stays charged. On a `completed` record, with `hold.failed` and `call.not_sent`: an approval, or an operator's run again, reached the disk after its approver was told `journal_unavailable`; nothing ran, and the usage was given back. |
 | `journal.failed` | `denied` | The journal failed: a write or an `fsync` to it failed. Calls are refused this way until the copy restarts. MCPack tries to write the `denied` record, but a failed journal takes no more writes, so the record is lost; the server's log line and `metrics().decisions.refusedD9` still count the refusal. |
-| `journal.superseded` | `denied` | A copy of a newer configuration generation started, and this copy is finishing its runs in flight before it exits (see [the journal](journal.md#a-newer-configuration)). |
+| `journal.superseded` | `denied` | A copy of a newer configuration generation started, or a newer version of MCPack is taking the journal over, and this copy is finishing its runs in flight before it exits (see the journal: [a newer configuration](journal.md#a-newer-configuration), [a newer version](journal.md#a-newer-version-beside-an-older-one)). |
 
 ### `gate.closing`: shutting down
 

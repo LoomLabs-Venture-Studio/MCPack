@@ -2,8 +2,8 @@
 phase: 22
 slug: hardening-docs-and-release
 status: draft
-threats_total: 121
-threats_covered: 86
+threats_total: 122
+threats_covered: 87
 threats_limit: 7
 threats_planned: 17
 threats_open: 28
@@ -20,7 +20,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 
 - **ID.** TM-01 to TM-73 are the threat model's. TM-101 on are new since. TM-201 to TM-221 are the 21B contracts' section 9, rows 1 to 21.
 - **Status.** `covered`: a test fails without the defence. `limit`: accepted, and in the public docs. `planned`: 21B hasn't built it; the row names the planned test. `open`: something is missing, and the row says what. `threats_open` counts planned and open rows.
-- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (91 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (9 rows).
+- **Checked.** `mutation`: a defence of this row was removed in a scratch copy, and tests that passed before failed (92 rows). Where a row has several defences, not each one was removed. `read`: the test's assertions were read, and nothing was removed (9 rows).
 - A quoted test name is the start of its title.
 
 ## Threat Register
@@ -134,6 +134,7 @@ One row for each threat of the threat model (`16-THREAT-MODEL.md` section 2) and
 | TM-118 | Docker Desktop's shared folders pass the filesystem check | - | `src/journal/fs-check.ts` | Open: locks there got stuck (piece 7) | - | open |
 | TM-119 | 2.0 is published before enforce mode is proven | A release switch only the board sets | `scripts/release-guard.mjs` | `test/release-guard.test.ts` › "the repository itself is refused until Phase 21" | mutation | covered |
 | TM-120 | Evidence files are moved while MCPack runs | - | `src/evidence/file-sink.ts` | Limit: `docs/enforce-mode.md` › "the sink doesn't notice a replaced file and keeps appending to the old one" | - | limit |
+| TM-121 | A newer version and older copies write one journal, or what the older ones had in flight is lost when it takes over | One more lock: a newer version holds it until it is alone; every older copy finishes, records and leaves, and none starts meanwhile | `src/journal/handover.ts`, `src/serve.ts` | `test/multi-copy/handover.multi.ts` › "%s: every answered call has its records"; `test/handover.test.ts` › "a running copy leaves: no new call"; Limit: `docs/journal.md` › "Whoever can write in the journal's directory can take the lock, and so make every copy leave." | mutation | covered |
 
 ### New since the model: watch mode (21A)
 
@@ -202,7 +203,7 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 
 ## Not judged here
 
-- Of the multi-process suites, only the tests named in TM-15, TM-31 and TM-57 were run and broken.
+- Of the multi-process suites, only the tests named in TM-15, TM-31, TM-57 and TM-121 were run and broken.
 - `mcpack journal clock-reset` and `accept-truncation` used while copies run, and the approval connector example, have no row yet.
 - TM-110's test fails on macOS before any change (issue #13's variable), so it was read there; CI runs it on Linux.
 
@@ -212,5 +213,6 @@ The rows with status `limit`, and the words after "Limit:" in the others. Each i
 |---|---|---|---|---|
 | 2026-12-27 | 121 | 92 | 29 | Piece 22-10 (an agent; no human read it) |
 | 2026-12-28 | 121 | 93 | 28 | QA of piece 22-10 and its fix round (agents; no human read it) |
+| 2026-12-28 | 122 | 94 | 28 | Piece 22-23 added TM-121 (an agent; no human read it) |
 
 **Approval:** pending

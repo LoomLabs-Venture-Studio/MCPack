@@ -570,6 +570,10 @@ Operator guides: [enforce mode](./docs/enforce-mode.md) and [watch mode](./docs/
 
 ### Phase 22 (in progress): hardening
 
+#### Added
+
+- **A copy makes room for a newer version by itself.** A later MCPack that writes a newer journal format has to be alone on the journal when it begins. This version now looks for one at least every 5 s (a new lock file, `locks/handover.lock`). When a newer version holds that lock, a running copy refuses new calls, finishes and records its runs in flight, and exits with code 75. A copy that starts, and `mcpack journal restore`, `accept-truncation` and `clock-reset`, refuse meanwhile. 2.0 never takes the lock itself; the rules for the version that will are written down and tested with a test build. See [the journal](./docs/journal.md#a-newer-version-beside-an-older-one).
+
 #### Changed
 
 - **The journal is refused on Docker Desktop's shared folders.** A folder of your computer mounted into a container (`fakeowner`) passed the filesystem check, and locks there got stuck. Startup now refuses it like a network filesystem. Put `journal.dir` in a folder on a named volume. See [the journal](./docs/journal.md#refused-filesystems).

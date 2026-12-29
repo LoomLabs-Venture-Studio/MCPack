@@ -57,7 +57,8 @@ Not configurable: the 5 s clock tolerance between copies, the reserved disk spac
   journal.kept-<unix ms>            only after a compaction met a journal.kept whose evidence may not be sent: yours to check and move away
   journal.compact.tmp               only while a compaction writes its snapshot
   quarantine/                       bytes cut from the journal (a repaired torn tail, an accepted truncation)
-  locks/                            lock files; only MCPack's lock module opens anything here
+  locks/                            lock files; only MCPack's lock module opens anything here. handover.lock is a newer
+                                    version's, to take the journal over
   duties/                           one heartbeat file per single duty (<name>.hb), touched every second, never flushed
   approver/                         the approver socket (approver.sock), when the listener is on its default path
   evidence/                         the default evidence sink's files and checkpoints.jsonl (see evidence.md)
@@ -125,7 +126,7 @@ In this order, refusing with an `MCPack: …` message at the first problem:
 
 1. checks the filesystem (before anything is created on it);
 2. creates or checks the directory and its subdirectories;
-3. opens the lock files and takes the shared presence lock, then checks in a child process that the locks hold (on Node 22, Node prints an `ExperimentalWarning` for SQLite, which the locks use; it is harmless);
+3. opens the lock files, refuses while [a newer version takes the journal over](#a-newer-version-beside-an-older-one), and takes the shared presence lock, then checks in a child process that the locks hold (on Node 22, Node prints an `ExperimentalWarning` for SQLite, which the locks use; it is harmless);
 4. measures `fsync` (unless `fsyncProbe: 'off'`);
 5. refuses an empty or missing journal when a `journal.kept` is there ([what to do](#when-the-journal-is-empty-or-missing)); without one, this is a first start and the journal is created. Refuses a `journal.kept` that is there but can't be read ([what to do](#when-journalkept-cant-be-read)). Then reads the journal from the start, batch by batch, verifying every checksum and both hash chains, and restores the gate's clock to the highest time it holds (since the last clock reset, if there was one);
 6. repairs a torn last batch (a crash during a write), copying the cut bytes to `quarantine/` and recording a `gap` record; **any other damage refuses startup** and prints both ways to recover (see [Recovering a damaged journal](#recovering-a-damaged-journal));
@@ -248,7 +249,30 @@ Stop every copy and start again: recovery checks the journal before anything is 
 
 ### A newer version beside an older one
 
-A later MCPack may write a newer journal format, which this version can't read. **Stop every older copy before the first newer one starts.** If a newer copy starts beside an older one anyway:
+A later MCPack may write a newer journal format, which this version can't read. It must then be alone on the journal when it begins. This version makes room for it by itself:
+
+1. **The newer copy takes a lock,** `locks/handover.lock`, and waits.
+2. **Every running copy of this version sees it within about 5 seconds and leaves,** as it does for [a newer configuration](#a-newer-configuration): it refuses new calls (rule `journal.superseded`), gives up its duties, finishes and records its runs in flight, and exits with code 75. It logs, once:
+
+   ```
+   MCPack: a newer version of MCPack is taking over this journal; this copy (writer 3, pid 4121) stops taking new calls, finishes 1 run in flight, and exits.
+   ```
+
+   It doesn't go back, also when the newer copy gives up. A supervisor that restarts it starts a new copy.
+3. **A copy of this version that starts meanwhile refuses,** so a supervisor that keeps restarting it doesn't hold the newer copy up: `MCPack: a newer version of MCPack is taking over this journal; this version won't start beside it. Upgrade this copy or stop it.` `mcpack journal restore`, `accept-truncation` and `clock-reset` refuse too (exit 1).
+4. **Once it is alone, the newer copy writes its first batch and serves.** Calls that were answered keep their records, holds that wait can be approved there, and it sends the evidence that wasn't sent yet. From that batch on, this version refuses to start on the journal.
+
+**In between, calls are refused or find no server.** With idle copies that takes about 5 seconds. A tool that is still running adds up to its `handlerTimeoutMs`, and one that never answers 5 s plus `durableWaitTimeoutMs` more.
+
+**When an older copy doesn't leave,** the newer one can't begin. It waits for a limited time, then refuses to start and names the processes that are still there. Stop them, then start it again. The causes:
+
+- the process is paused (a debugger, `SIGSTOP`). It still holds its place; once it goes on, it leaves by itself if the newer copy still waits, and serves on if not;
+- it waits for a call without a timeout: any call in [watch mode](watch-mode.md), and a call of a tool without a rulebook entry;
+- it is a development build from before this lock existed.
+
+Whoever can write in the journal's directory can take the lock, and so make every copy leave. That is the gate's own user, who can already stop every copy by holding the write lock.
+
+**If a newer copy writes beside an older one all the same** (a version that doesn't wait, or a lock file somebody removed):
 
 1. **The older copy stops at its next read of the journal.** A call that reads the journal brings that on at once; an idle copy reads it at least about every 5 seconds. It logs why, once:
 
@@ -359,6 +383,9 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A damaged journal | `MCPack: the journal is damaged and the gate won't start.`, followed by where, what a truncation would discard, and the commands for both ways to recover. |
 | An empty or missing journal beside `journal.kept` | `MCPack: the journal is empty, but its journal.kept (the journal from before the last compaction) is there, so this isn't a first start and the gate won't start: …` (or `… is missing, …`). [What to do](#when-the-journal-is-empty-or-missing) |
 | A newer generation started (at run time) | `MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
+| A newer version takes the journal over (at startup) | `MCPack: a newer version of MCPack is taking over this journal; this version won't start beside it. Upgrade this copy or stop it.` |
+| The same (at run time) | `MCPack: a newer version of MCPack is taking over this journal; this copy (writer 3, pid 4121) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
+| The same (`mcpack journal restore`, `accept-truncation`, `clock-reset`; exit 1) | `mcpack: a newer version of MCPack is taking over this journal: let it finish or stop it, then run this again with the version that runs on the journal; nothing was changed` |
 | A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
 | A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
 | A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |
