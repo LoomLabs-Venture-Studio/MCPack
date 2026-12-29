@@ -13,12 +13,20 @@
  * run and its answer are matched by it (the `raw` evidence profile keeps the
  * arguments).
  *
+ * **A machine that stands still** can keep a record from the disk for longer
+ * than the durable wait (10 s here). What the gate then does is documented
+ * (docs/evidence-rules.md, `journal.durable_timeout`), and it is all that is
+ * allowed for it, only where the journal shows it: a call refused and never
+ * run, with a `denied` and an `uncertain` record; an approval answered
+ * `journal_unavailable`, its hold `failed` and never run, its usage given back.
+ *
  * Test-only; never imported from `src/`.
  * @since v2.0 (Phase 22)
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HEADER_BYTES } from '../../src/journal/format.js';
+import type { MCPackMetrics } from '../../src/metrics.js';
 import { copyDeployment, TAKE_OVER_STEPS } from './copy-runner.js';
 import type { CallAnswer, CopyProcess, StartOptions, TakeOverStep } from './copy-runner.js';
 import { newerBuildDist, NEWER_FORMAT } from './newer-build.js';
@@ -66,6 +74,7 @@ interface JournalEvidence {
   readonly decisionId: string;
   readonly tool?: string;
   readonly holdId?: string | null;
+  readonly rulesFired?: readonly string[];
   readonly writer: number;
   readonly amount: number | undefined;
 }
@@ -135,7 +144,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
   };
 
   const calls: { readonly amount: number; readonly answer: CallAnswer | undefined }[] = [];
-  const holds: { readonly holdId: string; readonly amount: number; approved: boolean }[] = [];
+  const holds: { readonly holdId: string; readonly amount: number; approved: boolean; unavailable: boolean }[] = [];
   let loading = true;
   let amount = 100;
   const next = (): number => ((amount += 1) % 1_000 === 0 ? (amount += 1) : amount);
@@ -154,8 +163,9 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
       }
     };
     const approve = async (copy: CopyProcess, hold: (typeof holds)[number]): Promise<void> => {
-      const decided = await ask<{ readonly ok: boolean }>(copy, 'approve', { holdId: hold.holdId, as: 'fin1' });
+      const decided = await ask<{ readonly ok: boolean; readonly reason?: string }>(copy, 'approve', { holdId: hold.holdId, as: 'fin1' });
       if (decided?.ok === true) hold.approved = true;
+      if (decided?.reason === 'journal_unavailable') hold.unavailable = true;
     };
     const holder = async (): Promise<void> => {
       while (loading) {
@@ -165,7 +175,7 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
           const answer = await ask<CallAnswer>(copy, 'call', { tool: 'refund', args: { amount: id, plan_handle: planHandle } });
           const held = answer === undefined || !answer.text.startsWith('{') ? undefined : (JSON.parse(answer.text) as { hold_id?: string }).hold_id;
           if (held !== undefined) {
-            holds.push({ holdId: held, amount: id, approved: false });
+            holds.push({ holdId: held, amount: id, approved: false, unavailable: false });
             const other = pick();
             if ((random() < 0.5 || holds.filter((h) => !h.approved).length > 30) && other !== undefined) await approve(other, holds.at(-1)!);
           }
@@ -202,7 +212,6 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     // What was held before can be approved after, on the newer copy.
     const survivor = newer[0]!.proc!;
     for (const hold of holds) if (!hold.approved) await approve(survivor, hold);
-    check(holds.every((hold) => hold.approved), 'a hold could not be approved after the handover');
     await survivor.request('runsIdle');
     // An outcome a killed copy left open is the sweep's, after the run's deadline.
     if (fault === 'old' || fault === 'newer') await sleep(5_000);
@@ -212,6 +221,11 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
 
     stopping = true;
     if (newer[1]?.proc !== undefined) await newer[1].proc.close();
+    // Only the copy with the drain duty sends what is left: the last one takes a freed duty at its next try, within 5 s.
+    for (const end = performance.now() + 60_000; (await survivor.request<MCPackMetrics>('metricsAll')).duties?.drain.held !== true; ) {
+      if (performance.now() > end) throw new Error('the last copy never took the drain duty');
+      await sleep(50);
+    }
     await survivor.request('destroy', { timeoutMs: 20_000 });
     await survivor.close();
     await Promise.all(loops);
@@ -252,8 +266,18 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
     const upstream = d.upstream();
     const count = (kind: string, id: number): number => upstream.filter((l) => l.kind === kind && l.amount === id).length;
     const authorized = journal.filter((r) => r.phase === 'authorized');
+    // The module comment's machine that stood still, as the journal shows it.
+    const fired = (r: JournalEvidence, ...rules: readonly string[]): boolean => rules.every((rule) => r.rulesFired?.includes(rule) === true);
+    const cameLate = (finals: readonly JournalEvidence[]): boolean =>
+      finals.map((r) => r.phase).sort().join() === 'denied,uncertain' && finals.every((r) => fired(r, 'journal.durable_timeout'));
+    const approvedLate = (hold: (typeof holds)[number]): boolean =>
+      hold.unavailable && journal.some((r) => r.phase === 'completed' && r.holdId === hold.holdId && fired(r, 'hold.failed', 'call.not_sent', 'journal.durable_timeout'));
     for (const a of authorized) {
       const finals = journal.filter((r) => FINAL.has(r.phase) && r.decisionId.replace(/\.(completed|uncertain)$/, '') === a.decisionId);
+      if (cameLate(finals)) {
+        check(killed.has(a.writer) || calls.some((c) => c.amount === a.amount && c.answer?.text.startsWith('Refused.') === true), `amount ${a.amount}: its record came too late, and its caller wasn't refused`);
+        continue;
+      }
       if (!killed.has(a.writer)) check(finals.length === 1, `amount ${a.amount}: authorized by writer ${a.writer}, which lived, with ${finals.length} final records`);
       if (finals.some((r) => r.phase === 'uncertain')) check(mayBeUncertain(a.writer, a.amount), `amount ${a.amount}: uncertain, though its copy lived and its tool answered`);
     }
@@ -270,16 +294,22 @@ export async function runHandover(root: string, plan: HandoverPlan): Promise<Han
       else if (answer.text.startsWith('Refused.')) check(count('seen', id) === 0, `amount ${id} was refused and ran`);
       else check(mayBeUncertain(authorized.find((a) => a.amount === id)?.writer, id), `amount ${id}: ${answer.text}`);
     }
+    const late = holds.filter(approvedLate);
     for (const { hold, state } of statuses) {
+      if (late.includes(hold)) {
+        check(state.status === 'failed' && count('seen', hold.amount) === 0, `hold of ${hold.amount}, approved too late, is ${state.status} and ran ${count('seen', hold.amount)} times`);
+        continue;
+      }
+      check(hold.approved, `the hold of ${hold.amount} could not be approved after the handover`);
       check(count('seen', hold.amount) === 1, `hold of ${hold.amount} ran ${count('seen', hold.amount)} times`);
       const by = authorized.find((r) => r.holdId === hold.holdId)?.writer ?? 0;
       check(state.status === 'completed' || mayBeUncertain(by, undefined), `hold of ${hold.amount} is ${state.status}, run by writer ${by}`);
     }
-    // Usage: every authorized tip and refund is charged once (none of these tools gives its use back).
+    // Usage: every authorized tip and refund is charged once (none of these tools gives its use back), but for a run whose approval came too late.
     const tips = authorized.filter((r) => r.tool === 'tip').length;
     const charged = rolling.reduce((sum, n) => sum + n, 0);
     check(charged === tips, `the rolling cap counts ${charged} calls, the evidence ${tips}`);
-    const refunds = authorized.filter((r) => r.tool === 'refund').length;
+    const refunds = authorized.filter((r) => r.tool === 'refund').length - late.length;
     check(JSON.stringify(plans).includes(`"calls":${refunds}`) || refunds === 0, `the plan doesn't count ${refunds} runs: ${JSON.stringify(plans.map(([, p]) => (p as { usage?: unknown }).usage))}`);
 
     // The older copies left as they should, and none ever met the newer format while it ran.
