@@ -49,8 +49,8 @@
  *   to the file it has open, and reads the tail again when any changed. Within a process that check and the append that follows
  *   it are one turn taken by every instance over the same directory (its real
  *   path; {@link takeTurn}), so two instances writing at the same moment hold
- *   each record once. Across processes the turn is the drain's lock (below). After a crash, a torn last line (an unacknowledged write)
- *   is cut when the sink next reads it. A batch that doesn't continue what it
+ *   each record once. Across processes the turn is the drain's lock (below). After a crash, a torn last line (an unacknowledged write,
+ *   however long: lost blocks read as zeros, their line ends too) is cut when the sink next reads it. A batch that doesn't continue what it
  *   holds (only after files were removed by hand) starts a new file, so the
  *   break shows in the file names and in `verifyEvidenceChain`.
  * - **A replay is the same record, not only the same number** (22). After an
@@ -269,6 +269,34 @@ async function lineBefore(handle: FileHandle, evidenceSeq: number): Promise<numb
     else high = middle;
   }
   return low;
+}
+
+/**
+ * The bytes from `from` to `end`, all of them. A disk error can end a read early without an error, and what is missing
+ * then must not be taken for bytes without a line end.
+ */
+async function readRange(handle: FileHandle, from: number, end: number): Promise<Buffer> {
+  const bytes = Buffer.alloc(end - from);
+  for (let have = 0; have < bytes.length; ) {
+    const { bytesRead } = await handle.read(bytes, have, bytes.length - have, from + have);
+    if (bytesRead === 0) throw new Error('MCPack: an evidence or checkpoint file ended before its size while the sink read it.');
+    have += bytesRead;
+  }
+  return bytes;
+}
+
+/**
+ * Where the whole lines of a file of `size` bytes end; 0 when it has none. What follows is a write that was never
+ * acknowledged. It can be longer than any line, for blocks that a crash lost read as zeros, the line ends in them too.
+ */
+async function wholeLinesEnd(handle: FileHandle, size: number): Promise<number> {
+  for (let end = size; end > 0; ) {
+    const from = Math.max(0, end - TAIL_BYTES);
+    const at = (await readRange(handle, from, end)).lastIndexOf(0x0a);
+    if (at >= 0) return from + at + 1;
+    end = from;
+  }
+  return 0;
 }
 
 /** The whole lines of a file from the line that starts at `at`, a window at a time. Bytes after the last line end are none. */
@@ -593,32 +621,21 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     }
     const path = join(dir, newest);
     const handle = await openChecked(path, 'r+');
-    let keep: number;
     try {
-      const { size } = await handle.stat();
-      /** The last TAIL_BYTES bytes before `end`, and where they start. */
-      const windowEnding = async (end: number): Promise<{ readonly from: number; readonly bytes: Buffer }> => {
-        const from = Math.max(0, end - TAIL_BYTES);
-        const bytes = Buffer.alloc(end - from);
-        await handle.read(bytes, 0, bytes.length, from);
-        return { from, bytes };
-      };
-      let { from, bytes: tail } = await windowEnding(size);
-      let lastNewline = tail.lastIndexOf(0x0a);
-      if (lastNewline < 0 && from > 0) throw new Error(`MCPack: the evidence file ${newest} has no line end in its last ${TAIL_BYTES} bytes.`);
+      const read = await handle.stat({ bigint: true });
+      const size = Number(read.size);
       // Bytes after the last line end are a write the sink never acknowledged.
-      keep = from + lastNewline + 1;
+      const keep = await wholeLinesEnd(handle, size);
       if (keep < size) {
         await handle.truncate(keep);
         await handle.sync();
-        // The window was cut with the torn bytes: the last line is judged in the one that now ends the file (a tail
-        // of exactly the window's length leaves a window that holds only the line end before the last line).
-        ({ from, bytes: tail } = await windowEnding(keep));
-        lastNewline = tail.length - 1;
       }
       if (keep === 0) {
         held = firstSeqOf(newest) - 1;
       } else {
+        const from = Math.max(0, keep - TAIL_BYTES);
+        const tail = await readRange(handle, from, keep);
+        const lastNewline = tail.length - 1;
         // The last line starts after the line end before it. A tail that starts with its last line end holds none of
         // that line (and lastIndexOf with a negative offset would wrap to the buffer's end): it starts at 0, which is
         // the file's start, or before the tail.
@@ -638,10 +655,15 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         const hash: unknown = (last as { hash?: unknown }).hash;
         if (typeof hash === 'string') heldHash = hash;
       }
+      const found = await openNewest(newest, keep);
+      if (!sameFile(read, found)) {
+        await found.handle.close().catch(() => undefined);
+        throw fileReplaced(newest);
+      }
+      current = found;
     } finally {
       await handle.close();
     }
-    current = await openNewest(newest, keep);
   };
 
   /**
@@ -990,13 +1012,11 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     try {
       const file = await handle.stat({ bigint: true });
       const size = Number(file.size);
-      const from = Math.max(0, size - TAIL_BYTES);
-      const bytes = Buffer.alloc(size - from);
-      await handle.read(bytes, 0, bytes.length, from);
-      const lastNewline = bytes.lastIndexOf(0x0a);
-      const end = from + lastNewline + 1;
+      const end = await wholeLinesEnd(handle, size);
+      const from = Math.max(0, end - TAIL_BYTES);
+      const bytes = await readRange(handle, from, end);
       // The last non-empty complete line (blank lines hold no checkpoint).
-      let stop = lastNewline;
+      let stop = bytes.length - 1;
       while (stop > 0 && bytes[stop - 1] === 0x0a) stop -= 1;
       if (stop <= 0) {
         if (from > 0) throw new Error(`MCPack: ${CHECKPOINTS_FILE} has no checkpoint line in its last ${TAIL_BYTES} bytes.`);

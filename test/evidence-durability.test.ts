@@ -3,7 +3,7 @@
  * still lose, and the file sink acknowledges none its own files may still lose. The disk is the model of
  * `support/power-cut.ts`, which drops what wasn't fsynced; every copy here is one view of it.
  */
-import { appendFileSync, copyFileSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, copyFileSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -785,6 +785,69 @@ describe('the file sink acknowledges only what it flushed', () => {
       expect(await again(disk.view().io).write(span(1, 3), signal())).toEqual({ ackedThroughSeq: 3 });
       expect(onDisk(disk, dir)).toEqual([1, 2, 3]);
     }
+  });
+
+  it('a torn end longer than a window is cut off after the last whole line, or the file emptied: lost blocks read as zeros', async () => {
+    // What was flushed before, and how many records the batch has whose blocks are lost.
+    for (const [held, lost] of [[3, 400], [0, 400], [300, 3_000]] as const) {
+      const { dir, disk, view, sink } = await sinkAlone();
+      if (held > 0) await sink.write(span(1, held), signal());
+      view.failSync('.jsonl', true);
+      await expect(sink.write(span(held + 1, held + lost), signal())).rejects.toThrow();
+      // Another process dies in its first line; its flush, and the directory's, take the file's size to the disk.
+      const { io } = disk.view();
+      const torn = await io.open(join(dir, evidenceFileName(1)), 'a');
+      await torn.write('{"evidenceSeq":');
+      await torn.sync();
+      await (await io.open(dir, 'r')).sync();
+      const to = PowerCut.restore(disk.cut(), dir, `${dir}-after`);
+      const bytes = readFileSync(join(to, evidenceFileName(1)));
+      expect(bytes.length - bytes.lastIndexOf(0x0a)).toBeGreaterThan(lost * 200);
+      const next = createFileEvidenceSink({ dir: to }, new PowerCut([to]).view().io);
+      expect(await next.write(span(held + 1, held + lost), signal())).toEqual({ ackedThroughSeq: held + lost });
+      expect([readdirSync(to), inFiles(to)]).toEqual([[evidenceFileName(1)], numbers(1, held + lost)]);
+      await next.close?.();
+    }
+  });
+
+  it('a read that the disk cuts short is no line end that is missing: nothing is cut for it', async () => {
+    const { dir, view, sink, again } = await sinkAlone();
+    await sink.write(span(1, 600), signal());
+    const before = contents(dir);
+    let ends = false;
+    const next = again(
+      changing(view.io, (handle, _, flags) =>
+        flags !== 'r+' ? undefined : {
+          // A bad sector: the kernel gives what is before it, then nothing more.
+          read: (window: Buffer, offset: number, length: number, at: number) => (ends ? Promise.reject(new Error('EIO')) : ((ends = true), handle.read(window, offset, Math.min(length, 1_000), at))),
+        }),
+    );
+    await expect(next.write(span(601, 602), signal())).rejects.toThrow('EIO');
+    expect(contents(dir)).toEqual(before);
+  });
+
+  it('a file replaced between the cut of its torn line and its opening for appends is not written to unread', async () => {
+    const { dir, view, again } = await sinkAlone();
+    const file = join(dir, evidenceFileName(1));
+    const torn = `${span(1, 3).map((r) => `${JSON.stringify(r)}\n`).join('')}{"evidenceSeq":4,"ha`;
+    writeFileSync(file, torn, { mode: 0o600 });
+    let armed = true;
+    const sink = again(
+      changing(view.io, (handle) => ({
+        truncate: async (length: number) => {
+          if (armed) {
+            writeFileSync(`${dir}.hand`, torn, { mode: 0o600 });
+            renameSync(`${dir}.hand`, file);
+          }
+          armed = false;
+          return handle.truncate(length);
+        },
+      })),
+    );
+    await expect(sink.write(span(4, 6), signal())).rejects.toThrow('was moved or replaced');
+    expect(readFileSync(file, 'utf8')).toBe(torn);
+    expect(await sink.write(span(4, 6), signal())).toEqual({ ackedThroughSeq: 6 });
+    expect(inFiles(dir)).toEqual(numbers(1, 6));
   });
 
   it('a file replaced while a batch finishes it, or before the next one is there, is noticed', async () => {

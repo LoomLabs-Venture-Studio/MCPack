@@ -558,11 +558,6 @@ describe('fileEvidenceSink (§6.3)', () => {
   });
 
   it('refuses damaged newest files instead of guessing', async () => {
-    const noEnd = join(await tempDir(), 'sink');
-    mkdirSync(noEnd, { mode: 0o700 });
-    writeFileSync(join(noEnd, evidenceFileName(1)), 'x'.repeat(70_000));
-    await expect(fileEvidenceSink({ dir: noEnd }).write([fakeRecord(1)], signal())).rejects.toThrow('has no line end in its last 65536 bytes');
-
     const long = join(await tempDir(), 'sink');
     mkdirSync(long, { mode: 0o700 });
     writeFileSync(join(long, evidenceFileName(1)), `${'y'.repeat(70_000)}\n`);

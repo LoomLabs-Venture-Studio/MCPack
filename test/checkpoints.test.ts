@@ -1366,8 +1366,16 @@ describe('CK-4: the reference store refuses a non-extending append and acknowled
     await expect(store.latest(signal())).rejects.toThrow("the last line of checkpoints.jsonl isn't a checkpoint: its fields are");
     writeFileSync(file, `${'x'.repeat(70_000)}\n`);
     await expect(store.latest(signal())).rejects.toThrow('checkpoints.jsonl has a line over 65536 bytes');
-    writeFileSync(file, 'x'.repeat(70_000));
+    writeFileSync(file, `${canonicalise(first, { undefinedMembers: 'omit' })}\n${'\n'.repeat(70_000)}`);
     await expect(store.latest(signal())).rejects.toThrow('checkpoints.jsonl has no checkpoint line in its last 65536 bytes');
+    // A torn line can be longer than the window (Phase 22): what a crash lost reads as zeros.
+    for (const before of ['', `${canonicalise(first, { undefinedMembers: 'omit' })}\n`]) {
+      writeFileSync(file, before + '\0'.repeat(200_000));
+      expect(await store.latest(signal())).toEqual(before === '' ? null : first);
+      expect(await store.append(before === '' ? first : second, signal())).toEqual({ ok: true });
+      expect(await store.latest(signal())).toEqual(before === '' ? first : second);
+      expect(readFileSync(file, 'utf8')).not.toContain('\0');
+    }
     const aborted = new AbortController();
     aborted.abort(new Error('stopped'));
     await expect(store.append(first, aborted.signal)).rejects.toThrow('stopped');
