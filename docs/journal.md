@@ -231,9 +231,11 @@ A copy with a higher `deployment.generation` (a new manifest) can start beside r
 MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.
 ```
 
-It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
+It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight (their final records wait at most 5 s plus `durableWaitTimeoutMs` for the disk), lets its callers read their answers, and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
 
 **A tool that never answers delays the exit, for a limited time.** The copy waits until every call and run it started has an outcome: the tool's answer, or its timeout (`handlerTimeoutMs`, 30 s by default). A tool that still hasn't answered then has 5 s plus `durableWaitTimeoutMs` more, so that a late answer is recorded; after that the copy exits. The call stays as its timeout recorded it: `uncertain` and charged, or, for a tool with `sideEffects: 'none'`, failed and given back (its late answer changes nothing, but the copy waits the same time). An answer after the exit is not recorded.
+
+**The last answers.** The copy exits only when every answer it made has left the process: what it wrote to stdout, every HTTP response it began, and the approver API's answers. It waits at most 5 s for a caller that doesn't read, and it has closed the journal and let its locks go before, so the next copy doesn't wait for that caller. An approver whose decision was in flight hears what became of it: the listener stops listening at once, but answers what it has begun. With `createHttpListener()`'s `fetch`, your own server sends the responses, so MCPack can't wait for them.
 
 **A call without a timeout is waited for with no limit:** any call in watch mode, and a call of a tool without a rulebook entry. The copy refuses new calls all the while. Stop the process to end it.
 
@@ -252,7 +254,7 @@ Stop every copy and start again: recovery checks the journal before anything is 
 A later MCPack may write a newer journal format, which this version can't read. It must then be alone on the journal when it begins. This version makes room for it by itself:
 
 1. **The newer copy takes a lock,** `locks/handover.lock`, and waits.
-2. **Every running copy of this version sees it within about 5 seconds and leaves,** as it does for [a newer configuration](#a-newer-configuration): it refuses new calls (rule `journal.superseded`), gives up its duties, finishes and records its runs in flight, and exits with code 75. It logs, once:
+2. **Every running copy of this version sees it within about 5 seconds and leaves,** as it does for [a newer configuration](#a-newer-configuration): it refuses new calls (rule `journal.superseded`), gives up its duties, finishes and records its runs in flight, lets its callers read their answers (at most 5 s for one that doesn't read), and exits with code 75. It logs, once:
 
    ```
    MCPack: a newer version of MCPack is taking over this journal; this copy (writer 3, pid 4121) stops taking new calls, finishes 1 run in flight, and exits.
@@ -321,7 +323,7 @@ The deadlines run from the call, on the steady clock, so time a step doesn't use
 
 | Step | What happens | Ends by |
 |---|---|---|
-| 1. Stop taking work | At once: every new call gets the generic refusal `Refused. (decision dec_…)` (`search_tools`, `call_tool` and `declare_intent` included), recorded as a `denied` record with rule `gate.closing`; `decide` and `act` answer `journal_unavailable` (the approver API answers 503); the approver listener closes; hold-event delivery and the timers stop; the listener, events, sweep and compaction duties start stopping, so another copy can take them over. The drain duty is kept | — |
+| 1. Stop taking work | At once: every new call gets the generic refusal `Refused. (decision dec_…)` (`search_tools`, `call_tool` and `declare_intent` included), recorded as a `denied` record with rule `gate.closing`; `decide` and `act` answer `journal_unavailable` (the approver API answers 503); the approver listener stops listening, closes its idle connections and answers the requests it has begun; hold-event delivery and the timers stop; the listener, events, sweep and compaction duties start stopping, so another copy can take them over. The drain duty is kept | — |
 | 2. Runs in flight | Runs on approval and calls in flight are waited for, and settlements that a slow disk or another copy holds up. Nothing in flight takes no time | start + ⌊D/2⌋ |
 | 3. Flush | Everything queued is written, so the final drain sees it. Only when step 5 runs | start + ⌊7D/8⌋ |
 | 4. The target | The journal head's last evidence record, now | — |
@@ -329,12 +331,18 @@ The deadlines run from the call, on the steady clock, so time a step doesn't use
 | 6. Stop the drain | At most one checkpoint attempt, not retried after a conflict, only with time left. Then the drain duty is released: another copy takes it from this copy's position | start + D |
 | 7. Close the sink | Its `close()`, waited for | start + D, then the journal's bound for a close still pending |
 | 8. The duty stops, then the journal and the backend | Step 1's duty stops and settlements still held up are waited for until start + D, and a compaction already running to its end (it can't be interrupted). Then the journal (it flushes what is left, writes the clock records and releases its locks) and the backend (proxy mode stops the upstream) close together, each within its own bound | Below |
+| 9. The answers | Every answer already made leaves the process: what was written to stdout, and every HTTP response begun, the approver API's too. A caller that doesn't read is waited for at most 5 s. Then the approver API's connections still open are cut | start + D |
 
 What is left at a deadline isn't lost:
 
 - **A run on approval still going at start + ⌊D/2⌋** is left `running`, as after a crash: once its deadline passes, the sweep of whichever copy holds the sweep duty marks it `uncertain`, and it becomes a dead letter for an operator. A call still going keeps its `authorized` record with no `completed` one.
 - **A settlement still held up at start + D** is left as after a crash too: its usage stays reserved.
 - **Evidence the final drain doesn't send** stays in the journal; the next copy to hold the drain duty sends it. So do records written after the target, such as refusals of calls that arrive meanwhile.
+
+**A caller that reads late still gets its answer,** as long as it reads before step 9 ends. An answer has left once the operating system has all of it; the process can exit then. What MCPack can't see:
+
+- with `createHttpListener()`'s `fetch`, your own server sends the response: let it finish before you exit;
+- `listener.close()` of `createHttpListener()` cuts its connections at once: call it after `destroy()`.
 
 **The worst case** is D plus the larger of the journal's and the backend's bounds, plus a compaction in progress:
 
@@ -345,7 +353,7 @@ What is left at a deadline isn't lost:
 
 Without a compaction in progress, both fit a 10-second stop grace (Docker's default). A compaction in progress adds its checkpoint read (up to 10 s) and the compaction itself, which can take seconds on a journal of 100 MiB or more. A stop grace that runs out means `SIGKILL`, which the journal survives: compaction is crash-safe.
 
-**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only; a compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
+**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs or for callers to read their answers, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only; a compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
 
 **Past a deadline, the order still holds.** A step still running is no longer waited for, but the next step doesn't run under it. The sink is closed only once no write to it is in flight, even a write that ignores its abort. The journal's close writes everything the store took, then waits, within its own bound, for the drain's last write and checkpoint append before it releases its locks. So no other copy takes the drain and writes to the same sink meanwhile. A sink write still running past the journal's bound is the one case left: the locks are released all the same.
 
