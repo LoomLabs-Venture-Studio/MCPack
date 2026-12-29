@@ -9,7 +9,7 @@
  * when its process dies. In processes of their own, through the approver API
  * and its CLI too: `test/multi-copy/decision-on-disk.multi.ts`.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -20,9 +20,11 @@ import type { DeadLetterAction } from '../src/approvals/dead-letter.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { EvidenceBuffer, guardApprovals } from '../src/evidence/buffer.js';
+import { createHoldEventDelivery } from '../src/events/delivery.js';
 import { HOLD_WEBHOOK_HEADERS, holdWebhookSignature } from '../src/events/webhook.js';
 import { createGate } from '../src/gate.js';
 import type { GateOptions } from '../src/gate.js';
+import { HOLD_TEXTS } from '../src/holds/check-back.js';
 import { holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -38,6 +40,7 @@ import type { CallerEvidenceRecord, HoldEvent } from '../src/state/store.js';
 import type { ToolDefinition } from '../src/types.js';
 import { textOf } from './support/counting-upstream.js';
 import { key, lockTable, person, ring } from './support/journal-gate.js';
+import { PowerCut } from './support/power-cut.js';
 import { testProofVerifier } from './support/proof-verifier.js';
 
 const TOOL = 'issue_refund';
@@ -95,10 +98,17 @@ function shortFromNow(): () => void {
   return () => spy.mockRestore();
 }
 
-/** The copies of one deployment: one journal and its locks. */
-function deployment() {
-  const dir = mkdtempSync(join(tmpdir(), 'mcpack-decided-'));
+/**
+ * The copies of one deployment: one journal and its locks. `modelled`: on the disk of `support/power-cut.ts`, which drops
+ * what wasn't fsynced; `after`: on what such a one leaves when the power goes now.
+ */
+function deployment(options: { readonly modelled?: boolean; readonly after?: { readonly journal: string; readonly disk?: PowerCut | undefined } } = {}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'mcpack-decided-')));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = join(dir, 'journal');
+  if (options.modelled === true) mkdirSync(journal, { mode: 0o700 });
+  if (options.after !== undefined) PowerCut.restore(options.after.disk!.cut(), options.after.journal, journal);
+  const disk = options.modelled === true ? new PowerCut([journal]) : undefined;
   const table = lockTable();
   /** The runs of each hold, over every copy. */
   const runs = new Map<string, number>();
@@ -112,6 +122,8 @@ function deployment() {
       cut: boolean; dead: boolean; failsFsync: boolean; sync?: Promise<void> | undefined; syncing: number; write?: Promise<void> | undefined; writes: number;
       late: number; reads?: ((key: string) => unknown) | undefined;
     } = { cut: false, dead: false, failsFsync: false, syncing: 0, writes: 0, late: 0 };
+    const view = disk?.view();
+    const raw = view?.raw ?? nodeRawFs;
     const writing = new Set<Promise<unknown>>();
     const alive = <A extends unknown[], T>(run: (...args: A) => Promise<T>) => async (...args: A): Promise<T> => {
       if (state.dead) throw Object.assign(new Error('EIO'), { code: 'EIO' });
@@ -123,18 +135,18 @@ function deployment() {
       state.syncing += 1;
       await state.sync;
       if (state.failsFsync) throw Object.assign(new Error('EIO'), { code: 'EIO' });
-      return nodeRawFs.fsync(fd);
+      return raw.fsync(fd);
     };
-    const write: typeof nodeRawFs.write = async (...args) => {
+    const write: typeof raw.write = async (...args) => {
       state.writes += 1;
       await state.write;
-      return nodeRawFs.write(...args);
+      return raw.write(...args);
     };
-    const fileOps = createFileOps({ ...nodeRawFs, write: alive(write), fsync: alive(fsync) });
+    const fileOps = createFileOps({ ...raw, write: alive(write), fsync: alive(fsync) });
     const locks = table.provider();
     const clock = createGateClock({ wall: () => Date.now() + state.late });
     const store = createFileStateStore({
-      dir: await prepareJournalDir(join(dir, 'journal'), { fileOps }),
+      dir: await prepareJournalDir(journal, { fileOps }),
       fileOps,
       locks: { ...locks, tryExclusive: (name) => !((state.cut || state.dead) && name === 'write') && locks.tryExclusive(name) },
       clock,
@@ -183,6 +195,7 @@ function deployment() {
     /** As a process that dies: what it was writing is written or not, nothing after it is, and then its locks go. */
     const kill = async (): Promise<void> => {
       state.dead = true;
+      void view?.kill();
       await Promise.allSettled([...writing]);
       locks.close();
     };
@@ -192,6 +205,7 @@ function deployment() {
       gate,
       store,
       state,
+      disk: view!,
       stop,
       kill,
       declare: async (args: object = {}) => JSON.parse(await call('declare_intent', { goal: 'refund', tools: [TOOL], ...args })) as { plan_handle: string; hold_id?: string },
@@ -212,6 +226,8 @@ function deployment() {
         const { statementDigest } = await this.record(holdId);
         return approvals.act(operator(by), holdId, { action: 'settle_not_done', executionId, statementDigest, proofRef: 'ref-1' });
       },
+      /** What the agent is told when it checks back. */
+      told: (holdId: string): Promise<string> => call(TOOL, { hold_id: holdId }),
       /** What an approver and an operator are shown of the hold. */
       async shown(holdId: string) {
         const view = await approvals.get(FIN1!, holdId);
@@ -230,13 +246,13 @@ function deployment() {
         vi.waitFor(async () => expect((await store.get(holdKeyOf(keys.content, holdId)))!.version).toBeLessThan(0), { timeout: 20_000, interval: 1 }),
     };
   };
-  return { dir, start, runs };
+  return { dir, journal, disk, start, runs };
 }
 type Copy = Awaited<ReturnType<ReturnType<typeof deployment>['start']>>;
 
 /** A hold that the copy `copy` can decide, and `other` watches. */
-async function held(wait?: number, answer?: () => Answer) {
-  const d = deployment();
+async function held(wait?: number, answer?: () => Answer, modelled = false) {
+  const d = deployment({ modelled });
   const other = await d.start(LONG);
   const copy = await d.start(wait, answer);
   const holdId = await other.hold((await other.declare()).plan_handle);
@@ -247,8 +263,8 @@ async function held(wait?: number, answer?: () => Answer) {
  * The same, a dead letter: its approved run ended in an error. `run`: that run. A third copy, with the long wait,
  * makes it; `copy` starts afterwards.
  */
-async function deadLetter(wait?: number) {
-  const d = deployment();
+async function deadLetter(wait?: number, modelled = false) {
+  const d = deployment({ modelled });
   const other = await d.start(LONG);
   const maker = await d.start(LONG, () => 'declined');
   const holdId = await other.hold((await other.declare()).plan_handle);
@@ -496,6 +512,8 @@ describe('an answer that a hold is expired', () => {
     a.state.late = b.state.late = OVER;
     expect(await a.decide(FIN2!, holdId, 'deny')).toEqual(UNAVAILABLE);
     expect((await a.gate.approvals.get(FIN2!, holdId))?.status).toBe('pending');
+    // The agent isn't told either that it expired and did not run.
+    expect(await said(a, holdId)).toBe('held');
     open();
     expect(await approved).toEqual({ ok: true, status: 'executing' });
     await b.gate.workIdle();
@@ -708,6 +726,210 @@ describe("an answer about a dead letter's action", () => {
   });
 });
 
+/** What an agent is told at its check-back: the status, and `running` for a held call that was approved. */
+const said = async (copy: Copy, holdId: string): Promise<string> => {
+  // As a served copy does before it answers a check-back.
+  await copy.store.catchUp();
+  const text = await copy.told(holdId);
+  if (!text.startsWith('{')) return text.replace(/ \(decision .*/, '');
+  const { status, message } = JSON.parse(text) as { status: string; message: string };
+  return message.startsWith(HOLD_TEXTS.running) ? 'running' : status;
+};
+
+describe("the agent's check-back", () => {
+  it('a decision that is only queued is not told: the hold is held until it is on disk, and it can still be approved and run', async () => {
+    const { d, copy, holdId } = await held();
+    copy.state.cut = true;
+    expect(await copy.decide(FIN1!, holdId, 'deny')).toEqual(UNAVAILABLE);
+    expect(await said(copy, holdId)).toBe('held');
+    await copy.kill();
+    const next = await d.start(LONG);
+    expect(await next.decide(FIN2!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await next.gate.workIdle();
+    expect(d.runs.get(holdId)).toBe(1);
+  }, TIMEOUT);
+
+  it("an operator's settlement that is only queued is not told: the outcome is unknown until it is on disk", async () => {
+    const { copy, holdId, run } = await deadLetter();
+    copy.state.cut = true;
+    expect(await copy.act(1, holdId, 'settle_not_done', run)).toEqual(UNAVAILABLE);
+    expect(await said(copy, holdId)).toBe('uncertain');
+    copy.state.cut = false;
+    await copy.store.flush();
+    expect(await said(copy, holdId)).toBe('not_done');
+  }, TIMEOUT);
+
+  it('every other change of a hold: told as the hold is on disk, then as it was changed', async () => {
+    const { other, copy } = await held();
+    const { plan_handle } = await other.declare();
+    const changes: [Partial<CallHoldRecord>, string][] = [
+      [{ status: 'executing' }, 'running'],
+      [{ status: 'refused', refusal: 'rules_changed' }, 'refused'],
+      [{ status: 'refused', refusal: 'caller_inactive' }, 'Refused.'],
+      [{ status: 'expired', refusal: 'upstream_changed' }, 'expired'],
+      [{ status: 'closed' }, 'closed'],
+      [{ status: 'completed' }, 'completed'],
+      [{ status: 'failed' }, 'failed'],
+    ];
+    for (const [i, [change, then]] of changes.entries()) {
+      const holdId = await other.hold(plan_handle, 200 + i);
+      const name = holdKeyOf(keys.content, holdId);
+      const found = (await copy.store.get<CallHoldRecord>(name, { fresh: true }))!;
+      copy.state.cut = true;
+      void copy.store.commit({ expect: { [name]: found.version }, put: { [name]: { ...found.value, ...change } } });
+      expect(await said(copy, holdId), JSON.stringify(change)).toBe('held');
+      copy.state.cut = false;
+      await copy.store.flush();
+      expect(await said(copy, holdId), JSON.stringify(change)).toBe(then);
+    }
+  }, TIMEOUT);
+
+  it("a stored result is handed out as before: once the run's end is on disk, and the call is running until then", async () => {
+    let copy!: Copy;
+    const { d, other, holdId } = await held();
+    copy = await d.start(CUTTABLE, () => ((copy.state.cut = true), 'refunded'));
+    expect(await copy.decide(FIN1!, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await copy.queued(holdId);
+    const back = shortFromNow();
+    expect([await said(copy, holdId), await said(other, holdId)]).toEqual(['running', 'running']);
+    back();
+    copy.state.cut = false;
+    await copy.store.flush();
+    expect([await said(copy, holdId), await said(other, holdId)]).toEqual(['refunded', 'refunded']);
+  }, TIMEOUT);
+});
+
+/** The durable wait of a copy that must flush the journal within it, on a slow runner too, while another holds the write lock. */
+const FLUSHES = 2_000;
+/** The journal file's path ends so, and its directory's doesn't. */
+const JOURNAL = '/journal/journal';
+
+/** Does `work`, which `copy` appends and doesn't flush: it stays before its fsync with the write lock, until it is killed. */
+async function unflushed(copy: Copy, work: Promise<unknown>): Promise<void> {
+  cleanups.push(copy.kill);
+  await copy.disk.hold(JOURNAL).reached;
+  work.catch(() => undefined);
+}
+
+describe("another copy's batch that is appended but not flushed", () => {
+  /** What the power leaves now, as the only copy of a new start finds it. */
+  const afterCut = async (d: ReturnType<typeof deployment>): Promise<Copy> => deployment({ after: d }).start(LONG);
+
+  it('a denial is told to the agent, answered and shown only once it is flushed: it is there after a power cut', async () => {
+    const asks: [string, (copy: Copy, holdId: string) => Promise<unknown>, unknown][] = [
+      ['the check-back', said, 'denied'],
+      ['another decision', (copy, holdId) => copy.decide(FIN2!, holdId, 'approve'), DECIDED],
+      ['a repeat', (copy, holdId) => copy.decide(FIN1!, holdId, 'deny'), { ok: true, status: 'denied' }],
+      ['the view', async (copy, holdId) => (await copy.gate.approvals.get(FIN1!, holdId))?.status, 'denied'],
+      ['the list', async (copy) => (await copy.gate.approvals.list(FIN1!)).holds.map((h) => h.status), ['denied']],
+    ];
+    for (const [what, ask, answer] of asks) {
+      const { d, other, copy, holdId } = await held(FLUSHES, undefined, true);
+      const denying = other.decide(FIN1!, holdId, 'deny');
+      await unflushed(other, denying);
+      expect(await ask(copy, holdId), what).toEqual(answer);
+      expect((await (await afterCut(d)).record(holdId)).status, what).toBe('denied');
+    }
+  }, TIMEOUT);
+
+  it("an operator's settlement: the same, for the check-back, another action, a repeat and the views", async () => {
+    const asks: [string, (copy: Copy, holdId: string, run: string) => Promise<unknown>, unknown][] = [
+      ['the check-back', said, 'not_done'],
+      ['another action', (copy, holdId, run) => copy.act(2, holdId, 'settle_done', run), DECIDED],
+      ['a repeat', (copy, holdId, run) => copy.act(1, holdId, 'settle_not_done', run), { ok: true, status: 'not_done' }],
+      ['the view', async (copy, holdId) => (await copy.gate.approvals.deadLetter(operator(1), holdId))?.executions.map((e) => e.outcome), ['settled_not_done']],
+    ];
+    for (const [what, ask, answer] of asks) {
+      const { d, other, copy, holdId, run } = await deadLetter(FLUSHES, true);
+      const settling = other.act(1, holdId, 'settle_not_done', run);
+      await unflushed(other, settling);
+      expect(await ask(copy, holdId, run), what).toEqual(answer);
+      expect((await (await afterCut(d)).record(holdId)).status, what).toBe('not_done');
+    }
+  }, TIMEOUT);
+
+  it('while the flush hangs, nobody is told: the agent hears what was so before, a decision is journal_unavailable, and a view fails', async () => {
+    const { other, copy, holdId } = await held(SHORT, undefined, true);
+    const denying = other.decide(FIN1!, holdId, 'deny');
+    await unflushed(other, denying);
+    const hanging = copy.disk.hold(JOURNAL);
+    expect(await said(copy, holdId)).toBe('held');
+    expect(await copy.decide(FIN2!, holdId, 'approve')).toEqual(UNAVAILABLE);
+    await expect(copy.gate.approvals.get(FIN1!, holdId)).rejects.toThrow('MCPack: ');
+    await expect(copy.gate.approvals.list(FIN1!)).rejects.toThrow('MCPack: ');
+    // What this copy knows to be on disk is still answered.
+    expect(await copy.gate.approvals.get(FIN1!, 'hold_unknown')).toBeUndefined();
+    hanging.release();
+    await copy.store.flushRead();
+    expect(await said(copy, holdId)).toBe('denied');
+    expect(await copy.decide(FIN2!, holdId, 'approve')).toEqual(DECIDED);
+  }, TIMEOUT);
+
+  it('a hold event is delivered only once its batch is flushed: a webhook hears of nothing that a power cut undoes', async () => {
+    const { d, other, copy, holdId } = await held(FLUSHES, undefined, true);
+    const heard: string[] = [];
+    const { store } = copy;
+    const events = createHoldEventDelivery(
+      store,
+      [{ name: 'hook', scope: { tenant: FIN1!.tenant!, roles: ['finance'] }, deliver: async (delivery) => (heard.push(...delivery.events.map((e) => `${e.holdId} ${e.status}`)), { ackedThroughSeq: delivery.events.at(-1)?.seq ?? 0 }) }],
+      { contentKey: () => keys.content, now: () => Date.now(), pollIntervalMs: 60_000, tail: { catchUp: () => store.catchUp(), readAfter: (seq, o) => store.readAfter(seq, o), untilOnDisk: (seq) => store.untilOnDisk(seq) } },
+    );
+    cleanups.push(() => events.stop());
+    await events.poll();
+    await vi.waitFor(() => expect(heard).toEqual([`${holdId} pending`]));
+    const denying = other.decide(FIN1!, holdId, 'deny');
+    await unflushed(other, denying);
+    // The flush hangs: the event waits, and what follows it too.
+    const hanging = copy.disk.hold(JOURNAL);
+    await events.poll();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(heard).toEqual([`${holdId} pending`]);
+    hanging.release();
+    await events.poll();
+    await vi.waitFor(() => expect(heard).toEqual([`${holdId} pending`, `${holdId} denied`]));
+    expect((await (await afterCut(d)).record(holdId)).status).toBe('denied');
+  }, TIMEOUT);
+
+  describe('a journal that another copy compacted, dying before the new file\'s name was on disk', () => {
+    const compacted = async () => {
+      const t = await held(FLUSHES, undefined, true);
+      const { d, other } = t;
+      cleanups.push(other.kill);
+      const inode = () => statSync(join(d.journal, 'journal')).ino;
+      const before = inode();
+      let naming = other.disk.hold(d.journal);
+      void other.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} }).catch(() => undefined);
+      for (await naming.reached; inode() === before; await naming.reached) {
+        const next = other.disk.hold(d.journal);
+        naming.release();
+        naming = next;
+      }
+      await other.kill();
+      return t;
+    };
+
+    it('a decision that is answered there is still there after a power cut', async () => {
+      const { d, copy, holdId } = await compacted();
+      expect(await copy.decide(FIN1!, holdId, 'deny')).toEqual({ ok: true, status: 'denied' });
+      expect((await (await afterCut(d)).record(holdId)).status).toBe('denied');
+      // Once is enough: the next commit flushes the file alone.
+      const named = () => copy.disk.synced.filter((path) => path === d.journal).length;
+      const once = named();
+      await copy.store.commit({ put: { a: 1 } });
+      expect(named()).toBe(once);
+    }, TIMEOUT);
+
+    it('when its name cannot be flushed, nothing is written or answered there', async () => {
+      const { d, copy, holdId } = await compacted();
+      const size = statSync(join(d.journal, 'journal')).size;
+      copy.disk.failSync(d.journal);
+      expect(await copy.decide(FIN1!, holdId, 'deny')).toEqual(UNAVAILABLE);
+      expect([copy.store.journalMetrics().state, statSync(join(d.journal, 'journal')).size]).toEqual(['failed', size]);
+      expect((await (await afterCut(d)).record(holdId)).status).toBe('pending');
+    }, TIMEOUT);
+  });
+});
+
 /**
  * Random orders of two copies' decisions, actions and views with lock holds and kills. The durable wait is so short
  * that many batches land after their answer. Every answer and view that says that something was decided is checked
@@ -744,12 +966,15 @@ describe('no answer is contradicted by the journal', () => {
         const at = `seed ${home}, hold ${n}`;
         const asked: Promise<void>[] = [];
         const said: string[] = [];
-        /** What a copy answers; undefined when it died first, so nobody was told. */
+        /** What a copy answers; undefined when it died first or couldn't flush in time, so nobody was told. */
         const from = async <T>(copy: Copy, answer: Promise<T>): Promise<T | undefined> => {
+          let failed = false;
           const got = await answer.catch((error: unknown) => {
-            if (!copy.state.dead) throw error;
+            failed = true;
+            // A view whose hold another copy changed, and whose flush took longer than the few ms of the wait here.
+            if (!copy.state.dead && !String(error).includes("the journal's disk didn't answer in time")) throw error;
           });
-          return copy.state.dead ? undefined : (got as T);
+          return copy.state.dead || failed ? undefined : (got as T);
         };
         const check = async (what: string, copy: Copy): Promise<void> => {
           const by = pick([FIN1!, FIN2!]);

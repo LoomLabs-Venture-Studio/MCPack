@@ -141,6 +141,10 @@ MCPack tells and shows only what is on disk. While the first decision waits for 
 
 `expired` is told in the same way, only once it is on disk. Until then the answer is `journal_unavailable`, even past the hold's time, because an approval that another copy took in time can still be recorded, and the call then runs.
 
+The same holds for what another copy recorded. A copy can read another copy's decision a moment before that copy has flushed it, and a power cut would then undo it. So the copy you ask flushes the journal itself before it answers or shows such a decision, unless it already knows that it is on disk. That takes one flush. If the disk doesn't manage it within `journal.durableWaitTimeoutMs`, a decision is answered `journal_unavailable` and a view or list fails (503 `unavailable` from the approver API; `handle.approvals.get` and the others reject): try again.
+
+The agent's check-back follows the same rule. Until a decision is on disk, the agent reads that the call is held, or running, as before it. An agent that asks after the hold's time is told that it expired and did not run only once no approval can be recorded any more; until then it reads that the call is held.
+
 | Status | What it means |
 |---|---|
 | `pending` | The decision isn't recorded, or not yet. Decide again. If the first decision is recorded meanwhile, it wins: the same decision again gets the hold's status, another one `already_decided`. |
@@ -303,7 +307,7 @@ holdEvents: {
 
 An event carries only `v`, `eventId`, `type`, `holdId`, `kind`, `status`, `approverRole` (plus `approverRoles` for a plan hold), `seq` and `at`: no arguments, facts, identities or results. A receiver that needs more asks the approver API with its own token. **An event never authorises anything**: no MCPack endpoint accepts one, and a forged one could at most prompt a screen to refresh.
 
-Delivery is **at least once, in `seq` order**. Deduplicate by `eventId`.
+Delivery is **at least once, in `seq` order**. Deduplicate by `eventId`. An event is delivered only once the change it reports is on disk, whichever copy made it, so a power cut never undoes what a receiver was told.
 
 ### The webhook wire format
 
