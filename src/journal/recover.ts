@@ -847,18 +847,21 @@ const LOOK_ATTEMPTS = 3;
  * this keeps the newer copy from writing meanwhile.
  *
  * **Where it looks:** the file's first header (a newer version's compaction
- * rewrites the whole file in its format), then the last bytes that must hold
- * a header, 4 MiB and 44 bytes: a newer version is alone when it begins, so
- * every batch after its first is of its format too. So a look costs the same
- * however long the journal is, a few milliseconds.
+ * rewrites the whole file in its format), then its last 4 MiB and 44 bytes,
+ * the longest batch: a newer version is alone when it begins, so every batch
+ * after its first is of its format too. So a look costs the same however long
+ * the journal is, a few milliseconds. The next format must keep to that: until
+ * its first compaction, a header of it starts in those last bytes, so no longer
+ * batch and no reserved space ends the file (docs/journal.md).
  *
  * **It never refuses a journal `recover` would open.** In those bytes a
  * header is found as behind a torn batch: by its marker and checksum and by
  * a byte no text holds ({@link TEXT_BYTE_MIN}), so nothing in an older
  * batch's payload is taken for one, whole, torn or damaged. And `recover`
  * refuses for such a header wherever it is. What a look can't tell is null:
- * a file that can't be read, or one replaced under each of its reads. The
- * read under the lock decides then, as it does for a batch written since.
+ * a file that can't be read, or one replaced under each of its reads.
+ * Anything but a regular file isn't opened: opening a FIFO waits for a writer.
+ * The read under the lock decides then, as it does for a batch written since.
  *
  * @since v2.0 (Phase 22)
  */
@@ -866,6 +869,7 @@ export async function lookForNewerFormat(journalPath: string, fileOps: FileOps):
   try {
     for (let attempt = 0; attempt < LOOK_ATTEMPTS; attempt += 1) {
       const before = await fileOps.stat(journalPath);
+      if (!before.isFile()) return null;
       const newer = await withJournal(fileOps, journalPath, 'r', async (reader) => {
         const first = newerFormatIn(await reader.header(0), 0);
         if (first !== null) return first;

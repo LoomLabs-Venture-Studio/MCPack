@@ -5,6 +5,7 @@
  * `test/torn-tail-text.test.ts`. A start and the offline commands ask it before any lock: `test/handover.test.ts`,
  * `test/cli-mcpack.test.ts`; beside real copies: `test/multi-copy/newer-format.multi.ts`.
  */
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -82,6 +83,16 @@ describe('the look for a newer format, without a lock', () => {
     const { path } = onDisk(newer.bytes);
     const broken = { ...ops, readAt: async () => Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })) };
     expect(await lookForNewerFormat(path, broken)).toBeNull();
+  });
+
+  it('a journal that is a FIFO is never opened: that would wait for a writer; the start refuses it as it did', async () => {
+    const path = join(ROOT, 'fifo');
+    execFileSync('mkfifo', ['-m', '600', path]);
+    let opened = 0;
+    // Never the real open: one that waits would keep this process from ending.
+    const open = async (): Promise<number> => ((opened += 1), Promise.reject(new Error('opened')));
+    expect(await lookForNewerFormat(path, { ...ops, open })).toBeNull();
+    expect(opened).toBe(0);
   });
 
   it('a newer batch is found wherever the last 4 MiB and 44 bytes start and wherever a read of them ends, in the same few reads for 5 MB and for 50', async () => {
