@@ -126,7 +126,7 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
   'certificate-can-sign': {
     what: "the server's certificate can sign others",
     apply: () => {
-      installCertificates(TOOL, (script) => replaceOnce(script, 'CA:FALSE', 'CA:TRUE'));
+      installCertificates('', (script) => replaceOnce(script, 'CA:FALSE', 'CA:TRUE'));
       ownData();
     },
     fails: ['cert', "the server's certificate", 'CA true'],
@@ -134,7 +134,7 @@ export const FAULTS: Readonly<Record<string, ToolFault>> = {
   'ca-key-kept': {
     what: "the CA's private key was kept",
     apply: () => {
-      installCertificates(TOOL, (script) => replaceOnce(script, 'rm ca-key.pem ', 'rm '), (dir) => copyFileSync(join(dir, 'ca-key.pem'), join(TOOL.data, 'ca-key.pem')));
+      installCertificates('', (script) => replaceOnce(script, 'rm ca-key.pem ', 'rm '), (dir) => copyFileSync(join(dir, 'ca-key.pem'), join(TOOL.data, 'ca-key.pem')));
       ownData();
     },
     fails: ['cert', "the CA's private key is gone", join(TOOL.data, 'ca-key.pem')],

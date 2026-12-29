@@ -427,6 +427,13 @@ describe('the tool server as its own user (21B contracts §6.3)', () => {
     expect(page).toContain(`${commands.join('\n')}\n`);
   });
 
+  it("the page's commands write the server's files as the server's user, never as root", () => {
+    const step = page.slice(page.indexOf('**2. The certificate.**'), page.indexOf('**4. The service.**'));
+    const writes = step.split('\n').filter((line) => /^(?!rm ).*\/srv\/mcpack-/.test(line) && !line.startsWith('`'));
+    expect(writes).toHaveLength(4);
+    for (const line of writes) expect(line).toMatch(/sudo -u (mcpack-(?:tool|gate)) sh -c 'cd \/srv\/\1(?:\/private)? && rm -f (\S+) && umask 077 && cat > \2'/);
+  });
+
   it('the documented account is the one the job creates, and the documented URL names the address', () => {
     expect(page).toContain('sudo useradd --system --user-group --home-dir /srv/mcpack-tool --no-create-home --shell /usr/sbin/nologin mcpack-tool\n');
     expect(page).toContain(TOOL_URL);

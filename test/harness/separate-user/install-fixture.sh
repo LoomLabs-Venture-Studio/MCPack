@@ -75,12 +75,12 @@ else
   "$node" --import "$loader" "$here/enforce-example.ts" stage
 fi
 
-# 2. Owners: the code and HOME root's, the private directory the gate user's.
+# 2. Owners: the code and HOME root's, the private directory the gate user's. The tool server's directory is its own
+# already: stage runs the page's commands, by which each user writes its own files.
 privileged chown -R root:root "$root/opt/mcpack-node" "$root/opt/mcpack-gate" "$root/opt/mcpack-perl" "$root/usr/local/sbin/mcpack-gate-launcher"
 privileged chown root:root "$root/srv" "$root/srv/mcpack-gate"
 privileged chown -R mcpack-gate:mcpack-gate "$priv"
 privileged chown -R root:root "$root/opt/mcpack-tool" "$root/etc/systemd/system/mcpack-tool.service"
-privileged chown -R mcpack-tool:mcpack-tool "$root/srv/mcpack-tool"
 
 # 3. The grant (§1.3): checked, then installed.
 privileged /usr/sbin/visudo -cf "$secrets/sudoers-grant"

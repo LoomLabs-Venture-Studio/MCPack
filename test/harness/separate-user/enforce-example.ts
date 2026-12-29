@@ -347,7 +347,7 @@ function stage(root: string, dry: boolean): void {
       2,
     )}\n`,
   );
-  const secrets: Secrets = { approver: newToken(), agentMcp: newToken(), self: newToken(), upstream: newToken(), tool: randomBytes(32).toString('hex') };
+  const secrets = { approver: newToken(), agentMcp: newToken(), self: newToken(), upstream: newToken() };
   privateFile(
     'tokens.json',
     `${JSON.stringify(
@@ -366,7 +366,7 @@ function stage(root: string, dry: boolean): void {
   // The tool server that runs as its own user (21B §6.3), and its deployment's manifest: the same tools and rules.
   const tool = toolLayoutOf(at);
   const toolPackages = packageClosure(REPO, ['@modelcontextprotocol/server', '@modelcontextprotocol/node']);
-  stageTool(tool, { repo: REPO, node: layout.node, token: secrets.tool, packages: toolPackages, normaliseModes });
+  const toolCredential = stageTool(at, { repo: REPO, node: layout.node, packages: toolPackages, normaliseModes });
   const example = JSON.parse(readFileSync(flowManifest, 'utf8')) as Record<string, unknown>;
   const toolManifest = privateFile('manifest-tool.json', `${JSON.stringify({ ...example, deployment: { id: 'mcpack-separate-user-tool', generation: 1 } }, null, 2)}\n`);
   say(`the tool server as its own user: ${tool.code} (its code), ${tool.data} (its certificate, key and credential), ${tool.unit}, ${tool.ca}`);
@@ -391,7 +391,7 @@ function stage(root: string, dry: boolean): void {
 
   // The harness's own secrets, and the grant (§1.3) for install-fixture.sh to check with visudo and install.
   dir(layout.secretsDir, 0o700);
-  writeFileSync(join(layout.secretsDir, 'secrets.json'), `${JSON.stringify(secrets)}\n`, { mode: 0o600 });
+  writeFileSync(join(layout.secretsDir, 'secrets.json'), `${JSON.stringify({ ...secrets, tool: toolCredential } satisfies Secrets)}\n`, { mode: 0o600 });
   chmodSync(join(layout.secretsDir, 'secrets.json'), 0o600);
   const grant = [
     "# The separate-user job's one grant (contracts draft §1.3): mcpack-agent runs the launcher as mcpack-gate, with no argument.",

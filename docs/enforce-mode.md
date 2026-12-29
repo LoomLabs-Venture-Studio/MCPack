@@ -503,21 +503,26 @@ openssl req -new -newkey rsa:3072 -nodes -subj '/CN=127.0.0.1' -keyout key.pem -
 printf 'basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n' > server.ext
 openssl x509 -req -days 365 -in server.csr -CA tool-ca.pem -CAkey ca-key.pem -set_serial 1 -extfile server.ext -out cert.pem
 rm ca-key.pem server.csr server.ext
-install -o mcpack-tool -g mcpack-tool -m 0600 cert.pem key.pem /srv/mcpack-tool/
+sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f cert.pem && umask 077 && cat > cert.pem' < cert.pem
+sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f key.pem && umask 077 && cat > key.pem' < key.pem
 install -o root -g root -m 0644 tool-ca.pem /opt/mcpack-gate/tool-ca.pem
 rm cert.pem key.pem tool-ca.pem
 ```
 
-`CA:FALSE` matters: a server certificate that is itself a CA could sign others. After 365 days it has expired, and MCPack sends the server nothing. To renew it, repeat this step with a new CA, raise `deployment.generation` and restart both. It ends no waiting approval.
+`CA:FALSE` matters: a server certificate that is itself a CA could sign others. Here and in the next step each user writes its own files, because root would follow a link that the owner of `/srv/mcpack-tool` put there, and change a file somewhere else.
+
+After 365 days the certificate has expired, and MCPack sends the server nothing. **To renew it, first stop the service** (`systemctl stop mcpack-tool`). Then repeat this step with a new CA, raise `deployment.generation`, start the service, and restart the gate. It ends no waiting approval.
 
 **3. The credential.** 32 random bytes, in one file for each user. In the same root shell:
 
 ```sh
 token=$(openssl rand -hex 32)
-printf '%s\n' "$token" | install -o mcpack-tool -g mcpack-tool -m 0600 /dev/stdin /srv/mcpack-tool/token
-printf '%s\n' "$token" | install -o mcpack-gate -g mcpack-gate -m 0600 /dev/stdin /srv/mcpack-gate/private/tool-token
+printf '%s\n' "$token" | sudo -u mcpack-tool sh -c 'cd /srv/mcpack-tool && rm -f token && umask 077 && cat > token'
+printf '%s\n' "$token" | sudo -u mcpack-gate sh -c 'cd /srv/mcpack-gate/private && rm -f tool-token && umask 077 && cat > tool-token'
 unset token
 ```
+
+To change it later, do as for a new certificate: stop the service first.
 
 The server must answer 401 to every request without it, not only to the first. The credentials of the service behind the tool server, such as a payment provider's key, now belong to `mcpack-tool`; the gate never holds them.
 

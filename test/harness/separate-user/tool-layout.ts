@@ -2,7 +2,7 @@
  * The tool server that runs as its own OS user (21B contracts §6.3), as the separate-user job installs it: a third
  * account, `mcpack-tool`, a root-owned service file, and the example's HTTPS server (`examples/e2e/https-upstream.mjs`)
  * on `https://127.0.0.1:17443/mcp`. `docs/enforce-mode.md` ("The tool server as its own user") documents the layout;
- * `tool-user.ts` checks it.
+ * `tool-user.ts` checks it. The commands that write the server's files are the page's own, read from it and run.
  */
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,6 +11,15 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+const PAGE = join(HERE, '../../../docs/enforce-mode.md');
+
+/** The page's first `sh` block after `heading`, which it must hold once. */
+function pageBlock(heading: string): string {
+  const [, after, ...more] = readFileSync(PAGE, 'utf8').split(heading);
+  const block = /```sh\n([\s\S]*?)```/.exec(after ?? '')?.[1];
+  if (block === undefined || more.length > 0) throw new Error(`tool-layout: docs/enforce-mode.md must hold ${heading} once, with a block after it`);
+  return block;
+}
 
 /** Below the ports the system gives to clients, so no other connection has it by chance. */
 export const TOOL_PORT = 17443;
@@ -85,27 +94,32 @@ export function replaceOnce(text: string, from: string, to: string): string {
   return text.replace(from, () => to);
 }
 
+/** Runs the page's `commands` in `cwd`. In the dry run they write under `root`, all as this user. */
+function runPage(commands: string, root: string, cwd: string): void {
+  const text = root === '' ? commands : commands.replaceAll(/sudo -u \S+ | -o root -g root/g, '').replaceAll(/\/(?:srv|opt)\/mcpack-/g, (path) => `${root}${path}`);
+  execFileSync('/bin/sh', ['-euc', text], { cwd, stdio: ['ignore', 'ignore', 'pipe'] });
+}
+
 /**
- * Runs `tool-certificates.sh` (after `change`, a self-test's) in a directory of its own, installs the certificate, its
- * key and the CA file, and removes the rest. `keep`, a self-test's, gets what the script left.
+ * The page's step 2, for a first certificate or a renewal: `tool-certificates.sh` (after `change`, a self-test's) in a
+ * directory of its own, then the page's commands that write the certificate, its key and the CA file, each file by its
+ * owner. The rest is removed. `keep`, a self-test's, gets what the script left.
  */
-export function installCertificates(tool: ToolLayout, change: (script: string) => string = (script) => script, keep?: (dir: string) => void): void {
+export function installCertificates(root: string, change: (script: string) => string = (script) => script, keep?: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'mcpack-tool-ca-'));
   try {
     execFileSync('/bin/sh', ['-c', change(readFileSync(join(HERE, 'tool-certificates.sh'), 'utf8')), 'tool-certificates.sh', dir], { stdio: ['ignore', 'ignore', 'pipe'] });
-    for (const [name, to, mode] of [['cert.pem', tool.cert, 0o600], ['key.pem', tool.key, 0o600], ['tool-ca.pem', tool.ca, 0o644]] as const) {
-      copyFileSync(join(dir, name), to);
-      chmodSync(to, mode);
-    }
     keep?.(dir);
+    runPage(pageBlock('**2. The certificate.**').replace(/^[\s\S]*^rm ca-key\.pem .*\n/m, ''), root, dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-/** `stage`'s part: every file of the layout but the gate's, with its mode. install-fixture.sh gives each its owner. */
-export function stageTool(tool: ToolLayout, options: { repo: string; node: string; token: string; packages: readonly string[]; normaliseModes: (dir: string) => void }): void {
-  const { repo, node, token, packages, normaliseModes } = options;
+/** `stage`'s part: every file of the layout but the gate's, with its mode. Gives the credential, which the page's step 3 made. */
+export function stageTool(root: string, options: { repo: string; node: string; packages: readonly string[]; normaliseModes: (dir: string) => void }): string {
+  const { repo, node, packages, normaliseModes } = options;
+  const tool = toolLayoutOf(root);
   const fresh = (dir: string, mode: number): void => {
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
@@ -119,10 +133,9 @@ export function stageTool(tool: ToolLayout, options: { repo: string; node: strin
   writeFileSync(tool.unit, toolUnit(node, tool));
   chmodSync(tool.unit, 0o644);
   fresh(tool.data, 0o700);
-  installCertificates(tool);
-  // One credential, two files, one for each user.
-  for (const file of [tool.token, tool.gateToken]) {
-    writeFileSync(file, `${token}\n`, { mode: 0o600 });
-    chmodSync(file, 0o600);
-  }
+  // Each user writes its own files, so its directory must be its own first. install-fixture.sh gives the rest its owners.
+  if (root === '') for (const [user, dir] of [['mcpack-tool', tool.data], ['mcpack-gate', dirname(tool.gateToken)]] as const) execFileSync('/usr/bin/chown', [`${user}:${user}`, dir]);
+  installCertificates(root);
+  runPage(pageBlock('**3. The credential.**'), root, '/');
+  return readFileSync(tool.gateToken, 'utf8').trim();
 }
