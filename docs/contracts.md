@@ -2443,7 +2443,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | RF1 | fail_closed | The output is well-formed by §3.5: no `outcome` or `hold`, scores of at least 0, at most 256 rules and 256 scores |
 | RF2 | fail_closed | Every call settles, its output read, within `RESPONSE_TIMEOUT_MS`. Measurements (advisory): p50 and p99 ms. A hook that holds the thread without yielding can't be stopped; it fails once it returns |
 | RF3 *(advisory)* | fail_closed | Aborted just after it started, the call settles within 100 ms |
-| RF4 | fail_closed | No score name or rule ID contains a marker word that the answer contained. The suite adds a word of its own (`zq` and 16 hex digits from the seed) around every text of each answer, as a member of `structuredContent` and `_meta`, and as the type of one more part; letter case is ignored. It can't see a name made from the answer in another way, such as a shortened or hashed one |
+| RF4 | fail_closed | No score name or rule ID contains a marker word that the answer contained. The suite adds a word of its own (`zq` and 16 hex digits from the seed) around every text of each answer, as a member of `structuredContent` and `_meta`, and as the type of one more part; letter case is ignored. It can't see a name made from the answer in another way, such as a shortened or hashed one. A call with such an answer that doesn't settle within `RESPONSE_TIMEOUT_MS` fails RF4 |
 
 **Evidence sink** (`sampleEvidenceRecords` gives the records: their rule IDs, roles and tool names include text outside ASCII and outside the BMP, and some records are near the 16 KiB record limit; "raw answer" means the sink's own `ackedThroughSeq`, before core clamps it):
 

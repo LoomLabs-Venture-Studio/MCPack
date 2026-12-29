@@ -92,6 +92,44 @@ describe('suite 2: response checks', () => {
     expect(report.results.find((r) => r.id === 'RF4')!.message).not.toMatch(/zq[0-9a-f]{16}/);
   });
 
+  // RF4 is the only check that sends marked answers, and it runs after RF2 has passed.
+  const marked = (ctx: { response: unknown }): boolean => /zq[0-9a-f]{16}/.test(JSON.stringify(ctx.response));
+  const hangsOnce = (): Hook => {
+    let first = true;
+    return (ctx) => {
+      if (marked(ctx) && first) {
+        first = false;
+        return new Promise<never>(() => {});
+      }
+      const name = marked(ctx) ? (ctx.response.parts[0]?.text ?? 'x') : undefined;
+      return { scores: name === undefined ? {} : { [name]: 1 }, rulesFired: [] };
+    };
+  };
+  const slowOnMarked: Hook = async (ctx) => {
+    if (!marked(ctx)) return answer();
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    return answer();
+  };
+  const blocksOnMarked: Hook = (ctx) => {
+    if (marked(ctx)) {
+      const until = performance.now() + 1_100;
+      while (performance.now() < until);
+    }
+    return answer();
+  };
+
+  it.each<[string, Hook]>([
+    ['never settles on one marked answer, then puts its text in a name', hangsOnce()],
+    ['is slow only on marked answers', slowOnMarked],
+    ['holds the thread only on marked answers', blocksOnMarked],
+  ])('RF4: fails a hook that %s', async (_, hook) => {
+    const report = await run(hook);
+    expect(report.results.find((r) => r.id === 'RF2')!.status).toBe('pass');
+    expect(report.ok).toBe(false);
+    expect(failing(report)).toEqual(['RF4']);
+    expect(report.results.find((r) => r.id === 'RF4')!.message).toBe("response context 0's call with marker words in the answer didn't settle within 1,000 ms");
+  }, 30_000);
+
   it('a hook that isn\'t a function fails RF1; one that throws ends with a report', async () => {
     expect(failing(await run(7 as unknown as Hook))).toContain('RF1');
     expect(failing(await run(() => { throw new Error('boom'); }))).toEqual(['RF1', 'RF4']);

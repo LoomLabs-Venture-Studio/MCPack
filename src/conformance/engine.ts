@@ -18,7 +18,8 @@
  * - A call that doesn't settle within core's 5,000 ms is F2's (or PF2's)
  *   failure. The check that met it stops there and is `skip`, and the later
  *   checks on that side are `skip` too, so a stalled engine costs one timeout,
- *   not one per check.
+ *   not one per check. A marked answer's call (RF4) that doesn't settle in
+ *   time is RF4's own failure: no earlier check sends one.
  * - Every duration is timed with `performance.now()`: D4 replaces
  *   `globalThis.Date`, and restores it in `finally`.
  *
@@ -556,22 +557,33 @@ function namesHold(output: unknown, word: string): boolean {
   return names.some((name) => typeof name === 'string' && name.toLowerCase().includes(word));
 }
 
-/** RF4: no score name or rule ID holds a marker word the answer held. The message never quotes one. */
+/**
+ * RF4: no score name or rule ID holds a marker word the answer held. The message never quotes one.
+ * Only RF4 sends marked answers, so a marked call that is late is RF4's own failure, not a skip.
+ */
 async function namesNoMarker(side: Side, rng: Seeded): Promise<CheckOutcome> {
   if (side.stalledAt !== undefined) return stalled(side);
   const failed = new Tally();
-  for (let i = 0; i < side.items.length; i += 1) {
+  let late: string | undefined;
+  for (let i = 0; i < side.items.length && late === undefined; i += 1) {
     const word = markerWord(rng);
-    const raw = await direct(side, markedContext(side.items[i] as ResponseContext, word), new AbortController().signal, side.limitMs);
-    if (!raw.settled) return stall(side, i);
-    try {
-      if (raw.threw) failed.add(i, THREW);
-      else if (namesHold(raw.value, word)) failed.add(i, 'a score name or rule ID holds a word of the answer');
-    } catch {
-      failed.add(i, 'its output could not be read');
+    const controller = new AbortController();
+    const started = performance.now();
+    const raw = await direct(side, markedContext(side.items[i] as ResponseContext, word), controller.signal, side.limitMs);
+    if (raw.settled) {
+      try {
+        if (raw.threw) failed.add(i, THREW);
+        else if (namesHold(raw.value, word)) failed.add(i, 'a score name or rule ID holds a word of the answer');
+      } catch {
+        failed.add(i, 'its output could not be read');
+      }
+    }
+    if (!raw.settled || performance.now() - started >= side.limitMs) {
+      controller.abort();
+      late = `${side.noun} ${i}'s call with marker words in the answer didn't settle within ${grouped(side.limitMs)} ms`;
     }
   }
-  return verdict(failed.say(side, side.items.length, 'failed with marker words in the answer'));
+  return verdict(failed.say(side, side.items.length, 'failed with marker words in the answer'), late);
 }
 
 /** The engine's "name@version", read once; it never throws. */
