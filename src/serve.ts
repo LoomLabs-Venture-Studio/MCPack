@@ -97,7 +97,8 @@ import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
-import { olderSessionKey } from './session/over-time.js';
+import { createUnreadableSessions, olderSessionKey } from './session/over-time.js';
+import type { UnreadableSessions } from './session/over-time.js';
 import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, lowerGenerationRefusal, SwitchNeededError } from './journal/file-store.js';
 import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
 import { createCompactionDuty } from './journal/compaction.js';
@@ -789,7 +790,9 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
         });
   const wall = input.journalIo?.wall;
   const journalClock = journalConfig === undefined ? undefined : createGateClock(wall === undefined ? {} : { wall });
-  const journalSlot: JournalSlot = {};
+  const journalSlot: JournalSlot = {
+    ...(journalConfig === undefined ? {} : { unreadableSessions: createUnreadableSessions(evidenceIo.log ?? ((line: string) => console.error(line))) }),
+  };
   const journalStore =
     journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);
   assertStoreAllowed({ rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
@@ -951,6 +954,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
           sweepFence: () => journalSlot.sweepDuty?.fence() ?? null,
           sweepFenceRefused: (fence: Readonly<Record<string, number>>) => journalSlot.sweepDuty?.fenceRefused(fence),
           authorityRead: () => authorityRead(journalSlot),
+          unreadableSessions: journalSlot.unreadableSessions,
         }),
     // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
     ...(buffer === undefined
@@ -1953,6 +1957,8 @@ export interface JournalSlot {
   eventsDuty?: DutyHandle;
   /** The sweep duty's work, and the fence the gate's sweep commits carry (19-FIX-duties I-2, N-3). */
   sweepDuty?: SweepDuty;
+  /** What this copy remembers of session records that nobody can read (21C): the startup check's line, and the sweep's. */
+  unreadableSessions?: UnreadableSessions;
   /** Checkpoint appends in flight (19-12): the drain duty is released only once they settled. */
   checkpointAppends?: Set<Promise<unknown>>;
   /** Whether this copy has an approver listener (one per copy with duties). */
@@ -2211,7 +2217,12 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       // 21C contracts §6.3: before this copy's writer record, so that a start it refuses stops no copy that serves, and
       // before a key switch is written.
       checkState: async (state, journalSetting) => {
-        older = await checkSessionKeys(state, journal.clock, keys.principal, journalSetting.principalKeyId);
+        const unreadable: string[] = [];
+        try {
+          older = await checkSessionKeys(state, journal.clock, keys.principal, journalSetting.principalKeyId, (key) => unreadable.push(key));
+        } finally {
+          slot.unreadableSessions?.tell(unreadable);
+        }
       },
       // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
       // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
@@ -2435,12 +2446,12 @@ export function clockResetRefusal(dir: string, failed: string): string {
  * performed only later in the start, so the sessions are judged as it will leave them, at the time it will give.
  * Otherwise one that ends before the old mark would keep a start waiting until the mark, not until the time it names.
  */
-async function checkSessionKeys(store: Pick<StateStore, 'get' | 'scan'>, clock: JournalSetup['clock'], ring: LoadedKeyRing, journalKeyId: string): Promise<string | undefined> {
+async function checkSessionKeys(store: Pick<StateStore, 'get' | 'scan'>, clock: JournalSetup['clock'], ring: LoadedKeyRing, journalKeyId: string, unreadable: (key: string) => void): Promise<string | undefined> {
   const request = (await store.get(CLOCK_RESET_KEY))?.value;
   const mark = clock.now();
-  if (!isPendingClockReset(request)) return olderSessionKey(store, { ring, journalKeyId, now: mark });
+  if (!isPendingClockReset(request)) return olderSessionKey(store, { ring, journalKeyId, now: mark, unreadable });
   const to = request.requestedAt;
-  return olderSessionKey(store, { ring, journalKeyId, now: Math.max(to, mark - (clock.alarm()?.stepMs ?? 0)), reset: { mark, to } });
+  return olderSessionKey(store, { ring, journalKeyId, now: Math.max(to, mark - (clock.alarm()?.stepMs ?? 0)), reset: { mark, to }, unreadable });
 }
 
 /** How long a start waits, on the steady clock, for its clock reset to reach the disk once the durable wait is over. */

@@ -49,6 +49,7 @@ import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { hasSessions, lowerSessions, sweepSessions } from './session/over-time.js';
+import type { UnreadableSessions } from './session/over-time.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, carryEvidenceShape, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
@@ -326,6 +327,8 @@ export interface GateOptions {
    * epoch record at once. Only with `sweepFence`.
    */
   readonly sweepFenceRefused?: ((fence: Readonly<Record<string, number>>) => void) | undefined;
+  /** Internal (21C contracts §6.3): what this copy's sweep remembers of session records that nobody can read. Undefined: they are left. */
+  readonly unreadableSessions?: UnreadableSessions | undefined;
   /**
    * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
    * that carries authority, `search_tools` and the check-back. It catches up
@@ -1072,7 +1075,7 @@ export function createGate(opts: GateOptions): Gate {
             .then((report) => {
               countSweep(report);
               // Then the sessions that have ended (21C contracts §6.4), under the same fence.
-              return sweepSessions(store, { now: at, ...duty });
+              return sweepSessions(store, { now: at, ...duty, ...(opts.unreadableSessions === undefined ? {} : { unreadable: opts.unreadableSessions }) });
             })
             .catch(() => {
               sweepCounts.errors += 1;

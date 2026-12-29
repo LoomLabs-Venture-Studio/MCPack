@@ -24,7 +24,7 @@ import type { LoadedKeyRing } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { applyClockReset, clockResetRefusal, startAssembled } from '../src/serve.js';
 import type { Assembled, JournalIo, JournalSetup, JournalSlot } from '../src/serve.js';
-import { lowerSessions, manySessionsLine, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, writeAtReset } from '../src/session/over-time.js';
+import { createUnreadableSessions, lowerSessions, manySessionsLine, olderSessionKey, SESSION_BATCH, SWEEP_SESSIONS, sweepSessions, unreadableSessionsLine, writeAtReset } from '../src/session/over-time.js';
 import { emptySession, lowerSession, MARK_MS, mergeSession, sessionEnded, sessionEndsAt } from '../src/session/record.js';
 import type { SessionRecord } from '../src/session/record.js';
 import { joinSession, readSession, SESSION_PREFIX, sessionNames } from '../src/session/store.js';
@@ -136,6 +136,83 @@ describe('SS-7: the sweep', () => {
     const { store, batches } = watched(memory, () => ({ ok: false, conflict: 'durable_timeout' }));
     await sweepSessions(store, { now: ENDED });
     expect(batches).toHaveLength(1);
+  });
+});
+
+describe('SS-7: session records that nobody can read', () => {
+  const damaged = (person: string, more: object = {}) => ({ ...session(T0, nameOf(person)), v: 9, ...more });
+  /** A sweeping copy: its log, a steady clock of its own, and one sweep at gate time `now`. */
+  function sweeper(store: StateStore) {
+    const log: string[] = [];
+    const steady = { t: 0 };
+    const unreadable = createUnreadableSessions((line) => log.push(line), () => steady.t);
+    return { log, steady, unreadable, sweep: (now: number) => sweepSessions(store, { now, unreadable }) };
+  }
+
+  it('the sweep deletes one it has seen unchanged for 24 hours and a minute, to the ms; a new version of the same value is no change, another value is; a new copy begins anew', async () => {
+    const store = createMemoryStateStore();
+    await store.commit(put([[keyOf('a'), damaged('a')], [keyOf('b'), damaged('b')], [keyOf('c'), 'not a record'], [keyOf('live'), session(ENDED, nameOf('live'))]]));
+    const { sweep } = sweeper(store);
+    // Long after the times the records name: those say nothing.
+    const from = T0 + 30 * DAY;
+    await store.commit(put([[keyOf('live'), session(from + DAY, nameOf('live'))]]));
+    await sweep(from);
+    // As a compaction or another copy gives it back: a new version, an equal value, its parts in another order.
+    await store.commit(put([[keyOf('a'), Object.fromEntries(Object.entries(damaged('a')).reverse())], [keyOf('b'), damaged('b', { v: 8 })]]));
+    await sweep(from + HOUR);
+    await sweep(from + SESSION_IDLE_MS + 60_000);
+    expect(await keysOf(store)).toEqual(['a', 'b', 'c', 'live'].map((person) => keyOf(person)).sort());
+    await sweeper(store).sweep(from + SESSION_IDLE_MS + 60_001);
+    expect(await keysOf(store)).toHaveLength(4);
+    await sweep(from + SESSION_IDLE_MS + 60_001);
+    expect(await keysOf(store)).toEqual([keyOf('b'), keyOf('live')].sort());
+    await sweep(from + HOUR + SESSION_IDLE_MS + 60_001);
+    expect(await keysOf(store)).toEqual([keyOf('live')]);
+  });
+
+  it('when the gate\'s time goes back the wait begins again; a record that was gone in between is new; one changed after it was read stays', async () => {
+    const memory = createMemoryStateStore();
+    await memory.commit(put([[keyOf('a'), damaged('a')]]));
+    let first = true;
+    const { store } = watched(memory, async () => {
+      if (first) await memory.commit(put([[keyOf('a'), damaged('a', { v: 8 })]]));
+      first = false;
+      return undefined;
+    });
+    const { sweep } = sweeper(store);
+    await sweep(T0 + 30 * DAY);
+    await sweep(T0);
+    await sweep(ENDED - 1);
+    expect(await keysOf(store)).toHaveLength(1);
+    await sweep(ENDED);
+    expect((await store.get(keyOf('a')))!.value).toMatchObject({ v: 8 });
+    await memory.commit({ put: { [keyOf('a')]: null } });
+    await sweep(ENDED + 1);
+    await memory.commit(put([[keyOf('a'), damaged('a')]]));
+    await sweep(ENDED + 2 * DAY);
+    expect(await keysOf(store)).toHaveLength(1);
+  });
+
+  it('the operator is told how many there are, never whose: at most once an hour on a steady clock, and not of one that this sweep deletes', async () => {
+    const store = createMemoryStateStore();
+    await store.commit(put([[keyOf('a'), damaged('a')], [keyOf('b'), damaged('b')]]));
+    const { log, steady, sweep, unreadable } = sweeper(store);
+    unreadable.tell([]);
+    unreadable.tell(['x']);
+    expect(log.splice(0)).toEqual([unreadableSessionsLine(1)]);
+    await sweep(T0);
+    steady.t = HOUR - 1;
+    await sweep(T0 + 5 * HOUR);
+    expect(log).toEqual([]);
+    steady.t = HOUR;
+    await sweep(T0 + 5 * HOUR);
+    await sweep(T0 + 5 * HOUR);
+    expect(log.splice(0)).toEqual([
+      "MCPack: warning: session records in the journal that can't be read: 2. Calls of the people they belong to are refused until the sweep deletes the records, once it has seen them unchanged for 24 hours and a minute.",
+    ]);
+    steady.t = 3 * HOUR;
+    await sweep(ENDED);
+    expect([log, await keysOf(store)]).toEqual([[], []]);
   });
 });
 
@@ -561,6 +638,31 @@ describe('served starts', () => {
     await vi.waitFor(async () => expect(await keysOf(copy.store)).toEqual([keyOf('b')]), { timeout: 30_000, interval: 20 });
     const deletion = commits.mock.calls.map(([batch]) => batch).find((batch) => batch.put?.[keyOf('a')] === null);
     expect(Object.keys(deletion!.expect!)).toEqual([expect.stringMatching(/sweep/), keyOf('a')]);
+    await copy.stop();
+  });
+
+  it('SS-7: a record that nobody can read: a line at startup, and the sweep duty deletes it a day and a minute later, not a compaction', served, async () => {
+    const d = await deployment();
+    const lines = (log: readonly string[]): string[] => log.filter((line) => line.includes("can't be read"));
+    let copy = await d.start(old, T0);
+    await copy.store.commit(put([[keyOf('a'), { ...session(T0, nameOf('a')), v: 9 }], [keyOf('b'), session(T0 + 30 * HOUR, nameOf('b'))]]));
+    expect(lines(copy.log)).toEqual([]);
+    await copy.stop();
+    copy = await d.start(old, T0 + HOUR, { sweepMs: 20 });
+    expect(lines(copy.log)).toEqual([unreadableSessionsLine(1)]);
+    const sweeps = async (): Promise<void> => {
+      const { sweeps: before } = copy.assembled.gate.holdMetrics();
+      await vi.waitFor(() => expect(copy.assembled.gate.holdMetrics().sweeps).toBeGreaterThan(before + 1), { timeout: 30_000, interval: 10 });
+    };
+    await sweeps();
+    copy.time.t = T0 + HOUR + SESSION_IDLE_MS;
+    await sweeps();
+    expect(await copy.assembled.journal!.store()!.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    await sweeps();
+    expect(await keysOf(copy.store)).toEqual([keyOf('a'), keyOf('b')].sort());
+    copy.time.t += 60_001;
+    await vi.waitFor(async () => expect(await keysOf(copy.store)).toEqual([keyOf('b')]), { timeout: 30_000, interval: 20 });
+    expect(lines(copy.log)).toEqual([unreadableSessionsLine(1)]);
     await copy.stop();
   });
 
