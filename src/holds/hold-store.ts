@@ -470,8 +470,8 @@ export interface CallHoldRecord {
   /** Until when a stored result is kept. */
   readonly resultUntil?: number;
   /**
-   * The old high-water mark of the clock reset that lowered `resultUntil` ({@link lowerAnswers}). No room is kept for it
-   * at admission: a hold with a stored result has no `refusal`, which takes more.
+   * The old high-water mark of the clock reset that lowered `resultUntil` ({@link lowerAnswers}). Its 22 bytes need no
+   * room of their own at admission: that counts eight executions with four times each at 16 digits, and a time has 13.
    */
   readonly reset?: number;
   /** Until when the tombstone answers a check-back; then the hold ID is unknown. */
