@@ -204,7 +204,7 @@ async function deployment(options: { generation?: number; keys?: DeploymentKeysC
         defaultRole: 'agent',
         keys,
         manifest: manifestOf(over.generation ?? options.generation ?? 1),
-        journal: { dir: journalDir, fsyncProbe: 'off' },
+        journal: { dir: journalDir, fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
         ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
       };
       const input = {

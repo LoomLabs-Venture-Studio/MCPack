@@ -171,6 +171,7 @@ async function shared(): Promise<Copies> {
       const locks = table.provider();
       const copy: Copy = { store: undefined as unknown as FileStateStore, locks, caught: [], superseded: [], logs: [], gaps: 0 };
       const store = createFileStateStore({
+        durableWaitTimeoutMs: 30_000,
         dir,
         fileOps,
         locks,
@@ -1445,7 +1446,7 @@ describe('waiting for locks', () => {
     const dir = await journalDir();
     const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
     cleanups.push(() => locks.close());
-    const store = createFileStateStore({ dir, fileOps: createFileOps(), locks, setting: SETTING, identity: identityOf(1), policyHash: POLICY });
+    const store = createFileStateStore({ durableWaitTimeoutMs: 30_000, dir, fileOps: createFileOps(), locks, setting: SETTING, identity: identityOf(1), policyHash: POLICY });
     cleanups.push(() => store.close());
     await store.open();
     expect(await store.commit({ put: { k: 1 } })).toEqual(OK);
@@ -1521,6 +1522,7 @@ describe('the fairness yield and the lost gap', () => {
     };
     const lockWaits: number[] = [];
     const a = createFileStateStore({
+      durableWaitTimeoutMs: 30_000,
       dir: s.dir,
       fileOps: createFileOps(fault.raw),
       locks,
@@ -1853,7 +1855,7 @@ async function servedDeployment(): Promise<Served> {
         defaultRole: 'agent',
         keys,
         manifest: { file, hash: loadManifest(file).hash },
-        journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+        journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
       };
       const built = createBuildBackend(tools());
       const assembled = assembleEnforcing(config, {

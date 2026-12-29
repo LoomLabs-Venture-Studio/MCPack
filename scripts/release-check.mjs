@@ -7,17 +7,26 @@
  * file (as staged packages are downloaded) or a version on npm (downloaded
  * with `npm pack`), so the same checks run before the release, on the staged
  * files and on what npm serves. It then:
+ * - reads the files in each tarball, writes them again as `npm pack` does and
+ *   refuses any other byte: npm could unpack it to other files than those read;
  * - checks each packed package: file list, `exports`, commands, engines,
  *   peers and dependencies (core has no runtime dependency);
  * - installs them in an empty project with the SDK peers at their floor and
  *   at the latest, starts a server, calls a tool through an SDK client, runs
- *   `mcpack` and `mcpack-approve`, and compiles a small TypeScript user;
+ *   `mcpack` and `mcpack-approve`, and compiles a small TypeScript user. The
+ *   files npm installed must be the ones it checked. The embeddings adapter
+ *   isn't installed beside a pre-release of core: its peer range takes none.
+ *   Once a check of what a package holds or says has failed, nothing is
+ *   installed or run;
+ * - for a version on npm, compares npm's own record of the package, which an
+ *   install follows for dependencies, with the packed `package.json`;
  * - with `--docs`, builds the docs site strictly (MkDocs must be installed:
  *   `pip install -r scripts/docs-requirements.txt`);
  * - with `--release X.Y.Z`, fails on a version, a date, package metadata or an
  *   "in progress" note that the release left over;
- * - with `--same-as <folder>`, compares each package file by file with the
- *   tarballs in the folder, packed locally from the tagged source.
+ * - with `--same-as <folder>`, compares the path, bytes and mode of everything
+ *   in each package with the tarballs in the folder, packed locally from the
+ *   tagged source.
  *
  * Release steps 9 (the staged files) and 11 (what npm serves) run it with
  * `--release X.Y.Z` and `--same-as <folder of local packs>`: without
@@ -34,7 +43,7 @@
  *   --from <folder>        take the three `.tgz` files from this folder
  *   --sdk floor|latest|both     default: both
  *   --release <version>    also check that this release is ready (no `none` package)
- *   --same-as <folder>     the same files, byte for byte, as the `.tgz` files here
+ *   --same-as <folder>     the same paths, bytes and modes as in the `.tgz` files here
  *   --docs                 also build the docs strictly
  *   --static               skip the install and run checks
  *   --repo <folder>        the repository whose docs and notes are checked
@@ -48,9 +57,10 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { crc32, inflateRawSync } from 'node:zlib';
 
 const HERE = fileURLToPath(new URL('..', import.meta.url));
 const SITE_URL_PATH = '/MCPack/';
@@ -146,9 +156,114 @@ function filesUnder(root) {
     .map((entry) => relative(root, join(entry.parentPath, entry.name)).split('\\').join('/'));
 }
 
+// ─── Reading a tarball ───────────────────────────────────────────────────────
+
+/** Unzip a `.tgz` that is one gzip member and nothing after it: readers differ on what follows. */
+function gunzipOnly(file) {
+  // The ten bytes npm starts with on every system: no name, comment, extra field or time.
+  if (file.length < 18 || file.toString('hex', 0, 10) !== '1f8b08000000000002ff') throw new Error("it does not start as npm's gzip files do");
+  // The compressed bytes themselves aren't compared with npm's: they differ between versions of zlib.
+  const { buffer, engine } = inflateRawSync(file.subarray(10), { info: true });
+  const end = 10 + engine.bytesWritten;
+  if (file.length !== end + 8) throw new Error('something follows the gzip data');
+  if (file.readUInt32LE(end) !== crc32(buffer) || file.readUInt32LE(end + 4) !== buffer.length) throw new Error('its checksum or its length field is wrong');
+  return buffer;
+}
+
+/**
+ * One file as `npm pack` writes it into the tar: header, bytes and padding. The values are those of
+ * npm 10.9.2 (which packs our releases), 10.9.9 and 11.21.3: no owner, one fixed time, plain files.
+ */
+function packed(path, mode, bytes) {
+  const octal = (value, length) => `${value.toString(8).padStart(length - 2, '0')} \0`;
+  const field = (text, length) => text.padEnd(length, '\0');
+  // A path of 100 bytes or more is cut at the last "/" that has at most 155 bytes before it.
+  const cut = path.length < 100 ? -1 : path.lastIndexOf('/', 155);
+  const header = (checksum) => Buffer.from([
+    field(path.slice(cut + 1), 100), octal((mode | 0o600) & 0o755, 8), field('', 16), octal(bytes.length, 12),
+    octal(Date.UTC(1985, 9, 26, 8, 15) / 1000, 12), checksum, field('0', 101), field('ustar\x0000', 72),
+    octal(0, 8), octal(0, 8), field(path.slice(0, Math.max(cut, 0)), 167),
+  ].join(''), 'latin1');
+  const sum = header(' '.repeat(8)).reduce((total, byte) => total + byte, 0);
+  return Buffer.concat([header(octal(sum, 8)), bytes, Buffer.alloc(-bytes.length & 511)]);
+}
+
+/** `npm pack` sorts by extension, then by file name, then by path. */
+function npmOrder(a, b) {
+  const [x, y] = [a, b].map((path) => [/(\.[^./]*)?$/.exec(path)[0].toLowerCase(), /[^/]*$/.exec(path)[0].toLowerCase(), path]);
+  return x[0].localeCompare(y[0], 'en') || x[1].localeCompare(y[1], 'en') || x[2].localeCompare(y[2], 'en');
+}
+
+/** A part of a path as `npm pack` writes ours. Not `..`, nothing empty, and nothing that a file system may read as another name. */
+const PATH_PART = /^[\w-]+(\.[\w-]+)*$/;
+
+/**
+ * What a package's tarball holds, by its path under `package/`, and every reason to refuse it.
+ * Only each file's path, mode and bytes are taken from it; every other byte must be the one that
+ * `npm pack` writes for them. So nothing in it goes unseen, and only the paths are left to judge.
+ */
+function readTarball(file) {
+  const entries = new Map();
+  const problems = [];
+  try {
+    const tar = gunzipOnly(file);
+    /** Every file, and every folder with its "/", by its lower-case form: `a` and `A` are one on many disks. */
+    const taken = new Map();
+    for (let at = 0; !tar.subarray(at).equals(Buffer.alloc(1024)); ) {
+      const text = (from, length) => tar.toString('latin1', at + from, at + from + length).split('\0', 1)[0];
+      const path = `${text(345, 155)}/${text(0, 100)}`.replace(/^\//, '');
+      const shown = path === '' ? 'the end' : `"${path.replace(/[^ -~]/g, '?')}"`;
+      if (text(156, 1) === 'x') throw new Error(`${shown} is a pax record: npm pack writes one for a name that is too long or not plain ASCII, and ours have none`);
+      const inside = path.slice(path.indexOf('/') + 1);
+      const mode = parseInt(text(100, 8), 8);
+      const bytes = tar.subarray(at + 512, at + 512 + parseInt(text(124, 12), 8));
+      const again = packed(`package/${inside}`, mode, bytes);
+      const differs = again.findIndex((byte, i) => byte !== tar[at + i]);
+      if (differs >= 0) throw new Error(`byte ${at + differs} of the tar, in ${shown}, is not what npm pack writes`);
+
+      if (!path.split('/').every((part) => PATH_PART.test(part))) problems.push(`${shown} is an odd name`);
+      for (const { index } of `${path}/`.matchAll(/\//g)) {
+        const [name, key] = [path.slice(0, index + 1), path.slice(0, index).toLowerCase()];
+        if ((taken.get(key) ?? name) !== name) problems.push(`${shown} is one name with "${taken.get(key)}" on some disks`);
+        taken.set(key, name);
+      }
+      if (npmOrder([...entries.keys()].at(-1) ?? '', inside) >= 0) problems.push(`${shown} is there twice, or not in npm's order`);
+      entries.set(inside, { mode, bytes });
+      at += again.length;
+    }
+  } catch (error) {
+    problems.push(error.message);
+  }
+  return { entries, problems };
+}
+
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+/** What differs between two maps of path to a text that stands for what is there. */
+function differences(a, b) {
+  return [...new Set([...a.keys(), ...b.keys()])]
+    .filter((path) => a.get(path) !== b.get(path))
+    .map((path) => `${path} ${!a.has(path) ? 'is missing' : !b.has(path) ? 'is extra' : 'differs'}`)
+    .slice(0, 8)
+    .join(', ');
+}
+
 // ─── Getting each package as a tarball ───────────────────────────────────────
 
-/** Turn a source (folder, .tgz, npm version or tag) into an unpacked package. */
+/** What npm's own record of a version says that an install or a reader goes by. It is sent beside the tarball, so the tarball's checksum doesn't cover it. */
+const RECORD = [
+  'name', 'version', 'dependencies', 'optionalDependencies', 'peerDependencies', 'peerDependenciesMeta',
+  'bundleDependencies', 'bin', 'scripts', 'engines', 'os', 'cpu', 'libc',
+];
+
+function checkRecord(name, record, pkg) {
+  const plain = (value) =>
+    JSON.stringify(value ?? {}, (_key, v) => (v !== null && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v));
+  const differ = RECORD.filter((field) => plain(record[field]) !== plain(pkg[field]));
+  check(differ.length === 0, `${name}: npm's record says what the packed package.json does`, differ.map((field) => `${field} is ${plain(record[field])}`).join('; '));
+}
+
+/** Turn a source (folder, .tgz, npm version or tag) into an unpacked package, or undefined if its tarball isn't one to unpack. */
 function obtain(key, source, work) {
   const spec = PACKAGES[key];
   const out = join(work, key);
@@ -156,6 +271,7 @@ function obtain(key, source, work) {
   const path = resolve(source);
   const isFolder = existsSync(path) && statSync(path).isDirectory();
   let tarball;
+  let record;
   if (isFolder) {
     if (readJson(join(path, 'package.json')).scripts?.build) must('npm', ['run', 'build'], { cwd: path });
     // `dist` keeps the output of deleted sources, which would be packed too.
@@ -170,14 +286,24 @@ function obtain(key, source, work) {
   } else if (/^(\d+\.\d+\.\d+(-[\w.]+)?|latest|next|v\d+)$/.test(source)) {
     // From an empty folder, so no local package or .npmrc stands in for the registry's.
     must('npm', ['pack', `${spec.name}@${source}`, '--pack-destination', out], { cwd: out });
+    record = JSON.parse(must('npm', ['view', `${spec.name}@${source}`, '--json'], { cwd: out }).stdout);
   } else {
     throw new UsageError(`--${key}: ${source} is not a folder, a .tgz file or an npm version`);
   }
   tarball ??= join(out, readdirSync(out).find((name) => name.endsWith('.tgz')));
-  must('tar', ['-xzf', tarball, '-C', out]);
-  const root = join(out, 'package');
   console.log(`      ${spec.name} from ${isFolder ? 'folder' : source.endsWith('.tgz') ? 'file' : 'npm'} ${source}`);
-  return { key, spec, tarball, root, pkg: readJson(join(root, 'package.json')), files: filesUnder(root) };
+  const { entries, problems } = readTarball(readFileSync(tarball));
+  const what = `${spec.name}: the tar is, byte for byte, what npm pack writes for the files in it`;
+  if (!check(problems.length === 0, what, problems.slice(0, 8).join('; '))) return undefined;
+  const root = join(out, 'package');
+  const files = [...entries.keys()];
+  for (const path of files) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), entries.get(path).bytes);
+  }
+  const pkg = readJson(join(root, 'package.json'));
+  if (record !== undefined) checkRecord(spec.name, record, pkg);
+  return { key, spec, tarball, root, pkg, files, entries };
 }
 
 /** `--from`: the one tarball of each package in a folder. */
@@ -248,7 +374,8 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
     const range = peers[peer];
     const optional = pkg.peerDependenciesMeta?.[peer]?.optional === true;
     if (want.range !== null) check(range === want.range, `${name}: peer ${peer} is ${want.range}`, `it is ${range}`);
-    else check(typeof range === 'string' && satisfies(coreVersion, range), `${name}: peer ${peer} accepts core ${coreVersion}`, `the range is ${range}`);
+    // No core version: core's tarball was refused and no release was named.
+    else if (coreVersion !== undefined) check(typeof range === 'string' && satisfies(coreVersion, range), `${name}: peer ${peer} accepts core ${coreVersion}`, `the range is ${range}`);
     check(optional === want.optional, `${name}: peer ${peer} is ${want.optional ? 'optional' : 'required'}`);
   }
   const dependencies = Object.keys(pkg.dependencies ?? {});
@@ -257,6 +384,11 @@ function checkPackage({ spec, pkg, root, files }, coreVersion) {
   check(more.length === 0, `${name}: no optional or bundled dependencies`, more.join(', '));
   const hooks = ['preinstall', 'install', 'postinstall'].filter((hook) => pkg.scripts?.[hook] !== undefined);
   check(hooks.length === 0, `${name}: no install script`, hooks.join(', '));
+  // What a package can change about its own upload: npm takes a `tag` field before the command's `--tag next`,
+  // makes a command of every file in `directories.bin`, and takes any setting in `publishConfig` that the command doesn't give.
+  for (const field of ['tag', 'directories']) check(pkg[field] === undefined, `${name}: package.json has no "${field}"`, `it is ${JSON.stringify(pkg[field])}`);
+  const publish = JSON.stringify(pkg.publishConfig ?? {});
+  check(['{}', '{"access":"public"}'].includes(publish), `${name}: publishConfig is at most {"access":"public"}`, publish);
 }
 
 // ─── What the packed code holds ──────────────────────────────────────────────
@@ -331,16 +463,11 @@ function checkAgainstSource({ spec, pkg, root, files }, repo) {
   }
 }
 
-const hashes = (root, files) => new Map(files.map((f) => [f, createHash('sha256').update(readFileSync(join(root, f))).digest('hex')]));
-
-/** `--same-as`: the same file list, and the same bytes in each file, as the local pack. */
+/** `--same-as`: the same paths, and the same bytes and mode at each, as the local pack. */
 function checkSame(p, other) {
-  const a = hashes(p.root, p.files);
-  const b = hashes(other.root, other.files);
-  const differ = [...new Set([...a.keys(), ...b.keys()])]
-    .filter((f) => a.get(f) !== b.get(f))
-    .map((f) => `${f} ${!a.has(f) ? 'is missing' : !b.has(f) ? 'is extra' : 'differs'}`);
-  check(differ.length === 0, `${p.spec.name}: same files as the local pack`, differ.slice(0, 8).join(', '));
+  const all = ({ entries }) => new Map([...entries].map(([path, { mode, bytes }]) => [path, `${mode} ${sha256(bytes)}`]));
+  const differ = differences(all(p), all(other));
+  check(differ === '', `${p.spec.name}: same files as the local pack`, differ);
 }
 
 // ─── The packages in an empty project ────────────────────────────────────────
@@ -524,6 +651,7 @@ function sdkVersions(corePkg, which) {
   });
 }
 
+/** False when npm installed other files than the checked ones: none of them is then run. */
 function smoke(packages, which, work) {
   const label = `SDK ${which}`;
   const project = join(work, `project-${which}`);
@@ -533,10 +661,21 @@ function smoke(packages, which, work) {
   const sdk = sdkVersions(core.pkg, which);
   const specs = [...packages.map((p) => p.tarball), ...sdk.map((s) => `${s.name}@${s.version}`), 'typescript@~5.8.3', '@types/node@22'];
   const install = run('npm', ['install', '--no-audit', '--no-fund', ...specs], { cwd: project });
-  if (!check(install.ok, `${label}: npm install in an empty project`, install.output.slice(-3000))) return;
+  if (!check(install.ok, `${label}: npm install in an empty project`, install.output.slice(-3000))) return true;
 
   const installed = (name) => readJson(join(project, 'node_modules', name, 'package.json')).version;
-  for (const p of packages) check(installed(p.spec.name) === p.pkg.version, `${label}: ${p.spec.name} ${p.pkg.version} is installed`);
+  let asChecked = true;
+  for (const p of packages) {
+    check(installed(p.spec.name) === p.pkg.version, `${label}: ${p.spec.name} ${p.pkg.version} is installed`);
+    const at = join(project, 'node_modules', p.spec.name);
+    const there = filesUnder(at).filter((f) => !f.startsWith('node_modules/'));
+    const differ = differences(
+      new Map(there.map((f) => [f, sha256(readFileSync(join(at, f)))])),
+      new Map(p.files.map((f) => [f, sha256(p.entries.get(f).bytes)])),
+    );
+    if (!check(differ === '', `${label}: npm installed the files of ${p.spec.name} that were checked`, differ)) asChecked = false;
+  }
+  if (!asChecked) return false;
   for (const s of sdk) {
     const got = installed(s.name);
     check(which === 'floor' ? got === s.version : got.split('.')[0] === s.version, `${label}: ${s.name} ${got}`, `wanted ${s.version}`);
@@ -594,6 +733,7 @@ function smoke(packages, which, work) {
   );
   const tsc = run(join(project, 'node_modules', '.bin', 'tsc'), ['-p', 'tsconfig.json'], { cwd: project });
   check(tsc.ok, `${label}: a TypeScript user compiles`, tsc.output.slice(-3000));
+  return true;
 }
 
 // ─── Docs and release notes ──────────────────────────────────────────────────
@@ -649,8 +789,6 @@ function checkRelease(release, packages, repo) {
     check(pkg.license === 'MIT', `release: ${name}'s license is MIT`, `it is ${pkg.license}`);
     check(pkg.repository?.url === REPOSITORY, `release: ${name}'s repository is ${REPOSITORY}`, `it is ${pkg.repository?.url}`);
     check(pkg.private === undefined, `release: ${name} is not private`);
-    const publish = JSON.stringify(pkg.publishConfig ?? {});
-    check(['{}', '{"access":"public"}'].includes(publish), `release: ${name}'s publishConfig is at most {"access":"public"}`, publish);
     // The embeddings adapter has its own version numbers.
     if (p.key === 'embeddings') {
       const ok = /^\d+\.\d+\.\d+$/.test(pkg.version) && newer(pkg.version, EMBEDDINGS_PUBLISHED);
@@ -729,21 +867,34 @@ function main() {
     const packages = Object.entries(PACKAGES)
       .filter(([key]) => given[key] !== 'none')
       .map(([key, spec]) => obtain(key, given[key] ?? join(repo, spec.folder), work));
-    const coreVersion = packages[0].pkg.version;
-    for (const p of packages) {
+    const other = join(work, 'same-as');
+    mkdirSync(other);
+    const locals = local === undefined ? [] : packages.map((p) => p && obtain(p.key, local[p.key], other));
+    // A refused tarball has nothing more to read; every other package is still checked.
+    const refused = [...packages, ...locals].includes(undefined);
+    const readable = packages.filter(Boolean);
+    const coreVersion = packages[0]?.pkg.version;
+    for (const p of readable) {
       checkPackage(p, values.release ?? coreVersion);
       scanPackage(p);
       checkAgainstSource(p, repo);
     }
-    if (local !== undefined) {
-      const other = join(work, 'same-as');
-      mkdirSync(other);
-      for (const p of packages) checkSame(p, obtain(p.key, local[p.key], other));
-    }
-    if (values.release !== undefined) checkRelease(values.release, packages, repo);
+    locals.forEach((pack, i) => pack && packages[i] && checkSame(packages[i], pack));
+    if (values.release !== undefined) checkRelease(values.release, readable, repo);
+    // Every failure so far is about what a package holds or says. The docs' come after.
+    const untrusted = failures > 0 || refused;
     if (values.docs) checkDocs(repo, work);
-    if (!values.static) {
-      for (const which of values.sdk === 'both' ? ['floor', 'latest'] : [values.sdk]) smoke(packages, which, work);
+    if (untrusted && (refused || !values.static)) {
+      console.log(`not installed: ${refused ? 'a tarball was refused, so what it holds was not checked' : 'a check of the packages failed'}`);
+    } else if (!values.static) {
+      // The adapter's range `^2.0.0` takes no pre-release: npm would refuse to install both.
+      const together = packages.filter((p) => p.key !== 'embeddings' || !coreVersion.includes('-'));
+      for (const which of values.sdk === 'both' ? ['floor', 'latest'] : [values.sdk]) {
+        if (!smoke(together, which, work)) {
+          console.log('not installed: npm wrote other files than the checked ones, so nothing more is installed or run');
+          break;
+        }
+      }
     }
   } finally {
     if (values.keep) console.log(`kept: ${work}`);

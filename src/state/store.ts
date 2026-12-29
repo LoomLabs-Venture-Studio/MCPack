@@ -154,7 +154,25 @@ export interface CommitOptions {
    * with exactly one call of `onLate` or `onLost`. A batch that puts nothing never calls either: it writes nothing.
    */
   readonly onLost?: (conflict: string) => void;
+  /**
+   * 21C (contracts §2.4): the store sets no durable wait for this batch: its commit is answered once the batch is on disk
+   * or has ended without, never `durable_timeout`. For a settlement whose caller keeps its own time.
+   */
+  readonly untimed?: boolean;
 }
+
+/**
+ * How a batch ended, for whoever waits for it (21C contracts §2.4, "Words"). **[INTERNAL]** Only `landed` releases an
+ * answer that waits, or starts a tool.
+ *
+ * - `landed`: on disk, with everything it relied on.
+ * - `lost`: another batch changed something it expected, and nothing of it was written. Read again and try again.
+ * - `failed`: this copy won't write it.
+ * - `unknown`: the wait is over and the batch is still queued. It may still land.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export type BatchEnd = { readonly kind: 'landed' } | { readonly kind: 'lost' | 'failed' | 'unknown'; readonly conflict: string };
 
 /**
  * Options of {@link StateStore.get}. **[INTERNAL]**
