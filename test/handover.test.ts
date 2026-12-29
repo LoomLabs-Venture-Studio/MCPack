@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { HANDOVER_COMMAND_REFUSAL, HANDOVER_LOOK_MS, HANDOVER_START_REFUSAL, handoverDrainLine, handoverHeld, watchHandover } from '../src/journal/handover.js';
+import { nodeRawFs } from '../src/journal/fileops.js';
 import { openJournalLocks } from '../src/journal/locks.js';
 import type { LockName, LockProvider } from '../src/journal/locks.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
@@ -215,6 +216,19 @@ describe('22-23: a copy and a newer version', () => {
     // The presence lock is free: the newer version can be alone.
     expect(d.newer.tryExclusive('presence')).toBe(true);
   });
+
+  it('a copy that stopped writing the journal leaves too: it would keep its locks for ever', async () => {
+    const d = deployment();
+    let broken = false;
+    const a = await d.start({ raw: { ...nodeRawFs, fsync: async (fd) => { if (broken) throw Object.assign(new Error('i/o error'), { code: 'EIO' }); return nodeRawFs.fsync(fd); } } });
+    broken = true;
+    expect(await a.ping()).toMatch(/^Refused\./);
+    expect(a.copy.journal!.store()!.journalMetrics().state).toBe('failed');
+    d.newer.tryExclusive('handover');
+    await vi.waitFor(() => expect(a.exits).toEqual([SUPERSEDED_EXIT_CODE]), { timeout: 15_000 });
+    expect(d.newer.tryExclusive('presence')).toBe(true);
+    expect(d.newer.tryExclusive('write')).toBe(true);
+  }, 30_000);
 
   it('a copy that is closing already does not exit its process, and no call makes a look', async () => {
     const d = deployment();
