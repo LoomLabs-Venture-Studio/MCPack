@@ -535,7 +535,6 @@ async function deployment() {
           ...createBuildBackend([TOOL]),
           serverInfo: { name: 'over-time', version: '1' },
           holdSweepMs: sweepMs,
-          ...(engine === undefined ? {} : { sessionRulebook: true }),
           journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, wall: () => time.t, ...io },
           evidenceIo: { log: (line: string) => void log.push(line) },
         }),

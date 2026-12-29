@@ -1,5 +1,5 @@
 // The response hook on direct calls (21C PR 8; 21C contracts §1.2 to §1.4, §5.1 to §5.3): RH-2 (direct calls), RH-4,
-// RH-5, and what a detector, a log or a count can't do. Reached through the internal option: no entry point has it yet.
+// RH-5, and what a detector, a log or a count can't do. Runs on approval: `test/session-runs.test.ts`.
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -87,7 +87,7 @@ async function served(parts: Pick<ClientBackend, 'backend' | 'toolDefinitions'>,
     ...(options.store !== undefined ? { manifest: sealed(parts, options) } : options.rulebook === undefined ? {} : { rulebook: options.rulebook }),
   };
   const log = options.log ?? ((line: string) => void (/^MCPack: (an answer|a person)/.test(line) && lines.push(line)));
-  const input = { ...parts, serverInfo: { name: 'answers', version: '1' }, store, sessionRulebook: true, evidenceIo: { log } };
+  const input = { ...parts, serverInfo: { name: 'answers', version: '1' }, store, evidenceIo: { log } };
   const assembled = await startAssembled((options.mode === 'watch' ? assemble : assembleEnforcing)(config as never, input as never));
   cleanups.push(() => assembled.handle.destroy({ timeoutMs: 0 }));
   const values = async <T>(prefix: string): Promise<T[]> => {

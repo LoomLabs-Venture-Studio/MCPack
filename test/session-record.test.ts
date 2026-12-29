@@ -544,26 +544,23 @@ describe('the names, and one read of them', () => {
   });
 });
 
-describe('not in use yet', () => {
-  /** An engine without an opinion, which has the hook: 2.0 would call it for every answer. */
+describe('not in use', () => {
+  /** An engine without an opinion and without the hook. */
   const engine: RiskEngine = {
     name: 'hooked',
     version: '1',
     evaluateCall: ({ decisionId, policyHash }) => ({ decisionId, policyHash, engine: { name: 'hooked', version: '1' }, outcome: 'allow', scores: {}, rulesFired: [] }),
-    evaluateResponse: () => ({ scores: { risk: 1 }, rulesFired: [] }),
   };
   const TOOL: BuildToolDefinition = { name: 'read_customer', description: 'Reads a customer', inputSchema: { type: 'object', properties: {} }, handler: async () => 'Ann' };
   const rulebook = { version: 1, planApproverRole: 'agent', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3_600 } }, tools: { read_customer: { needsPlan: false, sideEffects: 'none' } } };
 
-  // As every entry point serves today (the option off), an engine's hook puts nothing in use. With the option, a rulebook
-  // without labels or session conditions doesn't either.
+  // Neither a rulebook without labels and session conditions nor an engine without the hook puts sessions in use.
   it.each([
-    ['enforce', false, true],
-    ['watch', false, true],
-    ['enforce', false, false],
-    ['enforce', true, false],
-    ['watch', true, false],
-  ] as const)('a served gate reads and writes no session: %s, the internal option %s, an engine with the hook %s', { timeout: 30_000 }, async (mode, sessionRulebook, withEngine) => {
+    ['enforce', false],
+    ['enforce', true],
+    ['watch', false],
+    ['watch', true],
+  ] as const)('a served gate reads and writes no session: %s, with an engine: %s', { timeout: 30_000 }, async (mode, withEngine) => {
     const { root } = await newHome();
     const file = join(root, 'manifest.json');
     writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'no-session', generation: 1 }, hooks: withEngine ? { riskEngine: '1' } : {}, rulebook, tools: [manifestToolEntry(TOOL, 'local')] }), { mode: 0o600 });
@@ -576,7 +573,7 @@ describe('not in use yet', () => {
       journal: { dir: join(root, 'served'), fsyncProbe: 'off' },
       ...(withEngine ? { riskEngine: engine } : {}),
     };
-    const input = { ...createBuildBackend([TOOL]), serverInfo: { name: 'no-session', version: '1' }, sessionRulebook, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const }, evidenceIo: { log: () => undefined } };
+    const input = { ...createBuildBackend([TOOL]), serverInfo: { name: 'no-session', version: '1' }, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const }, evidenceIo: { log: () => undefined } };
     const started = await startAssembled(mode === 'enforce' ? assembleEnforcing(config, input) : assemble(config, input));
     try {
       const store = started.journal!.store()!;

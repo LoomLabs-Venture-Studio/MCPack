@@ -1,6 +1,5 @@
 /**
- * Phase 21C, SC-1: data labels and session conditions in the rulebook. The public entries refuse them until sessions
- * are switched on; the internal option opens them here.
+ * Phase 21C, SC-1: data labels and session conditions in the rulebook, through the validator and every public entry.
  */
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -20,6 +19,7 @@ import type { MCPackConfig } from '../src/index.js';
 import type { KeyPurpose, DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
+import { createProxyBackend, readUpstreams } from '../src/proxy.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { RulebookContext } from '../src/rulebook/validate.js';
 import { assemble, startAssembled } from '../src/serve.js';
@@ -61,7 +61,6 @@ function load(tools: Rules, over: Partial<RulebookContext> = {}): NormalisedRule
     roles: ROLES,
     mode: 'watch',
     keys: true,
-    sessions: true,
     responseHook: true,
     warn: () => {},
     ...over,
@@ -183,13 +182,6 @@ describe('SC-1: the startup refusals', () => {
     expect(warned(true)).toEqual([]);
   });
 
-  it('without the option, both new keys are unknown keys', () => {
-    expect(refusal({ read_customer: LABELLED }, { sessions: false })).toContain('has the unknown key "dataClasses"; it accepts');
-    expect(refusal({ send_email: HOLD([UNSCREENED]) }, { sessions: false })).toContain(
-      'hold.when[0] has the unknown key "session"; it accepts "id", "arg", "of", "op", "value", "canonicalise".',
-    );
-  });
-
   it('the order of the labels does not change the policy hash, and a label does', () => {
     const hash = (dataClasses?: string[]) =>
       policyHash(load({ read_customer: { needsPlan: false, ...(dataClasses ? { dataClasses } : {}) } }));
@@ -263,17 +255,18 @@ function keyConfig(): DeploymentKeysConfig {
 }
 
 let files = 0;
-function sealed(rulebook: Record<string, unknown>): Pick<MCPackConfig, 'manifest' | 'journal' | 'keys' | 'roles' | 'defaultRole'> {
+function sealed(rulebook: Record<string, unknown>, tools: readonly ToolDefinition[] = [], source = 'local'): Pick<MCPackConfig, 'manifest' | 'journal' | 'keys' | 'roles' | 'defaultRole'> {
   files += 1;
   const file = join(dir, `manifest-${files}.json`);
   writeFileSync(
     file,
-    JSON.stringify({ mcpackManifest: 1, deployment: { id: 'sc1', generation: 1 }, rulebook, tools: [] }),
+    JSON.stringify({ mcpackManifest: 1, deployment: { id: 'sc1', generation: 1 }, rulebook, tools: tools.map((tool) => manifestToolEntry(tool, source)) }),
     { mode: 0o600 },
   );
   return {
+    // Watch mode: enforce mode also needs a separate OS user, which a test process doesn't have.
     manifest: { file, hash: loadManifest(file).hash },
-    journal: { dir: join(dir, `journal-${files}`) },
+    journal: { dir: join(dir, `journal-${files}`), fsyncProbe: 'off' },
     keys: keyConfig(),
     roles: ROLES,
     defaultRole: 'privacy',
@@ -295,47 +288,36 @@ const upstream = {
 };
 
 const ENTRIES = [
-  ['createMCPackServer', (c: object) => createMCPackServer({ name: 'sc1', version: '1.0.0', tools: [echo], ...c })],
-  ['mcpack', (c: object) => mcpack(wrapped(), c)],
-  ['createMCPackProxy', (c: object) => createMCPackProxy({ upstreams: [upstream], ...c })],
+  ['createMCPackServer', 'local', (c: object) => createMCPackServer({ name: 'sc1', version: '1.0.0', tools: [echo], ...c })],
+  ['mcpack', 'wrap', (c: object) => mcpack(wrapped(), c)],
+  ['createMCPackProxy', 'sc1', (c: object) => createMCPackProxy({ upstreams: [upstream], ...c })],
 ] as const;
 
-describe('SC-1: every public entry refuses the new keys, as unknown keys', () => {
-  it.each(ENTRIES)('%s', { timeout: 30_000 }, async (_name, start) => {
-    for (const [rule, key] of [
-      [LABELLED, 'dataClasses'],
-      [HOLD([UNSCREENED]), 'session'],
-    ] as const) {
-      await expect(start(sealed(rulebookOf({ echo: rule })))).rejects.toThrow(`has the unknown key "${key}"; it accepts`);
-    }
+describe('SC-1: every public entry takes the new keys', () => {
+  const definitions = async (source: string): Promise<readonly ToolDefinition[]> => {
+    if (source !== 'sc1') return [source === 'wrap' ? { name: 'echo', inputSchema: object } : echo];
+    const { backend, toolDefinitions } = await createProxyBackend(readUpstreams([upstream]) as never);
+    await backend.close?.();
+    return toolDefinitions;
+  };
+
+  it.each(ENTRIES)('%s: labels and session conditions, in a sealed rulebook', { timeout: 30_000 }, async (_name, source, start) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const tools = await definitions(source);
+    const rules = Object.fromEntries(tools.map(({ name }) => [name, name === 'echo' ? { ...LABELLED, denyIf: [UNSCREENED] } : { needsPlan: false }]));
+    const server = await start(sealed(rulebookOf(rules), tools, source));
+    cleanups.push(() => server.handle.destroy());
+    expect(server.handle.metrics().responses).toEqual({ checked: 0, unscreened: 0, withheldFailed: 0, withheldSlow: 0 });
   });
 
-  const refused = 'has the unknown key "dataClasses"; it accepts';
-
-  it.each(ENTRIES)('%s: an inherited sessionRulebook opens nothing', { timeout: 30_000 }, async (_name, start) => {
-    const config = sealed(rulebookOf({ echo: LABELLED }));
-    Object.defineProperty(Object.prototype, 'sessionRulebook', { value: true, configurable: true });
-    try {
-      await expect(
-        start(config).then((server) => {
-          cleanups.push(() => server.handle.destroy());
-        }),
-      ).rejects.toThrow(refused);
-    } finally {
-      delete (Object.prototype as { sessionRulebook?: unknown }).sessionRulebook;
-    }
+  it.each(ENTRIES)('%s: a label that no tool lists stops startup', { timeout: 30_000 }, async (_name, _source, start) => {
+    const typo = { id: 'typo', session: 'reached', dataClass: 'costumer' };
+    await expect(start(sealed(rulebookOf({ echo: { ...LABELLED, denyIf: [typo] } })))).rejects.toThrow(`which no tool's dataClasses lists`);
   });
 
   const local = { name: 'sc1', version: '1.0.0', tools: [echo], roles: ROLES, defaultRole: 'privacy' };
 
-  it('the internal option set to false opens nothing', async () => {
-    const rulebook = rulebookOf({ echo: LABELLED }) as unknown as Rulebook;
-    await expect(
-      startBuild({ ...local, keys: keyConfig(), rulebook }, { store: createTestMemoryStateStore(), sessionRulebook: false }),
-    ).rejects.toThrow(refused);
-  });
-
-  it.each([[false], [true]])('with the option %j, the hook is read exactly once at startup', async (sessionRulebook) => {
+  it('the hook is read exactly once at startup', async () => {
     let reads = 0;
     const riskEngine = {
       name: 'e',
@@ -349,10 +331,7 @@ describe('SC-1: every public entry refuses the new keys, as unknown keys', () =>
       },
     };
     const rulebook = rulebookOf({ echo: { needsPlan: false } }) as unknown as Rulebook;
-    const server = await startBuild(
-      { ...local, keys: keyConfig(), rulebook, riskEngine },
-      { store: createTestMemoryStateStore(), sessionRulebook },
-    );
+    const server = await startBuild({ ...local, keys: keyConfig(), rulebook, riskEngine }, { store: createTestMemoryStateStore() });
     cleanups.push(() => server.handle.destroy());
     expect(reads).toBe(1);
   });
@@ -373,7 +352,7 @@ describe('SC-1: every public entry refuses the new keys, as unknown keys', () =>
     },
   );
 
-  it('the internal option opens it, and tells the validator whether the engine has the hook', async () => {
+  it('the validator is told whether the engine has the hook', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const config = { name: 'sc1', version: '1.0.0', tools: [echo], roles: ROLES, defaultRole: 'privacy', keys: keyConfig() };
     const rulebook = rulebookOf({ echo: { ...LABELLED, denyIf: [UNSCREENED] } }) as unknown as Rulebook;
@@ -388,7 +367,7 @@ describe('SC-1: every public entry refuses the new keys, as unknown keys', () =>
     const start = async (hook: boolean) => {
       const server = await startBuild(
         { ...config, rulebook, riskEngine: engine(hook) },
-        { store: createTestMemoryStateStore(), sessionRulebook: true },
+        { store: createTestMemoryStateStore() },
       );
       cleanups.push(() => server.handle.destroy());
       return warn.mock.calls.filter(([line]) => String(line).includes("can't fire")).length;
@@ -431,8 +410,8 @@ describe('SC-1: without labels or session conditions, the hash and the fingerpri
     },
   };
 
-  it.each([false, true])('with the internal option %s', async (sessionRulebook) => {
-    const file = join(dir, `pinned-${sessionRulebook}.json`);
+  it('the pinned values', async () => {
+    const file = join(dir, 'pinned.json');
     writeFileSync(
       file,
       JSON.stringify({
@@ -449,7 +428,6 @@ describe('SC-1: without labels or session conditions, the hash and the fingerpri
         ...createBuildBackend(tools),
         serverInfo: { name: 'payments', version: '1.0.0' },
         store: createTestMemoryStateStore(),
-        sessionRulebook,
       },
     );
     cleanups.push(() => assembled.handle.destroy());
@@ -559,7 +537,6 @@ function validate(example: Example): void {
     roles: Object.fromEntries([...roleNames].map((role) => [role, { tools: '*' }])),
     mode: 'enforce',
     keys: true,
-    sessions: true,
     responseHook: true,
     warn: () => {},
   });

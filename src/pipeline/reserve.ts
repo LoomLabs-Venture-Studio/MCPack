@@ -316,7 +316,7 @@ interface Snapshot {
 }
 
 /**
- * Sessions in use (21C contracts §2.1, §2.4). Internal: no entry point sets it until they are switched on.
+ * Sessions in use (21C contracts §2.1, §2.4). Internal.
  *
  * @since v2.0 (Phase 21)
  */

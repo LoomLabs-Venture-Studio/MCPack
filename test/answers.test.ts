@@ -95,7 +95,7 @@ async function serve(engine?: RiskEngine) {
   };
   const exits: { code: number; at: number }[] = [];
   const copy = await startAssembled(assembleEnforcing(config, {
-    ...createBuildBackend(tools), serverInfo: { name: 'answers', version: '1.0.0' }, holdSweepMs: 100, ...(engine === undefined ? {} : { sessionRulebook: true }),
+    ...createBuildBackend(tools), serverInfo: { name: 'answers', version: '1.0.0' }, holdSweepMs: 100,
     journalIo: {
       allowTmpfsForTests: true, locks: table.provider(), drainPollMs: 5, handover: { everyMs: 20, confirmMs: 20 },
       raw: { ...nodeRawFs, fsync: async (fd) => (await sleep(slowMs), nodeRawFs.fsync(fd)) },

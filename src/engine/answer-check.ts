@@ -1,7 +1,7 @@
 /**
  * What a gate does with a tool's answer while sessions are in use (21C contracts §1.4, §5.3, §6.5): the one copy, the
- * response hook on it, the counts of `metrics().responses` and the operator's lines. Direct calls only; runs on approval
- * come later, and so does the switch: no public entry point sets sessions up yet.
+ * response hook on it, the counts of `metrics().responses` and the operator's lines. For direct calls and for runs on
+ * approval, whose answers are checked before they are stored.
  *
  * Nothing here changes, delays past its limit or loses an answer, whatever the hook, a count or the log does. No text
  * from an answer is in a count or a line.

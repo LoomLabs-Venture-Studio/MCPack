@@ -1,6 +1,6 @@
 /**
  * A person's session in the state store (21C contracts §2.3, §2.4 "Words", §6.3): the record's names, one read, and what
- * a batch writes. The quotas (`src/pipeline/reserve.ts`) use it for direct calls; no entry point switches that on yet.
+ * a batch writes. The quotas (`src/pipeline/reserve.ts`) use it for direct calls, runs on approval and check-backs.
  *
  * A person is named only by the keyed digest of their `userKey`, under the deployment's principal key. After a change of
  * that key a session is still read under the older one, and the next write moves it.
