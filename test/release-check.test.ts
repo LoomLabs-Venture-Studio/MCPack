@@ -280,7 +280,7 @@ describe('release-check: the packed packages', () => {
     // Beyond the files' bytes: a mode.
     const core = entriesOf(fixtures().core);
     const executable = core.map((e) => (e.name === 'package/dist/bin/mcpack.js' ? { ...e, mode: 0o755 } : e));
-    expectOneFailure(checkCore(gzip(tar(executable)), ['--same-as', local]), 'same files as the local pack: dist/bin/mcpack.js differs');
+    expectOneFailure(checkCore(gzip(tar(executable)), ['--same-as', local]), 'same files as the local pack: dist/bin/mcpack.js differs in mode only (755, 644 in the local pack)');
   });
 
   /** The guide's own commands, as somebody in a hurry would paste them. */

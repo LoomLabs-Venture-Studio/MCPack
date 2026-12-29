@@ -243,10 +243,10 @@ function readTarball(file) {
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 /** What differs between two maps of path to a text that stands for what is there. */
-function differences(a, b) {
+function differences(a, b, describe = () => 'differs') {
   return [...new Set([...a.keys(), ...b.keys()])]
     .filter((path) => a.get(path) !== b.get(path))
-    .map((path) => `${path} ${!a.has(path) ? 'is missing' : !b.has(path) ? 'is extra' : 'differs'}`)
+    .map((path) => `${path} ${!a.has(path) ? 'is missing' : !b.has(path) ? 'is extra' : describe(a.get(path), b.get(path))}`)
     .slice(0, 8)
     .join(', ');
 }
@@ -473,8 +473,12 @@ function checkAgainstSource({ spec, pkg, root, files }, repo) {
 
 /** `--same-as`: the same paths, and the same bytes and mode at each, as the local pack. */
 function checkSame(p, other) {
-  const all = ({ entries }) => new Map([...entries].map(([path, { mode, bytes }]) => [path, `${mode} ${sha256(bytes)}`]));
-  const differ = differences(all(p), all(other));
+  const all = ({ entries }) => new Map([...entries].map(([path, { mode, bytes }]) => [path, `${mode.toString(8)} ${sha256(bytes)}`]));
+  // A pack made under another umask has other modes and the same bytes: say which of the two it is.
+  const differ = differences(all(p), all(other), (mine, theirs) => {
+    const [[mode, hash], [localMode, localHash]] = [mine.split(' '), theirs.split(' ')];
+    return hash === localHash ? `differs in mode only (${mode}, ${localMode} in the local pack)` : 'differs';
+  });
   check(differ === '', `${p.spec.name}: same files as the local pack`, differ);
 }
 
