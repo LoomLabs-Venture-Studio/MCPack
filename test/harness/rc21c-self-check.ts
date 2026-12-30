@@ -19,7 +19,7 @@
  *
  * @since v2.0 (Phase 21)
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,6 +34,7 @@ import { parseLog } from './rc21a-upstream.mjs';
 import type { Json } from './rc21a-upstream.mjs';
 import { FAULTS } from './rc21c-server.js';
 import type { Agent, Fault, Person } from './rc21c-server.js';
+import { serverPids } from './server-pids.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const SERVER = 'test/harness/rc21c-server.ts';
@@ -57,17 +58,6 @@ function check(id: string, column: Column, ok: boolean, what: string, detail = '
   }
   out(`${ok ? 'PASS' : 'FAIL'}  ${id} ${column.padEnd(8)} ${what}${!ok && detail !== '' ? `\n        ${detail.split('\n').join('\n        ')}` : ''}`);
   return ok;
-}
-
-/** Processes of this test's servers, by command line (`ps`, so it runs on Linux and macOS). */
-function serverPids(): number[] {
-  const listed = spawnSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).stdout;
-  return listed
-    .split('\n')
-    // Only Node and npm processes: a shell whose script mentions the files is not a server.
-    .filter((line) => /^\s*\d+\s+(\S*\/)?(node|npm|npx)\b.*test\/harness\/rc21c-(server\.ts|upstream\.mjs)( |$)/.test(line))
-    .map((line) => Number.parseInt(line, 10))
-    .filter((pid) => pid !== process.pid);
 }
 
 async function until(test: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<boolean> {
@@ -251,8 +241,8 @@ async function main(): Promise<number> {
     out(`FAIL  ${APPROVE_BIN} is missing: run npm run build first`);
     return 1;
   }
-  if (serverPids().length > 0) {
-    out(`FAIL  an RC21C server is already running (pids ${serverPids().join(', ')}): stop it first`);
+  if (serverPids('rc21c').length > 0) {
+    out(`FAIL  an RC21C server is already running (pids ${serverPids('rc21c').join(', ')}): stop it first`);
     return 1;
   }
   // Short on purpose: the approver's socket path under it must stay within 103 bytes, also under macOS's long temp path.
@@ -272,7 +262,7 @@ async function main(): Promise<number> {
     clearTimeout(timer);
     for (const session of [...sessions]) await close(session);
     await sleep(500);
-    const left = serverPids();
+    const left = serverPids('rc21c');
     if (left.length > 0) {
       failed += 1;
       failures.push('left');
