@@ -336,7 +336,7 @@ function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<Tool
       t += ms;
     },
     /** One pass of the hold sweep, as the sweep duty runs it. */
-    sweep: () => createHoldStore({ store: memory, contentKey: () => content, requestKey: () => request, now: () => t }).sweep(),
+    sweep: () => createHoldStore({ store: memory, contentKey: () => content, principalKey: () => principal, requestKey: () => request, now: () => t }).sweep(),
     /** A call; `caller` is the caller's signal (default: one never aborted). */
     call: (principal: Principal, tool: string, args: Record<string, unknown>, operationId?: string, caller: AbortSignal = signal): Promise<CallToolResult> =>
       gate.callTool(principal, tool, args, caller, operationId === undefined ? {} : { operationId }),

@@ -523,7 +523,7 @@ export interface MetaEvidence {
 /** A decision about someone's request. */
 export type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: CallerEvidencePhase;
-  /** Pseudonymous: HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>`. */
+  /** Pseudonymous: HMAC of the caller's quota key under the principal key, `hmac-sha384:<principal key ID>:<hex>`. When a hold's caller can't be named under the active principal key (its request was gone or unreadable when the key changed), `principalKey` is the HMAC under that key of the pseudonym stored with the hold, and `rulesFired` has `caller.pseudonym_replaced` (docs/contracts.md §9.2; changed on 2026-12-29 with the board's approval). */
   readonly principalKey: KeyedDigest;
   /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role. On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
   readonly role: string | null;

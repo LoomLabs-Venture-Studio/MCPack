@@ -23,6 +23,7 @@ import type { GateMode, Principal } from '../../src/contracts.js';
 import { MCPackEngine } from '../../src/core.js';
 import { createGate } from '../../src/gate.js';
 import type { Gate } from '../../src/gate.js';
+import type { RiskEngine } from '../../src/engine/risk-engine.js';
 import { createHoldStore, deadLetterRetentionMs, holdKeyOf } from '../../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../../src/holds/hold-store.js';
 import { prepareJournalDir } from '../../src/journal/dir.js';
@@ -171,6 +172,8 @@ export interface StartGateOptions {
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   readonly batchItems?: number;
   readonly rulebook?: Rulebook;
+  /** `config.riskEngine`: a second engine at stage 7, and the response hook when it has one. */
+  readonly riskEngine?: RiskEngine;
   /** The gate's mode (21A-19); default enforce. A watch gate declares plans under watch's own admission keys. */
   readonly mode?: GateMode;
   /** What evidence records disclose; default the gate's (`'facts'`). `'raw'` adds the arguments to caller records. */
@@ -290,6 +293,8 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     principalKey: () => keys.principal,
     requestKey: () => keys.request,
     holdSweepMs: 0,
+    // As serve.ts: an engine's response hook works with sessions in use.
+    ...(options.riskEngine === undefined ? {} : { riskEngine: options.riskEngine, sessions: { log: (line: string) => void home.logs.push(line) } }),
     ...(options.mode === undefined ? {} : { mode: options.mode }),
     ...(options.evidenceProfile === undefined ? {} : { evidenceProfile: options.evidenceProfile }),
   });

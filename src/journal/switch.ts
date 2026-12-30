@@ -181,7 +181,8 @@ export interface StartupSwitchOptions {
    * The configured keys (19-15): with them, a principal-key change recomputes
    * each hold's pseudonym from the caller in its sealed request (ADR-004
    * decision 9, QA LOW-7), so evidence about it carries the new key's tag. A
-   * hold whose request is gone keeps the old one (`notRecomputed`).
+   * hold whose request is gone keeps the old one (`notRecomputed`), and its
+   * later records name the caller as `recordedCaller` says.
    */
   readonly keys?: { readonly content: LoadedKeyRing; readonly principal: LoadedKeyRing; readonly request: LoadedKeyRing };
   /** Internal (tests, T-S3): runs before each closing batch, numbered from 0; a throw stops the switch there. */
@@ -260,8 +261,8 @@ interface ClosingChange {
 const closingChange = (key: string, version: number, put: Readonly<Record<string, unknown>>): ClosingChange => ({ expect: { [key]: version }, put, weight: 1 });
 
 /**
- * A hold store under the setting still active at the switch (the old content key, active or retired; the configured
- * principal and request keys), committing through `store`; undefined without keys or when the old content key isn't loaded.
+ * A hold store under the setting still active at the switch (the old content and principal keys, active or retired; the
+ * configured request key), committing through `store`; undefined without keys or when the old content key isn't loaded.
  */
 function oldHolds(
   from: HashSetting,
@@ -272,10 +273,17 @@ function oldHolds(
   const keys = options.keys;
   const content = keys === undefined ? undefined : keys.content.active.id === from.contentKeyId ? keys.content : retiredRing(keys.content, from.contentKeyId);
   if (keys === undefined || content === undefined) return undefined;
+  // These records are the old setting's too, so they name a caller under the principal key that is still active here. When
+  // it isn't loaded, a pseudonym made under it is still right, and nothing is made in its place (`recordedCaller`).
+  const { principalKeyId } = from;
+  const principal =
+    keys.principal.active.id === principalKeyId
+      ? keys.principal
+      : (retiredRing(keys.principal, principalKeyId) ?? { active: { id: principalKeyId, key: new Uint8Array(0), checkValue: '' }, retired: [], byId: () => undefined });
   const holds = createHoldStore({
     store,
     contentKey: () => content,
-    principalKey: () => keys.principal,
+    principalKey: () => principal,
     requestKey: () => keys.request,
     now: () => now,
     ...(options.deadLetterMs === undefined ? {} : { deadLetterMs: options.deadLetterMs }),

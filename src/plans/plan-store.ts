@@ -47,6 +47,7 @@ import type { CallerKeys, HoldRefusal, RecordedDecision } from '../holds/hold-st
 import { runEngine } from '../engine/risk-engine.js';
 import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { ephemeralKeyRing } from '../keys/provider.js';
+import { parseKeyedDigest } from '../journal/format.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
@@ -557,6 +558,33 @@ export function principalDigest(ring: LoadedKeyRing, principal: Pick<Principal, 
 export function samePrincipal(ring: LoadedKeyRing, principal: Principal, stored: string): boolean {
   if (stored === principalDigest(ring, principal)) return true;
   return ring.retired.length > 0 && verifyKeyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.quotaKey), stored);
+}
+
+/**
+ * Every pseudonym a stored hold of `principal` can have: under the active principal key, and under each retired one still
+ * loaded. All are made for every question, whatever hold is asked about, so the time taken says nothing about it.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function pseudonymsOf(ring: LoadedKeyRing, principal: Pick<Principal, 'quotaKey'>): ReadonlySet<string> {
+  return new Set([ring.active, ...ring.retired].map((active) => principalDigest({ ...ring, active }, principal)));
+}
+
+const REPLACED_LABEL = 'mcpack-replaced-pseudonym-v1';
+
+/**
+ * How a record names the caller of a stored hold (docs/contracts.md §9.2), and the record's rules. The pseudonym stored
+ * with the hold, while its key is the active one. Else the key was changed when the hold's request was gone or unreadable,
+ * so nothing says who that was: the digest of the stored pseudonym under the active key, which names nobody else, and
+ * `caller.pseudonym_replaced` as the second rule: a record keeps its first 16, and its first 4 when it is too large, so
+ * neither cut can take it and leave the digest unexplained. A ring whose active key has no bytes (a key that isn't loaded; the startup
+ * switch) makes no digest: the stored one is given back, and the journal refuses it.
+ *
+ * @since v2.0 (Phase 22)
+ */
+export function recordedCaller(ring: LoadedKeyRing, stored: KeyedDigest, rules: readonly string[]): { readonly principalKey: KeyedDigest; readonly rulesFired: readonly string[] } {
+  if (parseKeyedDigest(stored)?.keyId === ring.active.id || ring.active.key.length === 0) return { principalKey: stored, rulesFired: rules };
+  return { principalKey: keyedDigest(ring, REPLACED_LABEL, utf8(stored)), rulesFired: [...rules.slice(0, 1), 'caller.pseudonym_replaced', ...rules.slice(1)] };
 }
 
 /** What a declare decides before admission. */
