@@ -420,7 +420,7 @@ describe('SS-6: check 7 sees the session as it is at the run', () => {
   });
 
   it.each([
-    ['ends while the run waits for its person\'s turn: nothing is queued, and the request is deleted', 1, { ok: false, reason: 'request_deleted' }, 1],
+    ['ends while the run waits for its person\'s turn: nothing starts, and the request is deleted', 1, { ok: false, reason: 'request_deleted' }, 1],
     ['has a ms left then: it runs', 0, { ok: true, status: 'executing' }, 2],
   ] as const)('a dead letter whose retention %s', async (_name, passes, answer, executions) => {
     const d = deployment(cleanups);

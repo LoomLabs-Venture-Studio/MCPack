@@ -187,8 +187,6 @@ export type UsageChange = 'keep' | 'release' | 'charge';
 export interface RunReservation {
   readonly parts: BatchParts;
   readonly notAfter: number;
-  /** Whether a dead letter's retention has ended, asked as the batch is queued: a re-dispatch then starts nothing. */
-  ended(): boolean;
   readonly holdId: string;
   readonly approval: ApprovalEvidence;
   /** The hold's content hash: what the run's `authorized` record carries as `argHash` (contracts draft §5.1). */
@@ -1065,7 +1063,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
    * it writes it, or when what was read is itself only queued. A call whose session has all of it on disk already needs
    * neither: no turn, nothing expected.
    */
-  const joining = async <T>(call: Joins, queue: (part: DispatchPart) => Promise<T>): Promise<T | Extract<BatchEnd, { readonly conflict: string }>> => {
+  const joining = async <T extends object>(call: Joins, queue: (part: DispatchPart) => Promise<T>): Promise<T | Extract<BatchEnd, { readonly conflict: string }>> => {
     if (sessions === undefined) return queue(NO_PART);
     const change = reachOf(call);
     const seen = call.session;
@@ -1683,14 +1681,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // Durable before dispatch (ADR-003 §4): an approved hold's run waits for the disk here; the pipeline's
     // call waits outside the person's turn (D-19-09). A run's own records come first: the approval that starts it,
     // or a re-dispatch's dead_letter record, then its authorized record, in this one batch (20-08; 19-FORMAT-DRAFT §3.5).
-    const queue = async (part: DispatchPart): Promise<(ReturnType<typeof commitInTwo> & { readonly at: number | undefined }) | 'ended'> => {
-      // A dead letter's retention may have ended during the checks, or while the run waited for its person's turn:
-      // nothing is queued, and the action reads it again. No `await` may come between this and the queueing. What is
-      // left: `notAfter` doesn't hold the retention end (ADR-003 §5.10 gives it the plan's expiry alone), so a batch
-      // queued before the end and appended after it (the write lock, group commit) still runs. It runs only if it is on
-      // disk within `journal.durableWaitTimeoutMs` (2 s by default, at most 60 s); later, it is settled as never sent.
-      // A timer enforces that wait, so the code sets no bound for a copy that is stopped or whose event loop stalls.
-      if (run?.ended() === true) return 'ended';
+    const queue = async (part: DispatchPart): Promise<ReturnType<typeof commitInTwo> & { readonly at: number | undefined }> => {
       const two = commitInTwo(
         store,
         withRecords({ ...batch, expect: { ...expect, ...part.expect }, put: { ...put, ...part.put } }, {
@@ -1703,7 +1694,6 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       return { ...two, at: part.at };
     };
     const committed = await (run === undefined ? joining(call, queue) : starting(call, queue));
-    if (committed === 'ended') return { kind: 'retry' };
     if ('conflict' in committed) return reserveRefusal(committed.conflict, opKey);
     const answer = await (queuedOnly ? committed.queued : committed.durable);
     if (!answer.ok) {

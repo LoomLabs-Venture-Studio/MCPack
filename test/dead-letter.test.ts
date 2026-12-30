@@ -70,7 +70,7 @@ import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal, unreadablePrincipals } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { dedupingUpstream, testProofVerifier } from './support/proof-verifier.js';
-import { journalEvidence, journalHome, key as jkey, OPS as J_OPS, ring as jring, startGate } from './support/journal-gate.js';
+import { journalEvidence, journalHome, key as jkey, lockTable, OPS as J_OPS, ring as jring, RULEBOOK as J_RULEBOOK, startGate } from './support/journal-gate.js';
 import type { JournalGate } from './support/journal-gate.js';
 import { MCPACK_EXIT } from '../src/journal/tool.js';
 
@@ -1085,7 +1085,7 @@ describe('re-dispatching a dead letter', () => {
     expect(Buffer.byteLength(JSON.stringify([key, final]))).toBeLessThan(16 * 1024);
   });
 
-  it('a plan-less dead letter re-dispatches without a plan bound: its start batch carries no plan expiry', async () => {
+  it('a plan-less dead letter re-dispatches without a plan bound: its start batch carries the retention\'s end alone', async () => {
     let notAfter: number | undefined;
     const f = fixture({
       wrap: (memory) =>
@@ -1094,11 +1094,12 @@ describe('re-dispatching a dead letter', () => {
         }),
     });
     const { holdId } = await f.deadLetter({ tool: 'sync_ledger' });
+    const until = (await f.record(holdId)).deadLetterUntil;
     f.advance(2 * DAY);
     delete f.behave.sync_ledger;
     expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
     await f.settled();
-    expect(notAfter).toBe(Number.MAX_SAFE_INTEGER);
+    expect(notAfter).toBe(until);
     expect((await f.record(holdId)).status).toBe('completed');
   });
 
@@ -1191,7 +1192,7 @@ describe('retention and the sweep', () => {
     expect(f.calls.length + restarted.calls.length).toBe(runs);
   });
 
-  it('RD-9: after 7 days unsettled the request and salts are deleted, the hold stays an uncertain tombstone that can still be settled, a re-dispatch gets request_deleted; a rotated request key stays usable until then; the self-action check still holds; a re-dispatch\'s notAfter is the plan\'s expiry alone', async () => {
+  it('RD-9: after 7 days unsettled the request and salts are deleted, the hold stays an uncertain tombstone that can still be settled, a re-dispatch gets request_deleted; a rotated request key stays usable until then; the self-action check still holds; a re-dispatch\'s notAfter is the plan\'s expiry when that is the earlier', async () => {
     let notAfter: number | undefined;
     const f = fixture({
       wrap: (memory) =>
@@ -1206,7 +1207,7 @@ describe('retention and the sweep', () => {
     const old = f.keys.request.active;
     f.keys.request = ringOf(keyOf('req-2'), [old]);
     expect((await f.view(OPERATOR, holdId))!.idempotencyKey).toBe(view.idempotencyKey);
-    // The hold's own expiry passed, the plan's not: a re-dispatch runs, bound by the plan's expiry alone.
+    // The hold's own expiry passed, the plan's not: a re-dispatch runs, bound by the plan's expiry, the earlier of the two here.
     f.advance(2 * DAY);
     expect(f.now()).toBeGreaterThan(record.expiresAt);
     expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
@@ -1378,6 +1379,74 @@ describe('retention and the sweep', () => {
     expect(reads).toBe(2);
     expect(proof.calls).toHaveLength(asked);
   });
+
+  it.each([
+    ['at the end: nothing runs', 0],
+    ['a millisecond before the end: it runs', 1],
+  ])('over the file store, a start batch queued before the end and appended %s', async (_, early) => {
+    const home = await journalHome();
+    const table = lockTable();
+    const other = table.provider();
+    const own = table.provider();
+    let waiting = (): void => undefined;
+    const rulebook = { ...J_RULEBOOK, tools: { ...J_RULEBOOK.tools, issue_refund: { ...J_RULEBOOK.tools.issue_refund!, deadLetter: { role: 'ops', retentionDays: 1 } } } };
+    const g = await startGate(home, {
+      keys: { content: jring(jkey('c1')), principal: jring(jkey('p1')), request: jring(jkey('r1')) },
+      rulebook,
+      store: {
+        locks: {
+          ...own,
+          tryExclusive: (name) => {
+            const got = own.tryExclusive(name);
+            if (name === 'write' && !got) waiting();
+            return got;
+          },
+        },
+      },
+    });
+    try {
+      g.hang('issue_refund');
+      const plan = json(await g.call(ALICE, 'declare_intent', { goal: 'run it', tools: ['issue_refund'], expires_in_seconds: 3 * 86_400 }));
+      const holdId = await g.held('issue_refund', { invoice_id: 'inv-7', amount: 12_345, plan_handle: plan.plan_handle });
+      await g.decide(BOB, holdId);
+      await vi.waitFor(async () => expect((await g.record(holdId))!.status).toBe('uncertain'), { timeout: 5_000 });
+      await g.settled();
+      const state = async (): Promise<unknown[]> => {
+        const out: unknown[] = [];
+        for (const prefix of ['hold/', 'plan/', 'op/', 'usage/', 'rolling/', 'hold-action/', 'hold-request/']) {
+          for await (const [key, entry] of g.store.scan(prefix)) out.push([key, entry.value]);
+        }
+        return out;
+      };
+      const until = (await g.record(holdId))!.deadLetterUntil!;
+      g.advance(until - 1 - home.clock.t);
+      const before = await state();
+      const runs = g.calls.length;
+      // Another copy holds the write lock: the start batch is queued and waits for it.
+      await vi.waitFor(() => expect(other.tryExclusive('write')).toBe(true));
+      const queued = new Promise<void>((resolve) => (waiting = resolve));
+      const answer = g.act(J_OPS, holdId, { action: 'redispatch' });
+      await queued;
+      g.advance(1 - early);
+      other.release('write');
+      if (early === 0) {
+        expect(await answer).toEqual({ ok: false, reason: 'request_deleted' });
+        await g.settled();
+        expect(g.calls).toHaveLength(runs);
+        // Still the dead letter it was, with the usage it had.
+        expect(await state()).toEqual(before);
+      } else {
+        expect(await answer).toMatchObject({ ok: true, status: 'executing' });
+        await g.settled();
+        expect(g.calls).toHaveLength(runs + 1);
+        expect((await g.record(holdId))!.executions).toHaveLength(2);
+      }
+    } finally {
+      g.release();
+      await g.close();
+      await rm(home.root, { recursive: true, force: true });
+    }
+  }, SLOW_TEST_TIMEOUT);
 
   it('carry: a dead letter\'s operation outlives it: kept with a 10-day retention past the old 7-day record retention, settled then, and deleted with the hold\'s tombstone, its action log too', async () => {
     const proof = testProofVerifier('confirm');
