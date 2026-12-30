@@ -1488,7 +1488,7 @@ async function swept(f: ReturnType<typeof fixture>, tool: 'issue_refund' | 'expo
   const handle = tool === 'issue_refund' ? await f.planHandle() : await f.planHandle(['export_customers']);
   const holdId = tool === 'issue_refund' ? await f.held(tool, REFUND(handle)) : await f.held(tool, { segment: 'all', plan_handle: handle });
   expect(await f.decide(tool === 'issue_refund' ? BOB : CAROL, holdId)).toEqual({ ok: true, status: 'executing' });
-  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, principalKey: () => f.principal, requestKey: () => f.request, now: () => f.now() });
   f.advance(timeoutMs + RUN_DEADLINE_MARGIN_MS);
   expect((await holds.sweep()).uncertain).toBe(1);
   expect((await f.record(holdId)).executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'copy_died' });

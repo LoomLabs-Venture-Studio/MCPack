@@ -2202,9 +2202,11 @@ describe('an operator action the journal can not take answers journal_unavailabl
   it.each([
     ['record_too_large', true],
     ['batch_too_large', true],
+    ['record_invalid', true],
     ['record_too_large', false],
     ['batch_too_large', false],
-  ] as const)('%s (operation kept: %s): a settlement the journal refuses for its size is tried once, answered record_too_large (413) and recorded; the operator is told', async (cause, kept) => {
+    ['record_invalid', false],
+  ] as const)('%s (operation kept: %s): a settlement the journal refuses for what is in it is tried once and the operator told; a size is answered record_too_large (413) and recorded, an invalid record is an error (503)', async (cause, kept) => {
     let tried = 0;
     const f = fixture({
       wrap: (memory) =>
@@ -2221,11 +2223,13 @@ describe('an operator action the journal can not take answers journal_unavailabl
     armed.on = true;
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'record_too_large' });
+      const answer = f.act(OPERATOR, holdId, { action: 'settle_done' });
+      if (cause === 'record_invalid') await expect(answer).rejects.toThrow('MCPack: the action could not be recorded: the state store refused it.');
+      else expect(await answer).toEqual({ ok: false, reason: 'record_too_large' });
       expect(tried).toBe(1);
       expect(warn.mock.calls).toEqual([[`MCPack: a dead letter of "issue_refund" can't be settled: the journal refuses the record (${cause}). Trying again doesn't help.`]]);
-      expect(await f.fresh('dead_letter')).toEqual([expect.objectContaining({ outcome: 'deny', rulesFired: ['record_too_large'], holdId })]);
-      expect((await route(f, holdId, { action: 'settle_done' })).status).toBe(413);
+      expect(await f.fresh('dead_letter')).toEqual(cause === 'record_invalid' ? [] : [expect.objectContaining({ outcome: 'deny', rulesFired: ['record_too_large'], holdId })]);
+      expect((await route(f, holdId, { action: 'settle_done' })).status).toBe(cause === 'record_invalid' ? 503 : 413);
     } finally {
       warn.mockRestore();
     }

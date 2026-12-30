@@ -69,7 +69,7 @@ import { isUsablePrincipal, principalAtEntry } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { releaseHold } from '../plans/admission.js';
 import type { UserAdmission } from '../plans/admission.js';
-import { admissionKeyOfPerson, planHoldEvent, principalDigest } from '../plans/plan-store.js';
+import { admissionKeyOfPerson, planHoldEvent, principalDigest, recordedCaller } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import { decisionUnavailable, rejectionConflict } from '../evidence/buffer.js';
@@ -316,12 +316,11 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       phase: 'approval',
       decisionId,
       // The hold's caller and role; for an attempt on no known hold, the approver's own pseudonym and no role.
-      principalKey: subject?.principalKey ?? principalDigest(holds.principalKey(), approver),
+      ...(subject === undefined ? { principalKey: principalDigest(holds.principalKey(), approver), rulesFired: rules } : recordedCaller(holds.principalKey(), subject.principalKey, rules)),
       role: subject?.role ?? null,
       ...(subject === undefined ? { tool: '' } : toolRefOf(ring, subject.tool)),
       argHash: subject?.contentHash ?? null,
       outcome,
-      rulesFired: [...rules],
       planId: subject?.planId ?? null,
       holdId: hold === undefined ? null : holdId,
       policyHash: subject?.policyHash ?? UNCHAINED,
@@ -498,12 +497,11 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
           ts: now,
           phase: 'completed',
           decisionId,
-          principalKey: record.principalKey,
+          ...recordedCaller(holds.principalKey(), record.principalKey, finalRules(verdict)),
           role: record.callerRole ?? null,
           ...toolRefOf(ring, record.tool),
           argHash: record.contentHash,
           outcome: 'deny',
-          rulesFired: finalRules(verdict),
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,

@@ -67,7 +67,7 @@ import { ephemeralKeyRing, retiredRing } from '../keys/provider.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
-import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
+import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest, recordedCaller } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
 import { buildCallerEvidence, buildHoldEvent, evidenceKey, toolRefOf, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, ReadOptions, StateStore } from '../state/store.js';
@@ -1032,12 +1032,11 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       phase,
       decisionId: `${decisionId}.${phase}`,
       // The hold keeps the caller's keyed digest and role, as every evidence record about it carries them.
-      principalKey: record.principalKey,
+      ...recordedCaller(principalKey(), record.principalKey, [rule, ...also]),
       role: record.callerRole ?? null,
       ...toolRefOf(opts.contentKey(), record.tool),
       argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
-      rulesFired: [rule, ...also],
       planId: record.planId,
       holdId,
       policyHash: record.policyHash,
@@ -1234,12 +1233,11 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           ts: now,
           phase: 'expired',
           decisionId: `${decisionId}.expired`,
-          principalKey: record.principalKey,
+          ...recordedCaller(principalKey(), record.principalKey, [reason === undefined ? 'hold.expired' : reason === 'legacy' ? 'plan.legacy' : 'plan.upstream_changed']),
           role: record.callerRole ?? null,
           tool: record.tool,
           argHash: fittingArgHash(opts.contentKey(), record.contentHash, DEFAULT_HASH_ALG),
           outcome: 'deny',
-          rulesFired: [reason === undefined ? 'hold.expired' : reason === 'legacy' ? 'plan.legacy' : 'plan.upstream_changed'],
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,

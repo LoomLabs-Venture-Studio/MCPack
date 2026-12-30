@@ -88,12 +88,11 @@ import type {
 } from '../holds/hold-store.js';
 import { isUsablePrincipal, principalAtEntry } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import { planKeyOf, requesterOf } from '../plans/plan-store.js';
+import { planKeyOf, recordedCaller, requesterOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import { decisionUnavailable, refusedForGood, rejectionConflict } from '../evidence/buffer.js';
 import type { RefusedForGood } from '../evidence/buffer.js';
-import { parseKeyedDigest } from '../journal/format.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
@@ -244,13 +243,9 @@ export const DEAD_LETTER_PAGE_MAX = 100;
 /** Compare-and-set passes of one action before it gives up, as for a decision. */
 export const DEAD_LETTER_ATTEMPTS = 128;
 
-/**
- * The operator line of a settlement the journal refuses for what is in it. `replacedKey`: the principal key the hold
- * names its caller under, when that is no longer the active one, which is then why.
- */
-export function settleRefusedLine(tool: string, conflict: RefusedForGood, replacedKey?: string): string {
-  const why = replacedKey === undefined ? '' : `: it names the caller under the principal key "${replacedKey}", which has been replaced`;
-  return `MCPack: a dead letter of ${jsonForDisplay(tool)} can't be settled: the journal refuses the record (${conflict})${why}. Trying again doesn't help.`;
+/** The operator line of a settlement the journal refuses for what is in it. */
+export function settleRefusedLine(tool: string, conflict: RefusedForGood): string {
+  return `MCPack: a dead letter of ${jsonForDisplay(tool)} can't be settled: the journal refuses the record (${conflict}). Trying again doesn't help.`;
 }
 
 /** The answer when the journal can't take an action (D9, a newer generation, an unresolved commit): the hold is unchanged. */
@@ -629,13 +624,12 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       phase: 'dead_letter',
       decisionId: ctx.decisionId,
       // The hold's caller and role as stored with it (board Q6a); for an action on no known dead letter, the operator's own pseudonym and no role.
-      principalKey: record?.principalKey ?? approval.approverKey,
+      ...(record === undefined ? { principalKey: approval.approverKey, rulesFired: rules } : recordedCaller(holds.principalKey(), record.principalKey, rules)),
       role: record?.callerRole ?? null,
       ...(record === undefined ? { tool: '' } : toolRefOf(ctx.ring, record.tool)),
       // 19-15: a dead letter carried across a content-key switch names no argument hash in evidence (ADR-004 decision 9).
       argHash: record === undefined ? null : fittingArgHash(ctx.ring, record.contentHash, DEFAULT_HASH_ALG),
       outcome,
-      rulesFired: [...rules],
       planId: record?.planId ?? null,
       holdId: record === undefined ? null : ctx.holdId,
       policyHash: record?.policyHash ?? UNCHAINED,
@@ -724,9 +718,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
    * operator line. No refusal says that a record is invalid, so that one is an error, as for any batch the store refuses.
    */
   const cantSettle = async (ctx: Context & { readonly read: DeadHold }, conflict: RefusedForGood): Promise<DeadLetterActionResponse> => {
-    const { tool, principalKey } = ctx.read.record;
-    const named = parseKeyedDigest(principalKey)?.keyId;
-    console.warn(settleRefusedLine(tool, conflict, conflict === 'record_invalid' && named !== holds.principalKey().active.id ? named : undefined));
+    console.warn(settleRefusedLine(ctx.read.record.tool, conflict));
     if (conflict === 'record_invalid') throw new Error('MCPack: the action could not be recorded: the state store refused it.');
     return refused('record_too_large', 'record_too_large', ctx);
   };
