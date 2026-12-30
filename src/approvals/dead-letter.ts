@@ -128,7 +128,7 @@ export interface ExecutionRecord {
   /** Present when the outcome is or was `uncertain`. */
   readonly errorClass?: ExecutionErrorClass;
   readonly finishedAt?: number;
-  /** The run never left the gate, so it can't have happened: MCPack couldn't reach or verify the tool server. HTTP upstreams only. */
+  /** The run never left the gate, so it can't have happened: MCPack couldn't reach or verify the tool server. Proxy mode only, but for a run whose start was recorded too late. */
   readonly notSent?: true;
   /** The HTTP status the tool server answered with instead of a result; the run may have happened. HTTP upstreams only. */
   readonly httpStatus?: number;

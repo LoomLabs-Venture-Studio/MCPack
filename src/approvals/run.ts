@@ -81,7 +81,7 @@
  * | a result | `completed`, stored | `completed`, stored |
  * | a tool error result | `failed`, stored, usage released | `uncertain` (`tool_error`), stored for the operator, a dead letter |
  * | no answer in the handler timeout | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`handler_timeout`), still reserved, a dead letter |
- * | never sent: an HTTP upstream's call that didn't leave the gate (21B, `isNotSent`), or a start batch that landed late | `failed` with `notSent`, usage released; the hold follows the run before it | the same: no dead letter for this run |
+ * | never sent: a proxy upstream's call that didn't leave the gate (21B, `isNotSent`), or a start batch that landed late | `failed` with `notSent`, usage released; the hold follows the run before it | the same: no dead letter for this run |
  * | no answer at all: the connection to the tool lost mid-call, or another failure MCPack made itself (20-FIX-3, `isNoAnswer`) | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`lost_reply`), still reserved, a dead letter |
  *
  * A result that comes after the timeout settles that execution through the
@@ -99,7 +99,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { httpStatusOf, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS } from '../backend.js';
+import { httpStatusOf, isNoAnswer, isNotSent, isWithheld, NOT_SENT_WORDS, STOPPED_RUN_TEXT } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import type { GateMode, Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
@@ -536,7 +536,15 @@ export function createRunner(opts: RunnerOptions): Runner {
     const answered = (settlement.kind === 'result' || settlement.kind === 'late') && !isNoAnswer(settlement.result);
     const reason = settlement.kind === 'result' ? isNotSent(settlement.result) : undefined;
     const startedLate = settlement.kind === 'started_late';
-    const unsent = startedLate ? STARTED_LATE_WORDS : reason === undefined ? undefined : NOT_SENT_WORDS[reason];
+    const notRun = (words: string): string =>
+      `Not run: ${words}. Nothing was sent, and its usage was given back. This approval is used up: call the tool again to ask for a new one.`;
+    const unsent = startedLate
+      ? notRun(STARTED_LATE_WORDS)
+      : reason === undefined
+        ? undefined
+        : reason === 'stopped'
+          ? STOPPED_RUN_TEXT
+          : notRun(NOT_SENT_WORDS[reason]);
     const httpStatus = settlement.kind === 'result' ? httpStatusOf(settlement.result) : undefined;
     if (answered) {
       result = settlement.result;
@@ -553,8 +561,7 @@ export function createRunner(opts: RunnerOptions): Runner {
       // only for a hold with no other run, in the batch that gives the usage back.
       outcome = 'failed';
       usage = 'release';
-      const text = `Not run: ${unsent}. Nothing was sent, and its usage was given back. This approval is used up: call the tool again to ask for a new one.`;
-      result = { content: [{ type: 'text', text: `${text} (decision ${run.decisionId})` }], isError: true };
+      result = { content: [{ type: 'text', text: `${unsent} (decision ${run.decisionId})` }], isError: true };
     } else if (none) {
       // A read that never answered changed nothing: failed, released, never a dead letter (GN-4).
       outcome = 'failed';

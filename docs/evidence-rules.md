@@ -310,7 +310,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 
 | Rule ID | Records | Meaning |
 |---|---|---|
-| `call.not_sent` | `completed`; `uncertain` | The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it (HTTP upstreams only). On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. With `journal.durable_timeout`, for any upstream: a run on approval that was never started, because its approval reached the disk too late. |
+| `call.not_sent` | `completed`; `uncertain` | The call never left the gate: MCPack couldn't reach or verify the tool server, or couldn't open a session with it (proxy mode). On an `uncertain` record, this attempt wasn't sent but an earlier one may have been. With `journal.durable_timeout`, for any upstream: a run on approval that was never started, because its approval reached the disk too late. |
 | `call_tool.shape` | `denied` | A `call_tool` call's arguments aren't a string `name` and, optionally, an object `arguments`. The record names the tool `call_tool`. |
 | `caller.check_unavailable` | `approval`, `dead_letter` | A run on approval wasn't started: the caller-status hook threw, answered neither true nor false, or didn't answer in time (5 s by default). The hold stays as it was. |
 | `caller.inactive` | `completed`, `dead_letter` (deny) | A run on approval was refused: the caller-status hook says the caller is no longer active. With `hold.caller_inactive`. |

@@ -330,7 +330,7 @@ describe('HU-O4: a call that was never sent', () => {
     }
   });
 
-  it("HU-O4: a stdio upstream that stops keeps today's outcomes, texts and records", async () => {
+  it("HU-O4: a connection that the client lost says nothing of what was sent: unknown, with its own texts and records", async () => {
     const f = await fixture();
     const stopped = new Error('Connection closed');
     expect(plain(await f.direct('once', stopped))).toBe(QUOTA_TEXTS.uncertain);

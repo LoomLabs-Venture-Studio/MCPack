@@ -13,6 +13,7 @@ import { describeValue } from './roles.js';
 import { UpstreamNotSentError, UpstreamUnknownError } from './transport/upstream-http.js';
 import type { NotSentReason } from './transport/upstream-http.js';
 import { WITHHELD_TEXT, withheldBy } from './transport/upstream-secrets.js';
+import { UpstreamGoneError } from './transport/upstream-stdio.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
@@ -343,18 +344,21 @@ export function isNoAnswer(result: CallToolResult): boolean {
   return NO_ANSWER.has(result);
 }
 
-/** Which of an HTTP upstream's failures were never sent, and the HTTP status others came with. Every one is in {@link NO_ANSWER} too. */
-const NOT_SENT = new WeakMap<CallToolResult, NotSentReason>();
+/** Why a call never left the gate: the HTTP transport's reason, or `stopped`: the stdio server had gone (21D). */
+export type NotSentCause = NotSentReason | 'stopped';
+
+/** Which of a proxy upstream's failures were never sent, and the HTTP status others came with. Every one is in {@link NO_ANSWER} too. */
+const NOT_SENT = new WeakMap<CallToolResult, NotSentCause>();
 const HTTP_STATUS = new WeakMap<CallToolResult, number>();
 
 /**
- * Why this attempt never left the gate, for a failure an HTTP upstream's transport made before it wrote a byte (21B
- * contracts draft 3.4); undefined for any other result. Never set once the gate's own signal has aborted, and never by
- * stdio or wrap mode. It says nothing about an earlier attempt of the same operation.
+ * Why this attempt never left the gate, for a failure MCPack's own transport to a proxy upstream made before it wrote a
+ * byte (21B contracts draft 3.4; stdio: {@link stoppedFailure}); undefined for any other result. Never set once the
+ * gate's own signal has aborted, and never by wrap mode. It says nothing about an earlier attempt of the same operation.
  *
  * @since v2.0 (Phase 21)
  */
-export function isNotSent(result: CallToolResult): NotSentReason | undefined {
+export function isNotSent(result: CallToolResult): NotSentCause | undefined {
   return NOT_SENT.get(result);
 }
 
@@ -384,6 +388,28 @@ export const NOT_SENT_WORDS: Readonly<Record<NotSentReason, string>> = Object.fr
   session: 'the tool server did not open a new session',
   tools_changed: "the tool server's tools have changed, and its operator must review them",
 });
+
+/** What the agent reads for a call after its stdio server had gone (21D). A restart is the only way back. */
+export const stoppedText = (name: string): string =>
+  `Tool "${name}" failed: its tool server has stopped, so nothing was sent to it. It is unavailable until the gate restarts; tell the operator.`;
+
+/** The same for a run on approval. */
+export const STOPPED_RUN_TEXT =
+  'This call did not run: its tool server had stopped, so nothing was sent to it. The approval is used up. Ask again once the gate has been restarted.';
+
+/**
+ * The marked failure for a call that a stdio upstream never got, because it had gone. Made only from the transport's own
+ * word: its state asked before the SDK is (`UpstreamStdioTransport.gone`), or its {@link UpstreamGoneError}. A
+ * failed write, the SDK's "Not connected" and an exit without an answer are never this: the server may have acted.
+ *
+ * @since v2.0 (Phase 21)
+ */
+export function stoppedFailure(name: string): CallToolResult {
+  const failure: CallToolResult = { content: [{ type: 'text', text: stoppedText(name) }], isError: true };
+  NO_ANSWER.add(failure);
+  NOT_SENT.set(failure, 'stopped');
+  return failure;
+}
 
 /** The words for a call the server answered with an HTTP status. */
 export const httpStatusWords = (status: number): string => `the tool server answered HTTP ${status} instead of a result`;
@@ -495,6 +521,15 @@ function isInvalidResultRejection(error: unknown): boolean {
 function isUpstreamAnswer(error: unknown): boolean {
   try {
     return ProtocolError.isInstance(error) || (SdkError.isInstance(error) && error.code === SdkErrorCode.InvalidResult);
+  } catch {
+    return false;
+  }
+}
+
+/** True for the stdio transport's refusal to write a message, by its class only. Read without trusting the value. */
+function isNeverWritten(error: unknown): boolean {
+  try {
+    return error instanceof UpstreamGoneError;
   } catch {
     return false;
   }
@@ -766,6 +801,8 @@ function joinWords(words: readonly string[]): string {
  *    that isn't valid, and the gate's signal hadn't aborted. An HTTP
  *    upstream's failure has MCPack's own words, and is also marked with why
  *    it wasn't sent ({@link isNotSent}) or its status ({@link httpStatusOf}).
+ *    So has a call that MCPack's stdio transport refused to write
+ *    ({@link stoppedFailure}).
  *    An answer its transport withheld becomes the fixed text, marked
  *    {@link isWithheld}.
  *
@@ -844,6 +881,7 @@ export async function connectClientBackend(
             return text;
           }
           if (isInvalidResultRejection(error)) return invalidResult(name);
+          if (isNeverWritten(error) && !ctx.signal.aborted) return stoppedFailure(name);
           const unanswered = httpUpstreamFailure(name, error, ctx.signal.aborted);
           if (unanswered !== undefined) return unanswered;
           const failure = toolFailure(name, error);

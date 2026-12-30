@@ -1058,9 +1058,9 @@ A run's tool may answer after its execution was marked `uncertain` (its own hand
 
 **What is no answer.** A handler timeout and a lost reply are not results, and the rules below drop them. MCPack's own failures are never recorded as the tool's answer:
 - **Its own abort.** At a handler timeout, wrap and proxy mode cancel the request upstream. In build mode, a handler that throws exactly `ctx.signal.reason`, the gate's own abort, gives no answer; an error of its own is still its answer.
-- **A lost connection** (wrap and proxy mode): the wrapped server closes, the proxy upstream exits, or a call is made after the connection is gone. A run on approval that loses its connection before its timeout becomes a dead letter with `errorClass` `lost_reply` and nothing stored; a `sideEffects: 'none'` tool's run fails.
+- **A lost connection** (wrap and proxy mode): the wrapped server closes, or the proxy upstream exits during the call. A call made after a stdio upstream has gone is never sent (below). A run on approval that loses its connection before its timeout becomes a dead letter with `errorClass` `lost_reply` and nothing stored; a `sideEffects: 'none'` tool's run fails.
 - **An HTTP status** (HTTP upstreams): the tool server answered the call with an HTTP refusal, or with nothing usable. MCPack can't prove that nothing happened, so it is a lost reply too, for every status. The execution's `httpStatus` keeps the status for the operator; the server's text is dropped.
-- **Never sent** (HTTP upstreams): MCPack couldn't reach or verify the tool server, or couldn't open a session with it, so the call never left the gate. That is certain, and settled on its own (below).
+- **Never sent** (proxy mode): MCPack couldn't reach or verify the tool server, or couldn't open a session with it, so the call never left the gate. That is certain, and settled on its own (below).
 - **What the upstream sent itself is its answer,** as a build-mode handler's own throw is: a JSON-RPC error, an `isError` result, or a result that isn't valid.
 
 **A run that was never sent.** Its execution is `failed` with `notSent: true`, whatever the tool's `sideEffects`, and its own usage is released in the same batch; there is no dead letter for it. The same goes for a run whose start batch reached the disk after its decision was answered `journal_unavailable`: it is never started, on any upstream (2026-12-28; PR #52). The hold follows its **deciding execution**, the last one without `notSent`. "The hold's latest execution" means that one everywhere below, and for `redispatch`.
@@ -1583,7 +1583,7 @@ The rules for those late results are §6.3.
 
 **A direct call with no answer.** A direct call of a tool with a rulebook entry that ends with no answer of the tool's own (§6.3, "What is no answer") is never recorded as answered. A tool with side effects gets an `uncertain` record, its usage stays reserved, and a retry of the operation gets the uncertain answer and runs nothing: `quota.uncertain_timeout` at its handler timeout, and `quota.uncertain_error` for a lost connection or a caller's cancellation the tool didn't answer (in wrap and proxy mode, or a build-mode handler rethrowing the abort). A `sideEffects: 'none'` tool's call is denied on its `completed` record and its usage released (`quota.failed_timeout`, `quota.failed_error`). A call an HTTP upstream answered with an HTTP status is recorded the same way. A cancellation before dispatch is recorded the same way, because MCPack can't tell it from a request in flight.
 
-**A call that was never sent** (HTTP upstreams; §6.3). `call.not_sent` among a record's rules is what says so, and MCPack writes it for no other reason. A run whose start landed too late (§6.3) has it on any upstream, with `journal.durable_timeout` as one more rule, at no fixed place in the list (2026-12-28; PR #52). None of these records has `toolError`.
+**A call that was never sent** (proxy mode; §6.3). `call.not_sent` among a record's rules is what says so, and MCPack writes it for no other reason. A run whose start landed too late (§6.3) has it on any upstream, with `journal.durable_timeout` as one more rule, at no fixed place in the list (2026-12-28; PR #52). None of these records has `toolError`.
 - **A direct call with a rulebook entry:** `completed`, `deny`, with `quota.failed_not_sent` and `call.not_sent`. Its usage is released, whatever the tool's `sideEffects`.
 - **A later attempt of an uncertain operation:** `uncertain`, `allow`, with `quota.uncertain_error` and `call.not_sent`. An earlier attempt may have been sent, so the usage stays reserved.
 - **A run on approval:** `completed`, `allow`, with `hold.failed` and `call.not_sent`.
@@ -1923,9 +1923,51 @@ Unknown configuration keys are refused at startup.
 
 ### 13.1 `handle.metrics()` **[PUBLIC, STABLE]**
 
-`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20, and `upstream` in Phase 21; `v` stays `1`:
+`MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20, and `upstreams` in Phase 21; `v` stays `1`:
 
-`upstream` is `null` except for a proxy gate with an HTTP upstream. There it holds counts since this copy started: `answered` (calls with the tool's own answer, a withheld one included), `refused` (an HTTP status from 400 to 499), `notSent`, `unknown` (every other call without an answer), `sessions` (opened, the first included) and `withheld` (messages that repeated a credential or the session ID). The first four count each `tools/call` once; a call the gate cancelled is `unknown` if it was sent and `notSent` if not.
+`upstreams` holds each tool server of a proxy gate, stdio and HTTP, under its ID:
+
+<!-- contract: MCPackMetrics members: upstreams -->
+```ts
+interface MCPackMetrics {
+  /**
+   * Proxy mode: each tool server under its ID; `{}` without one. Look an ID up with `Object.hasOwn`. Counts since this
+   * copy started; `answered`, `refused`, `notSent` and `unknown` count `tools/call` requests, each once.
+   * @since v2.0 (Phase 21)
+   */
+  readonly upstreams: Readonly<
+    Record<
+      string,
+      {
+        readonly transport: 'stdio' | 'http';
+        /**
+         * An open union: readers ignore a value they don't know. `exited` (stdio): it exited or no longer takes calls, and
+         * stays so until a restart. `unreachable` (HTTP): what MCPack last sent couldn't be delivered, or no session could
+         * be opened; the next call tries again, and `state` can stay so until a call sent after that has ended. `changed`
+         * (HTTP): it lists other tools than at startup; no call is sent until a restart. A server that refuses MCPack's
+         * credential is `serving`, also while a session is opened: `refused` counts calls answered with a status from 400
+         * to 499, and calls that found no session are `notSent`.
+         */
+        readonly state: 'serving' | 'unreachable' | 'changed' | 'exited' | (string & {});
+        /** Calls with the tool's own answer, an error or a withheld one included. */
+        readonly answered: number;
+        /** HTTP: calls answered with a status from 400 to 499. Always 0 for stdio. */
+        readonly refused: number;
+        /** Calls that never left the gate. HTTP: also one the gate cancelled before it was sent. Stdio: the calls made after the server had gone. */
+        readonly notSent: number;
+        /** Every other call: it may have run. Stdio: also every call the gate cancelled or timed out. */
+        readonly unknown: number;
+        /** HTTP: sessions opened, the first included. Always 0 for stdio. */
+        readonly sessions: number;
+        /** HTTP: messages that repeated a credential or the session ID. Always 0 for stdio. */
+        readonly withheld: number;
+      }
+    >
+  >;
+}
+```
+
+For an HTTP upstream a call the gate cancelled is `unknown` if it was sent and `notSent` if not. For a stdio upstream such a call is always `unknown`, as its evidence record says.
 
 <!-- contract: MCPackMetrics members: clock.recordsLost duties -->
 ```ts
