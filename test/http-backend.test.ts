@@ -66,9 +66,9 @@ vi.mock('../src/manifest/fingerprint.js', async (importOriginal) => {
   };
 });
 
-/** The stdio route and binding digests as `main` made them (563672f), for these keys and values. */
+/** The routes digest, of the list whose one entry is the stdio form, and the binding digest as `main` made it (563672f), for these keys and values. */
 const STDIO_GOLDEN = [
-  'hmac-sha384:content-1:ff8aaae7a37eafbb3f55509f7bf03671c21dbbe911db3a98aa566341c030a747e48d4bebed95b8725855ab1c0d249509',
+  'hmac-sha384:content-1:2a59403c2d3faa3f15aa8596a7ad338536bc5511016d6070e5fa4cd111a964b27855503e94d50252ddca5dc498b15ef2',
   'hmac-sha384:content-1:a31d1b6bd169924cd3f730ba8d4a9b509f53c14d1e8ab4e429244b59d956596bdc0f6ad1f8d2919e5bf25e4041947294',
 ];
 
@@ -586,14 +586,14 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
       idleTimeoutMs: 5_000,
     };
     expect(fingerprintInput(assembled, KEYS as never, options).routes).toEqual(
-      digest('mcpack-fingerprint-route-v1', Buffer.from(canonicalise(expected), 'utf8')),
+      digest('mcpack-fingerprint-route-v1', Buffer.from(canonicalise([expected]), 'utf8')),
     );
     const sorted = { ...route, headers: [...route.headers].reverse(), secretHeaders: [...route.secretHeaders].reverse() };
     const binding = (value: typeof route) => upstreamBinding([{ upstream: 'remote', route: value }], [], KEYS as never, options).of(['remote.ok']);
     expect(binding(sorted)).toEqual(binding(route));
   });
 
-  it("the stdio route's fingerprint is unchanged, against a stored value, and so is the server's own digest inside the binding", () => {
+  it("the stdio route, a list of one, and the server's own digest inside the binding are unchanged, against stored values", () => {
     const source = {
       upstream: 'local',
       route: { command: '/usr/bin/node', args: ['server.js'], env: ['TOKEN_NAME'], cwd: '/srv' },
