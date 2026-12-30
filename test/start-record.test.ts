@@ -13,6 +13,7 @@ import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { StartEvidence } from '../src/contracts.js';
 import { declarationCheck, DECLARATION_DETAIL, notConfirmedDetail } from '../src/enforce/checks/declaration.js';
 import { DECLARATION_NAMES, readEnforceConfig } from '../src/enforce/config.js';
+import { deepenConfig } from '../src/enforce/snapshot.js';
 import { enforceFailText, stdioServerLine } from '../src/enforce/report.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, readPosition } from '../src/evidence/drain.js';
@@ -158,7 +159,7 @@ const refusal = (run: Promise<unknown>): Promise<string> => run.then(() => 'noth
 
 describe('GW-E1: enforce mode starts a tool server itself only with the operator\'s confirmation', () => {
   const DETAIL =
-    'config.enforce.declaration.stdioServersTrustedAsGate isn\'t true, and MCPack would start tool server "files" as its own user: ' +
+    'config.enforce.declaration.stdioServersTrustedAsGate isn\'t true, and MCPack would start tool server "files" as the gate\'s own user: ' +
     'it could read every key and credential, approve calls and change the record. ' +
     "Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself";
 
@@ -181,7 +182,7 @@ describe('GW-E1: enforce mode starts a tool server itself only with the operator
     const gate = await startProxy({ allowAll: true, enforce: CONFIRMED, upstreams: [server.entry] } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO, evidenceIo: { log: (line) => void lines.push(line) } });
     await stop(gate);
     expect(server.starts()).toBe(1);
-    expect(lines.filter((line) => line.includes('as its own user'))).toEqual([]);
+    expect(lines.filter((line) => line.includes('as the gate\'s own user'))).toEqual([]);
   });
 
   const check = (declaration: object | undefined, upstreams?: unknown) =>
@@ -191,7 +192,7 @@ describe('GW-E1: enforce mode starts a tool server itself only with the operator
     const upstreams = [{ id: 'mail', transport: 'stdio' }, { id: 'web', transport: 'http' }, { id: 'billing', transport: 'stdio' }];
     const failed = check(five, upstreams);
     expect(failed).toEqual({ id: 'declaration', status: 'fail', detail: notConfirmedDetail(['billing', 'mail']) });
-    expect(failed.detail).toContain('would start tool servers "billing", "mail" as its own user: each could read every key and credential');
+    expect(failed.detail).toContain('would start tool servers "billing", "mail" as the gate\'s own user: each could read every key and credential');
     expect(check(CONFIRMED.declaration, upstreams)).toMatchObject({ status: 'pass' });
     // With another statement missing too, the one refusal says both.
     expect(check({}, upstreams).detail).toBe(`${DECLARATION_DETAIL.notTrue}; ${notConfirmedDetail(['billing', 'mail'])}`);
@@ -214,12 +215,94 @@ describe('GW-E1: enforce mode starts a tool server itself only with the operator
       const message = await refusal(startProxy({ allowAll: true, upstreams: [entry] } as unknown as MCPackProxyConfig, { evidenceIo: { log: (line) => void lines.push(line) } }).then(stop));
       return { lines, message };
     };
-    const line = 'MCPack: this gate starts tool server "files" as its own user: it could read every key and credential, approve calls and change the record.';
+    const line = 'MCPack: this gate starts tool server "files" as the gate\'s own user: it could read every key and credential, approve calls and change the record.';
     expect(stdioServerLine('files')).toBe(line);
     expect((await run(stdioServer().entry)).lines.filter((l) => l === line)).toHaveLength(1);
     const early = await run(stdioServer('files', { secretFiles: { UPSTREAM_TOKEN: at('missing-token') } }).entry);
     expect(early).toEqual({ lines: [line], message: expect.stringContaining('secret file for UPSTREAM_TOKEN') as string });
-    expect((await run(await httpServer())).lines.filter((l) => l.includes('as its own user'))).toEqual([]);
+    expect((await run(await httpServer())).lines.filter((l) => l.includes('as the gate\'s own user'))).toEqual([]);
+  });
+});
+
+// ─── What the check, the record and the start see ──────────────────────────────
+
+/** `target` with a `transport` getter that answers 'stdio' first and 'http' afterwards, and how often it was read. */
+function flipping<T extends object>(target: T): { readonly entry: T; readonly reads: () => number } {
+  let reads = 0;
+  Object.defineProperty(target, 'transport', { enumerable: true, configurable: true, get: () => (++reads === 1 ? 'stdio' : 'http') });
+  return { entry: target, reads: () => reads };
+}
+const claimsMap = <T extends object>(target: T, handler: ProxyHandler<T> = {}): T => new Proxy(target, { ...handler, getPrototypeOf: () => Map.prototype });
+
+const DISGUISES: readonly (readonly [string, (entry: object) => { readonly entry: object; readonly reads: () => number }])[] = [
+  ['a Map', (entry) => flipping(Object.assign(new Map(), entry))],
+  ['an Error', (entry) => flipping(Object.assign(new Error('an entry'), entry))],
+  ['a byte array', (entry) => flipping(Object.assign(new Uint8Array(0), entry))],
+  [
+    'a Proxy that claims to be a Map',
+    (entry) => {
+      const { entry: target, reads } = flipping({ ...entry });
+      return { entry: claimsMap(target), reads };
+    },
+  ],
+];
+
+describe('an upstream entry is read once, whatever it claims to be: one value for the check, the line, the record and the start', () => {
+  it.each(DISGUISES)('%s whose transport changes: unconfirmed it is refused and nothing starts; confirmed it starts and is recorded as stdio', async (_name, disguise) => {
+    const server = stdioServer();
+    const d = deployment(await toolsOf(server.entry), 'files');
+    const before = server.starts();
+    const refused = disguise(server.entry);
+    expect(await refusal(d.proxy(refused.entry, { enforce: UNCONFIRMED }))).toContain('would start tool server "files"');
+    expect(refused.reads()).toBe(1);
+    expect(server.starts()).toBe(before);
+
+    const confirmed = disguise(server.entry);
+    await stop(await d.proxy(confirmed.entry, { enforce: CONFIRMED }));
+    expect(confirmed.reads()).toBe(1);
+    expect(server.starts()).toBe(before + 1);
+    expect((await startsOf(d.dir)).map((start) => start.stdioServers)).toEqual([['files']]);
+  });
+
+  it('args that is a Proxy over an array claiming to be a Map is copied, each key read once, and the server starts with those words', async () => {
+    const server = stdioServer();
+    const d = deployment(await toolsOf(server.entry), 'files');
+    const before = server.starts();
+    const reads = new Map<string, number>();
+    const args = claimsMap([...server.entry.args], {
+      get: (target, key) => {
+        reads.set(String(key), (reads.get(String(key)) ?? 0) + 1);
+        return Reflect.get(target, key) as unknown;
+      },
+    });
+    const { entry, reads: transportReads } = flipping({ ...server.entry, args });
+    await stop(await d.proxy(entry, { enforce: CONFIRMED }));
+    expect(Object.fromEntries(reads)).toEqual({ length: 1, '0': 1, '1': 1 });
+    expect(transportReads()).toBe(1);
+    expect(server.starts()).toBe(before + 1);
+    expect((await startsOf(d.dir)).map((start) => start.stdioServers)).toEqual([['files']]);
+  });
+
+  it('an entry that another key also holds is still copied by its own keys', () => {
+    const entry = { id: 'files', args: claimsMap(['a']) };
+    const copy = deepenConfig({ journal: { entry }, upstreams: [entry] }) as { upstreams: { args: unknown }[]; journal: { entry: unknown } };
+    expect(copy.upstreams[0]!.args).not.toBe(entry.args);
+    expect(Object.isFrozen(copy.upstreams[0]!.args)).toBe(true);
+    expect(copy.journal.entry).toBe(copy.upstreams[0]);
+  });
+
+  it('a polluted Object.prototype does not confirm', async () => {
+    const server = stdioServer();
+    const prototype = Object.prototype as { stdioServersTrustedAsGate?: boolean };
+    prototype.stdioServersTrustedAsGate = true;
+    try {
+      expect(await refusal(startProxy({ allowAll: true, enforce: UNCONFIRMED, upstreams: [server.entry] } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO }))).toContain(
+        'stdioServersTrustedAsGate isn\'t true',
+      );
+    } finally {
+      delete prototype.stdioServersTrustedAsGate;
+    }
+    expect(server.starts()).toBe(0);
   });
 });
 

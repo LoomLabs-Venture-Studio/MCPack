@@ -41,7 +41,7 @@ export function notConfirmedDetail(servers: readonly string[]): string {
   const one = servers.length === 1;
   return (
     `config.enforce.declaration.stdioServersTrustedAsGate isn't true, and MCPack would start tool server${one ? '' : 's'} ` +
-    `${servers.map((id) => JSON.stringify(id)).join(', ')} as its own user: ${one ? 'it' : 'each'} could read every key and credential, approve calls and change the record. ` +
+    `${servers.map((id) => JSON.stringify(id)).join(', ')} as the gate's own user: ${one ? 'it' : 'each'} could read every key and credential, approve calls and change the record. ` +
     `Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself`
   );
 }

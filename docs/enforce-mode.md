@@ -191,7 +191,7 @@ const { serveStdio } = await createMCPackProxy({
       startedOnlyThroughLauncher: true,
       toolsCannotActAsGateUser: true,
       approvalsFromElsewhere: true,
-      // This gate starts `billing` itself, as its own user: you trust that server like MCPack.
+      // This gate starts `billing` itself, as the gate's own user: you trust that server like MCPack.
       stdioServersTrustedAsGate: true,
     },
   },
@@ -273,7 +273,7 @@ The detail is fixed text. Operator paths are display-escaped, and no secret or e
 | `sudo` | `<file>:<line> lets another user run something other than the launcher with no arguments as the gate's user` / `<file>:<line> can't be judged` / `<file>:<line> includes <path>, which doesn't exist` / `<file>:<line> grants an administrator's right` (`declared`) / `<path> can't be read` (`unreadable`) / `/etc/nsswitch.conf:<line> names a sudoers source other than files` (`unreadable`) / `/etc/sudo.conf:<line> names a sudo policy other than /etc/sudoers` (`unreadable`) / `/etc/sudo.conf:<line> developer_mode lets sudo load plugins root doesn't own` |
 | `wsl` | `this is WSL, and config.enforce.declaration.windowsSideTrusted isn't true` / `/proc can't be read` / `/run/WSL can't be examined` |
 | `developer_approver` | `config.developerApprover is set; the developer approver is a same-user convenience` |
-| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` / `config.enforce.declaration.stdioServersTrustedAsGate isn't true, and MCPack would start tool server "<id>" as its own user: it could read every key and credential, approve calls and change the record. Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself` |
+| `declaration` | `config.enforce isn't given` / `not every statement of config.enforce.declaration is true` / `config.enforce.declaration.stdioServersTrustedAsGate isn't true, and MCPack would start tool server "<id>" as the gate's own user: it could read every key and credential, approve calls and change the record. Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself` |
 
 **When an upstream's argument names a path that doesn't exist yet,** MCPack judges the [nearest existing directory](#a-proxy-upstreams-launch), and a failure found there, or in a directory or link above it, names the argument. `upstream` has its own text, in the table. `owner` and `mode` add this after their `belongs to user`, `is writable by group or others` and `has an ACL entry` texts:
 

@@ -325,7 +325,7 @@ const MACHINE_WARNING = /^MCPack: warning: fsync p99 in the journal directory is
 /** The one mode line a gated start writes to stderr (21A-10; contracts draft §1.6): watch for this example, which gives no `config.enforce`. */
 const STARTUP_LINE = /^MCPack: (watch mode \(config\.enforce isn't given\)|enforce mode): /;
 /** The line a watch gate writes for a tool server it starts itself: this run's, unless the upstream is reached by URL. */
-const OWN_SERVER_LINE = 'MCPack: this gate starts tool server "counting" as its own user: it could read every key and credential, approve calls and change the record.';
+const OWN_SERVER_LINE = 'MCPack: this gate starts tool server "counting" as the gate\'s own user: it could read every key and credential, approve calls and change the record.';
 
 /** A `sha384:` digest, as statement digests and policy hashes are written. */
 const SHA384 = /^sha384:[0-9a-f]{96}$/;
@@ -720,7 +720,7 @@ try {
   // plan's one and the denied call's one.
   const expectedCallerRecords = 4 * 2 + 1 + 1;
   const [firstRecord, startRecord] = evidence;
-  // Which tool servers the gate started as its own user, and that nobody confirmed it: this is watch mode.
+  // Which tool servers the gate started as the gate's own user, and that nobody confirmed it: this is watch mode.
   const startSays = { mode: 'watch', stdioServers: https ? [] : ['counting'], declaration: [] };
   const gateRecords = evidence.filter((record) => !('principalKey' in record));
   // One rulebook was in force throughout: every record carries the policyHash of the deployment's first record.
@@ -755,7 +755,7 @@ try {
       otherPolicies.length === 0,
     'auditor',
     `the other records: for each of the 4 forwarded calls, authorized then completed (allow), of one decision, with wouldBe as enforce mode would have decided (the lookup and the planned small refund: nothing; the refund with no plan: deny at plan, plan.required; the large refund: hold at rules); the plan (allow); the one refusal, denied (tool.unknown), is the call outside the role, and nothing was refused on risk; every record about the upstream's tools names upstream "counting"; ` +
-      `${evidence.length} records, each accounted for: the deployment's first checkpoint and the gate's start (${https ? 'it started no tool server itself' : 'it started "counting" as its own user, confirmed by nobody'}), the only gate records (no gap, alarm_gap or clock record), then ${caller.length} caller records; ` +
+      `${evidence.length} records, each accounted for: the deployment's first checkpoint and the gate's start (${https ? 'it started no tool server itself' : 'it started "counting" as the gate\'s own user, confirmed by nobody'}), the only gate records (no gap, alarm_gap or clock record), then ${caller.length} caller records; ` +
       `every record carries the deployment's policyHash (${policy === undefined ? '?' : short(policy)})`,
     JSON.stringify(
       evidence.map((record) =>

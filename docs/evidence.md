@@ -64,9 +64,9 @@ A tool server that MCPack starts itself runs as the gate's own user: it could re
 
 (The chain fields are left out here.) To read it:
 
-- **For which servers:** `stdioServers`, by ID: those this copy started as its own user. `[]` means it started none; remote servers aren't listed.
+- **For which servers:** `stdioServers`, by ID: those this copy started as the gate's own user. `[]` means it started none; remote servers aren't listed.
 - **Was it confirmed:** yes if `declaration` holds `stdioServersTrustedAsGate`. In watch mode `declaration` is always `[]`: the servers ran, and nobody confirmed them.
-- **From when, and until when:** from `ts` until the deployment's next `start` record. Copies that run side by side each write one; they agree unless a newer configuration generation is taking over.
+- **From when, and until when:** from `ts` until the deployment's next `start` record. Copies that run side by side each write one; they agree unless a newer configuration generation is taking over. A deployment that leaves proxy mode writes no further `start` record, so the last one still names its servers.
 - **Who:** whoever controls the gate's configuration. The record names no person. `generation` says which configuration it was, and `decisionId` is the `writerId` of that copy's `writer` record in the journal.
 
 All `start` records of a file sink, one line each:
@@ -75,7 +75,7 @@ All `start` records of a file sink, one line each:
 jq -c 'select(.phase == "start") | {ts, start}' <evidence directory>/evidence-*
 ```
 
-What it can't tell you: a start that was refused before the journal opened leaves no record, though its tool server may have run for a moment. And a hostile server that runs as the gate's user can change the journal; it can't change what a sink or a checkpoint store elsewhere already has. Build and wrap mode start no server and write no `start` record.
+What it can't tell you: a start that was refused before the journal opened leaves no record, though its tool server may have run for a moment. A start whose flush failed is refused too, though its record may be in the file, and its server ran. And a hostile server that runs as the gate's user can change the journal; it can't change what a sink or a checkpoint store elsewhere already has. Build and wrap mode start no server and write no `start` record.
 
 ### Order of records
 
