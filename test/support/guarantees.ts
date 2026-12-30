@@ -137,6 +137,10 @@ const KNOWN: Readonly<Record<string, Known>> = {
   'a clock reset lowers a mark, and then the answer is handed out': {
     guarantee: 1, engine: 'hook', steps: [held('throws'), { do: 'clock', ms: 23 * HOUR }, { do: 'approve', hold: -1 }, { do: 'clock reset', ms: HOUR }, { do: 'back', hold: -1 }], allows: [],
   },
+  // The answer's wait begins at the time limit, when it joined, not when the detector ends at last.
+  'a detector ends most of a day after its time limit, while its answer waits for the disk': {
+    guarantee: 4, engine: 'hook', steps: [mail('detector'), mail('flush'), { do: 'time out', limit: 'detector' }, { do: 'clock', ms: 23.5 * HOUR }, { do: 'let go' }], allows: [],
+  },
 };
 
 // ── What every file's cases must hold ──
