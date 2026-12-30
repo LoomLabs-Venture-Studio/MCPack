@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is calling, maps that caller to a role, and checks every call against the role; with a rulebook it also decides each call against the plan the agent declared, and holds the calls a person must approve. Discovery through `search_tools` stays the way in. This entry records the breaking changes and known limits of the first three 2.0 phases: the SDK 2.x port and identity foundation (Phase 17), the gate pipeline with declared plans, holds and approvals (Phase 18), and the sealed rulebook, the durable journal shared by every copy of a deployment, and evidence (Phase 19). Nothing here is published yet: `@llvs/mcpack` on npm is still 1.1.x. Coming from 1.1, start with the [migration guide](./docs/migration-v2.md). Upgrading is not a drop-in change: 2.0 needs Node.js 22.13 and the SDK 2.x packages, serves through new functions, and denies by default.
 
+### Own handlers' results
+
+- **A handler's result that JSON can't hold is answered at once** as `Tool "<name>" failed: the tool returned an invalid result`: a cycle, a `BigInt`, or a getter or `toJSON` that throws. It is recorded and charged as any invalid result is. The tool did run.
+- **The result sent is the one that was checked.** MCPack takes one plain JSON copy of a result with a `content` array, so a getter or `toJSON` isn't read again. In code, the backend no longer returns the handler's own object. On one Mac the copy took about 25 ms for 10 MiB.
+
 ### Search over the caller's own tools
 
 - **`search_tools` results depend only on the tools the caller's role may see** (2026-12-30). Those tools are selected first, then scored, normalized and ranked, with embeddings or by keywords.

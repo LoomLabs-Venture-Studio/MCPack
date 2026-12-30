@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { INVALID_PARAMS, InMemoryTransport, isCallToolResult, ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
+import { INVALID_PARAMS, InMemoryTransport, isCallToolResult, ProtocolError, SdkError, SdkErrorCode, specTypeSchemas } from '@modelcontextprotocol/server';
 import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
@@ -486,6 +486,34 @@ function checkedResult(name: string, result: unknown): CallToolResult {
 }
 
 /**
+ * A build-mode handler's result, when it has a `content` array, as one plain copy that was checked: what is sent is
+ * what was checked, and no getter or `toJSON` is read after that. Anything else is the invalid-result failure: a
+ * result the schema refuses, or one JSON can't hold (a cycle, a `BigInt`, a getter or `toJSON` that throws), which
+ * the transport couldn't write, so the caller would get no answer.
+ *
+ * The schema's parse comes first: it is what the SDK does before it writes a result, and it reads the members a
+ * class defines as getters, which JSON alone would leave out.
+ */
+function checkedCopy(name: string, result: CallToolResult): CallToolResult {
+  const parsed = specTypeSchemas.CallToolResult['~standard'].validate(result);
+  if (parsed instanceof Promise || parsed.issues !== undefined) return invalidResult(name);
+  return checkedResult(name, JSON.parse(JSON.stringify(parsed.value)));
+}
+
+/** A handler's return value as the result that goes back. Never throws. */
+function handlerResult(name: string, value: unknown): CallToolResult {
+  try {
+    const result = normalizeResult(value);
+    // From a string or nothing, normalizeResult builds a single text block: a valid tool result by construction.
+    if (typeof value === 'string' || value === null || value === undefined) return result;
+    // Any other object than the value itself is one it built from the value's JSON text.
+    return result === value ? checkedCopy(name, result) : checkedResult(name, result);
+  } catch {
+    return invalidResult(name);
+  }
+}
+
+/**
  * True for the SDK's rejection of an invalid tools/call result, in either of
  * its two forms:
  * - the server SDK's: a protocol error with code `-32602` whose message
@@ -550,11 +578,12 @@ function isNeverWritten(error: unknown): boolean {
  *
  * A handler is called with `this` undefined, the arguments copy and the
  * gate's frozen context. Its return value goes through `normalizeResult`,
- * and anything that is then not a valid tool result becomes the fixed
- * invalid-result failure (QA O1); a throw becomes `toolFailure`, marked as
- * no answer ({@link isNoAnswer}) when the handler threw the gate's own abort
- * reason. A string, `null` or `undefined` becomes a single text block, valid
- * by construction, so only other values are checked against the schema.
+ * and anything that is then not a valid tool result, or that JSON can't hold,
+ * becomes the fixed invalid-result failure (QA O1); a throw of the handler
+ * becomes `toolFailure`, marked as no answer ({@link isNoAnswer}) when it
+ * threw the gate's own abort reason. A string, `null` or `undefined` becomes a
+ * single text block, valid by construction. A result with a `content` array
+ * goes back as the plain copy that was checked ({@link checkedCopy}).
  *
  * @since v2.0 (Phase 17)
  */
@@ -587,13 +616,10 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
       // The gate only forwards names in its snapshot, which comes from these
       // same definitions; reaching this means the two were wired apart.
       if (handler === undefined) throw new Error(`MCPack: no handler for tool ${jsonForDisplay(name)}.`);
+      let value: unknown;
       try {
         // A request that omitted `arguments` (watch mode forwards it so, 21A-17a) still gives a handler `{}`.
-        const value: unknown = await handler(args ?? {}, ctx);
-        const result = normalizeResult(value);
-        // From a string or nothing, normalizeResult builds a single text block:
-        // a valid tool result by construction, so the schema check is skipped.
-        return typeof value === 'string' || value === null || value === undefined ? result : checkedResult(name, result);
+        value = await handler(args ?? {}, ctx);
       } catch (error: unknown) {
         const failure = toolFailure(name, error);
         // The handler threw the gate's own abort reason, that very value: it passed MCPack's abort on and gave no
@@ -601,6 +627,8 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
         if (ctx.signal.aborted && error === ctx.signal.reason) NO_ANSWER.add(failure);
         return failure;
       }
+      // Past here the tool has run: whatever is wrong with its result is an invalid result, never a throw of its own.
+      return handlerResult(name, value);
     },
   };
   return { backend, toolDefinitions: Object.freeze([...definitions.values()]) };

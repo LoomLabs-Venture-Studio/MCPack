@@ -344,13 +344,14 @@ describe('no detector changes, holds or loses an answer', () => {
     const live = { content: [{ type: 'text' as const, text: 'first' }], structuredContent: { n: 1 } };
     const cyclic: Record<string, unknown> = { ...said('round') };
     cyclic.structuredContent = { self: cyclic };
-    const odd = said('odd');
-    (odd.content[0] as unknown as { toJSON(): unknown }).toJSON = () => 'no part any more';
     const { engine, seen } = detector((ctx) => ((live.content[0]!.text = 'second'), (live.structuredContent.n = 2), void ctx, FOUND));
-    const d = await served(build({ live: () => live, cyclic: () => cyclic, odd: () => odd }), { engine });
+    // A wrapped server's answer reaches the gate as its own object; an own handler's is already a checked copy.
+    const d = await served(await wrapped({ live: () => live, cyclic: () => cyclic }), { engine });
     expect(await d.call('live')).toEqual({ content: [{ type: 'text', text: 'first' }], structuredContent: { n: 1 } });
     expect(seen[0]!.response).toMatchObject({ parts: [{ text: 'first' }], structured: { n: 1 } });
-    expect([await d.call('cyclic'), await d.call('odd')]).toEqual([cyclic, odd]);
+    const round = await d.call('cyclic');
+    expect(textOf(round)).toBe('round');
+    expect(() => JSON.stringify(round)).toThrow(/circular/);
     expect(seen).toHaveLength(1);
     expect(await d.session()).toMatchObject(MARKED('response_error'));
   });
@@ -529,8 +530,8 @@ describe('RH-4: not in use means off', () => {
       Object.defineProperty(answer, 'toJSON', { value: () => ((copies += 1), said('fine')) });
       const d = await served(build({ ok: () => answer }), { mode, engine: withoutHook, rulebook: rulebookOf({ ok: { needsPlan: false, effect: 'x', ...label } }), store });
       const before = { ...seen };
-      // The very object the tool gave.
-      for (let i = 0; i < 3; i += 1) expect(await d.call('ok')).toBe(answer);
+      // As the tool gave it.
+      for (let i = 0; i < 3; i += 1) expect(await d.call('ok')).toStrictEqual(said('fine'));
       return { copies, metrics: d.handle.metrics().responses, sessions: seen.sessions - before.sessions, waited: seen.waited - before.waited, batches: seen.batches - before.batches };
     };
     const [off, labelled] = [await run({}), await run(LABEL)];
