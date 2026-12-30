@@ -82,7 +82,7 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 So enforce mode starts a tool server only when you confirm that you trust it like MCPack itself: `stdioServersTrustedAsGate: true` in [`config.enforce.declaration`](enforce-mode.md#what-the-check-proves-and-what-it-doesnt). In watch mode MCPack says it at each start, once for each such server:
 
 ```
-MCPack: this gate starts tool server "tracker" as its own user: it could read every key and credential, approve calls and change the record.
+MCPack: this gate starts tool server "tracker" as the gate's own user: it could read every key and credential, approve calls and change the record.
 ```
 
 In both modes the start is [on the record](evidence.md#who-confirmed-what) when the gate has a journal.

@@ -459,7 +459,7 @@ export interface StartEvidence {
   readonly mode: GateMode;
   /** The manifest's `deployment.generation`; null without a manifest. */
   readonly generation: number | null;
-  /** The IDs of the tool servers this copy started, which run as its own user, sorted; empty when it started none. */
+  /** The IDs of the tool servers this copy started, which run as the gate's own user, sorted; empty when it started none. */
   readonly stdioServers: readonly string[];
   /**
    * The statements of `config.enforce.declaration` the operator gave as `true`, sorted; empty in watch mode.

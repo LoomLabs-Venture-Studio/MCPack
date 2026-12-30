@@ -101,5 +101,5 @@ export function watchLine(results: readonly EnforceCheckResult[], alarm: TamperA
  * enforce mode the operator confirms it instead (`stdioServersTrustedAsGate`).
  */
 export function stdioServerLine(id: string): string {
-  return `MCPack: this gate starts tool server ${JSON.stringify(id)} as its own user: it could read every key and credential, approve calls and change the record.`;
+  return `MCPack: this gate starts tool server ${JSON.stringify(id)} as the gate's own user: it could read every key and credential, approve calls and change the record.`;
 }

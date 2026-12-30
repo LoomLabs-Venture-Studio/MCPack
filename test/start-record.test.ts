@@ -158,7 +158,7 @@ const refusal = (run: Promise<unknown>): Promise<string> => run.then(() => 'noth
 
 describe('GW-E1: enforce mode starts a tool server itself only with the operator\'s confirmation', () => {
   const DETAIL =
-    'config.enforce.declaration.stdioServersTrustedAsGate isn\'t true, and MCPack would start tool server "files" as its own user: ' +
+    'config.enforce.declaration.stdioServersTrustedAsGate isn\'t true, and MCPack would start tool server "files" as the gate\'s own user: ' +
     'it could read every key and credential, approve calls and change the record. ' +
     "Give the server's HTTPS address instead, run it under its own user, or set the statement if you trust it like MCPack itself";
 
@@ -181,7 +181,7 @@ describe('GW-E1: enforce mode starts a tool server itself only with the operator
     const gate = await startProxy({ allowAll: true, enforce: CONFIRMED, upstreams: [server.entry] } as unknown as MCPackProxyConfig, { enforceIo: HEALTHY_IO, evidenceIo: { log: (line) => void lines.push(line) } });
     await stop(gate);
     expect(server.starts()).toBe(1);
-    expect(lines.filter((line) => line.includes('as its own user'))).toEqual([]);
+    expect(lines.filter((line) => line.includes('as the gate\'s own user'))).toEqual([]);
   });
 
   const check = (declaration: object | undefined, upstreams?: unknown) =>
@@ -191,7 +191,7 @@ describe('GW-E1: enforce mode starts a tool server itself only with the operator
     const upstreams = [{ id: 'mail', transport: 'stdio' }, { id: 'web', transport: 'http' }, { id: 'billing', transport: 'stdio' }];
     const failed = check(five, upstreams);
     expect(failed).toEqual({ id: 'declaration', status: 'fail', detail: notConfirmedDetail(['billing', 'mail']) });
-    expect(failed.detail).toContain('would start tool servers "billing", "mail" as its own user: each could read every key and credential');
+    expect(failed.detail).toContain('would start tool servers "billing", "mail" as the gate\'s own user: each could read every key and credential');
     expect(check(CONFIRMED.declaration, upstreams)).toMatchObject({ status: 'pass' });
     // With another statement missing too, the one refusal says both.
     expect(check({}, upstreams).detail).toBe(`${DECLARATION_DETAIL.notTrue}; ${notConfirmedDetail(['billing', 'mail'])}`);
@@ -214,12 +214,12 @@ describe('GW-E1: enforce mode starts a tool server itself only with the operator
       const message = await refusal(startProxy({ allowAll: true, upstreams: [entry] } as unknown as MCPackProxyConfig, { evidenceIo: { log: (line) => void lines.push(line) } }).then(stop));
       return { lines, message };
     };
-    const line = 'MCPack: this gate starts tool server "files" as its own user: it could read every key and credential, approve calls and change the record.';
+    const line = 'MCPack: this gate starts tool server "files" as the gate\'s own user: it could read every key and credential, approve calls and change the record.';
     expect(stdioServerLine('files')).toBe(line);
     expect((await run(stdioServer().entry)).lines.filter((l) => l === line)).toHaveLength(1);
     const early = await run(stdioServer('files', { secretFiles: { UPSTREAM_TOKEN: at('missing-token') } }).entry);
     expect(early).toEqual({ lines: [line], message: expect.stringContaining('secret file for UPSTREAM_TOKEN') as string });
-    expect((await run(await httpServer())).lines.filter((l) => l.includes('as its own user'))).toEqual([]);
+    expect((await run(await httpServer())).lines.filter((l) => l.includes('as the gate\'s own user'))).toEqual([]);
   });
 });
 
