@@ -35,7 +35,8 @@
  * `joinSession` (a person's session joins a call of `tip` now; 21C);
  * for sessions across copies (21C): `callFor` (a call by the agent `agent` acting for the person `userKey`; with
  * `die`, the copy writes its answer and `SIGKILL`s itself in the same turn), `session` (that person's session as this
- * copy reads it), `seen` (the session the engine was shown at its last call of `tool`, with
+ * copy reads it), `sessionBatches` (with {@link CopyOptions.labels}: the commits not yet answered that write a session
+ * or expect its version), `seen` (the session the engine was shown at its last call of `tool`, with
  * {@link CopyOptions.detector}) and `records` (every evidence record);
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `whenActive`
  * (20-11b: answers once the listener's `whenActive()` resolves), `unlisten`,
@@ -533,6 +534,23 @@ try {
 }
 const caller = started.stdioPrincipal;
 const store = started.journal.store();
+// 21C: how many commits that write a session or expect its version haven't been answered yet (a test's signal that a copy has read
+// and queued).
+let sessionBatches = 0;
+if (cfg.labels === true) {
+  const commit = store.commit;
+  Object.assign(store, {
+    commit: async (batch, opts) => {
+      const counted = [...Object.keys(batch.expect ?? {}), ...Object.keys(batch.put ?? {})].some((key) => key.startsWith('session/'));
+      if (counted) sessionBatches += 1;
+      try {
+        return await commit(batch, opts);
+      } finally {
+        if (counted) sessionBatches -= 1;
+      }
+    },
+  });
+}
 const content = started.keys.content;
 const signal = new AbortController().signal;
 const text = (result) => (result.content ?? []).map((c) => c.text ?? '').join('');
@@ -640,6 +658,7 @@ const ops = {
     const { readSession, sessionNames } = await load('session/store.js');
     return (await readSession(store, sessionNames(started.keys.principal, userKey), started.gate)).record ?? null;
   },
+  sessionBatches: async () => sessionBatches,
   seen: async ({ tool }) => seenSessions[tool] ?? null,
   records: async () => {
     await store.catchUp();

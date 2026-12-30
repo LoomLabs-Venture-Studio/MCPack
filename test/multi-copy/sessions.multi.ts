@@ -1,6 +1,6 @@
 /**
  * People's sessions with copies in processes of their own, on one journal directory (21C contracts §8.1: SS-8, XA-3),
- * and a copy killed just after its caller got an answer (§2.4: on disk before anybody gets it). Each copy is the built
+ * and a copy killed just after its caller got an answer (§2.4: written before anybody gets it). Each copy is the built
  * package serving, with the labelled tools of `support/copy-runner.ts`.
  */
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -66,7 +66,8 @@ describe('SS-8: two copies and one session', () => {
     const meet = async <T>(act: () => Promise<T>): Promise<T> => {
       await lock.request('hold', { dir: t.d.journalDir, name: 'write', mode: 'exclusive' });
       const acting = act();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      // Each copy has its batch in flight: it has read, and waits for the lock.
+      for (const copy of [a, b]) await expect.poll(() => copy.request<number>('sessionBatches'), { timeout: 30_000, interval: 5 }).toBe(1);
       await lock.request('release', { dir: t.d.journalDir, name: 'write' });
       return acting;
     };
@@ -177,6 +178,8 @@ describe('XA-3: agent A reads on one copy, agent B of the same person sends on a
   });
 });
 
+// A killed process keeps what it wrote in the OS's cache, flushed or not: this shows that the record was written before the
+// answer. That it was flushed by then is `test/session-order.test.ts`'s, which judges the file.
 describe('a copy killed the moment its caller has the answer: the next copy knows the tool, its class and the score', () => {
   /** What the engine of `copy` is shown when the person's next email is judged; the email is held. */
   async function nextDecision(copy: CopyProcess, person: string): Promise<void> {
