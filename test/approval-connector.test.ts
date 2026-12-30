@@ -798,6 +798,41 @@ describe('the connector\'s receiver: one seen map, raw bytes, 2xx for accepted d
     expect(await r.receive(sign([], 1))).toBe(500);
   });
 
+  for (const firstFails of [true, false]) {
+    it(`events another delivery is still handling are not acknowledged, and nothing is shown twice (the first ${firstFails ? 'fails' : 'succeeds'})`, async () => {
+      const { client } = fakeClient(new Map(['hold_1', 'hold_2'].map((id) => [id, viewOf(id)] as const)));
+      const shown: string[] = [];
+      let release!: () => void;
+      const hung = new Promise<void>((resolve, reject) => {
+        release = () => (firstFails ? reject(new Error('screen down')) : resolve());
+      });
+      let hang = true;
+      const r = run(
+        {
+          present: async (view) => {
+            shown.push(view.holdId);
+            if (hang) await hung;
+            return undefined;
+          },
+        },
+        client,
+      );
+      const events = [eventOf('hold_1', 1)];
+      const first = r.receive(sign(events));
+      await vi.waitFor(() => expect(shown).toEqual(['hold_1']));
+      hang = false;
+      // The sender gave up and retries, with one new event, while the first delivery is still running.
+      clock += 1_000;
+      expect(await r.receive(sign([...events, eventOf('hold_2', 2)]))).toBe(500);
+      expect(shown).toEqual(['hold_1', 'hold_2']);
+      release();
+      expect(await first).toBe(firstFails ? 500 : 204);
+      clock += 1_000;
+      expect(await r.receive(sign([...events, eventOf('hold_2', 2)]))).toBe(204);
+      expect(shown).toEqual(firstFails ? ['hold_1', 'hold_2', 'hold_1'] : ['hold_1', 'hold_2']);
+    });
+  }
+
   it('a retryable refusal (the gate can\'t answer yet) fails the delivery so it is retried; a final refusal does not; a bad decision fails it', async () => {
     const views = new Map([['hold_1', viewOf('hold_1')], ['hold_2', viewOf('hold_2')], ['hold_3', viewOf('hold_3')]]);
     const answers: unknown[] = [{ ok: false, reason: 'caller_check_unavailable' }, { ok: true, status: 'executing' }, { ok: false, reason: 'already_decided' }];

@@ -24,7 +24,10 @@
  *   doesn't keep the others waiting;
  * - if any failed, the IDs of the events that failed (and only those) are
  *   deleted from `seen` before the 500 answer, so the sender's retry processes
- *   them again and none of the others.
+ *   them again and none of the others;
+ * - a delivery carrying events already seen, arriving while another is being
+ *   handled, is answered 500 (its new events are still handled): the other one
+ *   may yet fail, so the sender must not drop those events.
  *
  * **What is processed.** A `hold.created` event: the view is fetched (a hold
  * that is unknown to this approver, or no longer pending, is skipped) and
@@ -285,13 +288,15 @@ export function runApprovalConnector(options: RunApprovalConnectorOptions): Appr
   const receive = async (delivery: { readonly headers: HoldWebhookHeaders; readonly body: Uint8Array | string }): Promise<number> => {
     const verdict = verify(delivery?.headers ?? {}, delivery?.body ?? '');
     if (!verdict.ok) return 401;
+    // Events seen before may still be being handled by another delivery, which may yet fail: not to be acknowledged.
+    const unsettled = verdict.duplicates > 0 && inFlight.size > 0;
     const work = process(verdict.events, verdict.missed);
     inFlight.add(work);
     try {
       const { ok, failed } = await work;
       // The retry must process what failed again (18-14), and nothing else.
       for (const eventId of failed) seen.delete(eventId);
-      return ok ? 204 : 500;
+      return ok && !unsettled ? 204 : 500;
     } finally {
       inFlight.delete(work);
     }
