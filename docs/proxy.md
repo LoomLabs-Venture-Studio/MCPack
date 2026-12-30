@@ -62,7 +62,7 @@ await serveStdio();
 | The server itself; a manifest's pin, beside its `upstream` | `create_issue` |
 
 - **A call by the name without the ID** gets `Unknown tool: create_issue`, as any unknown name does.
-- **A rulebook that has the name without the ID** refuses the start, and the refusal says which name to write. **A role isn't checked that way:** a role that lists `create_issue` starts and simply doesn't get the tool.
+- **A rulebook that has the name without the ID** refuses the start, and the refusal says which name to write. **A role isn't refused for it:** a role that lists `create_issue` starts and doesn't get the tool. The start says so in one line, with the name to write.
 - **Which names a server's tools may have.** At most 128 bytes in UTF-8 with the ID and the dot in front; no `*`; no invisible, control or BiDi character, and no space but the ordinary one; no lone surrogate; not the name of an `Object.prototype` member, such as `constructor`. One tool that breaks this refuses the start, and `mcpack manifest pins` refuses the same names. `search_tools`, `declare_intent` and `call_tool` are fine: with the ID in front they collide with nothing.
 - **Search** splits a name at its dots, so an agent finds a tool by its server's ID too. If several tools do similar things, tell the agent to name the server.
 
