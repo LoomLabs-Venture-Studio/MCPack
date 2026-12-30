@@ -6,7 +6,8 @@
 import { rm } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { createBuildBackend } from '../src/backend.js';
+import { Server } from '@modelcontextprotocol/server';
+import { createBuildBackend, createWrapBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { assemble } from '../src/serve.js';
 import { connectGate } from './support/gate-harness.js';
@@ -104,6 +105,25 @@ describe('build mode: the caller is answered', () => {
       await c.callTool('t');
       expect(c.lastResultJson()).toBe(sent);
     }
+  });
+});
+
+describe('wrap mode: a wrapped server\'s result that JSON can\'t hold is answered the same way', () => {
+  // A throwing top-level getter is met by the server's own SDK, whose error is the server's answer; a result that isn't
+  // a `content` array is refused by that SDK.
+  const names = ['a cycle in structuredContent', 'a cycle in _meta', 'a BigInt', 'a toJSON that throws'];
+
+  it.each(names)('%s, direct and through call_tool', async (name) => {
+    const server = new Server({ name: 'w', version: '1' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: [{ name: 't', inputSchema: { type: 'object' as const } }] }));
+    server.setRequestHandler('tools/call', (() => ODD[name]!()) as never);
+    const parts = await createWrapBackend(server);
+    const assembled = assemble({ allowAll: true }, { ...parts, serverInfo: { name: 'odd', version: '1' } });
+    closers.push(() => assembled.handle.destroy());
+    const c = await connectGate(assembled.gate, assembled.stdioPrincipal!);
+    closers.push(() => c.close());
+    expect(await c.callTool('t')).toEqual(invalid('t'));
+    expect(await c.callTool('call_tool', { name: 't' })).toEqual(invalid('t'));
   });
 });
 

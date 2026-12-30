@@ -356,6 +356,17 @@ describe('no detector changes, holds or loses an answer', () => {
     expect(await d.session()).toMatchObject(MARKED('response_error'));
   });
 
+  it('wrap mode: an answer with no copy is answered as invalid, marked and not checked', async () => {
+    const cyclic: Record<string, unknown> = { ...said('round') };
+    cyclic.structuredContent = { self: cyclic };
+    const { engine, seen } = detector();
+    const d = await served(await wrapped({ cyclic: () => cyclic }), { engine, rulebook: rulebookOf({ cyclic: { needsPlan: false, effect: 'x' } }) });
+    expect(await d.call('cyclic')).toEqual(said('Tool "cyclic" failed: the tool returned an invalid result', { isError: true }));
+    expect(seen).toHaveLength(0);
+    expect(await d.session()).toMatchObject(MARKED('response_error'));
+    expect((await d.completed()).map((record) => record.rulesFired)).toEqual([['quota.completed', 'response.error']]);
+  });
+
   it('the record: 16 rules and the 16 highest scores, core\'s rule first; the session gets every score it has room for', async () => {
     const scores = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`s${String(i).padStart(2, '0')}`, i < 10 ? 1 : i]));
     const { engine } = detector(() => ({ scores, rulesFired: Array.from({ length: 20 }, (_, i) => ({ id: `d.${i}` })) }));

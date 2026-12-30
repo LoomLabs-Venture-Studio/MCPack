@@ -536,6 +536,16 @@ function checkedCopy(name: string, result: CallToolResult): CallToolResult {
   return isCallToolResult(copy) ? copy : uncopied(name);
 }
 
+/** {@link checkedCopy}, never throwing: what can't be read at all has no copy. For a result that is not JSON yet. */
+function copiedResult(name: string, result: unknown): CallToolResult {
+  try {
+    return checkedCopy(name, result as CallToolResult);
+  } catch {
+    // A cycle, a `BigInt`, a getter or `toJSON` that throws.
+    return uncopied(name);
+  }
+}
+
 /** A handler's return value as the result that goes back. Never throws. */
 function handlerResult(name: string, value: unknown): CallToolResult {
   try {
@@ -543,9 +553,9 @@ function handlerResult(name: string, value: unknown): CallToolResult {
     // From a string or nothing, normalizeResult builds a single text block: a valid tool result by construction.
     if (typeof value === 'string' || value === null || value === undefined) return result;
     // Any other object than the value itself is one it built from the value's JSON text.
-    return result === value ? checkedCopy(name, result) : checkedResult(name, result);
+    return result === value ? copiedResult(name, result) : checkedResult(name, result);
   } catch {
-    // A cycle, a `BigInt`, a getter or `toJSON` that throws.
+    // Reading the value or writing its text threw.
     return uncopied(name);
   }
 }
@@ -921,6 +931,8 @@ export async function connectClientBackend(
      * ID, an HTTP upstream's by its own reader (21B contracts 2.7).
      */
     readonly listTools?: (inner: Client) => Promise<ToolDefinition[]>;
+    /** Wrap mode: results arrive as the server's own objects, not as JSON read off a wire. */
+    readonly byReference?: boolean;
   },
 ): Promise<ClientBackend> {
   try {
@@ -987,7 +999,7 @@ export async function connectClientBackend(
           if (ctx.signal.aborted || !isUpstreamAnswer(error)) NO_ANSWER.add(failure);
           return failure;
         }
-        return checkedResult(name, result);
+        return opts.byReference === true ? copiedResult(name, result) : checkedResult(name, result);
       },
       close: () => inner.close(),
     };
@@ -1037,5 +1049,6 @@ export async function createWrapBackend(
     subject: 'the wrapped server',
     noTools: WRAP_NO_TOOLS,
     defaultServerInfo: WRAP_CLIENT_INFO,
+    byReference: true,
   });
 }
