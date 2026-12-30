@@ -371,6 +371,7 @@ A dispatch batch that lands after its call was refused adds a tool that never ra
 | **A stored answer handed out:** a check-back, a prompt's retry (`src/gate.ts:1514`) | The check-back's `denied` record and the join, in one batch | **Always** the version of the hold it was read from. The session's as a dispatch does | Read the hold again and start over, at most 64 times, then as "failed" | Today's "approved and running" text. The caller can ask again | The same text, after the store's own wait (`durableWaitTimeoutMs`, 2 s) |
 | **MCPack's own text, or an answer nobody can receive** (§1.4) | As today; the session isn't touched | Today | Today | Today | Today |
 
+- **A stored text counts as a stored answer, whoever wrote it** (clarified 2026-12-30, approved by the user). When a run's stored result is a text of MCPack's own (`Not run: …`, `Failed: the tool did not answer. …`), handing it out joins the tool to the session, as the hand-out row says: the hold doesn't record whose text it is. The last row is about MCPack's other texts. This is only ever stricter.
 - **A direct call whose operation record is gone** settles without it: its `completed` record and its session part.
 - **The hold is read first, then its stored answer.** Both change in one batch, so expecting the hold's version also covers the answer.
 - **The person of a hand-out is the caller as the resolver names them now.** If the resolver has come to answer differently since the run, the tool and its classes join the new person's session; the scores and marks stay with the old one.

@@ -214,7 +214,7 @@ Together $586.19 at API prices, the agents only (#56, #64, #66, #71 to #78, #80,
 2. The content key of a busy deployment can be changed in 2.0 (#95; question 3 of the Phase 22 plan).
 3. **Several tool servers behind one gate come in 2.0, not in 2.1** (Phase 21D in `ROADMAP.md`): one MCPack as the gateway for any number of MCP servers, and for tools written in code. The design comes first and the user signs it before any code. **The freeze waits for it.**
 4. A hosted gateway, an admin UI and the like aren't part of 2.0; the plans no longer rule them out for good.
-5. Clarified wording, each dated in the text: 21C §2.4 and §3.1, `docs/contracts.md` §3.6 and §9.2, 19-FORMAT-DRAFT §3.2, ADR-001 §4.7 item 13.
+5. Clarified wording, each dated in the text: 21C §2.4 (two places) and §3.1, `docs/contracts.md` §3.6 and §9.2, 19-FORMAT-DRAFT §3.2, ADR-001 §4.7 item 13.
 6. One more required check in the conformance suite: a sink that skips records by number alone fails (its own PR). It joins the signed list of §14.4 before the freeze.
 7. When the tool server and the person key change at the same start, a waiting approval ends without an evidence record, as `docs/contracts.md` §6 says. It stays so in 2.0: nothing ran, and the start logs how many.
 
