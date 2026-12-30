@@ -639,7 +639,7 @@ export interface SessionView {
 
 For a tool with `sideEffects: 'none'`, from the second sentence on: `This tool changes nothing, so you can call it again later. (decision <id>)`
 
-**Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited. An operator's run again (`redispatch`, §6) is judged the same way and counts what its own earlier run added, so a rule on a data class that the tool itself reaches can refuse it (`rules_changed`): settle the dead letter, and let the agent call again.
+**Runs on approval** are judged with the session as it is then, so an approval can end because the person's session got worse while it waited. An operator's run again (`redispatch`, §6) is judged the same way and counts what its own earlier run added, so a rule on a data class that the tool itself reaches can refuse it (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the session ends.
 
 **Calls at the same moment.** A direct call is judged before its tool joins. So two direct calls of one person at the same moment can both run, even when each tool's rule refuses it once the other has run; so can a direct call beside a run on approval. What a rule must keep apart for certain needs an approval on both tools: a run on approval starts only while the session is as its checks read it.
 

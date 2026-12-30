@@ -205,3 +205,5 @@ A session belongs to a person (`userKey`), not to an agent ([contracts §3.6](co
 - **What it gives you:** when one agent has read customer data, a rule can hold the email that another agent of the same owner wants to send.
 - **What it costs:** the rule goes by what was reached, not by what the email says, so a harmless email is held too. One agent's unchecked answer or high score counts for all of them.
 - **What it doesn't do:** agents with different `userKey`s share nothing, so data passed from one to the other isn't noticed. MCPack doesn't recognise copied data.
+
+[Sessions across a person's agents](sessions.md) shows how to set rules on this.

@@ -552,6 +552,7 @@ describe('SC-1: every rulebook example in the docs passes the validator', () => 
       'docs/contracts.md',
       'docs/docs.md',
       'docs/manifest.md',
+      'docs/sessions.md',
       'docs/watch-mode.md',
     ]);
   });
