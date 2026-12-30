@@ -18,6 +18,8 @@ import { createMCPackProxy } from '../src/index.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createProxyBackend, readUpstreams, startProxy, upstreamEnv } from '../src/proxy.js';
 import type { ProxyInternals, ProxyUpstream } from '../src/proxy.js';
+import { backendOf, startSources } from '../src/sources.js';
+import type { RunningSource, Source } from '../src/sources.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import { UpstreamStdioTransport } from '../src/transport/upstream-stdio.js';
 import type { MCPackProxyConfig, MCPackServer } from '../src/types.js';
@@ -407,6 +409,45 @@ describe('GW-S2, GW-S4: a server that fails refuses the start, and no server is 
     expect([await ended, out]).toEqual(['SIGTERM', '']);
     // Nobody waits for them any more: they see the end of their input.
     await vi.waitFor(() => expect(left()).toEqual([]), WAIT);
+  });
+});
+
+describe('the seam by itself', () => {
+  const closed: string[] = [];
+  /** A source that says `line` and then starts, or fails with `error`; `stuck` can't be closed cleanly. */
+  const source = (id: string, { error, stuck = false }: { error?: Error; stuck?: boolean } = {}): Source => ({
+    id,
+    read: () => undefined,
+    clear: () => undefined,
+    start: async (log) => {
+      log(`${id} starts`);
+      if (error !== undefined) throw error;
+      const backend = { call: async () => ({ content: [{ type: 'text', text: id }] }), close: async () => (closed.push(id), stuck ? Promise.reject(new Error(`${id} is stuck`)) : undefined) };
+      return { backend, toolDefinitions: [{ name: `${id}.work` }], gone: () => false } as unknown as RunningSource;
+    },
+  });
+
+  it('an error that is not a refusal of MCPack\'s is not repeated; a server that can\'t be stopped cleanly keeps none from being stopped', async () => {
+    closed.length = 0;
+    const run = startSources([source('a'), source('b', { error: new Error('sk-in-an-error') }), source('c')], () => undefined);
+    expect(await refusal(run)).toBe('MCPack: upstream "b" could not be used.');
+    expect(closed).toEqual(['a', 'c']);
+    const backend = backendOf(await startSources([source('a', { stuck: true }), source('c')], () => undefined));
+    await expect(backend.close()).rejects.toThrow('a is stuck');
+    await expect(backend.close()).rejects.toThrow('a is stuck');
+    expect(closed).toEqual(['a', 'c', 'a', 'c']);
+  });
+
+  it('a log that fails on a line that waited fails no server; a name that none lists has no server', async () => {
+    const said: string[] = [];
+    const log = (line: string): void => {
+      said.push(line);
+      if (line === 'c starts') throw new Error('disk full');
+    };
+    const backend = backendOf(await startSources([source('a'), source('c')], log));
+    expect(said).toEqual(['a starts', 'c starts']);
+    expect(await backend.call('c.work', {}, {} as never)).toMatchObject({ content: [{ text: 'c' }] });
+    await expect(backend.call('d.work', {}, {} as never)).rejects.toThrow('MCPack: internal');
   });
 });
 
