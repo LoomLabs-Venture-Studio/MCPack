@@ -433,7 +433,12 @@ async function checkCommand(dir: string): Promise<number> {
   return failed ? 1 : 0;
 }
 
-function resetCommand(dir: string): number {
+export function resetCommand(dir: string): number {
+  // Removing a link would leave what it points to, and say it was removed.
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    out(`refused: ${dir} is a symbolic link: give the directory itself`);
+    return 1;
+  }
   if (!existsSync(dir)) {
     out(`nothing to remove: ${dir} doesn't exist`);
     return 0;

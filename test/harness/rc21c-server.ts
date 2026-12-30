@@ -22,7 +22,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -271,7 +271,12 @@ async function checkCommand(dir: string): Promise<number> {
   return failed ? 1 : 0;
 }
 
-function resetCommand(dir: string): number {
+export function resetCommand(dir: string): number {
+  // Removing a link would leave what it points to, and say it was removed.
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true) {
+    out(`refused: ${dir} is a symbolic link: give the directory itself`);
+    return 1;
+  }
   if (!existsSync(dir)) {
     out(`nothing to remove: ${dir} doesn't exist`);
     return 0;
