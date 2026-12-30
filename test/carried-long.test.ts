@@ -184,7 +184,7 @@ describe('a content-key change with a long list', () => {
     await old.close();
     const before = journalOf(h);
     await expect(start(h, C2)).rejects.toThrow(
-      /^MCPack: the content-key switch would carry 100,00\d running limits and dead letters by name, more than one journal batch holds \(1\d,\d{3},\d{3} bytes; the limit is 4,194,304, about 2[23],\d{3} names of this length\)\. The switch changed nothing\. Keep the current key, and try again when fewer limits are running\. See docs\/journal\.md \("Switching keys or the hash method"\)\.$/,
+      /^MCPack: the content-key switch would carry 100,00\d running limits and dead letters by name, more than one journal batch holds \(1\d,\d{3},\d{3} bytes; the limit is 4,194,304, about 2[23],\d{3} names of this length\)\. The switch changed nothing\. Keep the current key, and try again later: ended limits leave the list at a compaction, at the latest a day after they end while a copy is running\. See docs\/journal\.md \("Switching keys or the hash method"\)\.$/,
     );
     expect(journalOf(h).equals(before)).toBe(true);
     const again = await start(h, C1);

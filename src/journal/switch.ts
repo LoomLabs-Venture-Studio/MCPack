@@ -225,7 +225,7 @@ export function carriedTooLargeMessage(count: number, bytes: number): string {
   return (
     `MCPack: the content-key switch would carry ${n(count)} running limits and dead letters by name, more than one journal batch holds ` +
     `(${n(bytes)} bytes; the limit is ${n(MAX_PAYLOAD_BYTES)}, about ${n(Math.floor((count * MAX_PAYLOAD_BYTES) / bytes))} names of this length). ` +
-    'The switch changed nothing. Keep the current key, and try again when fewer limits are running. See docs/journal.md ("Switching keys or the hash method").'
+    'The switch changed nothing. Keep the current key, and try again later: ended limits leave the list at a compaction, at the latest a day after they end while a copy is running. See docs/journal.md ("Switching keys or the hash method").'
   );
 }
 
