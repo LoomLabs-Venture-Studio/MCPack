@@ -112,6 +112,29 @@ describe('HU-R3: copies of two generations with different tool servers', () => {
   }, 90_000);
 });
 
+describe('GW-B6: real copies of a gate with two tool servers, `up` (refund) and `mail` (pay)', () => {
+  const servers = (up: string, mail: string): CopyTweak => ({ ...account(up), mailEnv: { PATH: '/usr/bin', ACCOUNT: mail } });
+
+  it("another account for one: two copies that start at once end what names it once, a call under a mixed plan with it, and the other's approval still runs", async () => {
+    const d = deployment();
+    const old = await start(d, { generation: 1, tweak: servers('a', 'a') });
+    const plans = [await old.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 5 }), await old.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 5, also: ['pay'] })];
+    const [kept, mixed] = await Promise.all(plans.map(async ({ plan_handle }) => (JSON.parse((await old.request<CallAnswer>('call', { tool: 'refund', args: { amount: 150, plan_handle } })).text) as { hold_id: string }).hold_id));
+    // One configuration for both copies of a generation, each server's account included.
+    await expect(d.start({ generation: 1, tweak: servers('a', 'b') })).rejects.toThrow(/another configuration already runs as generation 1/);
+    await old.close();
+
+    const both = await d.startMany(2, { generation: 2, tweak: servers('a', 'b') });
+    procs.push(...both);
+    const rows = await ended(both[0]!);
+    expect(rows.map((r) => [r.phase, r.rulesFired, r.holdId]).sort()).toEqual([['expired', ['hold.upstream_changed'], mixed], ['plan', ['plan.upstream_changed'], null]]);
+    expect((await live(both[1]!)).map(([, item]) => item.status).sort()).toEqual(['approved', 'pending']);
+    expect(await both[0]!.request('approve', { holdId: mixed, as: 'fin1' })).toEqual({ ok: false, reason: 'already_decided' });
+    expect(await both[1]!.request('approve', { holdId: kept, as: 'fin1' })).toEqual({ ok: true, status: 'executing' });
+    await vi.waitFor(() => expect(d.effects('refund').map((l) => l.holdId)).toEqual([kept]), { timeout: 20_000 });
+  }, 90_000);
+});
+
 describe('HU-R2: a crash between two items', () => {
   it('kill -9 as the third batch is written: two items ended with their records, and the next start ends the other three once', async () => {
     const d = deployment();

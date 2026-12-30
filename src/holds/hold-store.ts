@@ -457,8 +457,8 @@ export interface CallHoldRecord {
   /** The dedupe index entry pointing at this hold while it is pending. */
   readonly dedupeKey: string;
   /**
-   * The tool server the call was held for (21B draft §5.5; `UpstreamBinding`): null in build and wrap mode, absent on a
-   * hold an earlier development build wrote. It never leaves the journal.
+   * The tool server the call was held for (21B draft §5.5; `UpstreamBinding`): null for an own tool and in build and wrap
+   * mode, absent on a hold an earlier development build wrote. It never leaves the journal.
    */
   readonly binding?: KeyedDigest | null;
   /** Result seals accounted for at creation under `sealKeyId`, not yet used. */

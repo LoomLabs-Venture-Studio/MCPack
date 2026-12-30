@@ -15,6 +15,7 @@ import { holdFitBytes } from '../src/holds/admit.js';
 import { createHoldStore, holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { endReason, runLegacyPass } from '../src/holds/legacy.js';
+import type { KeyedDigest } from '../src/crypto/digest.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { keyCheckValue } from '../src/keys/provider.js';
@@ -27,7 +28,7 @@ import type { UserAdmission } from '../src/plans/admission.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { planKeyOf } from '../src/plans/plan-store.js';
 import { assemble, endedUnrecordedLine, startAssembled, upstreamChangedLine } from '../src/serve.js';
-import type { AssembleInput, Assembled } from '../src/serve.js';
+import type { AssembleInput, Assembled, ServerInput } from '../src/serve.js';
 import { recordBytesOf } from '../src/state/records.js';
 import type { MCPackConfig } from '../src/types.js';
 import { textOf } from './support/counting-upstream.js';
@@ -39,7 +40,7 @@ import { testPrincipal } from './support/gate-harness.js';
 import { SEPARATE_APPROVER_ISSUER, separateApprover, separateApproverMapping } from './support/separate-approver.js';
 
 type Fields = Record<string, unknown>;
-type Route = NonNullable<AssembleInput['upstream']>;
+type Route = ServerInput;
 
 /**
  * What every value and every variable's name in the route carries, so a leak of any of them is found (AC6). Nothing MCPack
@@ -106,28 +107,32 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
   const { generation = 1, upstream = route(), large } = start;
   const calls: string[] = [];
   const extra = large?.names ?? [];
-  const tools = ['refund', 'wire', 'sync', ...extra].map((name) => ({
+  // With a server, its tools have its ID in front for everybody but itself and the manifest (21D); the tests below name them without.
+  const full = (name: string): string => (upstream === null ? name : `${upstream.id}.${name}`);
+  const named = (of: Fields): Fields => Object.fromEntries(Object.entries(of).map(([name, value]) => [full(name), value]));
+  const listed = ['refund', 'wire', 'sync', ...extra].map((name) => ({
     name, description: name, inputSchema: { type: 'object', properties: { amount: { type: 'integer', minimum: 0 }, ...(extra.includes(name) ? { id: { type: 'string', maxLength: 128 } } : {}) }, required: ['amount'] },
     handler: async (args: unknown) => {
       calls.push(name);
       return start.answers === true || (args as Fields)['amount'] === ANSWERED ? 'done' : new Promise<string>(() => undefined);
     },
   })) as BuildToolDefinition[];
+  const tools = listed.map((tool) => ({ ...tool, name: full(tool.name) }));
   const file = join(h.root, `manifest-${generation}.json`);
   const dead = start.small === true ? { deadLetter: { role: 'approver', overrideRole: 'lead' } } : {};
   const rulebook = {
     ...RULEBOOK,
     ...(start.small === true ? { admission: { openPlans: 3, pendingHolds: 3, perMinute: 600, burst: 100, deploymentWide: 1000 } } : {}),
     ...(start.roomy === true ? { admission: { openPlans: 50, pendingHolds: 50, perMinute: 600, burst: 100, deploymentWide: 1000 } } : {}),
-    planCaps: { '*': { ...(start.small === true ? { aboveCapPerDay: 2 } : start.roomy === true ? { aboveCapPerDay: 100 } : {}), tools: { ...RULEBOOK.planCaps['*'].tools, ...Object.fromEntries(extra.map((name) => [name, { calls: 5 }])) }, maxExpiresInSeconds: 86_400 } },
-    tools: {
+    planCaps: { '*': { ...(start.small === true ? { aboveCapPerDay: 2 } : start.roomy === true ? { aboveCapPerDay: 100 } : {}), tools: named({ ...RULEBOOK.planCaps['*'].tools, ...Object.fromEntries(extra.map((name) => [name, { calls: 5 }])) }), maxExpiresInSeconds: 86_400 } },
+    tools: named({
       ...RULEBOOK.tools, ...Object.fromEntries(extra.map((name) => [name, { needsPlan: true, target: { arg: '/id', canonicalise: [], pattern: '^.+$' } }])),
       refund: { ...RULEBOOK.tools.refund, ...dead },
       wire: { ...RULEBOOK.tools.wire, ...dead, ...(start.small === true ? { handlerTimeoutMs: 50 } : {}), hold: { ...HOLD.hold, ...(large === undefined ? {} : { alsoApprovedBy: large.alternates }) } },
-    },
+    }),
   };
   const pinned = upstream?.id ?? (start.wrap === true ? 'wrap' : 'local');
-  writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'binding', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook, tools: tools.map((t) => manifestToolEntry(t, pinned)) }));
+  writeFileSync(file, JSON.stringify({ mcpackManifest: 1, deployment: { id: 'binding', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook, tools: listed.map((t) => manifestToolEntry(t, pinned)) }));
   const only = (...names: readonly string[]) => {
     const [active, ...retired] = names.map((name) => ({ id: KEYS[name]!.id, key: KEYS[name]!.key }));
     return { active: active!, retired };
@@ -140,14 +145,15 @@ async function serve(h: JournalHome, table: ReturnType<typeof lockTable>, start:
   } as MCPackConfig;
   const input: AssembleInput = {
     ...createBuildBackend(tools), serverInfo: { name: 'binding', version: '1.0.0' }, holdSweepMs: 0, enforceIo: HEALTHY_IO,
-    ...(upstream === null ? {} : { upstream }), ...(start.wrap === true ? { toolUpstream: 'wrap' } : {}),
+    ...(upstream === null ? {} : { upstream, listed }), ...(start.wrap === true ? { toolUpstream: 'wrap' } : {}),
     journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', locks: table.provider(), compactionTimers: false, wall: () => h.clock.t, exit: () => undefined, ...(start.raw === undefined ? {} : { raw: start.raw }) },
     evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, log: (line: string) => h.logs.push(line) },
   };
   const started = await startAssembled(start.watch === true ? assemble(config, input) : assembleEnforcing(config, input));
   cleanups.push(() => started.handle.destroy({ timeoutMs: 0 }));
+  const plan = ({ tools: of, limits, targets, ...rest }: Fields): Fields => ({ ...rest, tools: (of as string[]).map(full), ...(limits === undefined ? {} : { limits: named(limits as Fields) }), ...(targets === undefined ? {} : { targets: named(targets as Fields) }) });
   const agent: Served['agent'] = async (tool, args, operationId) =>
-    textOf((await started.gate.callTool(started.stdioPrincipal!, tool, args, new AbortController().signal, operationId === undefined ? {} : { operationId })) as CallToolResult);
+    textOf((await started.gate.callTool(started.stdioPrincipal!, ...(tool === 'declare_intent' ? ([tool, plan(args)] as const) : ([full(tool), args] as const)), new AbortController().signal, operationId === undefined ? {} : { operationId })) as CallToolResult);
   return { ...started, calls, agent };
 }
 
@@ -240,7 +246,7 @@ describe('HU-R1: a start with another tool server or credential ends what was ma
     const { v: _v, seq: _seq, evidenceSeq: _es, evidencePrev: _ep, prev: _prev, hash: _hash, ts: _ts, ...said } = byId(ids.call);
     expect(said).toEqual({
       phase: 'expired', outcome: 'deny', rulesFired: ['hold.upstream_changed'], decisionId: expect.stringMatching(/^upc_[A-Za-z0-9_-]{22}\.expired$/), facts: ofHeld['facts'], holdId: ids.call,
-      planId: before.plan.id, principalKey: ofHeld['principalKey'], role: 'agent', tool: 'refund', argHash: ofHeld['argHash'], policyHash: ofHeld['policyHash'], upstream: 'up',
+      planId: before.plan.id, principalKey: ofHeld['principalKey'], role: 'agent', tool: 'up.refund', argHash: ofHeld['argHash'], policyHash: ofHeld['policyHash'], upstream: 'up',
     });
     expect(byId(ids.planHold)).toMatchObject({ phase: 'expired', outcome: 'deny', rulesFired: ['plan.upstream_changed'], decisionId: expect.stringMatching(/^upc_.{22}\.expired$/), planId: before.planHold.planId, tool: 'declare_intent' });
     const plans = ended.filter((r) => r['phase'] === 'plan');
@@ -351,7 +357,7 @@ describe('HU-R5: an item with another binding behind the pass is refused by the 
   it('nothing is dispatched, each under its rule', async () => {
     const { h, table } = await home();
     const g = await serve(h, table);
-    const other = upstreamBinding({ upstream: 'up', route: { command: 'other', args: [], env: [] } }, g.keys!, {}).current!;
+    const other = upstreamBinding([{ upstream: 'up', route: { command: 'other', args: [], env: [] } }], [], g.keys!, {}).of(['up.wire']);
     const rebind = (value: Fields): Fields => ({ ...value, binding: other });
     const plan = (await declare(g, 'refund', 5)).plan_handle;
     for (const change of [rebind, unbound]) {
@@ -369,7 +375,7 @@ describe('HU-R5: an item with another binding behind the pass is refused by the 
     expect(g.calls).toEqual(['sync']);
     await rewrite(g, planKeyOf(g.keys!.content, sync), rebind);
     await g.agent('sync', { amount: 1, plan_handle: sync }, 'op-1');
-    expect(endedBy((await journal(h)).evidence).filter((r) => r['phase'] === 'denied').map((r) => [r['tool'], r['rulesFired']])).toEqual([['refund', ['plan.upstream_changed']], ['sync', ['plan.upstream_changed']]]);
+    expect(endedBy((await journal(h)).evidence).filter((r) => r['phase'] === 'denied').map((r) => [r['tool'], r['rulesFired']])).toEqual([['up.refund', ['plan.upstream_changed']], ['up.sync', ['plan.upstream_changed']]]);
     expect(g.calls).toEqual(['sync']);
   });
 });
@@ -404,11 +410,11 @@ describe('HU-R7: the other deployments, and items without a binding', () => {
 
 describe('HU-R7: the largest records still fit', () => {
   it('with a 32-character key ID: the largest plan declare_intent accepts and a hold of a tool at the startup limit are stored, and the pass ends both', async () => {
-    const names = Array.from({ length: 10 }, (_, i) => `t${i}`.padEnd(128, 'x'));
+    const names = Array.from({ length: 10 }, (_, i) => `t${i}`.padEnd(125, 'x'));
     // Alternates that bring `wire`'s largest stored hold to exactly the limit, as startup counts it.
     const alternates: string[] = [];
     const roles = ['agent', 'approver'];
-    const fit = (list: readonly string[]): number => holdFitBytes('wire', roles, list);
+    const fit = (list: readonly string[]): number => holdFitBytes('up.wire', roles, list);
     while (fit([...alternates, 'r'.repeat(64)]) <= PERSISTED_LIMITS.recordBytes) alternates.push(`r${alternates.length}`.padEnd(64, 'r'));
     alternates[0] = alternates[0]!.slice(0, 60);
     alternates.push('z'.repeat(PERSISTED_LIMITS.recordBytes - fit([...alternates, 'z']) + 1));
@@ -423,7 +429,7 @@ describe('HU-R7: the largest records still fit', () => {
     const plan = (JSON.parse(await ask(50)) as { plan_handle: string }).plan_handle;
     const stored = await planOf(g, plan);
     expect([stored.binding!.length, (await holdOf(g, call)).binding!.length]).toEqual([141, 141]);
-    const used = Object.fromEntries(names.map((name) => [name, { calls: Number.MAX_SAFE_INTEGER, measure: Number.MAX_SAFE_INTEGER }]));
+    const used = Object.fromEntries(names.map((name) => [`up.${name}`, { calls: Number.MAX_SAFE_INTEGER, measure: Number.MAX_SAFE_INTEGER }]));
     // Judged with the longest keyed digest a record can hold, so with a later method too.
     const longest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
     const room = PERSISTED_LIMITS.recordBytes - recordBytesOf(planKeyOf(g.keys!.content, plan), { ...stored, used, binding: longest });
@@ -439,24 +445,26 @@ describe('the binding itself', () => {
   const fixed = (id: string, fill: number): LoadedKey => { const bytes = new Uint8Array(32).fill(fill); return { id, key: bytes, checkValue: keyCheckValue(bytes) }; };
   const rings = (content: LoadedKey, retired: LoadedKey[] = []) =>
     ({ content: ring(content, retired), request: ring(fixed('r', 2)), requestState: ring(fixed('s', 3)), webhook: ring(fixed('w', 4)), principal: ring(fixed('p', 5)) }) as unknown as DeploymentKeys;
-  const source: ToolSource = { upstream: 'up', route: { command: 'node', args: ['server.js'], env: ['REGION'], cwd: '/srv' } };
-  const options = (): FingerprintOptions => ({ forwardedEnv: { PATH: '/usr/bin', REGION: 'eu' }, secretFiles: [{ name: 'TOKEN', path: '/srv/token', bytes: Buffer.from('secret\n') }] });
+  const route = { command: 'node', args: ['server.js'], env: ['REGION'], cwd: '/srv' };
+  const options = (): FingerprintOptions => ({ servers: new Map([['up', { forwardedEnv: { PATH: '/usr/bin', REGION: 'eu' }, secretFiles: [{ name: 'TOKEN', path: '/srv/token', bytes: Buffer.from('secret\n') }] }]]) });
   const [C1, C2] = [fixed('c1', 1), fixed('c2', 6)];
+  const at = (content: LoadedKey, retired: LoadedKey[] = [], sources: readonly ToolSource[] = [{ upstream: 'up', route }]) => upstreamBinding(sources, [], rings(content, retired), options());
+  const item = (binding?: KeyedDigest | null) => ({ tool: 'up.wire', ...(binding === undefined ? {} : { binding }) });
 
   it('is made under every loaded content key, so a content-key change alone changes nothing; under a key not loaded, or null, it never matches', () => {
-    const made = upstreamBinding(source, rings(C1), options()).current!;
-    const after = upstreamBinding(source, rings(C2, [C1]), options());
-    expect(after.current).toMatch(/^hmac-sha384:c2:/);
-    expect([after.compare(made), after.compare(after.current), after.compare(null), after.compare(undefined)]).toEqual(['same', 'same', 'changed', 'unbound']);
-    expect(upstreamBinding(source, rings(C2), options()).compare(made)).toBe('changed');
-    expect(upstreamBinding({ ...source, upstream: 'renamed' }, rings(C1), options()).compare(made)).toBe('same');
-    expect(upstreamBinding({ ...source, route: { ...source.route!, cwd: '/other' } }, rings(C2, [C1]), options()).compare(made)).toBe('changed');
-    const none = upstreamBinding({ upstream: 'local' }, rings(C1), {});
-    expect([none.current, none.compare(null), none.compare(undefined), none.compare(made)]).toEqual([null, 'same', 'same', 'changed']);
+    const made = at(C1).of(['up.wire'])!;
+    const after = at(C2, [C1]);
+    expect(after.of(['up.wire'])).toMatch(/^hmac-sha384:c2:/);
+    expect([made, after.of(['up.wire']), null, undefined].map((stored) => after.compare(item(stored)))).toEqual(['same', 'same', 'changed', 'unbound']);
+    expect(at(C2).compare(item(made))).toBe('changed');
+    expect(at(C1, [], [{ upstream: 'renamed', route }]).compare(item(made))).toBe('changed');
+    expect(at(C2, [C1], [{ upstream: 'up', route: { ...route, cwd: '/other' } }]).compare(item(made))).toBe('changed');
+    const none = at(C1, [], [{ upstream: 'local' }]);
+    expect([none.of(['up.wire']), ...[null, undefined, made].map((stored) => none.compare(item(stored)))]).toEqual([null, 'same', 'same', 'changed']);
   });
 
   it('AC7: the stdio fingerprint has a pinned value (the one from main at b50028e, less identity.allowStaticOverHttp)', () => {
-    const from = { config: {}, roles: undefined, identity: { issuers: new Map(), resources: {}, authorizationServers: [] }, toolSource: source } as unknown as FingerprintSource;
+    const from = { config: {}, roles: undefined, identity: { issuers: new Map(), resources: {}, authorizationServers: [] }, toolSources: [{ upstream: 'up', route }] } as unknown as FingerprintSource;
     expect(configFingerprint(from, rings(C1), options())).toBe('sha384:591c48d24dd9ab4db48df158ddd3a616839c1e5f53ec130341225911f50dc61e05a33afa913f3121e84e0ad178910b82');
   });
 });
@@ -636,7 +644,7 @@ describe('HU-R6: a content-key switch at the same start', () => {
 
 describe('HU-R6: the edges of what ends an item', () => {
   it.each<[string, Fields]>([['a call hold', { kind: 'call' }], ['a plan hold', { kind: 'plan' }], ['a plan', {}]])('%s is left alone from the millisecond it expires', (_, item) => {
-    const at = (now: number): unknown => endReason({ v: 1, status: 'pending', expiresAt: 1000, ...item } as unknown as CallHoldRecord, now, undefined);
+    const at = (now: number): unknown => endReason({ v: 1, status: 'pending', expiresAt: 1000, ...item } as unknown as CallHoldRecord, now, undefined, new Map());
     expect([at(999), at(1000)]).toEqual(['legacy', undefined]);
   });
 
@@ -686,7 +694,7 @@ describe('HU-R4: a dead letter after the server changed', () => {
     const before = (await journal(h)).evidence.length;
     expect(await act(g, letters[0]!, records[0]!, 'redispatch')).toEqual({ ok: true, status: 'uncertain', refusal: 'upstream_changed' });
     const written = (await journal(h)).evidence.slice(before);
-    expect(written).toEqual([expect.objectContaining({ phase: 'dead_letter', outcome: 'deny', rulesFired: ['hold.upstream_changed'], holdId: letters[0], tool: 'wire', upstream: 'up', approval: expect.objectContaining({ decision: 'redispatch' }) })]);
+    expect(written).toEqual([expect.objectContaining({ phase: 'dead_letter', outcome: 'deny', rulesFired: ['hold.upstream_changed'], holdId: letters[0], tool: 'up.wire', upstream: 'up', approval: expect.objectContaining({ decision: 'redispatch' }) })]);
     expect(await holdOf(g, letters[0]!)).toEqual(records[0]);
     expect(await act(g, letters[1]!, records[1]!, 'settle_done')).toEqual({ ok: true, status: 'completed' });
     expect(await act(g, letters[2]!, records[2]!, 'settle_not_done')).toEqual({ ok: true, status: 'not_done' });
@@ -800,7 +808,7 @@ describe('HU-R8: what the pass ends stops counting toward its person', () => {
       },
     });
     const holds = createHoldStore({ store: raced, contentKey: () => keys.content, principalKey: () => keys.principal, requestKey: () => keys.request, now: () => g.gate.now() });
-    expect(await runLegacyPass({ store: raced, holds, now: () => g.gate.now(), binding: upstreamBinding({ upstream: 'up', route: { command: 'other', args: [], env: [] } }, keys, {}) })).toEqual({ holds: 1, planHolds: 0, plans: 0 });
+    expect(await runLegacyPass({ store: raced, holds, now: () => g.gate.now(), binding: upstreamBinding([{ upstream: 'up', route: { command: 'other', args: [], env: [] } }], [], keys, {}) })).toEqual({ holds: 1, planHolds: 0, plans: 0 });
     expect([batches, (await disk(h)).get(person)]).toEqual([2, expect.objectContaining({ holds: [], aboveCap: [1] })]);
   });
 

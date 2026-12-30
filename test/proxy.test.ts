@@ -1098,9 +1098,11 @@ describe('21A-03: the environment the upstream was started with reaches the fing
     const surface = await createMCPackProxy({ allowAll: true, keys: keys(), upstreams: [up.config] });
     cleanups.push(() => surface.handle.destroy());
     expect(calls.length).toBe(before + 1);
-    const options = calls[before]![2]!;
-    expect(options.forwardedEnv).toEqual(upstreamEnv([NAME]));
-    expect(options.forwardedEnv![NAME]).toBe('value-two');
+    const { servers } = calls[before]![2]!;
+    expect([...servers!.keys()]).toEqual([up.config.id]);
+    const { forwardedEnv } = servers!.get(up.config.id)!;
+    expect(forwardedEnv).toEqual(upstreamEnv([NAME]));
+    expect(forwardedEnv![NAME]).toBe('value-two');
     // A keyless proxy (no journal either) still starts; its fingerprint is made without keys, holding only the label.
     const keyless = await createMCPackProxy({ allowAll: true, upstreams: [upstream({ env: [NAME] }).config] });
     cleanups.push(() => keyless.handle.destroy());
@@ -1322,9 +1324,10 @@ describe('21A-13a: a proxy upstream\'s credentials come only from files the gate
     let forwarded: Readonly<Record<string, string>> | undefined;
     let held: Uint8Array[] = [];
     vi.mocked(configFingerprint).mockImplementationOnce((assembled, deploymentKeys, options) => {
-      seen = options?.secretFiles?.map((file) => ({ name: file.name, path: file.path, bytes: Buffer.from(file.bytes).toString('utf8') }));
-      held = options?.secretFiles?.map((file) => file.bytes) ?? [];
-      forwarded = options?.forwardedEnv;
+      const [values] = [...options!.servers!.values()];
+      seen = values!.secretFiles?.map((file) => ({ name: file.name, path: file.path, bytes: Buffer.from(file.bytes).toString('utf8') }));
+      held = values!.secretFiles?.map((file) => file.bytes) ?? [];
+      forwarded = values!.forwardedEnv;
       return actual.configFingerprint(assembled, deploymentKeys, options);
     });
     const surface = await createMCPackProxy({ allowAll: true, keys: keys(), upstreams: [withSecrets(up, { UPSTREAM_TOKEN: path })] });

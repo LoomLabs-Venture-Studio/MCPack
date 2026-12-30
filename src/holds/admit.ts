@@ -172,7 +172,7 @@ export interface HoldAdmissionOptions {
    * guard. Optional; the rulebook's and the hold's own roles always count.
    */
   readonly roles?: readonly string[];
-  /** The upstream every new hold is bound to (21B draft §5.5), read on every use. Default none (`null`). */
+  /** This copy's upstreams: every new hold is bound to its tool's (21B draft §5.5), read on every use. Default none (`null`). */
   binding?(): UpstreamBinding;
 }
 
@@ -763,7 +763,7 @@ export function createHoldAdmission(
         executions: [],
         sealedId,
         dedupeKey,
-        binding: opts.binding?.().current ?? null,
+        binding: opts.binding?.().of([call.tool]) ?? null,
         sealKeyId: seals.keyId,
         sealKeyCheck: seals.checkValue,
         resultSeals: seals.remaining,

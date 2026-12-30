@@ -5,7 +5,9 @@
  * **Another tool server or credential** (21B). Every call hold, plan hold and plan keeps the binding of the copy that
  * made it (`UpstreamBinding`, `src/manifest/fingerprint.ts`). One whose binding isn't this copy's ends with the parts
  * below, under the rules `hold.upstream_changed` and `plan.upstream_changed`; a hold keeps `refusal:
- * 'upstream_changed'`. In proxy mode, one without a binding ends as `legacy`, since no server changed. In every case an
+ * 'upstream_changed'`. A waiting call ends with its plan (21D): when the plan names another server that changed, the call
+ * is `changed` too, though its own server is the same ({@link UpstreamBinding.compare} says why). Calls are ended before
+ * plans, so a pass that stops part-way never leaves a call whose plan it has closed. In proxy mode, one without a binding ends as `legacy`, since no server changed. In every case an
  * item past its `expiresAt` is left alone: nobody can use it, and the sweep ends an expired hold with its own record.
  *
  * **Its person's limits** are given back in the same batch ({@link limitParts}), so asking again works at once.
@@ -87,17 +89,22 @@ export type StoredItem = CallHoldRecord | PlanHoldRecord | PlanRecord;
 /** An item's kind, as {@link EndedCounts} counts it. */
 export const kindOf = (record: StoredItem): keyof EndedCounts => (!('kind' in record) ? 'plans' : record.kind === 'plan' ? 'planHolds' : 'holds');
 
+/** The stored plans by their IDs, whatever their status, for {@link endReason}. A plan's tools and binding never change. */
+export type PlansById = ReadonlyMap<string, PlanRecord>;
+
 /**
  * Why a startup ends a stored item, or undefined when it leaves it: nobody can use it any more (decided, running,
- * uncertain, final or past its expiry), or it is this copy's own. An earlier build's item is asked first.
+ * uncertain, final or past its expiry), or it is this copy's own. An earlier build's item is asked first. A held call is
+ * compared through its plan too, which `plans` has.
  */
-export function endReason(record: StoredItem, now: number, binding: UpstreamBinding | undefined): EndReason | undefined {
+export function endReason(record: StoredItem, now: number, binding: UpstreamBinding | undefined, plans: PlansById): EndReason | undefined {
   const kind = kindOf(record);
   // 'approved' is still usable for a plan; for a call hold only a `v: 1` record could say it.
   const live = record.status === 'pending' || (record.status === 'approved' && (kind === 'plans' || (kind === 'holds' && record.v === 1)));
   if (!live || now >= record.expiresAt) return undefined;
   if (record.v === 1) return 'legacy';
-  const compared = binding?.compare(record.binding) ?? 'same';
+  const plan = 'planId' in record && record.kind === 'call' && record.planId !== null ? plans.get(record.planId) : undefined;
+  const compared = binding?.compare(record, plan) ?? 'same';
   return compared === 'same' ? undefined : compared === 'unbound' ? 'legacy' : 'upstream_changed';
 }
 
@@ -237,7 +244,7 @@ export interface LegacyPassOptions {
   readonly holds: HoldStore;
   /** The gate's time. */
   readonly now: () => number;
-  /** This copy's upstream; default none: only `v: 1` items end. */
+  /** This copy's upstreams; default none: only `v: 1` items end. */
   readonly binding?: UpstreamBinding | undefined;
   /**
    * Throws the start's refusal once this copy has read a higher configuration generation. Asked after every read and
@@ -261,12 +268,15 @@ export async function runLegacyPass(options: LegacyPassOptions): Promise<LegacyR
   const stopIfSuperseded = options.stopIfSuperseded ?? ((): void => undefined);
   const ended: Record<EndReason, EndedCounts> = { legacy: NONE_ENDED, upstream_changed: NONE_ENDED };
   let unrecorded = 0;
+  // Read once: no copy of an older generation can add a plan now, and one of this generation binds it as this copy does.
+  const plans = new Map<string, PlanRecord>();
+  for await (const [, entry] of store.scan('plan/', { fresh: true })) plans.set((entry.value as PlanRecord).id, entry.value as PlanRecord);
   /** One record: read it fresh, build its end if it is still one to end, commit; again on a conflict. */
   const end = async (key: string): Promise<void> => {
     for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
       const found = await store.get<StoredItem>(key, { fresh: true });
       const at = now();
-      const reason = found === undefined ? undefined : endReason(found.value, at, binding);
+      const reason = found === undefined ? undefined : endReason(found.value, at, binding, plans);
       if (found === undefined || reason === undefined) return;
       const { kind, recorded, returns, ...parts } = await itemEnd({ store, holds, principalKeyId: holds.principalKey().active.id }, key, found.version, found.value, reason, at);
       const limits = await limitParts(store, returns);
@@ -286,7 +296,7 @@ export async function runLegacyPass(options: LegacyPassOptions): Promise<LegacyR
   const todo: string[] = [];
   for (const prefix of ['hold/', 'plan/']) {
     for await (const [key, entry] of store.scan(prefix, { fresh: true })) {
-      if (endReason(entry.value as StoredItem, now(), binding) !== undefined) todo.push(key);
+      if (endReason(entry.value as StoredItem, now(), binding, plans) !== undefined) todo.push(key);
     }
   }
   for (const key of todo) await end(key);

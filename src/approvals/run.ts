@@ -107,6 +107,8 @@ import { open } from '../crypto/seal.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
+import { parseKeyedDigest } from '../journal/format.js';
+import { retiredRing } from '../keys/provider.js';
 import type { UpstreamBinding } from '../manifest/fingerprint.js';
 import { deadLetterEnded, matchesContentHash, readStoredPrincipal, requestKeyOf, sameHold } from '../holds/hold-store.js';
 import type { BatchParts, CallHoldRecord, EngineRun, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
@@ -116,6 +118,8 @@ import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.j
 import { CallMemo, dispatchReserved } from '../pipeline/stages.js';
 import type { AnswerCheck, PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, StagedCall } from '../pipeline/stages.js';
 import { readMeasure } from '../rulebook/target.js';
+import { planKeyOf } from '../plans/plan-store.js';
+import type { PlanRecord } from '../plans/plan-store.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { sessionView } from '../session/record.js';
 import { buildHoldEvent } from '../state/records.js';
@@ -159,7 +163,7 @@ export interface RunnerOptions {
   readonly plans: PlanLookup;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
-  /** This copy's upstream (21B draft §5.5), read on every use: a hold made for another one never runs. Default none. */
+  /** This copy's upstreams (21B draft §5.5), read on every use: a hold made for another one never runs. Default none. */
   binding?(): UpstreamBinding;
   /** `CallContext.mode`: the gate's mode (21A-09a); default `'enforce'`. */
   readonly mode?: GateMode | undefined;
@@ -334,6 +338,19 @@ export function createRunner(opts: RunnerOptions): Runner {
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
   const running = new Set<Promise<unknown>>();
+
+  /**
+   * The plan the call was held under, whatever its status, read under the content key both were made with (a dead letter
+   * outlives a key switch, and its plan with it): through it the call is bound to every server the plan names.
+   */
+  const planOf = async (record: CallHoldRecord, stored: StoredRequest): Promise<PlanRecord | undefined> => {
+    if (record.planId === null || stored.planHandle === null) return undefined;
+    const active = holds.contentKey();
+    const madeUnder = parseKeyedDigest(record.contentHash)?.keyId;
+    const ring = madeUnder === undefined || madeUnder === active.active.id ? active : retiredRing(active, madeUnder);
+    const plan = ring === undefined ? undefined : (await holds.store.get<PlanRecord>(planKeyOf(ring, stored.planHandle)))?.value;
+    return plan?.id === record.planId ? plan : undefined;
+  };
 
   /** Checks 4 to 7 and the start batch, inside the caller's turn. */
   const checkAndStart = async (
@@ -675,8 +692,9 @@ export function createRunner(opts: RunnerOptions): Runner {
       if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_unavailable' };
       if (status === 'inactive') return { kind: 'final', refusal: 'caller_inactive', rule: 'caller.inactive' };
 
-      // The second lock behind the startup pass (21B draft §5.5): the approval was for another tool server or credential.
-      if ((opts.binding?.().compare(record.binding) ?? 'same') !== 'same') {
+      // The second lock behind the startup pass (21B draft §5.5): the approval was for another tool server or credential, the
+      // call's own or one that its plan names.
+      if ((opts.binding?.().compare(record, await planOf(record, stored)) ?? 'same') !== 'same') {
         return { kind: 'final', refusal: 'upstream_changed', rule: 'hold.upstream_changed' };
       }
 

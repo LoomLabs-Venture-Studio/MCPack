@@ -143,7 +143,7 @@ export interface PlanRecord {
   readonly expiresAt: number;
   readonly goal: string;
   readonly holdKey?: string;
-  /** The tool server the plan was declared for (21B draft §5.5): null in build and wrap mode, absent on a plan an earlier development build wrote. It never leaves the journal. */
+  /** The tool servers of its `tools` (21B draft §5.5; `UpstreamBinding`): null for own tools alone and in build and wrap mode, absent on a plan an earlier development build wrote. It never leaves the journal. */
   readonly binding?: KeyedDigest | null;
   /**
    * Written by a watch copy only (21A-19; contracts draft 2.3): what enforce mode would have done with the request,
@@ -312,7 +312,7 @@ export interface PlanStoreOptions {
   isVisible(tool: string, role: string | undefined): boolean;
   readonly toolNames: ReadonlySet<string>;
   readonly unusedBurst?: UnusedBurstSetting | undefined;
-  /** The upstream every new plan and plan hold is bound to, and stage 6 compares a plan with (21B draft §5.5), read on every use. Default none (`null`). */
+  /** This copy's upstreams: every new plan and plan hold is bound to those of its tools, and stage 6 compares a plan with them (21B draft §5.5), read on every use. Default none (`null`). */
   binding?(): UpstreamBinding;
   /** Gate time; default `Date.now`. */
   now?(): number;
@@ -692,7 +692,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26): refused as an expired one.
     if (record.v === 1) return { ok: false, hint: 'expired', rule: 'plan.legacy' };
     // The second lock behind the startup pass (21B draft §5.5): a plan for another tool server or credential is never used.
-    if ((opts.binding?.().compare(record.binding) ?? 'same') !== 'same') return { ok: false, hint: 'expired', rule: 'plan.upstream_changed' };
+    if ((opts.binding?.().compare(record) ?? 'same') !== 'same') return { ok: false, hint: 'expired', rule: 'plan.upstream_changed' };
     if (!record.tools.includes(query.tool)) return { ok: false, hint: 'not_in_plan', rule: 'plan.tool_not_in_plan' };
     const named = Object.hasOwn(record.targets, query.tool) ? record.targets[query.tool] : undefined;
     const rule = ruleOf(query.tool);
@@ -1000,7 +1000,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       expiresAt: planned.expiresAt,
       goal: request.goal,
       ...(holdKey === undefined ? {} : { holdKey }),
-      binding: opts.binding?.().current ?? null,
+      binding: opts.binding?.().of(request.tools) ?? null,
       ...(watching ? { watch: { wouldBe: would?.outcome ?? null } } : {}),
     };
     // Draft §7 (20-RV-5): the plan's own records, measured as the writer measures them, with their keys, and refused

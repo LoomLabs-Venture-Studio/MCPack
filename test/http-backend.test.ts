@@ -506,10 +506,12 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     };
   }
 
-  it('the URL, the headers, a credential and its scheme end holds; a path, the CA file, the idle time and the ID do not', async () => {
+  it('the URL, the headers, a credential, its scheme and the ID end holds; a path, the CA file and the idle time do not', async () => {
     const upstream = await server({ 'tools/list': listOf(tool('ok')) });
     const auth = (extra: object = {}) => ({ Authorization: { scheme: 'Bearer', file: token, ...extra } });
     const base = () => entry(upstream.url);
+    /** What a hold made at one start is at a later one. */
+    const later = (made: Awaited<ReturnType<typeof started>>, now: typeof made) => now.binding.compare({ tool: 'remote.ok', binding: made.binding.of(['remote.ok']) });
     const first = await started(base());
     const again = await started(base());
     expect(again.fingerprint).toBe(first.fingerprint);
@@ -534,13 +536,13 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
       ["the CA file's content", { caFile: await file(`# a comment\n${certificates.ca}`) }, 'same'],
       ['no CA file beside the same one', { idleTimeoutMs: 300_000 }, 'same'],
       ['idleTimeoutMs', { idleTimeoutMs: 5_000 }, 'same'],
-      ["the upstream's id", { id: 'other' }, 'same'],
+      ["the upstream's id", { id: 'other' }, 'changed'],
     ];
     for (const [name, extra, effect] of rows) {
       const next = await started(entry(upstream.url, extra));
       const unchanged = name === 'no CA file beside the same one';
       expect(next.fingerprint === first.fingerprint, `fingerprint, ${name}`).toBe(unchanged);
-      expect(first.binding.compare(next.binding.current), name).toBe(effect);
+      expect(later(first, next), name).toBe(effect);
     }
     // A trailing line break is in the file the fingerprint digests, and not in the value the binding digests.
     const bare = await file(TOKEN);
@@ -548,7 +550,7 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     writeFileSync(bare, `${TOKEN}\r\n`);
     const after = await started(entry(upstream.url, { secretHeaders: auth({ file: bare }) }));
     expect(after.fingerprint).not.toBe(before.fingerprint);
-    expect(before.binding.compare(after.binding.current)).toBe('same');
+    expect(later(before, after)).toBe('same');
     for (const text of made.texts) expect(text).not.toMatch(/MARKER|https:\/\/127|BEGIN CERTIFICATE/);
   }, 60_000);
 
@@ -564,11 +566,11 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
     const one = Buffer.from('first-secret\n');
     const two = Buffer.from('second-secret\n');
     const caBytes = Buffer.from('ca-bytes');
-    const options = { secretFiles: [{ name: 'X-Two', path: '/two', bytes: two }, { name: 'Authorization', path: '/one', bytes: one }], upstreamCa: caBytes };
+    const options = { servers: new Map([['remote', { secretFiles: [{ name: 'X-Two', path: '/two', bytes: two }, { name: 'Authorization', path: '/one', bytes: one }], upstreamCa: caBytes }]]) };
     const assembled = {
       config: {},
       identity: { issuers: new Map(), resources: {}, authorizationServers: [] },
-      toolSource: { upstream: 'remote', route },
+      toolSources: [{ upstream: 'remote', route }],
     } as unknown as Parameters<typeof fingerprintInput>[0];
     const digest = (label: string, bytes: Uint8Array) => keyedDigest(KEYS.content as never, label, bytes);
     const expected = {
@@ -587,16 +589,16 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
       digest('mcpack-fingerprint-route-v1', Buffer.from(canonicalise(expected), 'utf8')),
     );
     const sorted = { ...route, headers: [...route.headers].reverse(), secretHeaders: [...route.secretHeaders].reverse() };
-    const binding = (value: typeof route) => upstreamBinding({ upstream: 'remote', route: value } as never, KEYS as never, options).current;
+    const binding = (value: typeof route) => upstreamBinding([{ upstream: 'remote', route: value }], [], KEYS as never, options).of(['remote.ok']);
     expect(binding(sorted)).toEqual(binding(route));
   });
 
-  it("the stdio route's fingerprint and binding are unchanged, against stored values", () => {
+  it("the stdio route's fingerprint is unchanged, against a stored value, and so is the server's own digest inside the binding", () => {
     const source = {
       upstream: 'local',
       route: { command: '/usr/bin/node', args: ['server.js'], env: ['TOKEN_NAME'], cwd: '/srv' },
     };
-    const options = { forwardedEnv: { PATH: '/bin', TOKEN_NAME: 'v' }, secretFiles: [{ name: 'S', path: '/p', bytes: Buffer.from('secret-value\n') }] };
+    const options = { servers: new Map([['local', { forwardedEnv: { PATH: '/bin', TOKEN_NAME: 'v' }, secretFiles: [{ name: 'S', path: '/p', bytes: Buffer.from('secret-value\n') }] }]]) };
     const assembled = {
       config: {},
       roles: undefined,
@@ -606,10 +608,12 @@ describe('HU-F1: the fingerprint and the binding, for each row of §5.4', () => 
       developer: undefined,
       rulebook: undefined,
       riskEngine: undefined,
-      toolSource: source,
+      toolSources: [source],
     } as unknown as Parameters<typeof fingerprintInput>[0];
     const input = fingerprintInput(assembled, KEYS as never, options);
-    expect([input.routes, upstreamBinding(source, KEYS as never, options).current]).toEqual(STDIO_GOLDEN);
+    const [routes, inner] = STDIO_GOLDEN;
+    const outer = keyedDigest(KEYS.content as never, 'mcpack-upstream-binding-v1', Buffer.from(canonicalise({ v: 2, upstreams: [{ id: 'local', binding: inner }] }), 'utf8'));
+    expect([input.routes, upstreamBinding([source], [], KEYS as never, options).of(['local.ok'])]).toEqual([routes, outer]);
   });
 });
 

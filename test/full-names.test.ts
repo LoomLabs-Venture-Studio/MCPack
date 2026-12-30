@@ -372,7 +372,7 @@ describe('GW-N6: a server\'s names and pins say nothing about how many servers t
 
 describe('a rulebook that has the name without the ID', () => {
   const rulebook = (extra: object, tools: object = { 'files.read': { needsPlan: true } }) => ({ version: 1, planApproverRole: 'a', planCaps: {}, tools, ...extra });
-  const context = { tools: [named('files.read')], roles: { a: { inherits: [], tools: [] } } as RoleConfig, mode: 'watch' as const, keys: true, upstream: 'files' };
+  const context = { tools: [named('files.read')], roles: { a: { inherits: [], tools: [] } } as RoleConfig, mode: 'watch' as const, keys: true, upstreams: ['files'] };
   const HINT = '; write "files.read": a tool server\'s tools carry its ID in front.';
 
   it.each([
@@ -382,7 +382,7 @@ describe('a rulebook that has the name without the ID', () => {
   ])('%s: the refusal says which name to write', (_label, given, text) => {
     expect(() => normaliseRulebook(given, context)).toThrow(text + HINT);
     // Nothing to suggest for a name that no tool has after the ID, nor in build mode, where a dot is only a dot.
-    expect(() => normaliseRulebook(given, { ...context, tools: [named('files.write'), named('files.read')], upstream: undefined })).toThrow(`${text}.`);
+    expect(() => normaliseRulebook(given, { ...context, tools: [named('files.write'), named('files.read')], upstreams: [] })).toThrow(`${text}.`);
   });
 
   it('startup gives it, from the manifest too', { timeout: SPAWN_TIMEOUT }, async () => {

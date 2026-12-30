@@ -1760,7 +1760,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         // A plan written before 21A that the first start's pass missed (contracts draft 4, A-26).
         if (plan.v === 1) return refused('plan.legacy');
         // Nor one declared for another tool server or credential (21B draft §5.5), as stage 6 refuses it.
-        if ((opts.binding?.().compare(plan.binding) ?? 'same') !== 'same') return refused('plan.upstream_changed');
+        if ((opts.binding?.().compare(plan) ?? 'same') !== 'same') return refused('plan.upstream_changed');
         // A plan a watch copy approved is never used by an enforcing one (21A-19; contracts draft 2.3).
         if (plan.watch !== undefined) return refused('plan.watch_only');
         // The claim commits only against the plan as checked.
