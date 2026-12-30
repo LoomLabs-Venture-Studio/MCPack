@@ -18,7 +18,7 @@
  * and the keys, before anything is built; any other failure still refuses the start.
  *
  * **What it leaves but the rulebook blocks** (21D). An item made under another rulebook is neither ended nor changed: with
- * that rulebook back it can be used again, until it expires. The pass counts such items in the scan it makes anyway
+ * that rulebook back it can be used again, until it expires or its limits are used up. The pass counts such items in the scan it makes anyway
  * ({@link LegacyReport.blocked}), and the dead letters that no role may settle ({@link LegacyReport.unsettleable}).
  *
  * **Several copies.** Once this copy's `writer` record is on disk, no copy of an older generation can create or approve

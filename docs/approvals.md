@@ -44,13 +44,13 @@ An approval is for one tool server and one account. In proxy mode, when MCPack s
 
 ## When the rulebook changes
 
-An approval is also for one rulebook. After a start with another one, nothing that waits is ended, but nothing made under the old one can be used: an approved call isn't run (`status: 'refused'`, `refusal: 'policy_changed'`), and a plan is refused as expired, also when its approval comes only now. In enforce mode the start says how many there are, beside those it ended:
+An approval is also for one rulebook. After a start with another one, nothing that waits is ended, but nothing made under the old one can be used: an approved call isn't run (`status: 'refused'`, `refusal: 'policy_changed'`), and a plan is refused as expired where the tool still needs a plan, also when its approval comes only now. In enforce mode the start says how many there are, beside those it ended:
 
 ```
 MCPack: 3 call holds and 2 plans were made under another rulebook and can't be used while this one is in force.
 ```
 
-With the same rulebook back, under a higher generation, they can be used again until they expire. A call that somebody approved meanwhile can't: that refusal is final. Adding, removing or renaming a tool server changes the rulebook too. Watch mode says nothing about them, because a watch copy approves nothing and refuses no call for its plan.
+With the same rulebook back, under a higher generation, they can be used again until they expire or their limits are used up. A plan that is used up is counted too. A call that somebody approved meanwhile can't: that refusal is final. Adding, removing or renaming a tool server changes the rulebook too. Watch mode says nothing about them, because a watch copy approves nothing and refuses no call for its plan.
 
 ## The approver API
 
@@ -223,7 +223,7 @@ proofVerifiers: {
 },
 ```
 
-Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below). The verifier isn't asked about a dead letter that was made for another tool server, address or credential than this start's: it would look at the wrong account. The record then says `proofVerified: false`, as for a tool without a verifier. Nor is it asked once the stored request is gone, because the idempotency key went with it; the action's evidence record then has no `proofVerified`. Settling the latest run deletes the request, so an earlier run can then only be settled as not done by an override.
+Only `true` counts as proof. `false`, a throw or no answer within 5 s leaves settling as not done an override (below). In proxy mode, the verifier isn't asked about a dead letter that was made for another tool server, address or credential than this start's: it would look at the wrong account. The record then says `proofVerified: false`, as for a tool without a verifier. MCPack can't see a change behind an own tool, a wrapped server, or the same address and credential. Then the verifier is asked, may look at the new account, find nothing and confirm wrongly: check the old account yourself. Nor is it asked once the stored request is gone, because the idempotency key went with it; the action's evidence record then has no `proofVerified`. Settling the latest run deletes the request, so an earlier run can then only be settled as not done by an override.
 
 ### `developerApprover`
 
@@ -280,7 +280,7 @@ rulebook: {
 - **`settle_done`**: the call did take effect; an optional `resultRef` (an upstream ID) is recorded.
 - **`settle_not_done`** with a `proofRef` the tool's `ProofVerifier` confirms: the call had no effect; its reservation is released.
 - **`settle_not_done` without confirmed proof is an override**: only the tool's `overrideRole` may do it, and only with a written `reason` (at most 500 characters). It is recorded as an override. `overrideRole` must differ from `role`.
-- **After the tool server or its credential changed,** the `ProofVerifier` isn't asked: it would look at the new account, find nothing and confirm wrongly. Check the old account yourself. "Not done" then needs the override, so for a tool without an `overrideRole` only "done" can be recorded. With the old server and credential back, the verifier is asked again.
+- **In proxy mode, after the tool server, its address or its credential changed,** the `ProofVerifier` isn't asked: it would look at the new account, find nothing and confirm wrongly. Check the old account yourself. "Not done" then needs the override, so for a tool without an `overrideRole` only "done" can be recorded, or add an `overrideRole` and start again. With the old server and credential back, the verifier is asked again. MCPack can't see a change behind an own tool, a wrapped server, or the same address and credential. Then the verifier is asked, may look at the new account, find nothing and confirm wrongly: check the old account yourself.
 - **Settle a tool's dead letters before you take its rule away.** Nobody can see or settle a dead letter whose tool isn't served any more, or whose rule has lost its `deadLetter`. In enforce mode each start says how many there are ([the line](journal.md#messages)). A call that was still going when its copy stopped is a dead letter only later, so the first start may not count it.
 - **`redispatch`**: run it again, naming the latest execution, which must be `uncertain`; it carries the same idempotency key. At most 8 attempts per hold. Rules on the person's session count what the call's own earlier run added, so a rule on a data class that the tool itself reaches can refuse the run again (`rules_changed`): settle the dead letter. The agent's next call meets the same rule: with the rule in `hold.when` it is held and runs once approved, with `denyIf` it is refused until the [session](sessions.md) ends.
 - **A run that was never sent doesn't count as the latest.** When MCPack can't reach or verify an HTTP tool server, or a `redispatch` is [recorded too late](#after-a-503-journal_unavailable), the run's execution is `failed` with `notSent: true`, its usage is given back, and the hold is the same dead letter as before. Run it again by naming the same execution as the first time. Each such run counts toward the 8.

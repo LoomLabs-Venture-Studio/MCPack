@@ -2379,7 +2379,7 @@ export function endedUnrecordedLine(count: number): string {
 
 /**
  * The operator line when holds or plans that wait or are open were made under another rulebook (21D) **[DOCUMENTED]**:
- * counts only. Nothing of theirs was changed: with that rulebook back they can be used again, until they expire.
+ * counts only. Nothing of theirs was changed: with that rulebook back they can be used again, until they expire or their limits are used up.
  *
  * @since v2.0 (Phase 21)
  */

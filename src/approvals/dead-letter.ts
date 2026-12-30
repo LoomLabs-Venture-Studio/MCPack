@@ -19,8 +19,8 @@
  *   idempotency key. Without one (no verifier, `false`, a throw, no answer in
  *   5 s, or the request gone with its key), it is an **override**: only the
  *   tool's override role may make it, with a written reason of at most 500
- *   characters; else `override_required`. The verifier isn't asked about a hold made for another tool server or account
- *   than today's (21D): it would look where the call never ran, find nothing and confirm.
+ *   characters; else `override_required`. In proxy mode, the verifier isn't asked about a hold made for
+ *   another tool server or account than today's (21D): it would look where the call never ran, find nothing and confirm.
  * - **Re-dispatch** (`redispatch`): the stored request runs once more under a
  *   new execution and the same idempotency key, through the run on approval's
  *   checks 2 to 7 (`src/approvals/run.ts`), with the earlier of the plan's
@@ -228,9 +228,12 @@ export type DeadLetterActionResponse =
  * operator's `proofRef` shows a run had no effect upstream, for example by
  * looking up the run's idempotency key there. Only `true` counts as proof;
  * `false`, a throw, or no answer before `signal` aborts (5 s) leaves settling
- * as not done an override. Called outside any store write. Never called for a
- * dead letter made for another tool server, address or credential than this
- * copy's: it would look at the wrong account.
+ * as not done an override. Called outside any store write. In proxy mode, never
+ * called for a dead letter made for another tool server, address or credential
+ * than this copy's: it would look at the wrong account. MCPack can't see a change
+ * behind an own tool, a wrapped server, or the same address and credential. Then
+ * the verifier is asked, may look at the new account, find nothing and confirm
+ * wrongly: check the old account yourself.
  *
  * @since v2.0 (Phase 18)
  */

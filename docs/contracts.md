@@ -1048,7 +1048,7 @@ A call the rulebook or the engine holds is sealed and stored; a person decides i
 
 - **`HoldView`** is what an approval screen shows; **`DeadLetterView`** what an operator sees; **`PlanView`** what an engine sees of a plan (§5).
 - **`HoldStatement`** and **`SignedAction`** (both `v: 0`) are the statement a decision binds by its digest, and one decision, which an approver may sign ([docs/approvals.md](approvals.md#what-a-screen-shows-holdview)).
-- **`policyHash`.** In 2.0 a run's records have the `policyHash` of the statement its approver answered. A later version may run an approval after a rulebook change that doesn't touch its tool. Don't rely on the two being equal.
+- **`policyHash`.** In 2.0 a run on approval's records have the `policyHash` of the statement its approver answered. A later version may run an approval after a rulebook change that doesn't touch its tool. Don't rely on the two being equal.
 - `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are state records: **[INTERNAL]**, not exported.
 
 ### 6.2 Self-approval

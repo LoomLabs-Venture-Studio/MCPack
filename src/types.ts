@@ -185,8 +185,10 @@ export interface MCPackConfig {
    * letter's run had no effect upstream. Each named tool must have a rulebook
    * entry with `deadLetter`. Without one for a tool, settling its dead letters
    * as not done is an override (the tool's override role, with a reason). So
-   * it is for a dead letter made for another tool server, address or
-   * credential than this start's: its verifier isn't asked.
+   * it is, in proxy mode, for a dead letter made for another tool server,
+   * address or credential than this start's: its verifier isn't asked. MCPack can't see a change behind an own tool,
+   * a wrapped server, or the same address and credential. Then the verifier is asked, may look at the new account,
+   * find nothing and confirm wrongly: check the old account yourself.
    *
    * @since v2.0 (Phase 18)
    */
