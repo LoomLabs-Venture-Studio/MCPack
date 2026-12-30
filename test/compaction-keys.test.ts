@@ -14,11 +14,12 @@ import { buildSnapshot, carriedIds, JOURNAL_CHAIN_OPTIONS, sealSnapshot } from '
 import type { CompactOutcome, SnapshotParams } from '../src/journal/compaction.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
+import { MAX_FRAME_BYTES } from '../src/journal/format.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { runMcpackCli } from '../src/journal/tool.js';
 import type { HashSetting } from '../src/state/store.js';
 import { faultFs, sysError } from './support/fault-fs.js';
-import { ALICE, BOB, journalHome, json, key as newKey, lockTable, OPS, ring, startGate, T0 } from './support/journal-gate.js';
+import { ALICE, BOB, journalHome, json, key as newKey, LEAD, lockTable, OPS, person, ring, RULEBOOK, startGate, T0 } from './support/journal-gate.js';
 import type { GateKeys, JournalGate, JournalHome, Json } from './support/journal-gate.js';
 
 const homes: JournalHome[] = [];
@@ -390,4 +391,124 @@ describe('a compaction after each of several key changes', () => {
     expect([...seen.dropped]).toEqual(expect.arrayContaining(['hold/plan/approved', 'hold/plan/denied', 'hold/plan/expired', 'hold/call/completed', 'hold/call/closed', 'plan', 'op', 'usage', 'rolling']));
     expect(Math.min(seen.decided, seen.used, seen.settled, seen.capped)).toBeGreaterThan(0);
   }, 60_000);
+});
+
+describe('every cap against a simple model, with a carried list longer than an ordinary record', () => {
+  // No plan is needed, so nothing but the caps decides a call. Two people; every limit is a day long.
+  const rulebook = {
+    ...RULEBOOK,
+    tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools['issue_refund'], needsPlan: false, deadLetter: { role: 'ops', overrideRole: 'lead' } }, note: { needsPlan: true } },
+    admission: { openPlans: 50, pendingHolds: 50, perMinute: 60, burst: 1_000, deploymentWide: 1_000_000 },
+    planCaps: { '*': { tools: { note: { calls: 5 } }, maxExpiresInSeconds: 86_400, aboveCapPerDay: 2 } },
+  } as unknown as typeof RULEBOOK;
+  const people = [ALICE, person('person-a', { userKey: 'u2', quotaKey: 'u2' })];
+
+  it('key changes, compactions, restarts and settled dead letters in a seeded order: each limit has exactly what the model says is left, never more and never less', async () => {
+    const seen = { changes: 0, compactions: 0, last: 0, over: 0, uncertain: 0, done: 0, notDone: 0, longest: 0 };
+
+    const walk = async (seed: number): Promise<void> => {
+      const random = seeded(seed);
+      const pick = <T,>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!;
+      const h = await home();
+      const ids = { content: ['c1'], principal: ['p1'] };
+      const start = (): Promise<JournalGate> => startGate(h, { keys: keysOf(ids.content, ids.principal), rulebook });
+      /** The model: what each limit was charged, and when. A charge counts for a day. */
+      const charges = new Map<string, { at: number; n: number }[]>();
+      const used = (limit: string): number => (charges.get(limit) ?? []).filter((c) => h.clock.t - c.at < 24 * HOUR).reduce((sum, c) => sum + c.n, 0);
+      const charge = (limit: string, n: number): { at: number; n: number } => {
+        const made = { at: h.clock.t, n };
+        charges.set(limit, [...(charges.get(limit) ?? []), made]);
+        return made;
+      };
+      const letters: { id: string; under: string; charged: { n: number } }[] = [];
+      let filler = 0;
+      let g = await start();
+      for (let step = 0; step < 90; step += 1) {
+        const label = `walk ${seed}, step ${step}, keys ${JSON.stringify(ids)}`;
+        const who = pick([0, 1]);
+        const caller = people[who]!;
+        const roll = random();
+        if (roll < 0.45) {
+          // The last amount that fits an invoice's window, or one cent more; or some of it.
+          const invoice = `inv-${pick([1, 2, 3])}`;
+          const limit = `usage ${who} ${invoice}`;
+          const left = 10_000 - used(limit);
+          const amount = Math.max(0, pick([left, left + 1, Math.floor(left / 3), Math.floor(left / 2)]));
+          const reply = await g.call(caller, 'issue_refund', { invoice_id: invoice, amount });
+          const text = (reply.content[0] as { text: string }).text;
+          if (amount <= left) {
+            expect(text, `${label}: ${amount} of ${left} left`).toBe('done issue_refund');
+            charge(limit, amount);
+            if (amount === left) seen.last += 1;
+            continue;
+          }
+          expect(text, `${label}: ${amount} of ${left} left`).toContain('"status":"held"');
+          seen.over += 1;
+          const id = (JSON.parse(text) as { hold_id: string }).hold_id;
+          const end = pick(['deny', 'run', 'hang', 'leave'] as const);
+          if (end === 'leave') continue;
+          if (end === 'hang') g.hang('issue_refund');
+          expect(await g.decide(BOB, id, end === 'deny' ? 'deny' : 'approve'), label).toMatchObject({ ok: true });
+          if (end === 'deny') continue;
+          const charged = charge(limit, amount);
+          await g.settled();
+          if (end === 'run') continue;
+          for (let i = 0; i < 400 && (await g.record(id))?.status !== 'uncertain'; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+          expect((await g.record(id))?.status, label).toBe('uncertain');
+          letters.push({ id, under: ids.content[0]!, charged });
+          seen.uncertain += 1;
+          // A stopped copy's run never answers: the next start has a tool that does.
+          await g.crash();
+          g = await start();
+        } else if (roll < 0.6) {
+          const limit = `deploys ${who}`;
+          const fits = used(limit) < 5;
+          expect((await g.call(caller, 'deploy', { service: 'api' })).isError !== true, `${label}: deploy`).toBe(fits);
+          if (fits) charge(limit, 1);
+          seen[fits ? 'last' : 'over'] += 1;
+        } else if (roll < 0.7) {
+          const limit = `above cap ${who}`;
+          const fits = used(limit) < 2;
+          expect((await g.call(caller, 'declare_intent', { goal: 'more', tools: ['note'], limits: { note: { max_calls: 50 } } })).isError !== true, `${label}: above cap`).toBe(fits);
+          if (fits) charge(limit, 1);
+        } else if (roll < 0.78 && letters.length > 0) {
+          const [letter] = letters.splice(Math.floor(random() * letters.length), 1) as [(typeof letters)[number]];
+          const at = ring(key(letter.under));
+          const done = random() < 0.5;
+          const reply = done
+            ? await g.act(OPS, letter.id, { action: 'settle_done', resultRef: 'ref-1' } as never, at)
+            : await g.act(LEAD, letter.id, { action: 'settle_not_done', reason: 'not applied' } as never, at);
+          expect(reply, label).toMatchObject({ ok: true });
+          if (!done) letter.charged.n = 0;
+          seen[done ? 'done' : 'notDone'] += 1;
+        } else if (roll < 0.86) {
+          h.clock.t += pick([5, 11, 30]) * HOUR;
+        } else {
+          // Other people's windows, more than an ordinary record could list; then one of a compaction, a restart, a key change.
+          const put = Object.fromEntries(Array.from({ length: 150 }, () => [`usage/hmac-sha384:${ids.content[0]!}:${(filler += 1).toString(16).padStart(96, '0')}`, { v: 1, buckets: [[h.clock.t, 1, 5]], windowSeconds: 86_400 }]));
+          expect(await g.store.commit({ put }), label).toEqual({ ok: true });
+          const how = pick(['compact', 'key', 'key', 'both'] as const);
+          if (how !== 'key') {
+            expect(await compact(g), label).toMatchObject({ done: true });
+            seen.compactions += 1;
+          }
+          await (random() < 0.5 ? g.close() : g.crash());
+          if (how !== 'compact' && ids.content.length < 5) {
+            const next = ids.content.length + 1;
+            ids.content.unshift(`c${next}`);
+            if (random() < 0.3) ids.principal.unshift(`p${next}`);
+            seen.changes += 1;
+          }
+          g = await start();
+          const list = (await g.store.get(CARRIED_KEY))?.value;
+          if (list !== undefined) seen.longest = Math.max(seen.longest, JSON.stringify(list).length);
+        }
+      }
+      await g.close();
+      await verifies(h);
+    };
+    await Promise.all(Array.from({ length: 12 }, (_, i) => walk(i + 1)));
+    expect(seen.longest).toBeGreaterThan(2 * MAX_FRAME_BYTES);
+    expect(Math.min(seen.changes, seen.compactions, seen.last, seen.over, seen.uncertain, seen.done, seen.notDone)).toBeGreaterThan(10);
+  }, 120_000);
 });
