@@ -23,10 +23,18 @@
  * @since v2.0 (Phase 20)
  */
 import { readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer, loaded by loadClientClass.
 import type { Client } from '@modelcontextprotocol/client';
-import { loadClientClass, MAX_TOOL_LIST_PAGES } from '../backend.js';
+import {
+  LISTED_TWICE_TEXT,
+  MAX_TOOL_LIST_PAGES,
+  REPEATED_CURSOR_TEXT,
+  TOO_MANY_PAGES_TEXT,
+  TWO_DEFINITIONS_TEXT,
+  loadClientClass,
+} from '../backend.js';
 import { escapeForDisplay } from '../display.js';
 import { upstreamEnv } from '../proxy.js';
 import { UpstreamStartError, UpstreamStdioTransport } from '../transport/upstream-stdio.js';
@@ -180,38 +188,40 @@ function pageFailure(error: unknown, page: number, timeoutMs: number): Exclude<P
 /**
  * Every page of the upstream's `tools/list`, by proxy mode's rules
  * (`listAllTools` in `src/backend.ts`), so the tools are the ones startup
- * pins: each page with a raw `tools/list` request; a name already listed is
- * skipped on a later page (a server that ignores the cursor sends the same
- * page again); stop on a missing, empty or repeated cursor, or after
- * `MAX_TOOL_LIST_PAGES` pages. Unlike startup, a failed first page is a
- * failure, never an empty list.
+ * pins: each page with a raw `tools/list` request; stop on a missing or empty
+ * cursor. A repeated cursor, a name listed twice or a list past
+ * `MAX_TOOL_LIST_PAGES` pages is refused, as at startup. Unlike wrap mode, a failed first
+ * page is a failure, never an empty list.
  */
 async function listEveryPage(
   client: Client,
+  upstream: string,
   timeoutMs: number,
 ): Promise<{ readonly name: string; readonly description?: string; readonly inputSchema?: unknown }[] | Exclude<PinsOutcome, { status: 'ok' }>> {
-  const tools: { readonly name: string; readonly description?: string; readonly inputSchema?: unknown }[] = [];
-  const names = new Set<string>();
+  const tools = new Map<string, { readonly name: string; readonly description?: string; readonly inputSchema?: unknown }>();
   const seenCursors = new Set<string>();
+  const refuse = (text: string): Exclude<PinsOutcome, { status: 'ok' }> => ({ status: 'invalid', message: `upstream ${q(upstream)}${text}` });
   let cursor: string | undefined;
   for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
     let next: unknown;
     try {
       const result = await client.request({ method: 'tools/list', params: cursor === undefined ? {} : { cursor } }, { timeout: timeoutMs });
       for (const tool of result.tools) {
-        if (page > 0 && names.has(tool.name)) continue;
-        names.add(tool.name);
-        tools.push(tool);
+        const earlier = tools.get(tool.name);
+        if (earlier !== undefined) return refuse(isDeepStrictEqual(earlier, tool) ? LISTED_TWICE_TEXT : TWO_DEFINITIONS_TEXT);
+        tools.set(tool.name, tool);
       }
       next = result.nextCursor;
     } catch (error: unknown) {
       return pageFailure(error, page + 1, timeoutMs);
     }
-    if (typeof next !== 'string' || next === '' || seenCursors.has(next)) break;
+    if (typeof next !== 'string' || next === '') break;
+    if (seenCursors.has(next)) return refuse(REPEATED_CURSOR_TEXT);
+    if (page === MAX_TOOL_LIST_PAGES - 1) return refuse(TOO_MANY_PAGES_TEXT);
     seenCursors.add(next);
     cursor = next;
   }
-  return tools;
+  return [...tools.values()];
 }
 
 /**
@@ -225,8 +235,9 @@ async function listEveryPage(
  *   it didn't answer the handshake or a page within `timeoutMs`; it exited,
  *   closed its output or refused the handshake.
  * - `invalid`: it answered a page with a JSON-RPC error or a malformed list,
- *   or {@link manifestToolPins} refused its tools (`tools[i]` is the i-th
- *   tool listed, from 0, across the pages).
+ *   its list repeated a cursor or a name, or {@link manifestToolPins}
+ *   refused its tools (`tools[i]` is the i-th tool listed, from 0, across
+ *   the pages).
  *
  * @since v2.0 (Phase 20)
  */
@@ -249,7 +260,7 @@ export async function pinsFromUpstream(options: UpstreamPinsOptions): Promise<Pi
     } catch (error: unknown) {
       return { status: 'io', message: connectFailure(error, options.timeoutMs) };
     }
-    const listed = await listEveryPage(client, options.timeoutMs);
+    const listed = await listEveryPage(client, options.upstream, options.timeoutMs);
     if (!Array.isArray(listed)) return listed;
     try {
       return { status: 'ok', upstream: options.upstream, tools: manifestToolPins(listed, options.upstream) };

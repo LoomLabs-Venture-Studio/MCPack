@@ -1,4 +1,4 @@
-import { connectClientBackend, loadClientClass, ownKeysOnce, readOnce, stoppedFailure } from './backend.js';
+import { connectClientBackend, listAllTools, loadClientClass, ownKeysOnce, readOnce, stoppedFailure } from './backend.js';
 import type { ClientBackend, ToolBackend } from './backend.js';
 import { hasLoneSurrogate } from './canonical.js';
 import { escapeForDisplay } from './display.js';
@@ -421,6 +421,7 @@ export async function createProxyBackend(
   let built: ClientBackend;
   try {
     built = await connectClientBackend(inner, transport, {
+      listTools: (client) => listAllTools(client, upstream.id),
       subject: `upstream ${JSON.stringify(upstream.id)}`,
       noTools: `MCPack: no tools found on upstream ${JSON.stringify(upstream.id)}.`,
       defaultServerInfo: PROXY_CLIENT_INFO,

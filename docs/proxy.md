@@ -43,7 +43,7 @@ await serveStdio();
 
 | Entry key | What it is |
 |---|---|
-| `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. Evidence records about the upstream's tools carry it as `upstream`. |
+| `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are kept by MCPack and refused. Evidence records about the upstream's tools carry it as `upstream`. |
 | `transport` | `'stdio'`. A [remote server](#a-remote-tool-server) is `'http'` and has other keys. |
 | `command` | The program to run, without a shell. A name is looked up on `PATH`; otherwise give a path. |
 | `args` | Optional. Strings, passed exactly as written: nothing is expanded or interpreted. |
@@ -81,7 +81,7 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 
 - **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
 - **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
-- **Startup.** MCPack runs the 2025-era `initialize` handshake (no protocol probe first, so servers that exit on an unexpected first request still start), then reads the tool list page by page and freezes it. Tools the upstream adds later are refused, and `notifications/tools/list_changed` is ignored, as in wrap mode. An upstream that serves only protocol 2026-07-28 is refused at the handshake. An upstream that never answers `initialize` holds startup for up to 60 s (the SDK's request timeout).
+- **Startup.** MCPack runs the 2025-era `initialize` handshake (no protocol probe first, so servers that exit on an unexpected first request still start), then reads the tool list page by page and freezes it. A list whose pages repeat a cursor, that names one tool twice (also on a later page), or that goes past 1,000 pages, refuses the start. Tools the upstream adds later are refused, and `notifications/tools/list_changed` is ignored, as in wrap mode. An upstream that serves only protocol 2026-07-28 is refused at the handshake. An upstream that never answers `initialize` holds startup for up to 60 s (the SDK's request timeout).
 - **Calls.** The upstream receives the gate's copy of the arguments (the validated canonical form for a tool with a rulebook entry in enforce mode; the arguments as sent in [watch mode](watch-mode.md#what-a-watch-call-forwards)) and never the caller's token. Its `_meta` is the caller's by rule: in enforce mode only a valid `traceparent` and `tracestate` and the keys the tool's rulebook entry allow-lists, in watch mode the caller's keys as sent ([the rules](watch-mode.md#_meta-in-watch)); MCPack's own keys are always stripped from the caller's. Runs MCPack starts itself carry only `mcpack/idempotency-key` and `mcpack/execution-id`.
 - **A handler timeout.** When a call passes its tool's `handlerTimeoutMs`, MCPack cancels the request upstream (`notifications/cancelled`) and ignores any answer that comes after the cancellation, as in wrap mode. The call's outcome stays unknown: it is recorded as uncertain, and a run on approval becomes a dead letter with error class `handler_timeout`, for an operator to settle. A caller's cancellation is passed on the same way: a call cancelled before the upstream answered is recorded as uncertain too (`quota.uncertain_error`), never as completed.
 - **Messages** are newline-delimited JSON-RPC of at most 10 MiB each. A longer one stops the upstream. A line that isn't JSON-RPC is skipped.
@@ -307,6 +307,8 @@ Checked before anything is started:
 | Another transport | `MCPack: config.upstreams[0].transport must be 'stdio' or 'http', but it is …` |
 | An unknown entry key | `MCPack: config.upstreams[0] has the unknown key "…"; it accepts "id", "transport", "command", "args", "env", "cwd", "secretFiles".` |
 | A bad `id` | `MCPack: config.upstreams[0].id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".` |
+| A kept `id` | `MCPack: config.upstreams[0].id can't be "…": MCPack keeps "local" and "wrap" for its own tool pins, "prototype" and "constructor" for JavaScript, and every ID that starts with "mcpack" for itself.` |
+| A repeated cursor, one name twice, or more than 1,000 pages in the tool list | `MCPack: upstream "<id>": tools/list repeats a page cursor, so its list can't be read to the end.`, `… gives one tool name two different definitions.`, `… gives one tool name twice.` or `… has more than 1,000 pages.` |
 | An empty `command` | `MCPack: config.upstreams[0].command must be a non-empty string without NUL characters.` |
 | A bad `args` entry | `MCPack: config.upstreams[0].args[…] must be a string without NUL characters.` |
 | A bad `env` entry | `MCPack: config.upstreams[0].env[…] is not a variable name: names match [A-Z_][A-Z0-9_]*. List the names of variables to copy from MCPack's environment, never their values.` |

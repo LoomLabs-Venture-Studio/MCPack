@@ -29,6 +29,12 @@ MCPack 2.0 turns the library into a gate for MCP tool calls: it verifies who is 
 - **Types for the response hook and sessions.** New exports: `ProjectedPart`, `ResultProjection`, `ResponseContext`, `ResponseOutput`, `UnscreenedReason`, `UnscreenedMark`, `SessionView`, `RESPONSE_TIMEOUT_MS` and `SESSION_IDLE_MS`; `CallContext` gains an optional `session`, set when sessions are in use. MCPack reads each member of `config.riskEngine` once at startup (one that throws when read stops startup with `MCPack: config.riskEngine.<member> could not be read.`) ([contracts §3.5 and §3.6](./docs/contracts.md#35-the-response-hook-public-stable)).
 - **`RiskEngine.evaluateResponse` has a new signature (breaking for types).** It takes a `ResponseContext` (`response`, a bounded copy) in place of a raw `result`, and returns a `ResponseOutput`. Code whose context type names `result` no longer type-checks. It was marked provisional, and MCPack didn't call it before. An `evaluateResponse` that isn't a function is now refused at startup; it used to be ignored.
 
+### Several tool servers (Phase 21D, in progress)
+
+- **Server IDs MCPack keeps.** `local`, `wrap`, `prototype`, `constructor` and every ID that starts with `mcpack` are refused: in the configuration, by `manifestToolPins` and by `mcpack manifest pins`. `local` and `wrap` still name MCPack's own pin sources (`--tools … --upstream local`, build and wrap mode).
+- **No `*` in names.** A role name, tool name or role entry with a `*` refuses the start, in every mode and in `manifestToolPins`. Only the value `'*'` stays: all tools.
+- **A stdio server's tool list is read as strictly as an HTTP server's.** A repeated page cursor, one name listed twice (also on a later page), or more than 1,000 pages now refuses the start and `mcpack manifest pins`, instead of dropping the rest without a word.
+
 ### Security policy and package details (Phase 22)
 
 - [`SECURITY.md`](./SECURITY.md) says how to report a vulnerability privately and which versions get security fixes: 1.1.x for six months after the release of 2.0.0.

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { INVALID_PARAMS, InMemoryTransport, isCallToolResult, ProtocolError, SdkError, SdkErrorCode } from '@modelcontextprotocol/server';
 import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
@@ -651,6 +652,18 @@ function frozenCopy(tool: ToolDefinition): ToolDefinition {
   return deepFreeze(structuredClone(tool));
 }
 
+/** The end of the refusal of a tool list whose pages repeat a cursor (stdio and HTTP upstreams). */
+export const REPEATED_CURSOR_TEXT = ": tools/list repeats a page cursor, so its list can't be read to the end.";
+
+/** The end of the refusal of a tool list that names one tool with two different definitions. */
+export const TWO_DEFINITIONS_TEXT = ': tools/list gives one tool name two different definitions.';
+
+/** The end of the refusal of a stdio upstream that lists one tool twice, the same both times. */
+export const LISTED_TWICE_TEXT = ': tools/list gives one tool name twice.';
+
+/** The end of the refusal of a stdio upstream whose tool list goes on past {@link MAX_TOOL_LIST_PAGES} pages. */
+export const TOO_MANY_PAGES_TEXT = `: tools/list has more than ${MAX_TOOL_LIST_PAGES.toLocaleString('en-US')} pages.`;
+
 /**
  * Read every page of the wrapped server's tools/list (v1.1.1 rules):
  * - each page with the client's raw `tools/list` request, so the client's
@@ -661,19 +674,28 @@ function frozenCopy(tool: ToolDefinition): ToolDefinition {
  *   {@link MAX_TOOL_LIST_PAGES} pages;
  * - a page-1 failure returns `[]` (the caller falls back); a later failure
  *   throws `MCPack: tools/list page N failed: <cause>` with the cause (N1).
+ *
+ * With `strictFor`, a stdio upstream's ID, the list is read as an HTTP
+ * upstream's is: a repeated cursor, a name listed twice or a list past
+ * {@link MAX_TOOL_LIST_PAGES} pages refuses the start
+ * (`MCPack: upstream "<id>": …`), instead of being dropped without a word.
  */
-async function listAllTools(inner: Client): Promise<ToolDefinition[]> {
+export async function listAllTools(inner: Client, strictFor?: string): Promise<ToolDefinition[]> {
   const tools: ToolDefinition[] = [];
-  const names = new Set<string>();
+  const names = new Map<string, ToolDefinition>();
   const seenCursors = new Set<string>();
+  const refuse = (text: string): Error => new Error(`MCPack: upstream ${JSON.stringify(strictFor)}${text}`);
   let cursor: string | undefined;
   for (let page = 0; page < MAX_TOOL_LIST_PAGES; page++) {
     let next: unknown;
+    let twice: ToolDefinition[] | undefined;
     try {
       const result = await inner.request({ method: 'tools/list', params: cursor === undefined ? {} : { cursor } });
       for (const tool of result.tools) {
-        if (page > 0 && names.has(tool.name)) continue;
-        names.add(tool.name);
+        const earlier = names.get(tool.name);
+        if (strictFor !== undefined && earlier !== undefined) twice ??= [earlier, tool];
+        if (page > 0 && earlier !== undefined) continue;
+        names.set(tool.name, tool);
         tools.push(tool);
       }
       next = result.nextCursor;
@@ -682,7 +704,14 @@ async function listAllTools(inner: Client): Promise<ToolDefinition[]> {
       const cause = error instanceof Error ? error.message : String(error);
       throw new Error(`MCPack: tools/list page ${page + 1} failed: ${cause}`, { cause: error });
     }
-    if (typeof next !== 'string' || next === '' || seenCursors.has(next)) break;
+    // Outside the `try`: a refusal of page 1 must not become an empty list.
+    if (twice !== undefined) throw refuse(isDeepStrictEqual(twice[0], twice[1]) ? LISTED_TWICE_TEXT : TWO_DEFINITIONS_TEXT);
+    if (typeof next !== 'string' || next === '') break;
+    if (seenCursors.has(next)) {
+      if (strictFor !== undefined) throw refuse(REPEATED_CURSOR_TEXT);
+      break;
+    }
+    if (strictFor !== undefined && page === MAX_TOOL_LIST_PAGES - 1) throw refuse(TOO_MANY_PAGES_TEXT);
     seenCursors.add(next);
     cursor = next;
   }
@@ -798,7 +827,10 @@ export async function connectClientBackend(
     readonly noTools: string;
     readonly defaultServerInfo: { readonly name: string; readonly version: string };
     readonly connectError?: (error: unknown) => Error;
-    /** How the tools are read; default {@link listAllTools}. An HTTP upstream reads them strictly (21B contracts 2.7). */
+    /**
+     * How the tools are read; default {@link listAllTools}. Proxy mode reads them strictly: a stdio upstream's with its
+     * ID, an HTTP upstream's by its own reader (21B contracts 2.7).
+     */
     readonly listTools?: (inner: Client) => Promise<ToolDefinition[]>;
   },
 ): Promise<ClientBackend> {
