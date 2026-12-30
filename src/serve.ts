@@ -53,7 +53,7 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash, rulebookUsesSessions } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { serverIdOf } from './upstream-names.js';
+import { fullNameHint, serverIdOf } from './upstream-names.js';
 import { configFingerprint, upstreamBinding } from './manifest/fingerprint.js';
 import type { EvidenceFingerprint, FingerprintOptions, SecretFileInput, ServerValues, UpstreamBinding } from './manifest/fingerprint.js';
 import {
@@ -868,7 +868,7 @@ export function assemble(config: MCPackConfig, input: AssembleInput): Assembled 
   const callerStatus = readCallerStatus(config.callerStatus);
   // §5.4 step 5: every code hook has a version in the manifest.
   if (sealed !== undefined) checkHookVersions(sealed.manifest, codeHooks(config, identity, callerStatus, riskEngine));
-  const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
+  const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, servers.map((server) => server.id), rulebook);
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
@@ -1331,10 +1331,12 @@ function readCallerStatus(value: unknown): CallerStatusCheck | undefined {
  * `config.proofVerifiers`: an object with one function per tool, each tool in
  * the tool list with a rulebook `deadLetter` (a proof verifier only settles
  * that tool's dead letters). Copied into a frozen null-prototype object.
+ * `upstreams`, proxy mode's server IDs, are for the hint on a name without one.
  */
 function readProofVerifiers(
   value: unknown,
   names: readonly string[],
+  upstreams: readonly string[],
   rulebook: NormalisedRulebook | undefined,
 ): Readonly<Record<string, ProofVerifier>> | undefined {
   if (value === undefined) return undefined;
@@ -1342,10 +1344,11 @@ function readProofVerifiers(
     throw new Error(`MCPack: config.proofVerifiers must be an object with a ProofVerifier per tool, but it is ${describeValue(value)}.`);
   }
   const verifiers = Object.create(null) as Record<string, ProofVerifier>;
+  const served = new Set(names);
   for (const tool of Object.keys(value)) {
     const verifier = (value as Record<string, unknown>)[tool];
-    if (!names.includes(tool)) {
-      throw new Error(`MCPack: config.proofVerifiers names ${JSON.stringify(tool)}, which is not a tool.`);
+    if (!served.has(tool)) {
+      throw new Error(`MCPack: config.proofVerifiers names ${JSON.stringify(tool)}, which is not a tool${fullNameHint(tool, upstreams, served)}.`);
     }
     if (rulebook === undefined || !Object.hasOwn(rulebook.tools, tool) || rulebook.tools[tool]!.deadLetter === undefined) {
       throw new Error(
